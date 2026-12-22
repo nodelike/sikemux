@@ -34,6 +34,7 @@ const AGENT_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 /// Plugins run on threads of their own, so one that blocks or spins starves
 /// other plugins but never the terminals and agents on the core's runtime.
 pub struct PluginHost {
+    data_root: PathBuf,
     plugins: BTreeMap<String, Loaded>,
     remote_mcp: Arc<RemoteMcpManager>,
     runtime: Option<Runtime>,
@@ -146,6 +147,7 @@ impl PluginHost {
             RemoteMcpManager::new(data_root, reserved_families).map_err(std::io::Error::other)?,
         );
         Ok(Self {
+            data_root: data_root.to_path_buf(),
             plugins: loaded,
             remote_mcp,
             spawner: runtime.handle().clone(),
@@ -366,13 +368,20 @@ impl PluginHost {
 
     /// Each plugin's sign-ins, for the account vault, with the folder the plugin keeps them in.
     pub fn vault_books(&self) -> Vec<(String, PathBuf, &'static dyn vault::Book)> {
-        self.plugins
+        let mut books: Vec<(String, PathBuf, &'static dyn vault::Book)> = self
+            .plugins
             .iter()
             .filter_map(|(id, loaded)| {
                 let book = loaded.plugin.vault()?;
                 Some((id.clone(), loaded.context.data_dir().to_path_buf(), book))
             })
-            .collect()
+            .collect();
+        books.push((
+            crate::remote_mcp::MANAGEMENT_PLUGIN_ID.to_owned(),
+            self.data_root.clone(),
+            &crate::remote_mcp::vault::VAULT_BOOK,
+        ));
+        books
     }
 
     pub fn manifests(&self) -> impl Iterator<Item = &Manifest> {

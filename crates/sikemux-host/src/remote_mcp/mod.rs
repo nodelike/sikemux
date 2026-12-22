@@ -4,17 +4,21 @@ pub mod icons;
 pub mod oauth;
 pub mod presets;
 pub mod schema;
+pub mod vault;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sikemux_core::server::plugins::{Gated, PluginFailure};
+use sikemux_plugin_api::vault::{Refresh, SharedAccess};
 use sikemux_plugin_api::{FailureCategory, StreamSink};
 use sikemux_process::sync::{Locked, Shared};
+pub use sikemux_view::plugins::RemoteSpaceScope;
 use sikemux_view::plugins::{FormField, Listed, RemoteConnectorInfo, RemoteTrustLevel, TokenForm};
 
 use client::{McpCallError, ServerIcon};
@@ -25,66 +29,98 @@ use schema::{
     apply_schema_pinning, classify_gate, diff_tool_manifest, extract_properties_and_required,
     hash_tool_manifest, CachedTool, GateDecision, GateReason,
 };
+pub use vault::{OrgVaultCredential, VAULT_BOOK};
 
 pub const MANAGEMENT_PLUGIN_ID: &str = "sikemux.remote_mcp";
-const CONFIG_FILE: &str = "remote_mcp.json";
+pub(crate) const CONFIG_FILE: &str = "remote_mcp.json";
 const MAX_PREVIEW_CHARS: usize = 600;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct PersistedState {
+pub(crate) struct PersistedState {
     #[serde(default)]
-    servers: BTreeMap<String, StoredServer>,
+    pub(crate) servers: BTreeMap<String, StoredServer>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct StoredServer {
-    id: String,
-    slug: String,
-    name: String,
-    url: String,
+pub(crate) struct StoredServer {
+    pub(crate) id: String,
+    pub(crate) slug: String,
+    pub(crate) name: String,
+    pub(crate) url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    preset: Option<String>,
+    pub(crate) preset: Option<String>,
     #[serde(default)]
-    category: String,
+    pub(crate) category: String,
     #[serde(default)]
-    summary: String,
+    pub(crate) summary: String,
     #[serde(default)]
-    custom: bool,
+    pub(crate) custom: bool,
     #[serde(default)]
-    trust: RemoteTrustLevel,
+    pub(crate) trust: RemoteTrustLevel,
     #[serde(default)]
-    connected: bool,
+    pub(crate) connected: bool,
     #[serde(default)]
-    auth_mode: TokenMode,
+    pub(crate) auth_mode: TokenMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    server_name: Option<String>,
+    pub(crate) server_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    icon_path: Option<String>,
+    pub(crate) icon_path: Option<String>,
     #[serde(default)]
-    icon_needs_plate: bool,
+    pub(crate) icon_needs_plate: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    byo_client_id: Option<String>,
+    pub(crate) byo_client_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    oauth_broker: Option<String>,
+    pub(crate) oauth_broker: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    last_error: Option<String>,
+    pub(crate) account_slug: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) account_label: Option<String>,
+    #[serde(default, skip_serializing_if = "RemoteSpaceScope::is_home")]
+    pub(crate) space_scope: RemoteSpaceScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) last_error: Option<String>,
     #[serde(default)]
-    tools: Vec<CachedTool>,
+    pub(crate) tools: Vec<CachedTool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pinned_manifest_hash: Option<String>,
+    pub(crate) pinned_manifest_hash: Option<String>,
     #[serde(default)]
-    manifest_drifted: bool,
+    pub(crate) manifest_drifted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    manifest_drift_diff: Option<String>,
+    pub(crate) manifest_drift_diff: Option<String>,
+}
+
+/// Summary of a connected Remote MCP account, exposed for Space-isolated consumers such as
+/// inbox triggers and mail/Workspace tools. Contains only opaque non-PII labels.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectedRemoteAccount {
+    pub id: String,
+    pub slug: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<String>,
+    pub name: String,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_slug: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_label: Option<String>,
+    #[serde(default, skip_serializing_if = "RemoteSpaceScope::is_home")]
+    pub space_scope: RemoteSpaceScope,
+    pub auth_mode: TokenMode,
+    pub trust: RemoteTrustLevel,
+    pub has_byo_client: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scopes: Vec<String>,
 }
 
 pub struct RemoteMcpManager {
+    data_root: PathBuf,
     config_file: PathBuf,
     cache_dir: PathBuf,
     http: OnceLock<Client>,
-    state: RwLock<PersistedState>,
+    state: Arc<RwLock<PersistedState>>,
     sessions: Mutex<HashMap<String, String>>,
     refresh_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     host_api_signer: RwLock<Option<Arc<dyn sikemux_core::server::plugins::HostApiSigner>>>,
@@ -129,14 +165,17 @@ impl RemoteMcpManager {
         ] {
             reserved_families.insert(builtin.to_owned());
         }
+        let data_root = plugins_data_root.to_path_buf();
         let config_file = plugins_data_root.join(CONFIG_FILE);
         let cache_dir = default_cache_dir(plugins_data_root);
-        let state = read_state(&config_file);
+        let state = Arc::new(RwLock::new(read_state(&config_file)));
+        vault::register_state(&config_file, Arc::downgrade(&state));
         Ok(Self {
+            data_root,
             config_file,
             cache_dir,
             http: OnceLock::new(),
-            state: RwLock::new(state),
+            state,
             sessions: Mutex::default(),
             refresh_locks: Mutex::default(),
             host_api_signer: RwLock::new(None),
@@ -167,7 +206,7 @@ impl RemoteMcpManager {
 
     pub fn owns_plugin(&self, id: &str) -> bool {
         id == MANAGEMENT_PLUGIN_ID
-            || presets::by_id(id).is_some()
+            || presets::parse_instance_id(id).is_some()
             || self.state.read_locked().servers.contains_key(id)
     }
 
@@ -187,6 +226,11 @@ impl RemoteMcpManager {
                 return Some((server.id.clone(), server.name.clone()));
             }
         }
+        if let Some((preset, Some(account_slug))) = presets::parse_instance_id(trimmed) {
+            let id = presets::instance_id(preset.id, account_slug);
+            let label = display_label_for_slug(account_slug);
+            return Some((id, format!("{} · {label}", preset.name)));
+        }
         presets::lookup(trimmed).map(|p| (p.id.to_owned(), p.name.to_owned()))
     }
 
@@ -197,7 +241,9 @@ impl RemoteMcpManager {
             .collect();
         let state = self.state.read_locked();
         for server in state.servers.values() {
-            if server.custom && !names.iter().any(|n| n.eq_ignore_ascii_case(&server.name)) {
+            if (server.custom || server.account_slug.is_some())
+                && !names.iter().any(|n| n.eq_ignore_ascii_case(&server.name))
+            {
                 names.push(server.name.clone());
             }
         }
@@ -213,8 +259,13 @@ impl RemoteMcpManager {
             out.push(self.preset_listed(preset, stored, disabled));
         }
         for server in state.servers.values() {
+            if server.preset.is_some() && server.account_slug.is_some() {
+                out.push(self.stored_listed(server, disabled));
+            }
+        }
+        for server in state.servers.values() {
             if server.custom {
-                out.push(self.custom_listed(server, disabled));
+                out.push(self.stored_listed(server, disabled));
             }
         }
         out
@@ -239,8 +290,13 @@ impl RemoteMcpManager {
             })
             .unwrap_or_default();
         let tool_count = stored.map_or(0, |s| s.tools.len());
+        let account_label = stored.and_then(|s| s.account_label.clone());
         let signed_in_as = if connected {
-            Some(scope_text(preset.url, tool_count))
+            Some(signed_in_summary(
+                account_label.as_deref(),
+                preset.url,
+                tool_count,
+            ))
         } else {
             None
         };
@@ -269,11 +325,15 @@ impl RemoteMcpManager {
                 icon_path: stored.and_then(|s| s.icon_path.clone()),
                 icon_needs_plate: stored.is_some_and(|s| s.icon_needs_plate),
                 auth_mode: auth_mode_label(auth_mode).to_owned(),
+                account_slug: stored.and_then(|s| s.account_slug.clone()),
+                account_label,
+                space_scope: stored.map_or(RemoteSpaceScope::Home, |s| s.space_scope.clone()),
+                has_byo_client: stored.is_some_and(|s| s.byo_client_id.is_some()),
             }),
         }
     }
 
-    fn custom_listed(&self, server: &StoredServer, disabled: &HashSet<String>) -> Listed {
+    fn stored_listed(&self, server: &StoredServer, disabled: &HashSet<String>) -> Listed {
         let enabled = !disabled.contains(&server.id);
         let auth_ok = server.connected && server.last_error.is_none();
         let drifted: Vec<String> = server
@@ -283,7 +343,11 @@ impl RemoteMcpManager {
             .map(|t| t.name.clone())
             .collect();
         let signed_in_as = if server.connected {
-            Some(scope_text(&server.url, server.tools.len()))
+            Some(signed_in_summary(
+                server.account_label.as_deref(),
+                &server.url,
+                server.tools.len(),
+            ))
         } else {
             None
         };
@@ -312,7 +376,7 @@ impl RemoteMcpManager {
                     server.category.clone()
                 },
                 summary,
-                custom: true,
+                custom: server.custom,
                 trust: server.trust,
                 tool_count: server.tools.len(),
                 drift_count: drifted.len(),
@@ -320,6 +384,10 @@ impl RemoteMcpManager {
                 icon_path: server.icon_path.clone(),
                 icon_needs_plate: server.icon_needs_plate,
                 auth_mode: auth_mode_label(server.auth_mode).to_owned(),
+                account_slug: server.account_slug.clone(),
+                account_label: server.account_label.clone(),
+                space_scope: server.space_scope.clone(),
+                has_byo_client: server.byo_client_id.is_some(),
             }),
         }
     }
@@ -494,6 +562,8 @@ impl RemoteMcpManager {
             "signInWithToken" => self.sign_in_with_token(plugin_id, params).await,
             "signOut" => self.sign_out(plugin_id).await,
             "setTrust" => self.set_trust(plugin_id, params),
+            "setByoClient" => self.set_byo_client(plugin_id, params),
+            "setSpaceScope" => self.set_space_scope(plugin_id, params),
             "refreshTools" => self.refresh_tools(plugin_id).await,
             "approveDrift" => self.approve_drift(plugin_id),
             _ => Err(PluginFailure::new(
@@ -525,7 +595,9 @@ impl RemoteMcpManager {
         match method {
             "presets" => Ok(json!(presets::PRESETS)),
             "addServer" => self.add_custom_server(params),
-            "removeServer" => self.remove_custom_server(params).await,
+            "addAccount" | "addPresetAccount" => self.add_preset_account(params),
+            "removeServer" | "removeAccount" => self.remove_server(params).await,
+            "listAccounts" => self.list_accounts(params),
             _ => Err(PluginFailure::new(
                 MANAGEMENT_PLUGIN_ID,
                 FailureCategory::UnknownMethod,
@@ -547,6 +619,13 @@ impl RemoteMcpManager {
                     "enter a name for this Remote MCP server",
                 )
             })?;
+        if presets::contains_email_pii(name) {
+            return Err(PluginFailure::new(
+                MANAGEMENT_PLUGIN_ID,
+                FailureCategory::own("invalid_input"),
+                "connector name cannot contain an email address; use an opaque label",
+            ));
+        }
         let raw_url = params
             .get("url")
             .and_then(Value::as_str)
@@ -565,12 +644,38 @@ impl RemoteMcpManager {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
+        let byo_client_secret = params
+            .get("clientSecret")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         let oauth_broker = params
             .get("oauthBroker")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|s| s.to_ascii_lowercase());
+        let space_scope = parse_space_scope(&params).map_err(|msg| {
+            PluginFailure::new(
+                MANAGEMENT_PLUGIN_ID,
+                FailureCategory::own("invalid_input"),
+                msg,
+            )
+        })?;
+        let account_label = params
+            .get("accountLabel")
+            .or_else(|| params.get("label"))
+            .and_then(Value::as_str)
+            .map(presets::sanitize_account_label)
+            .transpose()
+            .map_err(|msg| {
+                PluginFailure::new(
+                    MANAGEMENT_PLUGIN_ID,
+                    FailureCategory::own("invalid_input"),
+                    msg,
+                )
+            })?;
         let base_slug = sanitize_slug(name);
         if base_slug.is_empty() {
             return Err(PluginFailure::new(
@@ -588,6 +693,11 @@ impl RemoteMcpManager {
             suffix += 1;
         }
         let id = format!("mcp.{slug}");
+        if let Some(secret) = byo_client_secret.as_deref() {
+            oauth::save_byo_client_secret(&id, secret).map_err(|msg| {
+                PluginFailure::new(MANAGEMENT_PLUGIN_ID, FailureCategory::own("keychain"), msg)
+            })?;
+        }
         let server = StoredServer {
             id: id.clone(),
             slug,
@@ -605,6 +715,9 @@ impl RemoteMcpManager {
             icon_needs_plate: false,
             byo_client_id,
             oauth_broker,
+            account_slug: None,
+            account_label,
+            space_scope,
             last_error: None,
             tools: Vec::new(),
             pinned_manifest_hash: None,
@@ -612,13 +725,152 @@ impl RemoteMcpManager {
             manifest_drift_diff: None,
         };
         state.servers.insert(id.clone(), server);
-        write_state(&self.config_file, &state).map_err(|msg| {
+        write_state_locked(&self.config_file, &state).map_err(|msg| {
             PluginFailure::new(MANAGEMENT_PLUGIN_ID, FailureCategory::own("io"), msg)
         })?;
         Ok(json!({ "id": id }))
     }
 
-    async fn remove_custom_server(&self, params: Value) -> Result<Value, PluginFailure> {
+    fn add_preset_account(&self, params: Value) -> Result<Value, PluginFailure> {
+        let preset_ref = params
+            .get("preset")
+            .or_else(|| params.get("presetId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                PluginFailure::new(
+                    MANAGEMENT_PLUGIN_ID,
+                    FailureCategory::own("invalid_input"),
+                    "specify a preset such as \"gmail\" or \"mcp.gmail\"",
+                )
+            })?;
+        let preset = presets::by_id(preset_ref)
+            .or_else(|| presets::by_slug(preset_ref))
+            .ok_or_else(|| {
+                PluginFailure::new(
+                    MANAGEMENT_PLUGIN_ID,
+                    FailureCategory::own("invalid_input"),
+                    format!("unknown Remote MCP preset `{preset_ref}`"),
+                )
+            })?;
+        let raw_slug = params
+            .get("accountSlug")
+            .or_else(|| params.get("slug"))
+            .or_else(|| params.get("account"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                PluginFailure::new(
+                    MANAGEMENT_PLUGIN_ID,
+                    FailureCategory::own("invalid_input"),
+                    "specify an opaque accountSlug such as \"personal\" or \"work\"",
+                )
+            })?;
+        let account_slug = presets::sanitize_account_slug(raw_slug).map_err(|msg| {
+            PluginFailure::new(
+                MANAGEMENT_PLUGIN_ID,
+                FailureCategory::own("invalid_input"),
+                msg,
+            )
+        })?;
+        let account_label = match params
+            .get("accountLabel")
+            .or_else(|| params.get("label"))
+            .and_then(Value::as_str)
+        {
+            Some(raw) => presets::sanitize_account_label(raw).map_err(|msg| {
+                PluginFailure::new(
+                    MANAGEMENT_PLUGIN_ID,
+                    FailureCategory::own("invalid_input"),
+                    msg,
+                )
+            })?,
+            None => display_label_for_slug(&account_slug),
+        };
+        let space_scope = parse_space_scope(&params).map_err(|msg| {
+            PluginFailure::new(
+                MANAGEMENT_PLUGIN_ID,
+                FailureCategory::own("invalid_input"),
+                msg,
+            )
+        })?;
+        let byo_client_id = params
+            .get("clientId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let byo_client_secret = params
+            .get("clientSecret")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let trust: RemoteTrustLevel = params
+            .get("trust")
+            .cloned()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or(RemoteTrustLevel::ConfirmWrites);
+
+        let id = presets::instance_id(preset.id, &account_slug);
+        let slug = format!("{}_{}", preset.slug, account_slug);
+        let name = format!("{} · {account_label}", preset.name);
+
+        let mut state = self.state.write_locked();
+        if state.servers.contains_key(&id) {
+            return Err(PluginFailure::new(
+                MANAGEMENT_PLUGIN_ID,
+                FailureCategory::own("invalid_input"),
+                format!("account `{id}` already exists"),
+            ));
+        }
+        if let Some(secret) = byo_client_secret.as_deref() {
+            oauth::save_byo_client_secret(&id, secret).map_err(|msg| {
+                PluginFailure::new(MANAGEMENT_PLUGIN_ID, FailureCategory::own("keychain"), msg)
+            })?;
+        }
+        let server = StoredServer {
+            id: id.clone(),
+            slug: slug.clone(),
+            name: name.clone(),
+            url: preset.url.to_owned(),
+            preset: Some(preset.slug.to_owned()),
+            category: preset.category.to_owned(),
+            summary: preset.summary.to_owned(),
+            custom: false,
+            trust,
+            connected: false,
+            auth_mode: TokenMode::OAuth,
+            server_name: None,
+            icon_path: None,
+            icon_needs_plate: false,
+            byo_client_id,
+            oauth_broker: preset.oauth_broker.map(str::to_owned),
+            account_slug: Some(account_slug.clone()),
+            account_label: Some(account_label.clone()),
+            space_scope: space_scope.clone(),
+            last_error: None,
+            tools: Vec::new(),
+            pinned_manifest_hash: None,
+            manifest_drifted: false,
+            manifest_drift_diff: None,
+        };
+        state.servers.insert(id.clone(), server);
+        write_state_locked(&self.config_file, &state).map_err(|msg| {
+            PluginFailure::new(MANAGEMENT_PLUGIN_ID, FailureCategory::own("io"), msg)
+        })?;
+        Ok(json!({
+            "id": id,
+            "slug": slug,
+            "name": name,
+            "preset": preset.slug,
+            "accountSlug": account_slug,
+            "accountLabel": account_label,
+            "spaceScope": space_scope,
+        }))
+    }
+
+    async fn remove_server(&self, params: Value) -> Result<Value, PluginFailure> {
         let id = params
             .get("id")
             .and_then(Value::as_str)
@@ -631,38 +883,220 @@ impl RemoteMcpManager {
                     "missing server id",
                 )
             })?;
-        let _ = self.sign_out(id).await;
-        let mut state = self.state.write_locked();
-        let Some(existing) = state.servers.get(id) else {
-            return Ok(json!({ "removed": false }));
-        };
-        if !existing.custom {
-            return Err(PluginFailure::new(
-                MANAGEMENT_PLUGIN_ID,
-                FailureCategory::own("invalid_input"),
-                "built-in presets cannot be removed; sign out instead",
-            ));
+        {
+            let state = self.state.read_locked();
+            let Some(existing) = state.servers.get(id) else {
+                return Ok(json!({ "removed": false }));
+            };
+            if !existing.custom && existing.account_slug.is_none() {
+                return Err(PluginFailure::new(
+                    MANAGEMENT_PLUGIN_ID,
+                    FailureCategory::own("invalid_input"),
+                    "built-in presets cannot be removed; sign out instead",
+                ));
+            }
         }
-        state.servers.remove(id);
-        write_state(&self.config_file, &state).map_err(|msg| {
+        let _ = self.sign_out(id).await;
+        let _ = oauth::delete_byo_client_secret(id);
+        let mut state = self.state.write_locked();
+        let removed = state.servers.remove(id).is_some();
+        write_state_locked(&self.config_file, &state).map_err(|msg| {
             PluginFailure::new(MANAGEMENT_PLUGIN_ID, FailureCategory::own("io"), msg)
         })?;
-        Ok(json!({ "removed": true }))
+        Ok(json!({ "removed": removed }))
+    }
+
+    fn list_accounts(&self, params: Value) -> Result<Value, PluginFailure> {
+        let preset_filter = params
+            .get("preset")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let has_scope_filter = params.get("spaceScope").is_some() || params.get("orgId").is_some();
+        let scope_filter = if has_scope_filter {
+            Some(parse_space_scope(&params).map_err(|msg| {
+                PluginFailure::new(
+                    MANAGEMENT_PLUGIN_ID,
+                    FailureCategory::own("invalid_input"),
+                    msg,
+                )
+            })?)
+        } else {
+            None
+        };
+        let connected_only = params
+            .get("connectedOnly")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        let state = self.state.read_locked();
+        let accounts: Vec<Value> = state
+            .servers
+            .values()
+            .filter(|server| !connected_only || server.connected)
+            .filter(|server| {
+                scope_filter
+                    .as_ref()
+                    .is_none_or(|scope| &server.space_scope == scope)
+            })
+            .filter(|server| preset_filter.is_none_or(|want| server_matches_preset(server, want)))
+            .map(|server| {
+                json!({
+                    "id": server.id,
+                    "slug": server.slug,
+                    "preset": server.preset,
+                    "name": server.name,
+                    "url": server.url,
+                    "connected": server.connected,
+                    "accountSlug": server.account_slug,
+                    "accountLabel": server.account_label,
+                    "spaceScope": server.space_scope,
+                    "trust": server.trust,
+                    "hasByoClient": server.byo_client_id.is_some(),
+                })
+            })
+            .collect();
+        Ok(json!({ "accounts": accounts }))
+    }
+
+    fn set_byo_client(&self, plugin_id: &str, params: Value) -> Result<Value, PluginFailure> {
+        let mut server = self.ensure_server_record(plugin_id)?;
+        let update_id = params.get("clientId").is_some();
+        let new_client_id = params
+            .get("clientId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let clear_secret = params
+            .get("clearSecret")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let update_secret = clear_secret || params.get("clientSecret").is_some();
+        let new_client_secret = params
+            .get("clientSecret")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
+        if update_secret {
+            if let Some(secret) = new_client_secret.as_deref().filter(|_| !clear_secret) {
+                oauth::save_byo_client_secret(plugin_id, secret).map_err(|msg| {
+                    PluginFailure::new(plugin_id, FailureCategory::own("keychain"), msg)
+                })?;
+            } else {
+                oauth::delete_byo_client_secret(plugin_id).map_err(|msg| {
+                    PluginFailure::new(plugin_id, FailureCategory::own("keychain"), msg)
+                })?;
+            }
+        }
+
+        let mut state = self.state.write_locked();
+        let entry = state
+            .servers
+            .entry(plugin_id.to_owned())
+            .or_insert_with(|| {
+                if update_id {
+                    server.byo_client_id = new_client_id.clone();
+                }
+                server
+            });
+        if update_id {
+            entry.byo_client_id = new_client_id;
+        }
+        let has_byo_client = entry.byo_client_id.is_some();
+        write_state_locked(&self.config_file, &state)
+            .map_err(|msg| PluginFailure::new(plugin_id, FailureCategory::own("io"), msg))?;
+        let has_byo_secret = oauth::load_byo_client_secret(plugin_id)
+            .ok()
+            .flatten()
+            .is_some();
+        Ok(json!({
+            "hasByoClient": has_byo_client,
+            "hasByoSecret": has_byo_secret,
+        }))
+    }
+
+    fn set_space_scope(&self, plugin_id: &str, params: Value) -> Result<Value, PluginFailure> {
+        let space_scope = parse_space_scope(&params).map_err(|msg| {
+            PluginFailure::new(plugin_id, FailureCategory::own("invalid_input"), msg)
+        })?;
+        let new_label = params
+            .get("accountLabel")
+            .or_else(|| params.get("label"))
+            .and_then(Value::as_str)
+            .map(presets::sanitize_account_label)
+            .transpose()
+            .map_err(|msg| {
+                PluginFailure::new(plugin_id, FailureCategory::own("invalid_input"), msg)
+            })?;
+
+        let mut server = self.ensure_server_record(plugin_id)?;
+        let preset = presets::for_instance_id(plugin_id);
+        let mut state = self.state.write_locked();
+        let entry = state
+            .servers
+            .entry(plugin_id.to_owned())
+            .or_insert_with(|| {
+                server.space_scope = space_scope.clone();
+                server
+            });
+        entry.space_scope = space_scope.clone();
+        if let Some(label) = new_label {
+            if let Some(preset) = preset.filter(|_| entry.account_slug.is_some()) {
+                entry.name = format!("{} · {label}", preset.name);
+            }
+            entry.account_label = Some(label);
+        }
+        let label_out = entry.account_label.clone();
+        write_state_locked(&self.config_file, &state)
+            .map_err(|msg| PluginFailure::new(plugin_id, FailureCategory::own("io"), msg))?;
+        drop(state);
+
+        // Notify Account Vault so entries moved Home <-> Org are synced or dropped promptly.
+        sikemux_plugin_api::vault::changed(
+            oauth::keychain_service(),
+            &oauth::keychain_account(plugin_id),
+        );
+        Ok(json!({
+            "spaceScope": space_scope,
+            "accountLabel": label_out,
+        }))
     }
 
     fn ensure_server_record(&self, plugin_id: &str) -> Result<StoredServer, PluginFailure> {
         if let Some(mut existing) = self.state.read_locked().servers.get(plugin_id).cloned() {
-            if let Some(preset) = presets::by_id(plugin_id) {
+            if let Some(preset) = presets::for_instance_id(plugin_id) {
                 existing.url = preset.url.to_owned();
                 existing.oauth_broker = preset.oauth_broker.map(str::to_owned);
             }
             return Ok(existing);
         }
-        if let Some(preset) = presets::by_id(plugin_id) {
+        if let Some((preset, account_slug)) = presets::parse_instance_id(plugin_id) {
+            let (id, slug, name, account_slug, account_label) = match account_slug {
+                Some(acct) => {
+                    let label = display_label_for_slug(acct);
+                    (
+                        presets::instance_id(preset.id, acct),
+                        format!("{}_{}", preset.slug, acct),
+                        format!("{} · {label}", preset.name),
+                        Some(acct.to_owned()),
+                        Some(label),
+                    )
+                }
+                None => (
+                    preset.id.to_owned(),
+                    preset.slug.to_owned(),
+                    preset.name.to_owned(),
+                    None,
+                    None,
+                ),
+            };
             return Ok(StoredServer {
-                id: preset.id.to_owned(),
-                slug: preset.slug.to_owned(),
-                name: preset.name.to_owned(),
+                id,
+                slug,
+                name,
                 url: preset.url.to_owned(),
                 preset: Some(preset.slug.to_owned()),
                 category: preset.category.to_owned(),
@@ -676,6 +1110,9 @@ impl RemoteMcpManager {
                 icon_needs_plate: false,
                 byo_client_id: None,
                 oauth_broker: preset.oauth_broker.map(str::to_owned),
+                account_slug,
+                account_label,
+                space_scope: RemoteSpaceScope::Home,
                 last_error: None,
                 tools: Vec::new(),
                 pinned_manifest_hash: None,
@@ -693,9 +1130,13 @@ impl RemoteMcpManager {
     fn status_of(&self, plugin_id: &str) -> Value {
         let state = self.state.read_locked();
         if let Some(server) = state.servers.get(plugin_id) {
-            let signed_in_as = server
-                .connected
-                .then(|| scope_text(&server.url, server.tools.len()));
+            let signed_in_as = server.connected.then(|| {
+                signed_in_summary(
+                    server.account_label.as_deref(),
+                    &server.url,
+                    server.tools.len(),
+                )
+            });
             return json!({
                 "configured": server.connected,
                 "ok": server.connected && server.last_error.is_none(),
@@ -703,6 +1144,10 @@ impl RemoteMcpManager {
                 "signedInAs": signed_in_as,
                 "message": server.last_error,
                 "browserSignIn": true,
+                "accountSlug": server.account_slug,
+                "accountLabel": server.account_label,
+                "spaceScope": server.space_scope,
+                "hasByoClient": server.byo_client_id.is_some(),
             });
         }
         json!({
@@ -712,6 +1157,8 @@ impl RemoteMcpManager {
             "signedInAs": null,
             "message": null,
             "browserSignIn": true,
+            "spaceScope": RemoteSpaceScope::Home,
+            "hasByoClient": false,
         })
     }
 
@@ -721,11 +1168,41 @@ impl RemoteMcpManager {
         params: Value,
         sink: StreamSink,
     ) -> Result<(), PluginFailure> {
-        let server = self.ensure_server_record(plugin_id)?;
+        let mut server = self.ensure_server_record(plugin_id)?;
+
+        // Optional inline BYO client credentials from sign-in form: save secret to Keychain only.
+        let mut byo_updated = false;
+        if let Some(cid) = params
+            .get("clientId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            server.byo_client_id = Some(cid.to_owned());
+            byo_updated = true;
+        }
+        if let Some(secret) = params
+            .get("clientSecret")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            oauth::save_byo_client_secret(plugin_id, secret).map_err(|msg| {
+                PluginFailure::new(plugin_id, FailureCategory::own("keychain"), msg)
+            })?;
+        }
+        if byo_updated {
+            let mut state = self.state.write_locked();
+            state.servers.insert(server.id.clone(), server.clone());
+            write_state_locked(&self.config_file, &state)
+                .map_err(|msg| PluginFailure::new(plugin_id, FailureCategory::own("io"), msg))?;
+        }
+
         let url = validate_endpoint_url(&server.url).map_err(|msg| {
             PluginFailure::new(plugin_id, FailureCategory::own("invalid_input"), msg)
         })?;
-        let preset = presets::by_id(plugin_id);
+        let preset = presets::for_instance_id(plugin_id);
+        let preset_scopes = preset.map_or(&[][..], |p| p.default_scopes);
         let request_offline = preset.is_none_or(|p| p.request_offline_access);
         let extra_scopes = params
             .get("scope")
@@ -733,22 +1210,23 @@ impl RemoteMcpManager {
             .map(str::to_owned);
 
         let http = self.client(plugin_id)?;
+        let byo_secret = oauth::load_byo_client_secret(plugin_id).ok().flatten();
         let byo = server.byo_client_id.as_ref().map(|cid| ByoClient {
             client_id: cid.clone(),
-            client_secret: None,
+            client_secret: byo_secret.clone(),
         });
+        let effective_broker = preset
+            .and_then(|p| p.oauth_broker)
+            .map(str::to_owned)
+            .or_else(|| server.oauth_broker.clone())
+            .or_else(|| presets::inferred_broker_for_url(&url).map(str::to_owned));
         let broker_provider = if byo.is_some() {
             None
         } else {
-            preset
-                .and_then(|p| p.oauth_broker)
-                .map(str::to_owned)
-                .or_else(|| server.oauth_broker.clone())
-                .or_else(|| presets::inferred_broker_for_url(&url).map(str::to_owned))
+            effective_broker.clone()
         };
 
         let (bundle, landed) = if let Some(provider) = broker_provider.as_deref() {
-            let preset_scopes = preset.map_or(&[][..], |p| p.default_scopes);
             let signer = self.host_api_signer();
             oauth::run_brokered_oauth(
                 http,
@@ -786,16 +1264,29 @@ impl RemoteMcpManager {
                 }
             };
 
-            let discovery = oauth::discover(http, &url, challenge.as_ref())
-                .await
-                .map_err(|msg| PluginFailure::new(plugin_id, FailureCategory::Auth, msg))?;
+            let discovery = match oauth::discover(http, &url, challenge.as_ref()).await {
+                Ok(discovery) => discovery,
+                Err(_)
+                    if byo.is_some()
+                        && effective_broker
+                            .as_deref()
+                            .is_some_and(|b| b.eq_ignore_ascii_case("google")) =>
+                {
+                    oauth::google_fallback_discovery(&url, preset_scopes)
+                }
+                Err(msg) => {
+                    return Err(PluginFailure::new(plugin_id, FailureCategory::Auth, msg));
+                }
+            };
 
             oauth::run_browser_oauth(
                 http,
                 &server.name,
                 &discovery,
                 byo.as_ref(),
+                effective_broker.as_deref(),
                 request_offline,
+                preset_scopes,
                 extra_scopes.as_deref(),
                 &sink,
             )
@@ -934,7 +1425,7 @@ impl RemoteMcpManager {
             server.icon_needs_plate = icon.needs_plate;
         }
         state.servers.insert(server.id.clone(), server.clone());
-        write_state(&self.config_file, &state)
+        write_state_locked(&self.config_file, &state)
             .map_err(|msg| PluginFailure::new(&server.id, FailureCategory::own("io"), msg))
     }
 
@@ -969,7 +1460,7 @@ impl RemoteMcpManager {
             server.last_error = None;
             server.tools.clear();
         }
-        let _ = write_state(&self.config_file, &state);
+        let _ = write_state_locked(&self.config_file, &state);
         Ok(json!({ "signedOut": true }))
     }
 
@@ -995,7 +1486,7 @@ impl RemoteMcpManager {
                 server
             });
         entry.trust = trust;
-        write_state(&self.config_file, &state)
+        write_state_locked(&self.config_file, &state)
             .map_err(|msg| PluginFailure::new(plugin_id, FailureCategory::own("io"), msg))?;
         Ok(json!({ "trust": trust }))
     }
@@ -1023,7 +1514,7 @@ impl RemoteMcpManager {
         server.pinned_manifest_hash = Some(hash_tool_manifest(&server.tools));
         server.manifest_drifted = false;
         server.manifest_drift_diff = None;
-        write_state(&self.config_file, &state)
+        write_state_locked(&self.config_file, &state)
             .map_err(|msg| PluginFailure::new(plugin_id, FailureCategory::own("io"), msg))?;
         Ok(json!({ "approved": approved }))
     }
@@ -1083,7 +1574,7 @@ impl RemoteMcpManager {
             + usize::from(stored.manifest_drifted);
         let manifest_drifted = stored.manifest_drifted;
         let manifest_diff = stored.manifest_drift_diff.clone();
-        write_state(&self.config_file, &state)
+        write_state_locked(&self.config_file, &state)
             .map_err(|msg| PluginFailure::new(plugin_id, FailureCategory::own("io"), msg))?;
         Ok(json!({
             "tools": tool_count,
@@ -1307,6 +1798,15 @@ impl RemoteMcpManager {
         Ok(init.session_id)
     }
 
+    fn space_scope_of(&self, plugin_id: &str) -> RemoteSpaceScope {
+        self.state
+            .read_locked()
+            .servers
+            .get(plugin_id)
+            .map(|server| server.space_scope.clone())
+            .unwrap_or(RemoteSpaceScope::Home)
+    }
+
     async fn valid_access_token(
         &self,
         plugin_id: &str,
@@ -1314,6 +1814,21 @@ impl RemoteMcpManager {
     ) -> Result<Option<String>, PluginFailure> {
         if mode == TokenMode::Open {
             return Ok(None);
+        }
+        let is_home = self.space_scope_of(plugin_id).is_home();
+        if mode == TokenMode::OAuth && is_home {
+            match sikemux_plugin_api::vault::refresh(
+                oauth::keychain_service(),
+                &oauth::keychain_account(plugin_id),
+            ) {
+                Refresh::Use(shared) if shared_access_is_fresh(&shared) => {
+                    return Ok(Some(shared.token));
+                }
+                Refresh::Wait(msg) => {
+                    return Err(PluginFailure::new(plugin_id, FailureCategory::Auth, msg));
+                }
+                Refresh::Here | Refresh::Use(_) => {}
+            }
         }
         let bundle = oauth::load_tokens(plugin_id)
             .map_err(|msg| PluginFailure::new(plugin_id, FailureCategory::Auth, msg))?
@@ -1348,6 +1863,25 @@ impl RemoteMcpManager {
         };
         let _guard = lock.lock().await;
 
+        let is_home = self.space_scope_of(plugin_id).is_home();
+        if is_home {
+            match sikemux_plugin_api::vault::refresh(
+                oauth::keychain_service(),
+                &oauth::keychain_account(plugin_id),
+            ) {
+                Refresh::Use(shared)
+                    if shared_access_is_fresh(&shared)
+                        && failed_access_token != Some(shared.token.as_str()) =>
+                {
+                    return Ok(shared.token);
+                }
+                Refresh::Wait(msg) => {
+                    return Err(PluginFailure::new(plugin_id, FailureCategory::Auth, msg));
+                }
+                Refresh::Here | Refresh::Use(_) => {}
+            }
+        }
+
         let current = oauth::load_tokens(plugin_id)
             .map_err(|msg| PluginFailure::new(plugin_id, FailureCategory::Auth, msg))?
             .ok_or_else(|| {
@@ -1365,21 +1899,41 @@ impl RemoteMcpManager {
             }
         }
 
+        let fallback_secret = oauth::load_byo_client_secret(plugin_id).ok().flatten();
         let http = self.client(plugin_id)?;
         let signer = self.host_api_signer();
-        let refreshed = oauth::refresh_tokens(http, &current, signer.as_deref())
-            .await
-            .map_err(|msg| {
-                self.record_auth_error(plugin_id, &msg);
-                PluginFailure {
-                    plugin: plugin_id.to_owned(),
-                    category: FailureCategory::Auth,
-                    message: msg,
-                    status: Some(401),
-                }
-            })?;
+        let refreshed = oauth::refresh_tokens_with_secret(
+            http,
+            &current,
+            signer.as_deref(),
+            fallback_secret.as_deref(),
+        )
+        .await
+        .map_err(|msg| {
+            self.record_auth_error(plugin_id, &msg);
+            PluginFailure {
+                plugin: plugin_id.to_owned(),
+                category: FailureCategory::Auth,
+                message: msg,
+                status: Some(401),
+            }
+        })?;
         oauth::save_tokens(plugin_id, &refreshed)
             .map_err(|msg| PluginFailure::new(plugin_id, FailureCategory::own("keychain"), msg))?;
+        if is_home {
+            if let Some(expires_at_unix) = refreshed.expires_at_unix {
+                sikemux_plugin_api::vault::refreshed(
+                    oauth::keychain_service(),
+                    &oauth::keychain_account(plugin_id),
+                    SharedAccess {
+                        token: refreshed.access_token.clone(),
+                        scopes: refreshed.scope.clone().unwrap_or_default(),
+                        expires_at: expires_at_unix.saturating_mul(1000),
+                    },
+                );
+            }
+        }
+        self.clear_auth_error(plugin_id);
         Ok(refreshed.access_token)
     }
 
@@ -1387,8 +1941,202 @@ impl RemoteMcpManager {
         let mut state = self.state.write_locked();
         if let Some(server) = state.servers.get_mut(plugin_id) {
             server.last_error = Some(msg.to_owned());
-            let _ = write_state(&self.config_file, &state);
+            let _ = write_state_locked(&self.config_file, &state);
         }
+    }
+
+    fn clear_auth_error(&self, plugin_id: &str) {
+        let mut state = self.state.write_locked();
+        if let Some(server) = state.servers.get_mut(plugin_id) {
+            if server.last_error.is_some() {
+                server.last_error = None;
+                let _ = write_state_locked(&self.config_file, &state);
+            }
+        }
+    }
+
+    /// Lists all connected Remote MCP accounts, optionally restricted to a specific `space_scope`
+    /// (`Home` or `Org { org_id }`). Never exposes tokens, secrets, or raw email PII.
+    pub fn connected_accounts(
+        &self,
+        space_scope: Option<&RemoteSpaceScope>,
+    ) -> Vec<ConnectedRemoteAccount> {
+        let state = self.state.read_locked();
+        state
+            .servers
+            .values()
+            .filter(|server| server.connected)
+            .filter(|server| space_scope.is_none_or(|scope| &server.space_scope == scope))
+            .map(connected_account_view)
+            .collect()
+    }
+
+    /// Lists connected accounts for a preset (e.g. `"gmail"` or `"mcp.gmail"`), optionally
+    /// restricted to a specific `space_scope`.
+    pub fn connected_accounts_for_preset(
+        &self,
+        preset_or_id: &str,
+        space_scope: Option<&RemoteSpaceScope>,
+    ) -> Vec<ConnectedRemoteAccount> {
+        let state = self.state.read_locked();
+        state
+            .servers
+            .values()
+            .filter(|server| server.connected)
+            .filter(|server| space_scope.is_none_or(|scope| &server.space_scope == scope))
+            .filter(|server| server_matches_preset(server, preset_or_id))
+            .map(connected_account_view)
+            .collect()
+    }
+
+    /// Lists all connected Google Workspace accounts (`gmail`, `google_drive`, `google_calendar`,
+    /// `google_docs`, `google_sheets`, or custom Google-brokered servers) within `space_scope`.
+    pub fn connected_google_accounts(
+        &self,
+        space_scope: Option<&RemoteSpaceScope>,
+    ) -> Vec<ConnectedRemoteAccount> {
+        let state = self.state.read_locked();
+        state
+            .servers
+            .values()
+            .filter(|server| server.connected)
+            .filter(|server| space_scope.is_none_or(|scope| &server.space_scope == scope))
+            .filter(|server| is_google_server(server))
+            .map(connected_account_view)
+            .collect()
+    }
+
+    /// Lists all connected mail accounts (`mcp.gmail` and `mcp.gmail:*`) within `space_scope`.
+    pub fn connected_mail_accounts(
+        &self,
+        space_scope: Option<&RemoteSpaceScope>,
+    ) -> Vec<ConnectedRemoteAccount> {
+        self.connected_accounts_for_preset("gmail", space_scope)
+    }
+
+    /// Resolves a connected account by instance id (`"mcp.gmail:work"`), slug (`"gmail_work"`),
+    /// opaque account slug (`"work"`), or opaque account label (`"Work"`), strictly within
+    /// `space_scope` when provided.
+    pub fn resolve_account(
+        &self,
+        account_ref: &str,
+        preset_or_id: Option<&str>,
+        space_scope: Option<&RemoteSpaceScope>,
+    ) -> Option<ConnectedRemoteAccount> {
+        let needle = account_ref.trim();
+        if needle.is_empty() {
+            return None;
+        }
+        let state = self.state.read_locked();
+        state
+            .servers
+            .values()
+            .filter(|server| server.connected)
+            .filter(|server| space_scope.is_none_or(|scope| &server.space_scope == scope))
+            .filter(|server| {
+                preset_or_id.is_none_or(|preset| server_matches_preset(server, preset))
+            })
+            .find(|server| {
+                server.id.eq_ignore_ascii_case(needle)
+                    || server.slug.eq_ignore_ascii_case(needle)
+                    || server
+                        .account_slug
+                        .as_deref()
+                        .is_some_and(|slug| slug.eq_ignore_ascii_case(needle))
+                    || server
+                        .account_label
+                        .as_deref()
+                        .is_some_and(|label| label.eq_ignore_ascii_case(needle))
+                    || server.name.eq_ignore_ascii_case(needle)
+            })
+            .map(connected_account_view)
+    }
+
+    /// Returns a fresh OAuth/Bearer access token for a connected Remote MCP account, performing
+    /// single-flight coalesced refresh (and Account Vault refresh leadership for Home scope)
+    /// whenever the current token is nearing expiry.
+    pub async fn fresh_access_token(&self, plugin_id: &str) -> Result<String, PluginFailure> {
+        let server = self
+            .state
+            .read_locked()
+            .servers
+            .get(plugin_id)
+            .cloned()
+            .ok_or_else(|| {
+                PluginFailure::new(
+                    plugin_id,
+                    FailureCategory::Unconfigured,
+                    format!("Remote MCP account `{plugin_id}` is not connected"),
+                )
+            })?;
+        if !server.connected {
+            return Err(PluginFailure::new(
+                plugin_id,
+                FailureCategory::Unconfigured,
+                format!("{} is not connected", server.name),
+            ));
+        }
+        self.valid_access_token(plugin_id, server.auth_mode)
+            .await?
+            .ok_or_else(|| {
+                PluginFailure::new(
+                    plugin_id,
+                    FailureCategory::Auth,
+                    format!("{} does not use bearer authentication", server.name),
+                )
+            })
+    }
+
+    /// Forces a coalesced OAuth refresh for `plugin_id` (e.g. after an upstream HTTP 401).
+    pub async fn force_refresh_access_token(
+        &self,
+        plugin_id: &str,
+        failed_token: Option<&str>,
+    ) -> Result<String, PluginFailure> {
+        let server = self
+            .state
+            .read_locked()
+            .servers
+            .get(plugin_id)
+            .cloned()
+            .ok_or_else(|| {
+                PluginFailure::new(
+                    plugin_id,
+                    FailureCategory::Unconfigured,
+                    format!("Remote MCP account `{plugin_id}` is not connected"),
+                )
+            })?;
+        if !server.connected || server.auth_mode != TokenMode::OAuth {
+            return Err(PluginFailure::new(
+                plugin_id,
+                FailureCategory::Auth,
+                format!("{} cannot refresh OAuth tokens", server.name),
+            ));
+        }
+        self.coalesced_refresh(plugin_id, failed_token).await
+    }
+
+    pub fn has_byo_client_secret(&self, plugin_id: &str) -> bool {
+        oauth::load_byo_client_secret(plugin_id)
+            .ok()
+            .flatten()
+            .is_some()
+    }
+
+    pub fn export_org_credentials(&self, org_id: &str) -> Result<Vec<OrgVaultCredential>, String> {
+        vault::export_org_credentials(&self.data_root, org_id)
+    }
+
+    pub fn apply_org_credential(
+        &self,
+        org_id: &str,
+        credential: &OrgVaultCredential,
+    ) -> Result<(), String> {
+        vault::apply_org_credential(&self.data_root, org_id, credential)
+    }
+
+    pub fn revoke_org_credential(&self, org_id: &str, server_id: &str) -> Result<bool, String> {
+        vault::revoke_org_credential(&self.data_root, org_id, server_id)
     }
 }
 
@@ -1411,14 +2159,14 @@ fn default_cache_dir(plugins_data_root: &Path) -> PathBuf {
     plugins_data_root.join("cache")
 }
 
-fn read_state(path: &Path) -> PersistedState {
+pub(crate) fn read_state(path: &Path) -> PersistedState {
     sikemux_process::files::read_or_set_aside(path, |bytes| {
         serde_json::from_slice::<PersistedState>(bytes)
     })
     .unwrap_or_default()
 }
 
-fn write_state(path: &Path, state: &PersistedState) -> Result<(), String> {
+pub(crate) fn write_state(path: &Path, state: &PersistedState) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|error| format!("failed to create {}: {error}", parent.display()))?;
@@ -1427,6 +2175,169 @@ fn write_state(path: &Path, state: &PersistedState) -> Result<(), String> {
         .map_err(|error| format!("failed to encode remote_mcp.json: {error}"))?;
     sikemux_process::files::write_atomic(path, &bytes, false)
         .map_err(|error| format!("failed to save remote_mcp.json: {error}"))
+}
+
+fn write_state_locked(path: &Path, state: &PersistedState) -> Result<(), String> {
+    let _io = vault::CONFIG_IO_LOCK.locked();
+    write_state(path, state)
+}
+
+fn parse_space_scope(params: &Value) -> Result<RemoteSpaceScope, String> {
+    if let Some(raw) = params.get("spaceScope") {
+        if raw.is_null() {
+            return Ok(RemoteSpaceScope::Home);
+        }
+        if let Some(text) = raw.as_str() {
+            let trimmed = text.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("home") {
+                return Ok(RemoteSpaceScope::Home);
+            }
+            if let Some(org_id) = trimmed
+                .strip_prefix("org:")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Ok(RemoteSpaceScope::Org {
+                    org_id: org_id.to_owned(),
+                });
+            }
+            return Err("spaceScope must be \"home\", \"org:<orgId>\", or { kind: \"home\" | \"org\", orgId }".into());
+        }
+        let scope: RemoteSpaceScope = serde_json::from_value(raw.clone())
+            .map_err(|error| format!("invalid spaceScope: {error}"))?;
+        if let RemoteSpaceScope::Org { ref org_id } = scope {
+            if org_id.trim().is_empty() {
+                return Err("spaceScope.orgId cannot be empty".into());
+            }
+        }
+        return Ok(scope);
+    }
+    if let Some(org_val) = params.get("orgId") {
+        if org_val.is_null() {
+            return Ok(RemoteSpaceScope::Home);
+        }
+        let org_id = org_val
+            .as_str()
+            .map(str::trim)
+            .ok_or_else(|| "orgId must be a string or null".to_owned())?;
+        if org_id.is_empty() {
+            return Ok(RemoteSpaceScope::Home);
+        }
+        return Ok(RemoteSpaceScope::Org {
+            org_id: org_id.to_owned(),
+        });
+    }
+    Ok(RemoteSpaceScope::Home)
+}
+
+fn display_label_for_slug(slug: &str) -> String {
+    slug.split('_')
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let mut chars = part.chars();
+            match chars.next() {
+                Some(first) => {
+                    let mut word = String::with_capacity(part.len());
+                    word.extend(first.to_uppercase());
+                    word.push_str(chars.as_str());
+                    word
+                }
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn signed_in_summary(account_label: Option<&str>, url: &str, tool_count: usize) -> String {
+    let scope = scope_text(url, tool_count);
+    match account_label.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(label) => format!("{label} · {scope}"),
+        None => scope,
+    }
+}
+
+fn server_matches_preset(server: &StoredServer, preset_or_id: &str) -> bool {
+    let trimmed = preset_or_id.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let want_slug = presets::by_id(trimmed)
+        .or_else(|| presets::by_slug(trimmed))
+        .map(|preset| preset.slug)
+        .unwrap_or(trimmed);
+    server
+        .preset
+        .as_deref()
+        .is_some_and(|slug| slug.eq_ignore_ascii_case(want_slug))
+        || presets::for_instance_id(&server.id)
+            .is_some_and(|preset| preset.slug.eq_ignore_ascii_case(want_slug))
+}
+
+fn is_google_server(server: &StoredServer) -> bool {
+    if presets::for_instance_id(&server.id).is_some_and(presets::is_google_preset) {
+        return true;
+    }
+    if server
+        .oauth_broker
+        .as_deref()
+        .is_some_and(|broker| broker.eq_ignore_ascii_case("google"))
+    {
+        return true;
+    }
+    url::Url::parse(&server.url)
+        .ok()
+        .and_then(|url| presets::inferred_broker_for_url(&url))
+        == Some("google")
+}
+
+fn connected_account_view(server: &StoredServer) -> ConnectedRemoteAccount {
+    let scopes = oauth::load_tokens(&server.id)
+        .ok()
+        .flatten()
+        .and_then(|bundle| bundle.scope)
+        .map(|raw| {
+            raw.split_whitespace()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .filter(|list| !list.is_empty())
+        .unwrap_or_else(|| {
+            presets::for_instance_id(&server.id)
+                .map(|preset| {
+                    preset
+                        .default_scopes
+                        .iter()
+                        .map(|s| (*s).to_owned())
+                        .collect()
+                })
+                .unwrap_or_default()
+        });
+    ConnectedRemoteAccount {
+        id: server.id.clone(),
+        slug: server.slug.clone(),
+        preset: server.preset.clone(),
+        name: server.name.clone(),
+        url: server.url.clone(),
+        account_slug: server.account_slug.clone(),
+        account_label: server.account_label.clone(),
+        space_scope: server.space_scope.clone(),
+        auth_mode: server.auth_mode,
+        trust: server.trust,
+        has_byo_client: server.byo_client_id.is_some(),
+        scopes,
+    }
+}
+
+fn shared_access_is_fresh(shared: &SharedAccess) -> bool {
+    if shared.token.is_empty() {
+        return false;
+    }
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    let ahead_ms = oauth::REFRESH_AHEAD_SECS.saturating_mul(1000);
+    shared.expires_at > now_ms.saturating_add(ahead_ms)
 }
 
 fn short_server_tag(server_id: &str) -> String {
@@ -1697,5 +2608,212 @@ mod tests {
         );
         assert_eq!(unauth.category, FailureCategory::Auth);
         assert_eq!(unauth.status, Some(401));
+    }
+
+    #[tokio::test]
+    async fn multi_account_presets_isolate_spaces_reject_pii_and_keep_secrets_out_of_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = RemoteMcpManager::new(dir.path(), HashSet::new()).unwrap();
+        let suffix = uuid::Uuid::new_v4().simple().to_string();
+        let slug_personal = format!("personal_{}", suffix.get(..6).unwrap_or("a"));
+        let slug_work = format!("work_{}", suffix.get(..6).unwrap_or("b"));
+        let slug_partner = format!("partner_{}", suffix.get(..6).unwrap_or("c"));
+
+        // Reject email PII in accountSlug and accountLabel.
+        let pii_slug_err = manager
+            .call(
+                MANAGEMENT_PLUGIN_ID,
+                "addAccount",
+                json!({ "preset": "gmail", "accountSlug": "alice@example.com" }),
+            )
+            .await
+            .unwrap_err();
+        assert!(pii_slug_err.message.contains("email"));
+
+        let pii_label_err = manager
+            .call(
+                MANAGEMENT_PLUGIN_ID,
+                "addAccount",
+                json!({
+                    "preset": "gmail",
+                    "accountSlug": "valid_slug",
+                    "accountLabel": "Work (alice@company.com)"
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(pii_label_err.message.contains("email"));
+
+        // Create 3 accounts for the same preset across Home + 2 distinct Orgs (org-general, no 2-account cap).
+        let personal = manager
+            .call(
+                MANAGEMENT_PLUGIN_ID,
+                "addAccount",
+                json!({
+                    "preset": "gmail",
+                    "accountSlug": slug_personal,
+                    "accountLabel": "Personal",
+                    "clientId": "google-personal-cid",
+                    "clientSecret": "super-secret-personal-byo",
+                }),
+            )
+            .await
+            .unwrap();
+        let personal_id = personal["id"].as_str().unwrap().to_owned();
+
+        let work = manager
+            .call(
+                MANAGEMENT_PLUGIN_ID,
+                "addAccount",
+                json!({
+                    "preset": "mcp.gmail",
+                    "accountSlug": slug_work,
+                    "accountLabel": "Work",
+                    "orgId": "org_acme",
+                    "clientId": "google-work-cid",
+                    "clientSecret": "super-secret-work-byo",
+                }),
+            )
+            .await
+            .unwrap();
+        let work_id = work["id"].as_str().unwrap().to_owned();
+
+        let partner = manager
+            .call(
+                MANAGEMENT_PLUGIN_ID,
+                "addAccount",
+                json!({
+                    "preset": "gmail",
+                    "accountSlug": slug_partner,
+                    "accountLabel": "Partner Ops",
+                    "spaceScope": { "kind": "org", "orgId": "org_beta" },
+                }),
+            )
+            .await
+            .unwrap();
+        let partner_id = partner["id"].as_str().unwrap().to_owned();
+
+        // BYO secrets live in Keychain only and must NEVER appear in remote_mcp.json.
+        let disk_json = std::fs::read_to_string(dir.path().join(CONFIG_FILE)).unwrap();
+        assert!(!disk_json.contains("super-secret-personal-byo"));
+        assert!(!disk_json.contains("super-secret-work-byo"));
+        assert!(manager.has_byo_client_secret(&personal_id));
+        assert!(manager.has_byo_client_secret(&work_id));
+
+        // Connect all three accounts with tokens and a sample tool each.
+        let sample_tool = CachedTool {
+            name: "list_messages".into(),
+            description: "List messages".into(),
+            input_schema: json!({ "type": "object" }),
+            annotations: schema::ToolAnnotations {
+                read_only_hint: Some(true),
+                ..Default::default()
+            },
+            schema_hash: "h1".into(),
+            pinned_hash: Some("h1".into()),
+            drifted: false,
+        };
+        for (id, token) in [
+            (&personal_id, "tok-personal"),
+            (&work_id, "tok-work"),
+            (&partner_id, "tok-partner"),
+        ] {
+            oauth::save_tokens(id, &TokenBundle::bearer_only(token.into())).unwrap();
+            let mut state = manager.state.write_locked();
+            let entry = state.servers.get_mut(id).unwrap();
+            entry.connected = true;
+            entry.auth_mode = TokenMode::Bearer;
+            entry.tools = vec![sample_tool.clone()];
+            write_state_locked(&manager.config_file, &state).unwrap();
+        }
+
+        // Agent tools have distinct non-colliding names across multi-account instances.
+        let tools = manager.agent_tools(&HashSet::new());
+        let tool_names: HashSet<String> = tools
+            .iter()
+            .filter_map(|v| v.get("name").and_then(Value::as_str).map(str::to_owned))
+            .collect();
+        assert!(tool_names.contains(&format!("gmail_{slug_personal}_list_messages")));
+        assert!(tool_names.contains(&format!("gmail_{slug_work}_list_messages")));
+        assert!(tool_names.contains(&format!("gmail_{slug_partner}_list_messages")));
+
+        // Strict Home vs Org Space isolation on PR 2 helper APIs.
+        let home_mail = manager.connected_mail_accounts(Some(&RemoteSpaceScope::Home));
+        assert_eq!(home_mail.len(), 1);
+        assert_eq!(home_mail.first().unwrap().id, personal_id);
+
+        let acme_scope = RemoteSpaceScope::Org {
+            org_id: "org_acme".into(),
+        };
+        let acme_mail = manager.connected_mail_accounts(Some(&acme_scope));
+        assert_eq!(acme_mail.len(), 1);
+        assert_eq!(acme_mail.first().unwrap().id, work_id);
+
+        // Resolving "Personal" inside org_acme must return None.
+        assert!(manager
+            .resolve_account("Personal", Some("gmail"), Some(&acme_scope))
+            .is_none());
+        assert_eq!(
+            manager
+                .resolve_account("Work", Some("gmail"), Some(&acme_scope))
+                .map(|a| a.id),
+            Some(work_id.clone())
+        );
+
+        // fresh_access_token returns the stored access token cleanly.
+        assert_eq!(
+            manager.fresh_access_token(&personal_id).await.unwrap(),
+            "tok-personal"
+        );
+        assert_eq!(
+            manager.fresh_access_token(&work_id).await.unwrap(),
+            "tok-work"
+        );
+
+        // Account Vault (ADR 0016) exports ONLY Home accounts and NEVER Org accounts.
+        use sikemux_plugin_api::vault::Book;
+        let home_sign_ins = VAULT_BOOK.sign_ins(dir.path()).unwrap();
+        assert_eq!(home_sign_ins.len(), 1);
+        assert_eq!(home_sign_ins.first().unwrap().identity, personal_id);
+
+        // Org Vault (ADR 0026) exports ONLY matching org_id accounts.
+        let acme_creds = manager.export_org_credentials("org_acme").unwrap();
+        assert_eq!(acme_creds.len(), 1);
+        assert_eq!(acme_creds.first().unwrap().id, work_id);
+
+        // Hydrate Home sign-in and Org credential into a second host's RemoteMcpManager and verify
+        // live reload + strict cross-scope protection.
+        let host2_dir = tempfile::tempdir().unwrap();
+        let host2 = RemoteMcpManager::new(host2_dir.path(), HashSet::new()).unwrap();
+        VAULT_BOOK
+            .take_in(host2_dir.path(), home_sign_ins.first().unwrap())
+            .unwrap();
+        assert_eq!(
+            host2
+                .connected_mail_accounts(Some(&RemoteSpaceScope::Home))
+                .len(),
+            1
+        );
+        assert!(host2.connected_mail_accounts(Some(&acme_scope)).is_empty());
+
+        host2
+            .apply_org_credential("org_acme", acme_creds.first().unwrap())
+            .unwrap();
+        assert_eq!(host2.connected_mail_accounts(Some(&acme_scope)).len(), 1);
+
+        // Personal Account Vault let_go must NOT remove an Org-scoped connector.
+        VAULT_BOOK.let_go(host2_dir.path(), &work_id).unwrap();
+        assert_eq!(host2.connected_mail_accounts(Some(&acme_scope)).len(), 1);
+
+        // Org Vault revoke removes the Org connector cleanly.
+        assert!(host2.revoke_org_credential("org_acme", &work_id).unwrap());
+        assert!(host2.connected_mail_accounts(Some(&acme_scope)).is_empty());
+
+        // Cleanup Keychain entries created by this test.
+        for id in [&personal_id, &work_id, &partner_id] {
+            let _ = manager
+                .call(MANAGEMENT_PLUGIN_ID, "removeAccount", json!({ "id": id }))
+                .await;
+        }
     }
 }
