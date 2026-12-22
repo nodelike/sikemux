@@ -242,6 +242,11 @@ async fn launch_terminal(
     if by_hand(&agent.provider) && !first {
         return Err(TERMINAL_FIRST_ONLY.into());
     }
+    if let Some(reason) =
+        super::yolo_policy::check_cli_provider(core, &agent.cwd, &agent.provider).denied_reason()
+    {
+        return Err(CoreError::from(reason));
+    }
     let (permission_mode, _) =
         super::yolo_policy::enforce_launch(core, &agent.cwd, agent.permission_mode);
     let run = TerminalRun {
@@ -443,6 +448,12 @@ pub(crate) async fn start(
     by: Option<&Arc<ClientConn>>,
     mut chosen: Launch,
 ) -> CoreResult<Arc<chat::Chat>> {
+    let provider_kind = LauncherId::parse(&chosen.launcher).kind;
+    if let Some(reason) =
+        super::yolo_policy::check_cli_provider(core, &chosen.cwd, provider_kind).denied_reason()
+    {
+        return Err(CoreError::from(reason));
+    }
     let notice = place(core, &mut chosen).await;
     let off_org = super::org_routes::refused(
         core,
@@ -487,11 +498,11 @@ pub(crate) async fn start(
     let notice = yolo_denied
         .as_deref()
         .map(|reason| {
-            sikemux_fold::update::notice(
-                "warning",
-                reason,
-                Some("Running in standard approval mode."),
-            )
+            let subtitle = match clamped_mode {
+                PermissionMode::Auto => "Running in Auto approval mode.",
+                _ => "Running in standard approval mode.",
+            };
+            sikemux_fold::update::notice("warning", reason, Some(subtitle))
         })
         .or(notice);
     launch.effort = chosen.effort;
@@ -923,6 +934,10 @@ pub(crate) async fn start_new(
     let (cwd, worktree) = resumed.as_ref().map_or((project, None), |resumed| {
         (resumed.cwd.clone(), resumed.worktree.clone())
     });
+    if let Some(reason) = super::yolo_policy::check_cli_provider(core, &cwd, &kind).denied_reason()
+    {
+        return Err(CoreError::from(reason));
+    }
     let terminal = (core.workspaces().terminal_launcher(&choice.launcher)).or_else(|| {
         (choice.terminal)
             .then(|| core.workspaces().launcher(&choice.launcher).ok())

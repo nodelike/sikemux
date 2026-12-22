@@ -27,6 +27,10 @@ pub struct StoredServerConfig {
     pub provider_kind: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_public_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_key_id: Option<String>,
 }
 
 fn path_in(dir: &Path) -> PathBuf {
@@ -94,6 +98,10 @@ pub async fn record_discovery(core: &Core, config: &AuthConfig) {
     stored.provider = Some(config.provider_name().to_owned());
     stored.provider_kind = config.oidc_provider_kind().map(str::to_owned);
     stored.provider_label = config.provider_label().map(str::to_owned);
+    if let Some(key) = config.policy_public_key() {
+        stored.policy_public_key = Some(key.to_owned());
+        stored.policy_key_id = config.policy_key_id().map(str::to_owned);
+    }
     if let Err(error) = save(&dir, &stored).await {
         eprintln!("sikemux core: could not save discovered auth config: {error}");
     }
@@ -183,6 +191,8 @@ pub async fn set(core: &Core, params: AccountServerSetParams) -> CoreResult<Acco
         stored.provider = None;
         stored.provider_kind = None;
         stored.provider_label = None;
+        stored.policy_public_key = None;
+        stored.policy_key_id = None;
         crate::accounts::set_runtime_app_base(None);
         core.account().clear_pending_approval();
     }
@@ -194,6 +204,10 @@ pub async fn set(core: &Core, params: AccountServerSetParams) -> CoreResult<Acco
         stored.provider = Some(config.provider_name().to_owned());
         stored.provider_kind = config.oidc_provider_kind().map(str::to_owned);
         stored.provider_label = config.provider_label().map(str::to_owned);
+        if let Some(key) = config.policy_public_key() {
+            stored.policy_public_key = Some(key.to_owned());
+            stored.policy_key_id = config.policy_key_id().map(str::to_owned);
+        }
     }
 
     if let Some(dir) = super::folder(core) {

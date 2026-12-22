@@ -234,6 +234,11 @@ pub(crate) fn for_tool(core: &Core, project: &Path, filter: &str) -> Result<Valu
         }
         return Ok(answer);
     }
+    if let Some(reason) =
+        super::yolo_policy::check_cli_provider(core, project, &wanted).denied_reason()
+    {
+        return Err(reason.to_owned());
+    }
     let mut available: Vec<&str> = catalog
         .agents
         .iter()
@@ -278,6 +283,9 @@ fn collect(core: &Core, project: &Path, now: u64, order_by_recency: bool) -> Cat
     let mut grouped: Vec<(String, Vec<Launcher>)> = Vec::new();
     for launcher in core.workspaces().chat_launchers() {
         if !is_signed_in(&launcher) {
+            continue;
+        }
+        if !super::yolo_policy::allows_cli_provider(core, project, &launcher.agent.provider) {
             continue;
         }
         let kind = launcher.agent.provider.clone();

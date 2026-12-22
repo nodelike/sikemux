@@ -168,7 +168,21 @@ pub(crate) async fn spawn_on(
                         .and_then(|status| {
                             plan.candidates.iter().find(|candidate| {
                                 candidate.provider.is_none()
+                                    && crate::server::yolo_policy::allows_cli_provider(
+                                        &core,
+                                        &cwd,
+                                        &candidate.cli,
+                                    )
                                     && status.cli_room(&candidate.cli).is_some_and(|room| room > 0)
+                            })
+                        })
+                        .or_else(|| {
+                            plan.candidates.iter().find(|candidate| {
+                                crate::server::yolo_policy::allows_cli_provider(
+                                    &core,
+                                    &cwd,
+                                    &candidate.cli,
+                                )
                             })
                         })
                         .or_else(|| plan.candidates.first())
@@ -186,6 +200,12 @@ pub(crate) async fn spawn_on(
                     (provider, explicit_model, explicit_effort, None)
                 }
             };
+            if let Some(reason) =
+                crate::server::yolo_policy::check_cli_provider(&core, &cwd, &provider)
+                    .denied_reason()
+            {
+                return Err(reason.to_owned().into());
+            }
             if core
                 .hosts()
                 .machines
