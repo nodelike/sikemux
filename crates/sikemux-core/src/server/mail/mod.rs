@@ -32,7 +32,10 @@ use sikemux_repo::server::repo_state::RepoParts;
 
 pub use auth::{MailAccount, MailAccountSummary, MailBackend, MailSpaceScope, MailTokenProvider};
 
-use auth::{account_summary, load_accounts, resolve_account, resolve_auth, ResolvedAuth};
+use auth::{
+    account_summary, force_refresh_gmail_token, is_gmail_unauthorized, load_accounts,
+    resolve_account, resolve_auth, ResolvedAuth,
+};
 use imap::ImapAuth;
 use mime::{build_rfc5322_message, extract_email_address, parse_raw_message, OutboundMessage};
 use sanitize::{wrap_untrusted_mail, EnvelopeMeta};
@@ -82,8 +85,8 @@ impl Mail {
         })
     }
 
-    pub(crate) fn list_accounts_internal(&self, _core: &Core) -> Vec<MailAccount> {
-        load_accounts(self.data_dir.as_deref())
+    pub(crate) fn list_accounts_internal(&self, core: &Core) -> Vec<MailAccount> {
+        load_accounts(core, self.data_dir.as_deref())
     }
 }
 
@@ -166,12 +169,25 @@ async fn tool_search(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value
         .and_then(Value::as_u64)
         .unwrap_or(20)
         .clamp(1, 50) as usize;
-    let auth = resolve_auth(core, &account)?;
+    let auth = resolve_auth(core, &account).await?;
 
     let items: Vec<Value> = match (&account.backend, auth) {
         (MailBackend::Gmail { .. }, ResolvedAuth::GmailBearer { access_token }) => {
-            let msgs =
-                gmail::search_messages(core.mail().http(), &access_token, query, limit).await?;
+            let msgs = match gmail::search_messages(core.mail().http(), &access_token, query, limit)
+                .await
+            {
+                Ok(msgs) => msgs,
+                Err(err) if is_gmail_unauthorized(&err) => {
+                    if let Some(refreshed) =
+                        force_refresh_gmail_token(core, &account, &access_token).await
+                    {
+                        gmail::search_messages(core.mail().http(), &refreshed, query, limit).await?
+                    } else {
+                        return Err(err);
+                    }
+                }
+                Err(err) => return Err(err),
+            };
             msgs.into_iter()
                 .map(|m| {
                     json!({
@@ -245,11 +261,24 @@ async fn tool_search(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value
 async fn tool_message(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, String> {
     let account = resolve_account(core, str_param(&request.params, "account"))?;
     let id = required_str_param(&request.params, "id")?;
-    let auth = resolve_auth(core, &account)?;
+    let auth = resolve_auth(core, &account).await?;
 
     let response = match (&account.backend, auth) {
         (MailBackend::Gmail { .. }, ResolvedAuth::GmailBearer { access_token }) => {
-            let msg = gmail::get_message(core.mail().http(), &access_token, id, "full").await?;
+            let msg = match gmail::get_message(core.mail().http(), &access_token, id, "full").await
+            {
+                Ok(msg) => msg,
+                Err(err) if is_gmail_unauthorized(&err) => {
+                    if let Some(refreshed) =
+                        force_refresh_gmail_token(core, &account, &access_token).await
+                    {
+                        gmail::get_message(core.mail().http(), &refreshed, id, "full").await?
+                    } else {
+                        return Err(err);
+                    }
+                }
+                Err(err) => return Err(err),
+            };
             let envelope = wrap_untrusted_mail(
                 &EnvelopeMeta {
                     account: &account.alias,
@@ -322,11 +351,23 @@ async fn tool_message(core: &Arc<Core>, request: &HarnessRequest) -> Result<Valu
 async fn tool_thread(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, String> {
     let account = resolve_account(core, str_param(&request.params, "account"))?;
     let thread_id = required_str_param(&request.params, "threadId")?;
-    let auth = resolve_auth(core, &account)?;
+    let auth = resolve_auth(core, &account).await?;
 
     let messages: Vec<Value> = match (&account.backend, auth) {
         (MailBackend::Gmail { .. }, ResolvedAuth::GmailBearer { access_token }) => {
-            let msgs = gmail::get_thread(core.mail().http(), &access_token, thread_id).await?;
+            let msgs = match gmail::get_thread(core.mail().http(), &access_token, thread_id).await {
+                Ok(msgs) => msgs,
+                Err(err) if is_gmail_unauthorized(&err) => {
+                    if let Some(refreshed) =
+                        force_refresh_gmail_token(core, &account, &access_token).await
+                    {
+                        gmail::get_thread(core.mail().http(), &refreshed, thread_id).await?
+                    } else {
+                        return Err(err);
+                    }
+                }
+                Err(err) => return Err(err),
+            };
             msgs.into_iter()
                 .map(|msg| {
                     let envelope = wrap_untrusted_mail(
@@ -423,7 +464,7 @@ async fn tool_draft(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value,
     let thread_id = str_param(&request.params, "threadId");
     let in_reply_to = str_param(&request.params, "inReplyTo");
     let references = str_param(&request.params, "references");
-    let auth = resolve_auth(core, &account)?;
+    let auth = resolve_auth(core, &account).await?;
 
     match (&account.backend, auth) {
         (MailBackend::Gmail { .. }, ResolvedAuth::GmailBearer { access_token }) => {
@@ -436,14 +477,34 @@ async fn tool_draft(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value,
                 in_reply_to,
                 references,
             };
-            let result = gmail::create_or_update_draft(
+            let result = match gmail::create_or_update_draft(
                 core.mail().http(),
                 &access_token,
                 draft_id,
                 thread_id,
                 &outbound,
             )
-            .await?;
+            .await
+            {
+                Ok(result) => result,
+                Err(err) if is_gmail_unauthorized(&err) => {
+                    if let Some(refreshed) =
+                        force_refresh_gmail_token(core, &account, &access_token).await
+                    {
+                        gmail::create_or_update_draft(
+                            core.mail().http(),
+                            &refreshed,
+                            draft_id,
+                            thread_id,
+                            &outbound,
+                        )
+                        .await?
+                    } else {
+                        return Err(err);
+                    }
+                }
+                Err(err) => return Err(err),
+            };
             Ok(json!({
                 "account": account.alias,
                 "draft": result,
@@ -497,12 +558,27 @@ async fn tool_label(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value,
     if add.is_empty() && remove.is_empty() {
         return Err("mail_label needs at least one label/flag in `add` or `remove`".to_owned());
     }
-    let auth = resolve_auth(core, &account)?;
+    let auth = resolve_auth(core, &account).await?;
 
     match (&account.backend, auth) {
         (MailBackend::Gmail { .. }, ResolvedAuth::GmailBearer { access_token }) => {
             let result =
-                gmail::modify_labels(core.mail().http(), &access_token, id, &add, &remove).await?;
+                match gmail::modify_labels(core.mail().http(), &access_token, id, &add, &remove)
+                    .await
+                {
+                    Ok(result) => result,
+                    Err(err) if is_gmail_unauthorized(&err) => {
+                        if let Some(refreshed) =
+                            force_refresh_gmail_token(core, &account, &access_token).await
+                        {
+                            gmail::modify_labels(core.mail().http(), &refreshed, id, &add, &remove)
+                                .await?
+                        } else {
+                            return Err(err);
+                        }
+                    }
+                    Err(err) => return Err(err),
+                };
             Ok(json!({
                 "account": account.alias,
                 "result": result,
@@ -658,7 +734,7 @@ pub(crate) async fn execute_approved_send(
     arguments: &Value,
 ) -> Result<Value, String> {
     let account = resolve_account(core, str_param(arguments, "account"))?;
-    let auth = resolve_auth(core, &account)?;
+    let auth = resolve_auth(core, &account).await?;
     let draft_id = str_param(arguments, "draftId");
     let thread_id = str_param(arguments, "threadId");
     let to = string_list_param(arguments, "to")?;
@@ -679,7 +755,7 @@ pub(crate) async fn execute_approved_send(
                 in_reply_to,
                 references,
             });
-            gmail::send_message(
+            match gmail::send_message(
                 core.mail().http(),
                 &access_token,
                 draft_id,
@@ -687,6 +763,26 @@ pub(crate) async fn execute_approved_send(
                 outbound.as_ref(),
             )
             .await
+            {
+                Ok(res) => Ok(res),
+                Err(err) if is_gmail_unauthorized(&err) => {
+                    if let Some(refreshed) =
+                        force_refresh_gmail_token(core, &account, &access_token).await
+                    {
+                        gmail::send_message(
+                            core.mail().http(),
+                            &refreshed,
+                            draft_id,
+                            thread_id,
+                            outbound.as_ref(),
+                        )
+                        .await
+                    } else {
+                        Err(err)
+                    }
+                }
+                Err(err) => Err(err),
+            }
         }
         (
             MailBackend::ImapSmtp {

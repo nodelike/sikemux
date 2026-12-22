@@ -430,3 +430,69 @@ fn untrusted_envelope_helper_marks_taint_for_board_and_standing_work_deliveries(
     super::taint_for_untrusted_envelope(&core, agent_hook, &hook);
     assert!(core.space().taint().state(agent_hook).read_untrusted);
 }
+
+#[test]
+fn discovers_multi_account_remote_mcp_gmail_with_space_scopes_and_opaque_labels() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let plugins_dir = dir.path().join("plugins");
+    std::fs::create_dir_all(&plugins_dir).expect("plugins dir");
+    std::fs::write(
+        plugins_dir.join("remote_mcp.json"),
+        serde_json::to_vec(&json!({
+            "servers": {
+                "mcp.gmail": {
+                    "id": "mcp.gmail",
+                    "slug": "gmail",
+                    "preset": "gmail",
+                    "name": "Gmail",
+                    "accountSlug": "personal",
+                    "accountLabel": "Personal",
+                    "spaceScope": { "kind": "home" },
+                    "connected": true
+                },
+                "mcp.gmail:work": {
+                    "id": "mcp.gmail:work",
+                    "slug": "gmail_work",
+                    "preset": "gmail",
+                    "name": "Gmail (Work)",
+                    "accountSlug": "work",
+                    "accountLabel": "Work",
+                    "spaceScope": { "kind": "org", "orgId": "acme" },
+                    "connected": true
+                },
+                "mcp.gmail:disconnected": {
+                    "id": "mcp.gmail:disconnected",
+                    "slug": "gmail_old",
+                    "preset": "gmail",
+                    "name": "Gmail (Old)",
+                    "connected": false
+                }
+            }
+        }))
+        .expect("serialize remote_mcp.json"),
+    )
+    .expect("write remote_mcp.json");
+
+    let core = Core::new(Default::default(), Some(dir.path())).expect("create test core");
+    let accounts = core.mail().list_accounts_internal(&core);
+    assert_eq!(accounts.len(), 2);
+
+    let personal = accounts
+        .iter()
+        .find(|a| a.id == "gmail:mcp.gmail")
+        .expect("personal gmail discovered");
+    assert_eq!(personal.alias, "Personal");
+    assert_eq!(personal.space_scope, MailSpaceScope::Home);
+
+    let work = accounts
+        .iter()
+        .find(|a| a.id == "gmail:mcp.gmail:work")
+        .expect("work gmail discovered");
+    assert_eq!(work.alias, "Work");
+    assert_eq!(
+        work.space_scope,
+        MailSpaceScope::Org {
+            org_id: "acme".to_owned()
+        }
+    );
+}

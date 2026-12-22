@@ -817,8 +817,25 @@ async fn dispatch(
         "trigger.remove" => {
             DispatchOutcome::Ready(super::triggers::remove_by_agent(core, &request))
         }
-        "mail.accounts" | "mail.search" | "mail.thread" | "mail.message" | "mail.draft"
-        | "mail.label" | "mail.send" => DispatchOutcome::Pending(Box::pin(async move {
+        "mail.accounts" => DispatchOutcome::Pending(Box::pin(async move {
+            super::mail::dispatch_tool(core, &request).await
+        })),
+        "mail.search" => DispatchOutcome::Pending(Box::pin(async move {
+            super::mail::dispatch_tool(core, &request).await
+        })),
+        "mail.thread" => DispatchOutcome::Pending(Box::pin(async move {
+            super::mail::dispatch_tool(core, &request).await
+        })),
+        "mail.message" => DispatchOutcome::Pending(Box::pin(async move {
+            super::mail::dispatch_tool(core, &request).await
+        })),
+        "mail.draft" => DispatchOutcome::Pending(Box::pin(async move {
+            super::mail::dispatch_tool(core, &request).await
+        })),
+        "mail.label" => DispatchOutcome::Pending(Box::pin(async move {
+            super::mail::dispatch_tool(core, &request).await
+        })),
+        "mail.send" => DispatchOutcome::Pending(Box::pin(async move {
             super::mail::dispatch_tool(core, &request).await
         })),
         "line.hold" => DispatchOutcome::Ready(super::line::hold_tool(core, &request)),
