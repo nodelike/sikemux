@@ -286,6 +286,23 @@ fn unlanded_text(core: &Core, agent: &WorkspaceAgent, hears: &Hears) -> Option<S
     ))
 }
 
+fn is_git_workspace(core: &Core, agent: &WorkspaceAgent) -> bool {
+    if agent.cwd.join(".git").exists() {
+        return true;
+    }
+    if let Some(tree) = agent.worktree.as_ref() {
+        if !crate::server::worktree::snapshot::is_snapshot(&tree.path)
+            && tree.repo.join(".git").exists()
+        {
+            return true;
+        }
+    }
+    core.workspaces()
+        .project_path(&agent.project)
+        .ok()
+        .is_some_and(|project| project.join(".git").exists())
+}
+
 fn uncommitted_text(core: &Core, agent: &WorkspaceAgent, hears: &Hears) -> Option<String> {
     let files = uncommitted(core, agent);
     if files.is_empty() {
@@ -297,23 +314,34 @@ fn uncommitted_text(core: &Core, agent: &WorkspaceAgent, hears: &Hears) -> Optio
     if files.len() > FILES_LISTED {
         list.push(format!("- and {} more", files.len() - FILES_LISTED));
     }
-    Some(format!(
-        "{} has been idle for {} minutes with {} it never committed:\n{}\n\nAsk it to commit and land them (git_commit with land: true), or to drop them and close if that work is not wanted. You hear this once until it works again.",
-        opening(hears),
-        GRACE_MS / 60_000,
-        counted(files.len(), "a changed file", "changed files"),
-        list.join("\n"),
-    ))
+    if is_git_workspace(core, agent) {
+        Some(format!(
+            "{} has been idle for {} minutes with {} it never committed:\n{}\n\nAsk it to commit and land them (git_commit with land: true), or to drop them and close if that work is not wanted. You hear this once until it works again.",
+            opening(hears),
+            GRACE_MS / 60_000,
+            counted(files.len(), "a changed file", "changed files"),
+            list.join("\n"),
+        ))
+    } else {
+        Some(format!(
+            "{} has been idle for {} minutes with {}:\n{}\n\nAsk it to finalize or save its deliverable, or close it if that work is not wanted. You hear this once until it works again.",
+            opening(hears),
+            GRACE_MS / 60_000,
+            counted(files.len(), "a changed file", "changed files"),
+            list.join("\n"),
+        ))
+    }
 }
 
 /// What closing `agent_id` leaves with nobody to hear of it, in a line for the lead closing it.
 pub(crate) fn left_by_close(core: &Core, agent_id: &str, name: &str) -> Option<String> {
     let agent = core.workspaces().agent(agent_id)?;
+    let is_git = is_git_workspace(core, &agent);
     let committed = super::turn_state::now(core, agent_id)
         .and_then(|turn| turn.done)
         .is_some_and(|done| done.changes == WorkAt::Committed);
     let mut parts = Vec::new();
-    if committed || agent.worktree.is_some() {
+    if is_git && (committed || agent.worktree.is_some()) {
         if let Some((commits, branch)) = commits_off(core, &agent) {
             parts.push(format!(
                 "{} off {branch}",
@@ -323,11 +351,11 @@ pub(crate) fn left_by_close(core: &Core, agent_id: &str, name: &str) -> Option<S
     }
     let files = uncommitted(core, &agent);
     if !files.is_empty() {
-        parts.push(counted(
-            files.len(),
-            "an uncommitted file",
-            "uncommitted files",
-        ));
+        parts.push(if is_git {
+            counted(files.len(), "an uncommitted file", "uncommitted files")
+        } else {
+            counted(files.len(), "a changed file", "changed files")
+        });
     }
     let triggers = core.triggers().titles(agent_id);
     if !triggers.is_empty() {

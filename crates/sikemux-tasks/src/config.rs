@@ -14,6 +14,7 @@ use sha2::{Digest, Sha256};
 use super::{checkout, regex};
 
 pub const CONFIG_FILE: &str = "sikemux.json";
+pub const CHECKS_CONFIG_FILE: &str = ".sikemux/checks.json";
 pub const CONFIG_VERSION: u64 = 1;
 
 const ROOT_FIELDS: &[&str] = &[
@@ -32,6 +33,8 @@ const ROOT_FIELDS: &[&str] = &[
     "roles",
     "planFirst",
     "highRiskPaths",
+    "lowRiskPaths",
+    "computeProfile",
     "heavy",
     "ports",
     "env",
@@ -60,6 +63,9 @@ const GENERATE_FIELDS: &[&str] = &["command", "outputs"];
 const MAX_OUTPUTS: usize = 50;
 const MAX_PLAN_FIRST: usize = 50;
 const MAX_HIGH_RISK_PATHS: usize = 50;
+const MAX_LOW_RISK_PATHS: usize = 50;
+const COMPUTE_PROFILE_FIELDS: &[&str] = &["heavyPatterns", "lightPackages"];
+const MAX_COMPUTE_PATTERNS: usize = 50;
 const HEAVY_FIELDS: &[&str] = &["command", "final", "light", "needs"];
 const MAX_HEAVY: usize = 50;
 const CHECK_FIELDS: &[&str] = &["ci"];
@@ -329,9 +335,16 @@ pub struct ProjectConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plan_first: Option<PathGlobs>,
     /// Paths whose change classifies a QA proof receipt as high risk, beside the
-    /// built-in generic defaults (migrations, auth, vault, workflows, and manifests).
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// built-in generic defaults (migrations, auth, vault, workflows, and workspace config).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub high_risk_paths: Option<PathGlobs>,
+    /// Paths whose change classifies a QA proof receipt as low risk, beside generic
+    /// documentation and media defaults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub low_risk_paths: Option<PathGlobs>,
+    /// Optional workspace compute hints for host placement (heavy targets and light packages).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compute_profile: Option<ComputeProfile>,
     /// The project's heavy commands, which wait their turn on the host beside the built-in
     /// ones. An empty list turns the line off for the project.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -360,6 +373,72 @@ impl ProjectConfig {
         let tasks = (self.tasks.iter()).filter_map(|task| Some((task.id.as_str(), task.port?)));
         named.chain(tasks).collect()
     }
+}
+
+/// Optional workspace compute hints used by host placement to keep heavy builds off small hosts.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ComputeProfile {
+    /// Substrings or relative paths in a task prompt/title that indicate a heavy build/job.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub heavy_patterns: Vec<String>,
+    /// Package names that stay light under `cargo test -p <pkg>`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub light_packages: Vec<String>,
+}
+
+/// Optional workspace-level risk and compute rules loaded from `sikemux.json`
+/// and/or `.sikemux/checks.json`.
+#[derive(Clone, Debug, Default)]
+pub struct WorkspaceChecks {
+    pub high_risk_paths: Option<PathGlobs>,
+    pub low_risk_paths: Option<PathGlobs>,
+    pub compute_profile: Option<ComputeProfile>,
+}
+
+/// Loads workspace risk and compute rules from `sikemux.json`, falling back to
+/// (or letting `.sikemux/checks.json` override) any unset fields.
+pub fn load_workspace_checks(project: &Path) -> WorkspaceChecks {
+    let mut rules = match load(project) {
+        ConfigLoad::Valid { config, .. } => WorkspaceChecks {
+            high_risk_paths: config.high_risk_paths,
+            low_risk_paths: config.low_risk_paths,
+            compute_profile: config.compute_profile,
+        },
+        _ => WorkspaceChecks::default(),
+    };
+    if let Ok(source) = std::fs::read(project.join(CHECKS_CONFIG_FILE)) {
+        if source.len() <= MAX_CONFIG_BYTES {
+            if let Ok(value) = serde_json::from_slice::<Value>(&source) {
+                if let Some(checks) = parse_workspace_checks_value(&value) {
+                    if checks.high_risk_paths.is_some() {
+                        rules.high_risk_paths = checks.high_risk_paths;
+                    }
+                    if checks.low_risk_paths.is_some() {
+                        rules.low_risk_paths = checks.low_risk_paths;
+                    }
+                    if checks.compute_profile.is_some() {
+                        rules.compute_profile = checks.compute_profile;
+                    }
+                }
+            }
+        }
+    }
+    rules
+}
+
+/// Parses `.sikemux/checks.json` content into `WorkspaceChecks`.
+pub fn parse_workspace_checks_value(value: &Value) -> Option<WorkspaceChecks> {
+    let root = value.as_object()?;
+    let mut errors = Vec::new();
+    let high_risk_paths = parse_high_risk_paths(root.get("highRiskPaths"), &mut errors);
+    let low_risk_paths = parse_low_risk_paths(root.get("lowRiskPaths"), &mut errors);
+    let compute_profile = parse_compute_profile(root.get("computeProfile"), &mut errors);
+    Some(WorkspaceChecks {
+        high_risk_paths,
+        low_risk_paths,
+        compute_profile,
+    })
 }
 
 /// A command that waits its turn on the host: the program and its first words.
@@ -613,6 +692,8 @@ pub fn validate(value: &Value) -> Result<(ProjectConfig, Vec<ConfigError>), Vec<
     let roles = parse_roles(root.get("roles"), &mut errors);
     let plan_first = parse_plan_first(root.get("planFirst"), &mut errors);
     let high_risk_paths = parse_high_risk_paths(root.get("highRiskPaths"), &mut errors);
+    let low_risk_paths = parse_low_risk_paths(root.get("lowRiskPaths"), &mut errors);
+    let compute_profile = parse_compute_profile(root.get("computeProfile"), &mut errors);
     let heavy = root
         .get("heavy")
         .map(|value| parse_heavy(value, &resources, &mut errors));
@@ -640,6 +721,8 @@ pub fn validate(value: &Value) -> Result<(ProjectConfig, Vec<ConfigError>), Vec<
         roles,
         plan_first,
         high_risk_paths,
+        low_risk_paths,
+        compute_profile,
         heavy,
         ports,
         env,
@@ -1739,6 +1822,77 @@ fn parse_high_risk_paths(
         MAX_HIGH_RISK_PATHS,
         errors,
     )
+}
+
+fn parse_low_risk_paths(value: Option<&Value>, errors: &mut Vec<ConfigError>) -> Option<PathGlobs> {
+    parse_globs(
+        value?,
+        "$.lowRiskPaths",
+        "lowRiskPaths",
+        MAX_LOW_RISK_PATHS,
+        errors,
+    )
+}
+
+fn parse_compute_profile(
+    value: Option<&Value>,
+    errors: &mut Vec<ConfigError>,
+) -> Option<ComputeProfile> {
+    let value = value?;
+    let Some(object) = value.as_object() else {
+        errors.push(issue(
+            "$.computeProfile",
+            ConfigErrorCode::InvalidType,
+            "computeProfile must be a JSON object.",
+        ));
+        return None;
+    };
+    note_unknown_fields(object, COMPUTE_PROFILE_FIELDS, "$.computeProfile", errors);
+    let parse_list = |key: &str, errors: &mut Vec<ConfigError>| -> Vec<String> {
+        let Some(raw) = object.get(key) else {
+            return Vec::new();
+        };
+        let path = format!("$.computeProfile.{key}");
+        let Some(items) = raw.as_array() else {
+            errors.push(issue(
+                path,
+                ConfigErrorCode::InvalidType,
+                format!("{key} must be a list of strings."),
+            ));
+            return Vec::new();
+        };
+        if items.len() > MAX_COMPUTE_PATTERNS {
+            errors.push(issue(
+                path,
+                ConfigErrorCode::LimitExceeded,
+                format!("{key} must list at most {MAX_COMPUTE_PATTERNS} entries."),
+            ));
+            return Vec::new();
+        }
+        items
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, item)| {
+                bounded_required(
+                    Some(item),
+                    &format!("$.computeProfile.{key}[{idx}]"),
+                    key,
+                    256,
+                    errors,
+                )
+            })
+            .collect()
+    };
+    let heavy_patterns = parse_list("heavyPatterns", errors);
+    let light_packages = parse_list("lightPackages", errors);
+    if heavy_patterns.is_empty() && light_packages.is_empty() {
+        None
+    } else {
+        Some(ComputeProfile {
+            heavy_patterns,
+            light_packages,
+        })
+    }
 }
 
 fn parse_globs(

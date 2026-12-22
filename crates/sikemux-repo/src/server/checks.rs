@@ -1061,7 +1061,7 @@ fn record_check_receipt(
         .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
         .filter(|hash| !hash.is_empty())
         .unwrap_or_else(|| sha.to_owned());
-    let configured_high_risk = Git::quick(dir)
+    let mut rules = Git::quick(dir)
         .output(&[
             "show",
             &format!("{sha}:{}", crate::tasks::config::CONFIG_FILE),
@@ -1070,11 +1070,29 @@ fn record_check_receipt(
         .filter(|out| out.status.success())
         .and_then(|out| serde_json::from_slice(&out.stdout).ok())
         .and_then(|value| crate::tasks::config::validate(&value).ok())
-        .map(|(config, _)| config.high_risk_paths)
-        .unwrap_or_else(|| match crate::tasks::config::load(dir) {
-            crate::tasks::config::ConfigLoad::Valid { config, .. } => config.high_risk_paths,
-            _ => None,
-        });
+        .map(|(config, _)| crate::tasks::config::WorkspaceChecks {
+            high_risk_paths: config.high_risk_paths,
+            low_risk_paths: config.low_risk_paths,
+            compute_profile: config.compute_profile,
+        })
+        .unwrap_or_else(|| crate::tasks::config::load_workspace_checks(dir));
+    if let Some(checks) = Git::quick(dir)
+        .output(&[
+            "show",
+            &format!("{sha}:{}", crate::tasks::config::CHECKS_CONFIG_FILE),
+        ])
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| serde_json::from_slice(&out.stdout).ok())
+        .and_then(|value| crate::tasks::config::parse_workspace_checks_value(&value))
+    {
+        if checks.high_risk_paths.is_some() {
+            rules.high_risk_paths = checks.high_risk_paths;
+        }
+        if checks.low_risk_paths.is_some() {
+            rules.low_risk_paths = checks.low_risk_paths;
+        }
+    }
     let tier = Git::quick(dir)
         .output(&[
             "diff-tree",
@@ -1088,11 +1106,21 @@ fn record_check_receipt(
         .filter(|out| out.status.success())
         .map(|out| {
             let text = String::from_utf8_lossy(&out.stdout);
-            RiskTier::classify_paths_with(text.split('\0'), |path| {
-                configured_high_risk
-                    .as_ref()
-                    .is_some_and(|globs| globs.set.is_match(path))
-            })
+            RiskTier::classify_paths_with_rules(
+                text.split('\0'),
+                |path| {
+                    rules
+                        .high_risk_paths
+                        .as_ref()
+                        .is_some_and(|globs| globs.set.is_match(path))
+                },
+                |path| {
+                    rules
+                        .low_risk_paths
+                        .as_ref()
+                        .is_some_and(|globs| globs.set.is_match(path))
+                },
+            )
         })
         .unwrap_or(RiskTier::Standard);
     (core.repo_above().board_record_receipt)(

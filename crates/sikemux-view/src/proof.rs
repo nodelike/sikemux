@@ -11,6 +11,10 @@ pub enum ProofKind {
     ProcessCheck,
     VisualCheck,
     FastPath,
+    DeterministicCheck,
+    RubricGrade,
+    PolicyCheck,
+    HumanSignoff,
     #[serde(other)]
     Unknown,
 }
@@ -25,6 +29,10 @@ impl ProofKind {
             Self::ProcessCheck => "process_check",
             Self::VisualCheck => "visual_check",
             Self::FastPath => "fast_path",
+            Self::DeterministicCheck => "deterministic_check",
+            Self::RubricGrade => "rubric_grade",
+            Self::PolicyCheck => "policy_check",
+            Self::HumanSignoff => "human_signoff",
             Self::Unknown => "unknown",
         }
     }
@@ -32,7 +40,15 @@ impl ProofKind {
     pub fn is_strong(self) -> bool {
         matches!(
             self,
-            Self::LandCheck | Self::RustCheck | Self::ProjectCheck | Self::Ci | Self::ProcessCheck
+            Self::LandCheck
+                | Self::RustCheck
+                | Self::ProjectCheck
+                | Self::Ci
+                | Self::ProcessCheck
+                | Self::DeterministicCheck
+                | Self::RubricGrade
+                | Self::PolicyCheck
+                | Self::HumanSignoff
         )
     }
 }
@@ -65,10 +81,21 @@ impl RiskTier {
     }
 
     /// Classifies changed paths using generic built-in high-risk defaults plus optional
-    /// repo-configured high-risk globs (such as `highRiskPaths` in `sikemux.json`).
+    /// workspace-configured high-risk globs (such as `highRiskPaths` in `sikemux.json`
+    /// or `.sikemux/checks.json`).
     pub fn classify_paths_with<'a>(
         paths: impl IntoIterator<Item = &'a str>,
+        is_configured_high_risk: impl FnMut(&str) -> bool,
+    ) -> Self {
+        Self::classify_paths_with_rules(paths, is_configured_high_risk, |_| false)
+    }
+
+    /// Classifies changed paths using generic built-in defaults plus optional
+    /// workspace-configured high-risk and low-risk matchers.
+    pub fn classify_paths_with_rules<'a>(
+        paths: impl IntoIterator<Item = &'a str>,
         mut is_configured_high_risk: impl FnMut(&str) -> bool,
+        mut is_configured_low_risk: impl FnMut(&str) -> bool,
     ) -> Self {
         let mut saw_any = false;
         let mut all_low = true;
@@ -81,7 +108,7 @@ impl RiskTier {
             if is_configured_high_risk(path) || is_high_risk_path(path) {
                 return Self::High;
             }
-            if !is_low_risk_path(path) {
+            if !(is_configured_low_risk(path) || is_low_risk_path(path)) {
                 all_low = false;
             }
         }
@@ -95,47 +122,24 @@ impl RiskTier {
 
 fn is_high_risk_path(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
-    lower.starts_with("server/")
-        || lower.starts_with(".github/workflows/")
-        || lower.starts_with("scripts/release")
+    lower.starts_with(".github/workflows/")
         || lower.contains("/migrations/")
         || lower.starts_with("migrations/")
         || lower.contains("/auth/")
         || lower.starts_with("auth/")
         || lower.contains("/vault/")
         || lower.starts_with("vault/")
-        || matches!(
-            path,
-            "Cargo.toml"
-                | "Cargo.lock"
-                | "rust-toolchain.toml"
-                | "rust-toolchain"
-                | "package.json"
-                | "pnpm-lock.yaml"
-                | "sikemux.json"
-        )
+        || matches!(lower.as_str(), "sikemux.json" | ".sikemux/checks.json")
 }
 
 fn is_low_risk_path(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
-    if lower.starts_with("docs/")
-        || lower.starts_with("docs-site/")
-        || lower.starts_with("film/")
-        || lower.starts_with("brand/")
-    {
+    if lower.starts_with("docs/") {
         return true;
     }
     let file = lower.rsplit('/').next().unwrap_or(&lower);
-    matches!(
-        file,
-        "readme.md"
-            | "changelog.md"
-            | "license"
-            | "license.md"
-            | "agents.md"
-            | "claude.md"
-            | "design.md"
-    ) || lower.ends_with(".md")
+    matches!(file, "license" | "license.md")
+        || lower.ends_with(".md")
         || lower.ends_with(".mdx")
         || lower.ends_with(".txt")
         || lower.ends_with(".png")
@@ -182,31 +186,35 @@ mod tests {
 
     #[test]
     fn built_in_defaults_are_generic_and_custom_globs_elevate_repo_paths() {
-        // Sikemux-specific crate paths are no longer hardcoded in generic defaults.
-        assert_eq!(
-            RiskTier::classify_paths(["crates/sikemux-wire/src/lib.rs"]),
-            RiskTier::Standard
-        );
-        assert_eq!(
-            RiskTier::classify_paths(["crates/sikemux-client/src/lib.rs"]),
-            RiskTier::Standard
-        );
-        assert_eq!(
-            RiskTier::classify_paths(["crates/sikemux-mobile/src/lib.rs"]),
-            RiskTier::Standard
-        );
-
-        // Generic high-risk defaults remain intact.
+        // Repo-specific paths and build manifests are no longer hardcoded in generic defaults.
         for path in [
+            "crates/sikemux-wire/src/lib.rs",
+            "crates/sikemux-client/src/lib.rs",
+            "crates/sikemux-mobile/src/lib.rs",
             "server/src/index.ts",
+            "scripts/release.sh",
+            "Cargo.toml",
+            "docs-site/astro.config.mjs",
+            "film/scene.ts",
+            "brand/tokens.json",
+        ] {
+            assert_eq!(
+                RiskTier::classify_paths([path]),
+                RiskTier::Standard,
+                "expected generic Standard for {path}"
+            );
+        }
+
+        // Generic security and policy defaults remain built-in High.
+        for path in [
             ".github/workflows/ci.yml",
             "db/migrations/001_init.sql",
             "migrations/002.sql",
             "src/auth/token.rs",
             "auth/login.rs",
             "src/vault/keys.rs",
-            "Cargo.toml",
             "sikemux.json",
+            ".sikemux/checks.json",
         ] {
             assert_eq!(
                 RiskTier::classify_paths([path]),
@@ -215,18 +223,28 @@ mod tests {
             );
         }
 
-        // Low-risk docs remain Low.
+        // Generic docs and media remain Low.
         assert_eq!(
-            RiskTier::classify_paths(["README.md", "docs/arch.md"]),
+            RiskTier::classify_paths(["README.md", "docs/arch.md", "notes/brief.txt"]),
             RiskTier::Low
         );
 
-        // Custom repo-configured matchers elevate arbitrary external repo paths to High.
+        // Workspace-configured matchers classify arbitrary repo paths as High or Low.
         assert_eq!(
-            RiskTier::classify_paths_with(["services/payments/ledger.go"], |path| {
-                path.starts_with("services/payments/")
-            }),
+            RiskTier::classify_paths_with_rules(
+                ["services/payments/ledger.go"],
+                |path| path.starts_with("services/payments/"),
+                |_| false,
+            ),
             RiskTier::High
+        );
+        assert_eq!(
+            RiskTier::classify_paths_with_rules(
+                ["docs-site/astro.config.mjs"],
+                |_| false,
+                |path| path.starts_with("docs-site/"),
+            ),
+            RiskTier::Low
         );
     }
 }

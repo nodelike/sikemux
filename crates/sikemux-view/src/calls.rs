@@ -249,7 +249,7 @@ pub enum WorkStage {
     tag = "kind"
 )]
 pub enum CallWork {
-    /// A teammate asks for work: the person takes it as research or a build, or discards it.
+    /// A teammate asks for work: the person takes it on, investigates it, or discards it.
     Request {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         files: Vec<String>,
@@ -379,7 +379,7 @@ impl PersonCall {
         self.from_person.is_some()
     }
 
-    /// Whether a teammate asks for work here, to be taken as research or a build, or discarded.
+    /// Whether a teammate asks for work here, to be taken on, investigated, or discarded.
     pub fn is_work_request(&self) -> bool {
         matches!(self.work, Some(CallWork::Request { .. }))
     }

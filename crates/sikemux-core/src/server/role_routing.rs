@@ -45,16 +45,70 @@ pub(crate) struct PlacementPlan {
 }
 
 pub(crate) fn canonical_role(raw: &str) -> String {
-    let normalized = raw.trim().to_ascii_lowercase();
-    match normalized.as_str() {
-        "code" | "eng" | "build" | "backend" | "frontend" => "engineering".to_owned(),
-        "ui" | "ux" | "visual" | "mockup" => "design".to_owned(),
-        "write" | "docs" | "copy" | "writeup" | "write-up" => "writing".to_owned(),
-        "scout" | "audit" | "explore" => "research".to_owned(),
-        "reviewer" | "qa" | "verify" => "review".to_owned(),
-        "fast" | "light" | "quick" => "triage".to_owned(),
-        _ => normalized,
+    raw.trim().to_ascii_lowercase()
+}
+
+/// Maps capability tags, org-agnostic tiers, and legacy software aliases onto one of the four
+/// built-in routing tiers. Custom/freeform org roles return `None` and fall back to `"deep"`.
+pub(crate) fn capability_tier(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "deep" | "systems-deep" | "engineering" | "code" | "eng" | "build" | "backend"
+        | "frontend" | "research" | "scout" | "audit" | "explore" | "writing" | "write"
+        | "docs" | "copy" | "writeup" | "write-up" => Some("deep"),
+        "visual" | "visual-craft" | "design" | "ui" | "ux" | "mockup" => Some("visual"),
+        "verify" | "independent-grade" | "review" | "reviewer" | "qa" | "grade" | "grader" => {
+            Some("verify")
+        }
+        "fast" | "fast-execution" | "triage" | "light" | "quick" => Some("fast"),
+        _ => None,
     }
+}
+
+/// Whether `role` indicates a lightweight / non-build task for host placement.
+pub(crate) fn is_light_role(role: Option<&str>) -> bool {
+    let Some(raw) = role else {
+        return false;
+    };
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "fast"
+            | "fast-execution"
+            | "triage"
+            | "light"
+            | "quick"
+            | "research"
+            | "writing"
+            | "write"
+            | "docs"
+            | "copy"
+            | "scout"
+            | "audit"
+            | "explore"
+    )
+}
+
+fn find_route<'a>(
+    routes: &'a [RoleRoute],
+    raw_role: &str,
+) -> Result<(String, &'a RoleRoute), String> {
+    let requested = canonical_role(raw_role);
+    if requested.is_empty() {
+        return Err("role must not be empty".to_owned());
+    }
+    if let Some(exact) = routes.iter().find(|route| route.role == requested) {
+        return Ok((requested, exact));
+    }
+    if let Some(tier) = capability_tier(&requested) {
+        if let Some(matched) = routes.iter().find(|route| route.role == tier) {
+            return Ok((requested, matched));
+        }
+    }
+    let fallback = routes
+        .iter()
+        .find(|route| route.role == "deep")
+        .or_else(|| routes.first())
+        .ok_or_else(|| format!("role \"{raw_role}\" has no routing tier configured"))?;
+    Ok((requested, fallback))
 }
 
 fn candidate(cli: &str, model: Option<&str>, effort: Option<&str>) -> RoleCandidate {
@@ -74,7 +128,7 @@ fn default_routes(lead_cli: Option<&str>) -> Vec<RoleRoute> {
     let sonnet = || candidate("claude", Some("sonnet"), Some("low"));
     let codex = || candidate("codex", None, None);
 
-    let review_chain = match lead_cli {
+    let verify_chain = match lead_cli {
         Some("antigravity") => vec![opus(), codex(), neon()],
         Some("claude") => vec![neon(), codex(), opus()],
         Some("codex") => vec![opus(), neon(), codex()],
@@ -83,32 +137,22 @@ fn default_routes(lead_cli: Option<&str>) -> Vec<RoleRoute> {
 
     vec![
         RoleRoute {
-            role: "engineering".to_owned(),
+            role: "deep".to_owned(),
             chain: vec![neon(), opus(), codex()],
             custom: false,
         },
         RoleRoute {
-            role: "research".to_owned(),
-            chain: vec![neon(), opus(), codex()],
+            role: "visual".to_owned(),
+            chain: vec![fable(), opus(), neon()],
             custom: false,
         },
         RoleRoute {
-            role: "writing".to_owned(),
-            chain: vec![neon(), opus(), codex()],
+            role: "verify".to_owned(),
+            chain: verify_chain,
             custom: false,
         },
         RoleRoute {
-            role: "design".to_owned(),
-            chain: vec![fable(), opus()],
-            custom: false,
-        },
-        RoleRoute {
-            role: "review".to_owned(),
-            chain: review_chain,
-            custom: false,
-        },
-        RoleRoute {
-            role: "triage".to_owned(),
+            role: "fast".to_owned(),
             chain: vec![neon_med(), sonnet(), codex()],
             custom: false,
         },
@@ -261,19 +305,8 @@ fn candidate_unusable_reason(
 }
 
 pub(crate) fn resolve(core: &Core, req: RoleRequest<'_>) -> Result<ResolvedRole, String> {
-    let role = canonical_role(req.role);
     let routes = routes_for(core, req.project, req.lead_cli);
-    let route = routes
-        .iter()
-        .find(|route| route.role == role)
-        .ok_or_else(|| {
-            let known: Vec<&str> = routes.iter().map(|route| route.role.as_str()).collect();
-            format!(
-                "unknown role \"{}\". Available roles: {}",
-                req.role,
-                known.join(", ")
-            )
-        })?;
+    let (role, route) = find_route(&routes, req.role)?;
 
     if let Some(cli) = req.explicit_cli {
         let matched = route
@@ -293,12 +326,12 @@ pub(crate) fn resolve(core: &Core, req: RoleRequest<'_>) -> Result<ResolvedRole,
             .map(str::to_owned)
             .or_else(|| matched.and_then(|candidate| candidate.provider.clone()));
         return Ok(ResolvedRole {
-            role: route.role.clone(),
+            routed_because: format!("role {role} with explicit cli {cli}"),
+            role,
             cli: cli.to_owned(),
             model,
             effort,
             provider,
-            routed_because: format!("role {} with explicit cli {cli}", route.role),
             failover_from: None,
         });
     }
@@ -322,20 +355,17 @@ pub(crate) fn resolve(core: &Core, req: RoleRequest<'_>) -> Result<ResolvedRole,
         }
         let chosen_label = format_candidate(&effective);
         let (routed_because, failover_from) = if index == 0 {
-            (format!("role {} -> {chosen_label}", route.role), None)
+            (format!("role {role} -> {chosen_label}"), None)
         } else if let Some((primary, reason)) = skipped.first() {
             (
-                format!(
-                    "role {} failed over from {primary} ({reason}) -> {chosen_label}",
-                    route.role
-                ),
+                format!("role {role} failed over from {primary} ({reason}) -> {chosen_label}"),
                 Some(primary.clone()),
             )
         } else {
-            (format!("role {} -> {chosen_label}", route.role), None)
+            (format!("role {role} -> {chosen_label}"), None)
         };
         return Ok(ResolvedRole {
-            role: route.role.clone(),
+            role,
             cli: effective.cli,
             model: effective.model,
             effort: effective.effort,
@@ -351,8 +381,7 @@ pub(crate) fn resolve(core: &Core, req: RoleRequest<'_>) -> Result<ResolvedRole,
         .collect::<Vec<_>>()
         .join(", ");
     Err(format!(
-        "role \"{}\" has no available candidate here: {detail}",
-        route.role
+        "role \"{role}\" has no available candidate here: {detail}"
     ))
 }
 
@@ -380,19 +409,8 @@ pub(crate) fn candidates_for_placement(
     core: &Core,
     req: RoleRequest<'_>,
 ) -> Result<PlacementPlan, String> {
-    let role = canonical_role(req.role);
     let routes = routes_for(core, req.project, req.lead_cli);
-    let route = routes
-        .iter()
-        .find(|route| route.role == role)
-        .ok_or_else(|| {
-            let known: Vec<&str> = routes.iter().map(|route| route.role.as_str()).collect();
-            format!(
-                "unknown role \"{}\". Available roles: {}",
-                req.role,
-                known.join(", ")
-            )
-        })?;
+    let (role, route) = find_route(&routes, req.role)?;
 
     if let Some(cli) = req.explicit_cli {
         let matched = route
@@ -415,17 +433,14 @@ pub(crate) fn candidates_for_placement(
                 .or_else(|| matched.and_then(|item| item.provider.clone())),
         };
         return Ok(PlacementPlan {
-            role: Some(route.role.clone()),
+            role: Some(role),
             candidates: vec![candidate],
             strict_cli: true,
         });
     }
 
     if route.chain.is_empty() {
-        return Err(format!(
-            "role \"{}\" has no candidates configured",
-            route.role
-        ));
+        return Err(format!("role \"{role}\" has no candidates configured"));
     }
 
     let mut candidates: Vec<RoleCandidate> = route
@@ -467,7 +482,7 @@ pub(crate) fn candidates_for_placement(
     }
 
     Ok(PlacementPlan {
-        role: Some(route.role.clone()),
+        role: Some(role),
         candidates,
         strict_cli: false,
     })
@@ -510,8 +525,14 @@ pub(crate) fn default_placement_plan(
     }
     let mut candidates = vec![primary];
     let routes = routes_for(core, project, lead_cli);
-    if let Some(eng) = routes.into_iter().find(|route| route.role == "engineering") {
-        for mut item in eng.chain {
+    let default_chain = routes
+        .iter()
+        .find(|route| route.role == "deep")
+        .or_else(|| routes.iter().find(|route| route.role == "engineering"))
+        .or_else(|| routes.first())
+        .map(|route| route.chain.clone());
+    if let Some(chain) = default_chain {
+        for mut item in chain {
             if item.provider.is_some() {
                 continue;
             }
@@ -628,15 +649,14 @@ pub(crate) fn chain_clis_for(
     raw_role: &str,
     lead_cli: Option<&str>,
 ) -> Vec<String> {
-    let role = canonical_role(raw_role);
     let routes = routes_for(core, project, lead_cli);
-    let Some(route) = routes.into_iter().find(|route| route.role == role) else {
+    let Ok((_, route)) = find_route(&routes, raw_role) else {
         return Vec::new();
     };
     let mut clis = Vec::new();
-    for candidate in route.chain {
+    for candidate in &route.chain {
         if !clis.contains(&candidate.cli) {
-            clis.push(candidate.cli);
+            clis.push(candidate.cli.clone());
         }
     }
     clis

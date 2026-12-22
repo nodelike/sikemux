@@ -145,7 +145,7 @@ fn retire(core: &Core, project: &str, id: u64, rest: &str, by: &Learned) -> Resu
     let rule = {
         let state = core.memory().state.locked();
         if state.promoting == Some(id) {
-            return Err(format!("#{id} is being written into AGENTS.md"));
+            return Err(format!("#{id} is being promoted to the workspace playbook"));
         }
         (state.own(project))
             .and_then(|held| held.rules.iter().find(|rule| rule.id == id).cloned())
