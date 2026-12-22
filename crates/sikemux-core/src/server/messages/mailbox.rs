@@ -94,9 +94,13 @@ pub(super) fn awaited<'a>(queued: impl IntoIterator<Item = &'a Queued>) -> bool 
 }
 
 /// Whether `queued` counts toward [`MAX_AUTO_TURNS`] and waits once the agent reaches it: nobody
-/// waits on it, and it is no report from one of the agent's own workers nor anything from those
-/// in charge of it.
+/// waits on it, and it is neither an urgent worker report, a calm report from one of the agent's
+/// own workers, nor anything from those in charge of it.
 pub(super) fn capped(core: &Core, agent_id: &str, queued: &Queued) -> bool {
+    let urgent_report = queued
+        .origin
+        .as_ref()
+        .is_some_and(|origin| origin.kind == MessageKind::Report && origin.calm.is_none());
     let own_report = queued.origin.as_ref().is_some_and(|origin| {
         origin.kind == MessageKind::Report
             && core
@@ -108,7 +112,7 @@ pub(super) fn capped(core: &Core, agent_id: &str, queued: &Queued) -> bool {
     });
     let from_above =
         (queued.origin.as_ref()).is_some_and(|origin| in_charge(core, &origin.from, agent_id));
-    !own_report && !from_above && !awaited([queued])
+    !urgent_report && !own_report && !from_above && !awaited([queued])
 }
 
 /// Whether `from` is in charge of `agent_id`: the agent's lead, or its project's chief.
@@ -735,6 +739,19 @@ impl Mailbox {
     pub(super) fn has_urgent_waiting(&self, agent_id: &str) -> bool {
         let state = self.state.locked();
         (state.waiting.get(agent_id)).is_some_and(|waiting| !waiting.iter().all(Queued::is_calm))
+    }
+
+    /// Whether a non-calm worker report (such as a failure, crash, or auth error) waits for the
+    /// agent, which must wake even a stopped or asleep lead immediately.
+    pub(super) fn has_urgent_report(&self, agent_id: &str) -> bool {
+        let state = self.state.locked();
+        (state.waiting.get(agent_id)).is_some_and(|waiting| {
+            waiting.iter().any(|queued| {
+                queued.origin.as_ref().is_some_and(|origin| {
+                    origin.kind == MessageKind::Report && origin.calm.is_none()
+                })
+            })
+        })
     }
 
     /// When the calm reports that are all that waits for the agent may start a turn: the soonest

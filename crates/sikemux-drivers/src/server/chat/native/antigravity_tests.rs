@@ -229,3 +229,14 @@ fn network_route_error_classifies_cleanly_and_suppresses_stray_notice() {
     });
     assert!(!is_network_issue_notice(&normal));
 }
+
+#[test]
+fn turn_failure_classifies_usage_limit_and_auth_required() {
+    let limit = turn_failure("5-hour third-party usage limit reached".into());
+    assert_eq!(limit.kind, FailureKind::Limit);
+    assert_eq!(limit.title, "5-hour third-party usage limit reached");
+
+    let auth = turn_failure("Authentication required".into());
+    assert_eq!(auth.kind, FailureKind::SignIn);
+    assert_eq!(auth.title, "Authentication required");
+}
