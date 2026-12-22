@@ -305,7 +305,7 @@ pub(crate) fn delivered(core: &Arc<Core>, delivery: HookDelivery) -> Result<(), 
         });
         core.changed(What::Read(super::super::changed::Topic::Playbook));
     }
-    if trigger.paused.is_some() && trigger.stopped.is_none() {
+    if trigger.paused.is_some() && trigger.stopped.is_none() && trigger.work_id.is_none() {
         let request = fired_request(delivery);
         core.triggers().change(|state| {
             let Some(kept) = (state.triggers.iter_mut()).find(|kept| kept.id == trigger.id) else {

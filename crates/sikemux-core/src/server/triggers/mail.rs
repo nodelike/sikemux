@@ -34,7 +34,7 @@ use crate::server::mail::sanitize::{wrap_untrusted_mail, EnvelopeMeta};
 use crate::server::parts::Parts;
 use crate::server::Core;
 
-use super::dispatch::{fire, on_board};
+use super::dispatch::{fire, on_board, on_work};
 use super::{Firing, Trigger, MAX_HELD_REQUESTS};
 
 const STATE_FILE: &str = "mail-trigger-state.json";
@@ -936,7 +936,7 @@ pub(crate) fn dispatch_inbound_event(
         let fired_req = build_mail_fired_request(&safe_alias, event, envelope);
 
         // If the target chat is paused/closed (and not stopped), hold the wake until resumed.
-        if trigger.paused.is_some() && trigger.stopped.is_none() {
+        if trigger.paused.is_some() && trigger.stopped.is_none() && trigger.work_id.is_none() {
             let trigger_id = trigger.id;
             core.triggers().change(|state| {
                 let Some(kept) = state.triggers.iter_mut().find(|t| t.id == trigger_id) else {
@@ -954,8 +954,17 @@ pub(crate) fn dispatch_inbound_event(
             continue;
         }
 
-        // Board / Standing Work trigger: creates a card (or wakes Standing Work owner) carrying
-        // the sanitized `<untrusted_mail>` envelope (which marks the woken agent tainted).
+        // Standing Work trigger: wakes the standing seat or fresh worker carrying the sanitized
+        // `<untrusted_mail>` envelope (and marks the woken agent tainted inside `on_work`).
+        if let (Some(project), Some(work_id)) = (trigger.work_project.clone(), trigger.work_id) {
+            let core = core.clone();
+            tokio::spawn(async move {
+                on_work(core, &trigger, &project, work_id, Some(&fired_req)).await;
+            });
+            continue;
+        }
+
+        // Board trigger: creates a card carrying the sanitized `<untrusted_mail>` envelope.
         if let Some(project) = trigger.board.clone() {
             let core = core.clone();
             tokio::spawn(async move {

@@ -172,7 +172,9 @@ async fn take_up(core: Arc<Core>, project: String, card: u64, task: String) {
 
 /// Wakes a standing work's seat agent (reopening it when closed) or spawns a fresh work-scoped
 /// worker via `cut_or_snapshot_with` (so both git repos and repo-optional `ws:<uuid>` projects
-/// work cleanly), binding `run_id` in the sidecar run ledger.
+/// work cleanly), binding `run_id` in the sidecar run ledger. `before_prompt` runs on the target
+/// agent ID before any prompt is delivered so untrusted-source taint is set without a race.
+#[allow(clippy::too_many_arguments)]
 pub async fn take_up_standing(
     core: Arc<Core>,
     project: String,
@@ -181,11 +183,13 @@ pub async fn take_up_standing(
     run_id: String,
     prompt: String,
     standing_seat: Option<String>,
+    before_prompt: impl Fn(&Core, &str) + Send,
 ) -> Result<String, String> {
     let note = format!(
         "Sent by a standing work trigger for work #{work_id} (run {run_id}); not typed by the person now."
     );
     if let Some(seat) = standing_seat {
+        before_prompt(&core, &seat);
         if let Some(reached) = (core.board_above().messages_reopening)(
             &core,
             seat.clone(),
@@ -194,6 +198,9 @@ pub async fn take_up_standing(
         )
         .await
         {
+            if reached != seat {
+                before_prompt(&core, &reached);
+            }
             let _ = core
                 .boards()
                 .runs
@@ -232,6 +239,7 @@ pub async fn take_up_standing(
         },
     )
     .await?;
+    before_prompt(&core, &agent);
     let _ = core
         .boards()
         .runs
