@@ -41,7 +41,7 @@ use super::process::{self, Lines, Process, Reading, Released, Writer};
 use super::servers;
 use super::session::{Backend, Opened, Prompt, Sink, Steered, Telling};
 use crate::sessions::for_agent::context_text;
-pub use config::{saved_window, terminal_cache_env};
+pub use config::{chosen_compact_window, saved_window, terminal_cache_env};
 use control::Control;
 use reader::{Asking, Reader, ReaderState, Shared, Turn};
 
@@ -411,13 +411,20 @@ impl Claude {
                     .and_then(|root| claude_windows::of(root, model))
             }
         });
-        args.extend([
-            "--autocompact".to_owned(),
-            format!(
-                "{}k",
-                cap::claude_compact_window(autocompact_model.as_deref(), learned_size) / 1000
-            ),
-        ]);
+        let chosen_window = config::chosen_compact_window(
+            account.as_deref(),
+            &launch.env,
+            autocompact_model.as_deref(),
+        );
+        if chosen_window.is_none() {
+            args.extend([
+                "--autocompact".to_owned(),
+                format!(
+                    "{}k",
+                    cap::claude_compact_window(autocompact_model.as_deref(), learned_size) / 1000
+                ),
+            ]);
+        }
         if let Some(model) = model {
             args.extend(["--model".to_owned(), model.to_owned()]);
         }
@@ -489,6 +496,7 @@ impl Claude {
             apps.clone(),
         );
         reader.on_account(account);
+        reader.chose_window(chosen_window);
         reader.launched_with(autocompact_model.as_deref());
         if let Some(model) = model {
             reader.note_model(model);
@@ -822,6 +830,10 @@ impl Backend for Claude {
                 applied?;
             }
         }
+        let _ = claude.running.control.send_for(
+            json!({ "subtype": "get_context_usage", "detail": "summary" }),
+            Purpose::Usage,
+        );
         if lost {
             sink.loaded();
             sink.update(

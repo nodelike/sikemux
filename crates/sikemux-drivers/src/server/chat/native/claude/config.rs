@@ -74,6 +74,63 @@ pub(crate) fn bash_output_limit(settings: &Value, env: &BTreeMap<String, String>
     }
 }
 
+/// The auto-compact window the person chose for Claude Code themselves, in its
+/// order: `CLAUDE_CODE_AUTO_COMPACT_WINDOW`, else `autoCompactWindow` for the
+/// model, else for every model. Without one, Sikemux picks the window.
+pub fn chosen_compact_window(
+    account_root: Option<&Path>,
+    env: &BTreeMap<String, String>,
+    model: Option<&str>,
+) -> Option<u64> {
+    const VARIABLE: &str = "CLAUDE_CODE_AUTO_COMPACT_WINDOW";
+    let settings = account_root
+        .map(|root| root.join("settings.json"))
+        .or_else(|| Some(sikemux_process::paths::home()?.join(".claude/settings.json")))
+        .and_then(|path| read(&path))
+        .unwrap_or(Value::Null);
+    let for_model = model.and_then(|model| {
+        settings
+            .get("modelSettings")?
+            .get(model)?
+            .get("autoCompactWindow")
+            .cloned()
+    });
+    [
+        settings
+            .get("env")
+            .and_then(|env| env.get(VARIABLE))
+            .cloned(),
+        env.get(VARIABLE).map(|value| json!(value)),
+        sikemux_process::user_environment::var(VARIABLE).map(|value| json!(value)),
+        for_model,
+        settings.get("autoCompactWindow").cloned(),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(|value| window_size(&value))
+}
+
+/// A size as Claude Code takes one: tokens, or such as `400k` or `1m`, of at least 100K.
+/// `auto` and smaller sizes, which Claude ignores, are none.
+fn window_size(value: &Value) -> Option<u64> {
+    let tokens = match value {
+        Value::Number(number) => number.as_u64()?,
+        Value::String(text) => {
+            let text = text.trim().to_ascii_lowercase();
+            let (number, scale) = if let Some(number) = text.strip_suffix('k') {
+                (number, 1_000.0)
+            } else if let Some(number) = text.strip_suffix('m') {
+                (number, 1_000_000.0)
+            } else {
+                (text.as_str(), 1.0)
+            };
+            (number.trim().parse::<f64>().ok()? * scale) as u64
+        }
+        _ => return None,
+    };
+    (tokens >= 100_000).then_some(tokens)
+}
+
 pub(crate) fn worker_disabled_plugins(account_root: Option<&Path>) -> Option<String> {
     let settings_path = account_root
         .map(|root| root.join("settings.json"))
@@ -542,5 +599,23 @@ mod tests {
         assert_eq!(options[1]["currentValue"], "medium");
         assert_eq!(options[1]["options"][1]["value"], "medium");
         assert_eq!(options[1]["options"][1]["isDefault"], true);
+    }
+
+    #[test]
+    fn the_window_the_person_set_for_claude_is_the_one_it_runs_with() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("settings.json"),
+            r#"{"env":{"CLAUDE_CODE_AUTO_COMPACT_WINDOW":"433k"},"autoCompactWindow":"auto"}"#,
+        )
+        .unwrap();
+        let launch_env = BTreeMap::from([(
+            "CLAUDE_CODE_AUTO_COMPACT_WINDOW".to_owned(),
+            "300000".to_owned(),
+        )]);
+        assert_eq!(
+            chosen_compact_window(Some(dir.path()), &launch_env, Some("claude-opus-5-5")),
+            Some(433_000)
+        );
     }
 }
