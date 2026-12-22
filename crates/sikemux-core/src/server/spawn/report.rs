@@ -685,6 +685,7 @@ mod tests {
             Ending::Failed("5-hour third-party usage limit reached".into()),
             None,
             None,
+            &[],
         );
         assert!(
             limit_text.contains("5-hour third-party usage limit reached"),
@@ -715,6 +716,7 @@ mod tests {
             },
             None,
             None,
+            &[],
         );
         assert!(
             auth_text.contains("Stopped running: Authentication required"),
