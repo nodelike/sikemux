@@ -10355,6 +10355,7 @@ dependencies = [
  "tokio-websockets",
  "url",
  "uuid",
+ "webpki-roots",
  "workspace-hack",
 ]
 
@@ -10639,6 +10640,7 @@ dependencies = [
  "sikemux-chat",
  "sikemux-client",
  "sikemux-corekit",
+ "sikemux-drivers",
  "sikemux-fold",
  "sikemux-git",
  "sikemux-grid",

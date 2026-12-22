@@ -1,4 +1,4 @@
-import { useUser } from "@clerk/react";
+import { useAppUser } from "./auth/context.tsx";
 import type {
   OrgOffer,
   TeamAccess,
@@ -30,7 +30,7 @@ import {
 
 /** Addresses the person proved through Google are theirs at a domain an org verified, so they can join it. */
 export function WorkAddressesCard({ team }: { team: TeamAccess }) {
-  const { user } = useUser();
+  const { user } = useAppUser();
   const client = useClient();
   const action = useAction();
   const { run } = action;

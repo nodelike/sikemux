@@ -1,4 +1,4 @@
-import { useAuth } from "@clerk/react";
+import { useAppAuth } from "../auth/context.tsx";
 import { shareUrl } from "../shared/account/live";
 import {
   lazy,
@@ -26,7 +26,7 @@ const ShareSignIn = lazy(() => import("./ShareSignIn.tsx"));
  * leaves the browser.
  */
 export default function SharePage() {
-  const { isLoaded, isSignedIn } = useAuth();
+  const { isLoaded, isSignedIn } = useAppAuth();
   const link = useMemo(() => parseShareLink(location.href), []);
 
   useEffect(() => {
@@ -57,7 +57,7 @@ export default function SharePage() {
 }
 
 function Watching({ link }: { link: ShareLink }) {
-  const { getToken } = useAuth();
+  const { getToken } = useAppAuth();
   const session = useMemo(
     () =>
       new ShareSession({

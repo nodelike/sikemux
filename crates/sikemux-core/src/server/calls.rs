@@ -729,6 +729,8 @@ calls! { core, client, method, params;
     "renameAccountDevice" = RenameAccountDevice: Owner => super::account::devices::rename_device(&core, params).await?,
     "removeAccountDevice" = RemoveAccountDevice: Owner => super::account::devices::remove_device(&core, params).await?,
     "accountPhones" = AccountPhones: Owner => super::account::devices::phones(&core).await?,
+    "accountServerGet" = AccountServerGet: Watch => super::account::server_config(&core).await,
+    "accountServerSet" = AccountServerSet: Owner => super::account::set_server_config(&core, params).await?,
     "showFiles" = ShowFiles: Watch => super::open_files::show(&core, client.id, params)?,
     "plugins" = Plugins: Watch => plugins::listed(&core).await,
     "pluginSetDisabled" = PluginSetDisabled: Owner => plugins::set_disabled(&core, params),

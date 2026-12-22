@@ -113,6 +113,8 @@ mod tests {
             flags: Vec::new(),
             features: None,
             last_fold_id: None,
+            pending_approval: false,
+            pending_approval_reason: None,
             orgs: vec![AccountOrg {
                 id: "org-acme".into(),
                 name: "Acme".into(),

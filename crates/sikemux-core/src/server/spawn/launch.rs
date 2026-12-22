@@ -219,6 +219,9 @@ pub(crate) fn start_for_host(core: &Arc<Core>, plan: ForHost) -> Result<Value, S
     {
         launch.permission_mode = PermissionMode::parse(mode)?;
     }
+    let (clamped_mode, _) =
+        crate::server::yolo_policy::enforce_launch(core, &launch.cwd, launch.permission_mode);
+    launch.permission_mode = clamped_mode;
     let project = core.workspaces().project_of(&launch.cwd);
     let named = core.names().adopt(
         Adopted {

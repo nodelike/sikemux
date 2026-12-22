@@ -85,7 +85,8 @@ fn plan_terminal(core: &Core, request: &HarnessRequest) -> Result<Opening, Strin
     let model =
         explicit_model.or_else(|| resolved_role.as_ref().and_then(|role| role.model.clone()));
     let same = lead.provider == provider;
-    let permission_mode = lead.worker_mode();
+    let (permission_mode, _) =
+        crate::server::yolo_policy::enforce_launch(core, &cwd, lead.worker_mode());
     let model = model.or_else(|| {
         lead.launch
             .as_ref()

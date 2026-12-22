@@ -97,6 +97,8 @@ async fn the_bar_shows_only_the_front_projects_org() {
         flags: Vec::new(),
         features: None,
         last_fold_id: None,
+        pending_approval: false,
+        pending_approval_reason: None,
         orgs: vec![org("org-northstar", "Northstar"), org("org-acme", "Acme")],
     });
     let northstar = project(&core, dir.path(), "northstar-web", Some("org-northstar")).await;
@@ -149,6 +151,8 @@ async fn live_host_presence_marks_teammate_active_without_shared_repos_and_flips
         flags: Vec::new(),
         features: None,
         last_fold_id: None,
+        pending_approval: false,
+        pending_approval_reason: None,
         orgs: vec![org("org-northstar", "Northstar")],
     });
     workspace::set_spaces(
@@ -254,6 +258,8 @@ async fn unshared_polyrepo_with_teammate_child_share_connects_presence_and_org_s
         flags: Vec::new(),
         features: None,
         last_fold_id: None,
+        pending_approval: false,
+        pending_approval_reason: None,
         orgs: vec![org("org-northstar", "Northstar")],
     });
     workspace::set_spaces(

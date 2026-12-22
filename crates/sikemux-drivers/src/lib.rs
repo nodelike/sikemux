@@ -9,6 +9,7 @@ mod os;
 #[cfg(windows)]
 #[path = "os/windows.rs"]
 mod os;
+pub mod policy;
 pub mod server;
 
 use sikemux_accounts as accounts;

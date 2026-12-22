@@ -48,6 +48,7 @@ sikemux-git = { path = "../sikemux-git" }
 sikemux-kernel = { path = "../sikemux-kernel" }
 sikemux-serve = { path = "../sikemux-serve" }
 sikemux-workspace = { path = "../sikemux-workspace" }
+sikemux-drivers = { path = "../sikemux-drivers" }
 sikemux-chat = { path = "../sikemux-chat" }
 sikemux-remote = { path = "../sikemux-remote" }
 sikemux-repo = { path = "../sikemux-repo" }

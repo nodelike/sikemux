@@ -64,7 +64,8 @@ async fn finish(core: &Core, peer: &Peer, signing: HostSignIn) -> Result<String,
         nonce,
         signature: registration.signature,
     };
-    let _: Device = post("/v1/host-sign-ins/finish", &finish).await?;
+    let _: Device = post_for_host(core, "/v1/host-sign-ins/finish", &finish).await?;
+    core.account().clear_pending_approval();
     Ok(account)
 }
 
@@ -139,6 +140,35 @@ pub(super) async fn post<T: DeserializeOwned>(
     let response = send(path, body).await?;
     if !response.status().is_success() {
         return Err(crate::accounts::refusal(response).await);
+    }
+    response.json().await.map_err(|error| error.to_string())
+}
+
+/// Like [`post`], but records `device_pending_approval` on `core` when the server puts host
+/// registration into admin approval hold.
+pub(super) async fn post_for_host<T: DeserializeOwned>(
+    core: &Core,
+    path: &str,
+    body: &impl Serialize,
+) -> Result<T, String> {
+    let response = send(path, body).await?;
+    let status = response.status();
+    if !status.is_success() {
+        let text = response.text().await.unwrap_or_default();
+        if let Some(reason) =
+            crate::accounts::auth_config::device_pending_approval_reason(status.as_u16(), &text)
+        {
+            core.account().set_pending_approval(Some(reason.clone()));
+            super::show(core).await;
+            return Err(reason);
+        }
+        if let Ok(parsed) = serde_json::from_str::<crate::accounts::protocol::ApiError>(&text) {
+            return Err(format!(
+                "the account server refused: {}",
+                parsed.error.message
+            ));
+        }
+        return Err(format!("the account server answered {status}"));
     }
     response.json().await.map_err(|error| error.to_string())
 }

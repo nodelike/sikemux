@@ -1,4 +1,4 @@
-import { useAuth } from "@clerk/react";
+import { useAppAuth } from "./auth/context.tsx";
 import { formatDay } from "./shared/lib/format";
 import { platformName } from "./shared/remote/access";
 import {
@@ -53,7 +53,7 @@ export type Load =
 
 /** The account's devices, read once and then kept current by `apply` and `reload`. */
 export function useDevices(ready: boolean) {
-  const { isSignedIn, getToken } = useAuth();
+  const { isSignedIn, getToken } = useAppAuth();
   const [load, setLoad] = useState<Load>({ state: "loading" });
   const reading = useRef(0);
 

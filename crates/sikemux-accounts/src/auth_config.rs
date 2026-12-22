@@ -1,0 +1,425 @@
+//! Runtime auth discovery (`GET /v1/auth/config`), API URL validation, and Mac PKCE authorize
+//! URL construction for both Clerk and self-hosted direct OIDC servers.
+
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use url::Url;
+
+const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OidcProviderKind {
+    Microsoft,
+    Google,
+    Okta,
+    AwsIdc,
+    Keycloak,
+    #[serde(other)]
+    Oidc,
+}
+
+impl OidcProviderKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Microsoft => "microsoft",
+            Self::Google => "google",
+            Self::Okta => "okta",
+            Self::AwsIdc => "aws_idc",
+            Self::Keycloak => "keycloak",
+            Self::Oidc => "oidc",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClerkAuthConfig {
+    #[serde(default)]
+    pub issuer: String,
+    #[serde(default)]
+    pub publishable_key: Option<String>,
+    #[serde(default)]
+    pub sign_in_url: Option<String>,
+    #[serde(default)]
+    pub mac_client_id: Option<String>,
+    #[serde(default)]
+    pub authorize_url: Option<String>,
+    #[serde(default)]
+    pub scopes: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OidcAuthConfig {
+    #[serde(default = "default_oidc_kind")]
+    pub provider_kind: OidcProviderKind,
+    #[serde(default = "default_oidc_label")]
+    pub label: String,
+    #[serde(default)]
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub issuer: Option<String>,
+    #[serde(default)]
+    pub client_id: Option<String>,
+    #[serde(default)]
+    pub authorization_endpoint: Option<String>,
+    #[serde(default)]
+    pub token_endpoint: Option<String>,
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    pub authorize_url: String,
+    #[serde(default)]
+    pub exchange_url: Option<String>,
+    #[serde(default)]
+    pub refresh_url: Option<String>,
+    #[serde(default)]
+    pub logout_url: Option<String>,
+    #[serde(default)]
+    pub pkce_required: Option<bool>,
+}
+
+fn default_oidc_kind() -> OidcProviderKind {
+    OidcProviderKind::Oidc
+}
+
+fn default_oidc_label() -> String {
+    "Single Sign-On".to_owned()
+}
+
+/// Response shape of `GET /v1/auth/config`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "provider", rename_all = "lowercase")]
+pub enum AuthConfig {
+    Clerk {
+        #[serde(rename = "apiOrigin")]
+        api_origin: String,
+        #[serde(rename = "appOrigin")]
+        app_origin: String,
+        #[serde(default)]
+        clerk: ClerkAuthConfig,
+    },
+    Oidc {
+        #[serde(rename = "apiOrigin")]
+        api_origin: String,
+        #[serde(rename = "appOrigin")]
+        app_origin: String,
+        oidc: OidcAuthConfig,
+    },
+}
+
+impl AuthConfig {
+    pub fn provider_name(&self) -> &'static str {
+        match self {
+            Self::Clerk { .. } => "clerk",
+            Self::Oidc { .. } => "oidc",
+        }
+    }
+
+    pub fn api_origin(&self) -> &str {
+        match self {
+            Self::Clerk { api_origin, .. } | Self::Oidc { api_origin, .. } => api_origin,
+        }
+    }
+
+    pub fn app_origin(&self) -> &str {
+        match self {
+            Self::Clerk { app_origin, .. } | Self::Oidc { app_origin, .. } => app_origin,
+        }
+    }
+
+    pub fn oidc_provider_kind(&self) -> Option<&'static str> {
+        match self {
+            Self::Clerk { .. } => None,
+            Self::Oidc { oidc, .. } => Some(oidc.provider_kind.as_str()),
+        }
+    }
+
+    pub fn provider_label(&self) -> Option<&str> {
+        match self {
+            Self::Clerk { .. } => None,
+            Self::Oidc { oidc, .. } => Some(oidc.label.as_str()),
+        }
+    }
+}
+
+/// Validates and normalizes an accounts server base URL (`https://...`, or `http://` for
+/// loopback addresses only).
+pub fn validate_api_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err("Server URL cannot be empty.".to_owned());
+    }
+    let parsed = Url::parse(trimmed).map_err(|_| "Enter a valid server URL.".to_owned())?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "Server URL must include a host.".to_owned())?;
+    let is_loopback = matches!(host, "127.0.0.1" | "localhost" | "[::1]" | "::1");
+    match parsed.scheme() {
+        "https" => {}
+        "http" if is_loopback => {}
+        "http" => {
+            return Err("Custom server URLs must use https:// (except localhost).".to_owned());
+        }
+        _ => {
+            return Err("Server URL must start with https://.".to_owned());
+        }
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Server URL must not contain credentials.".to_owned());
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("Server URL must not include a query string or fragment.".to_owned());
+    }
+    let path = parsed.path().trim_end_matches('/');
+    if !path.is_empty() {
+        return Err("Server URL must be an origin without a path.".to_owned());
+    }
+    let mut normalized = format!("{}://{}", parsed.scheme(), host);
+    if let Some(port) = parsed.port() {
+        normalized.push(':');
+        normalized.push_str(&port.to_string());
+    }
+    Ok(normalized)
+}
+
+/// Fetches `GET <api_base>/v1/auth/config` from the configured accounts server.
+pub async fn fetch_auth_config(api_base: &str) -> Result<AuthConfig, String> {
+    let url = format!("{}/v1/auth/config", api_base.trim_end_matches('/'));
+    let response = crate::client()?
+        .get(&url)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .timeout(DISCOVERY_TIMEOUT)
+        .send()
+        .await
+        .map_err(|error| format!("Could not reach {url}: {error}"))?;
+    if !response.status().is_success() {
+        return Err(crate::refusal(response).await);
+    }
+    response
+        .json::<AuthConfig>()
+        .await
+        .map_err(|error| format!("The server returned an unreadable auth config: {error}"))
+}
+
+/// Builds the browser sign-in authorize URL for the Mac loopback PKCE flow.
+pub fn mac_authorize_url(
+    config: &AuthConfig,
+    redirect_uri: &str,
+    state: &str,
+    challenge: &str,
+    fallback_clerk_origin: &str,
+    fallback_clerk_client_id: &str,
+    fallback_clerk_scopes: &str,
+) -> Result<String, String> {
+    match config {
+        AuthConfig::Clerk { clerk, .. } => {
+            let base = clerk
+                .authorize_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| {
+                    let origin = if clerk.issuer.trim().is_empty() {
+                        fallback_clerk_origin
+                    } else {
+                        clerk.issuer.as_str()
+                    };
+                    format!("{}/oauth/authorize", origin.trim_end_matches('/'))
+                });
+            let mut parsed = Url::parse(&base)
+                .map_err(|_| "Clerk authorize URL in /v1/auth/config is invalid.".to_owned())?;
+            let client_id = clerk
+                .mac_client_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .unwrap_or(fallback_clerk_client_id);
+            let scope = if clerk.scopes.is_empty() {
+                fallback_clerk_scopes.to_owned()
+            } else {
+                clerk.scopes.join(" ")
+            };
+            parsed
+                .query_pairs_mut()
+                .append_pair("client_id", client_id)
+                .append_pair("response_type", "code")
+                .append_pair("redirect_uri", redirect_uri)
+                .append_pair("scope", &scope)
+                .append_pair("state", state)
+                .append_pair("code_challenge", challenge)
+                .append_pair("code_challenge_method", "S256");
+            Ok(parsed.into())
+        }
+        AuthConfig::Oidc {
+            api_origin, oidc, ..
+        } => {
+            let raw = oidc.authorize_url.trim();
+            if raw.is_empty() {
+                return Err("OIDC authorizeUrl is missing from /v1/auth/config.".to_owned());
+            }
+            let base = if raw.starts_with('/') {
+                format!("{}{raw}", api_origin.trim_end_matches('/'))
+            } else {
+                raw.to_owned()
+            };
+            let mut parsed = Url::parse(&base)
+                .map_err(|_| "OIDC authorizeUrl in /v1/auth/config is invalid.".to_owned())?;
+            parsed
+                .query_pairs_mut()
+                .append_pair("flow", "mac")
+                .append_pair("redirect_uri", redirect_uri)
+                .append_pair("state", state)
+                .append_pair("code_challenge", challenge)
+                .append_pair("code_challenge_method", "S256");
+            Ok(parsed.into())
+        }
+    }
+}
+
+/// Checks whether a server response body indicates that this host is waiting for an org admin
+/// to approve it (`error.code == "device_pending_approval"`).
+pub fn device_pending_approval_reason(status: u16, body: &str) -> Option<String> {
+    if status != 403 && status != 202 {
+        return None;
+    }
+    let parsed: serde_json::Value = serde_json::from_str(body).ok()?;
+    let error = parsed.get("error").unwrap_or(&parsed);
+    let code = error.get("code")?.as_str()?;
+    if code != "device_pending_approval" {
+        return None;
+    }
+    let message = error
+        .get("message")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .unwrap_or("This device is waiting for an organization admin to approve it.");
+    Some(message.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+
+    #[test]
+    fn parses_clerk_auth_config_and_builds_pkce_url() {
+        let json = r#"{
+            "provider": "clerk",
+            "apiOrigin": "https://api.sikemux.com",
+            "appOrigin": "https://app.sikemux.com",
+            "clerk": {
+                "issuer": "https://clerk.sikemux.com",
+                "publishableKey": "pk_live_abc",
+                "macClientId": "mac_client_1",
+                "authorizeUrl": "https://clerk.sikemux.com/oauth/authorize",
+                "scopes": ["openid", "profile", "email"]
+            }
+        }"#;
+        let parsed: AuthConfig = serde_json::from_str(json).expect("clerk config");
+        assert_eq!(parsed.provider_name(), "clerk");
+        assert_eq!(parsed.app_origin(), "https://app.sikemux.com");
+
+        let url = mac_authorize_url(
+            &parsed,
+            "http://127.0.0.1:41234/callback",
+            "state-123",
+            "challenge-abc",
+            "https://fallback.example",
+            "fallback_id",
+            "email profile",
+        )
+        .expect("authorize url");
+        let parsed_url = Url::parse(&url).unwrap();
+        let params: HashMap<_, _> = parsed_url.query_pairs().into_owned().collect();
+        assert_eq!(
+            parsed_url.origin().ascii_serialization(),
+            "https://clerk.sikemux.com"
+        );
+        assert_eq!(parsed_url.path(), "/oauth/authorize");
+        assert_eq!(params["client_id"], "mac_client_1");
+        assert_eq!(params["scope"], "openid profile email");
+        assert_eq!(params["redirect_uri"], "http://127.0.0.1:41234/callback");
+        assert_eq!(params["code_challenge"], "challenge-abc");
+        assert_eq!(params["code_challenge_method"], "S256");
+        assert_eq!(params["state"], "state-123");
+    }
+
+    #[test]
+    fn parses_oidc_auth_config_and_builds_bff_mac_url() {
+        let json = r#"{
+            "provider": "oidc",
+            "apiOrigin": "https://sikemux.acme.internal",
+            "appOrigin": "https://app.sikemux.acme.internal",
+            "oidc": {
+                "providerKind": "microsoft",
+                "label": "Acme Entra ID",
+                "authorizeUrl": "https://sikemux.acme.internal/v1/auth/oidc/start",
+                "pkceRequired": true
+            }
+        }"#;
+        let parsed: AuthConfig = serde_json::from_str(json).expect("oidc config");
+        assert_eq!(parsed.provider_name(), "oidc");
+        assert_eq!(parsed.oidc_provider_kind(), Some("microsoft"));
+        assert_eq!(parsed.provider_label(), Some("Acme Entra ID"));
+
+        let url = mac_authorize_url(
+            &parsed,
+            "http://127.0.0.1:45555/callback",
+            "state-xyz",
+            "challenge-xyz",
+            "https://clerk.sikemux.com",
+            "clerk_id",
+            "email profile",
+        )
+        .expect("oidc authorize url");
+        let parsed_url = Url::parse(&url).unwrap();
+        let params: HashMap<_, _> = parsed_url.query_pairs().into_owned().collect();
+        assert_eq!(
+            parsed_url.origin().ascii_serialization(),
+            "https://sikemux.acme.internal"
+        );
+        assert_eq!(parsed_url.path(), "/v1/auth/oidc/start");
+        assert_eq!(params["flow"], "mac");
+        assert_eq!(params["redirect_uri"], "http://127.0.0.1:45555/callback");
+        assert_eq!(params["code_challenge"], "challenge-xyz");
+        assert_eq!(params["code_challenge_method"], "S256");
+        assert_eq!(params["state"], "state-xyz");
+        assert!(!params.contains_key("client_id"));
+    }
+
+    #[test]
+    fn validates_api_urls_strictly() {
+        assert_eq!(
+            validate_api_url("https://api.acme.internal/").unwrap(),
+            "https://api.acme.internal"
+        );
+        assert_eq!(
+            validate_api_url("https://api.acme.internal:8443/").unwrap(),
+            "https://api.acme.internal:8443"
+        );
+        assert_eq!(
+            validate_api_url("http://127.0.0.1:4000/").unwrap(),
+            "http://127.0.0.1:4000"
+        );
+        assert!(validate_api_url("http://api.acme.internal").is_err());
+        assert!(validate_api_url("https://api.acme.internal/v1").is_err());
+        assert!(validate_api_url("https://user:pass@api.acme.internal").is_err());
+        assert!(validate_api_url("").is_err());
+    }
+
+    #[test]
+    fn detects_device_pending_approval_error() {
+        let body = r#"{"error":{"code":"device_pending_approval","message":"Waiting for Acme IT approval."}}"#;
+        assert_eq!(
+            device_pending_approval_reason(403, body).as_deref(),
+            Some("Waiting for Acme IT approval.")
+        );
+        assert!(device_pending_approval_reason(401, body).is_none());
+        assert!(device_pending_approval_reason(403, r#"{"error":{"code":"forbidden"}}"#).is_none());
+    }
+}

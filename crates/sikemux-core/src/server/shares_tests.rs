@@ -164,6 +164,8 @@ async fn mixed_polyrepo_with_allowed_and_remoteless_children_remains_connectable
         flags: Vec::new(),
         features: None,
         last_fold_id: None,
+        pending_approval: false,
+        pending_approval_reason: None,
         orgs: vec![acme.clone()],
     });
 

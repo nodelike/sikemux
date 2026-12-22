@@ -986,6 +986,8 @@ mod add_account_tests {
             features: None,
             orgs,
             last_fold_id: last_fold_id.map(str::to_owned),
+            pending_approval: false,
+            pending_approval_reason: None,
         }
     }
 
