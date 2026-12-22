@@ -6,7 +6,7 @@
     "role": "owner",
     "name": "Kishore Gunalan (NODELIKE)",
     "email": "kishore.sensei@gmail.com",
-    "phone": "+91 8269004858",
+    "phone": "91-8269004858",
     "description": "Independent open-source systems and AI infrastructure builder based in Bengaluru, India (sole proprietorship NODELIKE, Udyam UDYAM-KR-03-0795566, website https://nodelike.com). Creator of Sikemux (native Rust/GPUI multi-agent coding workbench) and Anumana (open local-AI inference lab and QuantCliff-128K deterministic benchmark), and upstream contributor across 9 open inference engines including vLLM, SGLang, FlashInfer, llama.cpp, ExLlamaV3, and NVIDIA Hyperflare.",
     "webpageUrl": {
       "url": "https://github.com/nodelike"
@@ -108,7 +108,7 @@
         "guid": "foss-united-milestones",
         "status": "active",
         "name": "FOSS United India Project Grant (12-Month Milestone Plan)",
-        "description": "Milestone-based Indian FOSS grant for Sikemux and Anumana (disbursed across 4 quarterly milestones): M1 (Months 1-3) Linux AppImage/Flatpak/AUR packaging, SECURITY.md, automated regression suite, and FOSS United community talk/blog; M2 (Months 4-6) Open local-LLM integration (llama.cpp/vLLM/Ollama first-class local agent workflows in Sikemux) + zero-cloud E2EE mobile pairing; M3 (Months 7-9) Public QuantCliff-128K v2 benchmark suite and open kernel verification CLI; M4 (Months 10-12) Maintainer documentation, contributor onboarding sprint, and sustainable v1.0 release.",
+        "description": "Milestone-based Indian FOSS grant for Sikemux and Anumana (4 quarterly milestones): M1 (M1-M3) Linux AppImage/Flatpak/AUR packaging, SECURITY.md, regression suite, and FOSS United talk/blog; M2 (M4-M6) local-LLM workflows (llama.cpp/vLLM/Ollama) in Sikemux + zero-cloud E2EE mobile pairing; M3 (M7-M9) QuantCliff-128K v2 suite and open kernel verifier CLI; M4 (M10-M12) contributor docs, onboarding sprint, and sustainable v1.0 release.",
         "amount": 700000,
         "currency": "INR",
         "frequency": "one-time",
