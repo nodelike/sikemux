@@ -460,7 +460,7 @@ pub(crate) fn more(
     let page = page.downgrade();
     let menu = crate::ui::menu_button(
         SharedString::from("work-more-menu"),
-        gpui_kit::Anchor::BottomRight,
+        gpui_kit::Anchor::TopRight,
         trigger,
         move |popup, _, cx| {
             let (page, key) = (page.clone(), key.clone());
