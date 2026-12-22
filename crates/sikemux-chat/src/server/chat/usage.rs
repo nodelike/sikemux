@@ -10,7 +10,7 @@ use crate::sessions::context::read_session_context;
 use crate::sessions::roots::account_root;
 use sikemux_fold::ChatEventKind;
 
-use super::native::saved_window;
+use super::native::{chosen_compact_window, saved_window};
 use super::Chat;
 use sikemux_drivers::server::chat::cap::{claude_window, compact_at};
 
@@ -50,7 +50,10 @@ impl Chat {
                     .as_deref()
                     .filter(|model| *model != "default")
                     .or(saved.model.as_deref());
-                let compact = compact_at(size, claude_window(effective));
+                let account = account_root(kind, None, &launch.env);
+                let window = chosen_compact_window(account.as_deref(), &launch.env, effective)
+                    .unwrap_or_else(|| claude_window(effective));
+                let compact = compact_at(size, window);
                 fields.insert("compactAt".to_owned(), json!(compact));
             }
             if chat.generation == generation {

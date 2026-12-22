@@ -188,8 +188,12 @@ impl Reader {
             .ask(asked, reply, |reply| self.asking.responder(reply));
     }
 
-    fn purpose_answered(&self, purpose: &Purpose, result: Answered) {
+    fn purpose_answered(&mut self, purpose: &Purpose, result: Answered) {
         let Ok(answer) = result else { return };
+        if matches!(purpose, Purpose::Usage) {
+            self.compact_threshold_said(&answer);
+            return;
+        }
         let update = match purpose {
             Purpose::Title => text(&answer, "title")
                 .and_then(feed::title)
