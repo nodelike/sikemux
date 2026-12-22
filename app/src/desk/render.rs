@@ -176,17 +176,20 @@ pub fn pane(
             pages_desk(bench, drawn, agent, window, cx)
         }
     };
+    let drop_group = SharedString::from(format!("desk-drop-{agent}"));
     let content = div()
         .relative()
         .size_full()
         .min_w_0()
         .flex()
         .flex_col()
-        .when(local_desk, |pane| takes_file_drops(pane, agent, cx))
+        .when(local_desk, |pane| {
+            takes_file_drops(pane.group(drop_group.clone()), agent, cx)
+        })
         .child(head)
         .child(shown)
         .when(local_desk && cx.has_active_drag(), |pane| {
-            pane.child(gpui_kit::deferred(drop_hint(cx)))
+            pane.child(drop_hint(drop_group, cx))
         });
     frame(bench, agent, kind, content, cx)
 }
@@ -208,17 +211,20 @@ fn takes_file_drops(
     )
 }
 
-fn drop_hint(cx: &App) -> gpui_kit::Div {
+fn drop_hint(group: SharedString, cx: &App) -> gpui_kit::Div {
     let t = Tokens::get(cx);
+    // Uses `group_drag_over` on the desk pane rather than `drag_over` on a deferred overlay so
+    // occluded composers inside the desk keep this hint hidden and paint their own drop target.
     div()
+        .group("desk-drop-hint")
         .absolute()
         .inset_0()
         .pt(px(HEAD))
         .px(px(10.))
         .pb(px(10.))
         .invisible()
-        .drag_over::<ExternalPaths>(|style, _, _, _| style.visible())
-        .drag_over::<crate::drag::DraggedPath>(|style, _, _, _| style.visible())
+        .group_drag_over::<ExternalPaths>(group.clone(), |style| style.visible())
+        .group_drag_over::<crate::drag::DraggedPath>(group, |style| style.visible())
         .child(
             div()
                 .size_full()
@@ -1035,6 +1041,12 @@ fn pages_desk(
         .as_ref()
         .filter(|_| !is_received_chat)
         .map(|_| page_foot(bench, agent, cx));
+    if foot.is_none() {
+        bench.with_engine(cx, |engine| {
+            engine.set_foot(agent, None);
+            Ok(())
+        });
+    }
     let asked = (shown.as_deref()).and_then(|page| bench.asked_about(page, agent, cx));
     let shown_front = front.filter(|_| opening.is_none());
     let is_projected = projected_front.is_some();
@@ -1919,11 +1931,19 @@ fn simulator_desk(bench: &Workbench, agent: &str, cx: &mut Context<Workbench>) -
 
 #[cfg(test)]
 mod tests {
+    use std::cell::{Cell, RefCell};
     use std::path::PathBuf;
+    use std::rc::Rc;
 
+    use gpui::{
+        canvas, div, point, px, size, Context, ExternalPaths, FileDropEvent, InteractiveElement,
+        IntoElement, ParentElement, PlatformInput, Render, SharedString, Styled, TestAppContext,
+        Window,
+    };
+    use gpui_kit::prelude::FluentBuilder;
     use sikemux_browser::BrowserTab;
 
-    use super::tab_shows_agent_driving;
+    use super::{drop_hint, tab_shows_agent_driving};
 
     fn browser_tab(id: &str, acting: bool) -> BrowserTab {
         BrowserTab {
@@ -1969,5 +1989,152 @@ mod tests {
         assert!(!tab_shows_agent_driving(&preview_artifact));
         assert!(!tab_shows_agent_driving(&grouped_artifact));
         assert!(!tab_shows_agent_driving(&pinned_page_artifact));
+    }
+
+    struct DeskWithComposer {
+        desk_drops: Rc<RefCell<Vec<Vec<PathBuf>>>>,
+        composer_drops: Rc<RefCell<Vec<Vec<PathBuf>>>>,
+        desk_hint_painted: Rc<Cell<bool>>,
+        composer_hint_painted: Rc<Cell<bool>>,
+    }
+
+    impl Render for DeskWithComposer {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let group = SharedString::from("desk-drop-test");
+            let desk_drops = self.desk_drops.clone();
+            let composer_drops = self.composer_drops.clone();
+            let desk_hint_painted = self.desk_hint_painted.clone();
+            let composer_hint_painted = self.composer_hint_painted.clone();
+            let composer = div()
+                .absolute()
+                .left(px(100.))
+                .right(px(100.))
+                .bottom(px(20.))
+                .h(px(120.))
+                .occlude()
+                .on_drop(move |dropped: &ExternalPaths, _, _| {
+                    composer_drops.borrow_mut().push(dropped.paths().to_vec());
+                })
+                .when(cx.has_active_drag(), |area| {
+                    area.child(gpui_kit::deferred(
+                        div()
+                            .absolute()
+                            .inset(px(10.))
+                            .invisible()
+                            .drag_over::<ExternalPaths>(|style, _, _, _| style.visible())
+                            .child(canvas(
+                                |_, _, _| {},
+                                move |_, _, _, _| composer_hint_painted.set(true),
+                            )),
+                    ))
+                });
+            div()
+                .relative()
+                .size_full()
+                .group(group.clone())
+                .on_drop(move |dropped: &ExternalPaths, _, _| {
+                    desk_drops.borrow_mut().push(dropped.paths().to_vec());
+                })
+                .child(composer)
+                .when(cx.has_active_drag(), |pane| {
+                    pane.child(drop_hint(group, cx).child(canvas(
+                        |_, _, _| {},
+                        move |_, _, _, _| desk_hint_painted.set(true),
+                    )))
+                })
+        }
+    }
+
+    #[gpui::test]
+    fn dropping_files_on_desk_composer_attaches_there_instead_of_opening_on_desk(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::install(cx);
+        });
+        let desk_drops = Rc::new(RefCell::new(Vec::new()));
+        let composer_drops = Rc::new(RefCell::new(Vec::new()));
+        let desk_hint_painted = Rc::new(Cell::new(false));
+        let composer_hint_painted = Rc::new(Cell::new(false));
+        let (_, window) = cx.add_window_view({
+            let desk_drops = desk_drops.clone();
+            let composer_drops = composer_drops.clone();
+            let desk_hint_painted = desk_hint_painted.clone();
+            let composer_hint_painted = composer_hint_painted.clone();
+            move |_, _| DeskWithComposer {
+                desk_drops,
+                composer_drops,
+                desk_hint_painted,
+                composer_hint_painted,
+            }
+        });
+        window.simulate_resize(size(px(800.), px(600.)));
+        window.run_until_parked();
+
+        let over_composer = point(px(400.), px(520.));
+        let over_desk = point(px(400.), px(200.));
+        let image = PathBuf::from("/tmp/screenshot.png");
+        let doc = PathBuf::from("/tmp/notes.md");
+
+        window.update(|window, cx| {
+            window.dispatch_event(
+                PlatformInput::FileDrop(FileDropEvent::Entered {
+                    position: over_composer,
+                    paths: ExternalPaths(smallvec::smallvec![image.clone()]),
+                }),
+                cx,
+            );
+            desk_hint_painted.set(false);
+            composer_hint_painted.set(false);
+            window.draw(cx).clear(cx);
+            assert!(
+                composer_hint_painted.get(),
+                "composer drop hint should paint while dragging over an occluded composer"
+            );
+            assert!(
+                !desk_hint_painted.get(),
+                "desk drop hint should stay hidden while dragging over an occluded composer"
+            );
+            window.dispatch_event(
+                PlatformInput::FileDrop(FileDropEvent::Submit {
+                    position: over_composer,
+                }),
+                cx,
+            );
+            window.dispatch_event(PlatformInput::FileDrop(FileDropEvent::Exited), cx);
+        });
+        assert_eq!(*composer_drops.borrow(), vec![vec![image]]);
+        assert!(desk_drops.borrow().is_empty());
+
+        window.update(|window, cx| {
+            window.dispatch_event(
+                PlatformInput::FileDrop(FileDropEvent::Entered {
+                    position: over_desk,
+                    paths: ExternalPaths(smallvec::smallvec![doc.clone()]),
+                }),
+                cx,
+            );
+            desk_hint_painted.set(false);
+            composer_hint_painted.set(false);
+            window.draw(cx).clear(cx);
+            assert!(
+                desk_hint_painted.get(),
+                "desk drop hint should appear when dragging over desk outside composers"
+            );
+            assert!(
+                !composer_hint_painted.get(),
+                "composer drop hint should stay hidden when dragging outside the composer"
+            );
+            window.dispatch_event(
+                PlatformInput::FileDrop(FileDropEvent::Submit {
+                    position: over_desk,
+                }),
+                cx,
+            );
+            window.dispatch_event(PlatformInput::FileDrop(FileDropEvent::Exited), cx);
+        });
+        assert_eq!(*desk_drops.borrow(), vec![vec![doc]]);
+        assert_eq!(composer_drops.borrow().len(), 1);
     }
 }

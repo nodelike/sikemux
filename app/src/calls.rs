@@ -35,7 +35,9 @@ mod popover;
 mod prose;
 pub(crate) mod reply;
 use card::*;
-pub(crate) use page::{composer_column, next_deck_until, project_of, waiting_on_desk, Foot, Page};
+pub(crate) use page::{
+    composer_column, next_deck_until, project_of, takes_files, waiting_on_desk, Foot, Page,
+};
 pub(crate) use popover::chip;
 pub use popover::InChat;
 use popover::*;
