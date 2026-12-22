@@ -321,7 +321,7 @@ fn of_item(item: &WorkStreamItem, call: Option<&PersonCall>, from: &Sources) -> 
             .map_or(Holder::You, |name| holder_of(name, item.requester_agent)),
         owner: (item.owner.as_deref())
             .filter(|name| !name.trim().is_empty())
-            .map(|name| holder_of(name, false)),
+            .map(|name| holder_of(name, item.state != WorkState::WithOthers)),
         group: item.group.clone(),
         stage: item.stage.clone(),
         choices: (item.quick_actions.iter())
