@@ -134,7 +134,11 @@ struct StubSink {
     questions: Mutex<Vec<Value>>,
     work_started: Mutex<usize>,
     after_compact: Mutex<Option<String>>,
+<<<<<<< HEAD
     gifs: std::sync::atomic::AtomicBool,
+=======
+    account_moved: std::sync::atomic::AtomicBool,
+>>>>>>> 12b5ccbe21 (Fix Antigravity account switch auth and third-party quota selection)
     done: tokio::sync::Notify,
 }
 
@@ -147,7 +151,11 @@ impl StubSink {
             questions: Mutex::new(Vec::new()),
             work_started: Mutex::new(0),
             after_compact: Mutex::new(None),
+<<<<<<< HEAD
             gifs: std::sync::atomic::AtomicBool::new(true),
+=======
+            account_moved: std::sync::atomic::AtomicBool::new(false),
+>>>>>>> 12b5ccbe21 (Fix Antigravity account switch auth and third-party quota selection)
             done: tokio::sync::Notify::new(),
         })
     }
@@ -211,7 +219,8 @@ impl super::super::session::SinkPort for StubSink {
         false
     }
     fn account_moved(&self) -> bool {
-        false
+        self.account_moved
+            .load(std::sync::atomic::Ordering::Acquire)
     }
     fn running(&self) -> bool {
         true
@@ -2642,4 +2651,99 @@ async fn antigravity_open_recovers_with_new_session_when_trajectory_db_is_missin
         opening.await.expect("open task completes").is_err(),
         "permission error must not silently discard the session"
     );
+}
+
+#[tokio::test]
+async fn antigravity_account_move_falls_back_to_new_session_on_auth_error() {
+    let (driver, sink, mut rx) = test_driver();
+    sink.account_moved
+        .store(true, std::sync::atomic::Ordering::Release);
+    let mut launch = test_launch("antigravity");
+    launch.resume_id = Some("old-account-session".to_owned());
+
+    let rpc = driver.rpc.clone();
+    let responder = tokio::spawn(async move {
+        let load = rx.recv().await.expect("session/load request");
+        assert_eq!(load["method"], AGENT_METHOD_NAMES.session_load);
+        rpc.read(json!({
+            "jsonrpc": "2.0",
+            "id": load["id"],
+            "error": { "code": -32000, "message": "Authentication required" }
+        }));
+
+        let new_session = rx.recv().await.expect("session/new fallback request");
+        assert_eq!(new_session["method"], AGENT_METHOD_NAMES.session_new);
+        rpc.read(json!({
+            "jsonrpc": "2.0",
+            "id": new_session["id"],
+            "result": { "sessionId": "fresh-target-session" }
+        }));
+    });
+
+    let (session_id, _) = Acp::open(&driver, &launch, None, super::backend::Reopens::Load)
+        .await
+        .expect("cross-account auth failure on session/load falls back to session/new");
+    responder.await.expect("responder finishes");
+    assert_eq!(session_id, "fresh-target-session");
+}
+
+#[tokio::test]
+async fn antigravity_account_move_still_reports_sign_in_when_new_session_also_requires_auth() {
+    let (driver, sink, mut rx) = test_driver();
+    sink.account_moved
+        .store(true, std::sync::atomic::Ordering::Release);
+    let mut launch = test_launch("antigravity");
+    launch.resume_id = Some("old-account-session".to_owned());
+
+    let rpc = driver.rpc.clone();
+    let responder = tokio::spawn(async move {
+        let load = rx.recv().await.expect("session/load request");
+        assert_eq!(load["method"], AGENT_METHOD_NAMES.session_load);
+        rpc.read(json!({
+            "jsonrpc": "2.0",
+            "id": load["id"],
+            "error": { "code": -32000, "message": "Authentication required" }
+        }));
+
+        let new_session = rx.recv().await.expect("session/new fallback request");
+        assert_eq!(new_session["method"], AGENT_METHOD_NAMES.session_new);
+        rpc.read(json!({
+            "jsonrpc": "2.0",
+            "id": new_session["id"],
+            "error": { "code": -32000, "message": "Authentication required" }
+        }));
+    });
+
+    let refused = Acp::open(&driver, &launch, None, super::backend::Reopens::Load)
+        .await
+        .expect_err("target account that is truly signed out still fails with SignIn");
+    responder.await.expect("responder finishes");
+    assert!(matches!(refused, Refused::SignIn(_)));
+}
+
+#[tokio::test]
+async fn antigravity_same_account_auth_error_does_not_open_fresh_session() {
+    let (driver, _sink, mut rx) = test_driver();
+    let mut launch = test_launch("antigravity");
+    launch.resume_id = Some("existing-session".to_owned());
+
+    let rpc = driver.rpc.clone();
+    let responder = tokio::spawn(async move {
+        let load = rx.recv().await.expect("session/load request");
+        assert_eq!(load["method"], AGENT_METHOD_NAMES.session_load);
+        rpc.read(json!({
+            "jsonrpc": "2.0",
+            "id": load["id"],
+            "error": { "code": -32000, "message": "Authentication required" }
+        }));
+        rx
+    });
+
+    let refused = Acp::open(&driver, &launch, None, super::backend::Reopens::Load)
+        .await
+        .expect_err("same-account auth error surfaces SignIn without opening a new session");
+    let mut rx = responder.await.expect("responder finishes");
+    assert!(matches!(refused, Refused::SignIn(_)));
+    drop(driver);
+    assert!(rx.recv().await.is_none());
 }

@@ -540,7 +540,7 @@ impl Acp {
                 Refused::Other(said) | Refused::SignIn(said) if session_gone(&said) => {
                     Self::open_new(driver, launch, brief, servers).await
                 }
-                Refused::Other(said)
+                Refused::Other(said) | Refused::SignIn(said)
                     if driver.antigravity
                         && driver.sink.account_moved()
                         && !sounds_offline(&said) =>
