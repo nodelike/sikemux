@@ -10,6 +10,7 @@ import { bodyLimit } from "hono/body-limit";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
 
 import type { SignatureReplayStore } from "./auth.ts";
+import type { ServerExtension } from "./extension.ts";
 import type { Logger } from "./log.ts";
 
 export interface Env {
@@ -18,6 +19,7 @@ export interface Env {
     log: Logger;
     trustedProxyHops: number;
     replayStore?: SignatureReplayStore;
+    extension?: ServerExtension;
   };
 }
 
@@ -83,6 +85,7 @@ export function requestContext(
   log: Logger,
   trustedProxyHops = 1,
   replayStore?: SignatureReplayStore,
+  extension?: ServerExtension,
 ): MiddlewareHandler<Env> {
   return async (c, next) => {
     const requestId = crypto.randomUUID();
@@ -91,6 +94,7 @@ export function requestContext(
     c.set("log", log.child({ requestId }));
     c.set("trustedProxyHops", trustedProxyHops);
     if (replayStore) c.set("replayStore", replayStore);
+    if (extension) c.set("extension", extension);
     c.header("x-request-id", requestId);
     await next();
     c.get("log").info(

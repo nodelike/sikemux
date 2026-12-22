@@ -7,6 +7,7 @@ import type {
   AccountProfile,
   Allowance,
   ApprovedHost,
+  AuthConfig,
   BillingCatalog,
   BillingLink,
   BillingOverview,
@@ -174,6 +175,8 @@ export function apiClient(send: Send) {
     getHealth: () => send<Health>("GET", `/v1/health`),
     /** The relays apps connect through and the oldest app version still served. */
     getNetwork: () => send<Network>("GET", `/v1/network`),
+    /** Which authentication provider this server uses and where clients start sign-in. */
+    getAuthConfig: () => send<AuthConfig>("GET", `/v1/auth/config`),
     /** A one-time value for a device to sign before it registers. */
     createChallenge: () => send<Challenge>("POST", `/v1/devices/challenge`),
     /** Add a device to your account, or update it. */

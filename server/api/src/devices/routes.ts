@@ -25,6 +25,8 @@ export function deviceRoutes(
     | "verifier"
     | "limiter"
     | "clerk"
+    | "authProvider"
+    | "sessionRevoker"
     | "push"
     | "join"
     | "extension"
@@ -35,8 +37,11 @@ export function deviceRoutes(
     verifier,
     limiter,
     clerk,
+    authProvider,
+    sessionRevoker,
     extension,
   } = services;
+  const sessions = sessionRevoker ?? authProvider?.sessions ?? clerk;
 
   return (
     new Hono<AuthEnv>()
@@ -102,12 +107,12 @@ export function deviceRoutes(
                   reason,
                   actor: `user:${userId}`,
                   detail: { via },
-                  endsSession: clerk !== null,
+                  endsSession: sessions !== null,
                 },
                 extension,
               );
               const signOut =
-                clerk && device.role === "host" && reason === "removed"
+                sessions && device.role === "host" && reason === "removed"
                   ? await signOutAfterHostRemoval(
                       trx,
                       userId,
@@ -121,14 +126,14 @@ export function deviceRoutes(
             "removed a device",
           );
           if (reason === "removed" && device.clerk_session_id)
-            await revokeRemovedSession(db, clerk, c.get("log"), key).catch(
+            await revokeRemovedSession(db, sessions, c.get("log"), key).catch(
               (error: unknown) =>
                 c
                   .get("log")
                   .warn({ err: error }, "could not revoke the session"),
             );
-          if (clerk && signOut)
-            await endSignOut(db, clerk, c.get("log"), signOut).catch(
+          if (sessions && signOut)
+            await endSignOut(db, sessions, c.get("log"), signOut).catch(
               (error: unknown) =>
                 c
                   .get("log")

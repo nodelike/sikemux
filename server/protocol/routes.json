@@ -35,6 +35,23 @@
       }
     },
     {
+      "method": "get",
+      "path": "/v1/auth/config",
+      "operationId": "getAuthConfig",
+      "summary": "Which authentication provider this server uses and where clients start sign-in",
+      "auth": "none",
+      "responses": {
+        "200": {
+          "description": "The public authentication discovery payload. Cacheable for five minutes.",
+          "body": "AuthConfig"
+        },
+        "429": {
+          "description": "Too many requests from this address.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
       "method": "post",
       "path": "/v1/devices/challenge",
       "operationId": "createChallenge",

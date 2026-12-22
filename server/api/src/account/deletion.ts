@@ -10,7 +10,12 @@ import type { Logger } from "../log.ts";
 import { endAccountPages } from "../pages/store.ts";
 import { retryLater } from "../retry.ts";
 import { removePageFiles, type StashFiles } from "../stash/files.ts";
-import { endSessionInClerk, type ClerkBackend } from "./clerk.ts";
+import {
+  endAuthSession,
+  type IdentityDirectory,
+  type SessionRevoker,
+} from "../auth-provider.ts";
+import type { ClerkBackend } from "./clerk.ts";
 
 /**
  * How long a deleted account can still be restored. Then the sign-in is deleted in Clerk and
@@ -219,19 +224,20 @@ async function recordClerkDeletion(
 }
 
 /**
- * Asks Clerk to delete the user, unless another attempt holds the account or Clerk already did.
- * Returns whether the user is gone from Clerk. A failure is recorded for the sweeper to retry.
+ * Asks the active identity provider to delete the user, unless another attempt holds the account
+ * or it was already deleted. Returns whether the user is gone from the provider. A failure is
+ * recorded for the sweeper to retry.
  */
 export async function deleteInClerk(
   db: Kysely<Tables>,
-  clerk: ClerkBackend | null,
+  directory: Pick<IdentityDirectory, "deleteUser"> | null,
   log: Logger,
   userId: string,
 ): Promise<boolean> {
-  if (!clerk) {
+  if (!directory) {
     log.warn(
       { userId },
-      "CLERK_SECRET_KEY is not set, so deleting this user in Clerk waits until it is",
+      "identity directory is not configured, so deleting this user at the provider waits until it is",
     );
     return false;
   }
@@ -247,7 +253,7 @@ export async function deleteInClerk(
     if (!user) return false;
     if (user.clerk_deleted_at) return true;
     try {
-      await clerk.deleteUser(userId);
+      await directory.deleteUser(userId);
     } catch (error) {
       await trx
         .updateTable("users")
@@ -263,25 +269,25 @@ export async function deleteInClerk(
       return false;
     }
     await recordClerkDeletion(trx, userId, "system");
-    log.info({ userId }, "deleted the user in Clerk");
+    log.info({ userId }, "deleted the user at the identity provider");
     return true;
   });
 }
 
 /**
- * Revokes the Clerk session that registered a phone removed from elsewhere, so the phone cannot
+ * Revokes the session that registered a phone removed from elsewhere, so the phone cannot
  * sign itself back in. A failure is recorded for the sweeper to retry.
  */
 export async function revokeRemovedSession(
   db: Kysely<Tables>,
-  clerk: ClerkBackend | null,
+  sessions: SessionRevoker | ClerkBackend | null,
   log: Logger,
   key: string,
 ): Promise<void> {
-  if (!clerk) {
+  if (!sessions) {
     log.warn(
       { key: key.slice(0, 8) },
-      "CLERK_SECRET_KEY is not set, so the removed phone's session stays signed in",
+      "session revoker is not configured, so the removed phone's session stays signed in",
     );
     return;
   }
@@ -297,7 +303,7 @@ export async function revokeRemovedSession(
       .executeTakeFirst();
     if (!tombstone?.clerk_session_id) return;
     try {
-      await endSessionInClerk(clerk, tombstone.clerk_session_id);
+      await endAuthSession(sessions, tombstone.clerk_session_id);
     } catch (error) {
       await trx
         .updateTable("removed_devices")

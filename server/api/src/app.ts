@@ -1,6 +1,7 @@
 import type { Network } from "@sikemux/protocol";
 import { Hono } from "hono";
 import { cors } from "hono/cors";
+import { etag } from "hono/etag";
 
 import type { AppleSignIn } from "./account/apple.ts";
 import {
@@ -16,6 +17,12 @@ import {
 import type { ClerkBackend } from "./account/clerk.ts";
 import { accountRoutes } from "./account/routes.ts";
 import { SignatureReplayStore, type Verifier } from "./auth.ts";
+import {
+  defaultClerkDiscoveryConfig,
+  type AuthProvider,
+  type IdentityDirectory,
+  type SessionRevoker,
+} from "./auth-provider.ts";
 import type { Database } from "./db.ts";
 import type { ServerExtension } from "./extension.ts";
 import type { BugBot } from "./bugs/githubApp.ts";
@@ -84,8 +91,14 @@ export interface Services {
   /** Whether plaintext link-preview metadata (title, shared_by, kind) is stored on shared pages (defaults to true). */
   pagePreviewEnabled?: boolean;
   relayAccess: RelayAccess;
-  /** Clerk's Backend API, or null when CLERK_SECRET_KEY is not set. */
+  /** Clerk's Backend API, or null when CLERK_SECRET_KEY is not set or AUTH_PROVIDER !== "clerk". */
   clerk: ClerkBackend | null;
+  /** Active authentication provider seam (defaults to Clerk discovery when omitted in tests). */
+  authProvider?: AuthProvider | undefined;
+  /** Identity directory backing profiles, verified domains, and account deletion. */
+  identityDirectory?: IdentityDirectory | null | undefined;
+  /** Session revoker backing host/device removal sign-outs. */
+  sessionRevoker?: SessionRevoker | null | undefined;
   /** The store reviewers' demo account, or null when REVIEW_ACCOUNT_USER_ID is not set. */
   review: ReviewAccount | null;
   /** Apple's token endpoints, or null when APPLE_SIGNIN_KEY_FILE is not set. */
@@ -140,23 +153,41 @@ export function createApp(services: Services) {
   const replayStore =
     services.replayStore ?? new SignatureReplayStore(database.db);
 
+  const resolved: Services = services.authProvider
+    ? {
+        ...services,
+        verifier: services.authProvider.verifier,
+        macSignIn: services.authProvider.macSignIn,
+        identityDirectory:
+          services.identityDirectory !== undefined
+            ? services.identityDirectory
+            : services.authProvider.directory,
+        sessionRevoker:
+          services.sessionRevoker !== undefined
+            ? services.sessionRevoker
+            : services.authProvider.sessions,
+      }
+    : services;
+
   app.use(
     requestContext(
       log,
       services.trustedProxyHops ?? DEFAULT_TRUSTED_PROXY_HOPS,
       replayStore,
+      services.extension,
     ),
   );
   app.route("/internal", relayAccessRoutes(relayAccess, relayAccessToken));
   // Senders such as GitHub post every account's webhooks from a few addresses, so each webhook
   // has its own limit instead of the address's.
-  app.route("/v1/hooks", hookReceiveRoutes(services));
-  services.extension?.registerPreLimitRoutes?.(app, services);
+  app.route("/v1/hooks", hookReceiveRoutes(resolved));
+  services.extension?.registerPreLimitRoutes?.(app, resolved);
   app.use(limit<Env>(limiter, "address", 1800, clientAddress));
-  app.route("/internal/shared-pages", previewRoutes(services));
+  app.route("/internal/shared-pages", previewRoutes(resolved));
   app.use(
     cors({
       origin: appOrigin,
+      credentials: true,
       allowMethods: ["GET", "POST", "PUT", "PATCH", "DELETE"],
       // The web app sends Sentry's trace headers, so its requests and the API's spans join up.
       allowHeaders: [
@@ -166,47 +197,66 @@ export function createApp(services: Services) {
         "sentry-trace",
         "baggage",
         "x-page-proof",
+        "x-sikemux-auth",
         ...(services.extension?.extraCorsHeaders ?? []),
       ],
       exposeHeaders: ["etag", "x-request-id"],
       maxAge: 600,
     }),
   );
+  services.extension?.registerMiddleware?.(app, resolved);
   // The stash takes files, so it limits its own bodies.
-  app.route("/v1/stash", stashRoutes(services));
+  app.route("/v1/stash", stashRoutes(resolved));
   // A vault rotation carries every entry sealed again, so the vault limits its own bodies too.
-  app.route("/v1/vault", vaultRoutes(services));
+  app.route("/v1/vault", vaultRoutes(resolved));
   // A push carries many sealed documents and a mod's files are uploaded, so mods limit their own bodies too.
-  app.route("/v1/mods", modRoutes(services));
+  app.route("/v1/mods", modRoutes(resolved));
   // A shared page is uploaded whole, so pages limit their own bodies too.
-  app.route("/v1/pages", pageRoutes(services));
-  services.extension?.registerRawBodyRoutes?.(app, services);
+  app.route("/v1/pages", pageRoutes(resolved));
+  services.extension?.registerRawBodyRoutes?.(app, resolved);
   app.use(limitBody());
 
   app.route("/v1/health", healthRoutes(database));
   app.route("/v1/network", networkRoutes(network, limiter));
-  app.route("/v1/devices", deviceRoutes(services));
-  app.route("/v1/host-sign-ins", hostSignInRoutes(services));
-  app.route("/v1/mac-sign-ins", macSignInRoutes(services));
-  app.route("/v1/review-sign-in", reviewSignInRoutes(services));
-  app.route("/v1/account/profile", profileRoutes(services));
-  app.route("/v1/account/followed-releases", followedRoutes(services));
-  services.extension?.registerRoutes?.(app, services);
-  app.route("/v1/account", accountRoutes(services));
-  app.route(
-    "/v1/webhooks",
-    clerkWebhookRoutes(
-      database,
-      webhookSecret,
-      services.clerk,
-      services.review,
-      services.stash,
-      services.extension,
-    ),
+  const discoveryConfig = () =>
+    services.authProvider
+      ? services.authProvider.discoveryConfig()
+      : Promise.resolve(
+          defaultClerkDiscoveryConfig(appOrigin, services.apiOrigin),
+        );
+  app.get(
+    "/v1/auth/config",
+    limit<Env>(limiter, "auth-config", 60, clientAddress),
+    etag(),
+    async (c) => {
+      c.header("cache-control", "public, max-age=300");
+      return c.json(await discoveryConfig());
+    },
   );
-  app.route("/v1/hooks", hookRoutes(services));
-  app.route("/v1/bug-reports", bugReportRoutes(services));
-  app.route("/v1/oauth/broker", oauthBrokerRoutes(services));
+  app.route("/v1/devices", deviceRoutes(resolved));
+  app.route("/v1/host-sign-ins", hostSignInRoutes(resolved));
+  app.route("/v1/mac-sign-ins", macSignInRoutes(resolved));
+  app.route("/v1/review-sign-in", reviewSignInRoutes(resolved));
+  app.route("/v1/account/profile", profileRoutes(resolved));
+  app.route("/v1/account/followed-releases", followedRoutes(resolved));
+  services.extension?.registerRoutes?.(app, resolved);
+  app.route("/v1/account", accountRoutes(resolved));
+  if ((services.authProvider?.kind ?? "clerk") === "clerk") {
+    app.route(
+      "/v1/webhooks",
+      clerkWebhookRoutes(
+        database,
+        webhookSecret,
+        services.clerk,
+        services.review,
+        services.stash,
+        services.extension,
+      ),
+    );
+  }
+  app.route("/v1/hooks", hookRoutes(resolved));
+  app.route("/v1/bug-reports", bugReportRoutes(resolved));
+  app.route("/v1/oauth/broker", oauthBrokerRoutes(resolved));
   app.route("/updates", updateRoutes(limiter));
 
   app.notFound((c) =>

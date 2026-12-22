@@ -338,6 +338,21 @@ export class LiveSocket extends ChallengedSocket<
       if (owner !== undefined && device.user_id !== owner)
         throw new HelloRefused("the key belongs to another account");
       if (identity) await checkStanding(db, identity);
+      if (this.context.extension?.isDeviceStanding) {
+        const standing = await this.context.extension.isDeviceStanding(db, {
+          userId: device.user_id,
+          key: hello.key,
+          role: hello.role,
+        });
+        if (!standing.standing) {
+          throw new HelloRefused(
+            standing.message ??
+              (standing.reason === "pending_approval"
+                ? "device pending approval"
+                : "device not permitted"),
+          );
+        }
+      }
       return {
         role: hello.role,
         userId: device.user_id,
@@ -382,7 +397,17 @@ export class LiveSocket extends ChallengedSocket<
       .select("user_id")
       .where("key", "=", who.key)
       .executeTakeFirst();
-    if (device?.user_id === who.userId) return null;
+    if (device?.user_id === who.userId) {
+      if (this.context.extension?.isDeviceStanding) {
+        const standing = await this.context.extension.isDeviceStanding(db, {
+          userId: who.userId,
+          key: who.key,
+          role: who.role,
+        });
+        if (!standing.standing) return "removed";
+      }
+      return null;
+    }
     const gone = await db
       .selectFrom("removed_devices")
       .select("reason")

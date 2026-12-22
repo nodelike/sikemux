@@ -46,7 +46,8 @@
         "unavailable",
         "reverify_required",
         "address_proven",
-        "same_account"
+        "same_account",
+        "device_pending_approval"
       ]
     }
   }

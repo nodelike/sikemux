@@ -1,15 +1,82 @@
-import type { Account, TeamAccess } from "@sikemux/protocol";
+import type {
+  Account,
+  Channel,
+  DeviceRole,
+  Platform,
+  TeamAccess,
+} from "@sikemux/protocol";
 import type { Hono } from "hono";
 import type { Kysely, Transaction } from "kysely";
 
 import type { ClerkBackend } from "./account/clerk.ts";
 import type { Services } from "./app.ts";
 import type { Actor } from "./audit.ts";
+import type { Identity, StandingCache } from "./auth.ts";
+import type { AuthProvider } from "./auth-provider.ts";
+import type { Config } from "./config.ts";
 import type { Database, Tables } from "./db.ts";
 import type { Env } from "./http.ts";
 import type { Hub } from "./live/hub.ts";
 import type { Logger } from "./log.ts";
 import type { Migration } from "./migrations.ts";
+
+export interface AuthProviderContext {
+  config: Config;
+  db: Kysely<Tables>;
+  log: Logger;
+  standingCache: StandingCache;
+}
+
+export interface DeviceRegistrationEvent {
+  userId: string;
+  key: string;
+  role: DeviceRole;
+  name: string;
+  platform: Platform;
+  channel: Channel | null;
+  via: Identity["via"] | "code";
+  added: boolean;
+}
+
+export type DeviceStandingResult =
+  | { standing: true }
+  | {
+      standing: false;
+      reason: "pending_approval" | "denied";
+      message?: string;
+    };
+
+/**
+ * Org-agnostic autonomy/YOLO policy shape exchanged through the MIT extension hook.
+ * Extensions define their own policy modes and rule payloads without hardcoding
+ * departments, groups, stages, or environments in core.
+ */
+export interface OrgAutonomyPolicy {
+  orgId: string;
+  mode: string;
+  updatedAt: string;
+  rules?: Record<string, unknown>;
+}
+
+export interface OrgAutonomyPolicyExtension {
+  /** Reads active autonomy policies for every org this user belongs to. */
+  getForUser?: (
+    db: Kysely<Tables>,
+    userId: string,
+  ) => Promise<OrgAutonomyPolicy[]>;
+  /** Reads the active autonomy policy for a single org, or null when unset. */
+  getForOrg?: (
+    db: Kysely<Tables>,
+    orgId: string,
+  ) => Promise<OrgAutonomyPolicy | null>;
+  /** Persists or syncs an org autonomy policy change. */
+  sync?: (
+    db: Kysely<Tables>,
+    userId: string,
+    orgId: string,
+    policy: OrgAutonomyPolicy,
+  ) => Promise<OrgAutonomyPolicy>;
+}
 
 export interface AccountMergeConflict {
   provider: string;
@@ -30,10 +97,17 @@ export interface AccountMergeExtensionResult {
  * Every hook is optional and falls back to solo behavior when omitted.
  */
 export interface ServerExtension {
+  /** Optional custom authentication provider factory (required when AUTH_PROVIDER=oidc). */
+  createAuthProvider?: (
+    ctx: AuthProviderContext,
+  ) => Promise<AuthProvider> | AuthProvider;
+
   /** Extra CORS request headers allowed by the extension. */
   extraCorsHeaders?: readonly string[];
   /** Mounted before the per-IP rate limiter (for external webhooks with their own limits). */
   registerPreLimitRoutes?: (app: Hono<Env>, services: Services) => void;
+  /** Optional middleware hook mounted after CORS and before /v1 routes (e.g. license entitlement & seat-cap guards). */
+  registerMiddleware?: (app: Hono<Env>, services: Services) => void;
   /** Mounted after CORS and before the global JSON body cap (for routes with custom body limits). */
   registerRawBodyRoutes?: (app: Hono<Env>, services: Services) => void;
   /** Mounted after the global JSON body cap alongside core /v1 routes. */
@@ -112,6 +186,23 @@ export interface ServerExtension {
     userId: string,
   ) => Promise<void>;
 
+  /** Runs inside registerDevice for every device registration or update (hosts and clients). */
+  onDeviceRegister?: (
+    trx: Transaction<Tables>,
+    event: DeviceRegistrationEvent,
+  ) => Promise<void>;
+  /**
+   * Optional standing check for a registered device before granting signed HTTP, relay, or socket
+   * access. Returning `{ standing: false, reason: "pending_approval" }` answers HTTP 403 with
+   * error code `device_pending_approval`.
+   */
+  isDeviceStanding?: (
+    db: Kysely<Tables>,
+    params: { userId: string; key: string; role: DeviceRole },
+  ) => Promise<DeviceStandingResult>;
+  /** Optional org autonomy / YOLO policy extension hook. */
+  orgAutonomyPolicy?: OrgAutonomyPolicyExtension;
+
   /** Runs inside registerDevice when a new host joins an account. */
   onHostRegistered?: (
     trx: Transaction<Tables>,
@@ -142,3 +233,6 @@ export interface ServerExtension {
   /** Additional SQL migrations appended after core migrations. */
   extraMigrations?: () => Promise<Migration[]>;
 }
+
+/** Alias for ServerExtension emphasizing the additive API composition seam. */
+export type ApiExtension = ServerExtension;

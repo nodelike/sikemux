@@ -11,7 +11,12 @@ import { isWeb, requireIdentity, requireRecentSignIn } from "../auth.ts";
 import { notFound, readBody, readOptionalBody } from "../http.ts";
 import { perUser } from "../limits.ts";
 import { revokeAppleSignIn } from "./apple.ts";
-import { markDeleted, PURGE_AFTER_DAYS, restoreAccount } from "./deletion.ts";
+import {
+  deleteInClerk,
+  markDeleted,
+  PURGE_AFTER_DAYS,
+  restoreAccount,
+} from "./deletion.ts";
 import { takeRemovals } from "./sign-ins.ts";
 import { isStaff } from "./staff.ts";
 
@@ -20,6 +25,9 @@ export function accountRoutes({
   verifier,
   limiter,
   clerk,
+  authProvider,
+  identityDirectory,
+  sessionRevoker,
   appleSignIn: apple,
   push: { app },
   stash,
@@ -30,11 +38,16 @@ export function accountRoutes({
   | "verifier"
   | "limiter"
   | "clerk"
+  | "authProvider"
+  | "identityDirectory"
+  | "sessionRevoker"
   | "appleSignIn"
   | "push"
   | "stash"
   | "extension"
 >) {
+  const directory = identityDirectory ?? authProvider?.directory ?? clerk;
+  const sessions = sessionRevoker ?? authProvider?.sessions ?? clerk;
   const planOfUser = (userId: string) =>
     extension?.accountPlan
       ? extension.accountPlan(db, userId)
@@ -135,13 +148,52 @@ export function accountRoutes({
         const log = c.get("log");
         log.info({ at: deletion.requestedAt }, "deleted an account");
         await extension?.onAfterDeleteAccount?.(db, log, identity.userId);
+        let deletedAtProvider = deletion.deletedInClerk;
+        if (authProvider?.kind === "oidc") {
+          if (sessions) {
+            if ("revokeAllBefore" in sessions && sessions.revokeAllBefore) {
+              await sessions
+                .revokeAllBefore(identity.userId, new Date(), null)
+                .catch((error: unknown) =>
+                  log.warn(
+                    { err: error },
+                    "could not revoke sessions for deleted OIDC account",
+                  ),
+                );
+            } else {
+              await sessions
+                .sessions(identity.userId)
+                .then((list) =>
+                  Promise.all(
+                    list
+                      .filter((each) => each.live)
+                      .map((each) => sessions.revokeSession(each.id)),
+                  ),
+                )
+                .catch((error: unknown) =>
+                  log.warn(
+                    { err: error },
+                    "could not revoke sessions for deleted OIDC account",
+                  ),
+                );
+            }
+          }
+          if (!deletedAtProvider && directory) {
+            deletedAtProvider = await deleteInClerk(
+              db,
+              directory,
+              log,
+              identity.userId,
+            );
+          }
+        }
         await revokeAppleSignIn(db, apple, clerk, log, {
           userId: identity.userId,
           code: request?.appleAuthorizationCode,
           app,
         });
         const body: AccountDeletion = {
-          status: deletion.deletedInClerk ? "deleted" : "deleting",
+          status: deletedAtProvider ? "deleted" : "deleting",
           requestedAt: deletion.requestedAt.toISOString(),
           deletesAt: deletion.deletesAt.toISOString(),
         };

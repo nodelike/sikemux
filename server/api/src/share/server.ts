@@ -2,6 +2,7 @@ import type { Server } from "node:http";
 
 import type { Verifier } from "../auth.ts";
 import type { Database } from "../db.ts";
+import type { ServerExtension } from "../extension.ts";
 import type { RateLimiter } from "../limits.ts";
 import type { AccountWatcher } from "../live/listener.ts";
 import type { Logger } from "../log.ts";
@@ -22,6 +23,7 @@ interface ShareServices {
   log: Logger;
   appOrigin: string;
   options?: Partial<ShareOptions>;
+  extension?: ServerExtension | undefined;
 }
 
 export interface Shares extends AccountWatcher {
@@ -42,6 +44,7 @@ export function attachShares(server: Server, services: ShareServices): Shares {
     trustedProxyHops: services.trustedProxyHops,
     log,
     options,
+    extension: services.extension,
   };
   const routed = routeSockets(server, {
     path: SHARE_PATH,

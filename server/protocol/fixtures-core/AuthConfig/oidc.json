@@ -1,0 +1,20 @@
+{
+  "provider": "oidc",
+  "apiOrigin": "https://api.sikemux.internal",
+  "appOrigin": "https://app.sikemux.internal",
+  "oidc": {
+    "providerKind": "microsoft",
+    "label": "Microsoft",
+    "icon": "microsoft",
+    "issuer": "https://login.microsoftonline.com/11111111-2222-3333-4444-555555555555/v2.0",
+    "clientId": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+    "authorizationEndpoint": "https://login.microsoftonline.com/11111111-2222-3333-4444-555555555555/oauth2/v2.0/authorize",
+    "tokenEndpoint": "https://login.microsoftonline.com/11111111-2222-3333-4444-555555555555/oauth2/v2.0/token",
+    "scopes": ["openid", "profile", "email", "offline_access"],
+    "authorizeUrl": "https://api.sikemux.internal/v1/auth/oidc/start",
+    "exchangeUrl": "https://api.sikemux.internal/v1/auth/oidc/exchange",
+    "refreshUrl": "https://api.sikemux.internal/v1/auth/oidc/refresh",
+    "logoutUrl": "https://api.sikemux.internal/v1/auth/oidc/logout",
+    "pkceRequired": true
+  }
+}

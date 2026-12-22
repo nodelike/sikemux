@@ -534,6 +534,27 @@ async function signedIdentity(
     .where("devices.role", "=", signer.role)
     .executeTakeFirst();
   if (!device) throw unauthorized(`This ${signer.via} is not on an account.`);
+  const extension = (c as Context<Env>).get("extension");
+  if (extension?.isDeviceStanding) {
+    const standing = await extension.isDeviceStanding(db, {
+      userId: device.user_id,
+      key,
+      role: signer.role,
+    });
+    if (!standing.standing) {
+      if (standing.reason === "pending_approval") {
+        throw new ApiFailure(
+          403,
+          "device_pending_approval",
+          standing.message ?? "This device is awaiting admin approval.",
+        );
+      }
+      throw forbidden(
+        standing.message ??
+          "This device is not permitted to access this server.",
+      );
+    }
+  }
   const expiresAt = signedAt + HOST_CLOCK_SECONDS * 1000;
   const store = replayStore ?? replayStoreFor(db);
   await store.take(signature, expiresAt);
