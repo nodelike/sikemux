@@ -449,17 +449,50 @@ fn decision_head_sha(project: &std::path::Path) -> Option<String> {
 }
 
 /// The rules goal `goal` keeps that still stand, oldest first.
+///
+/// When the agent works a Finite child card under a Standing parent, the child automatically
+/// inherits the Standing parent's playbook rules while any rule defined on the child takes
+/// precedence on conflict.
 pub fn rules(core: &Core, goal: &GoalRef) -> Vec<GoalRule> {
+    rules_for_card(core, &goal.project, goal.own_card.unwrap_or(goal.card))
+}
+
+/// Active rules effective on `card_id`, including inherited rules from ancestor goals (such as a
+/// Standing parent work). Child rules take precedence over ancestor rules with the same normalized
+/// text.
+pub fn rules_for_card(core: &Core, project: &str, card_id: u64) -> Vec<GoalRule> {
     let state = core.boards().state.locked();
-    (state.of(&goal.project))
-        .and_then(|board| board.card(goal.card).ok())
-        .map(|card| {
-            (card.goal.rules.iter())
-                .filter(|rule| rule.retired.is_none())
-                .cloned()
-                .collect()
-        })
-        .unwrap_or_default()
+    let Some(board) = state.of(project) else {
+        return Vec::new();
+    };
+    let Ok(start) = board.card(card_id) else {
+        return Vec::new();
+    };
+    let chain: Vec<&super::Card> = board.up_from(start).collect();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut by_level: Vec<Vec<GoalRule>> = Vec::with_capacity(chain.len());
+    // Walk child -> parent first so child rules claim precedence on normalized text conflicts.
+    for card in &chain {
+        let mut kept = Vec::new();
+        for rule in card.goal.rules.iter().filter(|rule| rule.retired.is_none()) {
+            let norm = rule
+                .text
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_ascii_lowercase();
+            if seen.insert(norm) {
+                kept.push(rule.clone());
+            }
+        }
+        by_level.push(kept);
+    }
+    // Present inherited parent playbook rules first, then child-specific overrides (oldest first).
+    let mut out = Vec::new();
+    for level in by_level.into_iter().rev() {
+        out.extend(level);
+    }
+    out
 }
 
 /// A decision or a goal's rule, as one list of a goal's changes it.
@@ -719,7 +752,11 @@ pub fn change(
     let board = state.made(project);
     if let Some(goal) = goal {
         let card = board.card(goal)?;
-        if card.parent.is_some() {
+        let child_of_standing = card
+            .parent
+            .and_then(|parent_id| board.card(parent_id).ok())
+            .is_some_and(super::Card::is_standing);
+        if card.parent.is_some() && !(matches!(list, List::Rules) && child_of_standing) {
             return Err(format!(
                 "Card #{goal} sits under another card; a goal is a card at the top"
             ));

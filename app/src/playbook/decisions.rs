@@ -672,6 +672,7 @@ pub(crate) fn reopen_card(
         promise: None,
         asserts: None,
         status: Some(CardStatus::Progress),
+        lifecycle: None,
         result: None,
         depends_on: None,
         parent: None,

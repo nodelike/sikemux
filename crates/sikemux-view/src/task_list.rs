@@ -125,6 +125,7 @@ pub enum TaskSection {
     ForYou,
     Finished,
     Moving,
+    Standing,
     Queued,
     Dropped,
     Verified,
@@ -167,6 +168,21 @@ pub struct TaskRow {
     /// True when this row currently needs the person (derived from active, non-snoozed asks).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub needs_you: bool,
+    /// Whether this work is finite (default) or standing (continuous).
+    #[serde(default, skip_serializing_if = "crate::work::WorkLifecycle::is_finite")]
+    pub lifecycle: crate::work::WorkLifecycle,
+    /// Hot rollup summary for Standing Works (absent on Finite Works without history).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standing: Option<crate::work::StandingSummary>,
+    /// Number of active triggers bound to this work.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub trigger_count: u32,
+    /// Number of active playbook rules scoped to this work.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub rule_count: u32,
+    /// Number of pending rule graduation suggestions relevant to this work.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub suggested_rule_count: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -208,6 +224,22 @@ pub enum TaskFact {
         page: bool,
         #[serde(default, skip_serializing_if = "is_zero")]
         pictures: u32,
+    },
+    LastRun {
+        at: u64,
+        outcome: crate::work::RunOutcome,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
+    },
+    NextRun {
+        at: u64,
+    },
+    Paused {
+        since: u64,
+    },
+    StandingStats {
+        runs_30d: u32,
+        auto_handled_30d: u32,
     },
 }
 

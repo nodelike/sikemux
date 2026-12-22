@@ -250,6 +250,11 @@ async fn agent_read_resolves_teammate_first_name_at_prefix_case_and_ambiguity() 
                 work_id: Some("#42".into()),
                 ask_ids: Vec::new(),
                 needs_you: false,
+                lifecycle: sikemux_view::work::WorkLifecycle::Finite,
+                standing: None,
+                trigger_count: 0,
+                rule_count: 0,
+                suggested_rule_count: 0,
             }],
             decisions: vec![],
             active: vec![SharedAgentIntent {

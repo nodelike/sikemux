@@ -386,6 +386,11 @@ crate::calls! {
     "board" Board (crate::board::BoardParams) -> crate::board::ProjectBoard;
     "projectTasks" ProjectTasks (crate::board::BoardParams) -> sikemux_view::task_list::ProjectTasks;
     "workCheckExternal" WorkCheckExternal (crate::work::WorkCheckExternalParams) -> crate::work::WorkCheckExternalResult;
+    "workRuns" WorkRuns (crate::work::WorkRunsParams) -> crate::work::WorkRunsResult;
+    "workSetPaused" WorkSetPaused (crate::work::WorkSetPausedParams) -> crate::work::WorkSetPausedResult;
+    "workRunNow" WorkRunNow (crate::work::WorkRunNowParams) -> crate::work::WorkRunNowResult;
+    "workPromoteRun" WorkPromoteRun (crate::work::WorkPromoteRunParams) -> crate::work::WorkPromoteRunResult;
+    "workSetLifecycle" WorkSetLifecycle (crate::work::WorkSetLifecycleParams) -> crate::work::WorkSetLifecycleResult;
     "teammateAsking" TeammateAsking (crate::board::TeammateAskingParams) -> sikemux_view::task_list::ProjectTasks;
     "setTeammateAskTrust" SetTeammateAskTrust (crate::board::SetTeammateAskTrustParams) -> sikemux_view::teammates::TeamSharing;
     "boardUpdate" BoardUpdate (crate::board::BoardUpdateParams) -> crate::board::ProjectBoard;

@@ -45,7 +45,8 @@ pub fn settle(core: &Arc<Core>) -> Option<u64> {
 /// Whether `card` is done because every card under it is: it has no ticket of its own and
 /// nobody works it.
 fn finished_under(core: &Core, card: &Card, under: &[&Card]) -> bool {
-    card.status != CardStatus::Done
+    !card.is_standing()
+        && card.status != CardStatus::Done
         && card.ticket.is_none()
         && holder(core, card).is_none()
         && !under.is_empty()
@@ -102,7 +103,7 @@ fn close_checked(core: &Arc<Core>, project: &str) {
         return;
     };
     let closing: Vec<(u64, String, String)> = (board.cards.iter())
-        .filter(|card| card.status == CardStatus::Progress)
+        .filter(|card| !card.is_standing() && card.status == CardStatus::Progress)
         .filter(|card| holder(core, card).is_none() || waits_on_person(core, card))
         .filter_map(|card| Some((card.id, card.title.clone(), card.checked.clone()?)))
         .collect();
@@ -160,7 +161,10 @@ fn drop_untouched(core: &Core, state: &mut State, project: &str, now: u64) -> Op
     let wanted = wanted(board);
     let idle: HashSet<u64> = (board.cards.iter())
         .filter(|card| {
-            card.status == CardStatus::Open && card.owner.is_none() && !wanted.contains(&card.id)
+            !card.is_standing()
+                && card.status == CardStatus::Open
+                && card.owner.is_none()
+                && !wanted.contains(&card.id)
         })
         .map(|card| card.id)
         .collect();

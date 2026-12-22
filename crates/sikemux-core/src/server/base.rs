@@ -667,6 +667,21 @@ pub(super) fn board_above() -> BoardAbove {
         goal_name_new: goal_summary::name_new,
         triggers_next_after: triggers::next_after,
         triggers_on_board: |core, project| core.triggers().on_board(project),
+        work_trigger_summary: |core, project, work_id| {
+            core.triggers().work_summary(project, work_id)
+        },
+        work_pause_triggers: |core, project, work_id| {
+            let paused = core.triggers().pause_for_work(
+                project,
+                work_id,
+                sikemux_process::clock::epoch_ms(),
+            );
+            if paused > 0 {
+                core.changed(What::Read(Topic::Playbook));
+            }
+            paused
+        },
+        work_rule_suggestion_count: |_core, _project, _work_id| 0,
         chief_decided: chief::decided,
         chief_overruled: chief::overruled,
         chief_undoable: chief::undoable,

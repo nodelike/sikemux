@@ -37,4 +37,5 @@ pub enum TriggerOn {
 pub enum TriggerWakes {
     Chat { agent: String },
     Project { project: String },
+    Work { project: String, work_id: u64 },
 }

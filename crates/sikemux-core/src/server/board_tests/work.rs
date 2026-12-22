@@ -249,6 +249,11 @@ fn folds_all_five_work_states_baton_order_and_quiet_radar_counts() {
             work_id: Some("#91".to_owned()),
             ask_ids: Vec::new(),
             needs_you: false,
+            lifecycle: sikemux_view::work::WorkLifecycle::Finite,
+            standing: None,
+            trigger_count: 0,
+            rule_count: 0,
+            suggested_rule_count: 0,
         },
     };
 
@@ -275,6 +280,11 @@ fn folds_all_five_work_states_baton_order_and_quiet_radar_counts() {
             work_id: Some("#92".to_owned()),
             ask_ids: Vec::new(),
             needs_you: false,
+            lifecycle: sikemux_view::work::WorkLifecycle::Finite,
+            standing: None,
+            trigger_count: 0,
+            rule_count: 0,
+            suggested_rule_count: 0,
         },
     };
 
@@ -545,4 +555,556 @@ async fn work_check_external_refreshes_pollable_blocker_and_declines_non_pollabl
     // Claiming a card works cleanly alongside Workstream v2 projection.
     core.names().pin(HashSet::from(["worker-1".to_owned()]));
     claim_card(&core, PROJECT, "worker-1", passive_id).unwrap();
+}
+
+#[tokio::test]
+async fn standing_work_lifecycle_end_to_end_transitions_and_trigger_auto_pause() {
+    use crate::server::board::{self, ask_links, goal, runs};
+    use crate::server::triggers::{self, AddTriggerParams, TriggerOn, TriggerWakes};
+    use crate::server::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
+    use sikemux_board::server::board_state::BoardParts;
+    use sikemux_calls::work::{
+        WorkPromoteRunParams, WorkRunsParams, WorkSetLifecycleParams, WorkSetPausedParams,
+    };
+    use sikemux_view::task_list::TaskFact;
+    use sikemux_view::work::{RunOutcome, WorkLifecycle, WorkRunFilter};
+
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let project_dir = dir.path().join("standing-org-project");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&project_dir).unwrap();
+
+    let core = Core::new(Default::default(), Some(&data)).unwrap();
+    let project = add_project(&core, AddProjectParams::at(project_dir.clone()))
+        .await
+        .unwrap();
+    let folder = project.path.to_string_lossy().into_owned();
+
+    // 1. Create a Finite work item on a non-git Org Project.
+    let (card_id, _) = add_card(
+        &core,
+        &folder,
+        &By::Person,
+        Adding {
+            title: "Watch weekly support inbox".to_owned(),
+            details: "Triage incoming customer requests".to_owned(),
+            ..Adding::default()
+        },
+        None,
+    )
+    .unwrap();
+
+    let initial = board::project_view(&core, &folder);
+    let initial_card = initial.cards.iter().find(|c| c.id == card_id).unwrap();
+    assert_eq!(initial_card.lifecycle, WorkLifecycle::Finite);
+    assert_eq!(initial_card.status, CardStatus::Open);
+
+    // Add a playbook rule so we can verify rules survive Standing -> Finite transitions.
+    goal::change(
+        &core,
+        &folder,
+        Some(card_id),
+        goal::List::Rules,
+        goal::Change::New {
+            text: "Never issue refunds above $200 without approval".to_owned(),
+            why: None,
+            pinned: false,
+            supersedes: None,
+        },
+        goal::learned(&core, None),
+    )
+    .unwrap();
+
+    // 2. Finite -> Standing transitions idle Open card to Watching, initializes StandingSummary,
+    // and records an activity arrival.
+    let to_standing = work::set_lifecycle(
+        &core,
+        WorkSetLifecycleParams {
+            project: folder.clone(),
+            work_id: card_id,
+            lifecycle: WorkLifecycle::Standing,
+            reason: Some("Ongoing inbox monitoring".to_owned()),
+        },
+    )
+    .await
+    .unwrap();
+    let standing_card = to_standing
+        .board
+        .cards
+        .iter()
+        .find(|c| c.id == card_id)
+        .unwrap();
+    assert_eq!(standing_card.lifecycle, WorkLifecycle::Standing);
+    assert_eq!(standing_card.status, CardStatus::Watching);
+    assert!(standing_card.standing.is_some());
+    assert!(standing_card
+        .arrivals
+        .iter()
+        .any(|arrival| arrival.title.contains("Switched to standing work")));
+
+    let rows = task_list::of_folder(&core, &folder);
+    let standing_row = rows
+        .rows
+        .iter()
+        .find(|r| r.task_id == Some(card_id))
+        .unwrap();
+    assert_eq!(standing_row.section, TaskSection::Standing);
+    assert_eq!(standing_row.lifecycle, WorkLifecycle::Standing);
+
+    // 3. Bind a recurring trigger directly to the Standing Work.
+    let trigger_added = triggers::add_own(
+        &core,
+        AddTriggerParams {
+            title: Some("Hourly inbox sweep".to_owned()),
+            prompt: "Sweep new support tickets".to_owned(),
+            wakes: TriggerWakes::Work {
+                project: folder.clone(),
+                work_id: card_id,
+            },
+            when: TriggerOn::Every { seconds: 3600 },
+        },
+    )
+    .await
+    .unwrap();
+    let trigger_id = match trigger_added {
+        sikemux_view::playbook::RunsAlone::Trigger { id, paused, .. } => {
+            assert!(paused.is_none());
+            id
+        }
+        other => panic!("expected Trigger, got {other:?}"),
+    };
+
+    let with_trigger = board::project_view(&core, &folder);
+    let triggered_card = with_trigger.cards.iter().find(|c| c.id == card_id).unwrap();
+    assert_eq!(triggered_card.trigger_count, 1);
+    assert!(triggered_card
+        .standing
+        .as_ref()
+        .and_then(|summary| summary.next_run_at)
+        .is_some());
+
+    // 4. Execute a run via the sidecar ledger and verify rollup + settle back to Watching.
+    let target = board::standing_trigger_target(&core, &folder, card_id).unwrap();
+    assert!(target.is_standing);
+    assert!(!target.paused);
+    let now = sikemux_process::clock::epoch_ms();
+    let run1 = core.boards().runs.start_run(
+        &target.key,
+        &folder,
+        card_id,
+        Some(trigger_id),
+        Some("Hourly inbox sweep".to_owned()),
+        Some("agent-standing-1".to_owned()),
+        now,
+    );
+    board::record_standing_seat(&core, &folder, card_id, "agent-standing-1");
+    let during_run = board::project_view(&core, &folder);
+    let during_card = during_run.cards.iter().find(|c| c.id == card_id).unwrap();
+    assert_eq!(during_card.status, CardStatus::Progress);
+
+    runs::on_agent_turn_ended(&core, "agent-standing-1", None);
+    let after_run = board::project_view(&core, &folder);
+    let after_card = after_run.cards.iter().find(|c| c.id == card_id).unwrap();
+    assert_eq!(after_card.status, CardStatus::Watching);
+    let summary = after_card.standing.as_ref().unwrap();
+    assert_eq!(summary.runs_30d, 1);
+    assert_eq!(summary.auto_handled_30d, 1);
+    assert_eq!(summary.last_run_outcome, Some(RunOutcome::AutoHandled));
+
+    let runs_page = work::runs(
+        &core,
+        WorkRunsParams {
+            project: folder.clone(),
+            work_id: card_id,
+            limit: Some(10),
+            before: None,
+            filter: Some(WorkRunFilter::AutoHandled),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(runs_page.runs.len(), 1);
+    assert_eq!(
+        runs_page.runs.first().map(|run| run.run_id.as_str()),
+        Some(run1.run_id.as_str())
+    );
+
+    // 5. Link an ask to the Standing card; answering it returns the Standing card to Watching.
+    assert!(ask_links::link_ask(&core, &folder, card_id, "ask-refund-1"));
+    let during_ask = board::project_view(&core, &folder);
+    let ask_card = during_ask.cards.iter().find(|c| c.id == card_id).unwrap();
+    assert_eq!(ask_card.active_asks, vec!["ask-refund-1"]);
+    assert!(ask_links::on_ask_answered(
+        &core,
+        &folder,
+        Some(card_id),
+        "ask-refund-1"
+    ));
+    let after_ask = board::project_view(&core, &folder);
+    let settled_card = after_ask.cards.iter().find(|c| c.id == card_id).unwrap();
+    assert!(settled_card.active_asks.is_empty());
+    assert_eq!(settled_card.status, CardStatus::Watching);
+
+    // 6. Pause & resume via workSetPaused; answering an ask while Paused must keep Paused.
+    let paused = work::set_paused(
+        &core,
+        WorkSetPausedParams {
+            project: folder.clone(),
+            work_id: card_id,
+            paused: true,
+            reason: Some("Holiday freeze".to_owned()),
+        },
+    )
+    .await
+    .unwrap();
+    let paused_card = paused.board.cards.iter().find(|c| c.id == card_id).unwrap();
+    assert_eq!(paused_card.status, CardStatus::Paused);
+    assert!(paused_card
+        .standing
+        .as_ref()
+        .and_then(|summary| summary.paused_at)
+        .is_some());
+    let paused_rows = task_list::of_folder(&core, &folder);
+    let paused_row = paused_rows
+        .rows
+        .iter()
+        .find(|r| r.task_id == Some(card_id))
+        .unwrap();
+    assert!(matches!(paused_row.fact, Some(TaskFact::Paused { .. })));
+
+    assert!(ask_links::link_ask(
+        &core,
+        &folder,
+        card_id,
+        "ask-while-paused"
+    ));
+    assert!(ask_links::on_ask_answered(
+        &core,
+        &folder,
+        Some(card_id),
+        "ask-while-paused"
+    ));
+    let still_paused = board::project_view(&core, &folder);
+    assert_eq!(
+        still_paused
+            .cards
+            .iter()
+            .find(|c| c.id == card_id)
+            .unwrap()
+            .status,
+        CardStatus::Paused
+    );
+
+    let resumed = work::set_paused(
+        &core,
+        WorkSetPausedParams {
+            project: folder.clone(),
+            work_id: card_id,
+            paused: false,
+            reason: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        resumed
+            .board
+            .cards
+            .iter()
+            .find(|c| c.id == card_id)
+            .unwrap()
+            .status,
+        CardStatus::Watching
+    );
+
+    // 7. Promote a run into a Finite child Work, then close the child and verify tidy::settle
+    // NEVER auto-closes the Standing parent!
+    let promoted = work::promote_run(
+        &core,
+        WorkPromoteRunParams {
+            project: folder.clone(),
+            work_id: card_id,
+            run_id: run1.run_id.clone(),
+            title: Some("Fix recurring billing webhook bug".to_owned()),
+            details: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(promoted.run.outcome, RunOutcome::Promoted);
+    assert_eq!(promoted.run.promoted_work_id, Some(promoted.child_work_id));
+    let child_card = promoted
+        .board
+        .cards
+        .iter()
+        .find(|c| c.id == promoted.child_work_id)
+        .unwrap();
+    assert_eq!(child_card.parent, Some(card_id));
+    assert_eq!(child_card.lifecycle, WorkLifecycle::Finite);
+
+    // Complete the Finite child card and sweep board tidy guards.
+    change_card(
+        &core,
+        &folder,
+        &By::Person,
+        promoted.child_work_id,
+        Changes {
+            status: Some(CardStatus::Done),
+            result: Some("Fixed webhook parser".to_owned()),
+            ..Changes::default()
+        },
+    )
+    .unwrap();
+    board::settle(&core);
+    let after_tidy = board::project_view(&core, &folder);
+    let standing_after_tidy = after_tidy.cards.iter().find(|c| c.id == card_id).unwrap();
+    assert_eq!(standing_after_tidy.status, CardStatus::Watching);
+    assert!(standing_after_tidy.dropped.is_none());
+
+    // 8. Standing -> Finite auto-pauses bound triggers (never deletes), converts Watching to Open,
+    // preserves run ledger & playbook rules, and allows finishing as Done.
+    let to_finite = work::set_lifecycle(
+        &core,
+        WorkSetLifecycleParams {
+            project: folder.clone(),
+            work_id: card_id,
+            lifecycle: WorkLifecycle::Finite,
+            reason: Some("Migrated to automated queue".to_owned()),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(to_finite.paused_triggers, 1);
+    let finite_card = to_finite
+        .board
+        .cards
+        .iter()
+        .find(|c| c.id == card_id)
+        .unwrap();
+    assert_eq!(finite_card.lifecycle, WorkLifecycle::Finite);
+    assert_eq!(finite_card.status, CardStatus::Open);
+    assert!(finite_card
+        .arrivals
+        .iter()
+        .any(|arrival| arrival.title.contains("Switched to finite work")));
+
+    // Trigger is still present in playbook, just paused (never deleted).
+    let playbook_triggers = triggers::for_playbook(&core, &folder);
+    let found = playbook_triggers.iter().find(|item| {
+        matches!(item, sikemux_view::playbook::RunsAlone::Trigger { id, .. } if *id == trigger_id)
+    });
+    assert!(
+        matches!(
+            found,
+            Some(sikemux_view::playbook::RunsAlone::Trigger {
+                paused: Some(_),
+                ..
+            })
+        ),
+        "expected bound trigger to be auto-paused, got {found:?}"
+    );
+
+    // Run history and playbook rules are preserved after switching to Finite.
+    let preserved_runs = work::runs(
+        &core,
+        WorkRunsParams {
+            project: folder.clone(),
+            work_id: card_id,
+            limit: Some(10),
+            before: None,
+            filter: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(preserved_runs.runs.len(), 1);
+    assert_eq!(goal::rules_for_card(&core, &folder, card_id).len(), 1);
+
+    // Finite work can now close cleanly to Done.
+    change_card(
+        &core,
+        &folder,
+        &By::Person,
+        card_id,
+        Changes {
+            status: Some(CardStatus::Done),
+            result: Some("Retired cleanly".to_owned()),
+            ..Changes::default()
+        },
+    )
+    .unwrap();
+    let final_board = board::project_view(&core, &folder);
+    assert_eq!(
+        final_board
+            .cards
+            .iter()
+            .find(|c| c.id == card_id)
+            .unwrap()
+            .status,
+        CardStatus::Done
+    );
+}
+
+#[test]
+fn standing_parent_playbook_rules_inherited_by_finite_child_with_child_precedence() {
+    use crate::server::board::{self, goal};
+    use sikemux_view::work::WorkLifecycle;
+
+    let core = Core::new(Default::default(), None).unwrap();
+    core.names().pin(HashSet::from(["child-worker".to_owned()]));
+
+    let (standing_id, _) = add_card(
+        &core,
+        PROJECT,
+        &By::Person,
+        Adding {
+            title: "Production incident watch".to_owned(),
+            lifecycle: WorkLifecycle::Standing,
+            ..Adding::default()
+        },
+        None,
+    )
+    .unwrap();
+
+    goal::change(
+        &core,
+        PROJECT,
+        Some(standing_id),
+        goal::List::Rules,
+        goal::Change::New {
+            text: "Always include rollback commands in mitigation notes".to_owned(),
+            why: None,
+            pinned: false,
+            supersedes: None,
+        },
+        goal::learned(&core, None),
+    )
+    .unwrap();
+    goal::change(
+        &core,
+        PROJECT,
+        Some(standing_id),
+        goal::List::Rules,
+        goal::Change::New {
+            text: "Escalate P1 outages immediately".to_owned(),
+            why: Some("Parent default".to_owned()),
+            pinned: false,
+            supersedes: None,
+        },
+        goal::learned(&core, None),
+    )
+    .unwrap();
+
+    let (child_id, _) = add_card(
+        &core,
+        PROJECT,
+        &By::Person,
+        Adding {
+            title: "Fix checkout latency spike".to_owned(),
+            parent: Some(standing_id),
+            ..Adding::default()
+        },
+        Some("child-worker"),
+    )
+    .unwrap();
+
+    // Child defines a conflicting rule (same normalized text) plus a child-specific rule.
+    goal::change(
+        &core,
+        PROJECT,
+        Some(child_id),
+        goal::List::Rules,
+        goal::Change::New {
+            text: "  escalate   P1 outages immediately ".to_owned(),
+            why: Some("Child override".to_owned()),
+            pinned: false,
+            supersedes: None,
+        },
+        goal::learned(&core, None),
+    )
+    .unwrap();
+    goal::change(
+        &core,
+        PROJECT,
+        Some(child_id),
+        goal::List::Rules,
+        goal::Change::New {
+            text: "Keep canary traffic under 5%".to_owned(),
+            why: None,
+            pinned: false,
+            supersedes: None,
+        },
+        goal::learned(&core, None),
+    )
+    .unwrap();
+
+    let goal_ref = board::goal_of(&core, "child-worker").expect("goal for child-worker");
+    assert_eq!(goal_ref.card, standing_id);
+    assert_eq!(goal_ref.own_card, Some(child_id));
+
+    let effective = goal::rules(&core, &goal_ref);
+    assert_eq!(effective.len(), 3);
+    assert!(effective
+        .iter()
+        .any(|rule| rule.text == "Always include rollback commands in mitigation notes"));
+    assert!(effective
+        .iter()
+        .any(|rule| rule.text == "Keep canary traffic under 5%"));
+    let escalated = effective
+        .iter()
+        .find(|rule| rule.text.to_ascii_lowercase().contains("escalate"))
+        .unwrap();
+    assert!(escalated.text.contains("escalate   P1"));
+}
+
+#[tokio::test]
+async fn task_mcp_tool_supports_lifecycle_on_add_and_update() {
+    use crate::cli::protocol::HarnessRequest;
+    use sikemux_view::work::WorkLifecycle;
+
+    let core = Core::new(Default::default(), None).unwrap();
+    let add_req = HarnessRequest {
+        id: "req-add".to_owned(),
+        project: PROJECT.to_owned(),
+        agent_id: Some("agent-mcp".to_owned()),
+        method: "task.add".to_owned(),
+        params: json!({
+            "title": "Monitor release health",
+            "lifecycle": "standing"
+        }),
+    };
+    let added = crate::server::board::add(&core, &add_req).await.unwrap();
+    let card_id = added.get("task").and_then(|v| v.as_u64()).unwrap();
+
+    let board_after_add = crate::server::board::project_view(&core, PROJECT);
+    let card = board_after_add
+        .cards
+        .iter()
+        .find(|c| c.id == card_id)
+        .unwrap();
+    assert_eq!(card.lifecycle, WorkLifecycle::Standing);
+    assert_eq!(card.status, CardStatus::Watching);
+
+    let update_req = HarnessRequest {
+        id: "req-update".to_owned(),
+        project: PROJECT.to_owned(),
+        agent_id: Some("agent-mcp".to_owned()),
+        method: "task.update".to_owned(),
+        params: json!({
+            "task": card_id,
+            "lifecycle": "finite"
+        }),
+    };
+    crate::server::board::update(&core, &update_req)
+        .await
+        .unwrap();
+    let board_after_update = crate::server::board::project_view(&core, PROJECT);
+    let updated = board_after_update
+        .cards
+        .iter()
+        .find(|c| c.id == card_id)
+        .unwrap();
+    assert_eq!(updated.lifecycle, WorkLifecycle::Finite);
+    assert_eq!(updated.status, CardStatus::Open);
 }

@@ -742,6 +742,7 @@ fn update(project: String, id: u64) -> BoardUpdateParams {
         promise: None,
         asserts: None,
         status: None,
+        lifecycle: None,
         result: None,
         depends_on: None,
         parent: None,

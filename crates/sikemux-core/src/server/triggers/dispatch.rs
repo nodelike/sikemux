@@ -6,6 +6,7 @@ use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;
 use sikemux_view::chat::{FiredRequest, TriggerFired, TriggerWhen};
 
+use crate::server::board_state::BoardParts;
 use crate::server::changed::{ChangedCore, What};
 use crate::server::chat_state::ChatParts;
 use crate::server::parts::Parts;
@@ -218,6 +219,69 @@ pub(super) async fn on_board(
     }
 }
 
+pub(super) async fn on_work(
+    core: Arc<Core>,
+    trigger: &Trigger,
+    project: &str,
+    work_id: u64,
+    request: Option<&FiredRequest>,
+) {
+    let target = match super::super::board::standing_trigger_target(&core, project, work_id) {
+        Ok(target) => target,
+        Err(error) => {
+            eprintln!(
+                "sikemux core: trigger {} could not find standing work #{work_id} in {project}: {error}",
+                trigger.id
+            );
+            return;
+        }
+    };
+    if target.paused {
+        return;
+    }
+    let prompt = match request {
+        Some(request) => format!("{}\n\n{}", trigger.prompt, fired::request_text(request)),
+        None => trigger.prompt.clone(),
+    };
+    let now = epoch_ms();
+    let run = core.boards().runs.start_run(
+        &target.key,
+        &target.project,
+        work_id,
+        Some(trigger.id),
+        Some(trigger.title.clone()),
+        None,
+        now,
+    );
+    if let Err(error) = super::super::board::hand_off::take_up_standing(
+        core.clone(),
+        target.project.clone(),
+        target.key.clone(),
+        work_id,
+        run.run_id.clone(),
+        prompt,
+        target.standing_seat,
+    )
+    .await
+    {
+        let _ = core.boards().runs.finish_run(
+            &target.key,
+            work_id,
+            &run.run_id,
+            sikemux_view::work::RunOutcome::Failed,
+            format!("Failed to start run: {error}"),
+            None,
+            None,
+            epoch_ms(),
+        );
+        super::super::board::triggers_changed(&core, &target.project);
+        eprintln!(
+            "sikemux core: trigger {} could not wake standing work #{work_id}: {error}",
+            trigger.id
+        );
+    }
+}
+
 pub(super) async fn fire(core: Arc<Core>, mut firing: Firing) {
     let _in_flight = firing.in_flight.take();
     if firing.trigger.paused.is_some() {
@@ -234,6 +298,17 @@ pub(super) async fn fire(core: Arc<Core>, mut firing: Firing) {
         }
     }
     let trigger = &firing.trigger;
+    if let (Some(project), Some(work_id)) = (&trigger.work_project, trigger.work_id) {
+        on_work(
+            core.clone(),
+            trigger,
+            project,
+            work_id,
+            firing.request.as_ref(),
+        )
+        .await;
+        return;
+    }
     if let Some(project) = &trigger.board {
         on_board(
             core.clone(),
@@ -408,7 +483,7 @@ pub(crate) fn external_waits(
         .iter()
         .filter(|trigger| !trigger.rests())
         .filter(|trigger| {
-            trigger.board.as_deref() == Some(folder) || project_agents.contains(&trigger.agent_id)
+            trigger.project_folder() == Some(folder) || project_agents.contains(&trigger.agent_id)
         })
         .filter_map(|trigger| {
             let (label, can_check_now, source_hint) = if trigger.ci.is_some() {
@@ -450,8 +525,8 @@ pub(crate) fn external_waits(
                 next_check_at: trigger.shown_next_at(),
                 can_check_now,
                 source_hint,
-                agent_id: (trigger.board.is_none()).then(|| trigger.agent_id.clone()),
-                card_id: None,
+                agent_id: (!trigger.is_project_scoped()).then(|| trigger.agent_id.clone()),
+                card_id: trigger.work_id,
             })
         })
         .collect()
@@ -462,11 +537,11 @@ pub(super) fn show(core: &Core, trigger: &Trigger) {
     super::super::hosts::route::rows_moved(core);
     if trigger.is_replicable() {
         if let Some(arc) = core.arc() {
-            let identity = if let Some(board) = &trigger.board {
+            let identity = if let Some(folder) = trigger.project_folder() {
                 core.workspaces()
                     .projects()
                     .into_iter()
-                    .find(|project| project.path.as_os_str() == board.as_str())
+                    .find(|project| project.path.as_os_str() == folder)
                     .and_then(|project| project.identity)
             } else {
                 core.workspaces()
@@ -480,7 +555,7 @@ pub(super) fn show(core: &Core, trigger: &Trigger) {
             }
         }
     }
-    if let Some(project) = &trigger.board {
+    if let Some(project) = trigger.project_folder() {
         super::super::board::triggers_changed(core, project);
         return;
     }
@@ -505,11 +580,13 @@ pub(crate) fn record(core: &Core, identity: &str) -> Option<Value> {
         .iter()
         .filter(|trigger| {
             trigger.is_replicable()
-                && (trigger.board.as_deref() == Some(folder.as_ref())
-                    || (trigger.board.is_none() && chief.is_some_and(|id| trigger.agent_id == id)))
+                && (trigger.project_folder() == Some(folder.as_ref())
+                    || (!trigger.is_project_scoped()
+                        && chief.is_some_and(|id| trigger.agent_id == id)))
         })
         .map(|trigger| ReplicatedTrigger {
             for_board: trigger.board.is_some(),
+            work_id: trigger.work_id,
             title: trigger.title.clone(),
             prompt: trigger.prompt.clone(),
             when: trigger.when.clone(),
@@ -562,11 +639,12 @@ pub(crate) fn kept_here(core: &Core, identity: &str, project_folder: &str, chief
         for item in list {
             let duplicate = state.triggers.iter().any(|existing| {
                 existing.board.is_some() == item.for_board
+                    && existing.work_id == item.work_id
                     && existing.title == item.title
                     && existing.prompt == item.prompt
                     && existing.when == item.when
-                    && if item.for_board {
-                        existing.board.as_deref() == Some(project_folder)
+                    && if item.for_board || item.work_id.is_some() {
+                        existing.project_folder() == Some(project_folder)
                     } else {
                         existing.agent_id == chief_id
                     }
@@ -584,6 +662,8 @@ pub(crate) fn kept_here(core: &Core, identity: &str, project_folder: &str, chief
                 id: state.next_id,
                 agent_id: chief_id.to_owned(),
                 board: item.for_board.then(|| project_folder.to_owned()),
+                work_project: item.work_id.map(|_| project_folder.to_owned()),
+                work_id: item.work_id,
                 title: item.title,
                 prompt: item.prompt,
                 when: item.when,
@@ -621,8 +701,8 @@ pub(crate) fn stood_down(
         let mut kept = Vec::with_capacity(state.triggers.len());
         for trigger in state.triggers.drain(..) {
             let matches = trigger.is_replicable()
-                && (trigger.board.as_deref() == Some(project_folder)
-                    || (trigger.board.is_none() && trigger.agent_id == chief_id));
+                && (trigger.project_folder() == Some(project_folder)
+                    || (!trigger.is_project_scoped() && trigger.agent_id == chief_id));
             if matches {
                 demoted.push(trigger);
             } else {
@@ -640,6 +720,7 @@ pub(crate) fn stood_down(
             .into_iter()
             .map(|trigger| ReplicatedTrigger {
                 for_board: trigger.board.is_some(),
+                work_id: trigger.work_id,
                 title: trigger.title,
                 prompt: trigger.prompt,
                 when: trigger.when,

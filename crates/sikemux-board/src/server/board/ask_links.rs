@@ -34,6 +34,7 @@ pub fn card_exists(core: &Core, project: &str, card_id: u64) -> bool {
 /// dropped cards are not reopened.
 pub fn link_ask(core: &Core, project: &str, card_id: u64, ask_id: &str) -> bool {
     let mut state = core.boards().state.locked();
+    let key = state.key(project);
     let Some(board) = state.of_mut(project) else {
         return false;
     };
@@ -43,20 +44,36 @@ pub fn link_ask(core: &Core, project: &str, card_id: u64, ask_id: &str) -> bool 
     if card.status == CardStatus::Done || card.dropped.is_some() {
         return false;
     }
+    let now = epoch_ms();
     let mut changed = false;
     if !card.active_asks.iter().any(|existing| existing == ask_id) {
         card.active_asks.push(ask_id.to_owned());
         changed = true;
     }
-    if card.status == CardStatus::Open {
+    if matches!(card.status, CardStatus::Open | CardStatus::Watching) {
         if card.status_before_ask.is_none() {
-            card.status_before_ask = Some(CardStatus::Open);
+            card.status_before_ask = Some(card.status);
         }
         card.status = CardStatus::Progress;
         changed = true;
     }
+    if card.is_standing()
+        && core
+            .boards()
+            .runs
+            .mark_escalated(&key, card_id, ask_id, now)
+            .is_some()
+    {
+        card.standing = Some(core.boards().runs.summary(
+            &key,
+            card_id,
+            now,
+            card.standing.as_ref(),
+        ));
+        changed = true;
+    }
     if changed {
-        card.updated_at = epoch_ms();
+        card.updated_at = now;
         core.boards().save(&mut state, project);
     }
     changed
@@ -68,6 +85,7 @@ pub fn link_ask(core: &Core, project: &str, card_id: u64, ask_id: &str) -> bool 
 /// and keeps the card moving in `Progress` (preserving `Done` if already finished).
 pub fn on_ask_answered(core: &Core, project: &str, card_id: Option<u64>, ask_id: &str) -> bool {
     let mut state = core.boards().state.locked();
+    let key = state.key(project);
     let Some(board) = state.of_mut(project) else {
         return false;
     };
@@ -87,7 +105,23 @@ pub fn on_ask_answered(core: &Core, project: &str, card_id: Option<u64>, ask_id:
             if card.status_before_ask.take().is_some() {
                 changed = true;
             }
-            if card.status == CardStatus::Open && card.dropped.is_none() {
+            if card.is_standing() {
+                if card.status != CardStatus::Paused
+                    && card.status != CardStatus::Done
+                    && card.dropped.is_none()
+                {
+                    let has_active_run = core.boards().runs.has_active_run(&key, card.id);
+                    let next = if has_active_run {
+                        CardStatus::Progress
+                    } else {
+                        CardStatus::Watching
+                    };
+                    if card.status != next {
+                        card.status = next;
+                        changed = true;
+                    }
+                }
+            } else if card.status == CardStatus::Open && card.dropped.is_none() {
                 card.status = CardStatus::Progress;
                 changed = true;
             }
@@ -105,10 +139,11 @@ pub fn on_ask_answered(core: &Core, project: &str, card_id: Option<u64>, ask_id:
 /// Transitions linked work card(s) when ask `ask_id` is withdrawn or its asker closes.
 ///
 /// Clears `ask_id` from `active_asks`; once no linked asks remain, restores `status_before_ask`
-/// (for example returning an `Open` card back to `Open`) if the card is still neither done nor
-/// dropped.
+/// (for example returning an `Open` card back to `Open`, or a Standing card back to `Watching`)
+/// if the card is still neither done nor dropped.
 pub fn on_ask_withdrawn(core: &Core, project: &str, card_id: Option<u64>, ask_id: &str) -> bool {
     let mut state = core.boards().state.locked();
+    let key = state.key(project);
     let Some(board) = state.of_mut(project) else {
         return false;
     };
@@ -126,9 +161,19 @@ pub fn on_ask_withdrawn(core: &Core, project: &str, card_id: Option<u64>, ask_id
         }
         if card.active_asks.is_empty() {
             if let Some(previous) = card.status_before_ask.take() {
-                if card.status != CardStatus::Done && card.dropped.is_none() {
+                if card.status != CardStatus::Done
+                    && card.status != CardStatus::Paused
+                    && card.dropped.is_none()
+                {
                     card.status = previous;
                 }
+                changed = true;
+            } else if card.is_standing()
+                && card.status == CardStatus::Progress
+                && card.dropped.is_none()
+                && !core.boards().runs.has_active_run(&key, card.id)
+            {
+                card.status = CardStatus::Watching;
                 changed = true;
             }
         }

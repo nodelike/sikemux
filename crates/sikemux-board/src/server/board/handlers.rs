@@ -183,6 +183,7 @@ impl BoardAddParamsExt for BoardAddParams {
             parent: self.parent.filter(|id| *id > 0),
             depends_on: distinct_cards(self.depends_on, "dependsOn")?,
             ticket: self.ticket.map(BoardTicketParams::ticket).transpose()?,
+            lifecycle: self.lifecycle.unwrap_or_default(),
             ..Adding::default()
         })
     }
@@ -207,6 +208,7 @@ impl BoardUpdateParamsExt for BoardUpdateParams {
             parent: self.parent.map(|id| (id > 0).then_some(id)),
             drop: self.undrop.then_some(Dropping::Undrop),
             opened: self.opened,
+            lifecycle: self.lifecycle,
             ..Changes::default()
         })
     }

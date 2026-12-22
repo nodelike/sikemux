@@ -52,6 +52,12 @@ impl Triggers {
                         changed = true;
                     }
                 }
+                if let Some(work_project) = trigger.work_project.as_mut() {
+                    if let Some(next) = rebase_str(work_project) {
+                        *work_project = next;
+                        changed = true;
+                    }
+                }
                 if let Some(paused) = trigger.paused.as_mut() {
                     if let Some(next) = rebase_path(&paused.project) {
                         paused.project = next;
@@ -141,7 +147,41 @@ impl Triggers {
     }
 
     pub(crate) fn on_board(&self, project: &str) -> Vec<ChatTrigger> {
-        self.shown_where(|trigger| trigger.board.as_deref() == Some(project))
+        self.shown_where(|trigger| trigger.project_folder() == Some(project))
+    }
+
+    pub(crate) fn work_summary(&self, project: &str, work_id: u64) -> (u32, Option<u64>) {
+        let state = self.state.locked();
+        let mut count: u32 = 0;
+        let mut next_at: Option<u64> = None;
+        for trigger in &state.triggers {
+            if trigger.work_project.as_deref() == Some(project) && trigger.work_id == Some(work_id)
+            {
+                count = count.saturating_add(1);
+                if !trigger.rests() {
+                    if let Some(at) = trigger.shown_next_at() {
+                        next_at = Some(next_at.map_or(at, |prev| prev.min(at)));
+                    }
+                }
+            }
+        }
+        (count, next_at)
+    }
+
+    pub(crate) fn pause_for_work(&self, project: &str, work_id: u64, now: u64) -> u32 {
+        self.change(|state| {
+            let mut paused: u32 = 0;
+            for trigger in &mut state.triggers {
+                if trigger.work_project.as_deref() == Some(project)
+                    && trigger.work_id == Some(work_id)
+                    && trigger.stopped.is_none()
+                {
+                    trigger.stopped = Some(now);
+                    paused = paused.saturating_add(1);
+                }
+            }
+            paused
+        })
     }
 
     fn shown_where(&self, keep: impl Fn(&Trigger) -> bool) -> Vec<ChatTrigger> {
@@ -189,7 +229,9 @@ impl Triggers {
                         .firing
                         .iter()
                         .map(|in_flight| &in_flight.trigger)
-                        .filter(|trigger| trigger.agent_id == agent_id && trigger.board.is_none()),
+                        .filter(|trigger| {
+                            trigger.agent_id == agent_id && !trigger.is_project_scoped()
+                        }),
                 )
         };
         if let Some(trigger) = mine().find(|trigger| trigger.ci.is_some()) {
@@ -245,7 +287,7 @@ impl Triggers {
                 .firing
                 .iter()
                 .map(|in_flight| &in_flight.trigger)
-                .find(|trigger| trigger.agent_id == agent_id && trigger.board.is_none())?;
+                .find(|trigger| trigger.agent_id == agent_id && !trigger.is_project_scoped())?;
             return Some(TurnWait {
                 kind: match trigger.check.is_some() {
                     true => TurnWaitKind::Watch,
@@ -303,7 +345,7 @@ impl Triggers {
             .iter()
             .filter(|in_flight| {
                 in_flight.trigger.agent_id == agent_id
-                    && in_flight.trigger.board.is_none()
+                    && !in_flight.trigger.is_project_scoped()
                     && !in_flight.trigger.waits_in_line()
             })
             .count();

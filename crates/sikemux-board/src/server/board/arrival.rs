@@ -13,7 +13,7 @@ use super::{Adding, Board, Card, CardStatus, Notice};
 use crate::text::clipped;
 
 /// Arrivals a card keeps; the oldest go first.
-const MAX_ARRIVALS: usize = 8;
+pub(super) const MAX_ARRIVALS: usize = 8;
 const MAX_DETAILS_CHARS: usize = 4000;
 
 pub enum Key<'a> {

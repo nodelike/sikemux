@@ -10,6 +10,118 @@ use serde::{Deserialize, Serialize};
 
 pub const MS_PER_DAY: u64 = 24 * 60 * 60 * 1000;
 
+/// Whether a Work is finite (aims for Done) or standing (continuous, never Done).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkLifecycle {
+    #[default]
+    Finite,
+    Standing,
+}
+
+impl WorkLifecycle {
+    pub const fn is_standing(&self) -> bool {
+        matches!(self, WorkLifecycle::Standing)
+    }
+
+    pub const fn is_finite(&self) -> bool {
+        matches!(self, WorkLifecycle::Finite)
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            WorkLifecycle::Finite => "finite",
+            WorkLifecycle::Standing => "standing",
+        }
+    }
+
+    pub fn parse(text: &str) -> Result<Self, String> {
+        match text.trim().to_lowercase().as_str() {
+            "finite" => Ok(WorkLifecycle::Finite),
+            "standing" => Ok(WorkLifecycle::Standing),
+            _ => Err("lifecycle must be finite or standing".into()),
+        }
+    }
+}
+
+/// Outcome of a single execution run on a Standing Work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunOutcome {
+    Running,
+    AutoHandled,
+    Escalated,
+    Steered,
+    Promoted,
+    Failed,
+}
+
+/// Filter for querying the sidecar run ledger of a Standing Work.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkRunFilter {
+    #[default]
+    All,
+    Escalated,
+    AutoHandled,
+    Failed,
+    Promoted,
+}
+
+/// Hot-path rollup persisted directly on a Standing Work card.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StandingSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_outcome: Option<RunOutcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_run_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_by: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub runs_30d: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub auto_handled_30d: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standing_seat: Option<String>,
+}
+
+/// One append-only run entry stored in the sidecar `runs/<project_hash>/<work_id>.jsonl` ledger.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkRun {
+    pub run_id: String,
+    pub work_id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_label: Option<String>,
+    pub started_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<u64>,
+    pub outcome: RunOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ask_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub promoted_work_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artifact_ids: Vec<String>,
+}
+
+fn is_zero_u32(count: &u32) -> bool {
+    *count == 0
+}
+
 /// Five universal work states for the Zero-Click Work Triage & Quiet Radar UI.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -197,6 +309,16 @@ pub struct WorkStreamItem {
     pub external_blocker: Option<ExternalBlocker>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub baton_history: Vec<BatonHop>,
+    #[serde(default, skip_serializing_if = "WorkLifecycle::is_finite")]
+    pub lifecycle: WorkLifecycle,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standing: Option<StandingSummary>,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub trigger_count: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub rule_count: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub suggested_rule_count: u32,
     pub updated_at: u64,
     pub created_at: u64,
 }

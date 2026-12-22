@@ -170,6 +170,85 @@ async fn take_up(core: Arc<Core>, project: String, card: u64, task: String) {
     }
 }
 
+/// Wakes a standing work's seat agent (reopening it when closed) or spawns a fresh work-scoped
+/// worker via `cut_or_snapshot_with` (so both git repos and repo-optional `ws:<uuid>` projects
+/// work cleanly), binding `run_id` in the sidecar run ledger.
+pub async fn take_up_standing(
+    core: Arc<Core>,
+    project: String,
+    key: String,
+    work_id: u64,
+    run_id: String,
+    prompt: String,
+    standing_seat: Option<String>,
+) -> Result<String, String> {
+    let note = format!(
+        "Sent by a standing work trigger for work #{work_id} (run {run_id}); not typed by the person now."
+    );
+    if let Some(seat) = standing_seat {
+        if let Some(reached) = (core.board_above().messages_reopening)(
+            &core,
+            seat.clone(),
+            prompt.clone(),
+            note.clone(),
+        )
+        .await
+        {
+            let _ = core
+                .boards()
+                .runs
+                .bind_agent(&key, &project, work_id, &run_id, &reached);
+            super::record_standing_seat(&core, &project, work_id, &reached);
+            return Ok(reached);
+        }
+    }
+
+    workspace::launchers_known(&core).await;
+    let worker = match resolve_auto_worker(&core, &project, &prompt).await {
+        Some(picked) => Worker {
+            project: project.clone(),
+            launcher: Some(picked.launcher),
+            provider: picked.provider,
+            model: picked.model,
+            permission_mode: None,
+            effort: picked.effort,
+        },
+        None => Worker {
+            project: project.clone(),
+            launcher: None,
+            provider: None,
+            model: None,
+            permission_mode: None,
+            effort: None,
+        },
+    };
+    let (agent, started) = start_worker(
+        &core,
+        worker,
+        prompt.clone(),
+        move |core, project, agent| {
+            super::record_standing_seat(core, project, work_id, agent);
+            Ok(work_id)
+        },
+    )
+    .await?;
+    let _ = core
+        .boards()
+        .runs
+        .bind_agent(&key, &project, work_id, &run_id, &agent);
+    let letter = (core.board_above().trigger_letter)(prompt, note);
+    hand_task(
+        &core,
+        &agent,
+        started,
+        letter,
+        Vec::new(),
+        chat::Whose::NOT_PERSON,
+    )
+    .await;
+    Ok(agent)
+}
+
 /// The agent to start: in which project, and on what.
 struct Worker {
     project: String,

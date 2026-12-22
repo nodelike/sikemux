@@ -24,6 +24,8 @@ fn row(core: &Core, board: &Board, card: &Card) -> TaskRow {
     let asked = card.asked.as_ref();
     let ask_ids = waiting_asks(core, card);
     let needs_you = waits_on_person(core, card);
+    let (standing, trigger_count, rule_count, suggested_rule_count) =
+        standing_view(core, board, card);
     let title = (asked.and_then(|asked| asked.name.clone()))
         .or_else(|| display_title(core, board, card))
         .unwrap_or_else(|| card.title.clone());
@@ -31,9 +33,9 @@ fn row(core: &Core, board: &Board, card: &Card) -> TaskRow {
         of: TaskOf::Task { id: card.id },
         section,
         title,
-        fact: Some(fact(card, section)),
+        fact: Some(fact(card, section, standing.as_ref())),
         holder: holder_of(core, card),
-        since: since(card, section),
+        since: since(card, section, standing.as_ref()),
         dropped: card.dropped.as_ref().map(|dropped| TaskDropped {
             by: match &dropped.by {
                 DroppedBy::Agent { id, name } => {
@@ -53,6 +55,11 @@ fn row(core: &Core, board: &Board, card: &Card) -> TaskRow {
         work_id: Some(format!("#{}", card.id)),
         ask_ids,
         needs_you,
+        lifecycle: card.lifecycle,
+        standing,
+        trigger_count,
+        rule_count,
+        suggested_rule_count,
     }
 }
 
@@ -77,6 +84,8 @@ fn section(core: &Core, card: &Card, proof: Option<&ProofBadge>) -> TaskSection 
         } else {
             TaskSection::Finished
         }
+    } else if card.is_standing() {
+        TaskSection::Standing
     } else if card.status == CardStatus::Progress || holder(core, card).is_some() {
         TaskSection::Moving
     } else {
@@ -90,9 +99,16 @@ fn nobody_since(card: &Card) -> u64 {
         .unwrap_or(card.updated_at)
 }
 
-fn since(card: &Card, section: TaskSection) -> u64 {
+fn since(
+    card: &Card,
+    section: TaskSection,
+    standing: Option<&sikemux_view::work::StandingSummary>,
+) -> u64 {
     match section {
         TaskSection::Dropped => card.ended_at(),
+        TaskSection::Standing => standing
+            .and_then(|summary| summary.last_run_at)
+            .unwrap_or(card.updated_at),
         TaskSection::Moving => card.acted_at.max(card.at),
         TaskSection::Queued => nobody_since(card),
         TaskSection::ForYou
@@ -102,7 +118,42 @@ fn since(card: &Card, section: TaskSection) -> u64 {
     }
 }
 
-fn fact(card: &Card, section: TaskSection) -> TaskFact {
+fn fact(
+    card: &Card,
+    section: TaskSection,
+    standing: Option<&sikemux_view::work::StandingSummary>,
+) -> TaskFact {
+    if section == TaskSection::Standing {
+        if card.status == CardStatus::Paused {
+            return TaskFact::Paused {
+                since: standing
+                    .and_then(|summary| summary.paused_at)
+                    .unwrap_or(card.updated_at),
+            };
+        }
+        if let Some(summary) = standing {
+            if let Some(at) = summary.last_run_at {
+                return TaskFact::LastRun {
+                    at,
+                    outcome: summary
+                        .last_run_outcome
+                        .unwrap_or(sikemux_view::work::RunOutcome::AutoHandled),
+                    summary: summary.last_run_summary.clone(),
+                };
+            }
+            if let Some(at) = summary.next_run_at {
+                return TaskFact::NextRun { at };
+            }
+            return TaskFact::StandingStats {
+                runs_30d: summary.runs_30d,
+                auto_handled_30d: summary.auto_handled_30d,
+            };
+        }
+        return TaskFact::StandingStats {
+            runs_30d: 0,
+            auto_handled_30d: 0,
+        };
+    }
     if section == TaskSection::Queued {
         return TaskFact::NobodySince {
             at: nobody_since(card),

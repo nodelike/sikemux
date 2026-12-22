@@ -11,7 +11,7 @@ use super::super::board::goal::learned;
 use super::super::chat::reset::when;
 use super::super::Core;
 use super::api::{remove_where, take_for_firing};
-use super::dispatch::{fire, on_board, show};
+use super::dispatch::{fire, on_board, on_work, show};
 use super::{
     ci, github, park, Firing, Trigger, MAX_HELD_REQUESTS, MAX_REQUEST_BYTES, MAX_TRIGGERS,
 };
@@ -33,6 +33,8 @@ pub(crate) fn park_in_line(
             id: state.next_id,
             agent_id: agent_id.to_owned(),
             board: None,
+            work_project: None,
+            work_id: None,
             title: format!("{command} in line"),
             prompt: format!("Your turn for `{command}` came on this host."),
             when: TriggerWhen::Once { at },
@@ -77,6 +79,8 @@ pub(crate) fn park_for_thing(
             id: state.next_id,
             agent_id: agent_id.to_owned(),
             board: None,
+            work_project: None,
+            work_id: None,
             title: label.to_owned(),
             prompt: format!("{label} is free for you now."),
             when: TriggerWhen::Once { at },
@@ -230,6 +234,8 @@ fn watch_after_push(core: &Arc<Core>, watch: ci::CiWatch) {
                     id: state.next_id,
                     agent_id,
                     board: None,
+                    work_project: None,
+                    work_id: None,
                     title: format!("CI after the push of {}", watch.shown()),
                     prompt: String::new(),
                     when: TriggerWhen::Ci { on: watch.shown() },
@@ -314,6 +320,14 @@ pub(crate) fn delivered(core: &Arc<Core>, delivery: HookDelivery) -> Result<(), 
         return Ok(());
     }
     if trigger.rests() {
+        return Ok(());
+    }
+    if let (Some(project), Some(work_id)) = (trigger.work_project.clone(), trigger.work_id) {
+        let request = fired_request(delivery);
+        let core = core.clone();
+        tokio::spawn(
+            async move { on_work(core, &trigger, &project, work_id, Some(&request)).await },
+        );
         return Ok(());
     }
     if let Some(project) = trigger.board.clone() {
