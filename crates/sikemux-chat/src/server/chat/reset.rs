@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sikemux_process::sync::Locked;
 
-use crate::agent_accounts::usage;
+use crate::agent_accounts::{allocate, usage};
 use sikemux_fold::ChatEventKind;
 use sikemux_wire::protocol::ChatLaunch;
 
@@ -395,10 +395,8 @@ fn has_room(core: &Core, agent_id: &str, since: u64, now: u64) -> bool {
     let roomy = |env: &BTreeMap<String, String>| {
         let folder = crate::launch::named_account(&agent.provider, env);
         usage::last_reading(&agent.provider, folder).is_some_and(|reading| {
-            let mut windows = reading.usage.deciding().peekable();
             reading.read_at > since
-                && windows.peek().is_some()
-                && windows.all(|window| window.used_at(now) < 100.0)
+                && allocate::has_room(&reading.usage, agent.model.as_deref(), now)
         })
     };
     let own = takers
@@ -453,6 +451,20 @@ pub fn resume_now(core: &Arc<Core>, agent_id: &str) {
     tokio::spawn(async move { resume(&core, agent_id).await });
 }
 
+fn usage_resets_at(usage: &usage::Usage, model: Option<&str>, now: u64) -> Option<u64> {
+    match model.map(str::trim).filter(|model| !model.is_empty()) {
+        Some(model) => allocate::back_at(
+            usage,
+            allocate::Chat {
+                model: Some(model),
+                person: true,
+            },
+            now,
+        ),
+        None => usage.resets_at(),
+    }
+}
+
 /// When the account the chat runs on can be used again, from its usage.
 async fn reset_from_usage(core: &Core, launch: &ChatLaunch) -> Option<u64> {
     let provider = launch.provider.as_str();
@@ -463,10 +475,8 @@ async fn reset_from_usage(core: &Core, launch: &ChatLaunch) -> Option<u64> {
         .program()
         .await
         .ok()?;
-    usage::usage(provider, &program, folder)
-        .await
-        .ok()?
-        .resets_at()
+    let usage = usage::usage(provider, &program, folder).await.ok()?;
+    usage_resets_at(&usage, launch.model.as_deref(), epoch_ms())
 }
 
 /// The soonest another account the chat may move to frees up, by its last reading, so a chat
@@ -477,12 +487,14 @@ fn reset_elsewhere(core: &Core, launch: &ChatLaunch) -> Option<u64> {
     if !book.auto_switches(provider) {
         return None;
     }
+    let now = epoch_ms();
     (launch.fallbacks.iter())
         .filter(|other| book.allowed_in(&launch.cwd, &other.id))
         .filter_map(|other| {
             let env = &super::rebind::on_account(provider, launch, other).env;
             let folder = crate::launch::named_account(provider, env);
-            usage::last_reading(provider, folder)?.usage.resets_at()
+            let usage = usage::last_reading(provider, folder)?.usage;
+            usage_resets_at(&usage, launch.model.as_deref(), now)
         })
         .min()
 }

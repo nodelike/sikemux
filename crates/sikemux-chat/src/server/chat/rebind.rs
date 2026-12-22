@@ -134,6 +134,15 @@ pub fn on_account(provider: &str, launch: &ChatLaunch, account: &ChatAccount) ->
         moved.env.remove(variable);
     }
     moved.env.extend(account.env.clone());
+    if provider == "antigravity" {
+        moved
+            .env
+            .remove(sikemux_process::vars::ANTIGRAVITY_FILE_STORE);
+        let folder = crate::launch::named_account(provider, &moved.env);
+        if let Some((name, value)) = crate::agent_accounts::antigravity::file_store(folder) {
+            moved.env.insert(name.to_owned(), value.to_owned());
+        }
+    }
     moved.fallbacks.retain(|fallback| fallback.id != account.id);
     if let Some(previous) = moved.account.replace(account.clone()) {
         if previous.id != account.id {
@@ -234,4 +243,71 @@ pub fn account_notice(from: Option<&str>, to: &ChatAccount, reason: &str) -> Val
 
 pub fn error_message(message: impl std::fmt::Display) -> Value {
     json!({ "message": message.to_string() })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+
+    use super::*;
+    use crate::launch::PermissionMode;
+
+    fn antigravity_launch(account: ChatAccount, env: BTreeMap<String, String>) -> ChatLaunch {
+        ChatLaunch {
+            agent_id: "agent-test".into(),
+            provider: "antigravity".into(),
+            program: PathBuf::from("/usr/bin/true"),
+            args: Vec::new(),
+            cwd: PathBuf::from("/tmp"),
+            env,
+            mcp_servers: Vec::new(),
+            permission_mode: PermissionMode::Auto,
+            resume_id: Some("conv-1".into()),
+            model: Some("claude-opus-5-5".into()),
+            model_provider: None,
+            effort: None,
+            account: Some(account),
+            fallbacks: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn switching_antigravity_from_added_to_builtin_clears_file_token_store_override() {
+        let var = crate::launch::account_variable("antigravity").expect("account env var");
+        let file_store = sikemux_process::vars::ANTIGRAVITY_FILE_STORE;
+
+        let added = ChatAccount {
+            id: "acct-2".into(),
+            label: "Account 2".into(),
+            env: BTreeMap::from([(var.to_owned(), "~/.gemini-acct-2".into())]),
+        };
+        let builtin = ChatAccount {
+            id: "builtin-antigravity".into(),
+            label: "Antigravity".into(),
+            env: BTreeMap::new(),
+        };
+
+        let mut env = added.env.clone();
+        env.insert(file_store.to_owned(), "1".into());
+        let launch = antigravity_launch(added.clone(), env);
+
+        let moved_to_builtin = on_account("antigravity", &launch, &builtin);
+        assert!(!moved_to_builtin.env.contains_key(var));
+        let expected_builtin = crate::agent_accounts::antigravity::file_store(None).map(|(_, v)| v);
+        assert_eq!(
+            moved_to_builtin.env.get(file_store).map(String::as_str),
+            expected_builtin
+        );
+
+        let moved_back_to_added = on_account("antigravity", &moved_to_builtin, &added);
+        assert_eq!(
+            moved_back_to_added.env.get(var).map(String::as_str),
+            Some("~/.gemini-acct-2")
+        );
+        assert_eq!(
+            moved_back_to_added.env.get(file_store).map(String::as_str),
+            Some("1")
+        );
+    }
 }

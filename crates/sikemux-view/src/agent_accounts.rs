@@ -426,11 +426,9 @@ impl Usage {
             .find(|window| window.window_minutes == Some(300) && window.scope.is_none())
     }
 
-    /// The windows that say whether the account has room. Antigravity's other makers' models have
-    /// a window of their own, which no chat here is sent to.
+    /// The windows that say whether the account has room.
     pub fn deciding(&self) -> impl Iterator<Item = &UsageWindow> {
-        let own_only = by_hand(&self.provider);
-        (self.windows.iter()).filter(move |window| !own_only || window.scope.is_none())
+        self.windows.iter()
     }
 
     /// When the account can be used again, in Unix milliseconds: once each
