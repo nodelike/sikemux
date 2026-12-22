@@ -1,22 +1,30 @@
-//! Workstream v2 core projection and external-blocker refresh hook (Decision #1010).
+//! Workstream v2 core projection, single-RTT mobile Work feed/detail, and
+//! external-blocker refresh hook (Decision #1010, Track 2 PR 2.1).
 
+use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use sikemux_board::server::board::work::{self as board_work, WorkBatonSignal, WorkFoldContext};
 use sikemux_calls::board::BoardParams;
 use sikemux_calls::work::{
-    WorkCheckExternalParams, WorkCheckExternalResult, WorkPromoteRunParams, WorkPromoteRunResult,
+    DeviceHostSummary, WorkActivityRow, WorkCheckExternalParams, WorkCheckExternalResult,
+    WorkDeliverableView, WorkDetailParams, WorkDetailResult, WorkFeedCounts, WorkFeedEntry,
+    WorkFeedParams, WorkFeedResult, WorkFeedScope, WorkPromoteRunParams, WorkPromoteRunResult,
     WorkRunNowParams, WorkRunNowResult, WorkRunsParams, WorkRunsResult, WorkSetLifecycleParams,
     WorkSetLifecycleResult, WorkSetPausedParams, WorkSetPausedResult,
 };
 use sikemux_process::clock::epoch_ms;
-use sikemux_view::calls::CallState;
-use sikemux_view::work::{RunOutcome, WorkStreamView};
+use sikemux_view::calls::{CallState, PersonCall};
+use sikemux_view::work::{
+    BatonHop, RunOutcome, WorkExecutionHost, WorkState, WorkStreamItem, WorkStreamView,
+};
 
 use super::board;
 use super::board_state::BoardParts;
 use super::connection::blocking;
 use super::parts::Parts;
+use super::remote_state::RemoteParts;
 use super::workspace_state::WorkspaceParts;
 use super::Core;
 
@@ -28,6 +36,398 @@ pub(crate) async fn read(core: &Arc<Core>, params: BoardParams) -> Result<WorkSt
     })
     .await
     .map_err(|error| error.to_string())
+}
+
+/// Cross-project Living Work feed for mobile & desktop in a single round-trip.
+pub(crate) async fn feed(
+    core: &Arc<Core>,
+    params: WorkFeedParams,
+) -> Result<WorkFeedResult, String> {
+    let read = core.clone();
+    blocking(move || Ok(feed_sync(&read, params)))
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// Full One-Column Living Work hydration for a single Work item in one round-trip.
+pub(crate) async fn detail(
+    core: &Arc<Core>,
+    params: WorkDetailParams,
+) -> Result<WorkDetailResult, String> {
+    let read = core.clone();
+    blocking(move || detail_sync(&read, params).map_err(Into::into))
+        .await
+        .map_err(|error| error.to_string())
+}
+
+fn host_summary(core: &Core) -> DeviceHostSummary {
+    let host_id = core
+        .remote()
+        .host_key()
+        .map(|key| key.public().to_string())
+        .unwrap_or_else(|| super::hosts::machine::LOCAL_KEY.to_owned());
+    let host_name = super::host::shown_name(core);
+    let kind = super::host::kind();
+    let frozen = super::swarm_safety::summary(core).frozen;
+    DeviceHostSummary {
+        host_id,
+        host_name,
+        kind,
+        shed: None,
+        frozen,
+    }
+}
+
+fn execution_host_from_summary(host: &DeviceHostSummary) -> WorkExecutionHost {
+    WorkExecutionHost {
+        host_id: host.host_id.clone(),
+        host_name: host.host_name.clone(),
+        is_shed: host.shed.is_some(),
+        org_name: host.shed.as_ref().map(|shed| shed.org_name.clone()),
+    }
+}
+
+fn open_calls_by_id(core: &Core) -> HashMap<String, PersonCall> {
+    super::person_calls::shown(core)
+        .into_iter()
+        .filter(|call| call.state == CallState::Open && !call.snoozed())
+        .map(|call| (call.id.clone(), call))
+        .collect()
+}
+
+pub(crate) fn feed_sync(core: &Core, params: WorkFeedParams) -> WorkFeedResult {
+    let now_ms = epoch_ms();
+    let host = host_summary(core);
+    let exec_host = execution_host_from_summary(&host);
+    let workspace = core.workspaces().view();
+    let spaces: HashMap<String, String> = workspace
+        .spaces
+        .into_iter()
+        .map(|space| (space.id, space.name))
+        .collect();
+    let open_calls = open_calls_by_id(core);
+
+    let scope = params.scope.unwrap_or(WorkFeedScope::All);
+    let limit = params.limit.unwrap_or(100).clamp(1, 500) as usize;
+
+    let mut counts = WorkFeedCounts::default();
+    let mut entries = Vec::new();
+
+    for project in workspace.projects {
+        let folder = project.path.to_string_lossy().into_owned();
+        let space_name = project
+            .space
+            .as_deref()
+            .and_then(|id| spaces.get(id).cloned());
+        let stream = of_folder_at(core, &folder, now_ms);
+
+        for mut item in stream.items {
+            if item.execution_host.is_none() {
+                item.execution_host = Some(exec_host.clone());
+            }
+
+            counts.total = counts.total.saturating_add(1);
+            if item.lifecycle.is_standing() {
+                counts.standing = counts.standing.saturating_add(1);
+            }
+            match item.state {
+                WorkState::NeedsYou => counts.needs_you = counts.needs_you.saturating_add(1),
+                WorkState::Running => counts.running = counts.running.saturating_add(1),
+                WorkState::BlockedExternal => {
+                    counts.blocked_external = counts.blocked_external.saturating_add(1)
+                }
+                WorkState::WithOthers => counts.with_others = counts.with_others.saturating_add(1),
+                WorkState::Watching => counts.watching = counts.watching.saturating_add(1),
+                WorkState::Paused => counts.paused = counts.paused.saturating_add(1),
+                WorkState::Done => {
+                    if item.done_today {
+                        counts.done_today = counts.done_today.saturating_add(1);
+                    }
+                }
+            }
+
+            if !params.include_done && item.state.is_done() {
+                continue;
+            }
+            let matches_scope = match scope {
+                WorkFeedScope::All | WorkFeedScope::Unknown => true,
+                WorkFeedScope::NeedsYou => item.state == WorkState::NeedsYou,
+                WorkFeedScope::Standing => item.lifecycle.is_standing(),
+                WorkFeedScope::Active => item.state.is_active(),
+            };
+            if !matches_scope {
+                continue;
+            }
+
+            let pending_ask = item
+                .ask_id
+                .as_deref()
+                .and_then(|id| open_calls.get(id).cloned());
+            let state_label = item.state.clean_label().to_owned();
+
+            entries.push(WorkFeedEntry {
+                project: folder.clone(),
+                project_id: project.id.clone(),
+                project_name: project.name.clone(),
+                project_identity: project.identity.clone(),
+                space_name: space_name.clone(),
+                state_label,
+                item,
+                pending_ask,
+                execution_lease: project.execution_lease.clone(),
+            });
+        }
+    }
+
+    entries.sort_by(|left, right| {
+        left.item
+            .state
+            .sort_rank()
+            .cmp(&right.item.state.sort_rank())
+            .then_with(|| Reverse(left.item.updated_at).cmp(&Reverse(right.item.updated_at)))
+            .then_with(|| left.project.cmp(&right.project))
+            .then_with(|| left.item.id.cmp(&right.item.id))
+    });
+    entries.truncate(limit);
+
+    WorkFeedResult {
+        items: entries,
+        counts,
+        host,
+        computed_at: now_ms,
+    }
+}
+
+pub(crate) fn detail_sync(
+    core: &Core,
+    params: WorkDetailParams,
+) -> Result<WorkDetailResult, String> {
+    let now_ms = epoch_ms();
+    let folder = board::project_at(core, &params.project)?;
+    let host = host_summary(core);
+    let exec_host = execution_host_from_summary(&host);
+
+    let workspace = core.workspaces().view();
+    let project_info = workspace
+        .projects
+        .iter()
+        .find(|project| project.path.to_string_lossy() == folder);
+    let project_name = project_info
+        .map(|project| project.name.clone())
+        .unwrap_or_else(|| {
+            std::path::Path::new(&folder)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or(&folder)
+                .to_owned()
+        });
+    let project_identity = project_info.and_then(|project| project.identity.clone());
+    let space_name = project_info
+        .and_then(|project| project.space.as_deref())
+        .and_then(|space_id| {
+            workspace
+                .spaces
+                .iter()
+                .find(|space| space.id == space_id)
+                .map(|space| space.name.clone())
+        });
+    let execution_lease = project_info.and_then(|project| project.execution_lease.clone());
+
+    let stream = of_folder_at(core, &folder, now_ms);
+    let work_key = format!("task:{}", params.work_id);
+    let mut item = stream
+        .items
+        .into_iter()
+        .find(|entry| entry.id == work_key || entry.task_id == Some(params.work_id))
+        .ok_or_else(|| {
+            format!(
+                "Work #{} was not found in {}",
+                params.work_id, params.project
+            )
+        })?;
+
+    if item.execution_host.is_none() {
+        item.execution_host = Some(exec_host);
+    }
+
+    let open_calls = open_calls_by_id(core);
+    let pending_ask = item
+        .ask_id
+        .as_deref()
+        .and_then(|id| open_calls.get(id).cloned());
+
+    let run_limit = params.run_limit.unwrap_or(20).clamp(1, 200) as usize;
+    let (runs, runs_next_before) =
+        match board::standing_trigger_target(core, &folder, params.work_id) {
+            Ok(target) => {
+                core.boards()
+                    .runs
+                    .list(&target.key, params.work_id, None, None, run_limit)
+            }
+            Err(_) => (Vec::new(), None),
+        };
+    let runs_has_more = runs_next_before.is_some();
+
+    let graduation_candidates = super::person_calls::graduation_candidates(core, &folder)
+        .into_iter()
+        .filter(|cand| {
+            !item.rules.iter().any(|rule| {
+                rule.text
+                    .trim()
+                    .eq_ignore_ascii_case(cand.proposed_rule.trim())
+            })
+        })
+        .collect();
+
+    let deliverables = resolve_deliverables(core, &item, pending_ask.as_ref(), &runs, &open_calls);
+    let activity = fold_activity(&item.baton_history);
+
+    let board_owner = board::project_view(core, &folder)
+        .cards
+        .into_iter()
+        .find(|card| card.id == params.work_id)
+        .and_then(|card| card.owner);
+    let steer_agent_id = pending_ask
+        .as_ref()
+        .map(|call| call.asker.agent_id.clone())
+        .filter(|id| !id.is_empty())
+        .or_else(|| {
+            item.standing
+                .as_ref()
+                .and_then(|standing| standing.standing_seat.clone())
+        })
+        .or_else(|| runs.first().and_then(|run| run.agent_id.clone()))
+        .or(board_owner)
+        .or_else(|| project_info.and_then(|project| project.chief.clone()));
+
+    let triggers = item.triggers.clone();
+    let playbook = item.rules.clone();
+    let state_label = item.state.clean_label().to_owned();
+
+    Ok(WorkDetailResult {
+        project: folder,
+        project_name,
+        project_identity,
+        space_name,
+        state_label,
+        item,
+        pending_ask,
+        runs,
+        runs_has_more,
+        runs_next_before,
+        triggers,
+        playbook,
+        graduation_candidates,
+        deliverables,
+        activity,
+        steer_agent_id,
+        execution_lease,
+        host,
+    })
+}
+
+fn resolve_deliverables(
+    core: &Core,
+    item: &WorkStreamItem,
+    pending_ask: Option<&PersonCall>,
+    runs: &[sikemux_view::work::WorkRun],
+    open_calls: &HashMap<String, PersonCall>,
+) -> Vec<WorkDeliverableView> {
+    let mut call_titles: HashMap<&str, &str> = HashMap::new();
+    let mut ordered_ids: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    for id in &item.artifact_ids {
+        if !id.trim().is_empty() && seen.insert(id.clone()) {
+            ordered_ids.push(id.clone());
+        }
+    }
+    if let Some(call) = pending_ask {
+        for page in call.page.iter().chain(call.more_pages.iter()) {
+            call_titles.insert(page.id.as_str(), page.title.as_str());
+            if !page.id.trim().is_empty() && seen.insert(page.id.clone()) {
+                ordered_ids.push(page.id.clone());
+            }
+        }
+    }
+    for run in runs {
+        for id in &run.artifact_ids {
+            if !id.trim().is_empty() && seen.insert(id.clone()) {
+                ordered_ids.push(id.clone());
+            }
+        }
+    }
+
+    if ordered_ids.is_empty() {
+        return Vec::new();
+    }
+
+    let open_call_ids: HashSet<String> = open_calls.keys().cloned().collect();
+    let page_index = &core.harness().page_index;
+
+    ordered_ids
+        .into_iter()
+        .map(|id| {
+            if let Ok(Some(listed)) = page_index.get(&id, &open_call_ids) {
+                WorkDeliverableView {
+                    id,
+                    title: listed.title,
+                    asset_kind: (!listed.kind.is_empty()).then_some(listed.kind),
+                    shown_at: Some(listed.shown_at),
+                }
+            } else {
+                let title = call_titles
+                    .get(id.as_str())
+                    .copied()
+                    .unwrap_or(&id)
+                    .to_owned();
+                WorkDeliverableView {
+                    id,
+                    title,
+                    asset_kind: None,
+                    shown_at: None,
+                }
+            }
+        })
+        .collect()
+}
+
+fn fold_activity(hops: &[BatonHop]) -> Vec<WorkActivityRow> {
+    let mut rows = Vec::with_capacity(hops.len());
+    let mut held_since = hops.first().map_or(0, |hop| hop.at);
+    let mut before: Option<&BatonHop> = None;
+
+    for hop in hops {
+        let is_handoff = before.is_some_and(|prev| {
+            prev.actor != hop.actor
+                || prev.agent != hop.agent
+                || matches!(
+                    (hop.from_group.as_deref(), hop.to_group.as_deref()),
+                    (Some(from), Some(to)) if from != to
+                )
+        });
+        let (from_actor, held_ms) = if let (true, Some(prev)) = (is_handoff, before) {
+            let start = held_since;
+            held_since = hop.at;
+            (Some(prev.actor.clone()), Some(hop.at.saturating_sub(start)))
+        } else {
+            (None, None)
+        };
+        rows.push(WorkActivityRow {
+            actor: hop.actor.clone(),
+            agent: hop.agent,
+            at: hop.at,
+            summary: hop.summary.clone(),
+            from_actor,
+            held_ms,
+            from_group: hop.from_group.clone(),
+            to_group: hop.to_group.clone(),
+        });
+        before = Some(hop);
+    }
+
+    rows.reverse();
+    rows
 }
 
 pub(crate) fn of_folder(core: &Core, folder: &str) -> WorkStreamView {

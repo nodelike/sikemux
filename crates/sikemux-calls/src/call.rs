@@ -387,6 +387,8 @@ crate::calls! {
     "boards" Boards (crate::params::NoParams) -> Vec<crate::board::ProjectBoard>;
     "board" Board (crate::board::BoardParams) -> crate::board::ProjectBoard;
     "projectTasks" ProjectTasks (crate::board::BoardParams) -> sikemux_view::task_list::ProjectTasks;
+    "workFeed" WorkFeed (crate::work::WorkFeedParams) -> crate::work::WorkFeedResult;
+    "workDetail" WorkDetail (crate::work::WorkDetailParams) -> crate::work::WorkDetailResult;
     "workCheckExternal" WorkCheckExternal (crate::work::WorkCheckExternalParams) -> crate::work::WorkCheckExternalResult;
     "workRuns" WorkRuns (crate::work::WorkRunsParams) -> crate::work::WorkRunsResult;
     "workSetPaused" WorkSetPaused (crate::work::WorkSetPausedParams) -> crate::work::WorkSetPausedResult;

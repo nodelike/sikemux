@@ -1363,6 +1363,11 @@ fn address(draft: &Draft, host: &str, host_name: &str, target: &NotifyTarget) ->
         expires_at: draft.expires_at,
         call_id: draft.call_id.clone(),
         options: draft.options.clone(),
+        work_id: None,
+        project: None,
+        run_id: None,
+        trust_tier: None,
+        shed_org_id: None,
     };
     let mut plaintext = serde_json::to_vec(&notification).ok()?;
     if plaintext.len() > MAX_PLAINTEXT {

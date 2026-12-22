@@ -39,6 +39,8 @@ pub struct DeviceView {
     pub attention: Option<crate::attention::AttentionSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub swarm_safety: Option<crate::swarm_safety::SwarmSafetySummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shed: Option<ShedMeta>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -232,6 +234,31 @@ pub enum HostKind {
     Server,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ShedDrainState {
+    #[default]
+    Active,
+    Draining,
+    Standby,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShedMeta {
+    pub shed_id: String,
+    pub org_id: String,
+    pub org_name: String,
+    #[serde(default)]
+    pub always_on: bool,
+    #[serde(default)]
+    pub drain_state: ShedDrainState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_version: Option<u64>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HostInfo {
@@ -244,11 +271,13 @@ pub struct HostInfo {
     pub home: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access: Option<DeviceAccess>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shed: Option<ShedMeta>,
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{AccountInfo, HostInfo, HostKind};
+    use super::{AccountInfo, HostInfo, HostKind, ShedDrainState, ShedMeta};
 
     #[test]
     fn an_older_linked_host_account_still_reads() {
@@ -265,11 +294,39 @@ mod tests {
         )
         .unwrap();
         assert_eq!(info.kind, HostKind::Laptop);
+        assert_eq!(info.shed, None);
+        let wire = serde_json::to_string(&info).unwrap();
+        assert!(!wire.contains("\"shed\""));
 
         let server: HostInfo = serde_json::from_str(
             r#"{"name":"prod","model":"vServer","kind":"server","version":"0.6.4","channel":"nightly","home":"/root"}"#,
         )
         .unwrap();
         assert_eq!(server.kind, HostKind::Server);
+        assert_eq!(server.shed, None);
+    }
+
+    #[test]
+    fn shed_meta_round_trips_and_unknown_drain_state_falls_back() {
+        let meta = ShedMeta {
+            shed_id: "shed-eu-1".to_owned(),
+            org_id: "org-acme".to_owned(),
+            org_name: "Acme Corp".to_owned(),
+            always_on: true,
+            drain_state: ShedDrainState::Draining,
+            policy_version: Some(7),
+        };
+        let encoded = serde_json::to_string(&meta).unwrap();
+        assert!(encoded.contains("\"shedId\":\"shed-eu-1\""));
+        assert!(encoded.contains("\"drainState\":\"draining\""));
+        let decoded: ShedMeta = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, meta);
+
+        let future: ShedMeta = serde_json::from_str(
+            r#"{"shedId":"s1","orgId":"o1","orgName":"Org","alwaysOn":true,"drainState":"quarantined"}"#,
+        )
+        .unwrap();
+        assert_eq!(future.drain_state, ShedDrainState::Unknown);
+        assert_eq!(future.policy_version, None);
     }
 }

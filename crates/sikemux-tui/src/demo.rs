@@ -223,6 +223,8 @@ fn sample_device_view() -> DeviceView {
             shared: None,
             browser_profile: None,
             space_home: false,
+            execution_lease: None,
+            work_badge: None,
         },
         ProjectInfo {
             id: "proj-front".into(),
@@ -260,6 +262,8 @@ fn sample_device_view() -> DeviceView {
             shared: None,
             browser_profile: None,
             space_home: false,
+            execution_lease: None,
+            work_badge: None,
         },
         ProjectInfo {
             id: "proj-bench".into(),
@@ -297,6 +301,8 @@ fn sample_device_view() -> DeviceView {
             shared: None,
             browser_profile: None,
             space_home: false,
+            execution_lease: None,
+            work_badge: None,
         },
     ];
 
@@ -722,6 +728,7 @@ fn sample_device_view() -> DeviceView {
         updates: None,
         chief_targets: Vec::new(),
         host_kind: HostKind::Laptop,
+        shed: None,
         attention: None,
         swarm_safety: None,
     }

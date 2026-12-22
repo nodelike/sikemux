@@ -160,6 +160,19 @@ impl WorkState {
     pub const fn is_done(self) -> bool {
         matches!(self, WorkState::Done)
     }
+
+    /// Clean single-label state text for Work lists (Decision #1032).
+    pub const fn clean_label(self) -> &'static str {
+        match self {
+            WorkState::NeedsYou => "Needs you",
+            WorkState::Running => "Running",
+            WorkState::BlockedExternal => "Blocked",
+            WorkState::WithOthers => "Waiting",
+            WorkState::Watching => "Watching",
+            WorkState::Paused => "Paused",
+            WorkState::Done => "Done",
+        }
+    }
 }
 
 /// Structural trust gate for a piece of work (Decision #998, Rule #134).
@@ -294,6 +307,18 @@ pub struct WorkRule {
     pub inherited: bool,
 }
 
+/// Identifies the host currently executing a Work item (personal host or Org Shed).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkExecutionHost {
+    pub host_id: String,
+    pub host_name: String,
+    #[serde(default)]
+    pub is_shed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_name: Option<String>,
+}
+
 /// One folded work item in the Workstream v2 projection.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -349,6 +374,8 @@ pub struct WorkStreamItem {
     /// Playbook rules in force on this Work, its own first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rules: Vec<WorkRule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_host: Option<WorkExecutionHost>,
     pub updated_at: u64,
     pub created_at: u64,
 }
@@ -407,5 +434,51 @@ impl WorkStreamView {
 
     pub fn find(&self, id: &str) -> Option<&WorkStreamItem> {
         self.items.iter().find(|item| item.id == id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn work_state_clean_labels_match_decision_1032() {
+        assert_eq!(WorkState::NeedsYou.clean_label(), "Needs you");
+        assert_eq!(WorkState::Running.clean_label(), "Running");
+        assert_eq!(WorkState::BlockedExternal.clean_label(), "Blocked");
+        assert_eq!(WorkState::WithOthers.clean_label(), "Waiting");
+        assert_eq!(WorkState::Watching.clean_label(), "Watching");
+        assert_eq!(WorkState::Paused.clean_label(), "Paused");
+        assert_eq!(WorkState::Done.clean_label(), "Done");
+    }
+
+    #[test]
+    fn v18_work_stream_item_deserializes_without_execution_host_and_omits_none() {
+        let v18 = serde_json::json!({
+            "id": "#42",
+            "title": "Vendor contract redline",
+            "state": "needsYou",
+            "oneLineSummary": "Approve revised payment terms",
+            "updatedAt": 1700000000000u64,
+            "createdAt": 1699999000000u64
+        });
+        let item: WorkStreamItem = serde_json::from_value(v18).unwrap();
+        assert_eq!(item.id, "#42");
+        assert_eq!(item.state, WorkState::NeedsYou);
+        assert_eq!(item.execution_host, None);
+
+        let encoded = serde_json::to_string(&item).unwrap();
+        assert!(!encoded.contains("\"executionHost\""));
+
+        let mut with_host = item;
+        with_host.execution_host = Some(WorkExecutionHost {
+            host_id: "shed-1".to_owned(),
+            host_name: "VPC Shed".to_owned(),
+            is_shed: true,
+            org_name: Some("Acme".to_owned()),
+        });
+        let round_tripped: WorkStreamItem =
+            serde_json::from_str(&serde_json::to_string(&with_host).unwrap()).unwrap();
+        assert_eq!(round_tripped.execution_host, with_host.execution_host);
     }
 }
