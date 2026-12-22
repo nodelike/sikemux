@@ -727,6 +727,131 @@ pub(crate) fn propose_external_publish(
     ))
 }
 
+/// Non-bypassable draft-first confirmation for `mail_send` (always asked even in YOLO mode).
+/// Displays the opaque account alias and Space scope badge instead of exposing raw account email PII.
+pub(crate) fn propose_mail_send(
+    core: &Arc<Core>,
+    request: &HarnessRequest,
+    account_alias: &str,
+    space_badge: &str,
+    arguments: Value,
+    caller: Caller,
+    candidate: Option<&OutboundCandidate>,
+) -> Result<Value, String> {
+    let agent_id = request
+        .agent_id
+        .clone()
+        .ok_or("this tool needs the calling agent's id")?;
+    let args_hash = hash_arguments(&arguments);
+    let dedup_key = ApprovalDedupKey {
+        agent_id: agent_id.clone(),
+        plugin: "mail".to_owned(),
+        method: "mail.send".to_owned(),
+        args_hash: args_hash.clone(),
+    };
+    if has_duplicate_open_approval(core, &dedup_key) {
+        return Ok(json!(
+            "An identical mail_send request already requires the person's confirmation and has been sent for approval. Stop here and end your turn without retrying: their decision comes to you as a message."
+        ));
+    }
+
+    let draft_id = arguments
+        .get("draftId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let subject = arguments
+        .get("subject")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let body = arguments
+        .get("body")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let format_list = |key: &str| -> Option<String> {
+        match arguments.get(key) {
+            Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_owned()),
+            Some(Value::Array(arr)) => {
+                let items: Vec<&str> = arr
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                (!items.is_empty()).then(|| items.join(", "))
+            }
+            _ => None,
+        }
+    };
+
+    let mut lines = vec![format!("Account: {account_alias} [{space_badge}]")];
+    if let Some(id) = draft_id {
+        lines.push(format!("Draft ID: {id}"));
+    }
+    if let Some(to) = format_list("to") {
+        lines.push(format!("To: {}", crate::text::clipped(&to, 160)));
+    }
+    if let Some(cc) = format_list("cc") {
+        lines.push(format!("Cc: {}", crate::text::clipped(&cc, 160)));
+    }
+    if let Some(subj) = subject {
+        lines.push(format!(
+            "Subject: {}",
+            crate::text::clipped(&crate::text::one_line(subj), 160)
+        ));
+    }
+    if let Some(text) = body {
+        lines.push(format!(
+            "\n{}",
+            crate::text::clipped(&crate::text::one_line(text), 260)
+        ));
+    }
+
+    let header = format!("Confirm send email ({account_alias})");
+    let text = lines.join("\n");
+    let choices = vec![
+        QuestionChoice {
+            label: "Send email".into(),
+            detail: Some("Send this message now".into()),
+            picture: None,
+            recommended: false,
+        },
+        QuestionChoice {
+            label: "Cancel".into(),
+            detail: Some("Keep as draft / do not send".into()),
+            picture: None,
+            recommended: true,
+        },
+    ];
+    let budget = candidate.map(|cand| budget_record_for(cand, None, &agent_id, &request.project));
+    let approval = Approval {
+        plugin: "mail".to_owned(),
+        method: "mail.send".to_owned(),
+        direct: false,
+        agent_tool: Some("mail_send".to_owned()),
+        agent_id: Some(agent_id.clone()),
+        args_hash: Some(args_hash),
+        budget,
+        does: vec![Does::Approve, Does::Decline],
+        held: Some(Arc::new(Held { arguments, caller })),
+    };
+    questions::put_to_person(
+        core,
+        &agent_id,
+        &request.project,
+        header,
+        text,
+        choices,
+        approval,
+    )?;
+    core.changed(What::View);
+    Ok(json!(
+        "Sending email requires the person's confirmation and has been sent for approval. Stop here and end your turn without retrying: their decision comes to you as a message."
+    ))
+}
+
 fn format_approved_result(done: &Value) -> String {
     match done {
         Value::Null => "The person approved it, and it is done.".to_owned(),
@@ -782,7 +907,13 @@ pub(crate) async fn settle(
     match action {
         Does::Approve => {
             let held = held()?;
-            let done = if *direct || agent_tool.is_none() {
+            let done = if plugin == "mail" && method == "mail.send" {
+                as_caller(
+                    held.caller.clone(),
+                    super::mail::execute_approved_send(core, &held.arguments),
+                )
+                .await?
+            } else if *direct || agent_tool.is_none() {
                 let done = as_caller(
                     held.caller.clone(),
                     plugins::call(core, plugin, method, held.arguments.clone()),

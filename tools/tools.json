@@ -18,7 +18,7 @@
     },
     {
       "name": "process",
-      "description": "Managed dev servers, builds, and tests with ports, readyWhen, and exit wake."
+      "description": "Managed servers, builds, tests (ports, readyWhen, wake)."
     },
     {
       "name": "agent",
@@ -26,11 +26,11 @@
     },
     {
       "name": "page",
-      "description": "Show .md/.html artifacts (preview .html first); keep standalone images/diagrams inline."
+      "description": "Show .md/.html artifacts (preview .html); keep images inline."
     },
     {
       "name": "task",
-      "description": "Shared project task board (add, claim, update, close asked items)."
+      "description": "Shared task board (add, claim, update, close)."
     },
     {
       "name": "memory",
@@ -38,11 +38,15 @@
     },
     {
       "name": "trigger",
-      "description": "Wake this chat later on timer, schedule+check, CI, process, agent, or webhook."
+      "description": "Wake chat on timer, schedule+check, CI, process, agent, mail, webhook."
+    },
+    {
+      "name": "mail",
+      "description": "Gmail/IMAP mail: read, draft, approval-gated send."
     },
     {
       "name": "vault",
-      "description": "Encrypted secrets, TOTP, details, payments, docs (blind fill/upload)."
+      "description": "Encrypted secrets, TOTP, payments, docs (blind fill)."
     },
     {
       "name": "bug",
@@ -1664,7 +1668,7 @@
       "row": {"verb": "preview", "kind": "read", "icon": "eye", "target": ["{path}"]},
       "method": "browser.page",
       "answer": "image",
-      "description": "Check .html/.md off-screen (desktop + 390px mobile); picture: false while iterating.",
+      "description": "Off-screen desktop+390px check (picture: false to iterate).",
       "properties": {
         "path": {
           "description": "Absolute HTML or .md path",
@@ -2850,6 +2854,10 @@
           "description": "mod field filter",
           "type": "object"
         },
+        "mail": {
+          "description": "mail watch filter",
+          "type": "object"
+        },
         "until": {
           "description": "ready/done/needs_you/idle/any",
           "type": "string"
@@ -3122,7 +3130,7 @@
       "name": "vault_list",
       "row": {"verb": "list", "kind": "read", "icon": "search", "target": ["{category} in vault", "vault"]},
       "method": "vault.list",
-      "description": "List Vault refs (details, secrets, payments, docs; no raw values).",
+      "description": "List Vault refs (no raw values).",
       "properties": {
         "category": {
           "type": "string",
@@ -3143,7 +3151,7 @@
       "name": "vault_request",
       "row": {"verb": "ask", "kind": "think", "icon": "message", "target": ["for {title}", "for {category}"]},
       "method": "vault.request",
-      "description": "Request Vault card (supports prefilled value/filePath; no prose).",
+      "description": "Request Vault card (prefill value/filePath).",
       "properties": {
         "category": {
           "type": "string",
@@ -3292,6 +3300,97 @@
         }
       },
       "required": ["script"]
+    },
+    {
+      "name": "mail_accounts",
+      "row": {"verb": "list", "kind": "read", "icon": "message", "target": ["mail accounts"]},
+      "method": "mail.accounts",
+      "description": "List accounts.",
+      "properties": {},
+      "required": []
+    },
+    {
+      "name": "mail_search",
+      "row": {"verb": "search", "kind": "read", "icon": "search", "target": ["{query}", "mail"]},
+      "method": "mail.search",
+      "description": "Search mail.",
+      "properties": {
+        "account": { "type": "string", "maxLength": 128 },
+        "query": { "type": "string", "maxLength": 512 },
+        "limit": { "type": "integer", "minimum": 1, "maximum": 50 }
+      },
+      "required": []
+    },
+    {
+      "name": "mail_thread",
+      "row": {"verb": "read", "kind": "read", "icon": "message", "target": ["thread {threadId}"]},
+      "method": "mail.thread",
+      "description": "Read thread.",
+      "properties": {
+        "account": { "type": "string", "maxLength": 128 },
+        "threadId": { "type": "string", "minLength": 1, "maxLength": 256 }
+      },
+      "required": ["threadId"]
+    },
+    {
+      "name": "mail_message",
+      "row": {"verb": "read", "kind": "read", "icon": "message", "target": ["message {messageId}"]},
+      "method": "mail.message",
+      "description": "Read message.",
+      "properties": {
+        "account": { "type": "string", "maxLength": 128 },
+        "messageId": { "type": "string", "minLength": 1, "maxLength": 256 }
+      },
+      "required": ["messageId"]
+    },
+    {
+      "name": "mail_draft",
+      "row": {"verb": "draft", "kind": "edit", "icon": "message", "target": ["{subject}", "mail draft"]},
+      "method": "mail.draft",
+      "description": "Save draft.",
+      "properties": {
+        "account": { "type": "string", "maxLength": 128 },
+        "draftId": { "type": "string", "maxLength": 256 },
+        "to": { "type": "array", "maxItems": 25, "items": { "type": "string", "maxLength": 256 } },
+        "cc": { "type": "array", "maxItems": 25, "items": { "type": "string", "maxLength": 256 } },
+        "bcc": { "type": "array", "maxItems": 25, "items": { "type": "string", "maxLength": 256 } },
+        "subject": { "type": "string", "maxLength": 512 },
+        "body": { "type": "string", "maxLength": 65536 },
+        "threadId": { "type": "string", "maxLength": 256 },
+        "inReplyTo": { "type": "string", "maxLength": 256 }
+      },
+      "required": []
+    },
+    {
+      "name": "mail_label",
+      "row": {"verb": "label", "kind": "edit", "icon": "message", "target": ["{messageId}"]},
+      "method": "mail.label",
+      "description": "Edit labels.",
+      "properties": {
+        "account": { "type": "string", "maxLength": 128 },
+        "messageId": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "add": { "type": "array", "maxItems": 20, "items": { "type": "string", "maxLength": 64 } },
+        "remove": { "type": "array", "maxItems": 20, "items": { "type": "string", "maxLength": 64 } }
+      },
+      "required": ["messageId"]
+    },
+    {
+      "name": "mail_send",
+      "row": {"verb": "send", "kind": "edit", "icon": "message", "target": ["{subject}", "mail"]},
+      "method": "mail.send",
+      "description": "Send (approval).",
+      "properties": {
+        "account": { "type": "string", "maxLength": 128 },
+        "draftId": { "type": "string", "maxLength": 256 },
+        "to": { "type": "array", "maxItems": 25, "items": { "type": "string", "maxLength": 256 } },
+        "cc": { "type": "array", "maxItems": 25, "items": { "type": "string", "maxLength": 256 } },
+        "bcc": { "type": "array", "maxItems": 25, "items": { "type": "string", "maxLength": 256 } },
+        "subject": { "type": "string", "maxLength": 512 },
+        "body": { "type": "string", "maxLength": 65536 },
+        "threadId": { "type": "string", "maxLength": 256 },
+        "inReplyTo": { "type": "string", "maxLength": 256 }
+      },
+      "required": []
     },
     {
       "name": "sikemux_drive",

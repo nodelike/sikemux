@@ -19,7 +19,7 @@ use super::super::chat::reset::when;
 use super::super::Core;
 use super::dispatch::{next_after, next_daily, show};
 use super::{
-    check, ci, on_mod, park, rundeck, FiringGuard, Trigger, MAX_AHEAD_SECONDS, MAX_PER_AGENT,
+    check, ci, mail, on_mod, park, rundeck, FiringGuard, Trigger, MAX_AHEAD_SECONDS, MAX_PER_AGENT,
     MAX_PER_BOARD, MAX_PROMPT_CHARS, MAX_TITLE_CHARS, MAX_TRIGGERS, MIN_EVERY_SECONDS, WEEKDAYS,
 };
 
@@ -141,7 +141,30 @@ pub(crate) async fn add(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
     if watch.is_none() && given(params, "where") {
         return Err("where goes with mod".into());
     }
+    let mail_watch = match params.get("mail") {
+        None | Some(Value::Null) => None,
+        Some(spec_val) => {
+            if ci.is_some()
+                || park.is_some()
+                || rundeck.is_some()
+                || watch.is_some()
+                || given(params, "webhook")
+                || given(params, "check")
+                || TIMES.iter().any(|key| given(params, key))
+            {
+                return Err("A mail trigger fires when a matching email arrives, so give it no time, ci, process, agent, rundeck, mod, check or webhook".into());
+            }
+            Some(mail::MailWatch::from_params(core, spec_val)?)
+        }
+    };
     let (rule, next_at, hook_id) = match params.get("webhook") {
+        _ if mail_watch.is_some() => {
+            let (account, summary) = mail_watch
+                .as_ref()
+                .map(|m| (m.account_alias.clone(), m.summary()))
+                .unwrap_or_default();
+            (TriggerWhen::Mail { account, summary }, None, None)
+        }
         _ if watch.is_some() => {
             let on = watch.as_ref().map(on_mod::Watch::on).unwrap_or_default();
             (TriggerWhen::Mod { on }, None, None)
@@ -230,6 +253,7 @@ pub(crate) async fn add(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
             rundeck: rundeck.clone().map(|(run, _)| run),
             check,
             watch: watch.clone(),
+            mail: mail_watch.clone(),
             stopped: None,
             set: Some(learned(core, Some(&agent_id))),
             held: Vec::new(),
@@ -285,6 +309,11 @@ pub(crate) async fn add(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
         (TriggerWhen::Webhook { url }, _) => {
             answer.insert("url".into(), url.clone().into());
             answer.insert("note".into(), format!("Each time something posts to url, {what} The request comes with it, marked as untrusted. Anyone with the url can fire it, so give it only to the service that needs it.").into());
+        }
+        (TriggerWhen::Mail { account, summary }, _) => {
+            answer.insert("account".into(), account.clone().into());
+            answer.insert("filter".into(), summary.clone().into());
+            answer.insert("note".into(), format!("Watches `{account}` ({summary}) natively with 0 LLM tokens and 0 browser tabs. When a genuine matching human email arrives (autoresponders and bulk lists ignored), {what} The email comes sanitized in an <untrusted_mail> envelope and marks the waking agent tainted.").into());
         }
         (_, Some(next)) => {
             answer.insert("next".into(), when(next).into());
@@ -377,6 +406,7 @@ pub(crate) async fn add_own(
             rundeck: None,
             check: None,
             watch: None,
+            mail: None,
             stopped: None,
             set: Some(learned(core, None)),
             held: Vec::new(),

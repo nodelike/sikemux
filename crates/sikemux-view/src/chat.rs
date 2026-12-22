@@ -540,6 +540,7 @@ pub enum TriggerWhen {
     Webhook { url: String },
     Ci { on: String },
     Mod { on: String },
+    Mail { account: String, summary: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

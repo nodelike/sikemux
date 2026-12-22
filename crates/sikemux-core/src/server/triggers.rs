@@ -26,6 +26,7 @@ mod ci;
 mod dispatch;
 mod github;
 mod hooks;
+pub(crate) mod mail;
 mod on_mod;
 mod park;
 mod rundeck;
@@ -88,6 +89,8 @@ struct Trigger {
     check: Option<check::Check>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     watch: Option<on_mod::Watch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mail: Option<mail::MailWatch>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     stopped: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -173,6 +176,7 @@ impl Trigger {
             && self.rundeck.is_none()
             && self.paused.is_none()
             && self.hook_id.is_none()
+            && self.mail.is_none()
     }
 
     fn by_person(&self) -> bool {
@@ -265,6 +269,8 @@ pub(crate) struct Triggers {
     mirrored_kept: Kept,
     mirrored: Mutex<HashMap<String, Vec<ReplicatedTrigger>>>,
     pub(crate) wake: Wake,
+    pub(crate) mail_wake: Arc<tokio::sync::Notify>,
+    pub(crate) mail_state: mail::MailTriggerStore,
     seen: Mutex<VecDeque<String>>,
     watched: Mutex<HashSet<String>>,
     gathering: Mutex<HashSet<u64>>,
@@ -296,6 +302,7 @@ impl super::part::Part for Triggers {
         vec![
             super::part::on_wake(core, |core| &core.triggers().wake, settle),
             tokio::spawn(park::serve(core.clone())),
+            tokio::spawn(mail::serve(core.clone())),
         ]
     }
 }

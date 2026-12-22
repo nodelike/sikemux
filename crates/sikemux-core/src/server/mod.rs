@@ -100,6 +100,7 @@ pub(crate) use sikemux_repo::server::listed;
 pub use sikemux_repo::server::lsp;
 pub(crate) use sikemux_serve::server::local_peer;
 pub(crate) use sikemux_serve::server::log_times;
+pub mod mail;
 pub mod memory;
 pub mod messages;
 pub(crate) use sikemux_chat::server::model_proxy;
@@ -585,6 +586,7 @@ impl ServerCore for Core {
                     goal_summaries: goal_summary::Summaries::new(data_dir),
                     goals: goals::Goals::default(),
                     pictures: pictures::Pictures::new(data_dir),
+                    mail: mail::Mail::new(data_dir),
                     memory: memory::Memory::new(data_dir),
                     triggers: triggers::Triggers::new(data_dir),
                     spares: spare::Spares::default(),

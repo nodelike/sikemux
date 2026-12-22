@@ -106,12 +106,15 @@ impl Triggers {
         let mirrored: HashMap<String, Vec<ReplicatedTrigger>> = mirrored_kept.load();
         let watched = Mutex::new(on_mod::watched(&saved));
         let parked = Mutex::new(park::index(&saved));
+        let mail_state = super::mail::MailTriggerStore::new(data_dir);
         Self {
             kept,
             state: Mutex::new(saved),
             mirrored_kept,
             mirrored: Mutex::new(mirrored),
             wake: Wake::default(),
+            mail_wake: Arc::new(tokio::sync::Notify::new()),
+            mail_state,
             seen: Mutex::default(),
             watched,
             gathering: Mutex::default(),
@@ -359,6 +362,7 @@ impl Triggers {
         *self.parked.locked() = park::index(&state);
         drop(state);
         self.wake.now();
+        self.mail_wake.notify_waiters();
         out
     }
 

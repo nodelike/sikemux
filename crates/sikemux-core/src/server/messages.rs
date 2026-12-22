@@ -115,6 +115,7 @@ pub(crate) async fn hand_task(
     agent_id: &str,
     task: String,
 ) -> Result<(), String> {
+    super::mail::taint_for_untrusted_envelope(core, agent_id, &task);
     let mailbox = &core.harness().mailbox;
     let from = core
         .names()
@@ -1049,6 +1050,7 @@ pub(crate) async fn from_board(
     note: String,
 ) -> Result<Value, String> {
     let target = running(core, to).await?;
+    super::mail::taint_for_untrusted_envelope(core, &target.agent_id, &text);
     let letter = Letter::from_sender(Sender::Board, MessageKind::Message, text, Some(note));
     deliver(core, &target, letter).await
 }
@@ -1068,6 +1070,7 @@ pub(crate) async fn from_trigger(
             .map_err(|error| format!("it is asleep and did not wake: {error}"))?;
         target = running(core, to).await?;
     }
+    super::mail::taint_for_untrusted_envelope(core, &target.agent_id, &text);
     let letter = Letter::from_sender(Sender::Trigger, MessageKind::Message, text, Some(note));
     deliver(core, &target, letter).await
 }

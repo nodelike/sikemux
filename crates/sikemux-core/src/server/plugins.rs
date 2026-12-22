@@ -349,11 +349,11 @@ pub(crate) async fn call_agent_tool(
         .get("arguments")
         .cloned()
         .unwrap_or_else(|| json!({}));
-    if name == "db_query" && !is_read_only_tool_call(core, name, &arguments) {
+    if !is_read_only_tool_call(core, name, &arguments) {
         if let Some(agent_id) = request.agent_id.as_deref() {
             core.space()
                 .taint()
-                .check_egress(agent_id, "external connector `db_query`")?;
+                .check_egress(agent_id, &format!("external connector `{name}`"))?;
         }
     }
     let Some(Provided(plugins)) = core.config().plugins else {
@@ -817,6 +817,7 @@ fn reserved_remote_families(core: &Core) -> HashSet<String> {
         "memory",
         "trigger",
         "triggers",
+        "mail",
         "vault",
         "bug",
         "mod",
@@ -1188,8 +1189,11 @@ fn is_external_publish_tool(core: &Core, name: &str, arguments: &Value) -> bool 
         "post_message",
         "send_email",
         "send_mail",
+        "send_draft",
         "reply_email",
+        "reply_all",
         "forward_email",
+        "forward_message",
         "send_message",
         "send_dm",
         "direct_message",
@@ -1201,6 +1205,14 @@ fn is_external_publish_tool(core: &Core, name: &str, arguments: &Value) -> bool 
         "publish_site",
         "publish_post",
         "create_release",
+        "share_file",
+        "add_permission",
+        "create_permission",
+        "grant_access",
+        "create_event",
+        "update_event",
+        "send_invite",
+        "invite",
     ]
     .iter()
     .any(|verb| has_token(&lower, verb) || has_token(&action, verb));
@@ -1210,9 +1222,29 @@ fn is_external_publish_tool(core: &Core, name: &str, arguments: &Value) -> bool 
     let slug = sikemux_repo::server::attention::plugin_slug(&plugin).to_ascii_lowercase();
     let external_channel = [
         "gmail",
+        "google_workspace",
+        "google_calendar",
+        "gcalendar",
+        "calendar",
+        "google_drive",
+        "gdrive",
+        "google_docs",
+        "gdocs",
+        "google_sheets",
+        "gsheets",
+        "outlook",
+        "office365",
+        "microsoft365",
         "slack",
         "intercom",
         "hubspot",
+        "zendesk",
+        "freshdesk",
+        "front",
+        "salesforce",
+        "mailchimp",
+        "sendgrid",
+        "resend",
         "twitter",
         "reddit",
         "linkedin",
@@ -1229,9 +1261,11 @@ fn is_external_publish_tool(core: &Core, name: &str, arguments: &Value) -> bool 
     ]
     .iter()
     .any(|channel| slug == *channel || has_token(&lower, channel));
-    let send_verb = ["post", "reply", "send", "comment", "publish", "create"]
-        .iter()
-        .any(|verb| has_token(&lower, verb) || has_token(&action, verb));
+    let send_verb = [
+        "post", "reply", "send", "comment", "publish", "create", "forward", "share", "invite",
+    ]
+    .iter()
+    .any(|verb| has_token(&lower, verb) || has_token(&action, verb));
     external_channel && send_verb
 }
 
