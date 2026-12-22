@@ -78,6 +78,36 @@ pub enum RemoteTrustLevel {
     Trusted,
 }
 
+/// Which Space owns a Remote MCP connector account: the user's personal Home Space or a specific
+/// Organization Space identified by opaque org id.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RemoteSpaceScope {
+    #[default]
+    Home,
+    Org {
+        #[serde(rename = "orgId")]
+        org_id: String,
+    },
+}
+
+impl RemoteSpaceScope {
+    pub fn is_home(&self) -> bool {
+        matches!(self, Self::Home)
+    }
+
+    pub fn org_id(&self) -> Option<&str> {
+        match self {
+            Self::Home => None,
+            Self::Org { org_id } => Some(org_id.as_str()),
+        }
+    }
+
+    pub fn matches_org(&self, expected_org_id: &str) -> bool {
+        self.org_id() == Some(expected_org_id)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteConnectorInfo {
@@ -102,6 +132,14 @@ pub struct RemoteConnectorInfo {
     pub icon_needs_plate: bool,
     #[serde(default)]
     pub auth_mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_slug: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_label: Option<String>,
+    #[serde(default, skip_serializing_if = "RemoteSpaceScope::is_home")]
+    pub space_scope: RemoteSpaceScope,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_byo_client: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

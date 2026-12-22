@@ -103,17 +103,17 @@ pub(crate) fn using(service: &str, account: &str) {
     }
 }
 
-pub(crate) fn changed(service: &str, account: &str) {
+pub fn changed(service: &str, account: &str) {
     if let Some(keeper) = keeper() {
         keeper.changed(service, account);
     }
 }
 
-pub(crate) fn refresh(service: &str, account: &str) -> Refresh {
+pub fn refresh(service: &str, account: &str) -> Refresh {
     keeper().map_or(Refresh::Here, |keeper| keeper.refresh(service, account))
 }
 
-pub(crate) fn refreshed(service: &str, account: &str, access: SharedAccess) {
+pub fn refreshed(service: &str, account: &str, access: SharedAccess) {
     if let Some(keeper) = keeper() {
         keeper.refreshed(service, account, access);
     }

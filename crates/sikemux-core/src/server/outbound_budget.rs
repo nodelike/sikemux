@@ -33,6 +33,8 @@ const REMOTE_PRESET_SLUGS: &[&str] = &[
     "gmail",
     "google_drive",
     "google_calendar",
+    "google_docs",
+    "google_sheets",
     "paypal",
     "webflow",
     "canva",
