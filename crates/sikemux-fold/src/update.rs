@@ -523,10 +523,52 @@ pub fn stamped_at(update: &Value) -> Option<u64> {
     sikemux_meta(update)?.get("at").and_then(Value::as_u64)
 }
 
+/// Whether `update` is a harness compaction status row produced by [`compaction`].
+pub fn is_compaction(update: &Value) -> bool {
+    sikemux_meta(update).and_then(|meta| meta.get("compaction")) == Some(&Value::Bool(true))
+}
+
+const COMPACT_ACKS: &[&str] = &[
+    "context compacted. ready for the next instruction.",
+    "context compacted. ready for next instruction.",
+    "context compacted.",
+    "context compacted",
+];
+
+fn normalize_compact_ack(text: &str) -> String {
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
+/// Whether `text` is only a harness's canned `/compact` acknowledgment.
+pub fn is_compact_ack(text: &str) -> bool {
+    let normalized = normalize_compact_ack(text);
+    COMPACT_ACKS.contains(&normalized.as_str())
+}
+
+/// Whether streamed text so far could still finish as a canned `/compact` acknowledgment.
+pub fn may_be_compact_ack_prefix(text: &str) -> bool {
+    let normalized = normalize_compact_ack(text);
+    normalized.is_empty()
+        || COMPACT_ACKS
+            .iter()
+            .any(|phrase| phrase.starts_with(normalized.as_str()))
+}
+
+/// Whether `text` is a slash compaction prompt (`/compact` or `/compress`).
+pub fn is_compact_command(text: &str) -> bool {
+    let Some(rest) = text.trim_start().strip_prefix('/') else {
+        return false;
+    };
+    let name = rest.split_whitespace().next().unwrap_or_default();
+    name.eq_ignore_ascii_case("compact") || name.eq_ignore_ascii_case("compress")
+}
+
 /// The id of a compaction [`compaction`] says has finished.
 pub fn finished_compaction(update: &Value) -> Option<&str> {
-    let marked = sikemux_meta(update)?.get("compaction") == Some(&Value::Bool(true));
-    (marked && update.get("status").and_then(Value::as_str) == Some("completed"))
+    (is_compaction(update) && update.get("status").and_then(Value::as_str) == Some("completed"))
         .then(|| update.get("toolCallId").and_then(Value::as_str))
         .flatten()
 }

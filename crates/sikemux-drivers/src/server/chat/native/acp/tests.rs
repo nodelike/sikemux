@@ -786,6 +786,212 @@ async fn antigravity_mid_turn_compact_preserves_in_compact_continuation_without_
 }
 
 #[tokio::test]
+async fn antigravity_mid_turn_compact_suppresses_canned_compact_ack_and_preserves_turn() {
+    let (mut driver, sink, mut rx) = test_driver();
+    {
+        let mut turns = driver.turns.locked();
+        turns.prompted = 1;
+        turns.unanswered = 1;
+        turns.native_compact = true;
+        turns.session_id = "ses-ack".to_owned();
+        turns.context_window = 1_000_000;
+        turns.next_compact_at = turns.compact_threshold();
+    }
+    driver
+        .send_prompt(1, json!({ "sessionId": "ses-ack", "prompt": ["audit"] }))
+        .expect("initial prompt");
+    let initial = rx.recv().await.expect("initial session/prompt");
+
+    driver.message(json!({
+        "jsonrpc": "2.0",
+        "method": CLIENT_METHOD_NAMES.session_update,
+        "params": {
+            "sessionId": "ses-ack",
+            "update": {
+                "sessionUpdate": "usage_update",
+                "used": 156_000,
+                "size": 1_000_000
+            }
+        }
+    }));
+    let cancel = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+        .await
+        .expect("session/cancel sent")
+        .expect("cancel payload");
+    assert_eq!(cancel["method"], AGENT_METHOD_NAMES.session_cancel);
+
+    driver.message(json!({
+        "jsonrpc": "2.0",
+        "id": initial["id"],
+        "result": { "stopReason": "cancelled" }
+    }));
+    let compact_req = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+        .await
+        .expect("/compact sent")
+        .expect("compact payload");
+    assert_eq!(compact_req["method"], AGENT_METHOD_NAMES.session_prompt);
+
+    // Antigravity streams its canned compaction acknowledgement across multiple chunks.
+    driver.message(json!({
+        "jsonrpc": "2.0",
+        "method": CLIENT_METHOD_NAMES.session_update,
+        "params": {
+            "sessionId": "ses-ack",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Context compacted." }
+            }
+        }
+    }));
+    driver.message(json!({
+        "jsonrpc": "2.0",
+        "method": CLIENT_METHOD_NAMES.session_update,
+        "params": {
+            "sessionId": "ses-ack",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": " Ready for the next instruction." }
+            }
+        }
+    }));
+    driver.message(json!({
+        "jsonrpc": "2.0",
+        "method": CLIENT_METHOD_NAMES.session_update,
+        "params": {
+            "sessionId": "ses-ack",
+            "update": {
+                "sessionUpdate": "usage_update",
+                "used": 24_000,
+                "size": 1_000_000
+            }
+        }
+    }));
+    driver.message(json!({
+        "jsonrpc": "2.0",
+        "id": compact_req["id"],
+        "result": { "stopReason": "end_turn" }
+    }));
+
+    // Canned ack must NOT be forwarded into the feed and must NOT finish the turn;
+    // the driver must resume with MID_TURN_CONTINUE instead.
+    let resume = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+        .await
+        .expect("MID_TURN_CONTINUE prompt sent")
+        .expect("resume payload");
+    assert_eq!(resume["method"], AGENT_METHOD_NAMES.session_prompt);
+    assert!(
+        !sink.updates.locked().iter().any(|u| {
+            u.pointer("/content/text")
+                .and_then(Value::as_str)
+                .is_some_and(|text| text.contains("Context compacted"))
+        }),
+        "canned compaction ack must never leak into chat feed"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), sink.next_end())
+            .await
+            .is_err(),
+        "turn must not end on canned compaction ack"
+    );
+
+    driver.message(json!({
+        "jsonrpc": "2.0",
+        "id": resume["id"],
+        "result": { "stopReason": "end_turn" }
+    }));
+    let (turn, end) = tokio::time::timeout(Duration::from_secs(1), sink.next_end())
+        .await
+        .expect("turn ends once resumed prompt finishes");
+    assert_eq!(turn, 1);
+    assert!(matches!(end, TurnEnd::Completed(_)));
+}
+
+#[tokio::test]
+async fn antigravity_idle_compact_suppresses_late_compact_ack_and_never_starts_unprompted_turn() {
+    let (mut driver, sink, mut rx) = test_driver();
+    {
+        let mut turns = driver.turns.locked();
+        turns.native_compact = true;
+        turns.session_id = "ses-idle".to_owned();
+        turns.compacting = true;
+    }
+    driver
+        .rpc
+        .send_for(
+            AGENT_METHOD_NAMES.session_prompt,
+            json!({ "sessionId": "ses-idle", "prompt": [{ "type": "text", "text": "/compact" }] }),
+            Purpose::Compact(0),
+        )
+        .expect("compact request sent");
+    let compact_req = rx.recv().await.expect("compact rpc");
+
+    // In-flight compaction ack is hidden while compacting.
+    driver.message(json!({
+        "jsonrpc": "2.0",
+        "method": CLIENT_METHOD_NAMES.session_update,
+        "params": {
+            "sessionId": "ses-idle",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Context compacted. Ready for the next instruction." }
+            }
+        }
+    }));
+    driver.message(json!({
+        "jsonrpc": "2.0",
+        "id": compact_req["id"],
+        "result": { "stopReason": "end_turn" }
+    }));
+
+    // Late streamed compaction ack arriving right after the JSON-RPC response must also be dropped
+    // and must never start an unprompted turn or emit a spurious parent report.
+    driver.message(json!({
+        "jsonrpc": "2.0",
+        "method": CLIENT_METHOD_NAMES.session_update,
+        "params": {
+            "sessionId": "ses-idle",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Context compacted." }
+            }
+        }
+    }));
+    driver.message(json!({
+        "jsonrpc": "2.0",
+        "method": CLIENT_METHOD_NAMES.session_update,
+        "params": {
+            "sessionId": "ses-idle",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": " Ready for the next instruction." }
+            }
+        }
+    }));
+    driver.message(json!({
+        "jsonrpc": "2.0",
+        "method": CLIENT_METHOD_NAMES.session_update,
+        "params": {
+            "sessionId": "ses-idle",
+            "update": {
+                "sessionUpdate": "usage_update",
+                "used": 18_000,
+                "size": 1_000_000
+            }
+        }
+    }));
+
+    assert_eq!(*sink.work_started.locked(), 0);
+    assert!(
+        !sink.updates.locked().iter().any(|u| {
+            u.pointer("/content/text")
+                .and_then(Value::as_str)
+                .is_some_and(|text| text.contains("Context compacted"))
+        }),
+        "late compaction ack must never enter chat feed"
+    );
+}
+
+#[tokio::test]
 async fn antigravity_mid_turn_compact_survives_core_handover_without_hiding_updates_or_sticking() {
     let (mut driver, _old_sink, mut old_rx) = test_driver();
     {

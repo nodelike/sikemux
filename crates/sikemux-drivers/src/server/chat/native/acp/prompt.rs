@@ -99,6 +99,8 @@ impl Driver {
             turns.pending_permissions = 0;
             turns.mid_turn_compact = MidTurnCompact::Idle;
             turns.mid_turn_compact_continued = false;
+            turns.clear_mid_turn_compact_buffer();
+            turns.clear_post_compact_drain();
             turns.next_compact_at = turns.compact_threshold();
             turns.mid_turn_compactions = 0;
             turns.steered_during_compact.clear();
@@ -239,6 +241,7 @@ impl Driver {
                     let mut turns = self.turns.locked();
                     let was = std::mem::take(&mut turns.compacting);
                     if was {
+                        turns.start_post_compact_drain();
                         turns.compact_done.notify_waiters();
                         Some(turns.prompt_settled.clone().notified_owned())
                     } else {
@@ -340,6 +343,7 @@ impl Driver {
     }
 
     pub(super) fn send_prompt(&self, turn: u64, request: Value) -> Result<(), String> {
+        self.turns.locked().clear_post_compact_drain();
         if !self.antigravity {
             return self.rpc.send_for(
                 AGENT_METHOD_NAMES.session_prompt,
@@ -468,12 +472,14 @@ impl Driver {
             if cancelling && paused && turns.cancelled != turn && !turns.gone {
                 turns.mid_turn_compact = MidTurnCompact::Compacting { turn };
                 turns.mid_turn_compact_continued = false;
+                turns.clear_mid_turn_compact_buffer();
                 turns.compacting = true;
                 turns.mid_turn_compactions = turns.mid_turn_compactions.saturating_add(1);
                 AfterAnswer::Compact(turns.session_id.clone())
             } else {
                 turns.mid_turn_compact = MidTurnCompact::Idle;
                 turns.mid_turn_compact_continued = false;
+                turns.clear_mid_turn_compact_buffer();
                 if turns.cancelled != turn
                     && !turns.gone
                     && !turns.session_id.is_empty()

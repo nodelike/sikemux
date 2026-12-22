@@ -1,12 +1,13 @@
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
 
 use super::super::pending::Purpose;
 use super::super::session::TurnEnd;
-use super::helpers::BufferedSteer;
+use super::helpers::{BufferedSteer, POST_COMPACT_DRAIN};
 
 #[derive(Default, Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -75,6 +76,18 @@ pub(super) struct Turns {
     pub(super) mid_turn_compact: MidTurnCompact,
     #[serde(default)]
     pub(super) mid_turn_compact_continued: bool,
+    /// Chunks held during mid-turn `/compact` while they still match a canned compaction ack prefix.
+    #[serde(skip)]
+    pub(super) mid_turn_compact_chunks: Vec<(String, Value)>,
+    #[serde(skip)]
+    pub(super) mid_turn_compact_text: String,
+    /// Brief window after idle `/compact` settles to drop late canned compaction ack notifications.
+    #[serde(skip)]
+    pub(super) compact_ack_until: Option<Instant>,
+    #[serde(skip)]
+    pub(super) post_compact_chunks: Vec<(String, Value)>,
+    #[serde(skip)]
+    pub(super) post_compact_text: String,
     #[serde(default)]
     pub(super) next_compact_at: u64,
     #[serde(default)]
@@ -153,6 +166,44 @@ impl Turns {
     pub(super) fn hides_updates(&self) -> bool {
         self.compacting && !self.mid_turn_compacting()
     }
+
+    pub(super) fn clear_mid_turn_compact_buffer(&mut self) {
+        self.mid_turn_compact_chunks.clear();
+        self.mid_turn_compact_text.clear();
+    }
+
+    pub(super) fn take_mid_turn_compact_chunks(&mut self) -> Vec<(String, Value)> {
+        self.mid_turn_compact_text.clear();
+        std::mem::take(&mut self.mid_turn_compact_chunks)
+    }
+
+    pub(super) fn start_post_compact_drain(&mut self) {
+        self.compact_ack_until = Some(Instant::now() + POST_COMPACT_DRAIN);
+        self.post_compact_chunks.clear();
+        self.post_compact_text.clear();
+    }
+
+    pub(super) fn clear_post_compact_drain(&mut self) {
+        self.compact_ack_until = None;
+        self.post_compact_chunks.clear();
+        self.post_compact_text.clear();
+    }
+
+    pub(super) fn take_post_compact_chunks(&mut self) -> Vec<(String, Value)> {
+        self.compact_ack_until = None;
+        self.post_compact_text.clear();
+        std::mem::take(&mut self.post_compact_chunks)
+    }
+
+    pub(super) fn in_post_compact_drain(&self) -> bool {
+        self.unanswered == 0
+            && !self.unprompted
+            && !self.compacting
+            && self.mid_turn_compact == MidTurnCompact::Idle
+            && self
+                .compact_ack_until
+                .is_some_and(|until| Instant::now() < until)
+    }
 }
 
 pub(super) struct AdoptedCompaction {
@@ -196,6 +247,7 @@ pub(super) fn reconcile_adopted_turns(
             {
                 turns.mid_turn_compact = MidTurnCompact::Idle;
                 turns.mid_turn_compact_continued = false;
+                turns.clear_mid_turn_compact_buffer();
                 turns.compacting = false;
                 stale_compacting = true;
             } else {
@@ -205,6 +257,7 @@ pub(super) fn reconcile_adopted_turns(
         MidTurnCompact::Idle if turns.compacting && !has_compact_wait => {
             turns.compacting = false;
             turns.mid_turn_compact_continued = false;
+            turns.clear_mid_turn_compact_buffer();
             stale_compacting = true;
         }
         _ => {}

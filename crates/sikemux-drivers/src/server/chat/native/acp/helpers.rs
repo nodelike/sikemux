@@ -26,6 +26,7 @@ use super::super::session::{Telling, TurnEnd};
 pub(super) const COMPACT: &str = "compact";
 pub(super) const IDLE_COMPACT_WAIT: Duration = Duration::from_secs(60);
 pub(super) const COMPACT_CANCEL_SETTLE: Duration = Duration::from_secs(2);
+pub(super) const POST_COMPACT_DRAIN: Duration = Duration::from_secs(5);
 pub(super) const MID_TURN_BOUNDARY_DEBOUNCE: Duration = Duration::from_millis(250);
 pub(super) const MID_TURN_CONTINUE: &str = "Context was automatically compacted near its window limit. Continue your task from where you left off without repeating completed work.";
 

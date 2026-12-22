@@ -230,7 +230,11 @@ fn quiet(
         return false;
     }
     match answer {
-        Some(TerminalAnswer::Said(said)) if says_nothing(said) => true,
+        Some(TerminalAnswer::Said(said))
+            if says_nothing(said) || sikemux_fold::update::is_compact_ack(said) =>
+        {
+            true
+        }
         Some(TerminalAnswer::Said(said))
             if super::super::questions::asks_in(said)
                 || out_of_usage(said)
@@ -728,5 +732,211 @@ mod tests {
         );
         assert!(auth_text.contains("cli=antigravity"), "{auth_text}");
         assert!(auth_text.contains("model=claude-opus-5-5"), "{auth_text}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn autocompact_after_substantive_report_delivers_report_and_suppresses_compact_ack() {
+        use crate::server::names::{Starting, Worker};
+        use sikemux_chat::server::chat::ChatCommand;
+        use sikemux_fold::ChatEventKind;
+        use sikemux_wire::protocol::ChatStart;
+        use std::collections::HashSet;
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("shop");
+        std::fs::create_dir_all(&repo).unwrap();
+        let core = Core::new(Default::default(), Some(dir.path())).unwrap();
+        let project = add_project(&core, AddProjectParams::at(repo))
+            .await
+            .unwrap();
+        let folder = project.path.to_string_lossy().into_owned();
+        let open =
+            |ids: &[&str]| -> HashSet<String> { ids.iter().map(|id| (*id).to_owned()).collect() };
+        let all_ids = ["chief", "amaryllis", "compact-only"];
+
+        core.names().give(
+            Starting {
+                agent_id: "chief",
+                project: folder.clone(),
+                provider: Some("antigravity"),
+                resume_id: None,
+            },
+            open(&["chief"]),
+        );
+        for worker in ["amaryllis", "compact-only"] {
+            core.names()
+                .hire(
+                    Worker {
+                        agent_id: worker,
+                        lead: "chief",
+                        project: None,
+                        provider: "antigravity",
+                        session: Some(&format!("ses-{worker}")),
+                        reports: true,
+                        task: None,
+                    },
+                    open(&all_ids),
+                )
+                .unwrap();
+        }
+        core.names().settle(open(&all_ids));
+
+        let make_launch = |id: &str| ChatLaunch {
+            agent_id: id.into(),
+            provider: "antigravity".into(),
+            cwd: project.path.clone(),
+            program: "/bin/false".into(),
+            args: Vec::new(),
+            env: Default::default(),
+            mcp_servers: Vec::new(),
+            resume_id: None,
+            permission_mode: PermissionMode::Auto,
+            model: None,
+            model_provider: None,
+            effort: None,
+            account: None,
+            fallbacks: Vec::new(),
+        };
+        let mut chief_running = core
+            .chats()
+            .insert(&core, make_launch("chief"), ChatOrigin::default(), None)
+            .unwrap();
+        chief_running.chat.mark_ready(ChatStart {
+            session_id: "ses-chief".into(),
+            capabilities: json!({ "steering": true }),
+            setup: json!({}),
+        });
+        let worker_running = core
+            .chats()
+            .insert(&core, make_launch("amaryllis"), ChatOrigin::default(), None)
+            .unwrap();
+        let compact_only_running = core
+            .chats()
+            .insert(
+                &core,
+                make_launch("compact-only"),
+                ChatOrigin::default(),
+                None,
+            )
+            .unwrap();
+
+        let report_body = (0..75)
+            .map(|i| {
+                format!(
+                    "## Section {i:02}\nAudit finding {i:02}: {}",
+                    "detail ".repeat(48).trim_end()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        assert!(report_body.len() > 24 * 1024);
+
+        // Turn 1: worker emits a 26 KB audit report, then auto-compaction runs and replies with
+        // Antigravity's canned compaction ack.
+        worker_running
+            .chat
+            .feed
+            .emit(ChatEventKind::Prompt, json!({ "text": "Audit repository" }));
+        worker_running
+            .chat
+            .feed
+            .emit(ChatEventKind::TurnStarted, json!({}));
+        worker_running.chat.feed.emit(
+            ChatEventKind::SessionUpdate,
+            json!({
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": report_body }
+                }
+            }),
+        );
+        worker_running.chat.feed.emit(
+            ChatEventKind::TurnCompleted,
+            json!({ "stopReason": "end_turn" }),
+        );
+        worker_running.chat.feed.emit(
+            ChatEventKind::Prompt,
+            json!({ "text": "/compact Sikemux keeps the record of this chat." }),
+        );
+        worker_running
+            .chat
+            .feed
+            .emit(ChatEventKind::TurnStarted, json!({}));
+        worker_running.chat.feed.emit(
+            ChatEventKind::SessionUpdate,
+            json!({
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "Context compacted. Ready for the next instruction." }
+                }
+            }),
+        );
+        worker_running.chat.feed.emit(
+            ChatEventKind::TurnCompleted,
+            json!({ "stopReason": "end_turn" }),
+        );
+
+        report_to_lead(&core, "amaryllis", Ending::Finished);
+
+        let delivered = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while let Some(cmd) = chief_running.queue.recv().await {
+                if let ChatCommand::Letter { text, reply, .. } = cmd {
+                    let _ = reply.send(sikemux_chat::server::chat::Delivery::NewTurn);
+                    return text;
+                }
+            }
+            panic!("chief command queue closed before report arrived");
+        })
+        .await
+        .expect("parent receives substantive report");
+
+        assert!(
+            delivered.contains("## Section 00"),
+            "parent must receive worker's audit report: {delivered}"
+        );
+        assert!(
+            !delivered.contains("Context compacted. Ready for the next instruction."),
+            "parent must never receive canned compaction ack: {delivered}"
+        );
+
+        // A worker whose turn only produced a compaction ack must emit NO completion report.
+        compact_only_running.chat.feed.emit(
+            ChatEventKind::Prompt,
+            json!({ "text": "/compact Sikemux keeps the record of this chat." }),
+        );
+        compact_only_running
+            .chat
+            .feed
+            .emit(ChatEventKind::TurnStarted, json!({}));
+        compact_only_running.chat.feed.emit(
+            ChatEventKind::SessionUpdate,
+            json!({
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "Context compacted. Ready for the next instruction." }
+                }
+            }),
+        );
+        compact_only_running.chat.feed.emit(
+            ChatEventKind::TurnCompleted,
+            json!({ "stopReason": "end_turn" }),
+        );
+
+        report_to_lead(&core, "compact-only", Ending::Finished);
+
+        let spurious = tokio::time::timeout(std::time::Duration::from_millis(250), async {
+            while let Some(cmd) = chief_running.queue.recv().await {
+                if let ChatCommand::Letter { text, reply, .. } = cmd {
+                    let _ = reply.send(sikemux_chat::server::chat::Delivery::NewTurn);
+                    return text;
+                }
+            }
+            panic!("chief command queue closed");
+        })
+        .await;
+        assert!(
+            spurious.is_err(),
+            "compaction-only turn must never emit a completion report: {spurious:?}"
+        );
     }
 }
