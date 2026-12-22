@@ -1,12 +1,12 @@
-//! The desk's Work page: what needs the person on top as cards they can settle in place, a
-//! one-line radar of everything else, and a tab-free memo for any one Work.
+//! The desk's Work page: one table of every Work grouped by state, and a tab-free one-column
+//! memo for any one Work.
 
 mod list;
 mod memo;
 pub(crate) mod model;
 mod parts;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{Local, TimeZone};
 use gpui_kit::prelude::FluentBuilder;
@@ -21,28 +21,37 @@ use sikemux_view::calls::AnswerCallParams;
 
 use crate::calls::reply;
 use crate::workbench::Workbench;
-use model::{Sources, WorkBoard, WorkItem, WorkState};
+use model::{Lifecycle, Sources, WorkBoard, WorkItem, WorkState};
 
-/// Cards drawn in full under Needs You; the rest wait as rows below them.
-const CARDS: usize = 3;
-/// Rows a radar bucket shows before Show more.
+/// Rows a state shows before Show more.
 const ROWS: usize = 8;
+/// Activity lines shown before the earlier ones fold away.
+const EVENTS: usize = 5;
+/// Files and links shown before View all.
+const FILES: usize = 4;
 
 pub struct Page {
     bench: WeakEntity<Workbench>,
     agent: String,
     /// The Work whose memo is open.
     open: Option<String>,
-    /// The radar bucket the person unfolded or folded, once they have.
-    bucket: Option<Option<WorkState>>,
-    /// Buckets showing every row.
+    /// The one state the list is narrowed to.
+    filter: Option<WorkState>,
+    /// States showing every row.
     unfolded: HashSet<WorkState>,
     proof_open: HashSet<String>,
     /// Work whose outside wait is being checked right now.
     checking: HashSet<String>,
     snoozed_open: bool,
     dropped_open: bool,
-    history_open: bool,
+    /// The memo's Activity shows only changes of hands.
+    activity_handoffs: bool,
+    activity_all: bool,
+    files_all: bool,
+    /// Lifecycles switched here that the core does not carry yet.
+    lifecycles: HashMap<String, Lifecycle>,
+    /// Where Activity sits among the memo's blocks, for the hand-off count to jump to.
+    activity_at: usize,
     list_scroll: ScrollHandle,
     memo_scroll: ScrollHandle,
     focus: FocusHandle,
@@ -61,13 +70,17 @@ impl Page {
             bench,
             agent,
             open: None,
-            bucket: None,
+            filter: None,
             unfolded: HashSet::new(),
             proof_open: HashSet::new(),
             checking: HashSet::new(),
             snoozed_open: false,
             dropped_open: false,
-            history_open: false,
+            activity_handoffs: false,
+            activity_all: false,
+            files_all: false,
+            lifecycles: HashMap::new(),
+            activity_at: 0,
             list_scroll: ScrollHandle::new(),
             memo_scroll: ScrollHandle::new(),
             focus: cx.focus_handle(),
@@ -76,36 +89,55 @@ impl Page {
     }
 
     fn board(&self, cx: &App) -> WorkBoard {
-        (self.bench.upgrade()).map_or_else(WorkBoard::default, |bench| {
+        let mut board = (self.bench.upgrade()).map_or_else(WorkBoard::default, |bench| {
             board_of(bench.read(cx), &self.agent, cx)
-        })
+        });
+        for item in board.items_mut() {
+            if let Some(lifecycle) = self.lifecycles.get(&item.key) {
+                item.lifecycle = *lifecycle;
+            }
+        }
+        board
     }
 
-    /// The bucket unfolded under the radar: the person's pick, else Blocked while anything is.
-    fn open_bucket(&self, board: &WorkBoard) -> Option<WorkState> {
-        let blocked = WorkState::BlockedExternal;
-        match self.bucket {
-            Some(picked) => picked,
-            None => (board.count(blocked) > 0).then_some(blocked),
-        }
+    /// Switches a Work between finite and standing. Held on this Mac until the core's
+    /// `workSetLifecycle` call carries it to everyone.
+    fn set_lifecycle(&mut self, key: &str, lifecycle: Lifecycle, cx: &mut Context<Self>) {
+        self.lifecycles.insert(key.to_owned(), lifecycle);
+        let toast = match lifecycle {
+            Lifecycle::Standing => t!("Made standing"),
+            Lifecycle::Finite => t!("Made finite"),
+        };
+        self.with_bench(cx, |bench, cx| {
+            bench.notify(crate::toast::success(toast), cx)
+        });
+        cx.notify();
+    }
+
+    fn me(&self, cx: &App) -> parts::Me {
+        (self.bench.upgrade()).and_then(|bench| bench.read(cx).picture())
     }
 
     fn show(&mut self, key: String, window: &mut Window, cx: &mut Context<Self>) {
         self.open = Some(key);
-        self.history_open = false;
+        self.activity_handoffs = false;
+        self.activity_all = false;
+        self.files_all = false;
         self.memo_scroll
             .set_offset(gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(0.)));
         self.focus.focus(window, cx);
         cx.notify();
     }
 
-    fn back(&mut self, cx: &mut Context<Self>) {
-        self.open = None;
+    /// Shows only the hand-offs in Activity, and brings Activity into view.
+    fn show_handoffs(&mut self, cx: &mut Context<Self>) {
+        self.activity_handoffs = true;
+        self.memo_scroll.scroll_to_top_of_item(self.activity_at);
         cx.notify();
     }
 
-    fn pick_bucket(&mut self, state: WorkState, open: Option<WorkState>, cx: &mut Context<Self>) {
-        self.bucket = Some((open != Some(state)).then_some(state));
+    fn back(&mut self, cx: &mut Context<Self>) {
+        self.open = None;
         cx.notify();
     }
 
@@ -352,12 +384,51 @@ pub(crate) fn band(
         .when(waiting > 0, |it| {
             it.child(
                 div()
-                    .text_color(t.accent)
+                    .text_color(t.warn)
                     .font_features(crate::theme::tabular())
                     .child(t!("{count} need you", count = waiting)),
             )
         })
         .into_any_element()
+}
+
+/// The open memo's overflow menu at the band's right edge: switching the Work finite or standing.
+pub(crate) fn more(
+    page: &Entity<Page>,
+    cx: &mut Context<Workbench>,
+) -> Option<gpui_kit::AnyElement> {
+    use crate::icons::Icon;
+    use gpui_kit::{IntoElement, ParentElement, SharedString};
+    let item = {
+        let page = page.read(cx);
+        let key = page.open.clone()?;
+        page.board(cx).find(&key).cloned()?
+    };
+    let (lifecycle, words, icon) = match item.lifecycle {
+        Lifecycle::Finite => (Lifecycle::Standing, t!("Make standing"), Icon::Refresh),
+        Lifecycle::Standing => (Lifecycle::Finite, t!("Make finite"), Icon::CheckCircle),
+    };
+    let trigger = crate::ui::IconButton::new("work-more-button", Icon::More, t!("More")).compact();
+    let page = page.downgrade();
+    let menu = crate::ui::menu_button(
+        SharedString::from("work-more-menu"),
+        gpui_kit::Anchor::BottomRight,
+        trigger,
+        move |popup, _, cx| {
+            let (page, key) = (page.clone(), item.key.clone());
+            popup.item(crate::ui::MenuRow::new(words).icon(icon).item(cx).on_click(
+                move |_, _, cx| {
+                    let _ = page.update(cx, |page, cx| page.set_lifecycle(&key, lifecycle, cx));
+                },
+            ))
+        },
+    );
+    Some(
+        div()
+            .pr(crate::theme::SPACE_2)
+            .child(menu)
+            .into_any_element(),
+    )
 }
 
 /// The Work of `agent`'s project, read straight off the bench so its own render can ask too.

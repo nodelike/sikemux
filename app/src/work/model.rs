@@ -4,8 +4,8 @@
 
 use sikemux_view::calls::{CallState, PersonCall};
 use sikemux_view::task_list::{ProjectTasks, TaskOf, TaskSection};
-pub(crate) use sikemux_view::work::{ExternalBlocker, QuietRadarCounts, WorkState};
-use sikemux_view::work::{WorkStreamItem, WorkStreamView, WorkTrustTier};
+pub(crate) use sikemux_view::work::{ExternalBlocker, WorkState};
+use sikemux_view::work::{WorkStreamItem, WorkTrustTier};
 
 /// Who held a Work, as the surface names them: never an agent's name or harness.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -29,11 +29,49 @@ impl BatonHop {
     /// The groups a hop passed between, in the org's own words.
     pub(crate) fn groups(&self) -> Option<String> {
         match (self.from.as_deref(), self.to.as_deref()) {
-            (Some(from), Some(to)) if from != to => Some(format!("{from} → {to}")),
+            (Some(from), Some(to)) if from != to => {
+                Some(t!("{from} to {to}", from = from, to = to))
+            }
             (_, Some(one)) | (Some(one), None) => Some(one.to_owned()),
             (None, None) => None,
         }
     }
+}
+
+/// Who has a Work right now, as its With column says: a holder, or a party outside the org.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum With {
+    Holder(Holder),
+    Outside {
+        label: String,
+        /// The core's free-form brand hint, for the party's mark.
+        hint: Option<String>,
+    },
+}
+
+/// One line of a Work's Activity, newest first.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Event {
+    pub who: Holder,
+    pub at: u64,
+    pub note: Option<String>,
+    pub handoff: Option<Handoff>,
+}
+
+/// A change of hands: who had it before, and for how long.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Handoff {
+    pub from: Holder,
+    pub held: u64,
+    pub groups: Option<String>,
+}
+
+/// Whether a Work ends once done, or stands and keeps watching. Anyone may switch it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Lifecycle {
+    #[default]
+    Finite,
+    Standing,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -60,6 +98,7 @@ pub(crate) struct WorkItem {
     pub call: Option<String>,
     pub title: String,
     pub state: WorkState,
+    pub lifecycle: Lifecycle,
     pub production: bool,
     /// When it last moved, Unix ms.
     pub since: u64,
@@ -70,6 +109,8 @@ pub(crate) struct WorkItem {
     /// The question put to the person, while one waits.
     pub ask: Option<String>,
     pub requester: Holder,
+    /// Who answers for it, when the core names someone.
+    pub owner: Option<Holder>,
     pub group: Option<String>,
     pub stage: Option<String>,
     pub choices: Vec<Choice>,
@@ -88,8 +129,75 @@ pub(crate) struct WorkItem {
 }
 
 impl WorkItem {
-    pub(crate) fn holder(&self) -> Option<&Holder> {
-        self.trail.last().map(|hop| &hop.who)
+    /// Who has it now, and since when they have.
+    pub(crate) fn with(&self) -> (With, u64) {
+        if self.state == WorkState::NeedsYou {
+            return (With::Holder(Holder::You), self.since);
+        }
+        if let (WorkState::BlockedExternal, Some(blocker)) = (self.state, &self.blocker) {
+            let outside = With::Outside {
+                label: blocker.label.clone(),
+                hint: blocker.source_hint.clone(),
+            };
+            return (outside, blocker.since);
+        }
+        if let Some(last) = self.trail.last() {
+            let since = (self.trail.iter().rev())
+                .take_while(|hop| hop.who == last.who)
+                .last()
+                .map_or(last.at, |hop| hop.at);
+            return (With::Holder(last.who.clone()), since);
+        }
+        let holder = (self.owner.clone()).unwrap_or_else(|| self.requester.clone());
+        (With::Holder(holder), self.since)
+    }
+
+    /// How many times it changed hands.
+    pub(crate) fn handoffs(&self) -> usize {
+        (self.trail.windows(2))
+            .filter(|pair| matches!(pair, [one, other] if one.who != other.who))
+            .count()
+    }
+
+    /// Everyone who touched it, each once, in the order they first did; `besides` left out.
+    pub(crate) fn participants(&self, besides: Option<&Holder>) -> Vec<Holder> {
+        let mut seen: Vec<Holder> = Vec::new();
+        let all = std::iter::once(&self.requester)
+            .chain(self.trail.iter().map(|hop| &hop.who))
+            .chain(self.owner.iter());
+        for who in all {
+            if Some(who) != besides && !seen.contains(who) {
+                seen.push(who.clone());
+            }
+        }
+        seen
+    }
+
+    /// Every update and change of hands, newest first.
+    pub(crate) fn activity(&self) -> Vec<Event> {
+        let mut events = Vec::with_capacity(self.trail.len());
+        let mut held_since = self.trail.first().map_or(0, |hop| hop.at);
+        let mut before: Option<&BatonHop> = None;
+        for hop in &self.trail {
+            let handoff = before.filter(|before| before.who != hop.who).map(|before| {
+                let start = held_since;
+                held_since = hop.at;
+                Handoff {
+                    from: before.who.clone(),
+                    held: hop.at.saturating_sub(start),
+                    groups: hop.groups(),
+                }
+            });
+            events.push(Event {
+                who: hop.who.clone(),
+                at: hop.at,
+                note: hop.note.clone(),
+                handoff,
+            });
+            before = Some(hop);
+        }
+        events.reverse();
+        events
     }
 }
 
@@ -101,10 +209,16 @@ pub(crate) struct WorkBoard {
     pub radar: Vec<WorkItem>,
     /// Tasks dropped today, kept so a drop can be undone.
     pub dropped: Vec<WorkItem>,
-    pub counts: QuietRadarCounts,
 }
 
 impl WorkBoard {
+    pub(crate) fn items_mut(&mut self) -> impl Iterator<Item = &mut WorkItem> {
+        (self.needs_you.iter_mut())
+            .chain(&mut self.snoozed)
+            .chain(&mut self.radar)
+            .chain(&mut self.dropped)
+    }
+
     pub(crate) fn find(&self, key: &str) -> Option<&WorkItem> {
         (self.needs_you.iter())
             .chain(&self.snoozed)
@@ -115,16 +229,6 @@ impl WorkBoard {
 
     pub(crate) fn in_state(&self, state: WorkState) -> impl Iterator<Item = &WorkItem> {
         self.radar.iter().filter(move |item| item.state == state)
-    }
-
-    pub(crate) fn count(&self, state: WorkState) -> u32 {
-        match state {
-            WorkState::NeedsYou => self.counts.needs_you,
-            WorkState::Running => self.counts.running,
-            WorkState::BlockedExternal => self.counts.blocked_external,
-            WorkState::WithOthers => self.counts.with_others,
-            WorkState::Done => self.counts.done_today,
-        }
     }
 }
 
@@ -154,7 +258,6 @@ pub(crate) fn project(from: Sources) -> WorkBoard {
             _ => board.radar.push(shown),
         }
     }
-    board.counts = counts(stream, &board);
     board.needs_you.sort_by(|one, other| {
         (other.production)
             .cmp(&one.production)
@@ -164,14 +267,6 @@ pub(crate) fn project(from: Sources) -> WorkBoard {
     board.snoozed = snoozed(&from);
     board.dropped = dropped(&from);
     board
-}
-
-/// The core's counts, less the calls the person answered a moment ago.
-fn counts(stream: &WorkStreamView, board: &WorkBoard) -> QuietRadarCounts {
-    QuietRadarCounts {
-        needs_you: board.needs_you.len() as u32,
-        ..stream.counts
-    }
 }
 
 fn of_item(item: &WorkStreamItem, call: Option<&PersonCall>, from: &Sources) -> WorkItem {
@@ -202,6 +297,7 @@ fn of_item(item: &WorkStreamItem, call: Option<&PersonCall>, from: &Sources) -> 
         call: item.ask_id.clone().filter(|_| call.is_some()),
         title: item.title.clone(),
         state: item.state,
+        lifecycle: Lifecycle::Finite,
         production: item.trust_tier == WorkTrustTier::Production,
         since: item.updated_at,
         line: item.one_line_summary.clone(),
@@ -209,6 +305,9 @@ fn of_item(item: &WorkStreamItem, call: Option<&PersonCall>, from: &Sources) -> 
         ask: (call.filter(|_| item.state == WorkState::NeedsYou)).map(|call| call.question.clone()),
         requester: (item.requester.as_deref())
             .map_or(Holder::You, |name| holder_of(name, item.requester_agent)),
+        owner: (item.owner.as_deref())
+            .filter(|name| !name.trim().is_empty())
+            .map(|name| holder_of(name, false)),
         group: item.group.clone(),
         stage: item.stage.clone(),
         choices: (item.quick_actions.iter())
@@ -242,7 +341,15 @@ fn holder_of(name: &str, agent: bool) -> Holder {
     match name.trim_start_matches('@') {
         _ if agent => Holder::Agents,
         "You" => Holder::You,
-        bare => Holder::Person(bare.to_owned()),
+        bare => Holder::Person(shown_name(bare)),
+    }
+}
+
+/// A name fit for a row: an address keeps only what comes before its `@`.
+fn shown_name(name: &str) -> String {
+    match name.split_once('@') {
+        Some((local, domain)) if !local.is_empty() && domain.contains('.') => local.to_owned(),
+        _ => name.to_owned(),
     }
 }
 
@@ -276,12 +383,14 @@ fn snoozed(from: &Sources) -> Vec<WorkItem> {
                 call: Some(call.id.clone()),
                 title: call.name().to_owned(),
                 state: WorkState::NeedsYou,
+                lifecycle: Lifecycle::Finite,
                 production: call.action.is_some(),
                 since: call.raised_at,
                 line: call.question.clone(),
                 context: context_of(call),
                 ask: Some(call.question.clone()),
                 requester: requester.clone(),
+                owner: None,
                 group: None,
                 stage: None,
                 choices: Vec::new(),
@@ -324,12 +433,14 @@ fn dropped(from: &Sources) -> Vec<WorkItem> {
                 call: None,
                 title: row.title.clone(),
                 state: WorkState::Done,
+                lifecycle: Lifecycle::Finite,
                 production: false,
                 since: row.since,
                 line: why.clone().unwrap_or_else(|| t!("Dropped").to_owned()),
                 context: None,
                 ask: None,
                 requester: Holder::You,
+                owner: None,
                 group: None,
                 stage: None,
                 choices: Vec::new(),
