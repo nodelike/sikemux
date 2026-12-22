@@ -60,6 +60,8 @@ impl RowIndex {
 #[derive(Default)]
 pub(super) struct Reading {
     pub(super) opened: HashSet<String>,
+    pub(super) folds: HashMap<String, bool>,
+    pub(super) live_open: bool,
     pub(super) tools: tools::Opened,
     pub(super) subagents: HashMap<String, Vec<ChatRow>>,
     pub(super) running: Rc<Cell<bool>>,
@@ -88,6 +90,15 @@ impl Reading {
         }
     }
 
+    pub(super) fn fold_open(&self, key: &str, default_open: bool) -> bool {
+        self.folds.get(key).copied().unwrap_or(default_open)
+    }
+
+    pub(super) fn toggle_fold(&mut self, key: &str, default_open: bool) {
+        let open = self.fold_open(key, default_open);
+        self.folds.insert(key.to_owned(), !open);
+    }
+
     pub(super) fn toggle_team(&mut self, id: &str) {
         if self.teams.remove(id).is_none() {
             self.teams.insert(id.to_owned(), false);
@@ -98,8 +109,41 @@ impl Reading {
         self.teams.contains_key(id)
     }
 
+    pub(super) fn team_open_with(&self, id: &str, default_open: bool) -> bool {
+        if let Some(&open) = self.folds.get(&format!("team-open:{id}")) {
+            return open;
+        }
+        if default_open {
+            true
+        } else {
+            self.teams.contains_key(id)
+        }
+    }
+
+    pub(super) fn toggle_team_with(&mut self, id: &str, default_open: bool) {
+        if default_open {
+            let key = format!("team-open:{id}");
+            let open = self.team_open_with(id, true);
+            self.folds.insert(key, !open);
+            if !open {
+                self.teams.entry(id.to_owned()).or_insert(false);
+            }
+        } else {
+            self.folds.remove(&format!("team-open:{id}"));
+            self.toggle_team(id);
+        }
+    }
+
     pub(super) fn team_all(&self, id: &str) -> bool {
         self.teams.get(id).copied().unwrap_or(false)
+    }
+
+    pub(super) fn clear_detail_overrides(&mut self) {
+        self.opened.clear();
+        self.folds.clear();
+        self.teams.clear();
+        self.tools.clear_runs();
+        self.live_open = false;
     }
 }
 

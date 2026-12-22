@@ -63,6 +63,7 @@ pub mod composer;
 mod composing;
 mod content;
 pub(crate) mod deliverable;
+pub mod detail;
 pub(crate) mod draft;
 mod edit;
 mod ended;
@@ -415,7 +416,11 @@ impl Chat {
                     .ok();
             }
         });
-        let activity_line = cx.new(|_| status::Activity::new(provider, target.clone()));
+        let activity_line = cx.new(|_| {
+            let mut activity = status::Activity::new(provider, target.clone());
+            activity.bind_reader(reader.downgrade());
+            activity
+        });
         let footer = cx.new(|cx| {
             Footer::new(
                 stage.clone(),
@@ -518,6 +523,13 @@ impl Chat {
     }
 
     fn follow_activity(&self, cx: &mut App) {
+        let running = self.running();
+        if !running && self.reader.read(cx).live_open {
+            self.reader.update(cx, |reading, cx| {
+                reading.live_open = false;
+                cx.notify();
+            });
+        }
         let doing = self.activity().map(|doing| {
             if self.live_run_shown(cx) {
                 doing.without_what()
@@ -525,12 +537,19 @@ impl Chat {
                 doing
             }
         });
+        let (thought_peek, has_live_work) = if running {
+            self.live_work_summary(cx)
+        } else {
+            (None, false)
+        };
+        let live_open = self.reader.read(cx).live_open;
         let turn = (self.state.as_ref())
             .and_then(|head| head.turn.as_ref())
             .filter(|_| !self.is_new(cx));
         let step = doing.as_ref().map(status::Doing::whole);
         self.activity_line.update(cx, |activity, cx| {
             activity.set_turn(turn, cx);
+            activity.set_live(thought_peek, has_live_work, live_open, cx);
             activity.set(doing, cx)
         });
         let transcript = self.transcript.clone();
@@ -541,7 +560,52 @@ impl Chat {
         });
     }
 
+    fn live_work_summary(&self, cx: &App) -> (Option<SharedString>, bool) {
+        let transcript = self.transcript.read(cx);
+        let rows = transcript.rows();
+        let mut thought_peek = None;
+        let mut has_live_work = false;
+        for row in rows.iter().rev() {
+            if row.message.role != ChatRole::Assistant
+                || row.message.fold.is_some()
+                || row.message.team.is_some()
+            {
+                break;
+            }
+            for part in row.message.parts.iter().rev() {
+                match part {
+                    ChatPart::Thought { text, .. } => {
+                        has_live_work = true;
+                        if thought_peek.is_none() {
+                            thought_peek = rows::thought_preview(text);
+                        }
+                    }
+                    ChatPart::Tool {
+                        page: None,
+                        deliverables: None,
+                        app: None,
+                        gif: None,
+                        failure: None,
+                        ..
+                    } => {
+                        has_live_work = true;
+                    }
+                    _ => {}
+                }
+            }
+            if row.message.opens_turn.is_some() {
+                break;
+            }
+        }
+        (thought_peek, has_live_work)
+    }
+
     fn live_run_shown(&self, cx: &App) -> bool {
+        let detail = detail::current(cx);
+        let reading = self.reader.read(cx);
+        if detail == sikemux_view::prefs::ChatDetail::Quiet && !reading.live_open {
+            return false;
+        }
         let Some(active) = self
             .state
             .as_ref()
@@ -571,13 +635,8 @@ impl Chat {
                 )
             })
             .last();
-        head.is_some_and(|head| {
-            self.reader
-                .read(cx)
-                .tools
-                .run_open(head.id())
-                .unwrap_or(true)
-        })
+        let default_open = detail != sikemux_view::prefs::ChatDetail::Compact;
+        head.is_some_and(|head| reading.tools.run_open(head.id()).unwrap_or(default_open))
     }
 
     pub(crate) fn hold_place(&self, cx: &mut App) {
@@ -672,6 +731,16 @@ impl Chat {
     }
 
     pub fn widen(&self, cx: &mut App) {
+        self.transcript
+            .update(cx, |transcript, cx| transcript.remeasure(cx));
+    }
+
+    pub fn set_detail(&self, cx: &mut App) {
+        self.reader.update(cx, |reading, cx| {
+            reading.clear_detail_overrides();
+            cx.notify();
+        });
+        self.follow_activity(cx);
         self.transcript
             .update(cx, |transcript, cx| transcript.remeasure(cx));
     }

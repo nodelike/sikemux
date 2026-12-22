@@ -10,12 +10,126 @@ use crate::ui::Clicks;
 use sikemux_view::chat::{
     ChiefWeek, DeliverableSet, GoalMoment, PageRef, TaskNotice, ToolCall, TriggerFired, REPLY_URI,
 };
+use sikemux_view::prefs::ChatDetail;
 use sikemux_view::slice::SliceState;
 
 use crate::theme::{
     SPACE_0, SPACE_1, SPACE_1H, SPACE_2, SPACE_2H, SPACE_3, SPACE_3H, SPACE_5, TEXT_2XS_H,
     TEXT_3XS_H, TEXT_XS, TEXT_XS_H,
 };
+
+/// A clean one-line peek of a thinking block for the live status bar and collapsed Compact folds.
+pub(super) fn thought_preview(text: &str) -> Option<SharedString> {
+    let plain = sikemux_markdown::words(text);
+    let line = sikemux_base::text::one_line(&plain);
+    if line.is_empty() {
+        return None;
+    }
+    const MAX_CHARS: usize = 88;
+    let clipped = if line.chars().count() > MAX_CHARS {
+        let head: String = line.chars().take(MAX_CHARS - 1).collect();
+        format!("{}…", head.trim_end())
+    } else {
+        line
+    };
+    Some(SharedString::from(clipped))
+}
+
+/// Routine Core/team/trigger deliveries (never Answered Asks or webhook event cards) that tuck
+/// behind the following turn's `Worked for Ns` line in `Quiet` mode.
+fn is_tuckable_system_row(row: &ChatRow) -> bool {
+    let message = &row.message;
+    if message
+        .team
+        .as_ref()
+        .is_some_and(|team| team.shown.is_empty())
+    {
+        return true;
+    }
+    !message.letters.is_empty()
+        && message.letters.iter().all(|letter| {
+            letter.kind == LetterKind::Trigger
+                && letter
+                    .trigger
+                    .as_ref()
+                    .is_some_and(|trigger| trigger.request.is_none())
+        })
+}
+
+/// If `rows[ix]` is a routine system/team/trigger row immediately preceding (through any run of
+/// such rows) an assistant turn with a `WorkFold`, returns that fold so `Quiet` mode tucks it
+/// under the same single line.
+fn tucked_by_following_work(rows: &[ChatRow], ix: usize) -> Option<&WorkFold> {
+    if !is_tuckable_system_row(rows.get(ix)?) {
+        return None;
+    }
+    let mut next = ix + 1;
+    while let Some(candidate) = rows.get(next) {
+        if is_tuckable_system_row(candidate) {
+            next += 1;
+            continue;
+        }
+        if candidate.message.role == ChatRole::Assistant && candidate.message.team.is_none() {
+            return candidate.message.fold.as_ref();
+        }
+        return None;
+    }
+    None
+}
+
+/// How many routine system/team/trigger messages sit directly before the `WorkFold` opening at `ix`.
+fn preceding_system_count(rows: &[ChatRow], ix: usize) -> u64 {
+    let mut count = 0u64;
+    let mut prev = ix;
+    while prev > 0 {
+        prev -= 1;
+        let Some(candidate) = rows.get(prev) else {
+            break;
+        };
+        if !is_tuckable_system_row(candidate) {
+            break;
+        }
+        if !candidate.message.letters.is_empty() {
+            count += candidate.message.letters.len() as u64;
+        }
+    }
+    count
+}
+
+fn is_in_live_turn(rows: &[ChatRow], ix: usize, running: bool) -> bool {
+    if !running || ix >= rows.len() {
+        return false;
+    }
+    let mut start = rows.len();
+    while start > 0 {
+        let Some(candidate) = rows.get(start - 1).map(|row| &row.message) else {
+            break;
+        };
+        if candidate.role == ChatRole::Assistant && candidate.fold.is_none() {
+            start -= 1;
+        } else {
+            break;
+        }
+    }
+    ix >= start
+}
+
+/// Parts tucked while an agent is actively streaming in `Quiet` mode until the reader clicks the
+/// live bar to expand them (replies, artifacts, failures, and system dividers always stay visible).
+fn part_tucked_while_live(part: &ChatPart) -> bool {
+    matches!(
+        part,
+        ChatPart::Thought { .. }
+            | ChatPart::Tool {
+                page: None,
+                deliverables: None,
+                app: None,
+                gif: None,
+                failure: None,
+                ..
+            }
+    )
+}
 
 /// The chat's looks with what the reader has open, for drawing its rows once.
 pub(super) struct Drawn<'a> {
@@ -45,10 +159,19 @@ pub(super) fn row(
     let Some(row) = rows.get(ix) else {
         return div().into_any_element();
     };
+    let detail = super::detail::current(cx);
+    if detail == ChatDetail::Quiet
+        && tucked_by_following_work(rows, ix)
+            .is_some_and(|fold| !looks.reading.opened.contains(&fold.id))
+    {
+        return div().into_any_element();
+    }
     let message = &row.message;
     let user = message.role == ChatRole::User;
     let team = message.team.as_ref();
-    let team_open = team.is_some_and(|team| looks.reading.team_open(&team.id));
+    let team_default_open = detail == ChatDetail::Full;
+    let team_open =
+        team.is_some_and(|team| looks.reading.team_open_with(&team.id, team_default_open));
     let before = ix.checked_sub(1).and_then(|at| rows.get(at));
     let from_here = rows.get(ix..).unwrap_or_default();
     let opens_run = team.filter(|team| {
@@ -72,14 +195,24 @@ pub(super) fn row(
             .children(team_head)
             .into_any_element();
     }
-    // A run folds a turn's work with it, so its rows show whole once it is open.
-    let fold = message.fold.as_ref().filter(|_| team.is_none());
+    // Only Quiet tucks a turn behind an outer `Worked for Ns` curtain; Compact and Full show each
+    // thinking block and tool run individually at its own fold level.
+    let fold = message
+        .fold
+        .as_ref()
+        .filter(|_| team.is_none() && detail == ChatDetail::Quiet);
     let folded = fold.is_some_and(|fold| !looks.reading.opened.contains(&fold.id));
     let opens = fold.filter(|fold| {
         before.is_none_or(|before| {
             (before.message.fold.as_ref()).is_none_or(|before| before.id != fold.id)
         })
     });
+    let live_tuck = detail == ChatDetail::Quiet
+        && !user
+        && team.is_none()
+        && fold.is_none()
+        && !looks.reading.live_open
+        && is_in_live_turn(rows, ix, looks.reading.running.get());
     let work_shown = if user || team_open {
         1.
     } else if team.is_some() {
@@ -94,6 +227,9 @@ pub(super) fn row(
     };
     let mut segments: Vec<(bool, Vec<&ChatPart>)> = Vec::new();
     for (index, part) in message.parts.iter().enumerate() {
+        if live_tuck && part_tucked_while_live(part) {
+            continue;
+        }
         let tucked = match team {
             Some(team) => !team.shown.contains(&(index as u64)),
             None => fold.is_some_and(|fold| !fold.shown.contains(&(index as u64))),
@@ -119,9 +255,10 @@ pub(super) fn row(
             cx,
         )
     };
+    let extra_messages = opens.map_or(0, |_| preceding_system_count(rows, ix));
     let summary = opens
         .filter(|_| summed > 0.)
-        .map(|fold| work(fold, !folded, looks, cx))
+        .map(|fold| work(fold, !folded, extra_messages, looks, cx))
         .map(|line| {
             let key = format!("work-line-slot:{}", message.id);
             tucked(key, summed, false, vec![line], window, cx)
@@ -233,10 +370,22 @@ pub(super) fn row(
                     .iter()
                     .any(|letter| letter.kind != LetterKind::Answer && letter.trigger.is_none())
         });
+    let has_resumed = rows
+        .get(ix + 1)
+        .is_some_and(|next| next.message.role == ChatRole::Assistant)
+        || (ix + 1 == rows.len() && looks.reading.running.get());
     let content = if triggered {
         fired(row, pen, looks, window, cx)
     } else if lettered {
-        letters(row, follows_team_letter, pen, looks, window, cx)
+        letters(
+            row,
+            follows_team_letter,
+            has_resumed,
+            pen,
+            looks,
+            window,
+            cx,
+        )
     } else if user {
         let editing = looks
             .reading
@@ -462,7 +611,8 @@ fn trigger_letter(
     }
     let id = SharedString::from(format!("{}:{}", row.message.id, letter_doc(ix)));
     let key = format!("fired:{id}");
-    let open = looks.reading.opened.contains(&key);
+    let default_open = super::detail::current(cx) == ChatDetail::Full;
+    let open = looks.reading.fold_open(&key, default_open);
     let says = vec![
         ui::icon(Icon::Timer, 13.)
             .text_color(Tokens::get(cx).cmd)
@@ -473,7 +623,7 @@ fn trigger_letter(
             .child(trigger.title.clone())
             .into_any_element(),
     ];
-    let line = fold_toggle(&key, open, says, looks).min_w_0();
+    let line = fold_toggle_with(&key, open, default_open, says, looks).min_w_0();
     let opened = unfolding(&key, open, window, cx, |window, cx| {
         let prompt = row.doc(&letter_doc(ix)).map(|doc| {
             let look = looks.styles.borrow().user.clone();
@@ -855,6 +1005,7 @@ fn request_payload(
 pub(super) fn letters(
     row: &ChatRow,
     follows_letter: bool,
+    has_resumed: bool,
     pen: &Pen,
     looks: &Drawn,
     window: &mut Window,
@@ -874,7 +1025,17 @@ pub(super) fn letters(
                     })
                     .count();
                 let answers = rest.get(..run).unwrap_or_default();
-                drawn.push(answer_thread(row, answers, ix, pen, looks, window, cx));
+                let is_last_group = ix + run >= letters.len();
+                drawn.push(answer_thread(
+                    row,
+                    answers,
+                    ix,
+                    has_resumed && is_last_group,
+                    pen,
+                    looks,
+                    window,
+                    cx,
+                ));
                 prev_was_message = false;
                 ix += run;
                 continue;
@@ -928,11 +1089,15 @@ pub(super) fn letters(
         .children(drawn)
 }
 
-/// A run of answers to one agent's questions, drawn as one thread with the files each carried.
+/// A run of answers to one agent's questions, drawn as a visible Answered Ask milestone card
+/// (never tucked inside `Worked for Ns`) with an emerald wakeup spine flowing into the resumed
+/// turn and an inline disclosure for the full original question thread.
+#[allow(clippy::too_many_arguments)]
 fn answer_thread(
     row: &ChatRow,
     answers: &[AgentLetter],
     first: usize,
+    has_resumed: bool,
     pen: &Pen,
     looks: &Drawn,
     window: &mut Window,
@@ -942,68 +1107,271 @@ fn answer_thread(
     let Some(asker) = answers.first() else {
         return div().into_any_element();
     };
-    let texts: Vec<&str> = answers
-        .iter()
-        .map(|letter| letter.question.as_str())
-        .collect();
-    let base = looks.styles.borrow().user.clone();
-    let look = Rc::new(Style {
-        line_height: 1.6,
-        gap: px(8.),
-        ..(*base).clone()
+    let detail = super::detail::current(cx);
+    let key = format!("answer-ask:{}:{first}", row.message.id);
+    let default_open = detail == ChatDetail::Full;
+    let open = looks.reading.fold_open(&key, default_open);
+    let headline = sikemux_base::text::one_line(&sikemux_markdown::words(&asker.question));
+    let when = row.message.sent_at.and_then(meta::clock).map(|when| {
+        div()
+            .flex_none()
+            .text_size(crate::theme::ui_text(TEXT_2XS_H))
+            .text_color(t.text_tertiary)
+            .child(when)
     });
-    let look = attach::with_agent_chips(
-        look,
-        &texts,
-        &row.message.named,
-        &looks.agent,
-        &looks.bench,
-        window,
-        cx,
-    );
-    let answered: Vec<Answered> = answers
+    let file_count: usize = answers.iter().map(|letter| letter.attachments.len()).sum();
+    let chips: Vec<AnyElement> = answers
         .iter()
-        .enumerate()
-        .map(|(at, letter)| {
-            let files: Vec<AnyElement> = letter
-                .attachments
-                .iter()
-                .enumerate()
-                .map(|(index, path)| {
-                    let id = format!("{}:{}:{index}", row.message.id, letter_doc(first + at));
-                    let path = PathBuf::from(path);
-                    let bench = looks.bench.clone();
-                    let open = move |path, window: &mut Window, cx: &mut App| {
-                        bench
-                            .update(cx, |bench, cx| bench.show_picture(path, window, cx))
-                            .ok();
-                    };
-                    match attach::is_image(&path) {
-                        true => attach::thumbnail(id, path, open, &t),
-                        false => attach::file_pill(id, path, looks.file_pressed(), &t, cx),
-                    }
-                })
-                .collect();
-            let doc_key = question_doc(first + at);
-            let id = SharedString::from(format!("{}:{doc_key}", row.message.id));
-            let question = match row.doc(&doc_key) {
-                Some(doc) => pen.markdown_with(&look, id, &doc.markdown, window, cx),
-                None => div().child(letter.question.clone()).into_any_element(),
-            };
-            Answered {
-                question,
-                answer: &letter.text,
-                files,
-            }
+        .filter_map(|letter| {
+            let text = sikemux_base::text::one_line(&letter.text);
+            (!text.is_empty()).then_some(text)
+        })
+        .map(|text| {
+            div()
+                .max_w(px(360.))
+                .px(px(8.))
+                .py(px(2.))
+                .rounded_full()
+                .bg(t.surface_hover)
+                .border(crate::theme::border())
+                .border_color(t.live.opacity(0.3))
+                .text_size(crate::theme::ui_text(TEXT_XS))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(t.text_primary)
+                .truncate()
+                .child(text)
+                .into_any_element()
         })
         .collect();
-    answered_questions(
-        looks.mark_of(&asker.agent_id, &asker.cli, questions::ASKER_MARK, cx),
-        (asker.agent_id != looks.agent).then_some(asker.name.as_str()),
-        answered,
-        looks,
-    )
-    .into_any_element()
+    let files_chip = (file_count > 0).then(|| {
+        let label = match file_count {
+            1 => t!("1 attachment").to_owned(),
+            n => t!("{n} attachments", n = n),
+        };
+        div()
+            .px(px(7.))
+            .py(px(2.))
+            .rounded_full()
+            .bg(t.surface_sunken)
+            .border(crate::theme::border())
+            .border_color(t.border)
+            .text_size(crate::theme::ui_text(TEXT_2XS_H))
+            .text_color(t.text_secondary)
+            .child(label)
+    });
+    let inspect_label = if open {
+        t!("Hide question")
+    } else {
+        t!("Inspect question")
+    };
+    let (reader, toggled, ink) = (looks.reader.clone(), key.clone(), t.text_primary);
+    let inspect = div()
+        .id(SharedString::from(format!("toggle:{key}")))
+        .ml_auto()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(SPACE_1)
+        .px(px(6.))
+        .py(px(2.))
+        .rounded(theme::radius_1())
+        .text_size(crate::theme::ui_text(TEXT_2XS_H))
+        .text_color(t.text_tertiary)
+        .cursor_pointer()
+        .hover(move |style| style.text_color(ink))
+        .role(gpui::Role::Button)
+        .aria_label(inspect_label)
+        .test_support()
+        .clicks(move |_, _, cx| {
+            reader.update(cx, |reading, cx| {
+                reading.toggle_fold(&toggled, default_open);
+                cx.notify();
+            });
+        })
+        .child(motion::turn(
+            format!("{key}:chevron"),
+            motion::fold_angle(open),
+            motion::DETAIL_FOLD,
+            ui::icon(Icon::Chevron, 9.).text_color(t.text_tertiary),
+        ))
+        .child(inspect_label);
+
+    let body = unfolding(&key, open, window, cx, |window, cx| {
+        let texts: Vec<&str> = answers
+            .iter()
+            .map(|letter| letter.question.as_str())
+            .collect();
+        let base = looks.styles.borrow().user.clone();
+        let look = Rc::new(Style {
+            line_height: 1.6,
+            gap: px(8.),
+            ..(*base).clone()
+        });
+        let look = attach::with_agent_chips(
+            look,
+            &texts,
+            &row.message.named,
+            &looks.agent,
+            &looks.bench,
+            window,
+            cx,
+        );
+        let answered: Vec<Answered> = answers
+            .iter()
+            .enumerate()
+            .map(|(at, letter)| {
+                let files: Vec<AnyElement> = letter
+                    .attachments
+                    .iter()
+                    .enumerate()
+                    .map(|(index, path)| {
+                        let id = format!("{}:{}:{index}", row.message.id, letter_doc(first + at));
+                        let path = PathBuf::from(path);
+                        let bench = looks.bench.clone();
+                        let open = move |path, window: &mut Window, cx: &mut App| {
+                            bench
+                                .update(cx, |bench, cx| bench.show_picture(path, window, cx))
+                                .ok();
+                        };
+                        match attach::is_image(&path) {
+                            true => attach::thumbnail(id, path, open, &t),
+                            false => attach::file_pill(id, path, looks.file_pressed(), &t, cx),
+                        }
+                    })
+                    .collect();
+                let doc_key = question_doc(first + at);
+                let id = SharedString::from(format!("{}:{doc_key}", row.message.id));
+                let question = match row.doc(&doc_key) {
+                    Some(doc) => pen.markdown_with(&look, id, &doc.markdown, window, cx),
+                    None => div().child(letter.question.clone()).into_any_element(),
+                };
+                Answered {
+                    question,
+                    answer: &letter.text,
+                    files,
+                }
+            })
+            .collect();
+        div()
+            .w_full()
+            .pt(SPACE_2)
+            .mt(SPACE_1)
+            .border_t(crate::theme::border())
+            .border_color(t.border)
+            .child(answered_questions(
+                looks.mark_of(&asker.agent_id, &asker.cli, questions::ASKER_MARK, cx),
+                (asker.agent_id != looks.agent).then_some(asker.name.as_str()),
+                answered,
+                looks,
+            ))
+    });
+
+    let resumed_handle = looks
+        .bench
+        .upgrade()
+        .and_then(|bench| bench.read(cx).agent_handle(&looks.agent))
+        .unwrap_or_else(|| format!("@{}", asker.name));
+
+    let card = div()
+        .w_full()
+        .min_w_0()
+        .px(px(12.))
+        .py(px(10.))
+        .rounded(theme::radius_3())
+        .bg(t.surface_raised)
+        .border(crate::theme::border())
+        .border_color(t.border)
+        .flex()
+        .flex_col()
+        .gap(SPACE_1H)
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(SPACE_2)
+                .child(
+                    div()
+                        .size(px(18.))
+                        .flex_none()
+                        .rounded_full()
+                        .bg(t.live.opacity(0.14))
+                        .border(crate::theme::border())
+                        .border_color(t.live.opacity(0.32))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(ui::icon(Icon::Check, 10.).text_color(t.live)),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(crate::theme::ui_text(TEXT_XS))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.live)
+                        .child(t!("Ask answered")),
+                )
+                .when(!headline.is_empty(), |head| {
+                    head.child(div().text_color(t.text_disabled).child("·"))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(crate::theme::ui_text(TEXT_XS_H))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.text_primary)
+                                .child(headline),
+                        )
+                })
+                .children(when),
+        )
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .pl(px(26.))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(SPACE_1H)
+                .children(chips)
+                .children(files_chip)
+                .child(inspect),
+        )
+        .children(body);
+
+    div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .child(card)
+        .when(has_resumed, |wrap| {
+            wrap.child(
+                div()
+                    .pl(px(20.))
+                    .flex()
+                    .items_center()
+                    .gap(SPACE_2)
+                    .child(
+                        div()
+                            .w(px(1.5))
+                            .h(px(16.))
+                            .rounded_full()
+                            .bg(t.live.opacity(0.45)),
+                    )
+                    .child(div().size(px(5.)).rounded_full().bg(t.live))
+                    .child(
+                        div()
+                            .text_size(crate::theme::ui_text(TEXT_2XS_H))
+                            .text_color(t.text_tertiary)
+                            .child(t!("Resumed {agent}", agent = resumed_handle)),
+                    ),
+            )
+        })
+        .into_any_element()
 }
 
 pub(super) enum Shown<'a> {
@@ -1133,9 +1501,17 @@ fn goal_marker(notice: &AgentNotice, looks: &Drawn, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
-/// The line a finished turn folds behind: who worked, for how long, with how many tool calls.
-pub(super) fn work(fold: &WorkFold, open: bool, looks: &Drawn, cx: &App) -> AnyElement {
-    let worked = match (fold.thought, fold.took) {
+/// The line a finished turn folds behind: who worked, for how long, with how many tool calls
+/// and any routine system/team messages tucked with it in `Quiet` mode.
+pub(super) fn work(
+    fold: &WorkFold,
+    open: bool,
+    extra_messages: u64,
+    looks: &Drawn,
+    cx: &App,
+) -> AnyElement {
+    let thought_only = fold.thought && extra_messages == 0;
+    let worked = match (thought_only, fold.took) {
         (true, None) => t!("Thought").to_owned(),
         (false, None) => t!("Worked").to_owned(),
         (true, Some(took)) => t!("Thought for {time}", time = crate::ui::time::took(took)),
@@ -1145,7 +1521,16 @@ pub(super) fn work(fold: &WorkFold, open: bool, looks: &Drawn, cx: &App) -> AnyE
         1 => t!("· 1 tool call").to_owned(),
         calls => t!("· {calls} tool calls", calls = calls),
     });
-    let aria = SharedString::from(calls.clone().unwrap_or_else(|| worked.clone()));
+    let messages = (extra_messages > 0).then(|| match extra_messages {
+        1 => t!("· 1 message").to_owned(),
+        count => t!("· {count} messages", count = count),
+    });
+    let aria = SharedString::from(
+        calls
+            .clone()
+            .or_else(|| messages.clone())
+            .unwrap_or_else(|| worked.clone()),
+    );
     let toggle = fold_toggle(
         &fold.id,
         open,
@@ -1155,6 +1540,7 @@ pub(super) fn work(fold: &WorkFold, open: bool, looks: &Drawn, cx: &App) -> AnyE
         ]
         .into_iter()
         .chain(calls.map(IntoElement::into_any_element))
+        .chain(messages.map(IntoElement::into_any_element))
         .collect(),
         looks,
     )
@@ -1176,6 +1562,18 @@ pub(super) fn work(fold: &WorkFold, open: bool, looks: &Drawn, cx: &App) -> AnyE
 pub(super) fn fold_toggle(
     key: &str,
     open: bool,
+    says: Vec<AnyElement>,
+    looks: &Drawn,
+) -> gpui::Stateful<Div> {
+    fold_toggle_with(key, open, false, says, looks)
+}
+
+/// Like `fold_toggle`, but respects a per-detail `default_open` state so items open by default in
+/// `Full` mode can still be collapsed on click.
+fn fold_toggle_with(
+    key: &str,
+    open: bool,
+    default_open: bool,
     says: Vec<AnyElement>,
     looks: &Drawn,
 ) -> gpui::Stateful<Div> {
@@ -1204,7 +1602,11 @@ pub(super) fn fold_toggle(
         ))
         .clicks(move |_, _, cx| {
             reader.update(cx, |reading, cx| {
-                reading.toggle(&id);
+                if default_open {
+                    reading.toggle_fold(&id, true);
+                } else {
+                    reading.toggle(&id);
+                }
                 cx.notify();
             })
         })
@@ -2309,38 +2711,104 @@ pub(super) fn part(
                 ChatPart::Text { .. } => with_media_reply(look, row, part.id(), looks, cx),
                 _ => look,
             };
-            let cut = (doc.units > LONG_TEXT && looks.reading.folds(&row.message.id, &id))
-                .then(|| doc.markdown.cut(LONG_TEXT))
-                .flatten();
-            let Some((blocks, hidden)) = cut else {
-                return pen.markdown_with(&look, id, &doc.markdown, window, cx);
-            };
-            let reader = looks.reader.clone();
-            let label = t!(
-                "Show the rest · {thousands}k more characters",
-                thousands = (hidden + 500) / 1000
-            );
-            let more = Button::new(
-                SharedString::from(format!("rest:{id}")),
-                label,
-                Variant::Outline,
-            )
-            .on_click({
-                let id = id.clone();
-                move |_, _, cx| {
-                    reader.update(cx, |reading, cx| {
-                        reading.unfolded.insert(id.clone());
-                        cx.notify();
-                    })
+            let rendered = {
+                let cut = (doc.units > LONG_TEXT && looks.reading.folds(&row.message.id, &id))
+                    .then(|| doc.markdown.cut(LONG_TEXT))
+                    .flatten();
+                match cut {
+                    None => pen.markdown_with(&look, id, &doc.markdown, window, cx),
+                    Some((blocks, hidden)) => {
+                        let reader = looks.reader.clone();
+                        let label = t!(
+                            "Show the rest · {thousands}k more characters",
+                            thousands = (hidden + 500) / 1000
+                        );
+                        let more = Button::new(
+                            SharedString::from(format!("rest:{id}")),
+                            label,
+                            Variant::Outline,
+                        )
+                        .on_click({
+                            let id = id.clone();
+                            move |_, _, cx| {
+                                reader.update(cx, |reading, cx| {
+                                    reading.unfolded.insert(id.clone());
+                                    cx.notify();
+                                })
+                            }
+                        });
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(SPACE_2)
+                            .min_w_0()
+                            .child(pen.blocks_with(&look, id, &doc.markdown, blocks, window, cx))
+                            .child(div().flex().child(more))
+                            .into_any_element()
+                    }
                 }
+            };
+            let ChatPart::Thought { text, .. } = part else {
+                return rendered;
+            };
+            let detail = super::detail::current(cx);
+            if detail == ChatDetail::Quiet {
+                return div()
+                    .w_full()
+                    .min_w_0()
+                    .pl(SPACE_3)
+                    .py(SPACE_0)
+                    .border_l(crate::theme::border())
+                    .border_color(looks.rule)
+                    .flex()
+                    .flex_col()
+                    .gap(SPACE_1)
+                    .child(
+                        div()
+                            .text_size(crate::theme::ui_text(TEXT_2XS_H))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(looks.faint)
+                            .child(t!("Thought")),
+                    )
+                    .child(rendered)
+                    .into_any_element();
+            }
+            let thought_key = format!("thought:{}:{}", row.message.id, part.id());
+            let default_open = detail == ChatDetail::Full;
+            let open = looks.reading.fold_open(&thought_key, default_open);
+            let mut says: Vec<AnyElement> =
+                vec![div().flex_none().child(t!("Thought")).into_any_element()];
+            if !open {
+                if let Some(peek) = thought_preview(text) {
+                    says.push(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .font_weight(FontWeight::NORMAL)
+                            .text_color(looks.faint)
+                            .child(peek)
+                            .into_any_element(),
+                    );
+                }
+            }
+            let head = fold_toggle_with(&thought_key, open, default_open, says, looks).min_w_0();
+            let opened = unfolding(&thought_key, open, window, cx, |_, _| {
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .pt(SPACE_1)
+                    .pl(SPACE_3)
+                    .border_l(crate::theme::border())
+                    .border_color(looks.rule)
+                    .child(rendered)
             });
             div()
+                .w_full()
+                .min_w_0()
                 .flex()
                 .flex_col()
-                .gap(SPACE_2)
-                .min_w_0()
-                .child(pen.blocks_with(&look, id, &doc.markdown, blocks, window, cx))
-                .child(div().flex().child(more))
+                .child(div().flex().min_w_0().child(head))
+                .children(opened)
                 .into_any_element()
         }
         ChatPart::Tool {

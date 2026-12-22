@@ -739,6 +739,11 @@ impl Workbench {
                             chat.widen(cx);
                         }
                     }
+                    if crate::chat::detail::set(preferences.chat_detail, cx) {
+                        for chat in self.chats.open.values() {
+                            chat.set_detail(cx);
+                        }
+                    }
                     crate::ui::grain::set(&preferences, cx);
                     crate::theme::set_text_scale(preferences.ui_text_scale as f32, cx);
                     crate::theme::set_scrollbars(preferences.scrollbars, cx);

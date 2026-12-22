@@ -50,6 +50,10 @@ pub struct Activity {
     taken: Option<TurnStep>,
     /// The chat's agent as the pane last drew it, whose face the line wears.
     agent: Option<AgentRow>,
+    reader: Option<WeakEntity<super::Reading>>,
+    thought_peek: Option<SharedString>,
+    has_live_work: bool,
+    live_open: bool,
     label: Option<Doing>,
     /// The words the label had before, fading out as the new ones fade in, and since when.
     before: Option<(SharedString, Instant)>,
@@ -120,9 +124,35 @@ impl Activity {
             turn: None,
             taken: None,
             agent: None,
+            reader: None,
+            thought_peek: None,
+            has_live_work: false,
+            live_open: false,
             label: None,
             before: None,
             since: Instant::now(),
+        }
+    }
+
+    pub(super) fn bind_reader(&mut self, reader: WeakEntity<super::Reading>) {
+        self.reader = Some(reader);
+    }
+
+    pub fn set_live(
+        &mut self,
+        thought_peek: Option<SharedString>,
+        has_live_work: bool,
+        live_open: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.thought_peek != thought_peek
+            || self.has_live_work != has_live_work
+            || self.live_open != live_open
+        {
+            self.thought_peek = thought_peek;
+            self.has_live_work = has_live_work;
+            self.live_open = live_open;
+            cx.notify();
         }
     }
 
@@ -369,27 +399,97 @@ impl Render for Activity {
                     .text_color(t.text_disabled)
                     .child(before.clone())
             }));
-        centred(
-            div()
-                .px(px(22.))
-                .flex()
-                .items_center()
-                .gap(SPACE_2)
-                .child(self.mark(cx))
-                .child(words)
-                .when(seconds > 0, |line| {
-                    line.child(
-                        div()
-                            .flex_none()
-                            .text_size(crate::theme::ui_text(TEXT_XS))
-                            .text_color(t.text_tertiary)
-                            .child(crate::ui::time::elapsed(seconds)),
-                    )
-                }),
-            cx,
-        )
-        .pt(SPACE_3)
-        .into_any_element()
+        let quiet = super::detail::current(cx) == sikemux_view::prefs::ChatDetail::Quiet;
+        let expandable = quiet && self.has_live_work;
+        let live_open = self.live_open;
+        let matrix = div()
+            .size(px(22.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(6.))
+            .bg(t.accent.opacity(0.11))
+            .border(crate::theme::border())
+            .border_color(t.accent.opacity(0.24))
+            .child(crate::ui::state_mark::twinkle(
+                SharedString::from(format!("activity-matrix:{}", cx.entity_id())),
+                t.accent,
+                0.92,
+            ));
+        let peek = (expandable && !live_open)
+            .then(|| self.thought_peek.clone())
+            .flatten()
+            .map(|peek| {
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(crate::theme::ui_text(TEXT_XS))
+                    .text_color(t.text_tertiary)
+                    .child(peek)
+            });
+        let chevron = expandable.then(|| {
+            div().flex_none().child(motion::turn(
+                format!("activity-chevron:{}", cx.entity_id()),
+                motion::fold_angle(live_open),
+                motion::DETAIL_FOLD,
+                ui::icon(Icon::Chevron, 10.).text_color(t.text_tertiary),
+            ))
+        });
+        let reader = self.reader.clone();
+        let activity_entity = cx.entity().downgrade();
+        let hover_bg = t.surface_hover;
+        let bar = div()
+            .id(SharedString::from(format!(
+                "activity-bar:{}",
+                cx.entity_id()
+            )))
+            .min_w_0()
+            .px(px(8.))
+            .py(px(5.))
+            .ml(px(-8.))
+            .rounded(crate::theme::radius_2())
+            .flex()
+            .items_center()
+            .gap(SPACE_2)
+            .when(expandable, |bar| {
+                bar.cursor_pointer()
+                    .hover(move |bar| bar.bg(hover_bg))
+                    .clicks(move |_, _, cx| {
+                        let Some(reader) = reader.as_ref().and_then(WeakEntity::upgrade) else {
+                            return;
+                        };
+                        let now = reader.update(cx, |reading, cx| {
+                            reading.live_open = !reading.live_open;
+                            cx.notify();
+                            reading.live_open
+                        });
+                        activity_entity
+                            .update(cx, |activity, cx| {
+                                activity.live_open = now;
+                                cx.notify();
+                            })
+                            .ok();
+                    })
+            })
+            .child(matrix)
+            .child(words)
+            .when(seconds > 0, |line| {
+                line.child(
+                    div()
+                        .flex_none()
+                        .font_family(crate::theme::mono_font())
+                        .text_size(crate::theme::ui_text(TEXT_2XS))
+                        .text_color(t.text_tertiary)
+                        .child(format!("· {}", crate::ui::time::elapsed(seconds))),
+                )
+            })
+            .children(peek)
+            .children(chevron);
+        centred(div().px(px(22.)).child(bar), cx)
+            .pt(SPACE_3)
+            .into_any_element()
     }
 }
 

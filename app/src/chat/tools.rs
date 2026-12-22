@@ -72,6 +72,10 @@ impl Opened {
         self.runs.get(head).copied()
     }
 
+    pub fn clear_runs(&mut self) {
+        self.runs.clear();
+    }
+
     /// The open call this part is, when its detail was asked for before it ended, to ask again.
     pub fn stale(&self, part: &ChatPart) -> Option<String> {
         let ChatPart::Tool { tool, ended_at, .. } = part else {
@@ -366,13 +370,20 @@ pub fn run(
     let key = first.id().to_owned();
     let (run_arrives, arriving) = arrivals(&key, &calls, live, window, cx);
     let spent: u64 = calls.iter().map(Call::took).sum();
+    let detail = super::detail::current(cx);
+    let has_failure = calls.iter().any(|call| call.failure.is_some());
+    let default_open = match detail {
+        sikemux_view::prefs::ChatDetail::Full => true,
+        sikemux_view::prefs::ChatDetail::Compact => has_failure,
+        sikemux_view::prefs::ChatDetail::Quiet => live || current.is_some() || has_failure,
+    };
     let open = looks
         .reading
         .tools
         .runs
         .get(&key)
         .copied()
-        .unwrap_or(live || current.is_some());
+        .unwrap_or(default_open);
     let count: u64 = calls.iter().map(|call| call.tool.row.calls()).sum();
     let said = current.and_then(|call| call.tool.description.clone());
     let calls_said = match count {

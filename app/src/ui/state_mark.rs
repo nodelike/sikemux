@@ -242,6 +242,12 @@ fn needs_you(through: f32, tint: Hsla) -> AnyElement {
         .into_any_element()
 }
 
+/// Nine cells of the working matrix twinkling on staggered beats; honors reduced motion
+/// and sleeps at 0 Hz when unmounted.
+pub fn twinkle(key: impl Into<ElementId>, tint: Hsla, scale: f32) -> AnyElement {
+    Slot::new(key, Twinkle { tint, scale }).into_any_element()
+}
+
 /// The nine cells of a working mark, each brightening and dimming on its own beat.
 struct Twinkle {
     tint: Hsla,

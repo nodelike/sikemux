@@ -19,8 +19,8 @@ use gpui_kit::{
 use sikemux_view::backdrop::BackdropKind;
 use sikemux_view::device::FaceStyle;
 use sikemux_view::prefs::{
-    ChatWidth, Contrast, Motion, PaneBackdrop, PaneColours, PaneCoverage, PanePattern, Preferences,
-    RailDensity, ScreenReader,
+    ChatDetail, ChatWidth, Contrast, Motion, PaneBackdrop, PaneColours, PaneCoverage, PanePattern,
+    Preferences, RailDensity, ScreenReader,
 };
 use sikemux_view::theme::{ThemeSource, ThemeSummary};
 
@@ -236,6 +236,12 @@ pub(in crate::settings) const ENTRIES: &[Entry] = &[
         "Text and layout",
         "Chat width",
         "column comfortable wide full screen messages reading measure line length",
+    ),
+    row(
+        Appearance,
+        "Text and layout",
+        "Chat detail",
+        "quiet compact full thinking tools system messages fold transcript verbosity",
     ),
     row(
         Appearance,
@@ -908,6 +914,7 @@ fn reset(bench: &mut Workbench, window: &mut Window, cx: &mut Context<Workbench>
         PreferenceChange::PaneBackdrop(defaults.pane_backdrop),
         PreferenceChange::UiTextScale(defaults.ui_text_scale),
         PreferenceChange::ChatWidth(defaults.chat_width),
+        PreferenceChange::ChatDetail(defaults.chat_detail),
         PreferenceChange::Contrast(defaults.contrast),
         PreferenceChange::Motion(defaults.motion),
         PreferenceChange::PaneStrength(defaults.pane_strength),
@@ -1218,6 +1225,21 @@ pub fn render(
         widths.map(PreferenceChange::ChatWidth).into(),
         this,
     );
+    let details = [ChatDetail::Quiet, ChatDetail::Compact, ChatDetail::Full];
+    let chat_detail = words(
+        "chat-detail",
+        &[t!("Quiet"), t!("Compact"), t!("Full")],
+        (details.iter())
+            .position(|detail| *detail == preferences.chat_detail)
+            .unwrap_or(0),
+        details.map(PreferenceChange::ChatDetail).into(),
+        this,
+    );
+    let chat_detail_note = match preferences.chat_detail {
+        ChatDetail::Quiet => t!("Replies and cards only. Work tucks into one quiet line."),
+        ChatDetail::Compact => t!("Thinking, tools, and system notes each fold to one line."),
+        ChatDetail::Full => t!("Show thinking, tool runs, and system messages open inline."),
+    };
     let densities = [RailDensity::Comfortable, RailDensity::Compact];
     let agent_list = words(
         "rail-density",
@@ -1231,6 +1253,12 @@ pub fn render(
     let text = div()
         .child(rows::row(t!("Text size"), None, text_size, cx))
         .child(rows::row(t!("Chat width"), None, chat_width, cx))
+        .child(rows::row(
+            t!("Chat detail"),
+            Some(chat_detail_note),
+            chat_detail,
+            cx,
+        ))
         .child(rows::row(
             t!("Agent list"),
             Some(t!("Compact fits more agents in the sidebar.")),
