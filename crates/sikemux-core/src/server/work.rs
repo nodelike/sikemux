@@ -239,6 +239,7 @@ pub(crate) async fn run_now(
         run.run_id.clone(),
         prompt,
         target.standing_seat,
+        |_, _| {},
     )
     .await
     {

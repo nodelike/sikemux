@@ -219,6 +219,39 @@ pub(super) async fn on_board(
     }
 }
 
+fn taint_agent_for_trigger(core: &Core, trigger: &Trigger, agent_id: &str, has_request: bool) {
+    let is_mail = trigger.mail.is_some() || matches!(trigger.when, TriggerWhen::Mail { .. });
+    let is_webhook = trigger.hook_id.is_some()
+        || matches!(trigger.when, TriggerWhen::Webhook { .. })
+        || (!is_mail && has_request);
+    if is_mail {
+        let alias = trigger
+            .mail
+            .as_ref()
+            .map(|m| m.account_alias.as_str())
+            .unwrap_or("mail");
+        core.space()
+            .taint()
+            .mark_untrusted(agent_id, &format!("mail_trigger:{alias}"));
+        if let Some(watch) = &trigger.mail {
+            if let Some(account) = core
+                .mail()
+                .list_accounts_internal(core)
+                .into_iter()
+                .find(|a| a.id == watch.account_id())
+            {
+                if let super::super::mail::MailSpaceScope::Org { org_id } = account.space_scope {
+                    core.space().taint().mark_org(agent_id, &org_id);
+                }
+            }
+        }
+    } else if is_webhook {
+        core.space()
+            .taint()
+            .mark_untrusted(agent_id, "webhook_trigger");
+    }
+}
+
 pub(super) async fn on_work(
     core: Arc<Core>,
     trigger: &Trigger,
@@ -240,9 +273,17 @@ pub(super) async fn on_work(
         return;
     }
     let prompt = match request {
-        Some(request) => format!("{}\n\n{}", trigger.prompt, fired::request_text(request)),
+        Some(request) if trigger.mail.is_some() => {
+            format!("{}\n\n{}", trigger.prompt, request.body)
+        }
+        Some(request) => {
+            let wrapped =
+                super::super::mail::sanitize::wrap_untrusted_webhook(&fired::request_text(request));
+            format!("{}\n\n{wrapped}", trigger.prompt)
+        }
         None => trigger.prompt.clone(),
     };
+    let has_request = request.is_some();
     let now = epoch_ms();
     let run = core.boards().runs.start_run(
         &target.key,
@@ -261,6 +302,7 @@ pub(super) async fn on_work(
         run.run_id.clone(),
         prompt,
         target.standing_seat,
+        |core, agent_id| taint_agent_for_trigger(core, trigger, agent_id, has_request),
     )
     .await
     {
@@ -341,35 +383,7 @@ pub(super) async fn fire(core: Arc<Core>, mut firing: Firing) {
         None => {}
     }
     let is_mail = trigger.mail.is_some() || matches!(trigger.when, TriggerWhen::Mail { .. });
-    let is_webhook = trigger.hook_id.is_some()
-        || matches!(trigger.when, TriggerWhen::Webhook { .. })
-        || (!is_mail && firing.request.is_some());
-    if is_mail {
-        let alias = trigger
-            .mail
-            .as_ref()
-            .map(|m| m.account_alias.as_str())
-            .unwrap_or("mail");
-        core.space()
-            .taint()
-            .mark_untrusted(&trigger.agent_id, &format!("mail_trigger:{alias}"));
-        if let Some(watch) = &trigger.mail {
-            if let Some(account) = core
-                .mail()
-                .list_accounts_internal(&core)
-                .into_iter()
-                .find(|a| a.id == watch.account_id())
-            {
-                if let super::super::mail::MailSpaceScope::Org { org_id } = account.space_scope {
-                    core.space().taint().mark_org(&trigger.agent_id, &org_id);
-                }
-            }
-        }
-    } else if is_webhook {
-        core.space()
-            .taint()
-            .mark_untrusted(&trigger.agent_id, "webhook_trigger");
-    }
+    taint_agent_for_trigger(&core, trigger, &trigger.agent_id, firing.request.is_some());
     let text = fired::text(&TriggerFired {
         title: trigger.title.clone(),
         prompt,
