@@ -64,7 +64,7 @@
     ]
   },
   {
-    "when": "sweep failed orders",
+    "when": "run standing work",
     "steps": [
       { "say": "Two failed orders, both retried and paid.", "perSecond": 40 }
     ]
