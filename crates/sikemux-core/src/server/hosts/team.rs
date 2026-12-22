@@ -444,3 +444,20 @@ impl Team {
         })
     }
 }
+
+/// Matches a `Foreign.project` value (project id or path, including symlinked paths) against
+/// projects whose paths have been canonicalized.
+pub(crate) fn find_project<'a>(
+    projects: &'a [sikemux_view::workspace::ProjectInfo],
+    raw: &str,
+) -> Option<&'a sikemux_view::workspace::ProjectInfo> {
+    let raw_path = Path::new(raw);
+    if let Some(project) = projects
+        .iter()
+        .find(|project| project.id == raw || project.path == raw_path)
+    {
+        return Some(project);
+    }
+    let resolved = sikemux_process::files::real_path(raw_path).ok()?;
+    projects.iter().find(|project| project.path == resolved)
+}

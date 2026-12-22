@@ -20,7 +20,7 @@ use super::notify::Signal;
 use super::parts::Parts;
 use super::session::{self, Session};
 use super::spawn::{self, Ending};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use sikemux_view::prefs::{Belongs, PreferenceChange};
 use sikemux_view::turn::TurnPhase;
@@ -977,12 +977,8 @@ fn mention_elsewhere(
     name: &str,
 ) -> Option<sikemux_view::chat::NamedAgent> {
     let projects = core.workspaces().projects();
-    let project_id = |raw: &str| {
-        projects
-            .iter()
-            .find(|project| project.id == raw || project.path == Path::new(raw))
-            .map(|project| project.id.as_str())
-    };
+    let project_id =
+        |raw: &str| hosts::team::find_project(&projects, raw).map(|project| project.id.as_str());
     let caller_project = core
         .workspaces()
         .agent(caller)
