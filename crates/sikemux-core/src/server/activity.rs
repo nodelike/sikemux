@@ -58,6 +58,7 @@ impl ActivityCore for Core {
                     self.activity_log().turn_started(agent_id, place.cwd);
                 }
                 super::board::chat_goal::turn_started(self, agent_id);
+                super::harness::pages::turn_started(agent_id);
                 super::why::turn_started(agent_id);
                 self.seen().started(agent_id);
                 super::settling::turn_started(self, agent_id);
@@ -89,6 +90,7 @@ impl ActivityCore for Core {
                 super::questions::turn_ended(self, agent_id);
                 super::pins::turn_ended(self, agent_id, !cancelled);
                 super::hosts::copies::chief_rested(self, agent_id);
+                super::harness::pages::turn_ended(self, agent_id);
                 super::why::turn_ended(self, agent_id);
                 if cancelled {
                     self.seen().active(agent_id);

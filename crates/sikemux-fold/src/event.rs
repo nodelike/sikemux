@@ -20,6 +20,10 @@ pub enum ChatEventKind {
     /// ended: `from` the event the call was made at, `until` the turn's end, `checked` the links
     /// it checked, and `chips` what each that holds names.
     Sourced,
+    /// Which `sikemux://artifact/...` links emitted in a finished turn did not match any kept
+    /// artifact: `from` the turn's start, `until` its end, and `invalid` the URLs to downgrade to
+    /// plain label text.
+    ArtifactsChecked,
     /// A GIF the agent asked for in its reply: first `sessionId` and `ask` where it was asked,
     /// then `slot`, that event's index, with the `gif` found, or none.
     Gif,

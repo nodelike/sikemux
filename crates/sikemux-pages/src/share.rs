@@ -242,10 +242,12 @@ pub fn prepare_for_share(
     max_html_bytes: usize,
 ) -> Result<PreparedShare, String> {
     if !is_page_id(id) {
-        return Err("that is not a page's id".into());
+        return Err("invalid artifact id".into());
     }
-    let page_path = page_file(dir, id).ok_or_else(|| "that page is gone".to_owned())?;
-    let raw = read_raw_html_file(&page_path).map_err(|_| "that page is gone".to_owned())?;
+    let page_path =
+        page_file(dir, id).ok_or_else(|| "that artifact could not be found".to_owned())?;
+    let raw = read_raw_html_file(&page_path)
+        .map_err(|_| "that artifact could not be found".to_owned())?;
 
     let mut collected = ShareAssetCollector::new();
     let mut failure: Option<String> = None;

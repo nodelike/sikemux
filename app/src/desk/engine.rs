@@ -151,7 +151,7 @@ impl PageFiles {
                 return engine.local_page_url(path, media, page.written_in.as_deref());
             }
             if page.html.is_empty() {
-                return Err("that page is gone".into());
+                return Err("that artifact could not be found".into());
             }
         }
         let folder = self

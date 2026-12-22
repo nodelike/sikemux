@@ -227,7 +227,7 @@ async fn take(id: String, files: Arc<PageFiles>) -> Result<Vec<u8>, String> {
     })
     .await
     .map_err(|error| error.to_string())?
-    .ok_or_else(|| "that page is gone".to_owned())?;
+    .ok_or_else(|| "that artifact could not be found".to_owned())?;
     files
         .engine()?
         .artifact_card_file_jpeg(&path, media.as_deref(), written_in.as_deref())

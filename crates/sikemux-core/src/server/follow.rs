@@ -1155,6 +1155,26 @@ pub(crate) fn read_target(
         if let Some(effort) = effort {
             fields.insert("effort".into(), effort.into());
         }
+        let artifacts = super::harness::pages::agent_artifacts(core, &target.agent_id);
+        if !artifacts.is_empty() {
+            let list: Vec<Value> = artifacts
+                .into_iter()
+                .map(|artifact| {
+                    let link = format!(
+                        "[{title}]({uri}{id})",
+                        title = super::harness::pages::clean_link_title(&artifact.title),
+                        uri = sikemux_view::chat::ARTIFACT_URI,
+                        id = artifact.id,
+                    );
+                    json!({
+                        "id": artifact.id,
+                        "title": artifact.title,
+                        "link": link,
+                    })
+                })
+                .collect();
+            fields.insert("artifacts".into(), Value::Array(list));
+        }
     }
     Ok(answer)
 }

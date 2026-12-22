@@ -270,7 +270,7 @@ pub(super) async fn keep_here(
     body: Option<Received>,
 ) -> Answer {
     if !crate::pages::is_page_id(&params.id) {
-        return Err("that is not a page's id".into());
+        return Err("invalid artifact id".into());
     }
     let body = body.ok_or_else(|| "keepPage requires a page bundle".to_owned())?;
     let data_dir = core
@@ -298,7 +298,7 @@ pub(super) async fn pull_here(
     params: PullPageParams,
 ) -> Result<PulledFile, Refusal> {
     if !crate::pages::is_page_id(&params.id) {
-        return Err(Refusal::from("that is not a page's id"));
+        return Err(Refusal::from("invalid artifact id"));
     }
     let data_dir = core
         .config()
@@ -310,7 +310,9 @@ pub(super) async fn pull_here(
     let id = params.id;
     let temp = blocking(move || {
         if crate::pages::page_file(&dir, &id).is_none() {
-            return Err(crate::server::CoreError::from("that page is gone"));
+            return Err(crate::server::CoreError::from(
+                "that artifact could not be found",
+            ));
         }
         let open_calls = core_pack.harness().questions.open_ids();
         let indexed = core_pack

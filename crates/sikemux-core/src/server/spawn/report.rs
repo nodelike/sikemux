@@ -68,17 +68,18 @@ pub(in crate::server) fn report_to_lead(core: &Arc<Core>, agent_id: &str, ending
             elsewhere::send_commits(&core, &worker).await;
             return;
         }
-        let (settled, siblings_busy) = {
+        let (settled, siblings_busy, artifacts) = {
             let (core, worker, lead) = (core.clone(), worker.clone(), lead.clone());
             blocking(move || {
                 let settled = work_settled(&core, &worker);
                 let busy = settled == Settled::ReadOnly
                     && !super::super::now::asks::person_waits_on(&core, &worker)
                     && messages::siblings_busy(&core, &worker, &lead);
-                Ok((settled, busy))
+                let artifacts = super::super::harness::pages::turn_artifacts(&core, &worker);
+                Ok((settled, busy, artifacts))
             })
             .await
-            .unwrap_or((Settled::Unsettled, false))
+            .unwrap_or((Settled::Unsettled, false, Vec::new()))
         };
         let has_open_ask = core.harness().questions.has_open(&worker)
             || core.agent_vault().has_open_for(&worker)
@@ -86,7 +87,7 @@ pub(in crate::server) fn report_to_lead(core: &Arc<Core>, agent_id: &str, ending
         let calm =
             !has_open_ask && is_calm(&ending, answer.as_ref(), settled, siblings_busy, unwoken);
         if let Some(line) = calm
-            .then(|| calm_line(&core, &worker, answer.as_ref()))
+            .then(|| calm_line(&core, &worker, answer.as_ref(), &artifacts))
             .flatten()
         {
             elsewhere::send_commits(&core, &worker).await;
@@ -94,7 +95,7 @@ pub(in crate::server) fn report_to_lead(core: &Arc<Core>, agent_id: &str, ending
             return;
         }
         let stopped_by = stopped_by.map(|by| core.names().name_or_id(&by));
-        let mut text = report(&core, &worker, ending, stopped_by, answer);
+        let mut text = report(&core, &worker, ending, stopped_by, answer, &artifacts);
         if unwoken {
             text.push_str("\n\nIt says it waits, but nothing is set to wake it, and Sikemux already sent it back once to set a wake. Wake it with what it needs, take over what it waits on, or close it.");
         }
@@ -178,25 +179,34 @@ pub(super) fn is_calm(
         && !out_of_usage(said)
 }
 
-fn calm_line(core: &Core, worker: &str, answer: Option<&TerminalAnswer>) -> Option<String> {
+fn calm_line(
+    core: &Core,
+    worker: &str,
+    answer: Option<&TerminalAnswer>,
+    artifacts: &[super::super::harness::page_index::AgentArtifact],
+) -> Option<String> {
     let Some(TerminalAnswer::Said(said)) = answer else {
         return None;
     };
-    let quote = crate::text::one_line(said).replace('"', "'");
+    let clean_said = super::super::harness::pages::sanitize_report_artifact_links(core, said);
+    let quote = crate::text::one_line(&clean_said).replace('"', "'");
     let quote = crate::text::clipped(&quote, CALM_QUOTE_CHARS);
-    Some(
-        match core
-            .workspaces()
-            .title(worker)
-            .filter(|title| !title.is_empty())
-        {
-            Some(title) => format!(
-                "finished its turn on \"{}\": \"{quote}\"",
-                crate::text::one_line(&title).replace('"', "'")
-            ),
-            None => format!("finished its turn: \"{quote}\""),
-        },
-    )
+    let mut line = match core
+        .workspaces()
+        .title(worker)
+        .filter(|title| !title.is_empty())
+    {
+        Some(title) => format!(
+            "finished its turn on \"{}\": \"{quote}\"",
+            crate::text::one_line(&title).replace('"', "'")
+        ),
+        None => format!("finished its turn: \"{quote}\""),
+    };
+    if let Some(handoff) = super::super::harness::pages::format_calm_handoff(artifacts) {
+        line.push_str(" · ");
+        line.push_str(&handoff);
+    }
+    Some(line)
 }
 
 fn quiet(
@@ -239,6 +249,7 @@ fn report(
     ending: Ending,
     stopped_by: Option<String>,
     answer: Option<TerminalAnswer>,
+    artifacts: &[super::super::harness::page_index::AgentArtifact],
 ) -> String {
     let at_limit = |answer: &Option<TerminalAnswer>| matches!(answer, Some(TerminalAnswer::Said(said)) if out_of_usage(said));
     let paused = match &ending {
@@ -252,7 +263,11 @@ fn report(
         None => ".".to_owned(),
     };
     let wrote = |answer: TerminalAnswer, heading: &str| match answer {
-        TerminalAnswer::Said(said) => format!("{heading}\n\n{}", cut(&said)),
+        TerminalAnswer::Said(said) => {
+            let clean_said =
+                super::super::harness::pages::sanitize_report_artifact_links(core, &said);
+            format!("{heading}\n\n{}", cut(&clean_said))
+        }
         TerminalAnswer::Screen(screen) => format!(
             "Sikemux cannot read its session, so this is the end of its screen:\n\n{}",
             cut(&screen)
@@ -307,6 +322,9 @@ fn report(
     };
     if let Some(card) = super::super::board::card_line(core, worker) {
         text.push_str(&format!("\n\n{card}"));
+    }
+    if let Some(handoff) = super::super::harness::pages::format_handoff_block(artifacts) {
+        text.push_str(&format!("\n\n{handoff}"));
     }
     text
 }
