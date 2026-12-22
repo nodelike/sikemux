@@ -332,6 +332,7 @@ fn row(
                     )
                 })
         });
+        let title_id = SharedString::from(format!("work-title-{}", key_id(&item.key)));
         let line1 = div()
             .flex()
             .items_center()
@@ -346,14 +347,19 @@ fn row(
                     .child(parts::state_mark(item.state, 14., cx)),
             )
             .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_size(theme::ui_text(theme::TEXT_SM))
-                    .text_color(t.text_primary)
-                    .child(item.title.clone()),
+                div().flex_1().min_w_0().flex().items_center().child(
+                    div()
+                        .id(title_id)
+                        .role(Role::Button)
+                        .aria_label(SharedString::from(item.title.clone()))
+                        .test_support()
+                        .min_w_0()
+                        .truncate()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_size(theme::ui_text(theme::TEXT_SM))
+                        .text_color(t.text_primary)
+                        .child(item.title.clone()),
+                ),
             )
             .children(badges);
         let when_words = match item.snoozed_until {
@@ -389,9 +395,6 @@ fn row(
             });
         return div()
             .id(row_id)
-            .role(Role::Button)
-            .aria_label(SharedString::from(item.title.clone()))
-            .test_support()
             .px(SPACE_4)
             .py(px(10.))
             .flex()
@@ -418,6 +421,13 @@ fn row(
         .gap(SPACE_2)
         .child(
             div()
+                .id(SharedString::from(format!(
+                    "work-title-{}",
+                    key_id(&item.key)
+                )))
+                .role(Role::Button)
+                .aria_label(SharedString::from(item.title.clone()))
+                .test_support()
                 .min_w_0()
                 .truncate()
                 .font_weight(FontWeight::MEDIUM)
@@ -483,9 +493,6 @@ fn row(
         });
     div()
         .id(row_id)
-        .role(Role::Button)
-        .aria_label(SharedString::from(item.title.clone()))
-        .test_support()
         .h(px(44.))
         .px(SPACE_3)
         .flex()
