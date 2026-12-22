@@ -19,9 +19,9 @@ use super::{streams, themes, ServerConfig};
 
 use super::{
     agent_vault, batons, bug_reports, chief, device_view, finished, git, goal_summary, goals,
-    harness, hooks, host_stats, hosts, inbox, layout, lifecycle, line, memory, mods, now, outside,
-    pictures, pins, project_cards, remote_image, session_watch, settling, space, spare, stalls,
-    swarm_safety, tasks, tools, triggers, updates, Core,
+    harness, hooks, host_stats, hosts, inbox, layout, lifecycle, line, mail, memory, mods, now,
+    outside, pictures, pins, project_cards, remote_image, session_watch, settling, space, spare,
+    stalls, swarm_safety, tasks, tools, triggers, updates, Core,
 };
 
 pub(crate) struct Fields {
@@ -50,6 +50,7 @@ pub(crate) struct Fields {
     pub(super) host_watch: host_stats::HostWatch,
     pub(super) goal_summaries: goal_summary::Summaries,
     pub(super) goals: goals::Goals,
+    pub(super) mail: mail::Mail,
     pub(super) memory: memory::Memory,
     pub(super) triggers: triggers::Triggers,
     pub(super) pictures: pictures::Pictures,
@@ -96,6 +97,7 @@ pub(crate) trait Parts {
     fn host_watch(&self) -> &host_stats::HostWatch;
     fn goal_summaries(&self) -> &goal_summary::Summaries;
     fn goals(&self) -> &goals::Goals;
+    fn mail(&self) -> &mail::Mail;
     fn memory(&self) -> &memory::Memory;
     fn triggers(&self) -> &triggers::Triggers;
     fn pictures(&self) -> &pictures::Pictures;
@@ -199,6 +201,10 @@ impl Parts for Core {
 
     fn goals(&self) -> &goals::Goals {
         &self.kept::<Fields>().goals
+    }
+
+    fn mail(&self) -> &mail::Mail {
+        &self.kept::<Fields>().mail
     }
 
     fn memory(&self) -> &memory::Memory {

@@ -28,7 +28,8 @@ pub(crate) fn next_after(when: &TriggerWhen, due: u64, now: u64) -> Option<u64> 
         TriggerWhen::Once { .. }
         | TriggerWhen::Webhook { .. }
         | TriggerWhen::Ci { .. }
-        | TriggerWhen::Mod { .. } => None,
+        | TriggerWhen::Mod { .. }
+        | TriggerWhen::Mail { .. } => None,
         TriggerWhen::Every { seconds } => {
             let step = seconds * 1000;
             let behind = now.saturating_sub(due) / step + 1;
@@ -193,7 +194,14 @@ pub(super) async fn on_board(
     subject: Option<Subject>,
 ) {
     let details = match request {
-        Some(request) => format!("{}\n\n{}", trigger.prompt, fired::request_text(request)),
+        Some(request) if trigger.mail.is_some() => {
+            format!("{}\n\n{}", trigger.prompt, request.body)
+        }
+        Some(request) => {
+            let wrapped =
+                super::super::mail::sanitize::wrap_untrusted_webhook(&fired::request_text(request));
+            format!("{}\n\n{wrapped}", trigger.prompt)
+        }
         None => trigger.prompt.clone(),
     };
     let here = core.remote().core_id().unwrap_or_default();
@@ -257,6 +265,36 @@ pub(super) async fn fire(core: Arc<Core>, mut firing: Firing) {
         )),
         None => {}
     }
+    let is_mail = trigger.mail.is_some() || matches!(trigger.when, TriggerWhen::Mail { .. });
+    let is_webhook = trigger.hook_id.is_some()
+        || matches!(trigger.when, TriggerWhen::Webhook { .. })
+        || (!is_mail && firing.request.is_some());
+    if is_mail {
+        let alias = trigger
+            .mail
+            .as_ref()
+            .map(|m| m.account_alias.as_str())
+            .unwrap_or("mail");
+        core.space()
+            .taint()
+            .mark_untrusted(&trigger.agent_id, &format!("mail_trigger:{alias}"));
+        if let Some(watch) = &trigger.mail {
+            if let Some(account) = core
+                .mail()
+                .list_accounts_internal(&core)
+                .into_iter()
+                .find(|a| a.id == watch.account_id())
+            {
+                if let super::super::mail::MailSpaceScope::Org { org_id } = account.space_scope {
+                    core.space().taint().mark_org(&trigger.agent_id, &org_id);
+                }
+            }
+        }
+    } else if is_webhook {
+        core.space()
+            .taint()
+            .mark_untrusted(&trigger.agent_id, "webhook_trigger");
+    }
     let text = fired::text(&TriggerFired {
         title: trigger.title.clone(),
         prompt,
@@ -264,6 +302,10 @@ pub(super) async fn fire(core: Arc<Core>, mut firing: Firing) {
     });
     let after = match (firing.last, &firing.request) {
         (true, _) => "It will not fire again.".to_owned(),
+        (false, Some(_)) if is_mail => format!(
+            "It fires on each matching email; trigger_remove {} stops it.",
+            trigger.id
+        ),
         (false, Some(_)) => format!(
             "It fires on each request to its address; trigger_remove {} stops it.",
             trigger.id
@@ -553,6 +595,7 @@ pub(crate) fn kept_here(core: &Core, identity: &str, project_folder: &str, chief
                 rundeck: None,
                 check: item.check,
                 watch: item.watch,
+                mail: None,
                 stopped: item.stopped,
                 set: item.set,
                 held: Vec::new(),

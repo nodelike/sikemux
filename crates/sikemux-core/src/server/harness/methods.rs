@@ -61,6 +61,7 @@ const SIMULATOR: &str = "drive the iOS Simulator";
 const METHODS: &[Method] = &[
     acting("agent."),
     acting("board."),
+    acting("mail."),
     acting("memory."),
     acting("mod."),
     acting("page.share"),

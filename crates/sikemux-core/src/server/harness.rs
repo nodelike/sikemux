@@ -625,7 +625,7 @@ fn keeps_text(method: &str) -> bool {
     let family = method.split_once('.').map_or(method, |(family, _)| family);
     matches!(
         family,
-        "plugins" | "mod" | "theme" | "memory" | "task" | "decision" | "skills"
+        "plugins" | "mail" | "mod" | "theme" | "memory" | "task" | "decision" | "skills"
     )
 }
 
@@ -817,6 +817,10 @@ async fn dispatch(
         "trigger.remove" => {
             DispatchOutcome::Ready(super::triggers::remove_by_agent(core, &request))
         }
+        "mail.accounts" | "mail.search" | "mail.thread" | "mail.message" | "mail.draft"
+        | "mail.label" | "mail.send" => DispatchOutcome::Pending(Box::pin(async move {
+            super::mail::dispatch_tool(core, &request).await
+        })),
         "line.hold" => DispatchOutcome::Ready(super::line::hold_tool(core, &request)),
         "git.commit" => DispatchOutcome::Pending(Box::pin(async move {
             super::edits::commit::call(core, &request).await
@@ -1183,11 +1187,15 @@ fn check_egress_taint(
                 .or_else(|| params.get("name"))
                 .and_then(Value::as_str)
                 .unwrap_or("remote plugin");
-            if !super::plugins::is_read_only_tool(core, tool) {
+            let args = params.get("arguments").unwrap_or(&Value::Null);
+            if !super::plugins::is_read_only_tool_call(core, tool, args) {
                 core.space()
                     .taint()
                     .check_egress(agent_id, &format!("external connector `{tool}`"))?;
             }
+        }
+        "mail.send" => {
+            core.space().taint().check_egress(agent_id, "mail_send")?;
         }
         _ => {}
     }
@@ -1310,6 +1318,9 @@ fn record_taint_with_tool(
             {
                 return;
             }
+            core.space().taint().mark_untrusted(agent_id, method);
+        }
+        "mail.search" | "mail.thread" | "mail.message" => {
             core.space().taint().mark_untrusted(agent_id, method);
         }
         _ => {}

@@ -1065,6 +1065,83 @@ pub(super) const SPECS: &[(&str, Spec)] = &[
         },
     ),
     (
+        "mail_accounts",
+        Spec {
+            verb: "list",
+            kind: "read",
+            icon: "message",
+            target: &["mail accounts"],
+            detail: &[],
+            plugin: None,
+        },
+    ),
+    (
+        "mail_search",
+        Spec {
+            verb: "search",
+            kind: "read",
+            icon: "search",
+            target: &["{query}", "mail"],
+            detail: &[],
+            plugin: None,
+        },
+    ),
+    (
+        "mail_thread",
+        Spec {
+            verb: "read",
+            kind: "read",
+            icon: "message",
+            target: &["thread {threadId}"],
+            detail: &[],
+            plugin: None,
+        },
+    ),
+    (
+        "mail_message",
+        Spec {
+            verb: "read",
+            kind: "read",
+            icon: "message",
+            target: &["message {messageId}"],
+            detail: &[],
+            plugin: None,
+        },
+    ),
+    (
+        "mail_draft",
+        Spec {
+            verb: "draft",
+            kind: "edit",
+            icon: "message",
+            target: &["{subject}", "mail draft"],
+            detail: &[],
+            plugin: None,
+        },
+    ),
+    (
+        "mail_label",
+        Spec {
+            verb: "label",
+            kind: "edit",
+            icon: "message",
+            target: &["{messageId}"],
+            detail: &[],
+            plugin: None,
+        },
+    ),
+    (
+        "mail_send",
+        Spec {
+            verb: "send",
+            kind: "edit",
+            icon: "message",
+            target: &["{subject}", "mail"],
+            detail: &[],
+            plugin: None,
+        },
+    ),
+    (
         "sikemux_drive",
         Spec {
             verb: "script",
@@ -2295,6 +2372,7 @@ pub(super) const FAMILIES: &[&str] = &[
     "task",
     "memory",
     "trigger",
+    "mail",
     "vault",
     "bug",
     "mod",
