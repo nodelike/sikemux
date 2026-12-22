@@ -3,9 +3,10 @@
 //! it. No tabs; a block with nothing to say takes no room.
 
 use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
     div, px, AnyElement, App, Context, Div, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, WeakEntity, Window,
+    ParentElement, Role, SharedString, StatefulInteractiveElement, Styled, WeakEntity, Window,
 };
 
 use super::list::{button, key_id};
@@ -17,7 +18,8 @@ use crate::theme::{self, Tokens, SPACE_1, SPACE_1H, SPACE_2, SPACE_3, SPACE_4};
 use crate::ui::{self, Clicks};
 
 const COLUMN: f32 = 720.;
-const SIDE: f32 = 40.;
+const SIDE_WIDE: f32 = 40.;
+const SIDE_NARROW: f32 = 16.;
 /// A note longer than this reads in a quote card under its line.
 const QUOTE: usize = 120;
 
@@ -29,6 +31,11 @@ pub(super) fn memo(
 ) -> AnyElement {
     let this = cx.entity().downgrade();
     let me = page.me(cx);
+    let narrow = page.is_narrow();
+    let side = match narrow {
+        true => SIDE_NARROW,
+        false => SIDE_WIDE,
+    };
     let composer = steer(page, item, window, cx);
     let surface = Tokens::get(cx).surface;
     let activity = item.activity();
@@ -49,7 +56,7 @@ pub(super) fn memo(
         .track_scroll(&page.memo_scroll)
         .pt(px(20.))
         .pb(px(28.))
-        .px(px(SIDE))
+        .px(px(side))
         .children(blocks.into_iter().enumerate().map(|(at, block)| {
             div()
                 .w_full()
@@ -60,6 +67,7 @@ pub(super) fn memo(
         }));
     super::root(page, cx)
         .bg(surface)
+        .child(super::width_probe(page, cx))
         .child(scroll)
         .children(composer.map(|(owner, view)| {
             let composer = view.into_element().isolated().into_any_element();
@@ -72,7 +80,7 @@ pub(super) fn memo(
                 .child(composer);
             div()
                 .flex_none()
-                .px(px(SIDE) - SPACE_4)
+                .px((px(side) - SPACE_4).max(px(0.)))
                 .child(crate::calls::takes_files(
                     stack,
                     &owner,
@@ -135,6 +143,9 @@ fn head(item: &WorkItem, activity: &[Event], me: &Me, this: &WeakEntity<Page>, c
         };
         div()
             .id("work-handoffs")
+            .role(Role::Button)
+            .aria_label(SharedString::from(words.clone()))
+            .test_support()
             .cursor_pointer()
             .text_color(t.text_secondary)
             .hover(|it| it.text_color(t.text_primary))
@@ -173,10 +184,12 @@ fn head(item: &WorkItem, activity: &[Event], me: &Me, this: &WeakEntity<Page>, c
         )
         .child(
             div()
-                .h(px(24.))
+                .min_h(px(24.))
                 .flex()
+                .flex_wrap()
                 .items_center()
-                .gap(SPACE_3)
+                .gap_x(SPACE_3)
+                .gap_y(SPACE_1)
                 .whitespace_nowrap()
                 .text_size(theme::ui_text(theme::TEXT_SM))
                 .child(holder)
@@ -579,8 +592,12 @@ fn files(page: &Page, item: &WorkItem, this: &WeakEntity<Page>, cx: &App) -> Opt
     };
     let rows = (item.outputs.iter().take(shown).enumerate()).map(|(at, output)| {
         let (this, page_id, work) = (this.clone(), output.page.clone(), item.clone());
+        let title = (output.title.clone()).unwrap_or_else(|| t!("Page").to_owned());
         div()
             .id(SharedString::from(format!("work-output-{at}")))
+            .role(Role::Button)
+            .aria_label(SharedString::from(title.clone()))
+            .test_support()
             .h(px(44.))
             .px(SPACE_3)
             .flex()
@@ -608,7 +625,7 @@ fn files(page: &Page, item: &WorkItem, this: &WeakEntity<Page>, cx: &App) -> Opt
                     .truncate()
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(t.text_primary)
-                    .child((output.title.clone()).unwrap_or_else(|| t!("Page").to_owned())),
+                    .child(title),
             )
             .child(ui::icon(Icon::Chevron, 13.).text_color(t.text_tertiary))
             .clicks(move |_, _, cx| {
@@ -686,6 +703,9 @@ fn timeline(
             let this = this.clone();
             div()
                 .id(id)
+                .role(Role::Button)
+                .aria_label(SharedString::from(words.clone()))
+                .test_support()
                 .cursor_pointer()
                 .text_color(match lit {
                     true => t.text_primary,
@@ -774,18 +794,43 @@ fn event_row(event: &Event, first: bool, me: &Me, cx: &App) -> Div {
         Some(handoff) => {
             let mut line = div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap(SPACE_1)
-                .min_w_0()
-                .child(div().text_color(t.text_secondary).child(t!("Handed to")))
-                .child(strong(who))
-                .child(quiet(t!(
-                    "· {held} with {from}",
-                    held = ui::time::total(handoff.held as f64),
-                    from = parts::holder_words(&handoff.from)
-                )));
-            if let Some(groups) = &handoff.groups {
-                line = line.child(quiet(format!("· {groups}")));
+                .min_w_0();
+            if handoff.from != event.who {
+                line = line
+                    .child(div().text_color(t.text_secondary).child(t!("Handed to")))
+                    .child(strong(who))
+                    .child(quiet(match handoff.held >= 1000 {
+                        true => t!(
+                            "· {held} with {from}",
+                            held = ui::time::total(handoff.held as f64),
+                            from = parts::holder_words(&handoff.from)
+                        ),
+                        false => t!("· from {from}", from = parts::holder_words(&handoff.from)),
+                    }));
+                if let Some(groups) = &handoff.groups {
+                    line = line.child(quiet(format!("· {groups}")));
+                }
+            } else if let (Some(from_group), Some(to_group)) =
+                (&handoff.from_group, &handoff.to_group)
+            {
+                line = line
+                    .child(div().text_color(t.text_secondary).child(t!("Handed to")))
+                    .child(strong(to_group.clone()))
+                    .child(quiet(match handoff.held >= 1000 {
+                        true => t!(
+                            "· {held} in {from}",
+                            held = ui::time::total(handoff.held as f64),
+                            from = from_group
+                        ),
+                        false => t!("· from {from}", from = from_group),
+                    }));
+            } else {
+                line = line
+                    .child(div().text_color(t.text_secondary).child(t!("Handed to")))
+                    .child(strong(who));
             }
             let mark = div()
                 .size(px(20.))

@@ -1893,7 +1893,7 @@ fn tasks_desk(bench: &Workbench, agent: &str, cx: &mut Context<Workbench>) -> An
                 .child(crate::work::band(&page, bench, cx))
                 .child(div().flex_1())
                 .children(crate::task_share::button(bench, agent, cx))
-                .children(crate::work::more(&page, cx)),
+                .children(crate::work::more(&page, bench, cx)),
         )
         .child(div().flex_1().min_h_0().child(page))
         .children(sheet)

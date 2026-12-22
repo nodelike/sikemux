@@ -2,23 +2,24 @@
 //! it, and when it last moved. A filter strip narrows it to one state.
 
 use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
     div, px, AnyElement, App, Context, Div, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, WeakEntity,
+    ParentElement, Role, SharedString, StatefulInteractiveElement, Styled, WeakEntity,
 };
 
 use super::model::{Lifecycle, With, WorkBoard, WorkItem, WorkState};
 use super::parts::{self, Me};
 use super::{Page, ROWS};
 use crate::icons::Icon;
-use crate::theme::{self, Tokens, SPACE_1, SPACE_2, SPACE_3};
+use crate::theme::{self, Tokens, SPACE_1, SPACE_1H, SPACE_2, SPACE_3, SPACE_4};
 use crate::ui::{self, Clicks};
 
 const COLUMN: f32 = 880.;
-const SIDE: f32 = 32.;
-const STATE_W: f32 = 150.;
-const WITH_W: f32 = 200.;
-const WHEN_W: f32 = 96.;
+const SIDE_WIDE: f32 = 24.;
+const STATE_W: f32 = 96.;
+const WITH_W: f32 = 152.;
+const WHEN_W: f32 = 64.;
 pub(super) const STATES: [WorkState; 5] = [
     WorkState::NeedsYou,
     WorkState::Running,
@@ -30,39 +31,53 @@ pub(super) const STATES: [WorkState; 5] = [
 pub(super) fn list(page: &Page, board: &WorkBoard, cx: &mut Context<Page>) -> AnyElement {
     let this = cx.entity().downgrade();
     let me = page.me(cx);
-    let mut blocks: Vec<AnyElement> = vec![filters(page, board, &this, cx).into_any_element()];
+    let narrow = page.is_narrow();
+    let mut blocks: Vec<AnyElement> =
+        vec![filters(page, board, narrow, &this, cx).into_any_element()];
     let shown = (STATES.iter()).filter(|state| page.filter.is_none_or(|only| only == **state));
     let mut sections = div().flex().flex_col();
     for &state in shown {
-        sections = sections.children(section(page, board, state, &me, &this, cx));
+        sections = sections.children(section(page, board, state, narrow, &me, &this, cx));
         if state == WorkState::NeedsYou {
-            sections = sections.children(snoozed(page, board, &me, &this, cx));
+            sections = sections.children(snoozed(page, board, narrow, &me, &this, cx));
         }
         if state == WorkState::Done {
-            sections = sections.children(dropped(page, board, &me, &this, cx));
+            sections = sections.children(dropped(page, board, narrow, &me, &this, cx));
         }
     }
     if board.needs_you.is_empty() && page.filter.is_none_or(|only| only == WorkState::NeedsYou) {
-        blocks.push(all_clear(cx).into_any_element());
+        blocks.push(all_clear(narrow, cx).into_any_element());
     }
     blocks.push(sections.into_any_element());
     let teammates = (page.bench.upgrade()).and_then(|bench| {
         crate::task_list::teammates_block(bench.read(cx), &page.agent, &page.bench, cx)
     });
-    blocks.extend(teammates.map(|block| div().pt(px(28.)).child(block).into_any_element()));
-    div()
+    blocks.extend(teammates.map(|block| {
+        div()
+            .pt(px(28.))
+            .when(narrow, |it| it.px(SPACE_4))
+            .child(block)
+            .into_any_element()
+    }));
+    let scroll = div()
         .id(SharedString::from(format!("work-{}", page.agent)))
         .size_full()
         .overflow_y_scroll()
         .track_scroll(&page.list_scroll)
-        .pt(px(20.))
+        .pt(px(14.))
         .pb(px(40.))
-        .px(px(SIDE))
-        .children(
-            blocks
-                .into_iter()
-                .map(|block| div().w_full().max_w(px(COLUMN)).mx_auto().child(block)),
-        )
+        .when(!narrow, |it| it.px(px(SIDE_WIDE)))
+        .children(blocks.into_iter().map(|block| {
+            div()
+                .w_full()
+                .when(!narrow, |it| it.max_w(px(COLUMN)).mx_auto())
+                .child(block)
+        }));
+    div()
+        .relative()
+        .size_full()
+        .child(super::width_probe(page, cx))
+        .child(scroll)
         .into_any_element()
 }
 
@@ -77,8 +92,8 @@ fn shown_in(board: &WorkBoard, state: WorkState) -> Vec<&WorkItem> {
     }
 }
 
-/// The page's name, then All and each state that holds anything, the picked one lit.
-fn filters(page: &Page, board: &WorkBoard, this: &WeakEntity<Page>, cx: &App) -> Div {
+/// Filter chips: All and each state that holds anything, the picked one lit.
+fn filters(page: &Page, board: &WorkBoard, narrow: bool, this: &WeakEntity<Page>, cx: &App) -> Div {
     let t = Tokens::get(cx);
     let total: usize = (STATES.iter())
         .map(|&state| shown_in(board, state).len())
@@ -88,6 +103,9 @@ fn filters(page: &Page, board: &WorkBoard, this: &WeakEntity<Page>, cx: &App) ->
         let this = this.clone();
         div()
             .id(SharedString::from(id))
+            .role(Role::Button)
+            .aria_label(SharedString::from(words.to_owned()))
+            .test_support()
             .h(px(26.))
             .px(SPACE_2)
             .flex()
@@ -132,32 +150,25 @@ fn filters(page: &Page, board: &WorkBoard, this: &WeakEntity<Page>, cx: &App) ->
     });
     div()
         .pb(px(10.))
+        .when(narrow, |it| it.px(SPACE_4))
         .flex()
         .flex_wrap()
         .items_center()
         .gap(SPACE_1)
         .border_b_1()
         .border_color(t.line_soft)
-        .child(
-            div()
-                .pr(SPACE_3)
-                .mr(SPACE_1)
-                .border_r_1()
-                .border_color(t.line)
-                .text_size(theme::ui_text(theme::TEXT_MD))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(t.text_primary)
-                .child(t!("Work")),
-        )
         .child(chip("work-filter-all".into(), t!("All"), total, None))
         .children(states)
 }
 
-fn all_clear(cx: &App) -> Div {
+fn all_clear(narrow: bool, cx: &App) -> Div {
     let t = Tokens::get(cx);
     div()
         .h(px(40.))
-        .px(SPACE_3)
+        .px(match narrow {
+            true => SPACE_4,
+            false => SPACE_3,
+        })
         .flex()
         .items_center()
         .gap(SPACE_2)
@@ -183,6 +194,7 @@ fn section(
     page: &Page,
     board: &WorkBoard,
     state: WorkState,
+    narrow: bool,
     me: &Me,
     this: &WeakEntity<Page>,
     cx: &App,
@@ -197,36 +209,57 @@ fn section(
     };
     let more = (all.len() > shown).then(|| {
         let this = this.clone();
-        div().px(px(6.)).py(SPACE_1).flex().child(
-            button(
-                &format!("work-more-{state:?}"),
-                t!("Show {count} more", count = all.len() - shown),
-                ui::Variant::Ghost,
+        div()
+            .px(match narrow {
+                true => SPACE_2,
+                false => px(6.),
+            })
+            .py(SPACE_1)
+            .flex()
+            .child(
+                button(
+                    &format!("work-more-{state:?}"),
+                    t!("Show {count} more", count = all.len() - shown),
+                    ui::Variant::Ghost,
+                )
+                .on_click(move |_, _, cx| {
+                    let _ = this.update(cx, |page, cx| {
+                        page.unfolded.insert(state);
+                        cx.notify();
+                    });
+                }),
             )
-            .on_click(move |_, _, cx| {
-                let _ = this.update(cx, |page, cx| {
-                    page.unfolded.insert(state);
-                    cx.notify();
-                });
-            }),
-        )
     });
     Some(
         div()
-            .child(band(parts::state_words(state), state, all.len(), cx))
-            .children((all.into_iter().take(shown)).map(|item| row(item, me, this, None, cx)))
+            .child(band(
+                parts::state_words(state),
+                state,
+                all.len(),
+                narrow,
+                cx,
+            ))
+            .children(
+                (all.into_iter().take(shown)).map(|item| row(item, narrow, me, this, None, cx)),
+            )
             .children(more),
     )
 }
 
-fn band(words: &str, state: WorkState, count: usize, cx: &App) -> Div {
+fn band(words: &str, state: WorkState, count: usize, narrow: bool, cx: &App) -> Div {
     let t = Tokens::get(cx);
     div()
         .h(px(30.))
-        .px(SPACE_3)
+        .px(match narrow {
+            true => SPACE_4,
+            false => SPACE_3,
+        })
         .flex()
         .items_center()
-        .gap(SPACE_3)
+        .gap(match narrow {
+            true => SPACE_2,
+            false => SPACE_3,
+        })
         .bg(t.surface_sunken)
         .border_b_1()
         .border_color(t.line_soft)
@@ -253,10 +286,10 @@ fn band(words: &str, state: WorkState, count: usize, cx: &App) -> Div {
         )
 }
 
-/// One Work on one line: state mark, title, State, With, then when it moved or the one button
-/// a row carries.
+/// One Work row: 2-line responsive card in split-pane view, or clean 4-column table row when wide.
 fn row(
     item: &WorkItem,
+    narrow: bool,
     me: &Me,
     this: &WeakEntity<Page>,
     trailing: Option<AnyElement>,
@@ -264,15 +297,113 @@ fn row(
 ) -> AnyElement {
     let t = Tokens::get(cx);
     let (this, key) = (this.clone(), item.key.clone());
-    let (with, held_since) = item.with();
-    let state_age = match (item.snoozed_until, item.state) {
-        (Some(until), _) => Some(t!("until {time}", time = ui::time::clock(until))),
-        (None, WorkState::Done) => None,
-        (None, _) => Some(ui::time::age(held_since)),
-    };
+    let (with, _) = item.with();
+    let outside = matches!(with, With::Outside { .. });
+    let row_id = SharedString::from(format!("work-row-{}", key_id(&item.key)));
+
+    if narrow {
+        let badges = (item.production || item.lifecycle == Lifecycle::Standing).then(|| {
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(SPACE_1H)
+                .when(item.production, |it| {
+                    it.child(
+                        ui::icon(Icon::ShieldBolt, 12.)
+                            .flex_none()
+                            .text_color(t.warn),
+                    )
+                })
+                .when(item.lifecycle == Lifecycle::Standing, |it| {
+                    it.child(
+                        ui::icon(Icon::Refresh, 12.)
+                            .flex_none()
+                            .text_color(t.text_tertiary),
+                    )
+                })
+        });
+        let line1 = div()
+            .flex()
+            .items_center()
+            .gap(SPACE_2)
+            .min_w_0()
+            .child(
+                div()
+                    .w(px(16.))
+                    .flex_none()
+                    .flex()
+                    .justify_center()
+                    .child(parts::state_mark(item.state, 14., cx)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_size(theme::ui_text(theme::TEXT_SM))
+                    .text_color(t.text_primary)
+                    .child(item.title.clone()),
+            )
+            .children(badges);
+        let when_words = match item.snoozed_until {
+            Some(until) => format!("· {}", t!("until {time}", time = ui::time::clock(until))),
+            None => format!("· {}", parts::ago(item.since)),
+        };
+        let line2 = div()
+            .pl(px(24.))
+            .flex()
+            .items_center()
+            .gap(SPACE_1H)
+            .min_w_0()
+            .text_size(theme::ui_text(theme::TEXT_XS_H))
+            .child(
+                div()
+                    .flex_none()
+                    .text_color(t.text_tertiary)
+                    .child(t!("With")),
+            )
+            .child(parts::with_face(&with, 16., me, cx))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(t.text_secondary)
+                    .child(parts::with_words(&with)),
+            )
+            .when(outside, |it| it.child(parts::external_tag(cx)))
+            .child(parts::stamp(when_words, cx))
+            .when_some(trailing, |it, action| {
+                it.child(div().flex_1())
+                    .child(div().flex_none().child(action))
+            });
+        return div()
+            .id(row_id)
+            .role(Role::Button)
+            .aria_label(SharedString::from(item.title.clone()))
+            .test_support()
+            .px(SPACE_4)
+            .py(px(10.))
+            .flex()
+            .flex_col()
+            .gap(px(5.))
+            .border_b_1()
+            .border_color(t.line_soft)
+            .cursor_pointer()
+            .hover(|it| it.bg(t.surface_hover))
+            .child(line1)
+            .child(line2)
+            .clicks(move |_, window, cx| {
+                let _ = this.update(cx, |page, cx| page.show(key.clone(), window, cx));
+            })
+            .into_any_element();
+    }
+
     let title = div()
         .flex_1()
         .min_w_0()
+        .overflow_hidden()
         .flex()
         .items_center()
         .gap(SPACE_2)
@@ -285,32 +416,41 @@ fn row(
                 .child(item.title.clone()),
         )
         .when(item.production, |it| {
-            it.child(ui::icon(Icon::ShieldBolt, 12.).text_color(t.warn))
+            it.child(
+                ui::icon(Icon::ShieldBolt, 12.)
+                    .flex_none()
+                    .text_color(t.warn),
+            )
         })
         .when(item.lifecycle == Lifecycle::Standing, |it| {
-            it.child(ui::icon(Icon::Refresh, 12.).text_color(t.text_tertiary))
+            it.child(
+                ui::icon(Icon::Refresh, 12.)
+                    .flex_none()
+                    .text_color(t.text_tertiary),
+            )
         });
     let state = div()
         .w(px(STATE_W))
         .flex_none()
+        .overflow_hidden()
         .flex()
         .items_center()
-        .gap(SPACE_2)
-        .child(
-            div()
+        .child(match item.snoozed_until {
+            Some(until) => parts::stamp(t!("until {time}", time = ui::time::clock(until)), cx),
+            None => div()
+                .truncate()
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(parts::state_text_color(item.state, t))
                 .child(match item.dropped {
                     Some(_) => t!("Dropped"),
                     None => parts::state_words(item.state),
                 }),
-        )
-        .children(state_age.map(|age| parts::stamp(age, cx)));
-    let outside = matches!(with, With::Outside { .. });
+        });
     let holder = div()
         .w(px(WITH_W))
         .flex_none()
         .min_w_0()
+        .overflow_hidden()
         .flex()
         .items_center()
         .gap(SPACE_2)
@@ -333,10 +473,10 @@ fn row(
             None => parts::stamp(parts::ago(item.since), cx).into_any_element(),
         });
     div()
-        .id(SharedString::from(format!(
-            "work-row-{}",
-            key_id(&item.key)
-        )))
+        .id(row_id)
+        .role(Role::Button)
+        .aria_label(SharedString::from(item.title.clone()))
+        .test_support()
         .h(px(44.))
         .px(SPACE_3)
         .flex()
@@ -387,6 +527,7 @@ fn fold(id: &str, words: String, icon: Icon, open: bool) -> ui::Button {
 fn snoozed(
     page: &Page,
     board: &WorkBoard,
+    narrow: bool,
     me: &Me,
     this: &WeakEntity<Page>,
     cx: &App,
@@ -426,11 +567,20 @@ fn snoozed(
                 })
                 .into_any_element()
             });
-            row(item, me, this, wake, cx)
+            row(item, narrow, me, this, wake, cx)
         });
     Some(
         div()
-            .child(div().px(px(3.)).py(SPACE_1).flex().child(toggle))
+            .child(
+                div()
+                    .px(match narrow {
+                        true => px(7.),
+                        false => px(3.),
+                    })
+                    .py(SPACE_1)
+                    .flex()
+                    .child(toggle),
+            )
             .children(rows),
     )
 }
@@ -439,6 +589,7 @@ fn snoozed(
 fn dropped(
     page: &Page,
     board: &WorkBoard,
+    narrow: bool,
     me: &Me,
     this: &WeakEntity<Page>,
     cx: &App,
@@ -478,11 +629,20 @@ fn dropped(
                 })
                 .into_any_element()
             });
-            row(item, me, this, undo, cx)
+            row(item, narrow, me, this, undo, cx)
         });
     Some(
         div()
-            .child(div().px(px(3.)).py(SPACE_1).flex().child(toggle))
+            .child(
+                div()
+                    .px(match narrow {
+                        true => px(7.),
+                        false => px(3.),
+                    })
+                    .py(SPACE_1)
+                    .flex()
+                    .child(toggle),
+            )
             .children(rows),
     )
 }
