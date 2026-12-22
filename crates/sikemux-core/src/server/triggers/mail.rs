@@ -22,8 +22,8 @@ use sikemux_view::chat::{FiredRequest, RequestHeader};
 use crate::server::chat::reset::when;
 use crate::server::kept::Kept;
 use crate::server::mail::auth::{
-    resolve_account, resolve_auth, sanitize_alias, MailAccount, MailBackend, MailSpaceScope,
-    ResolvedAuth,
+    force_refresh_gmail_token, is_gmail_unauthorized, resolve_account, resolve_auth,
+    sanitize_alias, MailAccount, MailBackend, MailSpaceScope, ResolvedAuth,
 };
 use crate::server::mail::gmail::{self, HistoryError};
 use crate::server::mail::imap::{IdleEvent, ImapAuth, ImapSession};
@@ -679,7 +679,7 @@ async fn poll_gmail_once(
     account: &MailAccount,
     triggers: &[Trigger],
 ) -> Result<Duration, String> {
-    let ResolvedAuth::GmailBearer { access_token } = resolve_auth(core, account)? else {
+    let ResolvedAuth::GmailBearer { mut access_token } = resolve_auth(core, account).await? else {
         return Err("Gmail backend requires an OAuth bearer token".to_owned());
     };
     let http = core.mail().http();
@@ -689,12 +689,39 @@ async fn poll_gmail_once(
     let cursor = store.cursor(&account.id);
     let Some(start_history_id) = cursor.gmail_history_id else {
         // First run: anchor at current historyId without replaying historical inbox mail.
-        let profile = gmail::get_profile(http, &access_token).await?;
+        let profile = match gmail::get_profile(http, &access_token).await {
+            Ok(profile) => profile,
+            Err(err) if is_gmail_unauthorized(&err) => {
+                if let Some(refreshed) =
+                    force_refresh_gmail_token(core, account, &access_token).await
+                {
+                    access_token = refreshed;
+                    gmail::get_profile(http, &access_token).await?
+                } else {
+                    return Err(err);
+                }
+            }
+            Err(err) => return Err(err),
+        };
         store.set_gmail_history_id(&account.id, profile.history_id);
         return Ok(min_poll_interval(triggers));
     };
 
-    match gmail::history_list_added(http, &access_token, &start_history_id).await {
+    let history_result = match gmail::history_list_added(http, &access_token, &start_history_id)
+        .await
+    {
+        Err(HistoryError::Other(err)) if is_gmail_unauthorized(&err) => {
+            if let Some(refreshed) = force_refresh_gmail_token(core, account, &access_token).await {
+                access_token = refreshed;
+                gmail::history_list_added(http, &access_token, &start_history_id).await
+            } else {
+                Err(HistoryError::Other(err))
+            }
+        }
+        other => other,
+    };
+
+    match history_result {
         Ok(delta) => {
             if !delta.added_message_ids.is_empty() {
                 if self_addresses.is_empty() {
@@ -756,7 +783,7 @@ async fn run_imap_idle_session(
     else {
         return Err("IMAP worker invoked on non-IMAP account".to_owned());
     };
-    let imap_auth = match resolve_auth(core, account)? {
+    let imap_auth = match resolve_auth(core, account).await? {
         ResolvedAuth::ImapSmtpPassword { username, password } => {
             ImapAuth::Login { username, password }
         }

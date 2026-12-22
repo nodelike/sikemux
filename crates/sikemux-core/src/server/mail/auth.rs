@@ -10,8 +10,10 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use sikemux_calls::vault::VaultEntryDetail;
 use sikemux_process::sync::Locked;
+use sikemux_view::plugins::RemoteSpaceScope;
 
 use crate::server::parts::Parts;
+use crate::server::plugins::Provided;
 use crate::server::Core;
 
 const ACCOUNTS_FILE: &str = "mail-accounts.json";
@@ -151,12 +153,29 @@ struct RemoteMcpServer {
     id: String,
     slug: String,
     #[serde(default)]
+    preset: Option<String>,
+    #[serde(default)]
     name: String,
+    #[serde(default)]
+    account_slug: Option<String>,
+    #[serde(default)]
+    account_label: Option<String>,
+    #[serde(default)]
+    space_scope: RemoteSpaceScope,
     #[serde(default)]
     connected: bool,
 }
 
-pub(crate) fn load_accounts(data_dir: Option<&Path>) -> Vec<MailAccount> {
+fn map_space_scope(scope: &RemoteSpaceScope) -> MailSpaceScope {
+    match scope {
+        RemoteSpaceScope::Home => MailSpaceScope::Home,
+        RemoteSpaceScope::Org { org_id } => MailSpaceScope::Org {
+            org_id: org_id.clone(),
+        },
+    }
+}
+
+pub(crate) fn load_accounts(core: &Core, data_dir: Option<&Path>) -> Vec<MailAccount> {
     let mut accounts = load_configured_accounts(data_dir);
     let mut seen_ids: HashSet<String> = accounts.iter().map(|a| a.id.clone()).collect();
     let mut seen_servers: HashSet<String> = accounts
@@ -173,26 +192,53 @@ pub(crate) fn load_accounts(data_dir: Option<&Path>) -> Vec<MailAccount> {
         })
         .collect();
 
-    if let Some(dir) = data_dir {
-        for discovered in discover_remote_mcp_gmail_accounts(dir) {
-            let server_id = match &discovered.backend {
-                MailBackend::Gmail {
-                    remote_mcp_server_id,
-                    ..
-                } => remote_mcp_server_id.clone(),
-                _ => None,
-            };
-            if seen_ids.contains(&discovered.id)
-                || server_id.as_ref().is_some_and(|s| seen_servers.contains(s))
-            {
-                continue;
-            }
-            seen_ids.insert(discovered.id.clone());
-            if let Some(sid) = server_id {
-                seen_servers.insert(sid);
-            }
-            accounts.push(discovered);
+    // Prefer live connected multi-account Gmail instances from RemoteMcpManager (PR 1).
+    let mut discovered_remote = Vec::new();
+    if let Some(Provided(plugins)) = core.config().plugins {
+        for connected in plugins.remote_mail_accounts(None) {
+            let alias = sanitize_alias(
+                if !connected.label.is_empty() && !connected.label.contains('@') {
+                    &connected.label
+                } else {
+                    &connected.slug
+                },
+            );
+            discovered_remote.push(MailAccount {
+                id: format!("gmail:{}", connected.plugin_id),
+                alias,
+                backend: MailBackend::Gmail {
+                    remote_mcp_server_id: Some(connected.plugin_id),
+                    vault_entry_id: None,
+                },
+                space_scope: map_space_scope(&connected.space_scope),
+                self_addresses: Vec::new(),
+            });
         }
+    }
+    if discovered_remote.is_empty() {
+        if let Some(dir) = data_dir {
+            discovered_remote = discover_remote_mcp_gmail_accounts(dir);
+        }
+    }
+
+    for discovered in discovered_remote {
+        let server_id = match &discovered.backend {
+            MailBackend::Gmail {
+                remote_mcp_server_id,
+                ..
+            } => remote_mcp_server_id.clone(),
+            _ => None,
+        };
+        if seen_ids.contains(&discovered.id)
+            || server_id.as_ref().is_some_and(|s| seen_servers.contains(s))
+        {
+            continue;
+        }
+        seen_ids.insert(discovered.id.clone());
+        if let Some(sid) = server_id {
+            seen_servers.insert(sid);
+        }
+        accounts.push(discovered);
     }
     accounts
 }
@@ -229,18 +275,35 @@ fn discover_remote_mcp_gmail_accounts(data_dir: &Path) -> Vec<MailAccount> {
         }
         let slug = server.slug.to_ascii_lowercase();
         let name = server.name.to_ascii_lowercase();
-        let is_gmail = slug == "gmail"
+        let preset_is_gmail = server.preset.as_deref().is_some_and(|p| {
+            p.eq_ignore_ascii_case("gmail") || p.eq_ignore_ascii_case("mcp.gmail")
+        });
+        let id_is_gmail = server.id == "mcp.gmail" || server.id.starts_with("mcp.gmail:");
+        let is_gmail = preset_is_gmail
+            || id_is_gmail
+            || slug == "gmail"
             || slug.starts_with("gmail_")
             || slug.starts_with("gmail-")
             || name.contains("gmail");
         if !is_gmail {
             continue;
         }
-        let alias = sanitize_alias(if !server.name.is_empty() && !server.name.contains('@') {
-            &server.name
-        } else {
-            &server.slug
-        });
+        let raw_label = server
+            .account_label
+            .as_deref()
+            .filter(|s| !s.trim().is_empty() && !s.contains('@'))
+            .or_else(|| {
+                server
+                    .account_slug
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty() && !s.contains('@'))
+            })
+            .or_else(|| {
+                (!server.name.is_empty() && !server.name.contains('@'))
+                    .then_some(server.name.as_str())
+            })
+            .unwrap_or(&server.slug);
+        let alias = sanitize_alias(raw_label);
         out.push(MailAccount {
             id: format!("gmail:{}", server.id),
             alias,
@@ -248,7 +311,7 @@ fn discover_remote_mcp_gmail_accounts(data_dir: &Path) -> Vec<MailAccount> {
                 remote_mcp_server_id: Some(server.id.clone()),
                 vault_entry_id: None,
             },
-            space_scope: MailSpaceScope::Home,
+            space_scope: map_space_scope(&server.space_scope),
             self_addresses: Vec::new(),
         });
     }
@@ -311,7 +374,10 @@ pub(crate) fn resolve_account(core: &Core, selector: Option<&str>) -> Result<Mai
     ))
 }
 
-pub(crate) fn resolve_auth(core: &Core, account: &MailAccount) -> Result<ResolvedAuth, String> {
+pub(crate) async fn resolve_auth(
+    core: &Core,
+    account: &MailAccount,
+) -> Result<ResolvedAuth, String> {
     match &account.backend {
         MailBackend::Gmail {
             remote_mcp_server_id,
@@ -324,6 +390,25 @@ pub(crate) fn resolve_auth(core: &Core, account: &MailAccount) -> Result<Resolve
                 return Ok(ResolvedAuth::GmailBearer {
                     access_token: token,
                 });
+            }
+            if let (Some(server_id), Some(Provided(plugins))) =
+                (remote_mcp_server_id.as_deref(), core.config().plugins)
+            {
+                match plugins.remote_fresh_access_token(server_id).await {
+                    Ok(token) if !token.trim().is_empty() => {
+                        return Ok(ResolvedAuth::GmailBearer {
+                            access_token: token,
+                        });
+                    }
+                    Ok(_) => {}
+                    Err(err) if vault_entry_id.is_none() => {
+                        return Err(format!(
+                            "Could not obtain OAuth access token for Gmail account `{}`: {}",
+                            account.alias, err.message
+                        ));
+                    }
+                    Err(_) => {}
+                }
             }
             if let Some(entry_id) = vault_entry_id.as_deref() {
                 let entry = read_vault_entry(core, entry_id)?;
@@ -362,15 +447,29 @@ pub(crate) fn resolve_auth(core: &Core, account: &MailAccount) -> Result<Resolve
                     )
                 })?;
             if *use_xoauth2 {
-                if let Some(token) = core
+                let provider_token = core
                     .mail()
-                    .resolve_provider_token(&account.id, remote_mcp_server_id.as_deref())
-                    .or_else(|| {
-                        entry.as_ref().and_then(|e| {
-                            field_value(e, &["access_token", "oauth_token", "bearer_token"])
-                        })
+                    .resolve_provider_token(&account.id, remote_mcp_server_id.as_deref());
+                let remote_token = if provider_token.is_none() {
+                    if let (Some(server_id), Some(Provided(plugins))) =
+                        (remote_mcp_server_id.as_deref(), core.config().plugins)
+                    {
+                        plugins
+                            .remote_fresh_access_token(server_id)
+                            .await
+                            .ok()
+                            .filter(|t| !t.trim().is_empty())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(token) = provider_token.or(remote_token).or_else(|| {
+                    entry.as_ref().and_then(|e| {
+                        field_value(e, &["access_token", "oauth_token", "bearer_token"])
                     })
-                {
+                }) {
                     return Ok(ResolvedAuth::ImapSmtpXOAuth2 {
                         username,
                         access_token: token,
@@ -395,14 +494,116 @@ pub(crate) fn resolve_auth(core: &Core, account: &MailAccount) -> Result<Resolve
     }
 }
 
+/// Forces a coalesced OAuth refresh via `RemoteMcpManager` after an upstream Gmail HTTP 401.
+pub(crate) async fn force_refresh_gmail_token(
+    core: &Core,
+    account: &MailAccount,
+    failed_token: &str,
+) -> Option<String> {
+    let server_id = match &account.backend {
+        MailBackend::Gmail {
+            remote_mcp_server_id,
+            ..
+        }
+        | MailBackend::ImapSmtp {
+            remote_mcp_server_id,
+            ..
+        } => remote_mcp_server_id.as_deref()?,
+    };
+    let Provided(plugins) = core.config().plugins?;
+    plugins
+        .remote_force_refresh_access_token(server_id, Some(failed_token))
+        .await
+        .ok()
+        .filter(|t| !t.trim().is_empty())
+}
+
+pub(crate) fn is_gmail_unauthorized(err: &str) -> bool {
+    err.contains("returned HTTP 401")
+}
+
 pub(crate) fn account_summary(core: &Core, account: &MailAccount) -> MailAccountSummary {
-    let (backend, supports_idle, supports_send) = match &account.backend {
-        MailBackend::Gmail { .. } => ("gmail".to_owned(), false, true),
-        MailBackend::ImapSmtp { smtp_host, .. } => {
-            ("imap_smtp".to_owned(), true, smtp_host.is_some())
+    let (backend, supports_idle, supports_send, connected) = match &account.backend {
+        MailBackend::Gmail {
+            remote_mcp_server_id,
+            vault_entry_id,
+        } => {
+            let has_override = core
+                .mail()
+                .resolve_provider_token(&account.id, remote_mcp_server_id.as_deref())
+                .is_some();
+            let has_remote = remote_mcp_server_id.as_deref().is_some_and(|sid| {
+                core.config().plugins.is_some_and(|Provided(plugins)| {
+                    plugins
+                        .remote_mail_accounts(None)
+                        .iter()
+                        .any(|a| a.plugin_id == sid)
+                })
+            });
+            let has_vault = vault_entry_id
+                .as_deref()
+                .and_then(|id| read_vault_entry(core, id).ok())
+                .and_then(|e| {
+                    field_value(
+                        &e,
+                        &["access_token", "oauth_token", "bearer_token", "token"],
+                    )
+                })
+                .is_some();
+            (
+                "gmail".to_owned(),
+                false,
+                true,
+                has_override || has_remote || has_vault,
+            )
+        }
+        MailBackend::ImapSmtp {
+            smtp_host,
+            vault_entry_id,
+            use_xoauth2,
+            remote_mcp_server_id,
+            ..
+        } => {
+            let entry = vault_entry_id
+                .as_deref()
+                .and_then(|id| read_vault_entry(core, id).ok());
+            let has_user = entry
+                .as_ref()
+                .and_then(|e| field_value(e, &["username", "email", "user", "login"]))
+                .is_some()
+                || !account.self_addresses.is_empty();
+            let has_secret = if *use_xoauth2 {
+                core.mail()
+                    .resolve_provider_token(&account.id, remote_mcp_server_id.as_deref())
+                    .is_some()
+                    || remote_mcp_server_id.as_deref().is_some_and(|sid| {
+                        core.config().plugins.is_some_and(|Provided(plugins)| {
+                            plugins
+                                .remote_mail_accounts(None)
+                                .iter()
+                                .any(|a| a.plugin_id == sid)
+                        })
+                    })
+                    || entry
+                        .as_ref()
+                        .and_then(|e| {
+                            field_value(e, &["access_token", "oauth_token", "bearer_token"])
+                        })
+                        .is_some()
+            } else {
+                entry
+                    .as_ref()
+                    .and_then(|e| field_value(e, &["app_password", "password", "secret", "pass"]))
+                    .is_some()
+            };
+            (
+                "imap_smtp".to_owned(),
+                true,
+                smtp_host.is_some(),
+                has_user && has_secret,
+            )
         }
     };
-    let connected = resolve_auth(core, account).is_ok();
     MailAccountSummary {
         id: account.id.clone(),
         alias: sanitize_alias(&account.alias),

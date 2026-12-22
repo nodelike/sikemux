@@ -118,6 +118,7 @@ impl PluginHost {
             "agents",
             "board",
             "memory",
+            "mail",
             "mod",
             "page",
             "vault",
@@ -250,6 +251,46 @@ impl PluginHost {
         signer: Arc<dyn sikemux_core::server::plugins::HostApiSigner>,
     ) {
         self.remote_mcp.set_host_api_signer(signer);
+    }
+
+    pub fn remote_mail_accounts(
+        &self,
+        space_scope: Option<&sikemux_view::plugins::RemoteSpaceScope>,
+    ) -> Vec<sikemux_core::server::plugins::ConnectedMailAccount> {
+        self.remote_mcp
+            .connected_mail_accounts(space_scope)
+            .into_iter()
+            .map(|account| {
+                let label = account
+                    .account_label
+                    .filter(|s| !s.trim().is_empty())
+                    .or(account.account_slug)
+                    .unwrap_or_else(|| account.name.clone());
+                sikemux_core::server::plugins::ConnectedMailAccount {
+                    plugin_id: account.id,
+                    slug: account.slug,
+                    label,
+                    space_scope: account.space_scope,
+                }
+            })
+            .collect()
+    }
+
+    pub async fn remote_fresh_access_token(
+        &self,
+        plugin_id: &str,
+    ) -> Result<String, PluginFailure> {
+        self.remote_mcp.fresh_access_token(plugin_id).await
+    }
+
+    pub async fn remote_force_refresh_access_token(
+        &self,
+        plugin_id: &str,
+        failed_token: Option<&str>,
+    ) -> Result<String, PluginFailure> {
+        self.remote_mcp
+            .force_refresh_access_token(plugin_id, failed_token)
+            .await
     }
 
     pub fn remote_agent_tools(&self) -> Vec<Value> {

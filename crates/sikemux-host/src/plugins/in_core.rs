@@ -130,6 +130,27 @@ impl Plugins for PluginHost {
     fn set_host_api_signer(&self, signer: Arc<dyn HostApiSigner>) {
         PluginHost::set_host_api_signer(self, signer);
     }
+
+    fn remote_mail_accounts(
+        &self,
+        space_scope: Option<&sikemux_view::plugins::RemoteSpaceScope>,
+    ) -> Vec<sikemux_core::server::plugins::ConnectedMailAccount> {
+        PluginHost::remote_mail_accounts(self, space_scope)
+    }
+
+    fn remote_fresh_access_token<'a>(&'a self, plugin_id: &'a str) -> Answer<'a, String> {
+        Box::pin(async move { PluginHost::remote_fresh_access_token(self, plugin_id).await })
+    }
+
+    fn remote_force_refresh_access_token<'a>(
+        &'a self,
+        plugin_id: &'a str,
+        failed_token: Option<&'a str>,
+    ) -> Answer<'a, String> {
+        Box::pin(async move {
+            PluginHost::remote_force_refresh_access_token(self, plugin_id, failed_token).await
+        })
+    }
 }
 
 fn describe(tools: Vec<(&str, &AgentTool)>, families: &HashMap<&str, &ToolFamily>) -> Vec<Value> {

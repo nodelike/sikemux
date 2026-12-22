@@ -43,6 +43,15 @@ pub struct Gated {
     pub bypass_in_yolo: bool,
 }
 
+/// Summary of a connected Remote MCP mail account (opaque, non-PII).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConnectedMailAccount {
+    pub plugin_id: String,
+    pub slug: String,
+    pub label: String,
+    pub space_scope: sikemux_view::plugins::RemoteSpaceScope,
+}
+
 /// Signs requests to the Sikemux accounts API as the signed-in host.
 pub trait HostApiSigner: Send + Sync {
     /// Base origin of the accounts API this host is signed in to, if any.
@@ -122,6 +131,37 @@ pub trait Plugins: Send + Sync {
     }
     /// Provides the signed-in host signer for authenticated calls to the Sikemux API.
     fn set_host_api_signer(&self, _signer: Arc<dyn HostApiSigner>) {}
+    /// Connected Remote MCP mail accounts (`mcp.gmail` and `mcp.gmail:*`) with Space scope.
+    fn remote_mail_accounts(
+        &self,
+        _space_scope: Option<&sikemux_view::plugins::RemoteSpaceScope>,
+    ) -> Vec<ConnectedMailAccount> {
+        Vec::new()
+    }
+    /// Returns a fresh OAuth/Bearer access token for a connected Remote MCP account.
+    fn remote_fresh_access_token<'a>(&'a self, _plugin_id: &'a str) -> Answer<'a, String> {
+        Box::pin(async {
+            Err(PluginFailure::new(
+                "remote_mcp",
+                FailureCategory::Unconfigured,
+                "Remote MCP token provider is not available",
+            ))
+        })
+    }
+    /// Forces a coalesced OAuth refresh for a connected Remote MCP account after an upstream 401.
+    fn remote_force_refresh_access_token<'a>(
+        &'a self,
+        _plugin_id: &'a str,
+        _failed_token: Option<&'a str>,
+    ) -> Answer<'a, String> {
+        Box::pin(async {
+            Err(PluginFailure::new(
+                "remote_mcp",
+                FailureCategory::Unconfigured,
+                "Remote MCP token provider is not available",
+            ))
+        })
+    }
 }
 
 /// The plugins the binary that runs the core provides. They live as long as
