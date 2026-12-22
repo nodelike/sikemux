@@ -53,4 +53,28 @@
       { "tool": "mcp__sikemux-tools__ask", "call": "agent.ask", "input": { "title": "Spring sale launch day", "question": "The banner and emails are ready. Which day should the sale start?", "kind": "taste", "choices": [{ "label": "Monday" }, { "label": "Friday" }] }, "ms": 400 }
     ]
   }
+  ,
+  {
+    "when": "every hour",
+    "steps": [
+      { "tool": "mcp__sikemux-tools__task", "call": "task.add", "input": { "title": "Failed order watch", "lifecycle": "standing", "claim": true }, "ms": 300 },
+      { "tool": "mcp__sikemux-tools__trigger_add", "call": "trigger.add", "input": { "title": "Failed orders sweep", "prompt": "Sweep failed orders", "every": 3600, "work": 21 }, "ms": 400 },
+      { "tool": "mcp__sikemux-tools__memory_add", "call": "memory.add", "input": { "kind": "rule", "goal": true, "text": "Retry a failed order once on its own; anything over $200 goes to a person" }, "ms": 300 },
+      { "say": "Watching. I sweep failed orders every hour.", "perSecond": 40 }
+    ]
+  },
+  {
+    "when": "sweep failed orders",
+    "steps": [
+      { "say": "Two failed orders, both retried and paid.", "perSecond": 40 }
+    ]
+  },
+  {
+    "when": "store reviews",
+    "steps": [
+      { "tool": "mcp__sikemux-tools__task", "call": "task.add", "input": { "title": "Weekly review digest", "lifecycle": "standing", "claim": true }, "ms": 300 },
+      { "tool": "mcp__sikemux-tools__trigger_add", "call": "trigger.add", "input": { "title": "Monday digest", "prompt": "Gather the week's reviews", "every": 604800, "work": 23 }, "ms": 400 },
+      { "say": "Set. I gather new reviews every Monday.", "perSecond": 40 }
+    ]
+  }
 ]

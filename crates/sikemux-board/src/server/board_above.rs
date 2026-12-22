@@ -84,6 +84,8 @@ pub struct BoardAbove {
     pub triggers_on_board: fn(&Core, &str) -> Vec<ChatTrigger>,
     /// Count of active triggers bound to `(project, work_id)` and their soonest next fire timestamp.
     pub work_trigger_summary: fn(&Core, &str, u64) -> (u32, Option<u64>),
+    /// The triggers bound to `(project, work_id)`, soonest first.
+    pub work_triggers: fn(&Core, &str, u64) -> Vec<ChatTrigger>,
     /// Auto-pauses (without deleting) all triggers bound to `(project, work_id)` and returns how many paused.
     pub work_pause_triggers: fn(&Core, &str, u64) -> u32,
     /// Count of pending suggested playbook rules for `(project, work_id)`.

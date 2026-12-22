@@ -18,8 +18,12 @@ use gpui_kit::{
 };
 use sikemux_calls::board::BoardUpdateParams;
 use sikemux_calls::call;
-use sikemux_calls::work::WorkCheckExternalParams;
+use sikemux_calls::work::{
+    WorkCheckExternalParams, WorkPromoteRunParams, WorkRunNowParams, WorkRunsParams,
+    WorkSetLifecycleParams, WorkSetPausedParams,
+};
 use sikemux_view::calls::AnswerCallParams;
+use sikemux_view::work::{WorkLifecycle, WorkRun};
 
 use crate::calls::reply;
 use crate::workbench::Workbench;
@@ -31,6 +35,8 @@ const ROWS: usize = 8;
 const EVENTS: usize = 5;
 /// Files and links shown before View all.
 const FILES: usize = 4;
+/// Recent runs a standing Work's ledger reads.
+const RUNS: usize = 6;
 /// Pane widths below this use the compact 2-line split-pane layout.
 pub(super) const NARROW: f32 = 640.;
 
@@ -39,8 +45,8 @@ pub struct Page {
     agent: String,
     /// The Work whose memo is open.
     open: Option<String>,
-    /// The one state the list is narrowed to.
-    filter: Option<WorkState>,
+    /// What the list is narrowed to.
+    filter: Option<list::Filter>,
     /// States showing every row.
     unfolded: HashSet<WorkState>,
     proof_open: HashSet<String>,
@@ -52,8 +58,12 @@ pub struct Page {
     activity_handoffs: bool,
     activity_all: bool,
     files_all: bool,
-    /// Lifecycles switched here that the core does not carry yet.
-    lifecycles: HashMap<String, Lifecycle>,
+    /// The memo's Triggers and Playbook strips, unfolded.
+    triggers_open: bool,
+    rules_open: bool,
+    /// Each standing Work's recent runs, with the last run they were read after.
+    runs: HashMap<String, (Option<u64>, Vec<WorkRun>)>,
+    reading_runs: HashSet<String>,
     /// Where Activity sits among the memo's blocks, for the hand-off count to jump to.
     activity_at: usize,
     /// Last measured pane width in logical pixels, for responsive narrow/wide layout.
@@ -85,7 +95,10 @@ impl Page {
             activity_handoffs: false,
             activity_all: false,
             files_all: false,
-            lifecycles: HashMap::new(),
+            triggers_open: false,
+            rules_open: false,
+            runs: HashMap::new(),
+            reading_runs: HashSet::new(),
             activity_at: 0,
             pane_width: Rc::new(Cell::new(0.)),
             list_scroll: ScrollHandle::new(),
@@ -96,30 +109,161 @@ impl Page {
     }
 
     fn board(&self, cx: &App) -> WorkBoard {
-        let mut board = (self.bench.upgrade()).map_or_else(WorkBoard::default, |bench| {
+        (self.bench.upgrade()).map_or_else(WorkBoard::default, |bench| {
             board_of(bench.read(cx), &self.agent, cx)
-        });
-        for item in board.items_mut() {
-            if let Some(lifecycle) = self.lifecycles.get(&item.key) {
-                item.lifecycle = *lifecycle;
-            }
-        }
-        board
+        })
     }
 
-    /// Switches a Work between finite and standing. Held on this Mac until the core's
-    /// `workSetLifecycle` call carries it to everyone.
-    fn set_lifecycle(&mut self, key: &str, lifecycle: Lifecycle, cx: &mut Context<Self>) {
-        self.lifecycles.insert(key.to_owned(), lifecycle);
-        let toast = match lifecycle {
-            Lifecycle::Standing => t!("Made standing"),
-            Lifecycle::Finite => t!("Made finite"),
-        };
+    /// Sends one of the standing Work calls for task `work_id`, then rereads the board and says
+    /// `done` (or `failed` with the core's reason).
+    fn send<T: 'static, F>(
+        &self,
+        ask: impl FnOnce(crate::core::Target, String) -> F,
+        failed: &'static str,
+        done: String,
+        cx: &mut App,
+    ) where
+        F: std::future::Future<Output = Result<T, String>> + 'static,
+    {
+        let agent = self.agent.clone();
         self.with_bench(cx, |bench, cx| {
-            bench.notify(crate::toast::success(toast), cx);
-            bench.parts.redraw_stage(cx);
+            let Some(project) = crate::calls::project_of(bench, &agent) else {
+                return;
+            };
+            let asked = ask(bench.target(), project);
+            bench.report(
+                asked,
+                failed,
+                move |bench, _, cx| {
+                    crate::task_list::reread(bench);
+                    bench.notify(crate::toast::success(done), cx);
+                    bench.parts.redraw_stage(cx);
+                },
+                cx,
+            );
         });
+    }
+
+    /// Switches a Work between finite and standing, for everyone.
+    fn set_lifecycle(&mut self, work_id: u64, lifecycle: Lifecycle, cx: &mut Context<Self>) {
+        let (lifecycle, done) = match lifecycle {
+            Lifecycle::Standing => (WorkLifecycle::Standing, t!("Made standing")),
+            Lifecycle::Finite => (WorkLifecycle::Finite, t!("Made finite")),
+        };
+        self.send(
+            |at, project| {
+                at.request_typed::<call::WorkSetLifecycle>(WorkSetLifecycleParams {
+                    project,
+                    work_id,
+                    lifecycle,
+                    reason: None,
+                })
+            },
+            t!("The lifecycle did not change"),
+            done.to_owned(),
+            cx,
+        );
+    }
+
+    /// Holds or releases a standing Work's triggers.
+    fn set_paused(&mut self, work_id: u64, paused: bool, cx: &mut Context<Self>) {
+        let done = match paused {
+            true => t!("Paused. Nothing runs until you resume."),
+            false => t!("Watching again"),
+        };
+        self.send(
+            |at, project| {
+                at.request_typed::<call::WorkSetPaused>(WorkSetPausedParams {
+                    project,
+                    work_id,
+                    paused,
+                    reason: None,
+                })
+            },
+            t!("It did not change"),
+            done.to_owned(),
+            cx,
+        );
+    }
+
+    /// Runs a standing Work once now, outside its triggers.
+    fn run_now(&mut self, work_id: u64, cx: &mut Context<Self>) {
+        self.send(
+            |at, project| {
+                at.request_typed::<call::WorkRunNow>(WorkRunNowParams {
+                    project,
+                    work_id,
+                    prompt: None,
+                })
+            },
+            t!("It did not run"),
+            t!("Running now").to_owned(),
+            cx,
+        );
+    }
+
+    /// Turns one run into its own finite Work, a child of this one.
+    fn promote_run(&mut self, work_id: u64, run_id: String, key: String, cx: &mut Context<Self>) {
+        self.runs.remove(&key);
+        self.send(
+            |at, project| {
+                at.request_typed::<call::WorkPromoteRun>(WorkPromoteRunParams {
+                    project,
+                    work_id,
+                    run_id,
+                    title: None,
+                    details: None,
+                })
+            },
+            t!("It was not promoted"),
+            t!("Promoted to its own work").to_owned(),
+            cx,
+        );
         cx.notify();
+    }
+
+    /// The runs read for `item`, reading them again once a newer run has finished.
+    fn runs_of(&mut self, item: &WorkItem, cx: &mut Context<Self>) -> Vec<WorkRun> {
+        let (Some(work_id), Lifecycle::Standing) = (item.task, item.lifecycle) else {
+            return Vec::new();
+        };
+        let last = item
+            .standing
+            .as_ref()
+            .and_then(|standing| standing.last_run_at);
+        let held = self.runs.get(&item.key);
+        if held.is_none_or(|(read_after, _)| *read_after != last)
+            && self.reading_runs.insert(item.key.clone())
+        {
+            let (key, this, agent) = (
+                item.key.clone(),
+                cx.entity().downgrade(),
+                self.agent.clone(),
+            );
+            self.with_bench(cx, |bench, cx| {
+                let Some(project) = crate::calls::project_of(bench, &agent) else {
+                    return;
+                };
+                let asked = (bench.target()).request_typed::<call::WorkRuns>(WorkRunsParams {
+                    project,
+                    work_id,
+                    limit: Some(RUNS),
+                    before: None,
+                    filter: None,
+                });
+                cx.spawn(async move |_, cx| {
+                    let answer = asked.await;
+                    let _ = this.update(cx, |page, cx| {
+                        page.reading_runs.remove(&key);
+                        let runs = answer.map(|answer| answer.runs).unwrap_or_default();
+                        page.runs.insert(key, (last, runs));
+                        cx.notify();
+                    });
+                })
+                .detach();
+            });
+        }
+        (self.runs.get(&item.key)).map_or_else(Vec::new, |(_, runs)| runs.clone())
     }
 
     pub(super) fn is_narrow(&self) -> bool {
@@ -136,6 +280,8 @@ impl Page {
         self.activity_handoffs = false;
         self.activity_all = false;
         self.files_all = false;
+        self.triggers_open = false;
+        self.rules_open = false;
         self.memo_scroll
             .set_offset(gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(0.)));
         self.focus.focus(window, cx);
@@ -437,7 +583,8 @@ pub(crate) fn band(
         .into_any_element()
 }
 
-/// The open memo's overflow menu at the band's right edge: switching the Work finite or standing.
+/// The open memo's overflow menu at the band's right edge: running, pausing, and switching the
+/// Work finite or standing. Only a task's Work carries one.
 pub(crate) fn more(
     page: &Entity<Page>,
     bench: &Workbench,
@@ -445,31 +592,53 @@ pub(crate) fn more(
 ) -> Option<gpui_kit::AnyElement> {
     use crate::icons::Icon;
     use gpui_kit::{IntoElement, ParentElement, SharedString};
-    let (key, lifecycle) = {
+    let (work_id, lifecycle, state) = {
         let page = page.read(cx);
         let key = page.open.clone()?;
         let board = board_of(bench, &page.agent, cx);
         let item = board.find(&key)?;
-        let lifecycle = page.lifecycles.get(&key).copied().unwrap_or(item.lifecycle);
-        (key, lifecycle)
+        (item.task?, item.lifecycle, item.state)
     };
-    let (lifecycle, words, icon) = match lifecycle {
-        Lifecycle::Finite => (Lifecycle::Standing, t!("Make standing"), Icon::Refresh),
-        Lifecycle::Standing => (Lifecycle::Finite, t!("Make finite"), Icon::CheckCircle),
-    };
+    let standing = lifecycle == Lifecycle::Standing;
     let trigger = crate::ui::IconButton::new("work-more-button", Icon::More, t!("More")).compact();
     let page = page.downgrade();
     let menu = crate::ui::menu_button(
         SharedString::from("work-more-menu"),
         gpui_kit::Anchor::TopRight,
         trigger,
-        move |popup, _, cx| {
-            let (page, key) = (page.clone(), key.clone());
-            popup.item(crate::ui::MenuRow::new(words).icon(icon).item(cx).on_click(
-                move |_, _, cx| {
-                    let _ = page.update(cx, |page, cx| page.set_lifecycle(&key, lifecycle, cx));
-                },
-            ))
+        move |mut popup, _, cx| {
+            type Act = fn(&mut Page, u64, &mut Context<Page>);
+            let mut rows: Vec<(&'static str, Icon, Act)> = Vec::new();
+            if standing && state != WorkState::Paused {
+                rows.push((t!("Run now"), Icon::Run, |page, id, cx| {
+                    page.run_now(id, cx)
+                }));
+                rows.push((t!("Pause watching"), Icon::Pause, |page, id, cx| {
+                    page.set_paused(id, true, cx)
+                }));
+            }
+            if standing && state == WorkState::Paused {
+                rows.push((t!("Resume watching"), Icon::Resume, |page, id, cx| {
+                    page.set_paused(id, false, cx)
+                }));
+            }
+            rows.push(match standing {
+                false => (t!("Make standing"), Icon::Refresh, |page, id, cx| {
+                    page.set_lifecycle(id, Lifecycle::Standing, cx)
+                }),
+                true => (t!("Make finite"), Icon::CheckCircle, |page, id, cx| {
+                    page.set_lifecycle(id, Lifecycle::Finite, cx)
+                }),
+            });
+            for (words, icon, act) in rows {
+                let page = page.clone();
+                popup = popup.item(crate::ui::MenuRow::new(words).icon(icon).item(cx).on_click(
+                    move |_, _, cx| {
+                        let _ = page.update(cx, |page, cx| act(page, work_id, cx));
+                    },
+                ));
+            }
+            popup
         },
     );
     Some(

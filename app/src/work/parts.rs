@@ -7,6 +7,9 @@ use gpui_kit::{
     div, px, AnyElement, App, Div, FontWeight, Hsla, Image, IntoElement, ParentElement, Styled,
 };
 
+use sikemux_view::chat::TriggerWhen;
+use sikemux_view::work::RunOutcome;
+
 use super::model::{Holder, Lifecycle, With, WorkItem, WorkState};
 use crate::icons::Icon;
 use crate::theme::{self, Tokens, SPACE_1, SPACE_1H, SPACE_2};
@@ -22,6 +25,8 @@ pub(super) fn state_words(state: WorkState) -> &'static str {
         WorkState::Running => t!("Running"),
         WorkState::WithOthers => t!("Waiting"),
         WorkState::BlockedExternal => t!("Blocked"),
+        WorkState::Watching => t!("Watching"),
+        WorkState::Paused => t!("Paused"),
         WorkState::Done => t!("Done"),
     }
 }
@@ -32,6 +37,8 @@ pub(super) fn state_color(state: WorkState, t: &Tokens) -> Hsla {
         WorkState::Running => t.accent,
         WorkState::WithOthers => t.text_secondary,
         WorkState::BlockedExternal => t.danger,
+        WorkState::Watching => t.text_secondary,
+        WorkState::Paused => t.text_tertiary,
         WorkState::Done => t.live,
     }
 }
@@ -40,6 +47,8 @@ pub(super) fn state_color(state: WorkState, t: &Tokens) -> Hsla {
 pub(super) fn state_text_color(state: WorkState, t: &Tokens) -> Hsla {
     match state {
         WorkState::NeedsYou | WorkState::BlockedExternal => state_color(state, t),
+        WorkState::Watching => t.text_secondary,
+        WorkState::Paused => t.text_tertiary,
         _ => t.text_primary,
     }
 }
@@ -65,6 +74,8 @@ pub(super) fn state_mark(state: WorkState, size: f32, cx: &App) -> AnyElement {
         WorkState::Running => Icon::CircleMoving,
         WorkState::WithOthers => Icon::HandOff,
         WorkState::BlockedExternal => Icon::CircleSlash,
+        WorkState::Watching => Icon::Eye,
+        WorkState::Paused => Icon::Pause,
         WorkState::Done => Icon::CheckCircle,
     };
     ui::icon(glyph, size).text_color(color).into_any_element()
@@ -289,4 +300,56 @@ pub(super) fn standing_tag(item: &WorkItem, cx: &App) -> Option<Div> {
             .child(ui::icon(Icon::Refresh, 11.).text_color(t.text_tertiary))
             .child(t!("Standing"))
     })
+}
+
+/// What wakes a trigger, said short; a mail account or webhook address never shows.
+pub(super) fn trigger_words(when: &TriggerWhen) -> String {
+    match when {
+        TriggerWhen::Once { at } => t!("Once at {time}", time = ui::time::clock(*at)),
+        TriggerWhen::Every { seconds } => match *seconds {
+            604_800 => t!("Every week").to_owned(),
+            86_400 => t!("Every day").to_owned(),
+            3600 => t!("Every hour").to_owned(),
+            s if s % 86_400 == 0 => t!("Every {count} days", count = s / 86_400),
+            s if s % 3600 == 0 => t!("Every {count} hours", count = s / 3600),
+            s => t!("Every {count} min", count = (s / 60).max(1)),
+        },
+        TriggerWhen::Daily { minute, weekdays } => {
+            let at = format!("{:02}:{:02}", minute / 60, minute % 60);
+            let mut days = weekdays.clone();
+            days.sort_unstable();
+            days.dedup();
+            match days.as_slice() {
+                [1, 2, 3, 4, 5] => t!("Weekdays at {at}", at = at),
+                _ => t!("Daily at {at}", at = at),
+            }
+        }
+        TriggerWhen::Webhook { .. } => t!("Webhook").to_owned(),
+        TriggerWhen::Ci { on } => t!("CI on {branch}", branch = on),
+        TriggerWhen::Mod { on } => t!("When {collection} changes", collection = on),
+        TriggerWhen::Mail { summary, .. } => t!("Mail: {summary}", summary = summary),
+    }
+}
+
+pub(super) fn trigger_icon(when: &TriggerWhen) -> Icon {
+    match when {
+        TriggerWhen::Once { .. } | TriggerWhen::Every { .. } | TriggerWhen::Daily { .. } => {
+            Icon::Timer
+        }
+        TriggerWhen::Webhook { .. } | TriggerWhen::Mod { .. } => Icon::Bolt,
+        TriggerWhen::Ci { .. } => Icon::Github,
+        TriggerWhen::Mail { .. } => Icon::Inbox,
+    }
+}
+
+/// A run's outcome as its ledger row says it, and the colour only escalations and failures wear.
+pub(super) fn outcome_words(outcome: RunOutcome, t: &Tokens) -> (&'static str, Hsla) {
+    match outcome {
+        RunOutcome::Running => (t!("Running"), t.accent),
+        RunOutcome::AutoHandled => (t!("Handled"), t.text_secondary),
+        RunOutcome::Steered => (t!("Steered"), t.text_secondary),
+        RunOutcome::Escalated => (t!("Escalated"), t.warn),
+        RunOutcome::Promoted => (t!("Promoted"), t.warn),
+        RunOutcome::Failed => (t!("Failed"), t.danger),
+    }
 }

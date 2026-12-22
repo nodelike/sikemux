@@ -1,4 +1,4 @@
-//! Folded Workstream v2 projection (Decision #1010): five universal work states,
+//! Folded Workstream v2 projection (Decision #1010): universal work states,
 //! quiet-radar counts, chronological baton history, and external-blocker metadata.
 //!
 //! Only the trust gate (`Internal` vs `Production`) is structural; groups, stages,
@@ -122,7 +122,8 @@ fn is_zero_u32(count: &u32) -> bool {
     *count == 0
 }
 
-/// Five universal work states for the Zero-Click Work Triage & Quiet Radar UI.
+/// Universal work states for the Zero-Click Work Triage & Quiet Radar UI. `Watching` and
+/// `Paused` are the calm rest states of a Standing Work between runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum WorkState {
@@ -130,6 +131,8 @@ pub enum WorkState {
     Running,
     BlockedExternal,
     WithOthers,
+    Watching,
+    Paused,
     Done,
 }
 
@@ -141,12 +144,17 @@ impl WorkState {
             WorkState::BlockedExternal => 1,
             WorkState::Running => 2,
             WorkState::WithOthers => 3,
-            WorkState::Done => 4,
+            WorkState::Watching => 4,
+            WorkState::Paused => 5,
+            WorkState::Done => 6,
         }
     }
 
     pub const fn is_active(self) -> bool {
-        !matches!(self, WorkState::Done)
+        !matches!(
+            self,
+            WorkState::Done | WorkState::Watching | WorkState::Paused
+        )
     }
 
     pub const fn is_done(self) -> bool {
@@ -190,6 +198,10 @@ pub struct QuietRadarCounts {
     pub blocked_external: u32,
     #[serde(default)]
     pub with_others: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub watching: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub paused: u32,
     #[serde(default)]
     pub done_today: u32,
 }
@@ -205,6 +217,8 @@ impl QuietRadarCounts {
                     counts.blocked_external = counts.blocked_external.saturating_add(1)
                 }
                 WorkState::WithOthers => counts.with_others = counts.with_others.saturating_add(1),
+                WorkState::Watching => counts.watching = counts.watching.saturating_add(1),
+                WorkState::Paused => counts.paused = counts.paused.saturating_add(1),
                 WorkState::Done => {
                     if item.done_today {
                         counts.done_today = counts.done_today.saturating_add(1);
@@ -270,6 +284,16 @@ pub struct WorkQuickAction {
     pub detail: Option<String>,
 }
 
+/// One playbook rule a Work follows: its own, or inherited from a Work above it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkRule {
+    pub id: u64,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inherited: bool,
+}
+
 /// One folded work item in the Workstream v2 projection.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -319,6 +343,12 @@ pub struct WorkStreamItem {
     pub rule_count: u32,
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub suggested_rule_count: u32,
+    /// Triggers bound to this Work, soonest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub triggers: Vec<crate::chat::ChatTrigger>,
+    /// Playbook rules in force on this Work, its own first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<WorkRule>,
     pub updated_at: u64,
     pub created_at: u64,
 }

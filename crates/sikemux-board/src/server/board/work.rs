@@ -9,7 +9,7 @@ use sikemux_view::calls::{CallState, PersonCall};
 use sikemux_view::proof::{ProofBadge, ProofState};
 use sikemux_view::task_list::{TaskOf, TaskSection, TeammateTask};
 use sikemux_view::work::{
-    is_done_today, BatonHop, ExternalBlocker, WorkQuickAction, WorkState, WorkStreamItem,
+    is_done_today, BatonHop, ExternalBlocker, WorkQuickAction, WorkRule, WorkState, WorkStreamItem,
     WorkStreamView, WorkTrustTier,
 };
 use sikemux_view::workspace::PullChecks;
@@ -295,9 +295,13 @@ fn fold_card(
         }
     } else if card.status == CardStatus::Done {
         WorkState::Done
+    } else if card.status == CardStatus::Paused {
+        WorkState::Paused
     } else if let Some(blocker) = resolved_blocker {
         external_blocker = Some(blocker);
         WorkState::BlockedExternal
+    } else if card.status == CardStatus::Watching {
+        WorkState::Watching
     } else {
         WorkState::Running
     };
@@ -328,6 +332,10 @@ fn fold_card(
 
     let (standing, trigger_count, rule_count, suggested_rule_count) =
         standing_view(core, board, card);
+    let triggers = match trigger_count {
+        0 => Vec::new(),
+        _ => (core.board_above().work_triggers)(core, &board.folder, card.id),
+    };
 
     WorkStreamItem {
         id: format!("task:{}", card.id),
@@ -355,7 +363,36 @@ fn fold_card(
         trigger_count,
         rule_count,
         suggested_rule_count,
+        triggers,
+        rules: rules_in_force(board, card),
     }
+}
+
+/// The card's own standing rules, then those it inherits from cards above it, each text once.
+fn rules_in_force(board: &Board, card: &Card) -> Vec<WorkRule> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut rules = Vec::new();
+    for (depth, holder) in board.up_from(card).enumerate() {
+        for rule in holder
+            .goal
+            .rules()
+            .into_iter()
+            .filter(|rule| rule.retired.is_none())
+        {
+            let norm = (rule.text.split_whitespace())
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase();
+            if !norm.is_empty() && seen.insert(norm) {
+                rules.push(WorkRule {
+                    id: rule.id,
+                    text: one_line(&rule.text),
+                    inherited: depth > 0,
+                });
+            }
+        }
+    }
+    rules
 }
 
 fn resolve_external_blocker(
@@ -442,11 +479,17 @@ fn card_one_line_summary(
             .filter(|text| !text.is_empty())
             .or_else(|| proof_summary.map(str::to_owned))
             .unwrap_or_else(|| "Completed".to_owned()),
+        WorkState::Paused => "Paused".to_owned(),
+        WorkState::Watching => card
+            .standing
+            .as_ref()
+            .and_then(|standing| standing.last_run_summary.as_deref())
+            .map(one_line)
+            .filter(|s| !s.is_empty())
+            .map(|summary| clipped(&summary, 140))
+            .unwrap_or_else(|| "Watching".to_owned()),
         WorkState::Running => {
             if card.is_standing() {
-                if card.status == CardStatus::Paused {
-                    return "Paused".to_owned();
-                }
                 if let Some(summary) = card
                     .standing
                     .as_ref()
@@ -683,6 +726,8 @@ fn fold_standalone_call(call: &PersonCall) -> WorkStreamItem {
         trigger_count: 0,
         rule_count: 0,
         suggested_rule_count: 0,
+        triggers: Vec::new(),
+        rules: Vec::new(),
     }
 }
 
@@ -694,6 +739,10 @@ fn fold_teammate_task(task: &TeammateTask, now_ms: u64) -> WorkStreamItem {
     };
     let state = match row.section {
         TaskSection::Finished | TaskSection::Verified | TaskSection::Opened => WorkState::Done,
+        TaskSection::Standing if row.lifecycle.is_standing() => match row.standing {
+            Some(ref standing) if standing.paused_at.is_some() => WorkState::Paused,
+            _ => WorkState::Watching,
+        },
         TaskSection::ForYou
         | TaskSection::Standing
         | TaskSection::Moving
@@ -753,6 +802,8 @@ fn fold_teammate_task(task: &TeammateTask, now_ms: u64) -> WorkStreamItem {
         trigger_count: row.trigger_count,
         rule_count: row.rule_count,
         suggested_rule_count: row.suggested_rule_count,
+        triggers: Vec::new(),
+        rules: Vec::new(),
     }
 }
 

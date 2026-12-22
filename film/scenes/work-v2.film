@@ -3,7 +3,8 @@
 # a wording pick handed from Support to Marketing, a launch day), one waits snoozed, and the rest
 # run, wait outside or are done today. Then the one-column memo of the Production gate (plus its
 # ... overflow menu), Gift note with Handoffs toggled, the blocked review and a running fix.
-# Shot in Dark, then Light.
+# Two standing works follow: an hourly failed order watch with a manual run and a playbook rule,
+# and a weekly digest that is paused. Shot in Dark, then Light.
 stage 1440 900
 window 1440 900
 prefer themeId aura-noir
@@ -57,6 +58,18 @@ chat Yuki
 title "Spring sale"
 say "Pick a launch day for the spring sale"
 settle 3
+chat Zoro
+title "Order watch"
+say "Watch for failed orders every hour and retry the safe ones"
+settle 4
+core workRunNow {"project":"storefront","workId":21,"prompt":"Sweep failed orders now"}
+settle 4
+chat Robin
+title "Review digest"
+say "Each Monday, gather new store reviews into a short digest"
+settle 4
+core workSetPaused {"project":"storefront","workId":23,"paused":true}
+settle 2
 front Chief
 settle 2
 key cmd-alt-7
@@ -94,6 +107,31 @@ settle 2
 snap work-v2-running-memo-dark
 key escape
 settle 2
+click "Standing"
+settle 2
+snap work-v2-standing-list-dark
+click "Failed order watch"
+settle 2
+snap work-v2-standing-memo-dark
+click "Triggers"
+settle 1
+click "Playbook"
+settle 2
+snap work-v2-standing-strips-dark
+click "More"
+settle 2
+snap work-v2-standing-more-menu-dark
+key escape
+settle 2
+click "Work"
+settle 2
+click "Weekly review digest"
+settle 2
+snap work-v2-paused-memo-dark
+key escape
+settle 2
+click "All"
+settle 1
 prefer themeId aura-day
 settle 3
 snap work-v2-wide-light
