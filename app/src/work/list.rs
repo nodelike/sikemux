@@ -17,8 +17,8 @@ use crate::ui::{self, Clicks};
 
 const COLUMN: f32 = 880.;
 const SIDE_WIDE: f32 = 24.;
-const STATE_W: f32 = 96.;
-const WITH_W: f32 = 152.;
+const STATE_W: f32 = 124.;
+const WITH_W: f32 = 220.;
 const WHEN_W: f32 = 64.;
 pub(super) const STATES: [WorkState; 5] = [
     WorkState::NeedsYou,
@@ -107,7 +107,10 @@ fn filters(page: &Page, board: &WorkBoard, narrow: bool, this: &WeakEntity<Page>
             .aria_label(SharedString::from(words.to_owned()))
             .test_support()
             .h(px(26.))
-            .px(SPACE_2)
+            .px(match narrow {
+                true => px(6.),
+                false => SPACE_2,
+            })
             .flex()
             .items_center()
             .gap(SPACE_1)
@@ -115,7 +118,10 @@ fn filters(page: &Page, board: &WorkBoard, narrow: bool, this: &WeakEntity<Page>
             .border_1()
             .border_color(gpui_kit::transparent_black())
             .cursor_pointer()
-            .text_size(theme::ui_text(theme::TEXT_SM))
+            .text_size(theme::ui_text(match narrow {
+                true => theme::TEXT_XS_H,
+                false => theme::TEXT_SM,
+            }))
             .text_color(t.text_secondary)
             .hover(|it| it.text_color(t.text_primary))
             .when(lit, |it| {
@@ -154,7 +160,10 @@ fn filters(page: &Page, board: &WorkBoard, narrow: bool, this: &WeakEntity<Page>
         .flex()
         .flex_wrap()
         .items_center()
-        .gap(SPACE_1)
+        .gap(match narrow {
+            true => px(2.),
+            false => SPACE_1,
+        })
         .border_b_1()
         .border_color(t.line_soft)
         .child(chip("work-filter-all".into(), t!("All"), total, None))
