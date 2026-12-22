@@ -114,13 +114,18 @@ pub(super) fn with_words(with: &With) -> String {
     }
 }
 
-/// A holder's face: the person's picture, a teammate's initials, or the agents' mark.
+/// A holder's face: the person's picture (or quiet person glyph), a teammate's initials, or the
+/// agents' mark.
 pub(super) fn face(holder: &Holder, size: f32, me: &Me, cx: &App) -> Div {
     let t = Tokens::get(cx);
     match holder {
         Holder::You => match me {
             Some(picture) => disc(size, t).child(gpui_kit::img(picture.clone()).size_full()),
-            None => ui::initials(t!("You"), "you", size, cx),
+            None => disc(size, t)
+                .bg(t.surface_raised)
+                .border_1()
+                .border_color(t.line)
+                .child(ui::icon(Icon::User, size * 0.56).text_color(t.text_secondary)),
         },
         Holder::Person(name) => ui::initials(name, name, size, cx),
         Holder::Agents => disc(size, t)

@@ -6,7 +6,9 @@ mod memo;
 pub(crate) mod model;
 mod parts;
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use chrono::{Local, TimeZone};
 use gpui_kit::prelude::FluentBuilder;
@@ -29,6 +31,8 @@ const ROWS: usize = 8;
 const EVENTS: usize = 5;
 /// Files and links shown before View all.
 const FILES: usize = 4;
+/// Pane widths below this use the compact 2-line split-pane layout.
+pub(super) const NARROW: f32 = 640.;
 
 pub struct Page {
     bench: WeakEntity<Workbench>,
@@ -52,6 +56,8 @@ pub struct Page {
     lifecycles: HashMap<String, Lifecycle>,
     /// Where Activity sits among the memo's blocks, for the hand-off count to jump to.
     activity_at: usize,
+    /// Last measured pane width in logical pixels, for responsive narrow/wide layout.
+    pane_width: Rc<Cell<f32>>,
     list_scroll: ScrollHandle,
     memo_scroll: ScrollHandle,
     focus: FocusHandle,
@@ -81,6 +87,7 @@ impl Page {
             files_all: false,
             lifecycles: HashMap::new(),
             activity_at: 0,
+            pane_width: Rc::new(Cell::new(0.)),
             list_scroll: ScrollHandle::new(),
             memo_scroll: ScrollHandle::new(),
             focus: cx.focus_handle(),
@@ -109,9 +116,15 @@ impl Page {
             Lifecycle::Finite => t!("Made finite"),
         };
         self.with_bench(cx, |bench, cx| {
-            bench.notify(crate::toast::success(toast), cx)
+            bench.notify(crate::toast::success(toast), cx);
+            bench.parts.redraw_stage(cx);
         });
         cx.notify();
+    }
+
+    pub(super) fn is_narrow(&self) -> bool {
+        let width = self.pane_width.get();
+        width <= 1. || width < NARROW
     }
 
     fn me(&self, cx: &App) -> parts::Me {
@@ -126,6 +139,7 @@ impl Page {
         self.memo_scroll
             .set_offset(gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(0.)));
         self.focus.focus(window, cx);
+        self.with_bench(cx, |bench, cx| bench.parts.redraw_stage(cx));
         cx.notify();
     }
 
@@ -138,6 +152,7 @@ impl Page {
 
     fn back(&mut self, cx: &mut Context<Self>) {
         self.open = None;
+        self.with_bench(cx, |bench, cx| bench.parts.redraw_stage(cx));
         cx.notify();
     }
 
@@ -332,11 +347,40 @@ impl Render for Page {
     }
 }
 
+/// Tracks the pane's painted width and refreshes `Page` when crossing the narrow/wide breakpoint.
+pub(super) fn width_probe(page: &Page, cx: &mut Context<Page>) -> gpui_kit::AnyElement {
+    let width_cell = page.pane_width.clone();
+    let this = cx.entity().downgrade();
+    gpui_kit::canvas(
+        move |bounds, window, cx| {
+            let next: f32 = bounds.size.width.into();
+            let prev = width_cell.get();
+            if next > 1. && (next - prev).abs() > 1. {
+                let was_narrow = prev <= 1. || prev < NARROW;
+                let now_narrow = next < NARROW;
+                width_cell.set(next);
+                if was_narrow != now_narrow {
+                    let this = this.clone();
+                    cx.defer(move |cx| {
+                        let _ = this.update(cx, |_, cx| cx.notify());
+                    });
+                    window.refresh();
+                }
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .size_full()
+    .into_any_element()
+}
+
 /// The memo's scroll, keys and composer share one root so Escape reaches it from anywhere.
 fn root(page: &Page, cx: &mut Context<Page>) -> gpui_kit::Div {
     use gpui_kit::InteractiveElement;
     let this = cx.entity().downgrade();
     div()
+        .relative()
         .size_full()
         .flex()
         .flex_col()
@@ -395,16 +439,20 @@ pub(crate) fn band(
 /// The open memo's overflow menu at the band's right edge: switching the Work finite or standing.
 pub(crate) fn more(
     page: &Entity<Page>,
+    bench: &Workbench,
     cx: &mut Context<Workbench>,
 ) -> Option<gpui_kit::AnyElement> {
     use crate::icons::Icon;
     use gpui_kit::{IntoElement, ParentElement, SharedString};
-    let item = {
+    let (key, lifecycle) = {
         let page = page.read(cx);
         let key = page.open.clone()?;
-        page.board(cx).find(&key).cloned()?
+        let board = board_of(bench, &page.agent, cx);
+        let item = board.find(&key)?;
+        let lifecycle = page.lifecycles.get(&key).copied().unwrap_or(item.lifecycle);
+        (key, lifecycle)
     };
-    let (lifecycle, words, icon) = match item.lifecycle {
+    let (lifecycle, words, icon) = match lifecycle {
         Lifecycle::Finite => (Lifecycle::Standing, t!("Make standing"), Icon::Refresh),
         Lifecycle::Standing => (Lifecycle::Finite, t!("Make finite"), Icon::CheckCircle),
     };
@@ -415,7 +463,7 @@ pub(crate) fn more(
         gpui_kit::Anchor::BottomRight,
         trigger,
         move |popup, _, cx| {
-            let (page, key) = (page.clone(), item.key.clone());
+            let (page, key) = (page.clone(), key.clone());
             popup.item(crate::ui::MenuRow::new(words).icon(icon).item(cx).on_click(
                 move |_, _, cx| {
                     let _ = page.update(cx, |page, cx| page.set_lifecycle(&key, lifecycle, cx));

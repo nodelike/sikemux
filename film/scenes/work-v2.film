@@ -1,7 +1,8 @@
-# Work on the Tasks desk beside the chief's chat, as one table grouped by state: three calls need
-# the person (a live-store price behind the Production gate, a wording pick handed from Support to
-# Marketing, a launch day), one waits snoozed, and the rest run, wait outside or are done today.
-# Then the one-column memo of the gate, the gift note, the blocked review and a running fix.
+# Work on the Tasks desk beside the chief's chat (split-pane 2-line rows) and expanded wide
+# (4-column table): three calls need the person (a live-store price behind the Production gate,
+# a wording pick handed from Support to Marketing, a launch day), one waits snoozed, and the rest
+# run, wait outside or are done today. Then the one-column memo of the Production gate (plus its
+# ... overflow menu), Gift note with Handoffs toggled, the blocked review and a running fix.
 # Shot in Dark, then Light.
 stage 1440 900
 window 1440 900
@@ -18,7 +19,11 @@ core openChief {"project":"storefront"}
 settle 5
 key cmd-alt-7
 settle 3
+click "Refund wording for EU orders"
+settle 2
 click "Snooze"
+settle 2
+key escape
 settle 2
 chat Rimuru
 title "Receipt rounding"
@@ -50,15 +55,25 @@ key cmd-alt-7
 settle 62
 click "1 snoozed"
 settle 2
-snap work-v2-dark
+snap work-v2-split-dark
+key cmd-k
+settle 3
+snap work-v2-wide-dark
 click "Annual plan price to $96 on the live store"
 settle 2
 snap work-v2-gate-memo-dark
+click "More"
+settle 2
+snap work-v2-more-menu-dark
 key escape
+settle 2
+click "Work"
 settle 2
 click "Gift note copy for the holiday boxes"
 settle 2
-snap work-v2-gift-memo-dark
+click "Handoffs (1)"
+settle 2
+snap work-v2-gift-handoffs-dark
 key escape
 settle 2
 click "Payment provider review for Apple Pay"
@@ -73,12 +88,17 @@ key escape
 settle 2
 prefer themeId aura-day
 settle 3
-snap work-v2-light
+snap work-v2-wide-light
+key cmd-k
+settle 3
+snap work-v2-split-light
+key cmd-k
+settle 3
 click "Annual plan price to $96 on the live store"
 settle 2
 snap work-v2-gate-memo-light
 key escape
 settle 2
-click "Gift note copy for the holiday boxes"
+click "Payment provider review for Apple Pay"
 settle 2
-snap work-v2-gift-memo-light
+snap work-v2-blocked-memo-light

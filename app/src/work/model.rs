@@ -63,6 +63,8 @@ pub(crate) struct Event {
 pub(crate) struct Handoff {
     pub from: Holder,
     pub held: u64,
+    pub from_group: Option<String>,
+    pub to_group: Option<String>,
     pub groups: Option<String>,
 }
 
@@ -152,10 +154,10 @@ impl WorkItem {
         (With::Holder(holder), self.since)
     }
 
-    /// How many times it changed hands.
+    /// How many times it changed hands or moved between org groups.
     pub(crate) fn handoffs(&self) -> usize {
         (self.trail.windows(2))
-            .filter(|pair| matches!(pair, [one, other] if one.who != other.who))
+            .filter(|pair| matches!(pair, [one, other] if is_handoff(one, other)))
             .count()
     }
 
@@ -179,15 +181,19 @@ impl WorkItem {
         let mut held_since = self.trail.first().map_or(0, |hop| hop.at);
         let mut before: Option<&BatonHop> = None;
         for hop in &self.trail {
-            let handoff = before.filter(|before| before.who != hop.who).map(|before| {
-                let start = held_since;
-                held_since = hop.at;
-                Handoff {
-                    from: before.who.clone(),
-                    held: hop.at.saturating_sub(start),
-                    groups: hop.groups(),
-                }
-            });
+            let handoff = before
+                .filter(|before| is_handoff(before, hop))
+                .map(|before| {
+                    let start = held_since;
+                    held_since = hop.at;
+                    Handoff {
+                        from: before.who.clone(),
+                        held: hop.at.saturating_sub(start),
+                        from_group: hop.from.clone(),
+                        to_group: hop.to.clone(),
+                        groups: hop.groups(),
+                    }
+                });
             events.push(Event {
                 who: hop.who.clone(),
                 at: hop.at,
@@ -199,6 +205,14 @@ impl WorkItem {
         events.reverse();
         events
     }
+}
+
+fn is_handoff(before: &BatonHop, hop: &BatonHop) -> bool {
+    before.who != hop.who
+        || matches!(
+            (hop.from.as_deref(), hop.to.as_deref()),
+            (Some(from), Some(to)) if from != to
+        )
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
