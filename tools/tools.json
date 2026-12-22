@@ -2420,6 +2420,14 @@
         },
         "claim": {
           "type": "boolean"
+        },
+        "lifecycle": {
+          "description": "Work lifecycle: finite (default) or standing",
+          "type": "string",
+          "enum": [
+            "finite",
+            "standing"
+          ]
         }
       },
       "required": [
@@ -2482,6 +2490,14 @@
             "open",
             "done",
             "dropped"
+          ]
+        },
+        "lifecycle": {
+          "description": "Switch work lifecycle between finite and standing",
+          "type": "string",
+          "enum": [
+            "finite",
+            "standing"
           ]
         },
         "result": {
@@ -2817,6 +2833,11 @@
         "board": {
           "description": "File a board card",
           "type": "boolean"
+        },
+        "work": {
+          "description": "Standing work task number",
+          "type": "integer",
+          "minimum": 1
         },
         "webhook": {
           "description": "Create webhook URL",

@@ -326,6 +326,9 @@ fn fold_card(
         updated_at,
     );
 
+    let (standing, trigger_count, rule_count, suggested_rule_count) =
+        standing_view(core, board, card);
+
     WorkStreamItem {
         id: format!("task:{}", card.id),
         task_id: Some(card.id),
@@ -347,6 +350,11 @@ fn fold_card(
         baton_history,
         updated_at,
         created_at: card.at,
+        lifecycle: card.lifecycle,
+        standing,
+        trigger_count,
+        rule_count,
+        suggested_rule_count,
     }
 }
 
@@ -435,6 +443,20 @@ fn card_one_line_summary(
             .or_else(|| proof_summary.map(str::to_owned))
             .unwrap_or_else(|| "Completed".to_owned()),
         WorkState::Running => {
+            if card.is_standing() {
+                if card.status == CardStatus::Paused {
+                    return "Paused".to_owned();
+                }
+                if let Some(summary) = card
+                    .standing
+                    .as_ref()
+                    .and_then(|standing| standing.last_run_summary.as_deref())
+                    .map(one_line)
+                    .filter(|s| !s.is_empty())
+                {
+                    return clipped(&summary, 140);
+                }
+            }
             let detail = one_line(&card.details);
             if !detail.is_empty() {
                 clipped(&detail, 140)
@@ -445,6 +467,8 @@ fn card_one_line_summary(
                 .filter(|s| !s.is_empty())
             {
                 stage
+            } else if card.is_standing() {
+                "Watching".to_owned()
             } else {
                 "In progress".to_owned()
             }
@@ -654,6 +678,11 @@ fn fold_standalone_call(call: &PersonCall) -> WorkStreamItem {
         baton_history: normalize_hops(hops),
         updated_at,
         created_at: call.raised_at,
+        lifecycle: sikemux_view::work::WorkLifecycle::Finite,
+        standing: None,
+        trigger_count: 0,
+        rule_count: 0,
+        suggested_rule_count: 0,
     }
 }
 
@@ -665,9 +694,11 @@ fn fold_teammate_task(task: &TeammateTask, now_ms: u64) -> WorkStreamItem {
     };
     let state = match row.section {
         TaskSection::Finished | TaskSection::Verified | TaskSection::Opened => WorkState::Done,
-        TaskSection::ForYou | TaskSection::Moving | TaskSection::Queued | TaskSection::Dropped => {
-            WorkState::WithOthers
-        }
+        TaskSection::ForYou
+        | TaskSection::Standing
+        | TaskSection::Moving
+        | TaskSection::Queued
+        | TaskSection::Dropped => WorkState::WithOthers,
     };
     let done_today = is_done_today(state, row.since, now_ms);
     let proof_summary = row.proof.as_ref().map(format_proof_summary);
@@ -717,6 +748,11 @@ fn fold_teammate_task(task: &TeammateTask, now_ms: u64) -> WorkStreamItem {
         }],
         updated_at: row.since,
         created_at: row.since,
+        lifecycle: row.lifecycle,
+        standing: row.standing.clone(),
+        trigger_count: row.trigger_count,
+        rule_count: row.rule_count,
+        suggested_rule_count: row.suggested_rule_count,
     }
 }
 

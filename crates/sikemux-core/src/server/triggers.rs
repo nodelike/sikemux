@@ -71,6 +71,10 @@ struct Trigger {
     agent_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     board: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    work_project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    work_id: Option<u64>,
     title: String,
     prompt: String,
     when: TriggerWhen,
@@ -116,9 +120,21 @@ impl Trigger {
         self.park.as_ref().is_some_and(park::Park::waits_in_line)
     }
 
+    fn is_work_bound(&self) -> bool {
+        self.work_id.is_some() && self.work_project.is_some()
+    }
+
+    fn is_project_scoped(&self) -> bool {
+        self.board.is_some() || self.is_work_bound()
+    }
+
+    fn project_folder(&self) -> Option<&str> {
+        self.work_project.as_deref().or(self.board.as_deref())
+    }
+
     /// Post-push CI watches are core-owned and do not count as chat-owned waits.
     fn prompts(&self, agent_id: &str) -> bool {
-        self.board.is_none()
+        !self.is_project_scoped()
             && self.paused.is_none()
             && self.agent_id == agent_id
             && !self.after_push()
@@ -129,7 +145,7 @@ impl Trigger {
     }
 
     fn ends_with_chat(&self) -> bool {
-        self.board.is_none() && self.paused.is_none() && !self.after_push()
+        !self.is_project_scoped() && self.paused.is_none() && !self.after_push()
     }
 
     fn outlives_chat(&self) -> bool {
@@ -217,7 +233,7 @@ struct Saved {
 
 impl Saved {
     fn start_firing(&mut self, core: &Arc<Core>, trigger: &Trigger) -> Option<FiringGuard> {
-        if trigger.board.is_some() || trigger.after_push() {
+        if trigger.is_project_scoped() || trigger.after_push() {
             return None;
         }
         self.next_firing += 1;
@@ -249,6 +265,8 @@ impl Drop for FiringGuard {
 #[serde(rename_all = "camelCase")]
 struct ReplicatedTrigger {
     for_board: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    work_id: Option<u64>,
     title: String,
     prompt: String,
     when: TriggerWhen,

@@ -4,12 +4,17 @@ use std::sync::Arc;
 
 use sikemux_board::server::board::work::{self as board_work, WorkBatonSignal, WorkFoldContext};
 use sikemux_calls::board::BoardParams;
-use sikemux_calls::work::{WorkCheckExternalParams, WorkCheckExternalResult};
+use sikemux_calls::work::{
+    WorkCheckExternalParams, WorkCheckExternalResult, WorkPromoteRunParams, WorkPromoteRunResult,
+    WorkRunNowParams, WorkRunNowResult, WorkRunsParams, WorkRunsResult, WorkSetLifecycleParams,
+    WorkSetLifecycleResult, WorkSetPausedParams, WorkSetPausedResult,
+};
 use sikemux_process::clock::epoch_ms;
 use sikemux_view::calls::CallState;
-use sikemux_view::work::WorkStreamView;
+use sikemux_view::work::{RunOutcome, WorkStreamView};
 
 use super::board;
+use super::board_state::BoardParts;
 use super::connection::blocking;
 use super::parts::Parts;
 use super::workspace_state::WorkspaceParts;
@@ -110,6 +115,228 @@ pub(crate) async fn check_external(
         message,
         work: updated,
     })
+}
+
+/// Paginated sidecar run history for a Standing Work card.
+pub(crate) async fn runs(
+    core: &Arc<Core>,
+    params: WorkRunsParams,
+) -> Result<WorkRunsResult, String> {
+    let read = core.clone();
+    blocking(move || {
+        let folder = board::project_at(&read, &params.project)?;
+        let target = board::standing_trigger_target(&read, &folder, params.work_id)?;
+        let limit = params.limit.unwrap_or(20).clamp(1, 200);
+        let (runs, next_before) = read.boards().runs.list(
+            &target.key,
+            params.work_id,
+            params.filter,
+            params.before.as_deref(),
+            limit,
+        );
+        let has_more = next_before.is_some();
+        Ok(WorkRunsResult {
+            runs,
+            has_more,
+            next_before,
+        })
+    })
+    .await
+    .map_err(|error| error.to_string())
+}
+
+/// Pauses or resumes a Standing Work card without deleting its triggers or rules.
+pub(crate) async fn set_paused(
+    core: &Arc<Core>,
+    params: WorkSetPausedParams,
+) -> Result<WorkSetPausedResult, String> {
+    let read = core.clone();
+    blocking(move || {
+        let folder = board::project_at(&read, &params.project)?;
+        let _ = board::set_paused(
+            &read,
+            &folder,
+            &board::By::Person,
+            params.work_id,
+            params.paused,
+            params.reason,
+        )?;
+        let board_view = board::project_view(&read, &folder);
+        let work_key = format!("task:{}", params.work_id);
+        let work = of_folder(&read, &folder).find(&work_key).cloned();
+        let message = if params.paused {
+            format!("Paused standing work #{}", params.work_id)
+        } else {
+            format!("Resumed standing work #{}", params.work_id)
+        };
+        Ok(WorkSetPausedResult {
+            board: board_view,
+            work,
+            message,
+        })
+    })
+    .await
+    .map_err(|error| error.to_string())
+}
+
+/// Triggers an immediate manual run on a Standing Work card.
+pub(crate) async fn run_now(
+    core: &Arc<Core>,
+    params: WorkRunNowParams,
+) -> Result<WorkRunNowResult, String> {
+    let target = {
+        let read = core.clone();
+        let project = params.project.clone();
+        let work_id = params.work_id;
+        blocking(move || {
+            let folder = board::project_at(&read, &project)?;
+            let target = board::standing_trigger_target(&read, &folder, work_id)?;
+            if !target.is_standing {
+                return Err(format!(
+                    "Work #{work_id} is finite work; switch it to standing work first"
+                )
+                .into());
+            }
+            Ok(target)
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    };
+
+    let prompt = params
+        .prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            if target.details.trim().is_empty() {
+                format!("Run standing work #{}: {}", target.work_id, target.title)
+            } else {
+                format!(
+                    "Run standing work #{}: {}\n\n{}",
+                    target.work_id, target.title, target.details
+                )
+            }
+        });
+
+    let now = epoch_ms();
+    let run = core.boards().runs.start_run(
+        &target.key,
+        &target.project,
+        target.work_id,
+        None,
+        Some("Manual run".to_owned()),
+        None,
+        now,
+    );
+
+    if let Err(error) = board::hand_off::take_up_standing(
+        core.clone(),
+        target.project.clone(),
+        target.key.clone(),
+        target.work_id,
+        run.run_id.clone(),
+        prompt,
+        target.standing_seat,
+    )
+    .await
+    {
+        let _ = core.boards().runs.finish_run(
+            &target.key,
+            target.work_id,
+            &run.run_id,
+            RunOutcome::Failed,
+            format!("Failed to start run: {error}"),
+            None,
+            None,
+            epoch_ms(),
+        );
+        return Err(error);
+    }
+
+    let updated = core
+        .boards()
+        .runs
+        .get(&target.key, target.work_id, &run.run_id)
+        .unwrap_or(run);
+    let work_key = format!("task:{}", target.work_id);
+    let work = of_folder(core, &target.project).find(&work_key).cloned();
+    Ok(WorkRunNowResult { run: updated, work })
+}
+
+/// Promotes a Standing Work run into a Finite child Work inheriting the parent's playbook rules.
+pub(crate) async fn promote_run(
+    core: &Arc<Core>,
+    params: WorkPromoteRunParams,
+) -> Result<WorkPromoteRunResult, String> {
+    let read = core.clone();
+    blocking(move || {
+        let folder = board::project_at(&read, &params.project)?;
+        let (child, run) = board::promote_run(
+            &read,
+            &folder,
+            &board::By::Person,
+            params.work_id,
+            &params.run_id,
+            params.title,
+            params.details,
+        )?;
+        let board_view = board::project_view(&read, &folder);
+        Ok(WorkPromoteRunResult {
+            child_work_id: child.id,
+            board: board_view,
+            run,
+        })
+    })
+    .await
+    .map_err(|error| error.to_string())
+}
+
+/// Transitions any Work card between `Finite` and `Standing`.
+pub(crate) async fn set_lifecycle(
+    core: &Arc<Core>,
+    params: WorkSetLifecycleParams,
+) -> Result<WorkSetLifecycleResult, String> {
+    let read = core.clone();
+    blocking(move || {
+        let folder = board::project_at(&read, &params.project)?;
+        let (_, paused_triggers) = board::set_lifecycle(
+            &read,
+            &folder,
+            &board::By::Person,
+            params.work_id,
+            params.lifecycle,
+            params.reason,
+        )?;
+        let board_view = board::project_view(&read, &folder);
+        let work_key = format!("task:{}", params.work_id);
+        let work = of_folder(&read, &folder).find(&work_key).cloned();
+        let message = match params.lifecycle {
+            sikemux_view::work::WorkLifecycle::Standing => {
+                format!("Switched work #{} to standing work", params.work_id)
+            }
+            sikemux_view::work::WorkLifecycle::Finite => {
+                if paused_triggers > 0 {
+                    format!(
+                        "Switched work #{} to finite work (paused {paused_triggers} trigger{})",
+                        params.work_id,
+                        if paused_triggers == 1 { "" } else { "s" }
+                    )
+                } else {
+                    format!("Switched work #{} to finite work", params.work_id)
+                }
+            }
+        };
+        Ok(WorkSetLifecycleResult {
+            board: board_view,
+            work,
+            paused_triggers,
+            message,
+        })
+    })
+    .await
+    .map_err(|error| error.to_string())
 }
 
 fn baton_signals(core: &Core, folder: &str) -> Vec<WorkBatonSignal> {

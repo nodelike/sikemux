@@ -74,6 +74,7 @@ mod migrate;
 mod mutations;
 pub mod own_writes;
 pub mod record;
+pub mod runs;
 mod spend;
 mod task_rows;
 pub mod tickets;
@@ -89,8 +90,10 @@ pub use ask_links::{
 pub use handlers::*;
 pub use mutations::{
     add_card, add_for_trigger, change_card, check_passed, ci_card, claim_card, committed,
-    pull_seen, taken_up, triggers_changed, Subject, TriggerCard,
+    promote_run, pull_seen, record_standing_seat, set_lifecycle, set_paused,
+    standing_trigger_target, taken_up, triggers_changed, StandingTarget, Subject, TriggerCard,
 };
+pub use runs::on_agent_turn_ended;
 pub use views::{
     agent_card, asked_for_name, attach_recording, card_line, cards_done_since, goal_of,
     goals_to_name, open_person_requests, ticket_of_agent, titles, told_to_teammate, unnamed_goals,
@@ -218,10 +221,26 @@ pub struct Card {
     /// Prior status remembered when linking an ask moved an `Open` card into `Progress`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) status_before_ask: Option<CardStatus>,
+    /// Whether this work item finishes (`Finite`) or runs continuously (`Standing`).
+    #[serde(default, skip_serializing_if = "is_finite_lifecycle")]
+    pub(super) lifecycle: sikemux_view::work::WorkLifecycle,
+    /// Hot rollup summary for Standing Works; full run history lives in `<data_dir>/runs/`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) standing: Option<sikemux_view::work::StandingSummary>,
 }
 
 fn is_internal_tier(tier: &sikemux_view::work::WorkTrustTier) -> bool {
     !tier.is_production()
+}
+
+fn is_finite_lifecycle(lifecycle: &sikemux_view::work::WorkLifecycle) -> bool {
+    !lifecycle.is_standing()
+}
+
+impl Card {
+    pub fn is_standing(&self) -> bool {
+        self.lifecycle.is_standing()
+    }
 }
 
 /// Bumped by a change to what a board file holds that an earlier file needs
@@ -582,6 +601,8 @@ pub struct Boards {
     chat_goals: chat_goal::ChatGoals,
     /// How many steps of its project's spend amount each chat had passed when last looked at.
     spend_told: Mutex<HashMap<String, u32>>,
+    /// Sidecar append-only run ledger for Standing Works.
+    pub runs: runs::RunStore,
 }
 
 /// Writes boards out in the order they are handed over, at once, on a thread
@@ -699,6 +720,7 @@ impl Boards {
             wake: Wake::default(),
             chat_goals: chat_goal::ChatGoals::new(data_dir),
             spend_told: Mutex::default(),
+            runs: runs::RunStore::new(data_dir),
         };
         {
             let mut state = boards.state.locked();

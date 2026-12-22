@@ -7,6 +7,7 @@ use sikemux_view::slice::Decision;
 use sikemux_view::slice::GoalRule;
 use sikemux_view::slice::SliceState;
 use sikemux_view::turn::Landed;
+use sikemux_view::work::{StandingSummary, WorkLifecycle};
 use sikemux_view::workspace::PullChecks;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -15,6 +16,8 @@ pub enum CardStatus {
     Open,
     Progress,
     Done,
+    Watching,
+    Paused,
 }
 
 impl CardStatus {
@@ -23,6 +26,8 @@ impl CardStatus {
             CardStatus::Open => "open",
             CardStatus::Progress => "in progress",
             CardStatus::Done => "done",
+            CardStatus::Watching => "watching",
+            CardStatus::Paused => "paused",
         }
     }
 
@@ -31,7 +36,9 @@ impl CardStatus {
             "open" => Ok(CardStatus::Open),
             "progress" | "in progress" | "in_progress" => Ok(CardStatus::Progress),
             "done" => Ok(CardStatus::Done),
-            _ => Err("status must be open, progress or done".into()),
+            "watching" => Ok(CardStatus::Watching),
+            "paused" => Ok(CardStatus::Paused),
+            _ => Err("status must be open, progress, done, watching or paused".into()),
         }
     }
 }
@@ -111,6 +118,25 @@ pub struct BoardCard {
     /// Derived Plane 1 needs-you flag (true when an active, non-snoozed ask waits on the person).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub needs_you: bool,
+    /// Whether this work is finite (default) or standing (continuous).
+    #[serde(default, skip_serializing_if = "WorkLifecycle::is_finite")]
+    pub lifecycle: WorkLifecycle,
+    /// Hot rollup summary for Standing Works.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standing: Option<StandingSummary>,
+    /// Number of active triggers attached to this work.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub trigger_count: u32,
+    /// Number of active playbook rules scoped to this work.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub rule_count: u32,
+    /// Number of pending rule graduation suggestions relevant to this work.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub suggested_rule_count: u32,
+}
+
+fn is_zero_u32(count: &u32) -> bool {
+    *count == 0
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -201,6 +227,8 @@ pub struct BoardAddParams {
     pub ticket: Option<BoardTicketParams>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifecycle: Option<WorkLifecycle>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -261,6 +289,8 @@ pub struct BoardUpdateParams {
     pub undrop: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub opened: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifecycle: Option<WorkLifecycle>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

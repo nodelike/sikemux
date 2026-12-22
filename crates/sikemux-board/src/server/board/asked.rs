@@ -194,6 +194,8 @@ impl Board {
             baton_history: Vec::new(),
             active_asks: Vec::new(),
             status_before_ask: None,
+            lifecycle: sikemux_view::work::WorkLifecycle::Finite,
+            standing: None,
         });
         self.places.take();
         id

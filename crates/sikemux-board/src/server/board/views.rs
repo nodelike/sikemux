@@ -112,6 +112,23 @@ pub struct Adding {
     pub external_blocker: Option<sikemux_view::work::ExternalBlocker>,
     /// Initial baton history hops recorded on creation.
     pub baton_history: Vec<sikemux_view::work::BatonHop>,
+    /// Whether this card is finite (closes to Done) or standing (continuous).
+    pub lifecycle: sikemux_view::work::WorkLifecycle,
+}
+
+fn optional_lifecycle(
+    params: &Value,
+    key: &str,
+) -> Result<Option<sikemux_view::work::WorkLifecycle>, String> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => match text.trim().to_ascii_lowercase().as_str() {
+            "finite" => Ok(Some(sikemux_view::work::WorkLifecycle::Finite)),
+            "standing" => Ok(Some(sikemux_view::work::WorkLifecycle::Standing)),
+            _ => Err(format!("{key} must be finite or standing")),
+        },
+        Some(_) => Err(format!("{key} must be finite or standing")),
+    }
 }
 
 fn optional_label(params: &Value, key: &str) -> Result<Option<String>, String> {
@@ -190,6 +207,7 @@ impl AddingExt for Adding {
             group: optional_label(params, "group")?,
             stage: optional_label(params, "stage")?,
             trust_tier: optional_trust_tier(params, "trustTier")?.unwrap_or_default(),
+            lifecycle: optional_lifecycle(params, "lifecycle")?.unwrap_or_default(),
             ..Self::default()
         })
     }
@@ -211,6 +229,7 @@ pub struct Changes {
     pub trust_tier: Option<sikemux_view::work::WorkTrustTier>,
     pub external_blocker: Option<Option<sikemux_view::work::ExternalBlocker>>,
     pub baton_hop: Option<sikemux_view::work::BatonHop>,
+    pub lifecycle: Option<sikemux_view::work::WorkLifecycle>,
 }
 
 #[derive(Clone)]
@@ -248,6 +267,7 @@ impl Changes {
             trust_tier: optional_trust_tier(params, "trustTier")?,
             external_blocker: None,
             baton_hop: None,
+            lifecycle: optional_lifecycle(params, "lifecycle")?,
         }
         .dropping(params)
     }
@@ -285,6 +305,7 @@ impl Changes {
             trust_tier,
             external_blocker,
             baton_hop,
+            lifecycle,
         } = self;
         title.is_none()
             && details.is_none()
@@ -300,6 +321,7 @@ impl Changes {
             && trust_tier.is_none()
             && external_blocker.is_none()
             && baton_hop.is_none()
+            && lifecycle.is_none()
     }
 }
 
@@ -650,7 +672,7 @@ pub(super) fn column_of(core: &Core, card: &Card) -> BoardColumn {
     match card.status {
         _ if waits_on_person(core, card) => BoardColumn::Needs,
         CardStatus::Done => BoardColumn::Done,
-        CardStatus::Open => BoardColumn::Open,
+        CardStatus::Open | CardStatus::Watching | CardStatus::Paused => BoardColumn::Open,
         CardStatus::Progress => BoardColumn::Progress,
     }
 }
@@ -669,12 +691,45 @@ pub(super) fn state_of(core: &Core, card: &Card) -> SliceState {
     }
 }
 
+pub(super) fn standing_view(
+    core: &Core,
+    board: &Board,
+    card: &Card,
+) -> (Option<sikemux_view::work::StandingSummary>, u32, u32, u32) {
+    let (trigger_count, next_run_at) =
+        (core.board_above().work_trigger_summary)(core, &board.folder, card.id);
+    let rule_count = u32::try_from(
+        card.goal
+            .rules()
+            .iter()
+            .filter(|rule| rule.retired.is_none())
+            .count(),
+    )
+    .unwrap_or(u32::MAX);
+    let suggested_rule_count =
+        (core.board_above().work_rule_suggestion_count)(core, &board.folder, card.id);
+    let standing = if card.is_standing() || card.standing.is_some() {
+        let mut summary = card.standing.clone().unwrap_or_default();
+        if card.is_standing() && card.status != CardStatus::Paused {
+            summary.next_run_at = next_run_at.or(summary.next_run_at);
+        } else if card.status == CardStatus::Paused {
+            summary.next_run_at = None;
+        }
+        Some(summary)
+    } else {
+        None
+    };
+    (standing, trigger_count, rule_count, suggested_rule_count)
+}
+
 pub(super) fn card_view(core: &Core, board: &Board, card: &Card) -> BoardCard {
     let column = column_of(core, card);
     let waiting = waiting_asks(core, card);
     let needs_you = column == BoardColumn::Needs;
     let team = team_of(core, board, card);
     let is_goal = board.is_goal(card);
+    let (standing, trigger_count, rule_count, suggested_rule_count) =
+        standing_view(core, board, card);
     BoardCard {
         id: card.id,
         title: card.title.clone(),
@@ -720,6 +775,11 @@ pub(super) fn card_view(core: &Core, board: &Board, card: &Card) -> BoardCard {
         pulls: card.pulls.clone(),
         active_asks: card.active_asks.clone(),
         needs_you,
+        lifecycle: card.lifecycle,
+        standing,
+        trigger_count,
+        rule_count,
+        suggested_rule_count,
     }
 }
 
@@ -764,6 +824,14 @@ pub(super) fn agent_view(core: &Core, board: &Board, card: &Card, full: bool) ->
     fields.insert("task".into(), json!(card.id));
     fields.insert("title".into(), json!(card.title));
     fields.insert("status".into(), json!(card.status.words()));
+    if card.is_standing() || full {
+        fields.insert("lifecycle".into(), json!(card.lifecycle));
+    }
+    if card.is_standing() {
+        if let Some(summary) = &card.standing {
+            fields.insert("standing".into(), json!(summary));
+        }
+    }
     fields.insert("owner".into(), json!(card.owner_at_name(core)));
     fields.insert("createdBy".into(), json!(card.creator_at_name(core)));
     if let Some(owner) = card.owner_id() {
@@ -1026,6 +1094,9 @@ pub fn attach_recording(core: &Arc<Core>, agent_id: &str, recording: InboxRecord
 pub struct GoalRef {
     pub project: String,
     pub card: u64,
+    /// The agent's own card when different from (or equal to) the top goal card, used for
+    /// playbook rule inheritance along the parent chain.
+    pub own_card: Option<u64>,
     /// The title and details of the agent's own card, the work it does now.
     pub live: String,
 }
@@ -1045,6 +1116,7 @@ pub fn goal_of(core: &Core, agent_id: &str) -> Option<GoalRef> {
     Some(GoalRef {
         project,
         card: goal.id,
+        own_card: Some(live.id),
         live: text,
     })
 }

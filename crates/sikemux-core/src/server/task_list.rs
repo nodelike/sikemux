@@ -81,6 +81,11 @@ fn call_row(call: &PersonCall) -> TaskRow {
         work_id: call.work_id.clone(),
         ask_ids: vec![call.id.clone()],
         needs_you: true,
+        lifecycle: sikemux_view::work::WorkLifecycle::Finite,
+        standing: None,
+        trigger_count: 0,
+        rule_count: 0,
+        suggested_rule_count: 0,
     }
 }
 
@@ -103,6 +108,7 @@ pub(crate) fn words(tasks: &ProjectTasks, ago: impl Fn(u64) -> String) -> Vec<St
     }
     let sections = [
         (TaskSection::ForYou, "for the person"),
+        (TaskSection::Standing, "standing"),
         (TaskSection::Finished, "finished, needs verification"),
         (TaskSection::Moving, "moving"),
         (TaskSection::Queued, "queued"),

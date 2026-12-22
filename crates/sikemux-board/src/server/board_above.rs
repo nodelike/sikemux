@@ -82,6 +82,12 @@ pub struct BoardAbove {
     pub triggers_next_after: fn(&TriggerWhen, u64, u64) -> Option<u64>,
     /// The triggers that add cards to the project's board.
     pub triggers_on_board: fn(&Core, &str) -> Vec<ChatTrigger>,
+    /// Count of active triggers bound to `(project, work_id)` and their soonest next fire timestamp.
+    pub work_trigger_summary: fn(&Core, &str, u64) -> (u32, Option<u64>),
+    /// Auto-pauses (without deleting) all triggers bound to `(project, work_id)` and returns how many paused.
+    pub work_pause_triggers: fn(&Core, &str, u64) -> u32,
+    /// Count of pending suggested playbook rules for `(project, work_id)`.
+    pub work_rule_suggestion_count: fn(&Core, &str, u64) -> u32,
     /// An agent recorded a decision itself: its chat shows it, with Overrule.
     pub chief_decided: fn(&Core, &str, Option<u64>, &sikemux_view::slice::Decision),
     /// The person overruled a decision: the chief keeps what that undid.

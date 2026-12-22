@@ -15,7 +15,8 @@ pub const ROOM_KEPT: usize = 100;
 const KEPT_MS: u64 = 3 * 24 * 60 * 60 * 1000;
 
 fn may_archive(state: &State, project: &str, parents: &HashSet<u64>, card: &Card) -> bool {
-    (card.status == CardStatus::Done || card.dropped.is_some())
+    !card.is_standing()
+        && (card.status == CardStatus::Done || card.dropped.is_some())
         && !parents.contains(&card.id)
         && !state.work.contains_key(&(project.to_owned(), card.id))
         && (card.ticket.as_ref()).is_none_or(|ticket| ticket.synced == Some(CardStatus::Done))
