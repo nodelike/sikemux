@@ -1,0 +1,134 @@
+{
+  "$schema": "https://fundingjson.org/schema/v1.1.1.json",
+  "version": "v1.1.1",
+  "entity": {
+    "type": "individual",
+    "role": "owner",
+    "name": "Kishore Gunalan (NODELIKE)",
+    "email": "kishore.sensei@gmail.com",
+    "phone": "+91 8269004858",
+    "description": "Independent open-source systems and AI infrastructure builder based in Bengaluru, India (sole proprietorship NODELIKE, Udyam UDYAM-KR-03-0795566, website https://nodelike.com). Creator of Sikemux (native Rust/GPUI multi-agent coding workbench) and Anumana (open local-AI inference lab and QuantCliff-128K deterministic benchmark), and upstream contributor across 9 open inference engines including vLLM, SGLang, FlashInfer, llama.cpp, ExLlamaV3, and NVIDIA Hyperflare.",
+    "webpageUrl": {
+      "url": "https://github.com/nodelike"
+    }
+  },
+  "projects": [
+    {
+      "guid": "sikemux",
+      "name": "Sikemux",
+      "description": "Native Rust and GPUI open-source workspace (MIT, ~32 MB binary) for running multiple AI coding agents (Claude Code, Codex, Antigravity, OpenCode, and ACP agents) in parallel on macOS, Linux, and Windows, paired with native SwiftUI iOS and Kotlin Android companions over an end-to-end encrypted iroh QUIC peer-to-peer mesh. Includes isolated worktree and process orchestration, real PTYs, an encrypted blind-fill secret Vault so agents authenticate without seeing plaintext secrets, and signed-in WebKit desk browser and mobile simulator control. Live adoption: 76+ GitHub stars, 13 forks, and 12,580+ release downloads. Website: https://sikemux.com | Docs: https://docs.sikemux.com",
+      "webpageUrl": {
+        "url": "https://github.com/nodelike/sikemux"
+      },
+      "repositoryUrl": {
+        "url": "https://github.com/nodelike/sikemux"
+      },
+      "licenses": [
+        "spdx:MIT"
+      ],
+      "tags": [
+        "developer-tools",
+        "artificial-intelligence",
+        "programming",
+        "software-engineering",
+        "productivity",
+        "networking",
+        "privacy",
+        "security",
+        "mobile",
+        "linux"
+      ]
+    },
+    {
+      "guid": "anumana",
+      "name": "Anumana and QuantCliff-128K",
+      "description": "Open local-AI inference research lab (MIT) and deterministic, sandbox-verified 2,632-task quantization and 128K context benchmark (QuantCliff-128K, CC-BY-4.0, zero LLM-as-a-judge) spanning 4 pillars, 5 languages, and 54 domains. Publishes reproducible Blackwell/Ada/Apple Silicon GPU kernel verification harnesses, profiling reports (https://nodelike.com/research), and upstream inference patches across vLLM, SGLang, FlashInfer, llama.cpp, ExLlamaV3, and NVIDIA Hyperflare (https://nodelike.com/upstream).",
+      "webpageUrl": {
+        "url": "https://github.com/nodelike/anumana"
+      },
+      "repositoryUrl": {
+        "url": "https://github.com/nodelike/anumana"
+      },
+      "licenses": [
+        "spdx:MIT"
+      ],
+      "tags": [
+        "artificial-intelligence",
+        "machine-learning",
+        "scientific-computing",
+        "developer-tools",
+        "hardware",
+        "kernel",
+        "data-science",
+        "programming"
+      ]
+    }
+  ],
+  "funding": {
+    "channels": [
+      {
+        "guid": "github-sponsors",
+        "type": "payment-provider",
+        "address": "https://github.com/sponsors/nodelike",
+        "description": "Recurring or one-time sponsorships via GitHub Sponsors."
+      },
+      {
+        "guid": "bank-transfer",
+        "type": "bank",
+        "address": "",
+        "description": "Direct INR (NEFT/IMPS/RTGS) or international USD wire transfer to NODELIKE (registered Indian sole proprietorship, Udyam UDYAM-KR-03-0795566). Email kishore.sensei@gmail.com for banking and tax residency details."
+      }
+    ],
+    "plans": [
+      {
+        "guid": "floss-annual-sustenance",
+        "status": "active",
+        "name": "Annual Core Maintenance, Security Hardening, and Open Compute (FLOSS/fund)",
+        "description": "12-month milestone plan covering full-time-equivalent open-source maintenance of Sikemux and Anumana: Q1 formal threat model, SECURITY.md, SLSA release provenance, and cross-platform Linux/Windows/macOS CI stability; Q2 open ACP agent plugin SDK, E2EE iroh mesh relay hardening, and offline local-model agent workflows; Q3/Q4 scaling QuantCliff-128K deterministic benchmark coverage and upstream-merged FP4/FP8 inference kernels across vLLM, SGLang, FlashInfer, and llama.cpp.",
+        "amount": 25000,
+        "currency": "USD",
+        "frequency": "yearly",
+        "channels": [
+          "bank-transfer"
+        ]
+      },
+      {
+        "guid": "floss-starter-grant",
+        "status": "active",
+        "name": "Targeted Security, CI, and GPU Verification Grant (FLOSS/fund Minimum Tier)",
+        "description": "One-time $10,000 grant funding 6 months of dedicated CI/signing infrastructure, blind-fill Vault and MCP sandboxing security tests, and on-demand Blackwell/Ada GPU verification runs for open-source inference PRs and QuantCliff-128K releases.",
+        "amount": 10000,
+        "currency": "USD",
+        "frequency": "one-time",
+        "channels": [
+          "bank-transfer"
+        ]
+      },
+      {
+        "guid": "foss-united-milestones",
+        "status": "active",
+        "name": "FOSS United India Project Grant (12-Month Milestone Plan)",
+        "description": "Milestone-based Indian FOSS grant for Sikemux and Anumana (disbursed across 4 quarterly milestones): M1 (Months 1-3) Linux AppImage/Flatpak/AUR packaging, SECURITY.md, automated regression suite, and FOSS United community talk/blog; M2 (Months 4-6) Open local-LLM integration (llama.cpp/vLLM/Ollama first-class local agent workflows in Sikemux) + zero-cloud E2EE mobile pairing; M3 (Months 7-9) Public QuantCliff-128K v2 benchmark suite and open kernel verification CLI; M4 (Months 10-12) Maintainer documentation, contributor onboarding sprint, and sustainable v1.0 release.",
+        "amount": 700000,
+        "currency": "INR",
+        "frequency": "one-time",
+        "channels": [
+          "bank-transfer"
+        ]
+      },
+      {
+        "guid": "community-sponsor",
+        "status": "active",
+        "name": "Community Goodwill Sponsorship",
+        "description": "Contribute any amount via GitHub Sponsors to support ongoing open-source releases, bug fixes, and documentation.",
+        "amount": 0,
+        "currency": "USD",
+        "frequency": "one-time",
+        "channels": [
+          "github-sponsors",
+          "bank-transfer"
+        ]
+      }
+    ]
+  }
+}
