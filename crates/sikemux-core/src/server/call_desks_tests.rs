@@ -171,9 +171,9 @@ async fn with_no_chief_the_highest_lead_open_shows_it() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn proof_badge_only_attaches_to_worker_asks() {
+async fn proof_badge_is_not_attached_to_asks() {
     use crate::server::board::verifier::{self, NewReceipt};
-    use sikemux_view::proof::{ProofKind, ProofState, RiskTier};
+    use sikemux_view::proof::{ProofKind, RiskTier};
 
     let team = Team::new().await;
     team.chief();
@@ -245,12 +245,7 @@ async fn proof_badge_only_attaches_to_worker_asks() {
     };
 
     assert!(raise_for("chief", true).proof.is_none());
-
-    let worker_ask = raise_for("worker", false);
-    assert_eq!(
-        worker_ask.proof.as_ref().map(|b| b.state),
-        Some(ProofState::Verified)
-    );
+    assert!(raise_for("worker", false).proof.is_none());
 
     let mut chief_about = raise_for("chief", true);
     chief_about.about = Some(CallAsker {
@@ -260,8 +255,5 @@ async fn proof_badge_only_attaches_to_worker_asks() {
         chief: false,
     });
     let chief_about = placed(&team.core, chief_about);
-    assert_eq!(
-        chief_about.proof.as_ref().map(|b| b.state),
-        Some(ProofState::Verified)
-    );
+    assert!(chief_about.proof.is_none());
 }
