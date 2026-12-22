@@ -20,6 +20,7 @@ use super::helpers::{
     in_own_words, is_cancelling_prompt_error, is_command_request, params, with_pictures,
     BufferedSteer, AUTH_REQUIRED, CANCEL_RETRY_DELAYS, COMPACT, COMPACT_CANCEL_SETTLE,
 };
+use super::prefix_diff::{self, CacheCliffUsage, PrefixDiff};
 use super::turns::{MidTurnCompact, Turns};
 
 #[derive(Clone)]
@@ -529,15 +530,51 @@ impl Driver {
     pub(super) fn finish_answered(&self, turn: u64, answer: Result<Value, Value>) {
         let end = match answer {
             Ok(response) => {
-                let manual_compact = {
+                let cancelled =
+                    response.get("stopReason").and_then(Value::as_str) == Some("cancelled");
+                let (manual_compact, cliff_diag) = {
                     let mut turns = self.turns.locked();
-                    (turns.manual_compact_turn == Some(turn)).then(|| {
+                    let manual_compact = (turns.manual_compact_turn == Some(turn)).then(|| {
                         turns.manual_compact_turn = None;
                         turns.last_used
-                    })
+                    });
+                    let cliff_diag = if !cancelled {
+                        turns.completed_prompt_turns =
+                            turns.completed_prompt_turns.saturating_add(1);
+                        let completed = turns.completed_prompt_turns;
+                        if self.antigravity {
+                            CacheCliffUsage::from_response(&response)
+                                .filter(|usage| prefix_diff::is_cache_cliff(completed, usage))
+                                .map(|usage| {
+                                    let diff = match (
+                                        turns.prefix_baseline.as_ref(),
+                                        turns.prefix_current.as_ref(),
+                                    ) {
+                                        (Some(base), Some(curr)) => {
+                                            Some(PrefixDiff::compare(base, curr))
+                                        }
+                                        _ => None,
+                                    };
+                                    prefix_diff::format_diagnostic(
+                                        &turns.session_id,
+                                        completed,
+                                        &usage,
+                                        diff.as_ref(),
+                                    )
+                                })
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    (manual_compact, cliff_diag)
                 };
+                if let Some(line) = cliff_diag {
+                    eprintln!("{line}");
+                }
                 if let Some(used) = manual_compact {
-                    if response.get("stopReason").and_then(Value::as_str) != Some("cancelled") {
+                    if !cancelled {
                         self.sink.compacted(used);
                     }
                 }

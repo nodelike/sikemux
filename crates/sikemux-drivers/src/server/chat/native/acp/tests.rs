@@ -2947,3 +2947,110 @@ async fn antigravity_same_account_auth_error_does_not_open_fresh_session() {
     drop(driver);
     assert!(rx.recv().await.is_none());
 }
+
+#[test]
+fn prefix_fingerprint_is_byte_stable_and_pinpoints_diverging_section_without_leaking_secrets() {
+    use super::prefix_diff::{
+        format_diagnostic, is_cache_cliff, CacheCliffUsage, PrefixDiff, PrefixFingerprint,
+    };
+
+    let extras = [
+        ("personality", "Short persona"),
+        ("chat_visuals", "Visual rules"),
+    ];
+    let brief_v1 = "You are @Chief, this project's chief.\n\n\
+                    Rules:\n- #1 Keep secret token SUPER_SECRET_VALUE_99123 private.\n\n\
+                    Decided:\n- #10 Use SQLite.";
+    let brief_v2 = "You are @Chief, this project's chief.\n\n\
+                    Rules:\n- #1 Keep secret token SUPER_SECRET_VALUE_99123 private.\n\n\
+                    Decided:\n- #10 Use SQLite.\n- #11 Mutated decision.";
+
+    let fp1 = PrefixFingerprint::from_antigravity_parts(Some("TOOLS"), &extras, Some(brief_v1))
+        .expect("fingerprint built");
+    let fp1_again =
+        PrefixFingerprint::from_antigravity_parts(Some("TOOLS"), &extras, Some(brief_v1))
+            .expect("fingerprint built again");
+    let same = PrefixDiff::compare(&fp1, &fp1_again);
+    assert!(same.identical);
+    assert_eq!(same.reason, "prefix_stable_upstream_eviction");
+    assert_eq!(same.first_diverging_section, None);
+
+    let fp2 = PrefixFingerprint::from_antigravity_parts(Some("TOOLS"), &extras, Some(brief_v2))
+        .expect("mutated fingerprint built");
+    let diff = PrefixDiff::compare(&fp1, &fp2);
+    assert!(!diff.identical);
+    assert_eq!(diff.reason, "section_changed");
+    assert_eq!(
+        diff.first_diverging_section.as_deref(),
+        Some("brief:decided")
+    );
+    let expected_offset = Acp::antigravity_system_prompt(
+        Some("TOOLS"),
+        &["Short persona", "Visual rules"],
+        Some(brief_v2),
+    )
+    .unwrap()
+    .find("Decided:")
+    .unwrap();
+    assert_eq!(diff.byte_offset, Some(expected_offset));
+
+    let usage = CacheCliffUsage {
+        input_tokens: 18_000,
+        cache_read: 4_000,
+        cache_write: 0,
+        total_context: 22_000,
+    };
+    assert!(is_cache_cliff(2, &usage));
+    let line = format_diagnostic("session-abcdef1234567890", 2, &usage, Some(&diff));
+    assert!(line.contains("section=brief:decided"));
+    assert!(line.contains(&format!("byte_offset={expected_offset}")));
+    assert!(
+        !line.contains("SUPER_SECRET_VALUE_99123"),
+        "diagnostic line must never leak prompt text or secrets: {line}"
+    );
+}
+
+#[test]
+fn cache_cliff_predicate_ignores_first_turn_small_context_and_cache_hits() {
+    use super::prefix_diff::{is_cache_cliff, CacheCliffUsage};
+
+    let cliff_usage = CacheCliffUsage::from_response(&json!({
+        "usage": {
+            "inputTokens": 12_000,
+            "cachedReadTokens": 3_000,
+            "cachedWriteTokens": 0
+        }
+    }))
+    .expect("usage parsed");
+    assert!(!is_cache_cliff(1, &cliff_usage), "turn 1 is cold by design");
+    assert!(
+        is_cache_cliff(2, &cliff_usage),
+        "turn 2 with >10K tokens and <50% cache_read must trigger"
+    );
+
+    let small_usage = CacheCliffUsage::from_response(&json!({
+        "usage": {
+            "inputTokens": 8_000,
+            "cachedReadTokens": 500,
+            "cachedWriteTokens": 0
+        }
+    }))
+    .expect("small usage parsed");
+    assert!(
+        !is_cache_cliff(5, &small_usage),
+        "<=10K context must not trigger cache cliff"
+    );
+
+    let hit_usage = CacheCliffUsage::from_response(&json!({
+        "usage": {
+            "inputTokens": 5_000,
+            "cachedReadTokens": 45_000,
+            "cachedWriteTokens": 0
+        }
+    }))
+    .expect("hit usage parsed");
+    assert!(
+        !is_cache_cliff(3, &hit_usage),
+        ">=50% cache read is a hit, not a cliff"
+    );
+}

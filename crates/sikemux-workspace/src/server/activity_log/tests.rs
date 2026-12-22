@@ -353,3 +353,98 @@ fn activity_queries_use_indexes_and_checkpoint_truncates_wal() {
         "expected checkpoint_truncate to shrink WAL to 0 bytes"
     );
 }
+
+#[test]
+fn calibration_daily_migration_upserts_and_computes_all_seven_kpis() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let db = open(&dir.path().join(DATABASE)).expect("open migrated activity db");
+
+    let day = 20_500i64;
+    let mut ag_delta = CalibrationDelta {
+        asks_opened: 4,
+        asks_withdrawn: 1,
+        asks_taste_answered: 4,
+        asks_taste_picked_first: 3,
+        completed_works: 2,
+        work_reopened: 1,
+        grader_revisions: 1,
+        tool_calls: 20,
+        tool_failures: 4,
+        tool_retries_after_error: 2,
+        guard_blocks: 5,
+        guard_false_blocks: 1,
+        ..CalibrationDelta::default()
+    };
+    // Turn 1 (>10K, 0 cache_read): excluded from cache_eligible_turns.
+    ag_delta.add_turn_tokens(1, 20_000, 0, 0, 1_000);
+    // Turn 2 (>10K, 90% cache hit): eligible, not a cliff.
+    ag_delta.add_turn_tokens(2, 2_000, 18_000, 0, 500);
+    // Turn 3 (>100K, 20% cache_read): eligible + cliff + cold rewrite.
+    ag_delta.add_turn_tokens(3, 96_000, 24_000, 0, 1_000);
+    // Turn 4 (<=10K, 0 cache_read): too small to be eligible.
+    ag_delta.add_turn_tokens(4, 5_000, 0, 0, 200);
+
+    calibration::upsert(&db, day, "antigravity", &ag_delta).expect("insert calibration row");
+    calibration::upsert(
+        &db,
+        day,
+        "antigravity",
+        &CalibrationDelta {
+            completed_works: 2,
+            ..CalibrationDelta::default()
+        },
+    )
+    .expect("upsert calibration increment");
+
+    let rows = calibration::reported(&db, day, day + 1).expect("read calibration rows");
+    let row = rows
+        .get(&day)
+        .and_then(|map| map.get("antigravity"))
+        .expect("antigravity calibration row present");
+
+    assert_eq!(row.completed_works, 4);
+    assert_eq!(row.cache_eligible_turns, 2);
+    assert_eq!(row.cache_cliff_turns, 1);
+    assert_eq!(row.cold_rewrites, 1);
+    assert_eq!(row.fresh_input_tokens, 123_000);
+    assert_eq!(row.cache_read_tokens, 42_000);
+    assert_eq!(row.output_tokens, 2_700);
+
+    let kpis = row.kpis();
+    assert!((kpis.ask_interruption_rate.unwrap() - 1.0).abs() < 1e-9);
+    assert!((kpis.ask_rubber_stamp_rate.unwrap() - 0.75).abs() < 1e-9);
+    assert!((kpis.ask_withdrawn_rate.unwrap() - 0.25).abs() < 1e-9);
+    assert!((kpis.tool_failure_rate.unwrap() - 0.20).abs() < 1e-9);
+    assert!((kpis.tool_retry_after_error_rate.unwrap() - 0.50).abs() < 1e-9);
+    assert!((kpis.rework_rate.unwrap() - 0.50).abs() < 1e-9);
+    assert!((kpis.cache_cliff_rate.unwrap() - 0.50).abs() < 1e-9);
+    assert!((kpis.guard_false_block_rate.unwrap() - 0.20).abs() < 1e-9);
+    let expected_effective = (123_000.0 + 0.1 * 42_000.0 + 5.0 * 2_700.0) / 4.0;
+    assert!((kpis.effective_tokens_per_work.unwrap() - expected_effective).abs() < 1e-6);
+
+    let empty_kpis = ReportedCalibration::default().kpis();
+    assert_eq!(empty_kpis.ask_interruption_rate, None);
+    assert_eq!(empty_kpis.cache_cliff_rate, None);
+    assert_eq!(empty_kpis.guard_false_block_rate, None);
+
+    let mut tracker = calibration::ToolCallTracker::default();
+    assert!(!tracker.observe("agent-1", "git.commit", false));
+    assert!(!tracker.observe("agent-1", "task.list", true));
+    assert!(
+        tracker.observe("agent-1", "git.commit", true),
+        "same tool within 2 calls after error must count as retry"
+    );
+    assert!(!tracker.observe("agent-1", "browser.click", false));
+    assert!(!tracker.observe("agent-1", "task.list", true));
+    assert!(!tracker.observe("agent-1", "memory.list", true));
+    assert!(
+        !tracker.observe("agent-1", "browser.click", true),
+        "same tool after >2 intervening calls must not count as immediate retry"
+    );
+
+    drop(db);
+    let log = ActivityLog::new(Some(dir.path()));
+    let reported = log.reported_days(day, day + 1);
+    assert_eq!(reported.len(), 1);
+    assert_eq!(reported[0].calibration.get("antigravity"), Some(row));
+}

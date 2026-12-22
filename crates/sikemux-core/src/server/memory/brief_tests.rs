@@ -816,3 +816,156 @@ async fn dynamic_tail_and_jit_enforce_budgets_glob_matching_and_live_goals() {
         "live goal tag should appear when goal card is active: {line_live}"
     );
 }
+
+#[test]
+fn more_hints_are_count_free_for_prefix_cache_stability() {
+    for (label, small, large) in [
+        ("notes", more_notes_hint(1), more_notes_hint(420)),
+        (
+            "decisions",
+            more_decisions_hint(2),
+            more_decisions_hint(549),
+        ),
+        ("personal", more_personal_hint(1), more_personal_hint(99)),
+        ("space", more_space_hint(1), more_space_hint(99)),
+        ("org", more_org_hint(1), more_org_hint(99)),
+        (
+            "pinned_knowledge",
+            more_pinned_knowledge_hint(1),
+            more_pinned_knowledge_hint(99),
+        ),
+        ("topics", more_topics_hint(1), more_topics_hint(99)),
+    ] {
+        assert_eq!(small, large, "{label} hint must be count-free");
+        assert!(
+            small.contains("memory_list"),
+            "{label} hint must point to memory_list: {small}"
+        );
+        assert!(
+            !small.chars().any(|ch| ch.is_ascii_digit()),
+            "{label} hint must not embed volatile counts: {small}"
+        );
+    }
+}
+
+#[test]
+fn cap_lines_stays_byte_identical_when_omitted_count_grows() {
+    let make_notes = |count: u64| -> Vec<String> {
+        (1..=count)
+            .map(|id| agent_note(id, &format!("Stable note #{id}"), &agent_learned(id)))
+            .collect()
+    };
+    let (capped_20, omitted_20) = cap_lines(
+        make_notes(20),
+        MAX_WORKER_AGENT_NOTES,
+        MAX_WORKER_AGENT_NOTES_CHARS,
+        more_notes_hint,
+    );
+    let (capped_80, omitted_80) = cap_lines(
+        make_notes(80),
+        MAX_WORKER_AGENT_NOTES,
+        MAX_WORKER_AGENT_NOTES_CHARS,
+        more_notes_hint,
+    );
+    assert!(omitted_20 > 0 && omitted_80 > omitted_20);
+    assert_eq!(
+        capped_20, capped_80,
+        "capped pinned prefix must remain byte-identical as omitted note counts grow"
+    );
+}
+
+#[test]
+fn personal_and_space_blocks_are_byte_identical_across_order_and_time() {
+    let build_state = |reverse: bool| {
+        let mut state = State::default();
+        let mut personal = Held::new(PERSONAL, Store::Personal);
+        let mut rule_ids: Vec<u64> = (1..=6).collect();
+        let mut fact_ids: Vec<u64> = (101..=112).collect();
+        if reverse {
+            rule_ids.reverse();
+            fact_ids.reverse();
+        }
+        for id in rule_ids {
+            personal.rules.push(MemoryRule {
+                id,
+                text: format!("Rule {id}"),
+                sensitive: false,
+                learned: person_learned(id),
+                was: None,
+                moved: None,
+                pinned: id == 5,
+                supersedes: None,
+                superseded_by: None,
+                sync_id: None,
+                updated_at: None,
+                anchored_paths: Vec::new(),
+                anchored_sha: None,
+                stale: None,
+            });
+        }
+        for id in fact_ids {
+            personal.knowledge.push(Knowledge {
+                id,
+                text: format!("Fact {id}"),
+                about: Vec::new(),
+                sensitive: false,
+                check: None,
+                learned: person_learned(id),
+                was: None,
+                checked: None,
+                stale: None,
+                moved: None,
+                pinned: id == 110,
+                supersedes: None,
+                superseded_by: None,
+                sync_id: None,
+                updated_at: None,
+                anchored_paths: Vec::new(),
+                anchored_sha: None,
+            });
+        }
+        state.held.insert(PERSONAL.to_owned(), personal);
+
+        let mut space = Held::new("space:alpha", Store::Space);
+        let mut space_ids: Vec<u64> = (201..=205).collect();
+        if reverse {
+            space_ids.reverse();
+        }
+        for id in space_ids {
+            space.rules.push(MemoryRule {
+                id,
+                text: format!("Space rule {id}"),
+                sensitive: false,
+                learned: person_learned(id),
+                was: None,
+                moved: None,
+                pinned: id == 204,
+                supersedes: None,
+                superseded_by: None,
+                sync_id: None,
+                updated_at: None,
+                anchored_paths: Vec::new(),
+                anchored_sha: None,
+                stale: None,
+            });
+        }
+        state.held.insert("space:alpha".to_owned(), space);
+        state
+            .space_names
+            .insert("alpha".to_owned(), "Alpha".to_owned());
+        state
+    };
+
+    let state_a = build_state(false);
+    let state_b = build_state(true);
+
+    let p_t1 = collect_personal(&state_a, Some(1_000), true);
+    let p_t2 = collect_personal(&state_b, Some(999_999_999), true);
+    assert_eq!(p_t1.lines, p_t2.lines);
+    assert_eq!(p_t1.agent_notes, p_t2.agent_notes);
+
+    let s_t1 = collect_space_for_id(&state_a, "alpha", "Alpha", Some(1_000), true).unwrap();
+    let s_t2 = collect_space_for_id(&state_b, "alpha", "Alpha", Some(999_999_999), true).unwrap();
+    assert_eq!(s_t1.lines, s_t2.lines);
+    assert_eq!(s_t1.agent_notes, s_t2.agent_notes);
+}

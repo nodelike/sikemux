@@ -10,6 +10,7 @@ use std::sync::Arc;
 use rusqlite::{params, Connection};
 use sikemux_process::clock::epoch_ms;
 
+use super::calibration::{self, CalibrationDelta};
 use super::{in_background, ActivityLog, DAY_MS};
 
 pub const TABLES: &str = "CREATE TABLE model_calls (
@@ -92,6 +93,18 @@ impl ActivityLog {
         let today = epoch_ms() as i64 / DAY_MS;
         let rolls = self.rolled_day.swap(today, Ordering::AcqRel) < today;
         in_background(move || {
+            let mut per_day: BTreeMap<i64, CalibrationDelta> = BTreeMap::new();
+            for call in &calls {
+                let turn_number = log.next_chat_turn(&chat);
+                let day = (call.at_ms as i64).div_euclid(DAY_MS);
+                per_day.entry(day).or_default().add_turn_tokens(
+                    turn_number,
+                    call.input,
+                    call.cache_read,
+                    call.cache_write,
+                    call.output,
+                );
+            }
             log.with_database_write(|db| {
                 let saving = db.unchecked_transaction()?;
                 for call in &calls {
@@ -108,6 +121,9 @@ impl ActivityLog {
                             call.output as i64
                         ],
                     )?;
+                }
+                for (day, delta) in &per_day {
+                    calibration::upsert(&saving, *day, "claude", delta)?;
                 }
                 for compaction in &compactions {
                     let cost = compaction.cost.as_ref();

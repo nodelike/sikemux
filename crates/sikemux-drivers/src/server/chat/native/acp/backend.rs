@@ -29,6 +29,7 @@ use super::helpers::{
     account_of, antigravity_compact_focus, compact_word, describe, initialize, is_antigravity,
     on_free_models, params, server_names, set, spawn, with_pictures, Refused, IDLE_COMPACT_WAIT,
 };
+use super::prefix_diff::PrefixFingerprint;
 use super::prompt::{Driver, PromptTarget};
 use super::turns::{reconcile_adopted_turns, Turns};
 use super::Asked;
@@ -410,10 +411,22 @@ impl Acp {
             .or(launch.effort);
         self.process.stop().await;
         self.driver.sink.hush();
+        let (prev_baseline, prev_turns) = {
+            let turns = self.driver.turns.locked();
+            (turns.prefix_baseline.clone(), turns.completed_prompt_turns)
+        };
         let brief = self.kept.brief.clone();
-        *self = Self::begin(&launch, brief.as_deref(), self.driver.sink.clone())
+        let reopened = Self::begin(&launch, brief.as_deref(), self.driver.sink.clone())
             .await?
             .0;
+        if prev_baseline.is_some() || prev_turns > 0 {
+            let mut turns = reopened.driver.turns.locked();
+            if let Some(baseline) = prev_baseline {
+                turns.prefix_baseline = Some(baseline);
+            }
+            turns.completed_prompt_turns = prev_turns;
+        }
+        *self = reopened;
         Ok(())
     }
 
@@ -447,16 +460,24 @@ impl Acp {
         if driver.antigravity {
             let offers = servers::offers_sikemux_tools(servers);
             let tools = offers.then(|| driver.sink.tool_instructions()).flatten();
-            let mut extras: Vec<&str> = Vec::new();
+            let mut labeled_extras: Vec<(&str, &str)> = Vec::new();
             if offers {
-                extras.extend(crate::server::gestures::prompt_lines(
-                    driver.sink.gifs_enabled(),
-                ));
-                extras.push(antigravity::COLLISIONS);
+                if driver.sink.gifs_enabled() {
+                    labeled_extras.push(("personality", crate::server::gestures::PERSONALITY));
+                }
+                labeled_extras.push(("chat_visuals", crate::server::gestures::CHAT_VISUALS));
+                labeled_extras.push(("antigravity_collisions", antigravity::COLLISIONS));
             }
+            let extras: Vec<&str> = labeled_extras.iter().map(|(_, text)| *text).collect();
             let mut ag = serde_json::Map::new();
             if let Some(append) = Self::antigravity_system_prompt(tools, &extras, brief) {
                 ag.insert("systemPrompt".into(), json!({ "append": append }));
+                let fp = PrefixFingerprint::from_antigravity_parts(tools, &labeled_extras, brief);
+                let mut turns = driver.turns.locked();
+                if turns.prefix_baseline.is_none() {
+                    turns.prefix_baseline = fp.clone();
+                }
+                turns.prefix_current = fp;
             }
             if !ag.is_empty() {
                 meta.get_or_insert_with(Meta::new)

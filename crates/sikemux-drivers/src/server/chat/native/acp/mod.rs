@@ -4,6 +4,7 @@ mod backend;
 mod compact;
 mod helpers;
 mod options;
+mod prefix_diff;
 mod prompt;
 mod reader;
 mod turns;
