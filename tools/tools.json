@@ -1677,7 +1677,7 @@
           "maxLength": 4096
         },
         "width": {
-          "description": "Default 1120 already runs 390px mobileCheck; pass 390 only for a phone shot",
+          "description": "1120 runs 390px check too; 390 for phone shot",
           "type": "integer",
           "minimum": 240,
           "maximum": 1600
@@ -1689,7 +1689,7 @@
           "maxLength": 20000
         },
         "picture": {
-          "description": "false skips the image and returns compact desktop+mobile lint/console JSON (use while iterating); default true for final visual check",
+          "description": "false skips image, returns lint/console JSON; default true",
           "type": "boolean"
         },
         "fullPage": {
@@ -2344,7 +2344,7 @@
         },
         "addAccount": {
           "type": "boolean",
-          "description": "Ask to add another account for the requested multi-account harness(es)"
+          "description": "Add another account for multi-account harness(es)"
         },
         "why": {
           "type": "string",
@@ -2422,7 +2422,6 @@
           "type": "boolean"
         },
         "lifecycle": {
-          "description": "Work lifecycle: finite (default) or standing",
           "type": "string",
           "enum": [
             "finite",
@@ -2493,7 +2492,6 @@
           ]
         },
         "lifecycle": {
-          "description": "Switch work lifecycle between finite and standing",
           "type": "string",
           "enum": [
             "finite",
@@ -2501,12 +2499,12 @@
           ]
         },
         "result": {
-          "description": "With dropped: why, in a few words",
+          "description": "With dropped: brief reason",
           "type": "string",
           "maxLength": 16384
         },
         "replacedBy": {
-          "description": "With dropped: the task that takes its place",
+          "description": "With dropped: replacement task",
           "type": "integer",
           "minimum": 1
         },
@@ -2524,7 +2522,7 @@
           "minimum": 0
         },
         "asked": {
-          "description": "Instead of task: close the person's ask number",
+          "description": "Close person's ask # instead of task",
           "type": "integer",
           "minimum": 1
         },
@@ -2835,7 +2833,7 @@
           "type": "boolean"
         },
         "work": {
-          "description": "Standing work task number",
+          "description": "Work #",
           "type": "integer",
           "minimum": 1
         },
