@@ -6,8 +6,7 @@ use gpui_kit::component::menu::{ContextMenuExt, PopupMenu};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     div, px, AnyElement, App, ClickEvent, ClipboardItem, Context, DismissEvent, FontWeight,
-    InteractiveElement, IntoElement, ParentElement, SharedString, StatefulInteractiveElement,
-    Styled, Window,
+    InteractiveElement, IntoElement, ParentElement, SharedString, Styled, Window,
 };
 use sikemux_calls::call;
 use sikemux_calls::workspace::UpdateProjectParams;
@@ -820,80 +819,6 @@ fn rollup(bench: &Workbench, folded: &Folded, cx: &App) -> Option<gpui_kit::AnyE
         .flatten()
 }
 
-/// Quiet tail on the active project's Changes tree row (`5 ↑2 ↓1`), clicking syncs when ahead/behind.
-fn changes_tail(bench: &Workbench, cx: &Context<Workbench>) -> Option<AnyElement> {
-    let git = bench.project()?.git.as_ref()?;
-    let files = match bench.feeds.in_front().git_status.as_ref() {
-        Some(Ok(status)) => status.files.len() as u32,
-        _ => git.files,
-    };
-    let (ahead, behind) = match bench.feeds.in_front().git_status.as_ref() {
-        Some(Ok(status)) => (
-            u32::try_from(status.ahead).unwrap_or(0),
-            u32::try_from(status.behind).unwrap_or(0),
-        ),
-        _ => (git.ahead, git.behind),
-    };
-    if files == 0 && ahead == 0 && behind == 0 {
-        return None;
-    }
-    let t = Tokens::get(cx).clone();
-    let can_sync = ahead > 0 || behind > 0;
-    let tip = if can_sync {
-        t!("Sync: pull, then push")
-    } else {
-        t!("Open Changes")
-    };
-    Some(
-        div()
-            .id("surface-changes-tail")
-            .ml_auto()
-            .flex_none()
-            .h(px(17.))
-            .px(px(5.))
-            .rounded(radius_1())
-            .flex()
-            .items_center()
-            .gap(px(5.))
-            .cursor_pointer()
-            .text_size(crate::theme::ui_text(TEXT_3XS))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(t.text_tertiary)
-            .hover(move |style| style.bg(t.surface_hover).text_color(t.text_secondary))
-            .tooltip(ui::tooltip(tip))
-            .clicks(cx.listener(move |bench, _, _, cx| {
-                cx.stop_propagation();
-                if can_sync {
-                    bench.sync_git(cx);
-                } else {
-                    bench.open_git(cx);
-                }
-            }))
-            .when(files > 0, |tail| tail.child(files.to_string()))
-            .when(ahead > 0, |tail| {
-                tail.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .text_color(t.live)
-                        .child(ui::icon(Icon::ArrowUp, 9.).text_color(t.live))
-                        .child(ahead.to_string()),
-                )
-            })
-            .when(behind > 0, |tail| {
-                tail.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .text_color(t.warn)
-                        .child(ui::icon(Icon::ArrowDown, 9.).text_color(t.warn))
-                        .child(behind.to_string()),
-                )
-            })
-            .into_any_element(),
-    )
-}
-
 /// The project's surfaces, its pages and its Playbook, hung off a spine with a tick to each, the
 /// one in front lit.
 fn surfaces(
@@ -907,14 +832,7 @@ fn surfaces(
     for (index, surface) in crate::pane_kind::SURFACES.into_iter().enumerate() {
         let (kind, command) = (surface.kind, surface.command);
         let bench = bench.clone();
-        let git_tail = (kind == PaneKind::Git)
-            .then(|| changes_tail(workbench, cx))
-            .flatten();
-        let keys = if git_tail.is_some() {
-            None
-        } else {
-            keymap::hint(command, cx)
-        };
+        let keys = keymap::hint(command, cx);
         let row = tree_row(
             SharedString::from(format!("surface-{index}")),
             crate::pane_kind::of(kind).icon,
@@ -924,7 +842,6 @@ fn surfaces(
             keys,
             cx,
         )
-        .children(git_tail)
         .clicks(move |_, window, cx| {
             if let Some(page) = crate::pane_kind::page_of(kind) {
                 let _ = bench.update(cx, |bench, cx| {
