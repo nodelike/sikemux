@@ -163,3 +163,157 @@ async fn continuation_cursor_advances_to_subsequent_turn_and_handles_restarts() 
     assert!(read_chat(&target, &feed, Some(&format!("{}:0+0", feed.id()))).is_err());
     assert!(read_chat(&target, &feed, Some(&format!("{}:0+abc", feed.id()))).is_err());
 }
+
+fn large_audit_report() -> String {
+    (0..55)
+        .map(|i| {
+            format!(
+                "## Audit Section {i:02}\nFinding {i:02}: {}",
+                "evidence ".repeat(48).trim_end()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+fn read_all_answer_pages(target: &Listed, feed: &Arc<Feed>) -> String {
+    let mut cursor: Option<String> = None;
+    let mut chunks = Vec::new();
+    for _ in 0..12 {
+        let page = read_chat(target, feed, cursor.as_deref()).unwrap();
+        let turns = page["turns"].as_array().unwrap();
+        assert_eq!(turns.len(), 1, "expected single substantive turn: {page}");
+        let turn = &turns[0];
+        let answer = turn["answer"]
+            .as_str()
+            .expect("substantive report must stay in answer, not truncated said");
+        assert!(
+            !answer.contains("Context compacted"),
+            "compaction ack must never replace final answer: {answer}"
+        );
+        let body = answer
+            .split_once("\n\n[truncated:")
+            .map_or(answer, |(head, _)| head);
+        chunks.push(body.to_owned());
+        cursor = page["cursor"].as_str().map(str::to_owned);
+        if !page["more"].as_bool().unwrap() {
+            break;
+        }
+    }
+    chunks.join("\n")
+}
+
+#[tokio::test]
+async fn autocompact_preserves_large_final_report_in_agent_read_and_last_answer() {
+    let report = large_audit_report();
+    assert!(report.len() > 24 * 1024);
+    let target = listed("agent-amaryllis", "Amaryllis", "antigravity", Reach::Chat);
+
+    // 1. Trailing compaction status tool row inside the finished turn.
+    let feed = Feed::new("agent-amaryllis".into(), PermissionMode::Auto, None);
+    feed.emit(ChatEventKind::Prompt, json!({ "text": "Run full audit" }));
+    feed.emit(ChatEventKind::TurnStarted, json!({}));
+    feed.emit(
+        ChatEventKind::SessionUpdate,
+        json!({
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": report }
+            }
+        }),
+    );
+    feed.emit(
+        ChatEventKind::SessionUpdate,
+        json!({ "update": sikemux_fold::update::compaction("cmp-1", true, "in_progress", None) }),
+    );
+    feed.emit(
+        ChatEventKind::SessionUpdate,
+        json!({ "update": sikemux_fold::update::compaction("cmp-1", false, "completed", None) }),
+    );
+    feed.emit(
+        ChatEventKind::TurnCompleted,
+        json!({ "stopReason": "end_turn" }),
+    );
+    assert_eq!(feed.last_answer().as_deref(), Some(report.as_str()));
+    let rebuilt = read_all_answer_pages(&target, &feed);
+    assert!(rebuilt.contains("## Audit Section 00"));
+    assert!(rebuilt.contains("## Audit Section 54"));
+
+    // 2. Trailing internal /compact turn replying with Antigravity's canned compaction ack.
+    let feed = Feed::new("agent-amaryllis".into(), PermissionMode::Auto, None);
+    emit_turn(&feed, "Run full audit", &report);
+    emit_turn(
+        &feed,
+        "/compact Sikemux keeps the record of this chat.",
+        "Context compacted. Ready for the next instruction.",
+    );
+    assert_eq!(feed.last_answer().as_deref(), Some(report.as_str()));
+    let rebuilt = read_all_answer_pages(&target, &feed);
+    assert!(rebuilt.contains("## Audit Section 00"));
+    assert!(rebuilt.contains("## Audit Section 54"));
+
+    // 3. Trailing unprompted compaction turn (no Prompt event) after Turn 1.
+    let feed = Feed::new("agent-amaryllis".into(), PermissionMode::Auto, None);
+    emit_turn(&feed, "Run full audit", &report);
+    feed.emit(ChatEventKind::TurnStarted, json!({}));
+    feed.emit(
+        ChatEventKind::SessionUpdate,
+        json!({
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Context compacted. Ready for the next instruction." }
+            }
+        }),
+    );
+    feed.emit(
+        ChatEventKind::TurnCompleted,
+        json!({ "stopReason": "end_turn" }),
+    );
+    assert_eq!(feed.last_answer().as_deref(), Some(report.as_str()));
+    let rebuilt = read_all_answer_pages(&target, &feed);
+    assert!(rebuilt.contains("## Audit Section 00"));
+    assert!(rebuilt.contains("## Audit Section 54"));
+
+    // 4. Same-turn tool call followed by a leaked compaction ack must not demote the 26 KB report
+    // into 2 KB truncated `said`.
+    let feed = Feed::new("agent-amaryllis".into(), PermissionMode::Auto, None);
+    feed.emit(ChatEventKind::Prompt, json!({ "text": "Run full audit" }));
+    feed.emit(ChatEventKind::TurnStarted, json!({}));
+    feed.emit(
+        ChatEventKind::SessionUpdate,
+        json!({
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": report }
+            }
+        }),
+    );
+    feed.emit(
+        ChatEventKind::SessionUpdate,
+        json!({
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-1",
+                "title": "update_steps",
+                "status": "completed"
+            }
+        }),
+    );
+    feed.emit(
+        ChatEventKind::SessionUpdate,
+        json!({
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Context compacted. Ready for the next instruction." }
+            }
+        }),
+    );
+    feed.emit(
+        ChatEventKind::TurnCompleted,
+        json!({ "stopReason": "end_turn" }),
+    );
+    assert_eq!(feed.last_answer().as_deref(), Some(report.as_str()));
+    let rebuilt = read_all_answer_pages(&target, &feed);
+    assert!(rebuilt.contains("## Audit Section 00"));
+    assert!(rebuilt.contains("## Audit Section 54"));
+}

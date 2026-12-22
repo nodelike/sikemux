@@ -80,11 +80,20 @@ impl Said {
             ChatEventKind::SessionUpdate => match UpdateKind::within(&event.payload)? {
                 UpdateKind::AgentMessageChunk => text("/update/content/text").map(Said::Message),
                 UpdateKind::UserMessageChunk => text("/update/content/text").map(Said::Asked),
-                UpdateKind::ToolCall | UpdateKind::ToolCallUpdate => Some(Said::Tool {
-                    id: text("/update/toolCallId")?,
-                    title: text("/update/title"),
-                    failed: text("/update/status").as_deref() == Some("failed"),
-                }),
+                UpdateKind::ToolCall | UpdateKind::ToolCallUpdate => {
+                    if event
+                        .payload
+                        .get("update")
+                        .is_some_and(sikemux_fold::update::is_compaction)
+                    {
+                        return None;
+                    }
+                    Some(Said::Tool {
+                        id: text("/update/toolCallId")?,
+                        title: text("/update/title"),
+                        failed: text("/update/status").as_deref() == Some("failed"),
+                    })
+                }
                 _ => None,
             },
             _ => None,

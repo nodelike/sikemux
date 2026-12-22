@@ -709,6 +709,7 @@ impl Backend for Acp {
             if turns.compacting {
                 return Ok(());
             }
+            turns.clear_post_compact_drain();
             turns.compacting = true;
         }
         let focus = antigravity_compact_focus(&self.driver.sink.keep_list());

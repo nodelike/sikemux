@@ -163,6 +163,7 @@ impl Driver {
                 turns.compacting = false;
                 turns.mid_turn_compact = MidTurnCompact::Idle;
                 turns.mid_turn_compact_continued = false;
+                turns.clear_mid_turn_compact_buffer();
                 turns.compact_done.notify_waiters();
                 drop(turns);
                 self.sink.compaction_over();
@@ -313,6 +314,7 @@ impl Driver {
             succeeded,
             embedded_context,
             images,
+            buffered_chunks,
         ) = {
             let mut turns = self.turns.locked();
             if turns.mid_turn_compact != (MidTurnCompact::Compacting { turn }) {
@@ -325,7 +327,17 @@ impl Driver {
             let used = turns.last_used;
             let user_cancelled = turns.cancelled == turn || turns.gone;
             let gone = turns.gone;
-            let continued = std::mem::take(&mut turns.mid_turn_compact_continued);
+            let mut continued = std::mem::take(&mut turns.mid_turn_compact_continued);
+            let buffered_chunks = if !continued
+                && !turns.mid_turn_compact_text.trim().is_empty()
+                && !sikemux_fold::update::is_compact_ack(&turns.mid_turn_compact_text)
+            {
+                continued = true;
+                turns.take_mid_turn_compact_chunks()
+            } else {
+                turns.clear_mid_turn_compact_buffer();
+                Vec::new()
+            };
             let carried_on = turns.prompted == turn && turns.unanswered > 0;
             if !carried_on {
                 turns.in_flight_tools.clear();
@@ -361,8 +373,12 @@ impl Driver {
                 succeeded,
                 turns.embedded_context,
                 turns.images,
+                buffered_chunks,
             )
         };
+        for (sid, item) in buffered_chunks {
+            self.deliver_update(&sid, item);
+        }
         if succeeded {
             self.sink.compacted(post_used);
         }
@@ -371,7 +387,10 @@ impl Driver {
             return;
         }
         if user_cancelled {
-            self.turns.locked().mid_turn_compact = MidTurnCompact::Idle;
+            let mut turns = self.turns.locked();
+            turns.mid_turn_compact = MidTurnCompact::Idle;
+            turns.start_post_compact_drain();
+            drop(turns);
             if !gone {
                 self.sink.end_turn(
                     turn,

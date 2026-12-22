@@ -149,7 +149,10 @@ impl Replay {
             let cleaned = sikemux_fold::strip_trailing_lone_dash(&chunk)
                 .unwrap_or(&chunk)
                 .trim();
-            if cleaned.is_empty() || sikemux_fold::says_nothing(cleaned) {
+            if cleaned.is_empty()
+                || sikemux_fold::says_nothing(cleaned)
+                || sikemux_fold::update::is_compact_ack(cleaned)
+            {
                 return;
             }
             if let Some(exchange) = exchanges.last_mut() {
@@ -346,9 +349,69 @@ impl Replay {
     /// tool call, or before it when it wrote nothing after.
     pub(in super::super) fn last_answer(&self) -> Option<String> {
         let mut pieces: Vec<&str> = Vec::new();
+        let mut saw_real_tool = false;
+        let mut saw_compact_ack = false;
+        let mut in_turn = false;
+
+        let finalize_pieces =
+            |pieces: &mut Vec<&str>, saw_compact_ack: &mut bool| -> Option<String> {
+                if pieces.is_empty() {
+                    return None;
+                }
+                let answer: String = pieces.drain(..).rev().collect();
+                let trimmed = answer.trim();
+                if trimmed.is_empty() {
+                    return None;
+                }
+                if sikemux_fold::update::is_compact_ack(trimmed) {
+                    *saw_compact_ack = true;
+                    return None;
+                }
+                Some(trimmed.to_owned())
+            };
+
         for entry in self.entries.iter().rev() {
             match entry.event.kind {
-                ChatEventKind::TurnStarted | ChatEventKind::Prompt => break,
+                ChatEventKind::TurnCompleted => {
+                    if in_turn {
+                        if let Some(answer) = finalize_pieces(&mut pieces, &mut saw_compact_ack) {
+                            return Some(answer);
+                        }
+                        if saw_real_tool || !saw_compact_ack {
+                            return None;
+                        }
+                        saw_real_tool = false;
+                        saw_compact_ack = false;
+                    }
+                    in_turn = true;
+                    continue;
+                }
+                ChatEventKind::Prompt => {
+                    let text = entry
+                        .event
+                        .payload
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let is_compact_prompt = sikemux_fold::update::is_compact_command(text);
+                    if let Some(answer) = finalize_pieces(&mut pieces, &mut saw_compact_ack) {
+                        return Some(answer);
+                    }
+                    if !is_compact_prompt || saw_real_tool {
+                        return None;
+                    }
+                    saw_real_tool = false;
+                    saw_compact_ack = false;
+                    in_turn = false;
+                    continue;
+                }
+                ChatEventKind::TurnStarted => {
+                    in_turn = true;
+                    if let Some(answer) = finalize_pieces(&mut pieces, &mut saw_compact_ack) {
+                        return Some(answer);
+                    }
+                    continue;
+                }
                 ChatEventKind::SessionUpdate => {}
                 _ => continue,
             }
@@ -356,10 +419,35 @@ impl Replay {
             if self.work.in_subagent(payload) {
                 continue;
             }
+            in_turn = true;
             match UpdateKind::within(payload) {
-                Some(UpdateKind::UserMessageChunk) => break,
-                Some(UpdateKind::ToolCall | UpdateKind::ToolCallUpdate) if !pieces.is_empty() => {
-                    break
+                Some(UpdateKind::UserMessageChunk) => {
+                    let text = payload
+                        .pointer("/update/content/text")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let is_compact_prompt = sikemux_fold::update::is_compact_command(text);
+                    if let Some(answer) = finalize_pieces(&mut pieces, &mut saw_compact_ack) {
+                        return Some(answer);
+                    }
+                    if !is_compact_prompt || saw_real_tool {
+                        return None;
+                    }
+                    saw_real_tool = false;
+                    saw_compact_ack = false;
+                    in_turn = false;
+                }
+                Some(UpdateKind::ToolCall | UpdateKind::ToolCallUpdate) => {
+                    if payload
+                        .get("update")
+                        .is_some_and(sikemux_fold::update::is_compaction)
+                    {
+                        continue;
+                    }
+                    if let Some(answer) = finalize_pieces(&mut pieces, &mut saw_compact_ack) {
+                        return Some(answer);
+                    }
+                    saw_real_tool = true;
                 }
                 Some(UpdateKind::AgentMessageChunk) => {
                     if let Some(text) = payload
@@ -372,9 +460,7 @@ impl Replay {
                 _ => {}
             }
         }
-        let answer: String = pieces.into_iter().rev().collect();
-        let answer = answer.trim();
-        (!answer.is_empty()).then(|| answer.to_owned())
+        finalize_pieces(&mut pieces, &mut saw_compact_ack)
     }
 
     /// Whether the chat ran anything beyond reading: a command that does more

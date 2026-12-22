@@ -97,6 +97,7 @@ impl Driver {
                     turns.prompt_settled.notify_waiters();
                     let was = std::mem::take(&mut turns.compacting);
                     if was {
+                        turns.start_post_compact_drain();
                         turns.compact_done.notify_waiters();
                     }
                     (was, turns.last_used)
@@ -162,7 +163,10 @@ impl Driver {
                             | UpdateKind::ToolCall
                     )
                 );
-                if !output || turns.unanswered > 0 || turns.mid_turn_compact != MidTurnCompact::Idle
+                if !output
+                    || turns.unanswered > 0
+                    || turns.compacting
+                    || turns.mid_turn_compact != MidTurnCompact::Idle
                 {
                     return;
                 }
@@ -191,6 +195,62 @@ impl Driver {
                 driver.sink.work_ended(StopReason::EndTurn);
             }
         });
+    }
+
+    pub(super) fn deliver_update(&self, session_id: &str, mut update: Value) {
+        if self.antigravity {
+            if !self.sink.reloading() {
+                if antigravity::is_network_issue_notice(&update) {
+                    self.turns.locked().saw_network_notice = true;
+                    return;
+                }
+                if matches!(
+                    UpdateKind::of(&update),
+                    Some(
+                        UpdateKind::AgentMessageChunk
+                            | UpdateKind::AgentThoughtChunk
+                            | UpdateKind::ToolCall
+                    )
+                ) {
+                    self.turns.locked().saw_network_notice = false;
+                }
+            }
+            self.track_antigravity_tool(&update);
+            if !self.sink.reloading()
+                && UpdateKind::of(&update) == Some(UpdateKind::AgentMessageChunk)
+            {
+                if let Some(text) = update
+                    .pointer("/content/text")
+                    .and_then(Value::as_str)
+                    .filter(|text| antigravity::is_unknown_model_key_text(text))
+                {
+                    self.turns.locked().unknown_model_key = Some(text.trim().to_owned());
+                }
+            }
+            if !self.sink.reloading() {
+                self.asked_questions.record(&update);
+            }
+            if let Some((card, prompt)) = antigravity::spawn(&update) {
+                if card.is_null() {
+                    return;
+                }
+                if let Some(prompt) = prompt.filter(|_| !self.sink.reloading()) {
+                    self.follow_subagent(session_id, &card, prompt);
+                }
+                return self.sink.update(session_id, card);
+            }
+            if let Some(plan) = antigravity::plan_update(&update) {
+                if plan.is_null() {
+                    return;
+                }
+                return self.sink.update(session_id, plan);
+            }
+            antigravity::as_common_call(&mut update, &self.servers, Some(&self.gateway_calls));
+        }
+        mcp_calls::as_mcp_call(&mut update, &self.servers);
+        offer_compact(&mut update, self.compact);
+        self.follow_unprompted(&update);
+        self.sink.update(session_id, update);
     }
 
     fn follow_subagent(&self, parent: &str, card: &Value, prompt: String) {
@@ -280,92 +340,132 @@ impl Reads for Driver {
                             }
                         }
                     } else {
-                        let should_flush = {
+                        enum Delivery {
+                            Single(Value),
+                            Many(Vec<(String, Value)>),
+                            Drop,
+                        }
+                        let kind = UpdateKind::of(&update);
+                        let chunk_text = (kind == Some(UpdateKind::AgentMessageChunk))
+                            .then(|| update.pointer("/content/text").and_then(Value::as_str))
+                            .flatten();
+                        let (delivery, should_flush) = {
                             let mut turns = self.turns.locked();
-                            if turns.hides_updates() {
-                                return;
-                            }
-                            if UpdateKind::of(&update) == Some(UpdateKind::UserMessageChunk)
-                                && !turns.session_id.is_empty()
+                            if turns.hides_updates()
+                                || (kind == Some(UpdateKind::UserMessageChunk)
+                                    && !turns.session_id.is_empty())
                             {
-                                return;
-                            }
-                            if turns.mid_turn_compacting()
-                                && matches!(
-                                    UpdateKind::of(&update),
-                                    Some(
-                                        UpdateKind::AgentMessageChunk
-                                            | UpdateKind::AgentThoughtChunk
-                                            | UpdateKind::ToolCall
-                                    )
-                                )
+                                (Delivery::Drop, false)
+                            } else if !self.sink.reloading() && turns.mid_turn_compacting() {
+                                if !turns.mid_turn_compact_continued {
+                                    if matches!(
+                                        kind,
+                                        Some(UpdateKind::ToolCall | UpdateKind::ToolCallUpdate)
+                                    ) && sikemux_fold::update::is_compaction(&update)
+                                    {
+                                        (Delivery::Drop, false)
+                                    } else if let Some(text) = chunk_text {
+                                        turns.mid_turn_compact_text.push_str(text);
+                                        turns
+                                            .mid_turn_compact_chunks
+                                            .push((session_id.to_owned(), update));
+                                        if sikemux_fold::update::may_be_compact_ack_prefix(
+                                            &turns.mid_turn_compact_text,
+                                        ) {
+                                            (Delivery::Drop, false)
+                                        } else {
+                                            let drained = turns.take_mid_turn_compact_chunks();
+                                            turns.mid_turn_compact_continued = true;
+                                            let flush = !turns.steered_during_compact.is_empty();
+                                            (Delivery::Many(drained), flush)
+                                        }
+                                    } else if matches!(
+                                        kind,
+                                        Some(UpdateKind::AgentThoughtChunk | UpdateKind::ToolCall)
+                                    ) {
+                                        let mut drained = if sikemux_fold::update::is_compact_ack(
+                                            &turns.mid_turn_compact_text,
+                                        ) {
+                                            turns.clear_mid_turn_compact_buffer();
+                                            Vec::new()
+                                        } else {
+                                            turns.take_mid_turn_compact_chunks()
+                                        };
+                                        drained.push((session_id.to_owned(), update));
+                                        turns.mid_turn_compact_continued = true;
+                                        let flush = !turns.steered_during_compact.is_empty();
+                                        (Delivery::Many(drained), flush)
+                                    } else {
+                                        (Delivery::Single(update), false)
+                                    }
+                                } else {
+                                    (Delivery::Single(update), false)
+                                }
+                            } else if !self.sink.reloading() && turns.in_post_compact_drain() {
+                                if matches!(
+                                    kind,
+                                    Some(UpdateKind::ToolCall | UpdateKind::ToolCallUpdate)
+                                ) && sikemux_fold::update::is_compaction(&update)
+                                {
+                                    (Delivery::Drop, false)
+                                } else if let Some(text) = chunk_text {
+                                    turns.post_compact_text.push_str(text);
+                                    turns
+                                        .post_compact_chunks
+                                        .push((session_id.to_owned(), update));
+                                    if sikemux_fold::update::may_be_compact_ack_prefix(
+                                        &turns.post_compact_text,
+                                    ) {
+                                        (Delivery::Drop, false)
+                                    } else {
+                                        let drained = turns.take_post_compact_chunks();
+                                        (Delivery::Many(drained), false)
+                                    }
+                                } else if matches!(
+                                    kind,
+                                    Some(UpdateKind::AgentThoughtChunk | UpdateKind::ToolCall)
+                                ) {
+                                    let mut drained = if sikemux_fold::update::is_compact_ack(
+                                        &turns.post_compact_text,
+                                    ) {
+                                        turns.clear_post_compact_drain();
+                                        Vec::new()
+                                    } else {
+                                        turns.take_post_compact_chunks()
+                                    };
+                                    drained.push((session_id.to_owned(), update));
+                                    (Delivery::Many(drained), false)
+                                } else {
+                                    (Delivery::Single(update), false)
+                                }
+                            } else if !self.sink.reloading()
+                                && turns.unanswered == 0
+                                && !turns.unprompted
+                                && chunk_text.is_some_and(sikemux_fold::update::is_compact_ack)
                             {
-                                turns.mid_turn_compact_continued = true;
-                                !turns.steered_during_compact.is_empty()
+                                (Delivery::Drop, false)
                             } else {
-                                false
+                                (Delivery::Single(update), false)
                             }
                         };
                         if should_flush {
                             self.flush_steered_after_compact();
                         }
-                        if !self.sink.reloading() {
-                            if antigravity::is_network_issue_notice(&update) {
-                                self.turns.locked().saw_network_notice = true;
+                        match delivery {
+                            Delivery::Drop => return,
+                            Delivery::Many(drained) => {
+                                for (sid, item) in drained {
+                                    self.deliver_update(&sid, item);
+                                }
                                 return;
                             }
-                            if matches!(
-                                UpdateKind::of(&update),
-                                Some(
-                                    UpdateKind::AgentMessageChunk
-                                        | UpdateKind::AgentThoughtChunk
-                                        | UpdateKind::ToolCall
-                                )
-                            ) {
-                                self.turns.locked().saw_network_notice = false;
+                            Delivery::Single(item) => {
+                                return self.deliver_update(session_id, item);
                             }
                         }
                     }
-                    self.track_antigravity_tool(&update);
-                    if !self.sink.reloading()
-                        && UpdateKind::of(&update) == Some(UpdateKind::AgentMessageChunk)
-                    {
-                        if let Some(text) = update
-                            .pointer("/content/text")
-                            .and_then(Value::as_str)
-                            .filter(|text| antigravity::is_unknown_model_key_text(text))
-                        {
-                            self.turns.locked().unknown_model_key = Some(text.trim().to_owned());
-                        }
-                    }
-                    if !self.sink.reloading() {
-                        self.asked_questions.record(&update);
-                    }
-                    if let Some((card, prompt)) = antigravity::spawn(&update) {
-                        if card.is_null() {
-                            return;
-                        }
-                        if let Some(prompt) = prompt.filter(|_| !self.sink.reloading()) {
-                            self.follow_subagent(session_id, &card, prompt);
-                        }
-                        return self.sink.update(session_id, card);
-                    }
-                    if let Some(plan) = antigravity::plan_update(&update) {
-                        if plan.is_null() {
-                            return;
-                        }
-                        return self.sink.update(session_id, plan);
-                    }
-                    antigravity::as_common_call(
-                        &mut update,
-                        &self.servers,
-                        Some(&self.gateway_calls),
-                    );
                 }
-                mcp_calls::as_mcp_call(&mut update, &self.servers);
-                offer_compact(&mut update, self.compact);
-                self.follow_unprompted(&update);
-                self.sink.update(session_id, update);
+                self.deliver_update(session_id, update);
             }
             Some(Incoming::Request { id, method, params })
                 if method == CLIENT_METHOD_NAMES.session_request_permission =>
@@ -391,6 +491,8 @@ impl Reads for Driver {
             turns.gone = true;
             turns.mid_turn_compact = MidTurnCompact::Idle;
             turns.mid_turn_compact_continued = false;
+            turns.clear_mid_turn_compact_buffer();
+            turns.clear_post_compact_drain();
             turns.in_flight_tools.clear();
             turns.turn_had_tools = false;
             turns.started_tool_ids.clear();
