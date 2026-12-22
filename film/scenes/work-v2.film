@@ -19,11 +19,19 @@ core openChief {"project":"storefront"}
 settle 5
 key cmd-alt-7
 settle 3
+key cmd-k
+settle 2
+click "Needs you"
+settle 1
 click "Refund wording for EU orders"
 settle 2
 click "Snooze"
 settle 2
 key escape
+settle 2
+click "All"
+settle 1
+key cmd-k
 settle 2
 chat Rimuru
 title "Receipt rounding"
@@ -71,7 +79,7 @@ click "Work"
 settle 2
 click "Gift note copy for the holiday boxes"
 settle 2
-click "Handoffs (1)"
+click "Handoffs"
 settle 2
 snap work-v2-gift-handoffs-dark
 key escape
