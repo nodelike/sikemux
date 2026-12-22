@@ -1516,6 +1516,7 @@ mod tests {
             host_kind: Default::default(),
             attention: None,
             swarm_safety: None,
+            shed: None,
         }
     }
 

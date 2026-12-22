@@ -921,6 +921,7 @@ mod tests {
             host_kind: Default::default(),
             attention: None,
             swarm_safety: None,
+            shed: None,
         };
         updates
             .send(Update::View(Place::This, Box::new(view)))

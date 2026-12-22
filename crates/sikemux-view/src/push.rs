@@ -66,6 +66,16 @@ pub struct NotificationCard {
     pub call_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub options: Vec<NotificationOption>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shed_org_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -185,5 +195,89 @@ impl ActivityGlance {
             more: small(more),
             projects,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v18_notification_card_deserializes_without_work_deep_links_and_omits_none() {
+        let v18 = r#"{
+            "v": 1,
+            "kind": "input",
+            "channel": "needs-you",
+            "category": "needs-you",
+            "collapseId": "call-1",
+            "thread": "proj-1",
+            "hostKey": "host-abc",
+            "hostName": "MacBook",
+            "agentId": "agent-1",
+            "provider": "claude",
+            "chatTitle": null,
+            "title": "Need decision",
+            "body": "Approve vendor quote?",
+            "detail": null,
+            "url": "sikemux://call/call-1",
+            "requestId": null,
+            "allowOptionId": null,
+            "rejectOptionId": null,
+            "at": 1700000000000,
+            "expiresAt": 1700003600000,
+            "callId": "call-1"
+        }"#;
+        let card: NotificationCard = serde_json::from_str(v18).unwrap();
+        assert_eq!(card.v, 1);
+        assert_eq!(card.kind, NotificationKind::Input);
+        assert_eq!(card.work_id, None);
+        assert_eq!(card.project, None);
+        assert_eq!(card.run_id, None);
+        assert_eq!(card.trust_tier, None);
+        assert_eq!(card.shed_org_id, None);
+
+        let wire = serde_json::to_string(&card).unwrap();
+        for key in ["workId", "project", "runId", "trustTier", "shedOrgId"] {
+            assert!(!wire.contains(key), "v18-empty card must omit {key}");
+        }
+    }
+
+    #[test]
+    fn notification_card_work_deep_link_fields_round_trip() {
+        let card = NotificationCard {
+            v: 1,
+            kind: NotificationKind::Input,
+            channel: Some(NotificationChannel::NeedsYou),
+            category: Some(NotificationCategory::NeedsYou),
+            collapse_id: "call-42".to_owned(),
+            thread: "work-42".to_owned(),
+            host_key: "shed-key".to_owned(),
+            host_name: "Org Shed".to_owned(),
+            agent_id: "agent-9".to_owned(),
+            provider: "claude".to_owned(),
+            chat_title: None,
+            title: "Production gate".to_owned(),
+            body: "Promote release?".to_owned(),
+            detail: None,
+            url: "sikemux://work/42".to_owned(),
+            request_id: None,
+            allow_option_id: None,
+            reject_option_id: None,
+            at: 1_700_000_000_000,
+            expires_at: 1_700_003_600_000,
+            call_id: Some("call-42".to_owned()),
+            options: Vec::new(),
+            work_id: Some(42),
+            project: Some("/org/ops".to_owned()),
+            run_id: Some("run-7".to_owned()),
+            trust_tier: Some("production".to_owned()),
+            shed_org_id: Some("org-acme".to_owned()),
+        };
+        let encoded = serde_json::to_string(&card).unwrap();
+        assert!(encoded.contains("\"workId\":42"));
+        assert!(encoded.contains("\"trustTier\":\"production\""));
+        assert!(encoded.contains("\"shedOrgId\":\"org-acme\""));
+        let decoded: NotificationCard = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, card);
     }
 }

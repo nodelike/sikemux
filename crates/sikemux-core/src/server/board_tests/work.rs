@@ -1109,3 +1109,349 @@ async fn task_mcp_tool_supports_lifecycle_on_add_and_update() {
     assert_eq!(updated.lifecycle, WorkLifecycle::Finite);
     assert_eq!(updated.status, CardStatus::Open);
 }
+
+#[tokio::test]
+async fn work_feed_aggregates_across_projects_with_scopes_counts_and_clean_labels() {
+    use crate::server::workspace::add_project;
+    use sikemux_calls::work::{
+        WorkFeedParams, WorkFeedScope, WorkSetLifecycleParams, WorkSetPausedParams,
+    };
+    use sikemux_calls::workspace::AddProjectParams;
+    use sikemux_remote::server::workspace::AddProjectParamsExt;
+    use sikemux_view::work::WorkLifecycle;
+
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let alpha_dir = dir.path().join("proj-alpha");
+    let beta_dir = dir.path().join("proj-beta");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&alpha_dir).unwrap();
+    std::fs::create_dir_all(&beta_dir).unwrap();
+
+    let core = Core::new(Default::default(), Some(&data)).unwrap();
+    core.names()
+        .pin(HashSet::from(["helper-partner".to_owned()]));
+
+    let alpha = add_project(&core, AddProjectParams::at(alpha_dir))
+        .await
+        .unwrap();
+    let beta = add_project(&core, AddProjectParams::at(beta_dir))
+        .await
+        .unwrap();
+    let alpha_folder = alpha.path.to_string_lossy().into_owned();
+    let beta_folder = beta.path.to_string_lossy().into_owned();
+
+    // Standing Watching work on alpha
+    let (watching_id, _) = add_card(
+        &core,
+        &alpha_folder,
+        &By::Person,
+        Adding {
+            title: "Watch customer escalations".to_owned(),
+            lifecycle: WorkLifecycle::Standing,
+            ..Adding::default()
+        },
+        None,
+    )
+    .unwrap();
+
+    // Standing Paused work on alpha
+    let (paused_id, _) = add_card(
+        &core,
+        &alpha_folder,
+        &By::Person,
+        Adding {
+            title: "Nightly invoice audit".to_owned(),
+            ..Adding::default()
+        },
+        None,
+    )
+    .unwrap();
+    work::set_lifecycle(
+        &core,
+        WorkSetLifecycleParams {
+            project: alpha_folder.clone(),
+            work_id: paused_id,
+            lifecycle: WorkLifecycle::Standing,
+            reason: None,
+        },
+    )
+    .await
+    .unwrap();
+    work::set_paused(
+        &core,
+        WorkSetPausedParams {
+            project: alpha_folder.clone(),
+            work_id: paused_id,
+            paused: true,
+            reason: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Active Running work on beta
+    let (running_id, _) = add_card(
+        &core,
+        &beta_folder,
+        &By::Person,
+        Adding {
+            title: "Draft partner summary".to_owned(),
+            ..Adding::default()
+        },
+        Some("helper-partner"),
+    )
+    .unwrap();
+
+    // Done work on beta
+    let (done_id, _) = add_card(
+        &core,
+        &beta_folder,
+        &By::Person,
+        Adding {
+            title: "Reset billing credits".to_owned(),
+            ..Adding::default()
+        },
+        None,
+    )
+    .unwrap();
+    change_card(
+        &core,
+        &beta_folder,
+        &By::Person,
+        done_id,
+        Changes {
+            status: Some(CardStatus::Done),
+            result: Some("Credits applied".to_owned()),
+            ..Changes::default()
+        },
+    )
+    .unwrap();
+
+    // Default scope (All, include_done = false) returns 3 non-done items across both projects
+    let all = work::feed(&core, WorkFeedParams::default()).await.unwrap();
+    assert_eq!(all.counts.total, 4);
+    assert_eq!(all.counts.standing, 2);
+    assert_eq!(all.counts.watching, 1);
+    assert_eq!(all.counts.paused, 1);
+    assert_eq!(all.counts.running, 1);
+    assert_eq!(all.counts.done_today, 1);
+    assert_eq!(all.items.len(), 3);
+    assert!(all.items.iter().all(|e| e.item.execution_host.is_some()));
+    assert!(!all.host.host_id.is_empty());
+
+    // include_done = true includes the Done card with clean label "Done"
+    let with_done = work::feed(
+        &core,
+        WorkFeedParams {
+            scope: Some(WorkFeedScope::All),
+            include_done: true,
+            limit: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(with_done.items.len(), 4);
+    let done_entry = with_done
+        .items
+        .iter()
+        .find(|e| e.project == beta_folder && e.item.task_id == Some(done_id))
+        .unwrap();
+    assert_eq!(done_entry.state_label, "Done");
+
+    // Scope::Standing returns only the two standing works with Decision #1032 clean labels
+    let standing = work::feed(
+        &core,
+        WorkFeedParams {
+            scope: Some(WorkFeedScope::Standing),
+            include_done: false,
+            limit: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(standing.items.len(), 2);
+    assert_eq!(standing.counts.total, 4);
+    let watching_entry = standing
+        .items
+        .iter()
+        .find(|e| e.item.task_id == Some(watching_id))
+        .unwrap();
+    assert_eq!(watching_entry.state_label, "Watching");
+    assert_eq!(watching_entry.project_id, alpha.id);
+    let paused_entry = standing
+        .items
+        .iter()
+        .find(|e| e.item.task_id == Some(paused_id))
+        .unwrap();
+    assert_eq!(paused_entry.state_label, "Paused");
+
+    // Scope::Active returns only active (Running) work
+    let active = work::feed(
+        &core,
+        WorkFeedParams {
+            scope: Some(WorkFeedScope::Active),
+            include_done: false,
+            limit: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(active.items.len(), 1);
+    assert_eq!(active.items[0].item.task_id, Some(running_id));
+    assert_eq!(active.items[0].state_label, "Running");
+    assert_eq!(active.items[0].project_id, beta.id);
+}
+
+#[tokio::test]
+async fn work_detail_hydrates_single_rtt_living_work_payload_and_errors_on_missing() {
+    use crate::server::board::{self, goal, runs};
+    use crate::server::board_state::BoardParts;
+    use crate::server::triggers;
+    use crate::server::workspace::add_project;
+    use sikemux_calls::triggers::{AddTriggerParams, TriggerOn, TriggerWakes};
+    use sikemux_calls::work::{WorkDetailParams, WorkSetPausedParams};
+    use sikemux_calls::workspace::AddProjectParams;
+    use sikemux_remote::server::workspace::AddProjectParamsExt;
+    use sikemux_view::work::WorkLifecycle;
+
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let project_dir = dir.path().join("ops-project");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&project_dir).unwrap();
+
+    let core = Core::new(Default::default(), Some(&data)).unwrap();
+    let project = add_project(&core, AddProjectParams::at(project_dir))
+        .await
+        .unwrap();
+    let folder = project.path.to_string_lossy().into_owned();
+
+    let (work_id, _) = add_card(
+        &core,
+        &folder,
+        &By::Person,
+        Adding {
+            title: "Monitor partner webhooks".to_owned(),
+            details: "Verify webhook delivery and alert on 5xx spikes".to_owned(),
+            lifecycle: WorkLifecycle::Standing,
+            ..Adding::default()
+        },
+        None,
+    )
+    .unwrap();
+
+    goal::change(
+        &core,
+        &folder,
+        Some(work_id),
+        goal::List::Rules,
+        goal::Change::New {
+            text: "Page on-call only after two consecutive 5xx checks".to_owned(),
+            why: Some("Avoid transient network noise".to_owned()),
+            pinned: true,
+            supersedes: None,
+        },
+        goal::learned(&core, None),
+    )
+    .unwrap();
+
+    // Bind a recurring trigger and record two runs to exercise triggers, Run Ledger pagination, and folded Activity
+    let trigger_added = triggers::add_own(
+        &core,
+        AddTriggerParams {
+            title: Some("Webhook 5xx sweep".to_owned()),
+            prompt: "Inspect partner webhook delivery".to_owned(),
+            wakes: TriggerWakes::Work {
+                project: folder.clone(),
+                work_id,
+            },
+            when: TriggerOn::Every { seconds: 1800 },
+        },
+    )
+    .await
+    .unwrap();
+    let trigger_id = match trigger_added {
+        sikemux_view::playbook::RunsAlone::Trigger { id, .. } => id,
+        other => panic!("expected Trigger, got {other:?}"),
+    };
+
+    let target = board::standing_trigger_target(&core, &folder, work_id).unwrap();
+    let now = sikemux_process::clock::epoch_ms();
+    core.boards().runs.start_run(
+        &target.key,
+        &folder,
+        work_id,
+        Some(trigger_id),
+        Some("Webhook 5xx sweep".to_owned()),
+        Some("agent-webhook-1".to_owned()),
+        now - 60_000,
+    );
+    board::record_standing_seat(&core, &folder, work_id, "agent-webhook-1");
+    runs::on_agent_turn_ended(&core, "agent-webhook-1", None);
+
+    core.boards().runs.start_run(
+        &target.key,
+        &folder,
+        work_id,
+        Some(trigger_id),
+        Some("Webhook 5xx sweep".to_owned()),
+        Some("agent-webhook-2".to_owned()),
+        now,
+    );
+    board::record_standing_seat(&core, &folder, work_id, "agent-webhook-2");
+    runs::on_agent_turn_ended(&core, "agent-webhook-2", None);
+
+    work::set_paused(
+        &core,
+        WorkSetPausedParams {
+            project: folder.clone(),
+            work_id,
+            paused: true,
+            reason: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let detail = work::detail(
+        &core,
+        WorkDetailParams {
+            project: folder.clone(),
+            work_id,
+            run_limit: Some(1),
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(detail.project, folder);
+    assert_eq!(detail.project_name, project.name);
+    assert_eq!(detail.item.task_id, Some(work_id));
+    assert_eq!(detail.state_label, "Paused");
+    assert!(detail.item.execution_host.is_some());
+    assert_eq!(detail.runs.len(), 1);
+    assert!(detail.runs_has_more);
+    assert!(detail.runs_next_before.is_some());
+    assert_eq!(detail.triggers.len(), 1);
+    assert!(detail
+        .playbook
+        .iter()
+        .any(|rule| rule.text.contains("two consecutive 5xx checks")));
+    assert!(
+        !detail.activity.is_empty(),
+        "activity should fold baton hops"
+    );
+    assert!(!detail.host.host_id.is_empty());
+
+    let missing = work::detail(
+        &core,
+        WorkDetailParams {
+            project: folder,
+            work_id: 999_999,
+            run_limit: None,
+        },
+    )
+    .await;
+    assert!(missing.is_err());
+}

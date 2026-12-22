@@ -365,6 +365,7 @@ fn fold_card(
         suggested_rule_count,
         triggers,
         rules: rules_in_force(board, card),
+        execution_host: None,
     }
 }
 
@@ -728,6 +729,7 @@ fn fold_standalone_call(call: &PersonCall) -> WorkStreamItem {
         suggested_rule_count: 0,
         triggers: Vec::new(),
         rules: Vec::new(),
+        execution_host: None,
     }
 }
 
@@ -804,6 +806,7 @@ fn fold_teammate_task(task: &TeammateTask, now_ms: u64) -> WorkStreamItem {
         suggested_rule_count: row.suggested_rule_count,
         triggers: Vec::new(),
         rules: Vec::new(),
+        execution_host: None,
     }
 }
 

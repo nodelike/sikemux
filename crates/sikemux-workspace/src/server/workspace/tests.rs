@@ -67,6 +67,8 @@ fn project() -> ProjectInfo {
         shared: None,
         browser_profile: None,
         space_home: false,
+        execution_lease: None,
+        work_badge: None,
     }
 }
 

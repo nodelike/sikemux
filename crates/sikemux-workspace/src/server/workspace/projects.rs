@@ -64,6 +64,8 @@ impl Workspaces {
                 shared: None,
                 browser_profile: None,
                 space_home: false,
+                execution_lease: None,
+                work_badge: None,
             };
             check_project(&project, saved)?;
             saved.projects.push(project.clone());
@@ -170,6 +172,8 @@ impl Workspaces {
                 shared: None,
                 browser_profile: None,
                 space_home: true,
+                execution_lease: None,
+                work_badge: None,
             };
             saved.projects.push(project.clone());
             Ok(project)
