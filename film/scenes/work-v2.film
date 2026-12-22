@@ -59,7 +59,7 @@ snap work-v2-split-dark
 key cmd-k
 settle 3
 snap work-v2-wide-dark
-click "Annual plan price to $96 on the live store"
+click "Annual price"
 settle 2
 snap work-v2-gate-memo-dark
 click "More"
@@ -94,7 +94,7 @@ settle 3
 snap work-v2-split-light
 key cmd-k
 settle 3
-click "Annual plan price to $96 on the live store"
+click "Annual price"
 settle 2
 snap work-v2-gate-memo-light
 key escape
