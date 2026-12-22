@@ -28,7 +28,7 @@ use crate::reads::Read;
 use crate::syntax::LineRuns;
 use crate::theme::{radius_1, Tokens, SPACE_2, SPACE_3, TEXT_2XS, TEXT_3XS};
 use crate::workbench::Workbench;
-use crate::{syntax, tabs, theme, toast, ui};
+use crate::{syntax, tabs, theme, ui};
 use sikemux_calls::git::call as git_call;
 
 /// What the Changes tab holds: the local workbench pane.
@@ -1094,76 +1094,6 @@ impl Workbench {
         self.tab()
             .and_then(|tab| tabs::first_view(&tab.pane))
             .is_some_and(|(kind, _)| kind == PaneKind::Git)
-    }
-
-    /// Pulls then pushes the active project's repository, as the rail Changes tail triggers.
-    pub(crate) fn sync_git(&mut self, cx: &mut Context<Self>) {
-        if let Some(pane) = self.git.pane.clone() {
-            pane.update(cx, |pane, cx| pane.sync_now(cx));
-            return;
-        }
-        let Some(repo) = self.git_repo() else {
-            self.open_git(cx);
-            return;
-        };
-        let (ahead, behind) = match self.feeds.in_front().git_status.as_ref() {
-            Some(Ok(status)) => (status.ahead, status.behind),
-            _ => self
-                .project()
-                .and_then(|project| project.git.as_ref())
-                .map_or((0, 0), |git| (git.ahead as i32, git.behind as i32)),
-        };
-        if ahead <= 0 && behind <= 0 {
-            self.open_git(cx);
-            return;
-        }
-        let target = self.target();
-        let name = self
-            .project()
-            .map(|project| project.name.clone())
-            .unwrap_or_else(|| "repository".to_owned());
-        cx.spawn(async move |bench, cx| {
-            if behind > 0 {
-                if let Err(error) = target
-                    .request_typed::<git_call::Pull>(git_call::Pull { repo: repo.clone() })
-                    .await
-                {
-                    let _ = bench.update(cx, |bench, cx| {
-                        bench.notify(toast::error(first_line(&error)).autohide(false), cx);
-                    });
-                    return;
-                }
-            }
-            if ahead > 0 {
-                if let Err(error) = target
-                    .request_typed::<git_call::Push>(git_call::Push { repo: repo.clone() })
-                    .await
-                {
-                    let _ = bench.update(cx, |bench, cx| {
-                        bench.notify(toast::error(first_line(&error)).autohide(false), cx);
-                    });
-                    return;
-                }
-            }
-            let _ = bench.update(cx, |bench, cx| {
-                let mut parts = Vec::new();
-                if behind > 0 {
-                    parts.push(format!("pulled {behind}"));
-                }
-                if ahead > 0 {
-                    parts.push(format!("pushed {ahead}"));
-                }
-                bench.notify(
-                    toast::success(t!(
-                        "Synced {name} · {what}",
-                        name = name,
-                        what = parts.join(", ")
-                    )),
-                    cx,
-                );
-            });
-        })
-        .detach();
     }
 
     /// Drops cached Changes panes whose Changes tab is no longer open.
