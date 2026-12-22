@@ -77,6 +77,11 @@ fn plan_terminal(core: &Core, request: &HarnessRequest) -> Result<Opening, Strin
     let provider = explicit_cli
         .or_else(|| resolved_role.as_ref().map(|role| role.cli.clone()))
         .ok_or("cli or role must name the agent to start, such as claude or engineering")?;
+    if let Some(reason) =
+        crate::server::yolo_policy::check_cli_provider(core, &cwd, &provider).denied_reason()
+    {
+        return Err(reason.to_owned());
+    }
     if crate::agent_catalog::agent(&provider).is_none() {
         return Err(format!(
             "{provider} is not an agent Sikemux runs in a terminal"

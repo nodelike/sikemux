@@ -99,6 +99,10 @@ pub enum AuthConfig {
         app_origin: String,
         #[serde(default)]
         clerk: ClerkAuthConfig,
+        #[serde(default, rename = "policyPublicKey")]
+        policy_public_key: Option<String>,
+        #[serde(default, rename = "policyKeyId")]
+        policy_key_id: Option<String>,
     },
     Oidc {
         #[serde(rename = "apiOrigin")]
@@ -106,6 +110,10 @@ pub enum AuthConfig {
         #[serde(rename = "appOrigin")]
         app_origin: String,
         oidc: OidcAuthConfig,
+        #[serde(default, rename = "policyPublicKey")]
+        policy_public_key: Option<String>,
+        #[serde(default, rename = "policyKeyId")]
+        policy_key_id: Option<String>,
     },
 }
 
@@ -140,6 +148,29 @@ impl AuthConfig {
         match self {
             Self::Clerk { .. } => None,
             Self::Oidc { oidc, .. } => Some(oidc.label.as_str()),
+        }
+    }
+
+    pub fn policy_public_key(&self) -> Option<&str> {
+        match self {
+            Self::Clerk {
+                policy_public_key, ..
+            }
+            | Self::Oidc {
+                policy_public_key, ..
+            } => policy_public_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty()),
+        }
+    }
+
+    pub fn policy_key_id(&self) -> Option<&str> {
+        match self {
+            Self::Clerk { policy_key_id, .. } | Self::Oidc { policy_key_id, .. } => policy_key_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty()),
         }
     }
 }

@@ -187,6 +187,12 @@ pub(crate) struct ForHost {
 
 pub(crate) fn start_for_host(core: &Arc<Core>, plan: ForHost) -> Result<Value, String> {
     let _one_at_a_time = core.harness().spawning.one_at_a_time();
+    if let Some(reason) =
+        crate::server::yolo_policy::check_cli_provider(core, &plan.cwd, &plan.provider)
+            .denied_reason()
+    {
+        return Err(reason.to_owned());
+    }
     let lead = Lead {
         provider: String::new(),
         launch: None,
@@ -369,6 +375,11 @@ pub(super) fn start(
         .or_else(|| helper.as_ref().map(|helper| helper.agent.clone()))
         .or_else(|| lead.cli().map(str::to_owned))
         .ok_or("cli must name the agent to start, such as claude or codex")?;
+    if let Some(reason) =
+        crate::server::yolo_policy::check_cli_provider(core, &cwd, &provider).denied_reason()
+    {
+        return Err(reason.to_owned());
+    }
     if let (Some(model), None) = (&model, &named_provider) {
         known_model(core, &provider, model)?;
     }
@@ -397,6 +408,9 @@ pub(super) fn start(
         launch.effort = was.effort.clone();
         launch.permission_mode = was.permission_mode.min(launch.permission_mode);
     }
+    let (clamped_mode, _) =
+        crate::server::yolo_policy::enforce_launch(core, &launch.cwd, launch.permission_mode);
+    launch.permission_mode = clamped_mode;
     if let Some(effort) = effort_param(params, &provider)? {
         launch.effort = Some(effort);
     } else if let Some(role_effort) = resolved_role

@@ -353,10 +353,18 @@ pub(super) async fn run(
             Request::List => {
                 client.answer::<ask::List>(request_id, Ok(core.session_infos()));
             }
-            Request::AcpStart(ask::AcpStart { launch }) => {
+            Request::AcpStart(ask::AcpStart { mut launch }) => {
                 let provider = launch.model_provider.as_deref();
                 let model = launch.model.as_deref();
-                let refused = super::org_routes::refused(&core, &launch.cwd, provider, model);
+                let cli_refused =
+                    super::yolo_policy::check_cli_provider(&core, &launch.cwd, &launch.provider)
+                        .denied_reason()
+                        .map(str::to_owned);
+                let refused = cli_refused
+                    .or_else(|| super::org_routes::refused(&core, &launch.cwd, provider, model));
+                let (clamped_mode, _) =
+                    super::yolo_policy::enforce_launch(&core, &launch.cwd, launch.permission_mode);
+                launch.permission_mode = clamped_mode;
                 match refused.map_or_else(
                     || chat::begin(&core, *launch, Some(&client), None, false, false),
                     |why| Err(why.into()),
@@ -538,22 +546,15 @@ pub(super) async fn run(
             }
             Request::AcpSetPermissionMode(ask::AcpSetPermissionMode { agent_id, mode }) => {
                 tokio::spawn(async move {
-                    let result = if mode == sikemux_wire::protocol::PermissionMode::Bypass {
-                        match super::yolo_policy::check_agent_bypass(
-                            &core,
-                            &agent_id,
-                            sikemux_drivers::policy::ActionScope::Internal,
-                        ) {
+                    let result =
+                        match super::yolo_policy::enforce_mode_switch(&core, &agent_id, mode) {
                             sikemux_drivers::policy::YoloDecision::Allowed => {
                                 chat::set_permission_mode(&core, &agent_id, mode).await
                             }
                             sikemux_drivers::policy::YoloDecision::Denied { reason } => {
                                 Err(CoreError::from(reason))
                             }
-                        }
-                    } else {
-                        chat::set_permission_mode(&core, &agent_id, mode).await
-                    };
+                        };
                     client.answer::<ask::AcpSetPermissionMode>(request_id, result);
                 });
             }

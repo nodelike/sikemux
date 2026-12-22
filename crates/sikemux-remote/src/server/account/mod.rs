@@ -26,8 +26,9 @@ use crate::server::workspace_state::WorkspaceParts;
 pub use allowance::refresh as refresh_allowance;
 pub use code::sign_in_by_code;
 pub use orgs::{
-    autonomy_policy, policy as org_policy, refresh as refresh_orgs, OrgAutonomyPolicyRecord,
-    OrgPolicy,
+    autonomy_policy, autonomy_policy_verified, canonical_policy_payload, policy as org_policy,
+    refresh as refresh_orgs, verify_policy_record, OrgAutonomyPolicyRecord, OrgPolicy,
+    PolicySigningKeys, PolicyVerification, DEFAULT_OFFLINE_GRACE_SECS,
 };
 pub use server_config::{
     get as server_config, load_and_apply as load_server_config, set as set_server_config,
@@ -122,8 +123,14 @@ pub struct Account {
     orgs_heard: AtomicBool,
     /// Whether the most recent org policy sync reached the server.
     orgs_policy_reachable: AtomicBool,
+    /// True when the persisted `orgs-policy.json` file was unreadable or corrupt on disk.
+    orgs_policy_corrupt: AtomicBool,
     /// Cached org autonomy policies indexed by org ID (`None` until first load).
     autonomy_policies: Mutex<Option<HashMap<String, OrgAutonomyPolicyRecord>>>,
+    /// Highest verified `policy_version` observed per org to prevent rollback attacks.
+    max_policy_versions: Mutex<HashMap<String, u64>>,
+    /// Optional runtime/test Ed25519 signing keys for verifying signed org policy envelopes.
+    policy_signing_keys: Mutex<Option<PolicySigningKeys>>,
     /// Non-empty when the server rejected host registration/requests with `device_pending_approval`.
     pending_approval: Mutex<Option<String>>,
     last_fold_id: Mutex<Option<String>>,
@@ -138,7 +145,10 @@ impl Default for Account {
             shown: Mutex::new(None),
             orgs_heard: AtomicBool::new(false),
             orgs_policy_reachable: AtomicBool::new(true),
+            orgs_policy_corrupt: AtomicBool::new(false),
             autonomy_policies: Mutex::new(None),
+            max_policy_versions: Mutex::new(HashMap::new()),
+            policy_signing_keys: Mutex::new(None),
             pending_approval: Mutex::new(None),
             last_fold_id: Mutex::new(None),
             flight: Mutex::new(None),
@@ -180,8 +190,39 @@ impl Account {
             .store(reachable, Ordering::Release);
     }
 
+    pub fn orgs_policy_corrupt(&self) -> bool {
+        self.orgs_policy_corrupt.load(Ordering::Acquire)
+    }
+
+    pub fn set_orgs_policy_corrupt(&self, corrupt: bool) {
+        self.orgs_policy_corrupt.store(corrupt, Ordering::Release);
+    }
+
     pub fn set_autonomy_policies(&self, policies: HashMap<String, OrgAutonomyPolicyRecord>) {
         *self.autonomy_policies.locked() = Some(policies);
+    }
+
+    pub fn set_policy_signing_keys(&self, keys: Option<PolicySigningKeys>) {
+        *self.policy_signing_keys.locked() = keys;
+    }
+
+    pub fn policy_signing_keys(&self) -> Option<PolicySigningKeys> {
+        self.policy_signing_keys.locked().clone()
+    }
+
+    pub(crate) fn check_and_record_policy_version(
+        &self,
+        org_id: &str,
+        version: u64,
+    ) -> Result<(), u64> {
+        let mut versions = self.max_policy_versions.locked();
+        if let Some(&previous) = versions.get(org_id) {
+            if version < previous {
+                return Err(previous);
+            }
+        }
+        versions.insert(org_id.to_owned(), version);
+        Ok(())
     }
 
     pub(crate) fn cached_autonomy_policy(
@@ -550,6 +591,8 @@ pub async fn sign_out(core: &Arc<Core>, peer: &Peer) -> CoreResult<()> {
     core.account().clear_pending_approval();
     core.account().set_autonomy_policies(HashMap::new());
     core.account().set_orgs_policy_reachable(true);
+    core.account().set_orgs_policy_corrupt(false);
+    core.account().max_policy_versions.locked().clear();
     remote::set_owner(core, None, peer).await?;
     forget(core).await?;
     show(core).await;
