@@ -15,7 +15,7 @@ mod tabs;
 mod versions;
 mod width;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
@@ -757,6 +757,26 @@ impl Desks {
         self.borrowed_to.get(tab_id).map(String::as_str)
     }
 
+    /// The page making sound on this desk, whether its own or one lent to it.
+    pub(crate) fn audible_tab(&self, desk: &str) -> Option<&str> {
+        let own = (self.strips.get(desk).into_iter())
+            .flat_map(|strip| &strip.tabs)
+            .find(|tab| tab.playing_audio && self.projected_to(&tab.id).is_none());
+        let lent = (self.projected.get(desk).into_iter())
+            .flatten()
+            .map(|projected| &projected.tab)
+            .find(|tab| tab.playing_audio);
+        own.or(lent).map(|tab| tab.id.as_str())
+    }
+
+    /// The desks with a page making sound, so the bars redraw only when that changes.
+    pub(crate) fn audible_desks(&self) -> BTreeSet<String> {
+        (self.strips.keys().chain(self.projected.keys()))
+            .filter(|desk| self.audible_tab(desk).is_some())
+            .cloned()
+            .collect()
+    }
+
     pub(crate) fn live_tab(
         &self,
         agent_id: &str,
@@ -1048,6 +1068,7 @@ mod tests {
             artifact_group: None,
             handoff: None,
             person_locked: false,
+            playing_audio: false,
         }
     }
 

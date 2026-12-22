@@ -27,6 +27,7 @@ pub struct TabPage {
     pub artifact_group: Option<(String, String)>,
     pub artifact_file: Option<PathBuf>,
     pub handoff: Option<crate::TabHandoff>,
+    pub playing_audio: bool,
 }
 
 /// Which tab is shown and in what order the strip lists them. Kept apart from
@@ -310,6 +311,7 @@ impl TabStrip {
                         artifact_group: page.artifact_group.clone(),
                         handoff: page.handoff.clone(),
                         person_locked: self.yours(id),
+                        playing_audio: page.playing_audio && !self.unloaded.contains(id),
                     })
                 })
                 .collect(),

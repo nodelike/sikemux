@@ -202,6 +202,8 @@ impl BrowserManager {
         store: ProfileStore,
     ) -> BrowserResult<Tab> {
         let parent = self.host().window().map_err(Error::Window)?;
+        // A fresh page starts silent; the old view's sound left with it.
+        self.note_page(agent_id, tab_id, |page| page.playing_audio = false);
         let size = self
             .agents
             .locked()

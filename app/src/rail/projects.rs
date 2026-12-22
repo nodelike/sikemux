@@ -212,7 +212,9 @@ pub(super) fn project_tree(
         Some(shared) => ui::org_mark(&shared.name, &shared.org, 14., cx).into_any_element(),
         None => project_glyph(13., cx).into_any_element(),
     };
-    let status = rollup(bench, folded, cx);
+    let status = sounding_desk(bench, folded, cx)
+        .and_then(|desk| bench.sound_mark(format!("project-sound-{key}"), &desk, cx))
+        .or_else(|| rollup(bench, folded, cx));
     let copy_note = crate::copies::copy_note(bench, folded, cx);
     let clone_note = crate::copies::clone_note(bench, folded, cx);
     let (held_tip, where_held) = crate::copies::where_held(bench, folded, named_alike, cx);
@@ -789,6 +791,17 @@ pub(super) fn faces(agents: &[AgentRow], max_width: f32, cx: &App) -> Option<Any
             })
             .into_any_element(),
     )
+}
+
+/// A desk of the project's agents, on any host that holds it, with a page making sound.
+fn sounding_desk(bench: &Workbench, folded: &Folded, cx: &App) -> Option<String> {
+    let audible = bench.desks.read(cx).audible_desks();
+    audible.into_iter().find(|desk| {
+        bench.agent_by_id(desk).is_some_and(|agent| {
+            (folded.copies.iter())
+                .any(|copy| copy.place == agent.place && copy.project == agent.project)
+        })
+    })
 }
 
 /// How a project's open agents stand together on every host that holds it: at work while any of

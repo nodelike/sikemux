@@ -79,9 +79,14 @@ impl TabStrip {
     pub fn may_unload(&self, id: &str, now: Instant, pressure: Pressure) -> bool {
         !self.unloaded.contains(id)
             && !self.awake(id)
+            && !self.audible(id)
             && self.hidden_since.get(id).is_some_and(|since| {
                 now.saturating_duration_since(*since) >= pressure.hidden_long_enough()
             })
+    }
+
+    fn audible(&self, id: &str) -> bool {
+        self.pages.get(id).is_some_and(|page| page.playing_audio)
     }
 
     pub fn to_unload(&self, now: Instant, pressure: Pressure) -> Vec<String> {
@@ -96,6 +101,7 @@ impl TabStrip {
         is_artifact
             && !self.unloaded.contains(id)
             && !self.awake(id)
+            && !self.audible(id)
             && self
                 .hidden_since
                 .get(id)

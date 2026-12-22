@@ -113,6 +113,10 @@ pub(crate) fn attach(webview: &WebView, agent_id: &str, tab_id: &str, events: Ar
     webview.connect_is_web_process_responsive_notify(move |view| {
         hung.health((!view.is_web_process_responsive()).then_some(TabStall::Unresponsive));
     });
+    let audible = events.clone();
+    webview.connect_is_playing_audio_notify(move |view| {
+        audible.audible(view.is_playing_audio());
+    });
     webview.connect_button_press_event(|view, _| {
         if !crate::linux::input::sending() {
             take_keyboard(view);
