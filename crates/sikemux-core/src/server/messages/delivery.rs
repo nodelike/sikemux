@@ -167,31 +167,54 @@ async fn handed(
         let by = core.names().name_or_id(&by);
         format!("was stopped by @{by} and starts again only for it, a lead above it or the person")
     });
+    let urgent_report = letter.kind == MessageKind::Report && letter.calm.is_none();
+    let wake_stopped = target.reach == Reach::Stopped
+        && urgent_report
+        && core.workspaces().agent(&target.agent_id).is_some();
     match target.reach {
-        Reach::Chat | Reach::Terminal | Reach::Asleep
+        Reach::Stopped
+            if !wake_stopped
+                && (letter.answers.is_some()
+                    || letter.kind == MessageKind::Report
+                    || letter.waits) =>
+        {
+            held = Some("has stopped")
+        }
+        Reach::Stopped if !wake_stopped => {
+            return Err(format!(
+                "{name} has stopped; it gets messages again once the person opens it"
+            ))
+        }
+        Reach::Chat | Reach::Terminal | Reach::Asleep | Reach::Stopped
             if crate::server::swarm_safety::is_frozen(core)
                 && Sender::of(&letter.from_id) != Some(Sender::Person) =>
         {
             held = Some("is frozen while the swarm is paused")
         }
-        Reach::Chat | Reach::Terminal | Reach::Asleep if halted.is_some() => {
+        Reach::Chat | Reach::Terminal | Reach::Asleep | Reach::Stopped if halted.is_some() => {
             held = halted.as_deref()
         }
-        Reach::Chat | Reach::Terminal | Reach::Asleep if stopped => held = Some(STOPPED_NOTE),
-        Reach::Chat | Reach::Terminal | Reach::Asleep if letter.calm.is_some() => {
+        Reach::Chat | Reach::Terminal | Reach::Asleep | Reach::Stopped if stopped => {
+            held = Some(STOPPED_NOTE)
+        }
+        Reach::Chat | Reach::Terminal | Reach::Asleep | Reach::Stopped if letter.calm.is_some() => {
             held = Some("reads calm reports with its next turn")
         }
         Reach::Chat | Reach::Terminal => {}
         Reach::Asleep if notice => held = Some("is asleep"),
         Reach::Asleep
-            if !core.window().is_open() && core.hosts().team.get(&letter.from_id).is_none() =>
+            if !core.window().is_open()
+                && core.hosts().team.get(&letter.from_id).is_none()
+                && !urgent_report =>
         {
             held = Some("is asleep while Sikemux is closed")
         }
-        Reach::Asleep if core.workspaces().held(&target.agent_id) && !lifts_hold(core, &letter) => {
+        Reach::Asleep | Reach::Stopped
+            if core.workspaces().held(&target.agent_id) && !lifts_hold(core, &letter) =>
+        {
             held = Some("was put to sleep when the person stopped everything")
         }
-        Reach::Asleep => {
+        Reach::Asleep | Reach::Stopped => {
             let woken = match launching::wake(core, target.agent_id.clone()).await {
                 Ok(()) => Ok(()),
                 Err(_) => launching::wake(core, target.agent_id.clone()).await,
@@ -200,31 +223,28 @@ async fn handed(
                 Ok(()) => {
                     mailbox.state.locked().wake_failed.remove(&target.agent_id);
                     woke = " Sikemux woke it first.";
-                    if core.agent_session(&target.agent_id).is_some() {
-                        reach = Reach::Terminal;
-                    }
+                    reach = if core.agent_session(&target.agent_id).is_some() {
+                        Reach::Terminal
+                    } else {
+                        Reach::Chat
+                    };
                 }
                 Err(error) => {
                     let reason = error.to_string();
                     let fatal = note_wake_failed(core, &target.agent_id, &reason);
-                    not_woken = if fatal {
-                        format!("is asleep and could not wake ({reason})")
+                    let state = if target.reach == Reach::Stopped {
+                        "has stopped"
                     } else {
-                        format!("is asleep and did not wake twice ({reason}); Sikemux tries again within a minute")
+                        "is asleep"
+                    };
+                    not_woken = if fatal {
+                        format!("{state} and could not wake ({reason})")
+                    } else {
+                        format!("{state} and did not wake twice ({reason}); Sikemux tries again within a minute")
                     };
                     held = Some(not_woken.as_str());
                 }
             }
-        }
-        Reach::Stopped
-            if letter.answers.is_some() || letter.kind == MessageKind::Report || letter.waits =>
-        {
-            held = Some("has stopped")
-        }
-        Reach::Stopped => {
-            return Err(format!(
-                "{name} has stopped; it gets messages again once the person opens it"
-            ))
         }
         Reach::Remote => return Err(format!("{name} runs on another host")),
     }
@@ -809,12 +829,11 @@ pub(crate) fn settle(core: &Arc<Core>) {
                     }
                 }
             }
-        } else if core
-            .workspaces()
-            .agent(&agent_id)
-            .is_some_and(|agent| agent.asleep || agent.terminal)
-        {
-            if !core.window().is_open() || core.workspaces().held(&agent_id) {
+        } else if core.workspaces().agent(&agent_id).is_some_and(|agent| {
+            agent.asleep || agent.terminal || mailbox.has_urgent_report(&agent_id)
+        }) {
+            let urgent_report = mailbox.has_urgent_report(&agent_id);
+            if (!core.window().is_open() && !urgent_report) || core.workspaces().held(&agent_id) {
                 continue;
             }
             let failed = mailbox.state.locked().wake_failed.get(&agent_id).copied();

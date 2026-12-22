@@ -25,7 +25,7 @@ use super::super::permission;
 use super::super::states::{self, Subagent, UNNAMED_TASK};
 use super::mcp_calls::split;
 use super::session::Sink;
-use crate::acp::failure::{sounds_offline, Failure, FailureKind};
+use crate::acp::failure::{sounds_auth_required, sounds_offline, Failure, FailureKind};
 use crate::launch::tools::TOOLS_SERVER;
 use crate::launch::PermissionMode;
 use crate::sessions::antigravity::{
@@ -983,6 +983,7 @@ pub(super) fn turn_failure(line: String) -> Failure {
         return Failure::lost_connection(line);
     }
     let lower = line.to_lowercase();
+    let sign_in = sounds_auth_required(&line);
     let limited = [
         "(code 429)",
         "error 429",
@@ -997,6 +998,7 @@ pub(super) fn turn_failure(line: String) -> Failure {
         "rate limit",
         "rate_limit",
         "too many requests",
+        "usage limit",
     ]
     .iter()
     .any(|sign| lower.contains(sign));
@@ -1009,7 +1011,9 @@ pub(super) fn turn_failure(line: String) -> Failure {
         .unwrap_or(&line)
         .to_owned();
     Failure {
-        kind: if limited {
+        kind: if sign_in {
+            FailureKind::SignIn
+        } else if limited {
             FailureKind::Limit
         } else {
             FailureKind::Other

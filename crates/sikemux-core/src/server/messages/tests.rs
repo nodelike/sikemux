@@ -1977,3 +1977,358 @@ async fn wake_failure_on_missing_session_clears_resume_id_and_notifies_lead() {
         "lead must be notified instead of worker hanging silently asleep: {waiting:?}"
     );
 }
+
+/// Reproduces the live v0.6.8-nightly.38 bug where @Haiba (with a scheduled trigger) stopped with
+/// `Authentication required` while sibling @Yuuma was working and @Chief was idle: @Chief must be
+/// woken immediately with a new turn containing actionable metadata, with zero user messages.
+#[tokio::test(flavor = "multi_thread")]
+async fn child_auth_required_failure_wakes_idle_parent_immediately_despite_trigger_and_working_sibling(
+) {
+    use crate::server::names::{Starting, Worker};
+    use crate::server::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
+    use sikemux_chat::server::chat::{ChatCommand, Origin as ChatOrigin};
+    use sikemux_chat::server::chat_state::ChatParts;
+    use sikemux_wire::protocol::{ChatAccount, ChatLaunch, ChatStart};
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("sikemux");
+    std::fs::create_dir_all(&repo).unwrap();
+    let core = Core::new(Default::default(), Some(dir.path())).unwrap();
+    let project = add_project(&core, AddProjectParams::at(repo))
+        .await
+        .unwrap();
+    let folder = project.path.to_string_lossy().into_owned();
+
+    let open =
+        |ids: &[&str]| -> HashSet<String> { ids.iter().map(|id| (*id).to_owned()).collect() };
+    let all_ids = ["chief", "haiba", "yuuma"];
+    for (id, lead) in [
+        ("chief", None),
+        ("haiba", Some("chief")),
+        ("yuuma", Some("chief")),
+    ] {
+        let mut draft = json!({
+            "id": id,
+            "provider": "antigravity",
+            "project": project.id,
+            "cwd": project.path,
+            "title": id,
+            "permissionMode": "auto",
+            "asleep": false,
+            "model": "claude-opus-5-5",
+        });
+        if let Some(lead) = lead {
+            draft
+                .as_object_mut()
+                .unwrap()
+                .insert("lead".into(), lead.into());
+        }
+        core.workspaces()
+            .put_agent_draft(draft.as_object().cloned().unwrap())
+            .unwrap();
+    }
+
+    core.names().give(
+        Starting {
+            agent_id: "chief",
+            project: folder.clone(),
+            provider: Some("antigravity"),
+            resume_id: None,
+        },
+        open(&["chief"]),
+    );
+    for worker in ["haiba", "yuuma"] {
+        core.names()
+            .hire(
+                Worker {
+                    agent_id: worker,
+                    lead: "chief",
+                    project: None,
+                    provider: "antigravity",
+                    session: Some(&format!("ses-{worker}")),
+                    reports: true,
+                    task: None,
+                },
+                open(&all_ids),
+            )
+            .unwrap();
+    }
+    core.names().settle(open(&all_ids));
+
+    // Seat idle @Chief as a ready chat that immediately handles ChatCommand::Letter.
+    let chief_launch = ChatLaunch {
+        agent_id: "chief".into(),
+        provider: "antigravity".into(),
+        cwd: project.path.clone(),
+        program: "/bin/false".into(),
+        args: Vec::new(),
+        env: Default::default(),
+        mcp_servers: Vec::new(),
+        resume_id: None,
+        permission_mode: PermissionMode::Auto,
+        model: Some("gemini-4-neon".into()),
+        model_provider: None,
+        effort: None,
+        account: None,
+        fallbacks: Vec::new(),
+    };
+    let mut chief_running = core
+        .chats()
+        .insert(&core, chief_launch, ChatOrigin::default(), None)
+        .unwrap();
+    chief_running.chat.mark_ready(ChatStart {
+        session_id: "ses-chief".into(),
+        capabilities: json!({ "steering": true }),
+        setup: json!({}),
+    });
+
+    // Seat @Haiba with account/model metadata and an active scheduled trigger ("1 scheduled"),
+    // and seat sibling @Yuuma actively running a turn.
+    let haiba_launch = ChatLaunch {
+        agent_id: "haiba".into(),
+        provider: "antigravity".into(),
+        cwd: project.path.clone(),
+        program: "/bin/false".into(),
+        args: Vec::new(),
+        env: Default::default(),
+        mcp_servers: Vec::new(),
+        resume_id: None,
+        permission_mode: PermissionMode::Auto,
+        model: Some("claude-opus-5-5".into()),
+        model_provider: None,
+        effort: None,
+        account: Some(ChatAccount {
+            id: "acct-opus".into(),
+            label: "pro-account".into(),
+            env: Default::default(),
+        }),
+        fallbacks: Vec::new(),
+    };
+    let _haiba_running = core
+        .chats()
+        .insert(&core, haiba_launch, ChatOrigin::default(), None)
+        .unwrap();
+
+    let yuuma_launch = ChatLaunch {
+        agent_id: "yuuma".into(),
+        provider: "antigravity".into(),
+        cwd: project.path.clone(),
+        program: "/bin/false".into(),
+        args: Vec::new(),
+        env: Default::default(),
+        mcp_servers: Vec::new(),
+        resume_id: None,
+        permission_mode: PermissionMode::Auto,
+        model: Some("claude-opus-5-5".into()),
+        model_provider: None,
+        effort: None,
+        account: None,
+        fallbacks: Vec::new(),
+    };
+    let yuuma_running = core
+        .chats()
+        .insert(&core, yuuma_launch, ChatOrigin::default(), None)
+        .unwrap();
+    yuuma_running.chat.start_prompted();
+
+    let trigger_req = HarnessRequest {
+        id: "t1".into(),
+        project: folder,
+        agent_id: Some("haiba".into()),
+        method: "trigger_add".into(),
+        params: json!({
+            "title": "Recheck PR",
+            "prompt": "Check PR status",
+            "in": 3600,
+        }),
+    };
+    super::super::triggers::add(&core, &trigger_req)
+        .await
+        .expect("trigger added");
+
+    // Fire @Haiba's `Authentication required` stop through the real lead-reporting pipeline.
+    crate::server::spawn::report_to_lead(
+        &core,
+        "haiba",
+        crate::server::spawn::Ending::Gone {
+            reason: Some("Authentication required".into()),
+            mid_turn: false,
+            asked: false,
+        },
+    );
+
+    let delivered = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while let Some(cmd) = chief_running.queue.recv().await {
+            if let ChatCommand::Letter { text, reply, .. } = cmd {
+                let _ = reply.send(sikemux_chat::server::chat::Delivery::NewTurn);
+                return text;
+            }
+        }
+        panic!("chief command queue closed before failure wakeup arrived");
+    })
+    .await
+    .expect("idle parent must be woken immediately without a user message");
+
+    assert!(
+        delivered.contains("Stopped running: Authentication required"),
+        "parent wakeup missing failure reason: {delivered}"
+    );
+    assert!(
+        delivered.contains("cli=antigravity")
+            && delivered.contains("account=pro-account")
+            && delivered.contains("model=claude-opus-5-5")
+            && delivered.contains("auto-failover=unavailable (sign-in required)")
+            && delivered.contains("agent_account"),
+        "parent wakeup missing actionable failure metadata: {delivered}"
+    );
+}
+
+/// Verifies that urgent child failure reports bypass `MAX_AUTO_TURNS` capping, trigger a wake
+/// even when the lead is `Reach::Stopped` (not in `core.chats()`, `asleep == false`) or asleep
+/// while no desktop window is open, rather than sitting undelivered until the person writes.
+#[tokio::test(flavor = "multi_thread")]
+async fn urgent_failure_report_bypasses_auto_turn_cap_and_wakes_stopped_or_closed_window_lead() {
+    use crate::server::names::{Starting, Worker};
+    use crate::server::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
+    use sikemux_remote::server::serving::ServeParts;
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("shop");
+    std::fs::create_dir_all(&repo).unwrap();
+    let core = Core::new(Default::default(), Some(dir.path())).unwrap();
+    let project = add_project(&core, AddProjectParams::at(repo))
+        .await
+        .unwrap();
+    let folder = project.path.to_string_lossy().into_owned();
+
+    let open =
+        |ids: &[&str]| -> HashSet<String> { ids.iter().map(|id| (*id).to_owned()).collect() };
+    let missing_cwd = project.path.join("missing-cwd-for-wake-probe");
+    core.workspaces()
+        .put_agent_draft(
+            json!({
+                "id": "chief",
+                "provider": "antigravity",
+                "project": project.id,
+                "cwd": missing_cwd,
+                "title": "chief",
+                "permissionMode": "auto",
+                "asleep": false,
+            })
+            .as_object()
+            .cloned()
+            .unwrap(),
+        )
+        .unwrap();
+    core.workspaces()
+        .put_agent_draft(
+            json!({
+                "id": "yuuma",
+                "provider": "antigravity",
+                "project": project.id,
+                "cwd": project.path,
+                "title": "yuuma",
+                "lead": "chief",
+                "permissionMode": "auto",
+                "asleep": false,
+            })
+            .as_object()
+            .cloned()
+            .unwrap(),
+        )
+        .unwrap();
+
+    core.names().give(
+        Starting {
+            agent_id: "chief",
+            project: folder,
+            provider: Some("antigravity"),
+            resume_id: None,
+        },
+        open(&["chief"]),
+    );
+    core.names()
+        .hire(
+            Worker {
+                agent_id: "yuuma",
+                lead: "chief",
+                project: None,
+                provider: "antigravity",
+                session: None,
+                reports: true,
+                task: None,
+            },
+            open(&["chief", "yuuma"]),
+        )
+        .unwrap();
+    // Settle with only chief open so yuuma's live parent link is cleared (chief-fallback path).
+    core.names().settle(open(&["chief"]));
+
+    // 1. Urgent failure reports are never capped by MAX_AUTO_TURNS, even without a live parent link.
+    let urgent_queued = Queued {
+        text: "Stopped running: Authentication required".into(),
+        origin: Some(Origin {
+            from: "yuuma".into(),
+            kind: MessageKind::Report,
+            awaited: false,
+            calm: None,
+        }),
+        mark: None,
+        paths: Vec::new(),
+    };
+    assert!(
+        !mailbox::capped(&core, "chief", &urgent_queued),
+        "urgent worker failure reports must never be trapped behind MAX_AUTO_TURNS"
+    );
+
+    // 2. With no desktop window open and @Chief in Reach::Stopped (not in core.chats(),
+    //    asleep == false), delivering an urgent failure report must attempt launching::wake
+    //    (recording a wake attempt in wake_failed for our probe provider) instead of passively
+    //    holding it as "has stopped".
+    assert!(!core.window().is_open());
+    assert!(core.chats().get("chief").is_none());
+    assert!(!core.workspaces().agent("chief").unwrap().asleep);
+
+    report(
+        &core,
+        "yuuma".into(),
+        "chief".into(),
+        "Stopped running: Authentication required".into(),
+    )
+    .await;
+
+    let mailbox = &core.harness().mailbox;
+    assert!(
+        mailbox.has_urgent_report("chief"),
+        "failed wake keeps urgent report queued for retry"
+    );
+    assert!(
+        mailbox.state.locked().wake_failed.contains_key("chief"),
+        "Reach::Stopped lead must trigger launching::wake immediately on urgent failure report"
+    );
+
+    // 3. Same when @Chief is Reach::Asleep while no desktop window is open: urgent failure
+    //    report must attempt launching::wake rather than holding as "is asleep while Sikemux is closed".
+    mailbox.state.locked().wake_failed.clear();
+    let _ = mailbox.take("chief");
+    core.workspaces().set_asleep("chief", true);
+    assert!(core.workspaces().agent("chief").unwrap().asleep);
+    assert!(!core.window().is_open());
+
+    report(
+        &core,
+        "yuuma".into(),
+        "chief".into(),
+        "Its turn failed: 5-hour third-party usage limit reached".into(),
+    )
+    .await;
+
+    assert!(
+        mailbox.has_urgent_report("chief"),
+        "failed asleep wake keeps urgent report queued for retry"
+    );
+    assert!(
+        mailbox.state.locked().wake_failed.contains_key("chief"),
+        "Reach::Asleep lead must trigger launching::wake on urgent failure even while window is closed"
+    );
+}

@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use sikemux_fold::REPORT_OPENING;
+use sikemux_view::chat::FailureKind;
 
 use super::super::connection::blocking;
 use super::super::follow::{self, TerminalAnswer};
@@ -8,7 +9,8 @@ use super::super::hosts::spawn as elsewhere;
 use super::super::messages;
 use super::super::Core;
 use super::Ending;
-use crate::acp::failure::{out_of_usage, PAUSED_FOR_AGENTS};
+use crate::acp::failure::{out_of_usage, sounds_auth_required, PAUSED_FOR_AGENTS};
+use crate::agent_accounts::by_hand;
 use crate::server::activity::ActivityCore;
 use crate::server::agent_now::AgentNowCore;
 use crate::server::chat_state::ChatParts;
@@ -177,6 +179,7 @@ pub(super) fn is_calm(
         && !unwoken
         && !super::super::questions::asks_in(said)
         && !out_of_usage(said)
+        && !sounds_auth_required(said)
 }
 
 fn calm_line(
@@ -219,10 +222,19 @@ fn quiet(
     if !matches!(ending, Ending::Finished) {
         return false;
     }
+    if core
+        .inbox()
+        .ending(worker)
+        .is_some_and(|ended| ended.problem.is_some())
+    {
+        return false;
+    }
     match answer {
         Some(TerminalAnswer::Said(said)) if says_nothing(said) => true,
         Some(TerminalAnswer::Said(said))
-            if super::super::questions::asks_in(said) || out_of_usage(said) =>
+            if super::super::questions::asks_in(said)
+                || out_of_usage(said)
+                || sounds_auth_required(said) =>
         {
             false
         }
@@ -251,14 +263,15 @@ fn report(
     answer: Option<TerminalAnswer>,
     artifacts: &[super::super::harness::page_index::AgentArtifact],
 ) -> String {
-    let at_limit = |answer: &Option<TerminalAnswer>| matches!(answer, Some(TerminalAnswer::Said(said)) if out_of_usage(said));
-    let paused = match &ending {
-        Ending::Failed(reason) => reason == PAUSED_FOR_AGENTS || at_limit(&answer),
-        Ending::Finished => at_limit(&answer),
-        _ => false,
+    let finished_problem = match (&ending, &answer) {
+        (Ending::Finished, Some(TerminalAnswer::Said(said)))
+            if out_of_usage(said) || sounds_auth_required(said) =>
+        {
+            Some(said.clone())
+        }
+        _ => None,
     };
-    let answer = answer.filter(|_| !paused);
-    let because = |reason: Option<String>| match reason.filter(|reason| !reason.trim().is_empty()) {
+    let because = |reason: Option<&str>| match reason.filter(|reason| !reason.trim().is_empty()) {
         Some(reason) => format!(": {reason}"),
         None => ".".to_owned(),
     };
@@ -273,53 +286,107 @@ fn report(
             cut(&screen)
         ),
     };
+    let mut failure_reason: Option<String> = None;
+    let is_failure;
     let (what, last) = match ending {
-        _ if paused => (PAUSED_FOR_AGENTS.to_owned(), None),
-        Ending::Finished => match answer {
-            Some(answer @ TerminalAnswer::Said(_)) => (wrote(answer, REPORT_OPENING), None),
-            Some(screen) => (format!("Finished its turn. {}", wrote(screen, "")), None),
-            None => (
-                "Finished its turn without writing an answer.".to_owned(),
-                None,
-            ),
+        Ending::Finished => match finished_problem {
+            Some(said) => {
+                is_failure = true;
+                let trimmed = crate::text::one_line(&said);
+                failure_reason = Some(trimmed.clone());
+                (format!("Its turn failed: {}", cut(&trimmed)), None)
+            }
+            None => {
+                is_failure = false;
+                match answer {
+                    Some(answer @ TerminalAnswer::Said(_)) => (wrote(answer, REPORT_OPENING), None),
+                    Some(screen) => (format!("Finished its turn. {}", wrote(screen, "")), None),
+                    None => (
+                        "Finished its turn without writing an answer.".to_owned(),
+                        None,
+                    ),
+                }
+            }
         },
-        Ending::Stopped { by_person: true } => (
-            "The person stopped it before it finished its turn.".to_owned(),
-            answer,
-        ),
-        Ending::Stopped { by_person: false } if stopped_by.is_some() => (
-            format!(
-                "@{} stopped it before it finished its turn.",
-                stopped_by.unwrap_or_default()
-            ),
-            answer,
-        ),
-        Ending::Stopped { by_person: false } => (
-            "Its turn was cut off before it finished. The person did not stop it: Sikemux restarted it, or its CLI ended the turn.".to_owned(),
-            answer,
-        ),
-        Ending::Failed(reason) => (format!("Its turn failed{}", because(Some(reason))), answer),
+        Ending::Stopped { by_person: true } => {
+            is_failure = false;
+            (
+                "The person stopped it before it finished its turn.".to_owned(),
+                answer,
+            )
+        }
+        Ending::Stopped { by_person: false } if stopped_by.is_some() => {
+            is_failure = false;
+            (
+                format!(
+                    "@{} stopped it before it finished its turn.",
+                    stopped_by.unwrap_or_default()
+                ),
+                answer,
+            )
+        }
+        Ending::Stopped { by_person: false } => {
+            is_failure = true;
+            (
+                "Its turn was cut off before it finished. The person did not stop it: Sikemux restarted it, or its CLI ended the turn.".to_owned(),
+                answer,
+            )
+        }
+        Ending::Failed(reason) => {
+            is_failure = true;
+            let resolved = if reason == PAUSED_FOR_AGENTS {
+                core.inbox()
+                    .ending(worker)
+                    .and_then(|ended| ended.problem)
+                    .map(|problem| problem.said)
+                    .filter(|said| !said.trim().is_empty())
+                    .unwrap_or(reason)
+            } else {
+                reason
+            };
+            failure_reason = Some(resolved.clone());
+            (
+                format!("Its turn failed{}", because(Some(resolved.as_str()))),
+                answer,
+            )
+        }
         Ending::Gone {
             reason,
             mid_turn: true,
-            ..
-        } => (
-            format!(
-                "Stopped running before it finished its turn{}",
-                because(reason)
-            ),
-            answer,
-        ),
+            asked,
+        } => {
+            is_failure = !asked;
+            failure_reason = reason.clone();
+            (
+                format!(
+                    "Stopped running before it finished its turn{}",
+                    because(reason.as_deref())
+                ),
+                answer,
+            )
+        }
         Ending::Gone {
             reason,
             mid_turn: false,
-            ..
-        } => (format!("Stopped running{}", because(reason)), None),
+            asked,
+        } => {
+            is_failure = !asked;
+            failure_reason = reason.clone();
+            (
+                format!("Stopped running{}", because(reason.as_deref())),
+                None,
+            )
+        }
     };
     let mut text = match last {
         Some(last) => format!("{what}\n\n{}", wrote(last, "What it wrote last:")),
         None => what,
     };
+    if is_failure {
+        if let Some(context) = failure_context(core, worker, failure_reason.as_deref()) {
+            text.push_str(&format!("\n\n{context}"));
+        }
+    }
     if let Some(card) = super::super::board::card_line(core, worker) {
         text.push_str(&format!("\n\n{card}"));
     }
@@ -327,6 +394,97 @@ fn report(
         text.push_str(&format!("\n\n{handoff}"));
     }
     text
+}
+
+/// Concise, non-PII operational context appended to worker failure/stop reports so the lead can
+/// immediately decide whether to move accounts (`agent_account`), switch model/cli, or respawn.
+fn failure_context(core: &Core, worker: &str, reason: Option<&str>) -> Option<String> {
+    let chat = core.chats().get(worker);
+    let saved = core.workspaces().agent(worker);
+    let launch = chat.as_ref().map(|chat| chat.current_launch());
+
+    let cli = launch
+        .as_ref()
+        .map(|l| l.provider.clone())
+        .or_else(|| saved.as_ref().map(|a| a.provider.clone()))?;
+
+    let book = core.workspaces().accounts().unwrap_or_default();
+    let account = launch
+        .as_ref()
+        .and_then(|l| l.account.as_ref())
+        .and_then(|acct| safe_account_name(&acct.id, Some(&acct.label)))
+        .or_else(|| {
+            saved
+                .as_ref()
+                .and_then(|a| a.profile_id.as_deref())
+                .and_then(|id| {
+                    let label = book.profile(id).map(|p| p.name.as_str());
+                    safe_account_name(id, label)
+                })
+        })
+        .unwrap_or_else(|| "default".to_owned());
+
+    let model = launch
+        .as_ref()
+        .and_then(|l| l.model.clone())
+        .or_else(|| saved.as_ref().and_then(|a| a.model.clone()));
+
+    let problem_kind = core
+        .inbox()
+        .ending(worker)
+        .and_then(|ended| ended.problem)
+        .and_then(|problem| problem.kind);
+    let reason_text = reason.unwrap_or_default();
+    let is_auth = problem_kind == Some(FailureKind::SignIn) || sounds_auth_required(reason_text);
+    let is_limit = problem_kind == Some(FailureKind::Limit) || out_of_usage(reason_text);
+
+    let failover = if is_auth {
+        "unavailable (sign-in required)"
+    } else if by_hand(&cli) || !book.auto_switches(&cli) {
+        "disabled"
+    } else {
+        let current_id = launch
+            .as_ref()
+            .and_then(|l| l.account.as_ref().map(|a| a.id.as_str()))
+            .or_else(|| saved.as_ref().and_then(|a| a.profile_id.as_deref()));
+        let has_fallbacks = launch.as_ref().is_some_and(|l| !l.fallbacks.is_empty())
+            || book
+                .profiles
+                .iter()
+                .any(|p| p.provider == cli && Some(p.id.as_str()) != current_id);
+        if !has_fallbacks {
+            "unavailable (no fallback account)"
+        } else if is_limit {
+            "exhausted (no viable fallback account)"
+        } else {
+            "not triggered"
+        }
+    };
+
+    let mut fields = vec![format!("cli={cli}"), format!("account={account}")];
+    if let Some(model) = model.filter(|m| !m.trim().is_empty()) {
+        fields.push(format!("model={model}"));
+    }
+    fields.push(format!("auto-failover={failover}"));
+    Some(format!(
+        "Context: {}. Move account with agent_account, switch model/cli, or respawn.",
+        fields.join(", ")
+    ))
+}
+
+/// Returns a non-PII account identifier (never an email address).
+fn safe_account_name(id: &str, label: Option<&str>) -> Option<String> {
+    if let Some(label) = label
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.contains('@'))
+    {
+        return Some(label.to_owned());
+    }
+    let id = id.trim();
+    if !id.is_empty() && !id.contains('@') {
+        return Some(id.to_owned());
+    }
+    None
 }
 
 /// Keeps the head and tail within `MAX_REPORT_BYTES` because the tail carries remaining work.
@@ -349,4 +507,224 @@ fn cut(answer: &str) -> String {
         (start - end).div_ceil(1024),
         answer.get(start..).unwrap_or_default().trim_start()
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use serde_json::json;
+    use sikemux_base::cli::protocol::HarnessRequest;
+    use sikemux_chat::server::chat::{Fault, Origin as ChatOrigin};
+    use sikemux_wire::protocol::{ChatAccount, ChatLaunch, PermissionMode};
+
+    use super::*;
+    use crate::server::names::{Starting, Worker};
+    use crate::server::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
+    use crate::server::ServerCore;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn scheduled_trigger_and_busy_siblings_never_suppress_failure_or_auth_reports() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("shop");
+        std::fs::create_dir_all(&repo).unwrap();
+        let core = Core::new(Default::default(), Some(dir.path())).unwrap();
+        let project = add_project(&core, AddProjectParams::at(repo))
+            .await
+            .unwrap();
+        let folder = project.path.to_string_lossy().into_owned();
+
+        let open =
+            |ids: &[&str]| -> HashSet<String> { ids.iter().map(|id| (*id).to_owned()).collect() };
+        core.names().give(
+            Starting {
+                agent_id: "chief",
+                project: folder.clone(),
+                provider: Some("antigravity"),
+                resume_id: None,
+            },
+            open(&["chief"]),
+        );
+        core.names()
+            .hire(
+                Worker {
+                    agent_id: "haiba",
+                    lead: "chief",
+                    project: None,
+                    provider: "antigravity",
+                    session: Some("ses-haiba"),
+                    reports: true,
+                    task: None,
+                },
+                open(&["chief", "haiba"]),
+            )
+            .unwrap();
+        core.names().settle(open(&["chief", "haiba"]));
+
+        // Give @Haiba an active scheduled trigger ("1 scheduled" -> set_a_wake == true).
+        let req = HarnessRequest {
+            id: "1".into(),
+            project: folder,
+            agent_id: Some("haiba".into()),
+            method: "trigger_add".into(),
+            params: json!({
+                "title": "Poll CI",
+                "prompt": "Check CI run",
+                "in": 3600,
+            }),
+        };
+        crate::server::triggers::add(&core, &req)
+            .await
+            .expect("trigger added");
+        assert!(crate::server::turn_state::set_a_wake(&core, "haiba"));
+
+        // A calm finish with a scheduled trigger stays quiet.
+        let ok_answer = TerminalAnswer::Said("Scheduled follow-up check.".into());
+        assert!(quiet(
+            &core,
+            "haiba",
+            &Ending::Finished,
+            Some(&ok_answer),
+            false
+        ));
+
+        // Auth-required stop, usage-limit failure, and finished turns carrying those errors
+        // are NEVER suppressed by a scheduled trigger or deferred as calm when siblings work.
+        let auth_gone = Ending::Gone {
+            reason: Some("Authentication required".into()),
+            mid_turn: false,
+            asked: false,
+        };
+        assert!(!quiet(&core, "haiba", &auth_gone, None, false));
+        assert!(!is_calm(&auth_gone, None, Settled::ReadOnly, true, false));
+
+        let limit_failed = Ending::Failed("5-hour third-party usage limit reached".into());
+        assert!(!quiet(&core, "haiba", &limit_failed, None, false));
+        assert!(!is_calm(&limit_failed, None, Settled::Landed, true, false));
+
+        let limit_said = TerminalAnswer::Said("5-hour third-party usage limit reached".into());
+        assert!(!quiet(
+            &core,
+            "haiba",
+            &Ending::Finished,
+            Some(&limit_said),
+            false
+        ));
+        assert!(!is_calm(
+            &Ending::Finished,
+            Some(&limit_said),
+            Settled::ReadOnly,
+            true,
+            false
+        ));
+
+        let auth_said = TerminalAnswer::Said("Authentication required".into());
+        assert!(!quiet(
+            &core,
+            "haiba",
+            &Ending::Finished,
+            Some(&auth_said),
+            false
+        ));
+        assert!(!is_calm(
+            &Ending::Finished,
+            Some(&auth_said),
+            Settled::ReadOnly,
+            true,
+            false
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn failure_report_carries_actionable_non_pii_metadata_and_exact_limit_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("shop");
+        std::fs::create_dir_all(&repo).unwrap();
+        let core = Core::new(Default::default(), Some(dir.path())).unwrap();
+        let project = add_project(&core, AddProjectParams::at(repo))
+            .await
+            .unwrap();
+
+        let launch = ChatLaunch {
+            agent_id: "haiba".into(),
+            provider: "antigravity".into(),
+            cwd: project.path.clone(),
+            program: "/bin/false".into(),
+            args: Vec::new(),
+            env: Default::default(),
+            mcp_servers: Vec::new(),
+            resume_id: None,
+            permission_mode: PermissionMode::Auto,
+            model: Some("claude-opus-5-5".into()),
+            model_provider: None,
+            effort: Some("high".into()),
+            account: Some(ChatAccount {
+                id: "acct-pro-2".into(),
+                label: "person@example.com".into(),
+                env: Default::default(),
+            }),
+            fallbacks: Vec::new(),
+        };
+        let running = core
+            .chats()
+            .insert(&core, launch, ChatOrigin::default(), None)
+            .unwrap();
+
+        // Recording a Limit turn failure preserves the exact limit text in inbox and never
+        // replaces it with PAUSED_FOR_AGENTS.
+        running.chat.turn_failing(
+            &json!({
+                "message": "5-hour third-party usage limit reached",
+                "failure": { "kind": "limit" }
+            }),
+            Fault::Account,
+        );
+        let limit_text = report(
+            &core,
+            "haiba",
+            Ending::Failed("5-hour third-party usage limit reached".into()),
+            None,
+            None,
+        );
+        assert!(
+            limit_text.contains("5-hour third-party usage limit reached"),
+            "exact limit message must be preserved: {limit_text}"
+        );
+        assert!(
+            !limit_text.contains(PAUSED_FOR_AGENTS),
+            "limit report must not tell lead there is nothing to do: {limit_text}"
+        );
+        assert!(limit_text.contains("cli=antigravity"), "{limit_text}");
+        assert!(limit_text.contains("account=acct-pro-2"), "{limit_text}");
+        assert!(
+            !limit_text.contains("person@example.com"),
+            "email PII must never appear in reports: {limit_text}"
+        );
+        assert!(limit_text.contains("model=claude-opus-5-5"), "{limit_text}");
+        assert!(limit_text.contains("auto-failover="), "{limit_text}");
+        assert!(limit_text.contains("agent_account"), "{limit_text}");
+
+        // Auth-required unexpected stop also carries actionable metadata.
+        let auth_text = report(
+            &core,
+            "haiba",
+            Ending::Gone {
+                reason: Some("Authentication required".into()),
+                mid_turn: false,
+                asked: false,
+            },
+            None,
+            None,
+        );
+        assert!(
+            auth_text.contains("Stopped running: Authentication required"),
+            "{auth_text}"
+        );
+        assert!(
+            auth_text.contains("auto-failover=unavailable (sign-in required)"),
+            "{auth_text}"
+        );
+        assert!(auth_text.contains("cli=antigravity"), "{auth_text}");
+        assert!(auth_text.contains("model=claude-opus-5-5"), "{auth_text}");
+    }
 }

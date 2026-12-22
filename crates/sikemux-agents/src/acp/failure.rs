@@ -239,13 +239,35 @@ const USAGE_LIMIT_PREFIXES: [&str; 12] = [
     "Your seat type doesn't include extra usage",
 ];
 
-/// Whether `said` is the text Claude Code writes in place of an answer when the account is out
-/// of usage.
+/// Whether `said` is a usage-limit message written in place of an answer (Claude Code's
+/// synthetic limit lines or provider third-party/plan usage limit walls).
 pub fn out_of_usage(said: &str) -> bool {
-    let said = said.trim_start();
-    USAGE_LIMIT_PREFIXES
+    let trimmed = said.trim_start();
+    if USAGE_LIMIT_PREFIXES
         .iter()
-        .any(|prefix| said.starts_with(prefix))
+        .any(|prefix| trimmed.starts_with(prefix))
+    {
+        return true;
+    }
+    let lower = trimmed.to_lowercase();
+    lower.contains("usage limit reached")
+        || lower.contains("usage limit exceeded")
+        || lower.contains("third-party usage limit")
+}
+
+/// Whether `said` says the provider rejected the turn for missing or expired authentication.
+pub fn sounds_auth_required(said: &str) -> bool {
+    let lower = said.to_lowercase();
+    [
+        "authentication required",
+        "not authenticated",
+        "sign in required",
+        "sign-in required",
+        "unauthenticated",
+        "auth required",
+    ]
+    .iter()
+    .any(|sign| lower.contains(sign))
 }
 
 /// What another agent is told of one a usage limit stopped. Agents never see limits, reset times
