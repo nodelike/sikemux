@@ -356,9 +356,8 @@ fn remote_worker_projects(core: &Core, workspace: &Workspace) -> HashMap<String,
         .into_iter()
         .filter(|foreign| foreign.role == crate::server::hosts::team::Role::Worker)
         .filter_map(|foreign| {
-            let project = workspace.projects.iter().find(|project| {
-                project.id == foreign.project || project.path == Path::new(&foreign.project)
-            })?;
+            let project =
+                crate::server::hosts::team::find_project(&workspace.projects, &foreign.project)?;
             Some((foreign.agent_id, project.id.clone()))
         })
         .collect()

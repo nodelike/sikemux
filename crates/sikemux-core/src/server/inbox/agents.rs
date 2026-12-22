@@ -79,16 +79,15 @@ pub(super) fn rollup<'a>(agents: impl IntoIterator<Item = &'a AgentShown>) -> Op
 /// A worker's row as this host's own agents carry it: its team's project by id, as every client
 /// matches rows to projects, though the team keeps the project's folder.
 pub(crate) fn foreign_shown(core: &Core, foreign: &Foreign) -> AgentShown {
-    let held = (core.workspaces().projects().into_iter()).find(|project| {
-        project.id == foreign.project || project.path == Path::new(&foreign.project)
-    });
-    let name = (held.as_ref().map(|project| project.name.clone())).or_else(|| {
+    let projects = core.workspaces().projects();
+    let held = hosts::team::find_project(&projects, &foreign.project);
+    let name = (held.map(|project| project.name.clone())).or_else(|| {
         let folder = Path::new(&foreign.project).file_name()?;
         Some(folder.to_string_lossy().into_owned())
     });
     let mut shown = shown_here(foreign, name, || provider_name(core, &foreign.cli));
     if let Some(held) = held {
-        shown.project = Some(held.id);
+        shown.project = Some(held.id.clone());
     }
     if !shown.titled {
         if let Some(title) = core
