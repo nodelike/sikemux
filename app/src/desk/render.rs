@@ -1991,14 +1991,14 @@ mod tests {
         assert!(!tab_shows_agent_driving(&pinned_page_artifact));
     }
 
-    struct DeskWithComposer {
+    struct DeskDropHarness {
         desk_drops: Rc<RefCell<Vec<Vec<PathBuf>>>>,
         composer_drops: Rc<RefCell<Vec<Vec<PathBuf>>>>,
         desk_hint_painted: Rc<Cell<bool>>,
         composer_hint_painted: Rc<Cell<bool>>,
     }
 
-    impl Render for DeskWithComposer {
+    impl Render for DeskDropHarness {
         fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             let group = SharedString::from("desk-drop-test");
             let desk_drops = self.desk_drops.clone();
@@ -2062,7 +2062,7 @@ mod tests {
             let composer_drops = composer_drops.clone();
             let desk_hint_painted = desk_hint_painted.clone();
             let composer_hint_painted = composer_hint_painted.clone();
-            move |_, _| DeskWithComposer {
+            move |_, _| DeskDropHarness {
                 desk_drops,
                 composer_drops,
                 desk_hint_painted,
