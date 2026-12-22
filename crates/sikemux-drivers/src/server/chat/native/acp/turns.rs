@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 use super::super::pending::Purpose;
 use super::super::session::TurnEnd;
 use super::helpers::{BufferedSteer, POST_COMPACT_DRAIN};
+use super::prefix_diff::PrefixFingerprint;
 
 #[derive(Default, Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -94,6 +95,12 @@ pub(super) struct Turns {
     pub(super) mid_turn_compactions: u32,
     #[serde(default)]
     pub(super) steered_during_compact: Vec<BufferedSteer>,
+    #[serde(default)]
+    pub(super) completed_prompt_turns: u64,
+    #[serde(default)]
+    pub(super) prefix_baseline: Option<PrefixFingerprint>,
+    #[serde(default)]
+    pub(super) prefix_current: Option<PrefixFingerprint>,
     #[serde(skip)]
     pub(super) prompt_waiting: Option<u64>,
     #[serde(skip)]

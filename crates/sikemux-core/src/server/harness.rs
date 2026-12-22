@@ -593,13 +593,28 @@ pub(crate) async fn call(
         ));
     }
     let tool = tool_name(&request);
-    if let Some(agent_id) = &request.agent_id {
+    let caller_agent = request.agent_id.clone();
+    if let Some(agent_id) = &caller_agent {
         core.line().called(agent_id);
     }
     let result = dispatch(core, request, grant).await;
-    if let (Some(tool), Some(path)) = (tool, core.harness().tool_calls.clone()) {
+    if let Some(tool) = tool {
         let succeeded = result.is_ok();
-        tokio::task::spawn_blocking(move || record_tool_call(&path, &tool, succeeded));
+        let harness_name = caller_agent
+            .as_deref()
+            .and_then(|id| core.workspaces().agent(id))
+            .map(|agent| agent.provider.to_lowercase())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| "all".to_owned());
+        core.activity_log().record_tool_call(
+            &harness_name,
+            caller_agent.as_deref(),
+            &tool,
+            succeeded,
+        );
+        if let Some(path) = core.harness().tool_calls.clone() {
+            tokio::task::spawn_blocking(move || record_tool_call(&path, &tool, succeeded));
+        }
     }
     result
 }

@@ -132,6 +132,23 @@ impl ActivityLog {
         if count <= 0 {
             return;
         }
+        match feature {
+            "check.blocked_pre_land" => self.record_calibration(
+                "all",
+                super::CalibrationDelta {
+                    guard_blocks: count,
+                    ..super::CalibrationDelta::default()
+                },
+            ),
+            "check.override" => self.record_calibration(
+                "all",
+                super::CalibrationDelta {
+                    guard_false_blocks: count,
+                    ..super::CalibrationDelta::default()
+                },
+            ),
+            _ => {}
+        }
         self.used_count(feature.to_owned(), "core", count);
     }
 

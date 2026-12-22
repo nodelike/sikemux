@@ -65,7 +65,8 @@ pub(crate) const SEAT: &str = "You are @Chief, this project's chief in Sikemux. 
 
 pub(crate) fn brief(core: &Core, cwd: &std::path::Path) -> String {
     let mut parts = if let Some(space) = space_for_home_cwd(core, cwd) {
-        let projects = core.workspaces().projects_in_space(&space.id);
+        let mut projects = core.workspaces().projects_in_space(&space.id);
+        projects.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.path.cmp(&b.path)));
         let project_list = if projects.is_empty() {
             "Projects in this space: none yet (you can handle folderless tasks directly here)."
                 .to_owned()

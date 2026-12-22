@@ -643,9 +643,19 @@ impl PersonCalls {
         }
     }
 
-    fn note_outcome(&self, outcome: Option<AskOutcome>) {
+    fn note_outcome(&self, outcome: Option<AskOutcome>, had_choices: bool) {
         if let Some(outcome) = outcome {
             self.activity.ask_outcome("ask", outcome);
+            match outcome {
+                AskOutcome::Withdrawn => self.activity.record_ask_withdrawn("all"),
+                AskOutcome::PickedFirst if had_choices => {
+                    self.activity.record_ask_taste("all", true);
+                }
+                AskOutcome::PickedOther | AskOutcome::CustomReply if had_choices => {
+                    self.activity.record_ask_taste("all", false);
+                }
+                _ => {}
+            }
         }
     }
 
@@ -663,11 +673,16 @@ impl PersonCalls {
         let open_entries = still_open(book, &project);
         let closes = closing(book, &entry);
         let ask_outcome = ask_outcome_of(book, &entry);
+        let raised = matches!(entry, Entry::Raised { .. });
+        let had_choices = kept(book, entry.id()).is_some_and(|k| !k.call.options.is_empty());
         self.history_cache.locked().remove(&project);
         self.writer.enqueue(project, entry.clone(), open_entries);
         apply(book, entry);
+        if raised {
+            self.activity.record_ask_opened("all");
+        }
         self.note_closed(closes);
-        self.note_outcome(ask_outcome);
+        self.note_outcome(ask_outcome, had_choices);
     }
 
     /// Writes `entry` durably to disk via the serialized writer WITHOUT holding `self.book`.
@@ -686,9 +701,14 @@ impl PersonCalls {
     fn apply_recorded(&self, book: &mut Book, entry: Entry) {
         let closes = closing(book, &entry);
         let ask_outcome = ask_outcome_of(book, &entry);
+        let raised = matches!(entry, Entry::Raised { .. });
+        let had_choices = kept(book, entry.id()).is_some_and(|k| !k.call.options.is_empty());
         apply(book, entry);
+        if raised {
+            self.activity.record_ask_opened("all");
+        }
         self.note_closed(closes);
-        self.note_outcome(ask_outcome);
+        self.note_outcome(ask_outcome, had_choices);
     }
 
     pub(super) fn changed(&self, core: &Core) {

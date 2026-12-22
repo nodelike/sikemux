@@ -633,8 +633,15 @@ pub fn brief_line(core: &Core, project: &str) -> Option<String> {
         project_info.and_then(|entry| entry.space.as_deref()),
         Some(reaches),
     );
-    let entries: Vec<String> = profiles
-        .iter()
+    let mut ordered: Vec<_> = profiles.iter().collect();
+    ordered.sort_by(|a, b| {
+        (b.id == default.profile.id)
+            .cmp(&(a.id == default.profile.id))
+            .then_with(|| a.slug.cmp(&b.slug))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    let entries: Vec<String> = ordered
+        .into_iter()
         .map(|profile| {
             let mut tags = Vec::new();
             if profile.id == default.profile.id {
@@ -650,7 +657,7 @@ pub fn brief_line(core: &Core, project: &str) -> Option<String> {
                 (false, true) => format!(" ({})", tags.join(", ")),
                 (true, false) => format!(" ({})", crate::text::one_line(&profile.description)),
                 (false, false) => format!(
-                    " ({} — {})",
+                    " ({}: {})",
                     tags.join(", "),
                     crate::text::one_line(&profile.description)
                 ),

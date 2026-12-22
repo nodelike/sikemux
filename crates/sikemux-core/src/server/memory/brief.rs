@@ -415,21 +415,23 @@ fn collect_space_overlaps(state: &State, project: &str) -> Vec<(String, Vec<Stri
                 .get(other_id.as_str())
                 .cloned()
                 .unwrap_or_else(|| other_id.clone());
-            out.push((name, lines));
+            out.push((name, other_id.clone(), lines));
         }
     }
-    out
+    out.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    out.into_iter()
+        .map(|(name, _, lines)| (name, lines))
+        .collect()
 }
 
 fn collect_overlap_lines(held: &super::Held) -> Vec<String> {
     let mut lines = Vec::new();
     let mut used_chars = 0usize;
-    for known in held
-        .knowledge
-        .iter()
-        .filter(|k| k.pinned)
-        .chain(held.knowledge.iter().filter(|k| !k.pinned))
-    {
+    let mut pinned: Vec<_> = held.knowledge.iter().filter(|k| k.pinned).collect();
+    pinned.sort_by_key(|k| k.id);
+    let mut unpinned: Vec<_> = held.knowledge.iter().filter(|k| !k.pinned).collect();
+    unpinned.sort_by_key(|k| k.id);
+    for known in pinned.into_iter().chain(unpinned) {
         if known.superseded_by.is_some()
             || known.stale.is_some()
             || known.sensitive
@@ -458,7 +460,7 @@ pub(crate) fn space_brief_preview(
     core: &Core,
     space: &sikemux_view::workspace::SpaceInfo,
 ) -> Option<String> {
-    let overlap_targets: Vec<(String, String)> = if space.org_id.is_some() {
+    let mut overlap_targets: Vec<(String, String)> = if space.org_id.is_some() {
         Vec::new()
     } else {
         space
@@ -471,6 +473,7 @@ pub(crate) fn space_brief_preview(
             })
             .collect()
     };
+    overlap_targets.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
     let state = core.memory().state.locked();
     let mut sections = Vec::new();
     if let Some(block) = collect_space_for_id(&state, &space.id, &space.name, None, true) {
@@ -538,8 +541,8 @@ fn cap_lines(
     (kept, omitted)
 }
 
-/// The org's own rules, then its knowledge, in at most `MAX_ORG_CHARS` with the line saying how
-/// many more there are.
+/// The org's own rules, then its knowledge, in at most `MAX_ORG_CHARS` with a static pointer
+/// when overflow is omitted.
 fn org_lines(rules: Vec<String>, facts: Vec<String>) -> (Vec<String>, usize) {
     const HINT_ROOM: usize = 64;
     let total = rules.len() + facts.len();
@@ -561,12 +564,13 @@ fn org_lines(rules: Vec<String>, facts: Vec<String>) -> (Vec<String>, usize) {
     (kept, omitted)
 }
 
-fn more_org_hint(omitted: usize) -> String {
-    format!("- ({omitted} more of the org's in memory_list scope org)")
+// Static count-free hints keep the pinned system-prompt prefix byte-stable when background counts churn.
+fn more_org_hint(_omitted: usize) -> String {
+    "- (more of the org's in memory_list scope org)".to_owned()
 }
 
-fn more_notes_hint(omitted: usize) -> String {
-    format!("- {omitted} more in memory_list (pass query to search).")
+fn more_notes_hint(_omitted: usize) -> String {
+    "- Additional notes omitted; see more in memory_list (pass query to search).".to_owned()
 }
 
 fn older_rules_hint(omitted: usize) -> String {
@@ -578,22 +582,16 @@ fn older_rules_hint(omitted: usize) -> String {
     format!("- {omitted} older {noun} in memory_list (pass query to search).")
 }
 
-fn more_personal_hint(omitted: usize) -> String {
-    let noun = if omitted == 1 {
-        "entry remains"
-    } else {
-        "entries remain"
-    };
-    format!("- {omitted} older personal {noun} in memory_list (pass query to search).")
+fn more_personal_hint(_omitted: usize) -> String {
+    "- Older personal entries omitted; see more in memory_list (pass query to search).".to_owned()
 }
 
-fn more_space_hint(omitted: usize) -> String {
-    let noun = if omitted == 1 {
-        "entry remains"
-    } else {
-        "entries remain"
-    };
-    format!("- {omitted} older space {noun} in memory_list (pass query to search).")
+fn more_space_hint(_omitted: usize) -> String {
+    "- Older space entries omitted; see more in memory_list (pass query to search).".to_owned()
+}
+
+fn more_pinned_knowledge_hint(_omitted: usize) -> String {
+    "- Additional pinned knowledge omitted; see more knowledge in memory_list (pass query to search).".to_owned()
 }
 
 fn more_knowledge_hint(omitted: usize) -> String {
@@ -601,13 +599,12 @@ fn more_knowledge_hint(omitted: usize) -> String {
     format!("- {omitted} more knowledge {noun} in memory_list (pass query to search).")
 }
 
-fn more_decisions_hint(omitted: usize) -> String {
-    format!("- {omitted} more in memory_list (pass query for decisions & rationales).")
+fn more_decisions_hint(_omitted: usize) -> String {
+    "- Additional decisions omitted; see more in memory_list (pass query for decisions & rationales).".to_owned()
 }
 
-fn more_topics_hint(omitted: usize) -> String {
-    let noun = if omitted == 1 { "topic" } else { "topics" };
-    format!("- ({omitted} more {noun}; pass query or about to memory_list)")
+fn more_topics_hint(_omitted: usize) -> String {
+    "- (more topics; pass query or about to memory_list)".to_owned()
 }
 
 fn topic_bucket(raw: &str) -> Option<String> {
@@ -668,16 +665,11 @@ fn trim_section_to_budget(section: &mut StaticSection, max_chars: usize) -> usiz
         trimmed += 1;
     }
     if trimmed > 0 && !section.lines.is_empty() {
-        section
-            .lines
-            .push(format!("- ({trimmed} more in memory_list)"));
+        section.lines.push("- (more in memory_list)".to_owned());
         while section.rendered_chars() > max_chars && section.lines.len() > 1 {
             let remove_at = section.lines.len() - 2;
             section.lines.remove(remove_at);
             trimmed += 1;
-            if let Some(last) = section.lines.last_mut() {
-                *last = format!("- ({trimmed} more in memory_list)");
-            }
         }
         if section.rendered_chars() > max_chars {
             trimmed += section.lines.len().saturating_sub(1);
@@ -837,7 +829,7 @@ fn collect_pinned_knowledge(
         }
     }
     if omitted > 0 {
-        lines.push(more_knowledge_hint(omitted));
+        lines.push(more_pinned_knowledge_hint(omitted));
     }
     PinnedKnowledgeBlock {
         lines,
@@ -2253,11 +2245,12 @@ fn fallback_decisions<'a>(
         .iter()
         .filter(|d| !seen.contains(&d.id) && goal.is_some() && d.goal == goal)
         .collect();
-    let pool: Vec<&Decision> = if !on_goal.is_empty() {
+    let mut pool: Vec<&Decision> = if !on_goal.is_empty() {
         on_goal
     } else {
         standing.iter().filter(|d| !seen.contains(&d.id)).collect()
     };
+    pool.sort_by_key(|d| d.id);
     pool.get(pool.len().saturating_sub(NEWEST_DECISIONS)..)
         .unwrap_or_default()
         .to_vec()

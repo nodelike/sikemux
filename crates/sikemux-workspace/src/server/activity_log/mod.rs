@@ -4,6 +4,7 @@
 //! priced from the model feed and the person's own prices.
 
 mod attention;
+mod calibration;
 mod context;
 mod features;
 mod pricing;
@@ -11,6 +12,10 @@ mod report;
 mod waits;
 
 pub use attention::{AskOutcome, AttentionMetric};
+pub use calibration::{
+    CalibrationDelta, CalibrationKpis, ReportedCalibration, CACHE_CLIFF_MIN_CONTEXT,
+    COLD_REWRITE_MIN_CONTEXT,
+};
 pub use context::{Compaction, ModelCall};
 pub use features::Counted;
 
@@ -176,6 +181,8 @@ pub struct ActivityLog {
     database: Mutex<Option<Connection>>,
     turns: Mutex<HashMap<String, OpenTurn>>,
     uses: Mutex<features::Uses>,
+    chat_turns: Mutex<HashMap<String, u64>>,
+    tool_tracker: Mutex<calibration::ToolCallTracker>,
     feed: Option<Feed>,
     /// The last UTC day whose chats' model calls were added up.
     rolled_day: AtomicI64,
@@ -192,6 +199,8 @@ impl ActivityLog {
             database: Mutex::new(None),
             turns: Mutex::new(HashMap::new()),
             uses: Mutex::default(),
+            chat_turns: Mutex::new(HashMap::new()),
+            tool_tracker: Mutex::default(),
             feed: data_dir.map(Feed::new),
             rolled_day: AtomicI64::new(0),
             writes_since_checkpoint: AtomicUsize::new(0),
@@ -630,6 +639,7 @@ const MIGRATIONS: &[&str] = &[
          count INTEGER NOT NULL,
          PRIMARY KEY (day, metric)
      );",
+    calibration::TABLE,
 ];
 
 fn migrate(connection: &Connection) -> rusqlite::Result<()> {
@@ -803,12 +813,23 @@ impl ActivityLog {
             .map(|account| account.id.clone())
             .unwrap_or_default();
         let chat = launch.agent_id.clone();
+        let turn_number = self.next_chat_turn(&chat);
         let at_ms = epoch_ms() as i64;
+        let day = at_ms.div_euclid(DAY_MS);
+        let mut cal = CalibrationDelta::default();
+        cal.add_turn_tokens(
+            turn_number,
+            count.input,
+            count.cache_read,
+            count.cache_write,
+            count.output,
+        );
         let log = self.clone();
         in_background(move || {
             let project = project_at(&cwd.to_string_lossy());
             log.with_database_write(|db| {
-                db.execute(
+                let tx = db.unchecked_transaction()?;
+                tx.execute(
                     "INSERT INTO tokens (at_ms, agent, project, input, output, cache_read, cache_write, model, speed, account, chat)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'standard', ?9, ?10)",
                     params![
@@ -823,7 +844,9 @@ impl ActivityLog {
                         account,
                         chat
                     ],
-                )
+                )?;
+                calibration::upsert(&tx, day, &agent, &cal)?;
+                tx.commit()
             });
             if let Some(listener) = log.on_spend.get() {
                 let prices = log.prices();
