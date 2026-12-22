@@ -699,27 +699,28 @@ fn timeline(
         false => picked.len().min(EVENTS),
     };
     let toggle = (handoffs > 0).then(|| {
-        let side = |id: &'static str, words: String, lit: bool, handoffs: bool| {
-            let this = this.clone();
-            div()
-                .id(id)
-                .role(Role::Button)
-                .aria_label(SharedString::from(words.clone()))
-                .test_support()
-                .cursor_pointer()
-                .text_color(match lit {
-                    true => t.text_primary,
-                    false => t.text_tertiary,
-                })
-                .hover(|it| it.text_color(t.text_primary))
-                .child(words)
-                .clicks(move |_, _, cx| {
-                    let _ = this.update(cx, |page, cx| {
-                        page.activity_handoffs = handoffs;
-                        cx.notify();
-                    });
-                })
-        };
+        let side =
+            |id: &'static str, label: &'static str, words: String, lit: bool, handoffs: bool| {
+                let this = this.clone();
+                div()
+                    .id(id)
+                    .role(Role::Button)
+                    .aria_label(SharedString::from(label))
+                    .test_support()
+                    .cursor_pointer()
+                    .text_color(match lit {
+                        true => t.text_primary,
+                        false => t.text_tertiary,
+                    })
+                    .hover(|it| it.text_color(t.text_primary))
+                    .child(words)
+                    .clicks(move |_, _, cx| {
+                        let _ = this.update(cx, |page, cx| {
+                            page.activity_handoffs = handoffs;
+                            cx.notify();
+                        });
+                    })
+            };
         div()
             .flex()
             .items_center()
@@ -727,6 +728,7 @@ fn timeline(
             .text_size(theme::ui_text(theme::TEXT_XS_H))
             .child(side(
                 "work-activity-all",
+                t!("All"),
                 t!("All").to_owned(),
                 !only_handoffs,
                 false,
@@ -734,6 +736,7 @@ fn timeline(
             .child(div().w(px(1.)).h(px(12.)).bg(t.line))
             .child(side(
                 "work-activity-handoffs",
+                t!("Handoffs"),
                 t!("Handoffs ({count})", count = handoffs),
                 only_handoffs,
                 true,
