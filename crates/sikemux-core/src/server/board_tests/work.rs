@@ -84,6 +84,8 @@ fn sample_call(id: &str, agent_id: &str, title: &str, raised_at: u64) -> PersonC
         deck_release_at: None,
         outbound_hold: false,
         work: None,
+        task_id: None,
+        work_id: None,
     }
 }
 
@@ -243,6 +245,10 @@ fn folds_all_five_work_states_baton_order_and_quiet_radar_counts() {
             dropped: None,
             asked: false,
             proof: None,
+            task_id: Some(91),
+            work_id: Some("#91".to_owned()),
+            ask_ids: Vec::new(),
+            needs_you: false,
         },
     };
 
@@ -265,6 +271,10 @@ fn folds_all_five_work_states_baton_order_and_quiet_radar_counts() {
             dropped: None,
             asked: false,
             proof: None,
+            task_id: Some(92),
+            work_id: Some("#92".to_owned()),
+            ask_ids: Vec::new(),
+            needs_you: false,
         },
     };
 

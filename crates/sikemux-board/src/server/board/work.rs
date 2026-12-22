@@ -185,14 +185,21 @@ fn match_call_for_card<'a>(
     open_calls: &[&'a PersonCall],
     consumed: &HashSet<String>,
 ) -> Option<&'a PersonCall> {
+    if let Some(linked) = open_calls.iter().copied().find(|call| {
+        !consumed.contains(&call.id)
+            && (call.task_id == Some(card.id) || card.active_asks.iter().any(|id| id == &call.id))
+    }) {
+        return Some(linked);
+    }
     let agents = card_agent_ids(card);
     if agents.is_empty() {
         return None;
     }
-    open_calls
-        .iter()
-        .copied()
-        .find(|call| !consumed.contains(&call.id) && agents.contains(&call.asker.agent_id.as_str()))
+    open_calls.iter().copied().find(|call| {
+        !consumed.contains(&call.id)
+            && call.task_id.is_none()
+            && agents.contains(&call.asker.agent_id.as_str())
+    })
 }
 
 fn match_trigger_for_card<'a>(

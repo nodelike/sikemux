@@ -195,7 +195,8 @@ async fn start_worker(
         blocking(move || {
             let project = project_at(&core, &worker.project)?;
             let folder = Path::new(&project);
-            let (checkout, cwd) = agent::cut_for(folder, folder, &worktree::branch_for(&text))?;
+            let (checkout, cwd) =
+                agent::cut_or_snapshot_with(folder, folder, &worktree::branch_for(&text), false)?;
             let mut unclaimed = Unclaimed(Some(checkout.clone()));
             let (mut launch, launcher, notice) = super::launch_own(
                 &core,
@@ -279,18 +280,32 @@ async fn hand_task(
     workspace::retitle(core, agent, title, true);
     let set_up = agent::set_up(core, &checkout.repo, &cwd).await;
     let base = checkout.base.as_deref().unwrap_or("the project's branch");
-    let mut message = format!(
-        "This is card #{card} on the project's board, which you hold. You work on it alone, in a checkout of your own on branch {} cut from {base}, and nobody watches this chat: if you need me, ask with ask.",
-        checkout.branch
-    );
+    let is_snapshot = worktree::snapshot::is_snapshot(&checkout.path);
+    let mut message = if is_snapshot {
+        format!(
+            "This is card #{card} on the project's board, which you hold. You work on it alone, in an isolated workspace snapshot ({}) copied from the project folder, and nobody watches this chat: if you need me, ask with ask.",
+            checkout.branch
+        )
+    } else {
+        format!(
+            "This is card #{card} on the project's board, which you hold. You work on it alone, in a checkout of your own on branch {} cut from {base}, and nobody watches this chat: if you need me, ask with ask.",
+            checkout.branch
+        )
+    };
     if let Some(error) = set_up {
         message.push_str(&format!(
             "\n\nYour checkout's setup did not all finish: {error}"
         ));
     }
-    message.push_str(&format!(
-        "\n\nWhen it is done, commit it with git_commit and land it on {base} with land true, then mark the task done with task_update."
-    ));
+    if is_snapshot {
+        message.push_str(
+            "\n\nWhen it is done, checkpoint and land your changes with git_commit (land true), then mark the task done with task_update.",
+        );
+    } else {
+        message.push_str(&format!(
+            "\n\nWhen it is done, commit it with git_commit and land it on {base} with land true, then mark the task done with task_update."
+        ));
+    }
     if let Some(chat) = core.chats().get(agent) {
         chat.take_brief();
     }
