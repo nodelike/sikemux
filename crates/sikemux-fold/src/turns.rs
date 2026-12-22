@@ -2,7 +2,7 @@
 //! turn took and how fast it was written, and which finished turns fold their
 //! work away behind the reply they closed with.
 
-use sikemux_view::chat::{ChatPart, ChatRole, RowMeta, SubagentState, WorkFold};
+use sikemux_view::chat::{ChatPart, ChatRole, NoticeSeverity, RowMeta, SubagentState, WorkFold};
 
 use super::{Fold, Row};
 
@@ -39,9 +39,11 @@ fn is_reply_or_sent(part: &ChatPart) -> bool {
     is_reply(part) || is_sent(part)
 }
 
-/// A page the agent showed, an MCP app a call opened, a GIF it sent, where a goal began or ended, a rule kept from the
-/// person's words, a decision or its Overrule, a week's count, a sign-in card, a subagent still at work and the line of
-/// background tasks that ended stay in view when the turn around them folds.
+/// A page the agent showed, an MCP app a call opened, a GIF it sent, a failed tool call,
+/// an account/session divider, a warning/error/closed-card notice, where a goal began or ended,
+/// a rule kept from the person's words, a decision or its Overrule, a week's count, a sign-in
+/// card, a subagent still at work and the line of background tasks that ended stay in view when
+/// the turn around them folds.
 fn outlives(part: &ChatPart) -> bool {
     match part {
         ChatPart::Tool {
@@ -49,12 +51,24 @@ fn outlives(part: &ChatPart) -> bool {
             deliverables,
             app,
             gif,
+            failure,
             ..
-        } => page.is_some() || deliverables.is_some() || app.is_some() || gif.is_some(),
+        } => {
+            page.is_some()
+                || deliverables.is_some()
+                || app.is_some()
+                || gif.is_some()
+                || failure.is_some()
+        }
         ChatPart::Subagent { subagent, .. } => subagent.state == SubagentState::Running,
-        ChatPart::Tasks { .. } => true,
+        ChatPart::Tasks { .. }
+        | ChatPart::Account { .. }
+        | ChatPart::Rotation { .. }
+        | ChatPart::ContextHandoff { .. } => true,
         ChatPart::AgentNotice { notice, .. } => {
-            notice.goal.is_some()
+            notice.severity != NoticeSeverity::Info
+                || notice.closed_card.is_some()
+                || notice.goal.is_some()
                 || notice.rule.is_some()
                 || notice.overruled.is_some()
                 || notice.decided.is_some()
@@ -211,7 +225,7 @@ fn work_fold(rows: &[Row], start: usize, end: usize) -> Option<TurnFold> {
     let reply = (parts.get(from)).map_or((end + 1, 0), |(row, at, _)| (*row, *at));
     let (mut calls, mut worked, mut acted) = (0, false, false);
     for (index, (_, _, part)) in parts.iter().enumerate() {
-        if (index >= from && is_reply(part)) || (!wrote && is_sent(part)) {
+        if (index >= from && is_reply(part)) || (!wrote && is_sent(part)) || outlives(part) {
             continue;
         }
         if let ChatPart::Tool {

@@ -1285,29 +1285,208 @@ pub(super) fn notice(call: &PersonCall, t: &Tokens) -> Option<AnyElement> {
             (CallResult::Heard | CallResult::HandedBack | CallResult::Unknown, _) => return None,
         })
     });
-    let said = match (answered, outcome) {
-        (Some(answered), Some(outcome)) => format!("{answered} · {outcome}"),
-        (Some(said), None) | (None, Some(said)) => said,
-        (None, None) => return None,
+    if answered.is_none() && outcome.is_none() {
+        return None;
+    }
+    let result = call.outcome.as_ref().map(|outcome| outcome.result);
+    let lost = matches!(result, Some(CallResult::Failed));
+    let withdrawn = matches!(result, Some(CallResult::Withdrawn));
+    let headline = crate::calls::plain_line(&call.question);
+    let when = crate::chat::clock(settled_at(call)).map(|clock| {
+        div()
+            .flex_none()
+            .text_size(theme::ui_text(11.))
+            .text_color(t.text_tertiary)
+            .child(clock)
+    });
+    if lost || withdrawn {
+        let accent = if lost { t.danger } else { t.text_tertiary };
+        let icon = if lost { Icon::Close } else { Icon::InfoCircle };
+        let said = match (answered, outcome) {
+            (Some(answered), Some(outcome)) => format!("{answered} · {outcome}"),
+            (Some(said), None) | (None, Some(said)) => said,
+            (None, None) => String::new(),
+        };
+        return Some(
+            div()
+                .w_full()
+                .px(px(11.))
+                .py(px(8.))
+                .rounded(theme::radius_3())
+                .bg(t.surface_raised)
+                .border(crate::theme::border())
+                .border_color(if lost {
+                    t.danger.opacity(0.32)
+                } else {
+                    t.border
+                })
+                .flex()
+                .items_center()
+                .gap(SPACE_2)
+                .text_size(theme::ui_text(12.))
+                .text_color(t.text_secondary)
+                .child(ui::icon(icon, 12.).flex_none().text_color(accent))
+                .child(div().flex_1().min_w_0().truncate().child(said))
+                .children(when)
+                .into_any_element(),
+        );
+    }
+
+    let picked_labels: Vec<String> = call
+        .answer
+        .as_ref()
+        .map(|answer| {
+            answer
+                .option
+                .iter()
+                .filter_map(|id| {
+                    call.options
+                        .iter()
+                        .find(|option| &option.id == id)
+                        .map(|option| option.label.clone())
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let chips: Vec<AnyElement> = if !picked_labels.is_empty() {
+        picked_labels
+            .into_iter()
+            .map(|label| {
+                div()
+                    .px(px(8.))
+                    .py(px(2.))
+                    .rounded_full()
+                    .bg(t.surface_hover)
+                    .border(crate::theme::border())
+                    .border_color(t.live.opacity(0.3))
+                    .text_size(theme::ui_text(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(t.text_primary)
+                    .child(label)
+                    .into_any_element()
+            })
+            .collect()
+    } else if let Some(said) = answered {
+        vec![div()
+            .px(px(8.))
+            .py(px(2.))
+            .rounded_full()
+            .bg(t.surface_hover)
+            .border(crate::theme::border())
+            .border_color(t.live.opacity(0.28))
+            .text_size(theme::ui_text(11.5))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(t.text_primary)
+            .child(said)
+            .into_any_element()]
+    } else {
+        Vec::new()
     };
-    let lost = matches!(
-        call.outcome.as_ref().map(|outcome| outcome.result),
-        Some(CallResult::Failed)
-    );
+
+    let wakes_agent = !call.asker.name.is_empty()
+        && matches!(
+            result,
+            None | Some(CallResult::Heard | CallResult::HandedBack)
+        );
+    let card = div()
+        .w_full()
+        .px(px(12.))
+        .py(px(9.))
+        .rounded(theme::radius_3())
+        .bg(t.surface_raised)
+        .border(crate::theme::border())
+        .border_color(t.border)
+        .flex()
+        .flex_col()
+        .gap(SPACE_1H)
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(SPACE_2)
+                .child(
+                    div()
+                        .size(px(18.))
+                        .flex_none()
+                        .rounded_full()
+                        .bg(t.live.opacity(0.14))
+                        .border(crate::theme::border())
+                        .border_color(t.live.opacity(0.32))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(ui::icon(Icon::Check, 10.).text_color(t.live)),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(theme::ui_text(12.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.live)
+                        .child(t!("Ask answered")),
+                )
+                .when(!headline.is_empty(), |row| {
+                    row.child(div().text_color(t.text_disabled).child("·"))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(theme::ui_text(12.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.text_primary)
+                                .child(headline),
+                        )
+                })
+                .children(when),
+        )
+        .child(
+            div()
+                .pl(px(26.))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(SPACE_1H)
+                .children(chips)
+                .children(outcome.map(|outcome| {
+                    div()
+                        .text_size(theme::ui_text(11.5))
+                        .text_color(t.text_tertiary)
+                        .child(format!("· {outcome}"))
+                })),
+        );
+
     Some(
         div()
+            .w_full()
             .flex()
-            .items_center()
-            .gap(SPACE_1H)
-            .text_size(theme::ui_text(12.))
-            .text_color(t.text_tertiary)
-            .child(
-                ui::icon(if lost { Icon::Close } else { Icon::Check }, 11.)
-                    .text_color(t.text_tertiary),
-            )
-            .child(div().min_w_0().truncate().child(said))
-            .child(div().text_color(t.text_disabled).child("·"))
-            .children(crate::chat::clock(settled_at(call)))
+            .flex_col()
+            .child(card)
+            .when(wakes_agent, |wrap| {
+                wrap.child(
+                    div()
+                        .pl(px(20.))
+                        .flex()
+                        .items_center()
+                        .gap(SPACE_2)
+                        .child(
+                            div()
+                                .w(px(1.5))
+                                .h(px(14.))
+                                .rounded_full()
+                                .bg(t.live.opacity(0.45)),
+                        )
+                        .child(div().size(px(5.)).rounded_full().bg(t.live))
+                        .child(
+                            div()
+                                .text_size(theme::ui_text(11.))
+                                .text_color(t.text_tertiary)
+                                .child(t!("Resumed @{name}", name = call.asker.name)),
+                        ),
+                )
+            })
             .into_any_element(),
     )
 }

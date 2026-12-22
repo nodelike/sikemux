@@ -56,6 +56,7 @@ pub struct Preferences {
     pub terminal_font_size: u32,
     pub chat_text_scale: f64,
     pub chat_width: ChatWidth,
+    pub chat_detail: ChatDetail,
     pub editor_text_scale: f64,
     pub theme_id: String,
     pub last_agent_type: Option<String>,
@@ -180,6 +181,7 @@ preference_changes! {
     TerminalFontSize terminal_font_size: u32 => Person,
     ChatTextScale chat_text_scale: f64 => Person,
     ChatWidth chat_width: ChatWidth => Person,
+    ChatDetail chat_detail: ChatDetail => Person,
     EditorTextScale editor_text_scale: f64 => Person,
     ThemeId theme_id: String => Host,
     LastAgentType last_agent_type: Option<String> => Host,
@@ -326,6 +328,15 @@ pub enum ChatWidth {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub enum ChatDetail {
+    #[default]
+    Quiet,
+    Compact,
+    Full,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum Scrollbars {
     #[default]
     Scrolling,
@@ -388,6 +399,7 @@ impl Default for Preferences {
             terminal_font_size: DEFAULT_TERMINAL_FONT_SIZE,
             chat_text_scale: DEFAULT_TEXT_SCALE,
             chat_width: ChatWidth::default(),
+            chat_detail: ChatDetail::default(),
             editor_text_scale: DEFAULT_TEXT_SCALE,
             theme_id: DEFAULT_THEME_ID.to_owned(),
             last_agent_type: None,
