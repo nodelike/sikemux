@@ -5275,3 +5275,61 @@ fn remembered_and_decided_tool_calls_expand_full_text_instead_of_raw_json() {
     assert_eq!(replayed_rem.text.as_deref(), Some(vision));
     assert!(replayed.output.as_ref().unwrap().text.contains(vision));
 }
+
+#[test]
+fn artifacts_checked_downgrades_invalid_links_and_keeps_valid_ones() {
+    let mut chat = Chat::new();
+    chat.prompt(json!({ "text": "Turn 1" }));
+    chat.turn_started();
+    chat.update(json!({
+        "sessionUpdate": "agent_message_chunk",
+        "content": {
+            "type": "text",
+            "text": "Earlier turn link: [Old](sikemux://artifact/3c1411e9eecb4b9899246cd917563a89c)"
+        }
+    }));
+    chat.turn_completed(Some("end_turn"));
+
+    let from = chat.index;
+    chat.prompt(json!({ "text": "Turn 2" }));
+    chat.turn_started();
+    chat.update(json!({
+        "sessionUpdate": "agent_message_chunk",
+        "content": {
+            "type": "text",
+            "text": "See [Universal Work Detail UX](sikemux://artifact/3c1411e9eecb4b9899246cd917563a89c), [Missing](sikemux://artifact/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa), and [Valid Spec](sikemux://artifact/3c1411e9eecb4b9899246cd917565466). Code `[x](sikemux://artifact/3c1411e9eecb4b9899246cd917563a89c)` stays literal."
+        }
+    }));
+    let until = chat.index;
+    chat.turn_completed(Some("end_turn"));
+
+    chat.event(
+        ChatEventKind::ArtifactsChecked,
+        json!({
+            "from": from,
+            "until": until,
+            "invalid": [
+                "sikemux://artifact/3c1411e9eecb4b9899246cd917563a89c",
+                "sikemux://artifact/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            ]
+        }),
+    );
+
+    let rows = chat.rows();
+    let assistant_texts: Vec<&str> = rows
+        .iter()
+        .filter(|row| row.role == ChatRole::Assistant)
+        .filter_map(|row| match row.parts.first() {
+            Some(ChatPart::Text { text, .. }) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(assistant_texts.len(), 2);
+    // Earlier turn outside [from, until] is untouched.
+    assert!(assistant_texts[0].contains("sikemux://artifact/3c1411e9eecb4b9899246cd917563a89c"));
+    // Checked turn downgrades both invalid links to plain labels, keeps valid link and inline code.
+    assert_eq!(
+        assistant_texts[1],
+        "See Universal Work Detail UX, Missing, and [Valid Spec](sikemux://artifact/3c1411e9eecb4b9899246cd917565466). Code `[x](sikemux://artifact/3c1411e9eecb4b9899246cd917563a89c)` stays literal."
+    );
+}

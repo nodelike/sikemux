@@ -579,6 +579,62 @@ impl Fold {
         }
     }
 
+    /// Downgrades any `sikemux://artifact/...` markdown links emitted between `from` and `until`
+    /// that did not match a kept artifact into plain label text so broken links never render as
+    /// clickable artifact pills.
+    pub(crate) fn artifacts_checked(&mut self, payload: &Value) {
+        let number = |key: &str| payload.get(key).and_then(Value::as_u64);
+        let (Some(from), Some(until)) = (number("from"), number("until")) else {
+            return;
+        };
+        let invalid: Vec<&str> = (payload.get("invalid").and_then(Value::as_array))
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        if invalid.is_empty() {
+            return;
+        }
+        let within = None;
+        let Some(transcript) = self.transcript(&within) else {
+            return;
+        };
+        let answer: Vec<usize> = (transcript.rows.iter().enumerate())
+            .filter(|(_, row)| {
+                row.index >= from && row.index <= until && row.msg.role == ChatRole::Assistant
+            })
+            .map(|(at, _)| at)
+            .collect();
+        let mut earliest: Option<usize> = None;
+        for &at in &answer {
+            let Some(row) = transcript.rows.get_mut(at) else {
+                continue;
+            };
+            let mut changed = Vec::new();
+            for (part, held) in row.msg.parts.iter_mut().enumerate() {
+                let ChatPart::Text { text, .. } = held else {
+                    continue;
+                };
+                if let Some(updated) =
+                    sikemux_markdown::downgrade_artifact_links(text, |url| !invalid.contains(&url))
+                {
+                    *text = updated;
+                    changed.push(part);
+                }
+            }
+            if !changed.is_empty() {
+                for part in changed {
+                    row.touch_part(part);
+                }
+                transcript.touch(at);
+                earliest.get_or_insert(at);
+            }
+        }
+        if let Some(first) = earliest {
+            self.note_main_change(&within, first);
+        }
+    }
+
     pub(crate) fn replace_tool(
         &mut self,
         within: &Within,

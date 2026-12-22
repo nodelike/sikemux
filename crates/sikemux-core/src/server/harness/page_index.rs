@@ -155,6 +155,13 @@ pub(crate) struct RecentArtifact {
     pub(crate) at: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AgentArtifact {
+    pub(crate) id: String,
+    pub(crate) title: String,
+    pub(crate) at: u64,
+}
+
 pub struct PageIndex {
     path: Option<PathBuf>,
     connection: Mutex<Option<Connection>>,
@@ -1300,6 +1307,64 @@ impl PageIndex {
         .flatten()
     }
 
+    /// Latest kept artifacts created or shown by `agent`, newest first, optionally filtered to
+    /// items created or re-shown at or after `since_ms`.
+    pub(crate) fn agent_artifacts(
+        &self,
+        agent: &str,
+        since_ms: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<AgentArtifact>, String> {
+        if limit == 0 || agent.is_empty() {
+            return Ok(Vec::new());
+        }
+        let scope_bare = page_scope_sql("");
+        let min_at = since_ms.map(|at| i64::try_from(at).unwrap_or(i64::MAX));
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        self.with(|connection| {
+            let sql = format!(
+                "SELECT p.id, p.title, p.touched_at
+                 FROM (
+                     SELECT id, title, MAX(at, seen) AS touched_at, rowid,
+                         ROW_NUMBER() OVER (PARTITION BY {scope_bare}, title ORDER BY at DESC, rowid DESC) AS newest
+                     FROM pages
+                     WHERE agent = ?1
+                       AND from_teammate IS NULL
+                       AND asset_kind IN ('artifact', 'markdown', 'html')
+                 ) AS p
+                 WHERE p.newest = 1
+                   AND (?2 IS NULL OR p.touched_at >= ?2)
+                 ORDER BY p.touched_at DESC, p.rowid DESC
+                 LIMIT ?3"
+            );
+            let mut stmt = connection
+                .prepare_cached(&sql)
+                .map_err(|error| error.to_string())?;
+            let rows = stmt
+                .query_map(params![agent, min_at, limit_i64], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                })
+                .map_err(|error| error.to_string())?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (id, title, touched_at) = row.map_err(|error| error.to_string())?;
+                if !crate::pages::is_page_id(&id) {
+                    continue;
+                }
+                out.push(AgentArtifact {
+                    id,
+                    title,
+                    at: u64::try_from(touched_at).unwrap_or(0),
+                });
+            }
+            Ok(out)
+        })
+    }
+
     /// The latest version of at most `most` pages whose title holds every one of `words`, newest
     /// first, from `project` alone when one is named. `open` names the calls still open.
     pub(crate) fn list(
@@ -2063,7 +2128,7 @@ impl PageIndex {
                 .execute(&update_sql, params![id, epoch_ms() as i64])
                 .map_err(|error| error.to_string())?;
             if changed == 0 {
-                return Err("that page is gone".into());
+                return Err("that artifact could not be found".into());
             }
             let clear_other_sql = format!(
                 "DELETE FROM page_shares

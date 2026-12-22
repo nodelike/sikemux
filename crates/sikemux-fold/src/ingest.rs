@@ -103,6 +103,7 @@ impl Fold {
                 ChatEventKind::Gif
                 | ChatEventKind::Status
                 | ChatEventKind::Sourced
+                | ChatEventKind::ArtifactsChecked
                 | ChatEventKind::PermissionRequest => {}
                 _ => self.stop_waiting_for_gif(),
             }
@@ -111,6 +112,7 @@ impl Fold {
             ChatEventKind::Gif => self.gif(index, payload),
             ChatEventKind::Status => self.status(payload, at),
             ChatEventKind::Sourced => self.sourced(payload),
+            ChatEventKind::ArtifactsChecked => self.artifacts_checked(payload),
             ChatEventKind::Ready => {
                 self.head.connection = ChatConnection::Ready;
                 if let Some(capabilities) = payload

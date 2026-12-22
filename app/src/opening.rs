@@ -805,7 +805,7 @@ impl Workbench {
             .unwrap_or_default()
             .to_owned();
         if !sikemux_pages::is_page_id(&id) {
-            return answer(Err("that is not a page the core keeps".into()));
+            return answer(Err("invalid artifact id".into()));
         }
         let title = request
             .params
