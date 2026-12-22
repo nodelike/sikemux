@@ -482,7 +482,8 @@ pub(crate) async fn spawn(core: &Arc<Core>, request: &HarnessRequest) -> Result<
                     &task_title(&request.params)?,
                 )?),
             };
-            let needs_freshen = resolved_role.is_none().then_some(provider);
+            let needs_freshen =
+                (resolved_role.is_none() || explicit_cli.is_some()).then_some(provider);
             (hired, needs_freshen)
         }
         _ => (None, None),

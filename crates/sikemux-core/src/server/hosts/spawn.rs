@@ -779,12 +779,15 @@ pub(super) async fn start_here(
     )
     .await?;
     let host_name = name_of(core, host);
+    let cli = params.cli.trim().to_lowercase();
+    {
+        let book = core.workspaces().accounts().unwrap_or_default();
+        if book.smart_for(&cli) {
+            super::super::agent_accounts::freshen(core.clone(), book, cli.clone()).await;
+        }
+    }
     let launcher = {
-        let (core, cli, model) = (
-            core.clone(),
-            params.cli.trim().to_lowercase(),
-            params.model.clone(),
-        );
+        let (core, model) = (core.clone(), params.model.clone());
         blocking(move || Ok(account_here(&core, &cli, model.as_deref()))).await
     }
     .map_err(|error| error.to_string())?
@@ -950,6 +953,10 @@ fn account_here(core: &Core, cli: &str, model: Option<&str>) -> Result<Option<St
     };
     let placed = placement(&book, cli, &placing, |profile| {
         room.contains(&LauncherId::on(cli, &profile.id).to_string().as_str())
+    })
+    .or_else(|| {
+        super::super::agent_accounts::with_quota(&book, cli, &placing)
+            .filter(|pick| room.contains(&LauncherId::on(cli, &pick.id).to_string().as_str()))
     })
     .map(|placed| LauncherId::on(cli, &placed.id).to_string());
     Ok(placed
