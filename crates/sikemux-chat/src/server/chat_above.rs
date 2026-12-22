@@ -19,7 +19,7 @@ use crate::agent_accounts::usage::UsageWindow;
 use crate::agent_accounts::Book;
 
 use super::chat::feed::Feed;
-use super::chat::{Activity, Chat, Ending, Fault, Saved};
+use super::chat::{Activity, Chat, Ending, Fault, Respond, Saved};
 use super::workspace::ChatChoice;
 use super::{Core, CoreResult};
 
@@ -212,4 +212,9 @@ pub struct ChatAbove {
     pub new_token: fn() -> String,
     /// Whether inline reaction GIFs (`[gif: ...]`) are enabled for `agent_id` in `cwd`.
     pub gifs_enabled: fn(&Core, &str, &Path) -> bool,
+    /// Evaluates a CLI tool permission request through Sikemux's harness-agnostic Auto Mode
+    /// classifier when `PermissionMode::Auto` is active.
+    pub evaluate_auto_permission: fn(&Arc<Core>, &str, Value, Value, Respond),
+    /// Resets per-turn Auto Mode circuit breaker state when a fresh human prompt arrives.
+    pub auto_classifier_human_turn: fn(&Core, &str),
 }

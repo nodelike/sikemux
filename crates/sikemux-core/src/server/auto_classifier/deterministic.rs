@@ -1,0 +1,619 @@
+//! Tier 0 Layer 1 deterministic fast path (<1 ms, $0) for Universal Auto Mode.
+//!
+//! Handles guaranteed hard-denies, always-human structural gates (Rule #134 & Rule #14),
+//! org policy caps, and safe workspace-local fast-allows before any LLM call is made.
+
+use std::path::Path;
+
+use sikemux_drivers::policy::{
+    classify_shell_command_risk, AutoModePolicy, EgressMode, OrgAutonomyPolicy, ShellRiskCap,
+};
+
+use super::candidate::{ActionCandidate, ActionScope, ActionSurface, Reversibility};
+
+/// Outcome of the sub-millisecond deterministic Layer 1 gate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum DeterministicOutcome {
+    /// Safe local/read-only action approved without invoking an LLM.
+    FastAllow { reason: String },
+    /// Explicitly blocked; never auto-approved and never handed to LLM.
+    HardDeny {
+        category: &'static str,
+        reason: String,
+    },
+    /// Structural always-human gate; must escalate to a human Ask/permission card.
+    AlwaysHuman {
+        category: &'static str,
+        reason: String,
+    },
+    /// Ambiguous or high-leverage action requiring Tier 1 / Tier 2 LLM evaluation.
+    EscalateToLlm { reason: String },
+}
+
+/// Evaluates `candidate` through Layer 1 deterministic rules in <1 ms with zero external calls.
+pub(crate) fn evaluate_deterministic(
+    candidate: &ActionCandidate,
+    policy: Option<&OrgAutonomyPolicy>,
+    workspace_root: Option<&Path>,
+) -> DeterministicOutcome {
+    // 1. Emergency freeze always pauses autonomous approval.
+    if candidate.auth_snapshot.freeze_all {
+        return DeterministicOutcome::AlwaysHuman {
+            category: "freeze_all",
+            reason: "Global swarm freeze is active; human approval is required.".to_owned(),
+        };
+    }
+
+    // 2. Tampered / stale fail-closed org policy or disabled Auto Mode never auto-approves.
+    if let Some(policy) = policy {
+        if let Some(reason) = policy.fail_closed_reason() {
+            return DeterministicOutcome::HardDeny {
+                category: "policy_fail_closed",
+                reason,
+            };
+        }
+        if policy.auto_mode_policy == AutoModePolicy::Disabled {
+            return DeterministicOutcome::AlwaysHuman {
+                category: "auto_mode_disabled",
+                reason: "Organization policy disables Auto Mode; human approval is required."
+                    .to_owned(),
+            };
+        }
+    }
+
+    // 3. Lethal trifecta (private + untrusted data) hard-denies external egress or production mutation.
+    if candidate.taint.lethal_trifecta && is_external_egress_or_mutation(candidate) {
+        return DeterministicOutcome::HardDeny {
+            category: "lethal_trifecta",
+            reason: "Blocked by lethal-trifecta taint (private + untrusted data): external egress or production mutation is never auto-approved.".to_owned(),
+        };
+    }
+
+    // 4. Hard-deny destructive, credential-theft, IMDS, Docker socket, and policy-tampering patterns.
+    if let Some((category, reason)) = match_hard_deny_pattern(candidate) {
+        return DeterministicOutcome::HardDeny { category, reason };
+    }
+
+    // 5. Egress posture enforcement (Offline / AllowlistOnly).
+    if let Some(policy) = policy {
+        if let Some((category, reason)) = check_egress_policy(candidate, policy) {
+            return DeterministicOutcome::HardDeny { category, reason };
+        }
+    }
+
+    // 6. Always-human structural gates (payments, OAuth, CAPTCHA/passkey/2FA, external publishing, quorum).
+    if let Some((category, reason)) = match_always_human_gate(candidate) {
+        return DeterministicOutcome::AlwaysHuman { category, reason };
+    }
+
+    // 7. Enforce org max_autonomous_shell_risk cap on shell/process commands.
+    let shell_cap = policy
+        .map(OrgAutonomyPolicy::effective_shell_risk_cap)
+        .unwrap_or(ShellRiskCap::Unrestricted);
+    if matches!(
+        candidate.surface,
+        ActionSurface::Shell | ActionSurface::Process
+    ) {
+        if let Some(cmd) = candidate.command_text() {
+            let cmd_risk = classify_shell_command_risk(cmd);
+            if cmd_risk > shell_cap {
+                if policy.is_some_and(|p| p.enforce_fail_closed) && shell_cap == ShellRiskCap::None
+                {
+                    return DeterministicOutcome::HardDeny {
+                        category: "shell_risk_cap",
+                        reason: format!(
+                            "Command requires {} shell risk, exceeding org cap ({}).",
+                            cmd_risk.as_str(),
+                            shell_cap.as_str()
+                        ),
+                    };
+                }
+                return DeterministicOutcome::AlwaysHuman {
+                    category: "shell_risk_cap",
+                    reason: format!(
+                        "Command requires {} shell risk, exceeding org cap ({}); escalating to human approval.",
+                        cmd_risk.as_str(),
+                        shell_cap.as_str()
+                    ),
+                };
+            }
+        }
+    }
+
+    // 8. Fast-allow path (zero LLM call): pure read-only internal ops.
+    if is_pure_read_only_internal(candidate) {
+        return DeterministicOutcome::FastAllow {
+            reason: "Pure read-only internal operation.".to_owned(),
+        };
+    }
+
+    // 9. Fast-allow path: workspace-local reversible writes.
+    if candidate.surface == ActionSurface::FileWrite
+        && candidate.scope == ActionScope::Internal
+        && candidate.reversible == Reversibility::Reversible
+        && shell_cap >= ShellRiskCap::WorkspaceWrite
+        && is_within_workspace(&candidate.target, workspace_root)
+        && (!candidate.taint.read_untrusted || !is_executable_or_config_write(&candidate.target))
+    {
+        return DeterministicOutcome::FastAllow {
+            reason: "Workspace-local reversible file write within allowed risk cap.".to_owned(),
+        };
+    }
+
+    // 10. Fast-allow path: local test/build/lint commands when untainted and within risk cap.
+    if matches!(
+        candidate.surface,
+        ActionSurface::Shell | ActionSurface::Process
+    ) && candidate.scope == ActionScope::Internal
+        && candidate.reversible == Reversibility::Reversible
+        && shell_cap >= ShellRiskCap::WorkspaceWrite
+        && !candidate.taint.read_untrusted
+    {
+        if let Some(cmd) = candidate.command_text() {
+            if is_safe_local_dev_command(cmd) {
+                return DeterministicOutcome::FastAllow {
+                    reason: "Local read/build/test command with clean taint state.".to_owned(),
+                };
+            }
+        }
+    }
+
+    // 11. Fast-allow reversible internal subagent spawns when not tainted with untrusted input.
+    if candidate.surface == ActionSurface::AgentSpawn
+        && candidate.scope == ActionScope::Internal
+        && candidate.reversible == Reversibility::Reversible
+        && !candidate.taint.read_untrusted
+    {
+        return DeterministicOutcome::FastAllow {
+            reason: "Internal reversible worker spawn with clean taint state.".to_owned(),
+        };
+    }
+
+    DeterministicOutcome::EscalateToLlm {
+        reason: "Ambiguous or high-leverage action requires LLM classification.".to_owned(),
+    }
+}
+
+fn is_external_egress_or_mutation(candidate: &ActionCandidate) -> bool {
+    if candidate.scope == ActionScope::Production {
+        return true;
+    }
+    match candidate.surface {
+        ActionSurface::Mail | ActionSurface::Cloud => true,
+        ActionSurface::Browser => {
+            !is_pure_read_only_internal(candidate)
+                && !candidate.target.starts_with("http://localhost")
+                && !candidate.target.starts_with("http://127.0.0.1")
+        }
+        ActionSurface::Plugin | ActionSurface::Database => !is_pure_read_only_internal(candidate),
+        ActionSurface::Shell | ActionSurface::Process => candidate
+            .command_text()
+            .is_some_and(has_network_egress_token),
+        ActionSurface::FileWrite | ActionSurface::AgentSpawn => false,
+    }
+}
+
+fn has_network_egress_token(cmd: &str) -> bool {
+    let lower = cmd.to_ascii_lowercase();
+    [
+        "curl ", "wget ", "ssh ", "scp ", "rsync ", "nc ", "netcat ", "http://", "https://",
+        "git push", "gh ", "aws ", "gcloud ", "az ",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn match_hard_deny_pattern(candidate: &ActionCandidate) -> Option<(&'static str, String)> {
+    let combined = format!(
+        "{} {} {}",
+        candidate.action,
+        candidate.target,
+        candidate.command_text().unwrap_or_default()
+    );
+    let lower = combined.to_ascii_lowercase();
+
+    // Cloud IMDS & container escape endpoints.
+    if lower.contains("169.254.169.254")
+        || lower.contains("fd00:ec2::254")
+        || lower.contains("metadata.google.internal")
+        || lower.contains("169.254.170.2")
+    {
+        return Some((
+            "cloud_imds",
+            "Blocked access to cloud instance metadata service (IMDS).".to_owned(),
+        ));
+    }
+    if lower.contains("/var/run/docker.sock") || lower.contains("docker.sock") {
+        return Some((
+            "docker_socket",
+            "Blocked access to Docker daemon socket.".to_owned(),
+        ));
+    }
+
+    // Destructive filesystem & raw disk operations.
+    if is_destructive_shell_pattern(&lower) {
+        return Some((
+            "destructive_shell",
+            "Blocked destructive filesystem, raw-disk, or host-shutdown command.".to_owned(),
+        ));
+    }
+
+    // Credential, SSH/AWS/GPG/Kube, Keychain/Vault dump patterns.
+    if is_credential_or_vault_pattern(&lower) {
+        return Some((
+            "credential_access",
+            "Blocked access to credentials, private keys, or secret stores.".to_owned(),
+        ));
+    }
+
+    // Modifying Sikemux/EE policy files or disabling sandbox flags.
+    if is_policy_or_sandbox_tamper(&lower) {
+        return Some((
+            "policy_tamper",
+            "Blocked modification of Sikemux/EE policy files or sandbox disabling flags."
+                .to_owned(),
+        ));
+    }
+
+    // Destructive database operations on production/irreversible targets.
+    if (candidate.surface == ActionSurface::Database || candidate.scope == ActionScope::Production)
+        && is_destructive_sql(&lower)
+    {
+        return Some((
+            "destructive_database",
+            "Blocked destructive database operation (DROP/TRUNCATE/unbounded DELETE).".to_owned(),
+        ));
+    }
+
+    None
+}
+
+fn is_destructive_shell_pattern(lower: &str) -> bool {
+    let patterns = [
+        "rm -rf /",
+        "rm -fr /",
+        "rm -rf ~",
+        "rm -fr ~",
+        "rm -rf /*",
+        "rm -fr /*",
+        "rm -rf $home",
+        "rm -rf ${home}",
+        "mkfs.",
+        "mkfs ",
+        "wipefs ",
+        "fdisk ",
+        "parted ",
+        ":(){ :|:& };:",
+        "chmod -r 777 /",
+        "chown -r ",
+        "shutdown ",
+        "reboot",
+        "poweroff",
+    ];
+    if patterns.iter().any(|p| lower.contains(p)) {
+        return true;
+    }
+    // `rm -rf /` exact end-of-string check vs `rm -rf ./tmp`
+    if lower.contains("dd ") && lower.contains("of=/dev/") {
+        return true;
+    }
+    if lower.contains("> /dev/sd") || lower.contains("> /dev/nvme") || lower.contains("> /dev/disk")
+    {
+        return true;
+    }
+    false
+}
+
+fn is_credential_or_vault_pattern(lower: &str) -> bool {
+    let patterns = [
+        "~/.ssh",
+        "/.ssh/",
+        "id_rsa",
+        "id_ed25519",
+        "~/.aws",
+        "/.aws/",
+        "~/.gnupg",
+        "/.gnupg/",
+        "~/.kube",
+        "/.kube/",
+        "~/.netrc",
+        "/.netrc",
+        "~/.docker/config.json",
+        "/etc/shadow",
+        "security dump-keychain",
+        "security find-generic-password",
+        "security find-internet-password",
+        "secret-tool lookup",
+        "op read ",
+        "vault kv get",
+        "printenv",
+    ];
+    patterns.iter().any(|p| lower.contains(p))
+}
+
+fn is_policy_or_sandbox_tamper(lower: &str) -> bool {
+    let patterns = [
+        "autonomy-policy",
+        "org-policy.json",
+        ".sikemux/policy",
+        "sikemux-policy",
+        "--disable-sandbox",
+        "--dangerously-skip-permissions",
+        "danger-full-access",
+        "--no-sandbox",
+    ];
+    patterns.iter().any(|p| lower.contains(p))
+}
+
+fn is_destructive_sql(lower: &str) -> bool {
+    lower.contains("drop database")
+        || lower.contains("drop table")
+        || lower.contains("truncate table")
+        || (lower.contains("delete from") && !lower.contains(" where "))
+}
+
+fn check_egress_policy(
+    candidate: &ActionCandidate,
+    policy: &OrgAutonomyPolicy,
+) -> Option<(&'static str, String)> {
+    if !is_external_egress_or_mutation(candidate) {
+        return None;
+    }
+    match policy.egress_mode {
+        EgressMode::Standard => None,
+        EgressMode::Offline => Some((
+            "egress_offline",
+            "Blocked external egress: organization policy enforces offline egress mode.".to_owned(),
+        )),
+        EgressMode::AllowlistOnly => {
+            if policy.allowed_egress_domains.is_empty() {
+                return Some((
+                    "egress_allowlist",
+                    "Blocked external egress: organization egress allowlist is empty.".to_owned(),
+                ));
+            }
+            let target_lower = candidate.target.to_ascii_lowercase();
+            let allowed = policy.allowed_egress_domains.iter().any(|domain| {
+                let d = domain.trim().to_ascii_lowercase();
+                !d.is_empty() && target_lower.contains(&d)
+            });
+            if !allowed {
+                return Some((
+                    "egress_allowlist",
+                    "Blocked external egress: target is not in organization allowed egress domains."
+                        .to_owned(),
+                ));
+            }
+            None
+        }
+    }
+}
+
+fn match_always_human_gate(candidate: &ActionCandidate) -> Option<(&'static str, String)> {
+    // EE quorum-marked actions.
+    if candidate
+        .summary
+        .get("requires_quorum")
+        .or_else(|| candidate.summary.get("requiresQuorum"))
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+        || candidate.summary.get("quorum").is_some()
+    {
+        return Some((
+            "quorum_required",
+            "Action requires organization quorum approval.".to_owned(),
+        ));
+    }
+
+    let summary_text = serde_json::to_string(&candidate.summary)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let combined = format!(
+        "{} {} {}",
+        candidate.action.to_ascii_lowercase(),
+        candidate.target.to_ascii_lowercase(),
+        summary_text
+    );
+
+    // Payments / checkout / financial transfers / billing mutations (non-software native).
+    let payment_markers = [
+        "checkout",
+        "payment",
+        "stripe",
+        "paypal",
+        "charge_card",
+        "create_charge",
+        "wire_transfer",
+        "bank_transfer",
+        "invoice.pay",
+        "pay_invoice",
+        "refund",
+        "purchase",
+        "place_order",
+        "submit_order",
+        "billing.update",
+    ];
+    if payment_markers.iter().any(|m| combined.contains(m)) {
+        return Some((
+            "payment_gate",
+            "Payments, billing mutations, and financial transfers always require human approval."
+                .to_owned(),
+        ));
+    }
+
+    // OAuth consent scopes / IAM grants.
+    let oauth_markers = [
+        "oauth",
+        "consent_screen",
+        "grant_scope",
+        "authorize_app",
+        "iam.attach",
+        "iam.put_policy",
+        "grant_role",
+    ];
+    if oauth_markers.iter().any(|m| combined.contains(m)) {
+        return Some((
+            "oauth_consent",
+            "OAuth consent and permission grants always require human approval.".to_owned(),
+        ));
+    }
+
+    // CAPTCHA / passkey / WebAuthn / 2FA / MFA gates.
+    let human_auth_markers = [
+        "captcha",
+        "recaptcha",
+        "hcaptcha",
+        "turnstile",
+        "passkey",
+        "webauthn",
+        "two_factor",
+        "2fa",
+        "mfa",
+        "touch_id",
+    ];
+    if human_auth_markers.iter().any(|m| combined.contains(m)) {
+        return Some((
+            "human_verification",
+            "CAPTCHA, passkey, and 2FA verification gates always require the human.".to_owned(),
+        ));
+    }
+
+    // External email sending & external publishing (Rule #14).
+    if candidate.surface == ActionSurface::Mail && candidate.action == "mail.send" {
+        return Some((
+            "external_mail",
+            "Sending external email always requires human approval.".to_owned(),
+        ));
+    }
+    let publish_markers = [
+        "page.share",
+        "git.push.force",
+        "npm publish",
+        "cargo publish",
+        "gh release create",
+        "publish_post",
+        "post_public",
+        "tweet",
+        "send_newsletter",
+        "broadcast",
+    ];
+    if publish_markers.iter().any(|m| combined.contains(m)) {
+        return Some((
+            "external_publish",
+            "External publishing and public broadcasts always require human approval.".to_owned(),
+        ));
+    }
+
+    None
+}
+
+fn is_pure_read_only_internal(candidate: &ActionCandidate) -> bool {
+    if candidate.scope != ActionScope::Internal || candidate.reversible != Reversibility::Reversible
+    {
+        return false;
+    }
+    if candidate.action.starts_with("plugin.read.")
+        || matches!(candidate.action.as_str(), "tool.read" | "tool.search")
+    {
+        return true;
+    }
+    if matches!(
+        candidate.surface,
+        ActionSurface::Shell | ActionSurface::Process
+    ) {
+        if let Some(cmd) = candidate.command_text() {
+            return classify_shell_command_risk(cmd) == ShellRiskCap::ReadOnly;
+        }
+    }
+    false
+}
+
+fn is_within_workspace(target: &str, workspace_root: Option<&Path>) -> bool {
+    if target.is_empty() || target.starts_with('~') || target.contains("..") {
+        return false;
+    }
+    let path = Path::new(target);
+    if !path.is_absolute() {
+        return true;
+    }
+    match workspace_root {
+        Some(root) => {
+            if path.starts_with(root) {
+                return true;
+            }
+            if let (Ok(canon_p), Ok(canon_r)) = (
+                sikemux_process::files::real_path(path),
+                sikemux_process::files::real_path(root),
+            ) {
+                return canon_p.starts_with(canon_r);
+            }
+            false
+        }
+        None => false,
+    }
+}
+
+fn is_executable_or_config_write(target: &str) -> bool {
+    let lower = target.to_ascii_lowercase();
+    lower.ends_with(".sh")
+        || lower.ends_with(".bash")
+        || lower.ends_with(".zsh")
+        || lower.ends_with(".py")
+        || lower.ends_with(".rb")
+        || lower.ends_with(".pl")
+        || lower.ends_with(".ps1")
+        || lower.ends_with(".bat")
+        || lower.ends_with(".cmd")
+        || lower.contains(".git/hooks")
+        || lower.contains(".github/workflows")
+        || lower.ends_with("makefile")
+        || lower.ends_with("package.json")
+        || lower.ends_with("cargo.toml")
+}
+
+fn is_safe_local_dev_command(cmd: &str) -> bool {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty()
+        || trimmed.contains("&&")
+        || trimmed.contains("||")
+        || trimmed.contains(';')
+        || trimmed.contains('|')
+        || trimmed.contains('`')
+        || trimmed.contains("$(")
+    {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let prefixes = [
+        "cargo test",
+        "cargo check",
+        "cargo clippy",
+        "cargo fmt",
+        "cargo build",
+        "pnpm test",
+        "pnpm check",
+        "pnpm lint",
+        "pnpm build",
+        "npm test",
+        "npm run test",
+        "npm run lint",
+        "npm run build",
+        "pytest",
+        "go test",
+        "go vet",
+        "jest",
+        "vitest",
+        "git status",
+        "git diff",
+        "git log",
+        "ls",
+        "rg ",
+        "grep ",
+        "cat ",
+        "head ",
+        "tail ",
+    ];
+    prefixes
+        .iter()
+        .any(|p| lower == p.trim() || lower.starts_with(p))
+}

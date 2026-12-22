@@ -110,6 +110,14 @@ pub fn approval(request: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// The answer that rejects one tool call without closing the session.
+pub fn rejection(request: &Value) -> Option<String> {
+    let options = offered(request);
+    first(&options, PermissionKind::RejectOnce)
+        .or_else(|| first(&options, PermissionKind::RejectAlways))
+        .map(str::to_owned)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -130,6 +138,23 @@ mod tests {
             Some("always")
         );
         assert_eq!(approval(&request(json!([reject]))), None);
+    }
+
+    #[test]
+    fn rejection_prefers_reject_once_over_reject_always() {
+        let request = |options: Value| json!({ "options": options });
+        let once = json!({ "optionId": "reject_once", "kind": "reject_once" });
+        let always = json!({ "optionId": "reject_always", "kind": "reject_always" });
+        let allow = json!({ "optionId": "allow_once", "kind": "allow_once" });
+        assert_eq!(
+            rejection(&request(json!([always, once, allow]))).as_deref(),
+            Some("reject_once")
+        );
+        assert_eq!(
+            rejection(&request(json!([always, allow]))).as_deref(),
+            Some("reject_always")
+        );
+        assert_eq!(rejection(&request(json!([allow]))), None);
     }
 
     #[test]

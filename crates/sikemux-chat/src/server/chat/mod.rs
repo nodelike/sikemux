@@ -1337,6 +1337,11 @@ impl Chat {
         self.feed.permission_mode() == PermissionMode::Bypass
     }
 
+    /// Whether Universal Auto Mode is active for this chat (across all CLI harnesses).
+    pub fn auto_mode(&self) -> bool {
+        self.feed.permission_mode() == PermissionMode::Auto
+    }
+
     pub fn set_permission_mode(&self, mode: PermissionMode) {
         self.feed.set_permission_mode(mode);
         if let Some(core) = self.core.upgrade() {
@@ -1355,6 +1360,7 @@ impl Chat {
     ) {
         let ask = match (whose.person, self.core.upgrade()) {
             (true, Some(core)) => {
+                (core.chat_above().auto_classifier_human_turn)(&core, self.agent_id());
                 let filed = context.iter().find_map(ChatContext::reply_on);
                 (core.chat_above().now_person_asked)(&core, self.agent_id(), text, paths, filed)
             }

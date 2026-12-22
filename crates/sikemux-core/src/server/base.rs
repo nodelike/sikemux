@@ -36,9 +36,9 @@ use super::roster;
 use super::workspace_above::WorkspaceAbove;
 use super::ServerCore;
 use super::{
-    about, backdrop, board, calls, chat, chief, codehost, git, goal_summary, harness, hosts,
-    lifecycle, messages, pins, requests, session_watch, ssh, tasks, themes, triggers, upgrade,
-    worktree, Core, CoreResult,
+    about, auto_classifier, backdrop, board, calls, chat, chief, codehost, git, goal_summary,
+    harness, hosts, lifecycle, messages, pins, requests, session_watch, ssh, tasks, themes,
+    triggers, upgrade, worktree, Core, CoreResult,
 };
 use super::{
     finished, followed_releases, hooks, inbox, mods, org_routes, shares, stash, swarm_safety,
@@ -115,6 +115,7 @@ pub(super) fn workspace_above() -> WorkspaceAbove {
             messages::recheck_calm_for_child(core, agent_id);
             core.line().agent_closed(core, agent_id);
             swarm_safety::forget_agent(core, agent_id);
+            auto_classifier::reset_turn_breaker(core, agent_id);
             launching::clear_temp(core, agent_id);
         },
         worktrees_closed: worktree::build_output::closed,
@@ -302,6 +303,8 @@ pub(super) fn chat_above() -> ChatAbove {
         tool_updated,
         new_token: tools::new_token,
         gifs_enabled: shares::gifs_enabled,
+        evaluate_auto_permission: auto_classifier::evaluate_driver_permission,
+        auto_classifier_human_turn: auto_classifier::reset_turn_breaker,
         new_edits: || Box::<edits::Open>::default(),
         account_with_room,
         refill_at_limit: |core, provider, launch| {
