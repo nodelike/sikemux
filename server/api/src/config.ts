@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import facts from "@sikemux/protocol/release.json" with { type: "json" };
 import { isAbsolute } from "node:path";
-import type { Network } from "@sikemux/protocol";
+import type { AuthProviderKind, Network } from "@sikemux/protocol";
 import type { Level } from "pino";
 
 import { readAppleSignIn } from "./account/apple.ts";
@@ -47,13 +47,17 @@ export interface Config extends MigrationConfig {
   appOrigin: string;
   /** The API's own public origin, which webhook addresses start with. */
   apiOrigin: string;
-  /** The Clerk instance whose sign-ins the API accepts, such as https://clerk.sikemux.com. */
-  clerkIssuer: string;
-  /** The Mac app's Clerk OAuth client, the only one whose access tokens are accepted. */
-  macClientId: string;
-  /** Where Clerk's Backend API is: Clerk's own, or the local stand-in sign-in that names its made-up people. */
-  clerkApi: string;
-  /** For Clerk's Backend API. Without it, deleting accounts and revoking removed phones' sessions wait in the database, and sign-ups go unchecked; every release has one. */
+  /** Which authentication provider backs sign-in ("clerk" by default, or "oidc" via an extension). */
+  authProvider: AuthProviderKind;
+  /** The Clerk instance whose sign-ins the API accepts, such as https://clerk.sikemux.com; null when AUTH_PROVIDER !== "clerk". */
+  clerkIssuer: string | null;
+  /** Optional Clerk publishable key surfaced via GET /v1/auth/config when AUTH_PROVIDER === "clerk". */
+  clerkPublishableKey: string | null;
+  /** The Mac app's Clerk OAuth client, the only one whose access tokens are accepted; null when AUTH_PROVIDER !== "clerk". */
+  macClientId: string | null;
+  /** Where Clerk's Backend API is: Clerk's own, or the local stand-in sign-in; null when AUTH_PROVIDER !== "clerk". */
+  clerkApi: string | null;
+  /** For Clerk's Backend API. Without it, deleting accounts and revoking removed phones' sessions wait in the database, and sign-ups go unchecked; every Clerk release has one. */
   clerkSecretKey: string | null;
   /** Checks the signatures on Clerk's webhooks. Without it, the webhook route refuses everything. */
   clerkWebhookSecret: string | null;
@@ -157,6 +161,8 @@ export function readBugReportGate(
   return { channels, dailyCap };
 }
 
+const AUTH_PROVIDERS: readonly AuthProviderKind[] = ["clerk", "oidc"];
+
 const LEVELS: readonly Level[] = [
   "fatal",
   "error",
@@ -219,6 +225,7 @@ export function loadConfig(
     problems,
     text,
     optional,
+    oneOf,
     flag,
     toggle,
     port: readPort,
@@ -240,32 +247,59 @@ export function loadConfig(
   if (apiOrigin && URL.parse(apiOrigin)?.origin !== apiOrigin)
     problems.push("API_ORIGIN is not an origin like https://api.sikemux.com");
 
-  const clerkIssuer = text("CLERK_ISSUER");
-  const issuerUrl = clerkIssuer ? URL.parse(clerkIssuer) : null;
-  const standInIssuer =
-    issuerUrl?.protocol === "http:" && issuerUrl.hostname === "127.0.0.1";
-  if (
-    clerkIssuer &&
-    (issuerUrl?.origin !== clerkIssuer ||
-      (!clerkIssuer.startsWith("https://") && !standInIssuer))
-  )
-    problems.push(
-      "CLERK_ISSUER is not an https origin like https://clerk.sikemux.com",
-    );
-  if (standInIssuer && release)
-    problems.push("CLERK_ISSUER on 127.0.0.1 is for development only");
+  const authProvider = oneOf("AUTH_PROVIDER", AUTH_PROVIDERS, "clerk");
 
-  const macClientId = text("CLERK_MAC_CLIENT_ID");
+  let clerkIssuer: string | null = null;
+  let clerkPublishableKey: string | null = null;
+  let macClientId: string | null = null;
+  let clerkApi: string | null = null;
+  let clerkSecretKey: string | null = null;
+  let clerkWebhookSecret: string | null = null;
 
-  const clerkSecretKey = optional("CLERK_SECRET_KEY") ?? null;
-  if (clerkSecretKey === null && release)
-    problems.push("CLERK_SECRET_KEY is not set");
-  if (clerkSecretKey && !/^sk_(live|test)_\S+$/.test(clerkSecretKey))
-    problems.push("CLERK_SECRET_KEY is not a secret key like sk_live_…");
+  if (authProvider === "clerk") {
+    clerkIssuer = text("CLERK_ISSUER");
+    const issuerUrl = clerkIssuer ? URL.parse(clerkIssuer) : null;
+    const standInIssuer =
+      issuerUrl?.protocol === "http:" && issuerUrl.hostname === "127.0.0.1";
+    if (
+      clerkIssuer &&
+      (issuerUrl?.origin !== clerkIssuer ||
+        (!clerkIssuer.startsWith("https://") && !standInIssuer))
+    )
+      problems.push(
+        "CLERK_ISSUER is not an https origin like https://clerk.sikemux.com",
+      );
+    if (standInIssuer && release)
+      problems.push("CLERK_ISSUER on 127.0.0.1 is for development only");
 
-  const clerkWebhookSecret = optional("CLERK_WEBHOOK_SECRET") ?? null;
-  if (clerkWebhookSecret && !/^whsec_[A-Za-z0-9+/=]+$/.test(clerkWebhookSecret))
-    problems.push("CLERK_WEBHOOK_SECRET is not a signing secret like whsec_…");
+    clerkPublishableKey = optional("CLERK_PUBLISHABLE_KEY") ?? null;
+    if (
+      clerkPublishableKey &&
+      !/^pk_(live|test)_\S+$/.test(clerkPublishableKey)
+    )
+      problems.push(
+        "CLERK_PUBLISHABLE_KEY is not a publishable key like pk_live_…",
+      );
+
+    macClientId = text("CLERK_MAC_CLIENT_ID");
+
+    clerkSecretKey = optional("CLERK_SECRET_KEY") ?? null;
+    if (clerkSecretKey === null && release)
+      problems.push("CLERK_SECRET_KEY is not set");
+    if (clerkSecretKey && !/^sk_(live|test)_\S+$/.test(clerkSecretKey))
+      problems.push("CLERK_SECRET_KEY is not a secret key like sk_live_…");
+
+    clerkWebhookSecret = optional("CLERK_WEBHOOK_SECRET") ?? null;
+    if (
+      clerkWebhookSecret &&
+      !/^whsec_[A-Za-z0-9+/=]+$/.test(clerkWebhookSecret)
+    )
+      problems.push(
+        "CLERK_WEBHOOK_SECRET is not a signing secret like whsec_…",
+      );
+
+    clerkApi = standInIssuer ? clerkIssuer : CLERK_API;
+  }
 
   const network = readNetwork(env, problems);
   const push = readPush(env, problems);
@@ -340,9 +374,11 @@ export function loadConfig(
     databaseUrl,
     appOrigin,
     apiOrigin,
+    authProvider,
     clerkIssuer,
+    clerkPublishableKey,
     macClientId,
-    clerkApi: standInIssuer ? clerkIssuer : CLERK_API,
+    clerkApi,
     clerkSecretKey,
     clerkWebhookSecret,
     network,

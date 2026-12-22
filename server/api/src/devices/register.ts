@@ -297,6 +297,16 @@ export async function registerDevice(
         .where("key", "=", registration.key)
         .execute();
     }
+    await extension?.onDeviceRegister?.(trx, {
+      userId,
+      key: row.key,
+      role: row.role,
+      name: row.name,
+      platform: row.platform,
+      channel: row.channel,
+      via,
+      added: !existing,
+    });
     if (!existing && registration.role === "host") {
       await extension?.onHostRegistered?.(trx, userId, registration.key);
     }

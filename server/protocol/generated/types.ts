@@ -139,6 +139,24 @@ export interface ApprovedHost {
 /** A semantic version, such as 0.5.0 or 0.6.0-nightly.3. */
 export type AppVersion = string;
 
+/** Public authentication discovery payload returned by GET /v1/auth/config before sign-in. */
+export interface AuthConfig {
+  provider: AuthProviderKind;
+  /** The API server's public origin. */
+  apiOrigin: string;
+  /** The web app's public origin. */
+  appOrigin: string;
+  clerk?: ClerkAuthConfig;
+  oidc?: OidcAuthConfig;
+}
+
+/** Which authentication provider the API server uses for sign-in. */
+export type AuthProviderKind = "clerk" | "oidc";
+export const authProviderKindValues: readonly AuthProviderKind[] = [
+  "clerk",
+  "oidc",
+];
+
 /** Everything on sale, what it costs and what each plan includes. */
 export interface BillingCatalog {
   products: BillingProduct[];
@@ -330,6 +348,22 @@ export interface CheckoutRequest {
   orgId?: OrgId;
 }
 
+/** Public Clerk sign-in configuration returned when provider is clerk. */
+export interface ClerkAuthConfig {
+  /** The Clerk instance origin. */
+  issuer: string;
+  /** Optional Clerk publishable key for the web console. */
+  publishableKey?: string;
+  /** Optional web sign-in page URL. */
+  signInUrl?: string;
+  /** The Clerk OAuth client ID used by desktop sign-in. */
+  macClientId: string;
+  /** The OAuth authorize endpoint opened in the user's browser. */
+  authorizeUrl: string;
+  /** OAuth scopes requested during desktop sign-in. */
+  scopes: string[];
+}
+
 /** An ISO 4217 code, in lowercase. The catalog prices in usd; a provider may charge in the buyer's own. */
 export type Currency = string;
 
@@ -388,7 +422,8 @@ export type ErrorCode =
   | "unavailable"
   | "reverify_required"
   | "address_proven"
-  | "same_account";
+  | "same_account"
+  | "device_pending_approval";
 export const errorCodeValues: readonly ErrorCode[] = [
   "bad_request",
   "unauthorized",
@@ -402,6 +437,7 @@ export const errorCodeValues: readonly ErrorCode[] = [
   "reverify_required",
   "address_proven",
   "same_account",
+  "device_pending_approval",
 ];
 
 export interface ErrorDetail {
@@ -1170,6 +1206,47 @@ export interface OauthParam {
   key: string;
   value: string;
 }
+
+/** Public direct OIDC SSO configuration returned when provider is oidc. */
+export interface OidcAuthConfig {
+  providerKind: OidcProviderKind;
+  /** Display label for the sign-in button, such as Microsoft or Google. */
+  label: string;
+  /** Icon identifier matching the provider brand mark. */
+  icon: string;
+  /** The upstream OIDC issuer URL. */
+  issuer: string;
+  /** The public OIDC client ID registered at the identity provider. */
+  clientId: string;
+  /** The upstream OIDC authorization endpoint from discovery. */
+  authorizationEndpoint: string;
+  /** The upstream OIDC token endpoint from discovery. */
+  tokenEndpoint: string;
+  /** OIDC scopes requested from the identity provider. */
+  scopes: string[];
+  /** Server BFF entry point that starts OIDC sign-in for web and desktop clients. */
+  authorizeUrl: string;
+  /** Server endpoint that exchanges a one-time web callback code for an access token. */
+  exchangeUrl: string;
+  /** Server endpoint that rotates the web refresh cookie and issues a fresh access token. */
+  refreshUrl: string;
+  /** Server endpoint that revokes the active web session and clears its refresh cookie. */
+  logoutUrl: string;
+  /** Whether PKCE (S256) is required for desktop loopback sign-in. */
+  pkceRequired: boolean;
+}
+
+/** Which OIDC identity provider family backs direct SSO, for branded sign-in UI. */
+export type OidcProviderKind =
+  "microsoft" | "google" | "okta" | "aws_idc" | "keycloak" | "oidc";
+export const oidcProviderKindValues: readonly OidcProviderKind[] = [
+  "microsoft",
+  "google",
+  "okta",
+  "aws_idc",
+  "keycloak",
+  "oidc",
+];
 
 /** An org you are in. */
 export interface Org {
@@ -2986,6 +3063,8 @@ export interface Definitions {
   ApnsTokenRegistration: ApnsTokenRegistration;
   ApprovedHost: ApprovedHost;
   AppVersion: AppVersion;
+  AuthConfig: AuthConfig;
+  AuthProviderKind: AuthProviderKind;
   BillingCatalog: BillingCatalog;
   BillingInterval: BillingInterval;
   BillingLink: BillingLink;
@@ -3009,6 +3088,7 @@ export interface Definitions {
   ChannelVersions: ChannelVersions;
   Checkout: Checkout;
   CheckoutRequest: CheckoutRequest;
+  ClerkAuthConfig: ClerkAuthConfig;
   Currency: Currency;
   Device: Device;
   DeviceKey: DeviceKey;
@@ -3119,6 +3199,8 @@ export interface Definitions {
   OauthBrokerRevokeRequest: OauthBrokerRevokeRequest;
   OauthBrokerTokens: OauthBrokerTokens;
   OauthParam: OauthParam;
+  OidcAuthConfig: OidcAuthConfig;
+  OidcProviderKind: OidcProviderKind;
   Org: Org;
   OrgAuditAction: OrgAuditAction;
   OrgAuditCursor: OrgAuditCursor;

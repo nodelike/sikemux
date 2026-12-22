@@ -24,6 +24,7 @@ enum ErrorCode: String, Codable, Hashable, Sendable {
     case reverifyRequired = "reverify_required"
     case addressProven = "address_proven"
     case sameAccount = "same_account"
+    case devicePendingApproval = "device_pending_approval"
     /// A value added after this build, which it cannot act on.
     case unknown
 

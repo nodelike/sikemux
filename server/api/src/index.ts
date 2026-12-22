@@ -1,5 +1,19 @@
 export { createApp, type Services } from "./app.ts";
 export {
+  clerkIdentityDirectory,
+  clerkSessionRevoker,
+  createClerkAuthProvider,
+  defaultClerkDiscoveryConfig,
+  endAuthSession,
+  type AuthDiscoveryConfig,
+  type AuthProvider,
+  type AuthSession,
+  type ClerkAuthProviderOptions,
+  type IdentityDirectory,
+  type IdentityProfile,
+  type SessionRevoker,
+} from "./auth-provider.ts";
+export {
   loadConfig,
   loadMigrationConfig,
   loadPurgeConfig,
@@ -11,6 +25,12 @@ export { openDatabase, type Database, type Tables } from "./db.ts";
 export {
   type AccountMergeConflict,
   type AccountMergeExtensionResult,
+  type ApiExtension,
+  type AuthProviderContext,
+  type DeviceRegistrationEvent,
+  type DeviceStandingResult,
+  type OrgAutonomyPolicy,
+  type OrgAutonomyPolicyExtension,
   type ServerExtension,
 } from "./extension.ts";
 export { createLogger, type Logger } from "./log.ts";

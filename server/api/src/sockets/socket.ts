@@ -7,6 +7,7 @@ import { checkStanding, type Identity, type Verifier } from "../auth.ts";
 import type { Tables } from "../db.ts";
 import { signedBy } from "../devices/signature.ts";
 import { hostAccounts } from "../devices/standing.ts";
+import type { ServerExtension } from "../extension.ts";
 import { ApiFailure } from "../http.ts";
 import type { RateLimiter } from "../limits.ts";
 import type { Logger } from "../log.ts";
@@ -75,6 +76,7 @@ export interface SocketContext {
   limiter: RateLimiter;
   log: Logger;
   options: SocketOptions;
+  extension?: ServerExtension | undefined;
 }
 
 export class HelloRefused extends Error {}
@@ -218,6 +220,20 @@ export abstract class ChallengedSocket<
       throw new HelloRefused("the signature does not match");
     const account = (await hostAccounts(this.base.db, [key])).get(key);
     if (!account) throw new HelloRefused("the key is not a host on an account");
+    if (this.base.extension?.isDeviceStanding) {
+      const standing = await this.base.extension.isDeviceStanding(
+        this.base.db,
+        { userId: account, key, role: "host" },
+      );
+      if (!standing.standing) {
+        throw new HelloRefused(
+          standing.message ??
+            (standing.reason === "pending_approval"
+              ? "device pending approval"
+              : "device not permitted"),
+        );
+      }
+    }
     return account;
   }
 

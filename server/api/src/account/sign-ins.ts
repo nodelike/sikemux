@@ -4,12 +4,13 @@ import { sql, type Kysely } from "kysely";
 import type { Tables } from "../db.ts";
 import type { Logger } from "../log.ts";
 import { retryLater } from "../retry.ts";
-import { endSessionInClerk, type ClerkBackend } from "./clerk.ts";
+import { endAuthSession, type SessionRevoker } from "../auth-provider.ts";
+import type { ClerkBackend } from "./clerk.ts";
 
-/** Ends at Clerk, by their own ids, the sessions the API recorded but could not end yet. */
+/** Ends at the active auth provider, by their own ids, the sessions the API recorded but could not end yet. */
 export async function retryEndedSessions(
   db: Kysely<Tables>,
-  clerk: ClerkBackend,
+  sessions: SessionRevoker | ClerkBackend,
   log: Logger,
   limit: number,
 ): Promise<void> {
@@ -33,7 +34,7 @@ export async function retryEndedSessions(
         .executeTakeFirst();
       if (!row) return;
       try {
-        await endSessionInClerk(clerk, session_id);
+        await endAuthSession(sessions, session_id);
       } catch (error) {
         const attempts = row.clerk_attempts + 1;
         await trx

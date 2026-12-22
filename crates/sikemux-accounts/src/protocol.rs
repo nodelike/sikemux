@@ -176,6 +176,33 @@ pub struct ApnsTokenRegistration {
     pub signature: String,
 }
 
+/// Public authentication discovery payload returned by GET /v1/auth/config before sign-in.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthConfig {
+    pub provider: AuthProviderKind,
+    /// The API server's public origin.
+    pub api_origin: String,
+    /// The web app's public origin.
+    pub app_origin: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clerk: Option<ClerkAuthConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oidc: Option<OidcAuthConfig>,
+}
+
+/// Which authentication provider the API server uses for sign-in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AuthProviderKind {
+    #[serde(rename = "clerk")]
+    Clerk,
+    #[serde(rename = "oidc")]
+    Oidc,
+    /// A value added after this build, which it cannot act on.
+    #[serde(other)]
+    Unknown,
+}
+
 /// Everything on sale, what it costs and what each plan includes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -461,6 +488,26 @@ pub struct CheckoutRequest {
     pub org_id: Option<OrgId>,
 }
 
+/// Public Clerk sign-in configuration returned when provider is clerk.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClerkAuthConfig {
+    /// The Clerk instance origin.
+    pub issuer: String,
+    /// Optional Clerk publishable key for the web console.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub publishable_key: Option<String>,
+    /// Optional web sign-in page URL.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sign_in_url: Option<String>,
+    /// The Clerk OAuth client ID used by desktop sign-in.
+    pub mac_client_id: String,
+    /// The OAuth authorize endpoint opened in the user's browser.
+    pub authorize_url: String,
+    /// OAuth scopes requested during desktop sign-in.
+    pub scopes: Vec<String>,
+}
+
 /// An ISO 4217 code, in lowercase. The catalog prices in usd; a provider may charge in the buyer's own.
 pub type Currency = String;
 
@@ -551,6 +598,8 @@ pub enum ErrorCode {
     AddressProven,
     #[serde(rename = "same_account")]
     SameAccount,
+    #[serde(rename = "device_pending_approval")]
+    DevicePendingApproval,
     /// A value added after this build, which it cannot act on.
     #[serde(other)]
     Unknown,
@@ -1207,6 +1256,57 @@ pub struct OauthBrokerTokens {
 pub struct OauthParam {
     pub key: String,
     pub value: String,
+}
+
+/// Public direct OIDC SSO configuration returned when provider is oidc.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OidcAuthConfig {
+    pub provider_kind: OidcProviderKind,
+    /// Display label for the sign-in button, such as Microsoft or Google.
+    pub label: String,
+    /// Icon identifier matching the provider brand mark.
+    pub icon: String,
+    /// The upstream OIDC issuer URL.
+    pub issuer: String,
+    /// The public OIDC client ID registered at the identity provider.
+    pub client_id: String,
+    /// The upstream OIDC authorization endpoint from discovery.
+    pub authorization_endpoint: String,
+    /// The upstream OIDC token endpoint from discovery.
+    pub token_endpoint: String,
+    /// OIDC scopes requested from the identity provider.
+    pub scopes: Vec<String>,
+    /// Server BFF entry point that starts OIDC sign-in for web and desktop clients.
+    pub authorize_url: String,
+    /// Server endpoint that exchanges a one-time web callback code for an access token.
+    pub exchange_url: String,
+    /// Server endpoint that rotates the web refresh cookie and issues a fresh access token.
+    pub refresh_url: String,
+    /// Server endpoint that revokes the active web session and clears its refresh cookie.
+    pub logout_url: String,
+    /// Whether PKCE (S256) is required for desktop loopback sign-in.
+    pub pkce_required: bool,
+}
+
+/// Which OIDC identity provider family backs direct SSO, for branded sign-in UI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum OidcProviderKind {
+    #[serde(rename = "microsoft")]
+    Microsoft,
+    #[serde(rename = "google")]
+    Google,
+    #[serde(rename = "okta")]
+    Okta,
+    #[serde(rename = "aws_idc")]
+    AwsIdc,
+    #[serde(rename = "keycloak")]
+    Keycloak,
+    #[serde(rename = "oidc")]
+    Oidc,
+    /// A value added after this build, which it cannot act on.
+    #[serde(other)]
+    Unknown,
 }
 
 /// An org you are in.
@@ -2669,6 +2769,8 @@ pub(crate) fn round_trip(name: &str, json: &str) -> Option<super::RoundTrip> {
         "ApiError" => through::<ApiError>(json),
         "ApnsEnvironment" => through::<ApnsEnvironment>(json),
         "ApnsTokenRegistration" => through::<PushTokenRegistration>(json),
+        "AuthConfig" => through::<AuthConfig>(json),
+        "AuthProviderKind" => through::<AuthProviderKind>(json),
         "BillingCatalog" => through::<BillingCatalog>(json),
         "BillingInterval" => through::<BillingInterval>(json),
         "BillingLink" => through::<BillingLink>(json),
@@ -2691,6 +2793,7 @@ pub(crate) fn round_trip(name: &str, json: &str) -> Option<super::RoundTrip> {
         "Channel" => through::<Channel>(json),
         "Checkout" => through::<Checkout>(json),
         "CheckoutRequest" => through::<CheckoutRequest>(json),
+        "ClerkAuthConfig" => through::<ClerkAuthConfig>(json),
         "Currency" => through::<Currency>(json),
         "Device" => through::<Device>(json),
         "DeviceList" => through::<DeviceList>(json),
@@ -2752,6 +2855,8 @@ pub(crate) fn round_trip(name: &str, json: &str) -> Option<super::RoundTrip> {
         "OauthBrokerRevokeRequest" => through::<OauthBrokerRevokeRequest>(json),
         "OauthBrokerTokens" => through::<OauthBrokerTokens>(json),
         "OauthParam" => through::<OauthParam>(json),
+        "OidcAuthConfig" => through::<OidcAuthConfig>(json),
+        "OidcProviderKind" => through::<OidcProviderKind>(json),
         "Org" => through::<Org>(json),
         "OrgAuditAction" => through::<OrgAuditAction>(json),
         "OrgAuditCursor" => through::<OrgAuditCursor>(json),

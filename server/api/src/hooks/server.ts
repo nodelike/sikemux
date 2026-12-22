@@ -2,6 +2,7 @@ import type { Server } from "node:http";
 
 import type { Verifier } from "../auth.ts";
 import type { Database } from "../db.ts";
+import type { ServerExtension } from "../extension.ts";
 import type { RateLimiter } from "../limits.ts";
 import type { AccountWatcher } from "../live/listener.ts";
 import type { Logger } from "../log.ts";
@@ -19,6 +20,7 @@ interface HookServices {
   log: Logger;
   hosts: HookHosts;
   options?: Partial<HookOptions>;
+  extension?: ServerExtension | undefined;
 }
 
 export interface Hooks extends AccountWatcher {
@@ -37,6 +39,7 @@ export function attachHooks(server: Server, services: HookServices): Hooks {
     trustedProxyHops: services.trustedProxyHops,
     log,
     options,
+    extension: services.extension,
   };
   const routed = routeSockets(server, {
     path: HOOKS_PATH,

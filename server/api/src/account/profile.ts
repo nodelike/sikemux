@@ -7,19 +7,24 @@ import { ApiFailure } from "../http.ts";
 import { perUser } from "../limits.ts";
 import { isStaff } from "./staff.ts";
 
-/** GET /v1/account/profile: who a host belongs to, for the host to show, read from Clerk. */
+/** GET /v1/account/profile: who a host belongs to, for the host to show, read from the active identity directory. */
 export function profileRoutes({
   database: { db },
   verifier,
   limiter,
   clerk,
-}: Pick<Services, "database" | "verifier" | "limiter" | "clerk">) {
+  identityDirectory,
+}: Pick<
+  Services,
+  "database" | "verifier" | "limiter" | "clerk" | "identityDirectory"
+>) {
+  const directory = identityDirectory ?? clerk;
   return new Hono<AuthEnv>().get(
     "/",
     requireIdentity(verifier, db, { accept: ["host"] }),
     perUser(limiter, "profile", 10),
     async (c) => {
-      if (!clerk)
+      if (!directory)
         throw new ApiFailure(
           503,
           "unavailable",
@@ -27,10 +32,15 @@ export function profileRoutes({
         );
       const { userId } = c.get("identity");
       const [profile, staff] = await Promise.all([
-        clerk.profile(userId),
+        directory.profile(userId),
         isStaff(db, userId),
       ]);
-      const body: AccountProfile = { ...profile, staff };
+      const body: AccountProfile = {
+        name: profile?.name ?? null,
+        email: profile?.email ?? null,
+        imageUrl: profile?.imageUrl ?? null,
+        staff,
+      };
       return c.json(body);
     },
   );
