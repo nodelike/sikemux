@@ -32,6 +32,9 @@ made for other apps.
   fills while it is held.
 - Settings pages are one sheet, not stacked cards: each section is a spaced-capital
   label over a hairline, then hairline rows.
+- Work's STATE column is one plain label. Standing work that is watching or paused stays
+  quiet (secondary and tertiary ink, no accent); its Triggers, Playbook and Runs show only
+  when they hold something, so finite work wears none of that chrome.
 - Chat transcript text is reading text at full ink; don't mute it.
 - Sizes under 11px in the rails and lists are deliberate; don't round them up.
 - Colours come from the tokens, so every theme looks right.

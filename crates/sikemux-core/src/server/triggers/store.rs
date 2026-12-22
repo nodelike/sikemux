@@ -168,6 +168,12 @@ impl Triggers {
         (count, next_at)
     }
 
+    pub(crate) fn for_work(&self, project: &str, work_id: u64) -> Vec<ChatTrigger> {
+        self.shown_where(|trigger| {
+            trigger.work_project.as_deref() == Some(project) && trigger.work_id == Some(work_id)
+        })
+    }
+
     pub(crate) fn pause_for_work(&self, project: &str, work_id: u64, now: u64) -> u32 {
         self.change(|state| {
             let mut paused: u32 = 0;

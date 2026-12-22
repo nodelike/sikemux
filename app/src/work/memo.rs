@@ -10,6 +10,8 @@ use gpui_kit::{
 };
 
 use super::list::{button, key_id};
+use sikemux_view::work::{RunOutcome, WorkRun};
+
 use super::model::{Event, Lifecycle, With, WorkItem, WorkState};
 use super::parts::{self, Me};
 use super::{Page, EVENTS, FILES};
@@ -37,6 +39,8 @@ pub(super) fn memo(
         false => SIDE_WIDE,
     };
     let composer = steer(page, item, window, cx);
+    let runs = page.runs_of(item, cx);
+    let watch = watch_band(item, narrow, side, &this, cx);
     let surface = Tokens::get(cx).surface;
     let activity = item.activity();
     // Each block is its own child of the scroll, so a jump can land on Activity.
@@ -44,6 +48,8 @@ pub(super) fn memo(
         head(item, &activity, &me, &this, cx).into_any_element(),
         stage(page, item, &this, cx).into_any_element(),
     ];
+    blocks.extend(wakes(page, item, &this, cx).map(IntoElement::into_any_element));
+    blocks.extend(ledger(item, &runs, &this, cx).map(IntoElement::into_any_element));
     blocks.extend(files(page, item, &this, cx).map(IntoElement::into_any_element));
     let activity_at = blocks.len();
     blocks.extend(timeline(page, &activity, &me, &this, cx).map(IntoElement::into_any_element));
@@ -69,6 +75,7 @@ pub(super) fn memo(
         .bg(surface)
         .child(super::width_probe(page, cx))
         .child(scroll)
+        .children(watch)
         .children(composer.map(|(owner, view)| {
             let composer = view.into_element().isolated().into_any_element();
             let words = t!("Drop files to send with your message");
@@ -414,7 +421,7 @@ fn proof(item: &WorkItem, cx: &App) -> Div {
 fn source_button(item: &WorkItem, id: &str, this: &WeakEntity<Page>) -> ui::Button {
     let (this, work) = (this.clone(), item.clone());
     let words = match item.call {
-        Some(_) => t!("Open in Calls"),
+        Some(_) => t!("Open in Asks"),
         None => t!("Open"),
     };
     button(&format!("{id}-source"), words, ui::Variant::Ghost)
@@ -482,6 +489,20 @@ fn strip(page: &Page, item: &WorkItem, this: &WeakEntity<Page>, cx: &App) -> Div
                 check,
             )
         }
+        WorkState::Watching => (
+            parts::state_mark(item.state, 14., cx),
+            (item.standing.as_ref())
+                .and_then(|standing| standing.last_run_summary.clone())
+                .filter(|words| !words.trim().is_empty())
+                .or(line.clone().filter(|line| line != t!("Watching")))
+                .unwrap_or_else(|| t!("Watching. Nothing needs you.").to_owned()),
+            None,
+        ),
+        WorkState::Paused => (
+            parts::state_mark(item.state, 14., cx),
+            t!("Paused. Its triggers are held until you resume.").to_owned(),
+            None,
+        ),
         WorkState::Done => (
             parts::state_mark(item.state, 14., cx),
             line.clone()
@@ -497,7 +518,7 @@ fn strip(page: &Page, item: &WorkItem, this: &WeakEntity<Page>, cx: &App) -> Div
             }),
         ),
     };
-    let checked = blocker_note(item, cx);
+    let checked = blocker_note(item, cx).or_else(|| standing_note(item, cx));
     let context = (item.context.clone())
         .filter(|context| Some(context) != line.as_ref())
         .map(|context| parts::prose(context, 8, cx));
@@ -558,6 +579,454 @@ fn blocker_note(item: &WorkItem, cx: &App) -> Option<Div> {
         (None, None) => t!("Waiting {age}", age = ui::time::age(blocker.since)),
     };
     Some(ui::meta(words, cx))
+}
+
+/// When a standing Work last ran and when it runs next, or since when it has been paused.
+fn standing_note(item: &WorkItem, cx: &App) -> Option<Div> {
+    let standing = item.standing.as_ref()?;
+    let words = match item.state {
+        WorkState::Paused => t!("Paused {when}", when = parts::ago(standing.paused_at?)),
+        WorkState::Watching => match (standing.last_run_at, next_run(item)) {
+            (Some(last), Some(next)) => t!(
+                "Last run {when} · next {time}",
+                when = parts::ago(last),
+                time = ui::time::clock(next)
+            ),
+            (Some(last), None) => t!("Last run {when}", when = parts::ago(last)),
+            (None, Some(next)) => t!("Next run {time}", time = ui::time::clock(next)),
+            (None, None) => return None,
+        },
+        _ => return None,
+    };
+    Some(ui::meta(words, cx))
+}
+
+/// The soonest any of its triggers fires.
+fn next_run(item: &WorkItem) -> Option<u64> {
+    let soonest = item
+        .triggers
+        .iter()
+        .filter_map(|trigger| trigger.next_at)
+        .min();
+    soonest.or_else(|| {
+        item.standing
+            .as_ref()
+            .and_then(|standing| standing.next_run_at)
+    })
+}
+
+/// What wakes the Work and the rules it keeps, each one quiet line that unfolds; a Work with
+/// neither takes no room at all.
+fn wakes(page: &Page, item: &WorkItem, this: &WeakEntity<Page>, cx: &App) -> Option<Div> {
+    if item.triggers.is_empty() && item.rules.is_empty() {
+        return None;
+    }
+    let t = Tokens::get(cx);
+    let bar = |id: &'static str, icon: Icon, words: &'static str, count: usize, gist: String| {
+        div()
+            .id(id)
+            .role(Role::Button)
+            .aria_label(SharedString::from(words))
+            .test_support()
+            .h(px(36.))
+            .px(SPACE_3)
+            .flex()
+            .items_center()
+            .gap(SPACE_2)
+            .cursor_pointer()
+            .hover(|it| it.bg(t.surface_hover))
+            .text_size(theme::ui_text(theme::TEXT_SM))
+            .whitespace_nowrap()
+            .child(ui::icon(icon, 13.).flex_none().text_color(t.text_tertiary))
+            .child(
+                div()
+                    .flex_none()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(t.text_secondary)
+                    .child(words),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .text_color(t.text_tertiary)
+                    .font_features(theme::tabular())
+                    .child(count.to_string()),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(t.text_tertiary)
+                    .child(gist),
+            )
+    };
+    let chevron = |open: bool| {
+        ui::icon(
+            match open {
+                true => Icon::ChevronDown,
+                false => Icon::Chevron,
+            },
+            12.,
+        )
+        .flex_none()
+        .text_color(t.text_tertiary)
+    };
+    let line = |at_left: AnyElement, words: String, inherited: bool, right: Option<String>| {
+        div()
+            .min_h(px(30.))
+            .py(SPACE_1H)
+            .pl(px(33.))
+            .pr(SPACE_3)
+            .flex()
+            .items_center()
+            .gap(SPACE_2)
+            .border_t_1()
+            .border_color(t.line_soft)
+            .text_size(theme::ui_text(theme::TEXT_SM))
+            .child(at_left)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_color(t.text_secondary)
+                    .line_clamp(2)
+                    .text_ellipsis()
+                    .child(words),
+            )
+            .when(inherited, |it| it.child(quiet_tag(t!("Inherited"), cx)))
+            .children(right.map(|right| parts::stamp(right, cx)))
+    };
+    let mut card = div()
+        .flex()
+        .flex_col()
+        .rounded(theme::radius_3())
+        .border_1()
+        .border_color(t.line)
+        .overflow_hidden();
+    if !item.triggers.is_empty() {
+        let open = page.triggers_open;
+        let gist = (item.triggers.iter())
+            .map(|trigger| parts::trigger_words(&trigger.when))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let next = next_run(item).filter(|_| item.state != WorkState::Paused);
+        let this = this.clone();
+        card = card.child(
+            bar(
+                "work-triggers",
+                Icon::Timer,
+                t!("Triggers"),
+                item.triggers.len(),
+                gist,
+            )
+            .children(
+                next.map(|next| parts::stamp(t!("next {time}", time = ui::time::clock(next)), cx)),
+            )
+            .when(item.state == WorkState::Paused, |it| {
+                it.child(parts::stamp(t!("held"), cx))
+            })
+            .child(chevron(open))
+            .clicks(move |_, _, cx| {
+                let _ = this.update(cx, |page, cx| {
+                    page.triggers_open = !page.triggers_open;
+                    cx.notify();
+                });
+            }),
+        );
+        if open {
+            card = card.children(item.triggers.iter().map(|trigger| {
+                let words = match trigger.title.trim() {
+                    "" => parts::trigger_words(&trigger.when),
+                    title => format!("{title} · {}", parts::trigger_words(&trigger.when)),
+                };
+                line(
+                    ui::icon(parts::trigger_icon(&trigger.when), 12.)
+                        .flex_none()
+                        .text_color(t.text_tertiary)
+                        .into_any_element(),
+                    words,
+                    false,
+                    trigger.next_at.map(ui::time::clock),
+                )
+            }));
+        }
+    }
+    if !item.rules.is_empty() {
+        let open = page.rules_open;
+        let gist = item
+            .rules
+            .first()
+            .map(|rule| rule.text.clone())
+            .unwrap_or_default();
+        let this = this.clone();
+        card = card.child(
+            bar(
+                "work-rules",
+                Icon::Book,
+                t!("Playbook"),
+                item.rules.len(),
+                gist,
+            )
+            .when(!item.triggers.is_empty(), |it| {
+                it.border_t_1().border_color(t.line_soft)
+            })
+            .child(chevron(open))
+            .clicks(move |_, _, cx| {
+                let _ = this.update(cx, |page, cx| {
+                    page.rules_open = !page.rules_open;
+                    cx.notify();
+                });
+            }),
+        );
+        if open {
+            card = card.children(item.rules.iter().map(|rule| {
+                line(
+                    div()
+                        .flex_none()
+                        .size(px(4.))
+                        .rounded_full()
+                        .bg(t.text_tertiary)
+                        .into_any_element(),
+                    rule.text.clone(),
+                    rule.inherited,
+                    None,
+                )
+            }));
+        }
+    }
+    Some(card)
+}
+
+fn quiet_tag(words: &'static str, cx: &App) -> Div {
+    let t = Tokens::get(cx);
+    div()
+        .flex_none()
+        .px(SPACE_1)
+        .rounded(theme::radius_2())
+        .border_1()
+        .border_color(t.line)
+        .text_size(theme::ui_text(theme::TEXT_3XS_H))
+        .text_color(t.text_tertiary)
+        .child(words)
+}
+
+/// A standing Work's recent runs, newest first: how each ended, what it saw, and the Work it
+/// grew into when one was promoted.
+fn ledger(item: &WorkItem, runs: &[WorkRun], this: &WeakEntity<Page>, cx: &App) -> Option<Div> {
+    if runs.is_empty() || item.lifecycle != Lifecycle::Standing {
+        return None;
+    }
+    let t = Tokens::get(cx);
+    let month = (item.standing.as_ref())
+        .filter(|standing| standing.runs_30d > 0)
+        .map(|standing| {
+            t!(
+                "{runs} in 30 days · {handled} handled on their own",
+                runs = standing.runs_30d,
+                handled = standing.auto_handled_30d
+            )
+        });
+    let rows = runs.iter().enumerate().map(|(at, run)| {
+        let (words, color) = parts::outcome_words(run.outcome, t);
+        let summary = (run.summary.clone())
+            .filter(|summary| !summary.trim().is_empty())
+            .unwrap_or_else(|| match run.outcome {
+                RunOutcome::Running => t!("Running now").to_owned(),
+                _ => t!("No notes").to_owned(),
+            });
+        let action: Option<AnyElement> = match (run.promoted_work_id, item.task) {
+            (Some(child), _) => {
+                let this = this.clone();
+                Some(
+                    button(
+                        &format!("work-run-{at}-child"),
+                        t!("Work #{id}", id = child),
+                        ui::Variant::Ghost,
+                    )
+                    .icon(Icon::ArrowRight)
+                    .on_click(move |_, window, cx| {
+                        let _ = this.update(cx, |page, cx| {
+                            page.show(format!("task:{child}"), window, cx)
+                        });
+                    })
+                    .into_any_element(),
+                )
+            }
+            (None, Some(work_id)) if run.outcome == RunOutcome::Escalated => {
+                let (this, run_id, key) = (this.clone(), run.run_id.clone(), item.key.clone());
+                Some(
+                    button(
+                        &format!("work-run-{at}-promote"),
+                        t!("Promote"),
+                        ui::Variant::Ghost,
+                    )
+                    .on_click(move |_, _, cx| {
+                        let (run_id, key) = (run_id.clone(), key.clone());
+                        let _ =
+                            this.update(cx, |page, cx| page.promote_run(work_id, run_id, key, cx));
+                    })
+                    .into_any_element(),
+                )
+            }
+            _ => None,
+        };
+        div()
+            .h(px(36.))
+            .px(SPACE_3)
+            .flex()
+            .items_center()
+            .gap(SPACE_3)
+            .when(at > 0, |it| it.border_t_1().border_color(t.line_soft))
+            .whitespace_nowrap()
+            .text_size(theme::ui_text(theme::TEXT_SM))
+            .child(
+                div()
+                    .w(px(76.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(SPACE_1H)
+                    .child(div().size(px(6.)).flex_none().rounded_full().bg(color))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(theme::ui_text(theme::TEXT_XS_H))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.text_secondary)
+                            .child(words),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(t.text_primary)
+                    .child(summary),
+            )
+            .children(run.trigger_label.clone().map(|label| {
+                div()
+                    .flex_none()
+                    .max_w(px(140.))
+                    .truncate()
+                    .text_size(theme::ui_text(theme::TEXT_XS_H))
+                    .text_color(t.text_tertiary)
+                    .child(label)
+            }))
+            .children(action.map(|action| div().flex_none().mr(px(-6.)).child(action)))
+            .child(
+                div()
+                    .w(px(56.))
+                    .flex_none()
+                    .flex()
+                    .justify_end()
+                    .child(parts::stamp(parts::ago(run.started_at), cx)),
+            )
+    });
+    Some(
+        div()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(SPACE_2)
+                    .child(parts::section_head(t!("Runs"), None, cx))
+                    .child(div().flex_1())
+                    .children(month.map(|month| parts::stamp(month, cx))),
+            )
+            .child(
+                div()
+                    .mt(SPACE_2)
+                    .rounded(theme::radius_3())
+                    .border_1()
+                    .border_color(t.line)
+                    .overflow_hidden()
+                    .children(rows),
+            ),
+    )
+}
+
+/// The calm band over the composer while a standing Work watches or rests: what it waits for,
+/// and the one button that acts now.
+fn watch_band(
+    item: &WorkItem,
+    narrow: bool,
+    side: f32,
+    this: &WeakEntity<Page>,
+    cx: &App,
+) -> Option<Div> {
+    let work_id = item
+        .task
+        .filter(|_| item.lifecycle == Lifecycle::Standing)?;
+    let t = Tokens::get(cx);
+    let paused = match item.state {
+        WorkState::Watching => false,
+        WorkState::Paused => true,
+        _ => return None,
+    };
+    let (words, detail) = match paused {
+        false => (
+            t!("Watching"),
+            next_run(item).map(|next| t!("next run {time}", time = ui::time::clock(next))),
+        ),
+        true => (
+            t!("Paused"),
+            Some(t!("nothing runs until you resume").to_owned()),
+        ),
+    };
+    let this = this.clone();
+    let act = match paused {
+        false => button("work-watch-run", t!("Run now"), ui::Variant::Ghost)
+            .icon(Icon::Run)
+            .on_click(move |_, _, cx| {
+                let _ = this.update(cx, |page, cx| page.run_now(work_id, cx));
+            }),
+        true => button("work-watch-resume", t!("Resume"), ui::Variant::Outline)
+            .icon(Icon::Resume)
+            .on_click(move |_, _, cx| {
+                let _ = this.update(cx, |page, cx| page.set_paused(work_id, false, cx));
+            }),
+    };
+    let row = div()
+        .w_full()
+        .max_w(px(COLUMN))
+        .mx_auto()
+        .h(px(36.))
+        .flex()
+        .items_center()
+        .gap(SPACE_2)
+        .whitespace_nowrap()
+        .text_size(theme::ui_text(theme::TEXT_XS_H))
+        .child(parts::state_mark(item.state, 12., cx))
+        .child(
+            div()
+                .flex_none()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(t.text_secondary)
+                .child(words),
+        )
+        .children(detail.map(|detail| {
+            div()
+                .min_w_0()
+                .truncate()
+                .text_color(t.text_tertiary)
+                .child(format!("· {detail}"))
+        }))
+        .child(div().flex_1())
+        .child(div().flex_none().mr(px(-6.)).child(act));
+    Some(
+        div()
+            .flex_none()
+            .px(px(match narrow {
+                true => SIDE_NARROW,
+                false => side,
+            }))
+            .border_t_1()
+            .border_color(t.line_soft)
+            .bg(t.surface_sunken)
+            .child(row),
+    )
 }
 
 /// Asks the core to look at an outside wait now; reads Checking until it answers.
@@ -910,9 +1379,12 @@ fn steer(
     cx: &mut Context<Page>,
 ) -> Option<(String, gpui_kit::Entity<crate::chat::ComposerView>)> {
     let owner = page.steer_owner(item)?;
-    let hint = match item.lifecycle {
-        Lifecycle::Finite => t!("Add a note, @teammate, or steer this work…"),
-        Lifecycle::Standing => t!("Add a note, @teammate, or steer this standing work…"),
+    let hint = match (item.lifecycle, item.state) {
+        (Lifecycle::Standing, WorkState::Paused) => {
+            t!("Leave a note for when it resumes, or steer this standing work…")
+        }
+        (Lifecycle::Standing, _) => t!("Add a note, @teammate, or steer this standing work…"),
+        (Lifecycle::Finite, _) => t!("Add a note, @teammate, or steer this work…"),
     };
     let view = (page.bench)
         .update(cx, |bench, cx| {

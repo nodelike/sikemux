@@ -20,13 +20,22 @@ const SIDE_WIDE: f32 = 24.;
 const STATE_W: f32 = 124.;
 const WITH_W: f32 = 220.;
 const WHEN_W: f32 = 64.;
-pub(super) const STATES: [WorkState; 5] = [
+pub(super) const STATES: [WorkState; 7] = [
     WorkState::NeedsYou,
     WorkState::Running,
     WorkState::WithOthers,
     WorkState::BlockedExternal,
+    WorkState::Watching,
+    WorkState::Paused,
     WorkState::Done,
 ];
+
+/// What the filter strip narrows the list to: one state, or every standing Work in any state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Filter {
+    State(WorkState),
+    Standing,
+}
 
 pub(super) fn list(page: &Page, board: &WorkBoard, cx: &mut Context<Page>) -> AnyElement {
     let this = cx.entity().downgrade();
@@ -34,18 +43,23 @@ pub(super) fn list(page: &Page, board: &WorkBoard, cx: &mut Context<Page>) -> An
     let narrow = page.is_narrow();
     let mut blocks: Vec<AnyElement> =
         vec![filters(page, board, narrow, &this, cx).into_any_element()];
-    let shown = (STATES.iter()).filter(|state| page.filter.is_none_or(|only| only == **state));
+    let standing = page.filter == Some(Filter::Standing);
+    let shown = (STATES.iter()).filter(|state| match page.filter {
+        Some(Filter::State(only)) => only == **state,
+        _ => true,
+    });
     let mut sections = div().flex().flex_col();
     for &state in shown {
         sections = sections.children(section(page, board, state, narrow, &me, &this, cx));
-        if state == WorkState::NeedsYou {
+        if state == WorkState::NeedsYou && !standing {
             sections = sections.children(snoozed(page, board, narrow, &me, &this, cx));
         }
-        if state == WorkState::Done {
+        if state == WorkState::Done && !standing {
             sections = sections.children(dropped(page, board, narrow, &me, &this, cx));
         }
     }
-    if board.needs_you.is_empty() && page.filter.is_none_or(|only| only == WorkState::NeedsYou) {
+    let all_clear_shown = matches!(page.filter, None | Some(Filter::State(WorkState::NeedsYou)));
+    if board.needs_you.is_empty() && all_clear_shown {
         blocks.push(all_clear(narrow, cx).into_any_element());
     }
     blocks.push(sections.into_any_element());
@@ -85,20 +99,36 @@ pub(super) fn key_id(key: &str) -> String {
     key.replace(':', "-")
 }
 
-fn shown_in(board: &WorkBoard, state: WorkState) -> Vec<&WorkItem> {
-    match state {
+fn shown_in(board: &WorkBoard, state: WorkState, standing: bool) -> Vec<&WorkItem> {
+    let all: Vec<&WorkItem> = match state {
         WorkState::NeedsYou => board.needs_you.iter().collect(),
         state => board.in_state(state).collect(),
+    };
+    match standing {
+        true => (all.into_iter())
+            .filter(|item| item.lifecycle == Lifecycle::Standing)
+            .collect(),
+        false => all,
     }
 }
 
-/// Filter chips: All and each state that holds anything, the picked one lit.
-fn filters(page: &Page, board: &WorkBoard, narrow: bool, this: &WeakEntity<Page>, cx: &App) -> Div {
+/// Filter chips: All, each state that holds anything, then Standing; the picked one lit. One line
+/// at any width: chips scroll sideways rather than wrap.
+fn filters(
+    page: &Page,
+    board: &WorkBoard,
+    narrow: bool,
+    this: &WeakEntity<Page>,
+    cx: &App,
+) -> gpui_kit::Stateful<Div> {
     let t = Tokens::get(cx);
     let total: usize = (STATES.iter())
-        .map(|&state| shown_in(board, state).len())
+        .map(|&state| shown_in(board, state, false).len())
         .sum();
-    let chip = |id: String, words: &str, count: usize, only: Option<WorkState>| {
+    let standing: usize = (STATES.iter())
+        .map(|&state| shown_in(board, state, true).len())
+        .sum();
+    let chip = |id: String, words: &str, count: usize, only: Option<Filter>| {
         let lit = page.filter == only;
         let this = this.clone();
         div()
@@ -107,6 +137,8 @@ fn filters(page: &Page, board: &WorkBoard, narrow: bool, this: &WeakEntity<Page>
             .aria_label(SharedString::from(words.to_owned()))
             .test_support()
             .h(px(26.))
+            .flex_none()
+            .whitespace_nowrap()
             .px(match narrow {
                 true => px(6.),
                 false => SPACE_2,
@@ -144,21 +176,47 @@ fn filters(page: &Page, board: &WorkBoard, narrow: bool, this: &WeakEntity<Page>
             })
     };
     let states = (STATES.iter()).filter_map(|&state| {
-        let count = shown_in(board, state).len();
+        let count = shown_in(board, state, false).len();
         (count > 0).then(|| {
             chip(
                 format!("work-filter-{state:?}"),
                 parts::state_words(state),
                 count,
-                Some(state),
+                Some(Filter::State(state)),
             )
         })
     });
+    let standing = (standing > 0).then(|| {
+        div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(match narrow {
+                true => px(2.),
+                false => SPACE_1,
+            })
+            .child(
+                div()
+                    .flex_none()
+                    .mx(SPACE_1)
+                    .w(px(1.))
+                    .h(px(14.))
+                    .bg(t.line),
+            )
+            .child(chip(
+                "work-filter-standing".into(),
+                t!("Standing"),
+                standing,
+                Some(Filter::Standing),
+            ))
+    });
     div()
+        .id("work-filters")
+        .overflow_x_scroll()
         .pb(px(10.))
         .when(narrow, |it| it.px(SPACE_4))
         .flex()
-        .flex_wrap()
+        .flex_nowrap()
         .items_center()
         .gap(match narrow {
             true => px(2.),
@@ -168,6 +226,7 @@ fn filters(page: &Page, board: &WorkBoard, narrow: bool, this: &WeakEntity<Page>
         .border_color(t.line_soft)
         .child(chip("work-filter-all".into(), t!("All"), total, None))
         .children(states)
+        .children(standing)
 }
 
 fn all_clear(narrow: bool, cx: &App) -> Div {
@@ -208,7 +267,7 @@ fn section(
     this: &WeakEntity<Page>,
     cx: &App,
 ) -> Option<Div> {
-    let all = shown_in(board, state);
+    let all = shown_in(board, state, page.filter == Some(Filter::Standing));
     if all.is_empty() {
         return None;
     }

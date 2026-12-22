@@ -410,6 +410,7 @@ fn folds_all_five_work_states_baton_order_and_quiet_radar_counts() {
             blocked_external: 1,
             with_others: 2,
             done_today: 1,
+            ..QuietRadarCounts::default()
         }
     );
     assert_eq!(view.counts.total_active(), 5);

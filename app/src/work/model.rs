@@ -3,9 +3,10 @@
 //! and outside waits are the core's; this only shapes them for drawing.
 
 use sikemux_view::calls::{CallState, PersonCall};
+use sikemux_view::chat::ChatTrigger;
 use sikemux_view::task_list::{ProjectTasks, TaskOf, TaskSection};
 pub(crate) use sikemux_view::work::{ExternalBlocker, WorkState};
-use sikemux_view::work::{WorkStreamItem, WorkTrustTier};
+use sikemux_view::work::{StandingSummary, WorkLifecycle, WorkRule, WorkStreamItem, WorkTrustTier};
 
 /// Who held a Work, as the surface names them: never an agent's name or harness.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -128,6 +129,12 @@ pub(crate) struct WorkItem {
     pub snoozed_until: Option<u64>,
     /// Why it was dropped, for a dropped task still undoable today.
     pub dropped: Option<String>,
+    /// How a standing Work has been doing between runs.
+    pub standing: Option<StandingSummary>,
+    /// What wakes it, only those bound to this Work.
+    pub triggers: Vec<ChatTrigger>,
+    /// The playbook rules in force, its own and inherited.
+    pub rules: Vec<WorkRule>,
 }
 
 impl WorkItem {
@@ -226,13 +233,6 @@ pub(crate) struct WorkBoard {
 }
 
 impl WorkBoard {
-    pub(crate) fn items_mut(&mut self) -> impl Iterator<Item = &mut WorkItem> {
-        (self.needs_you.iter_mut())
-            .chain(&mut self.snoozed)
-            .chain(&mut self.radar)
-            .chain(&mut self.dropped)
-    }
-
     pub(crate) fn find(&self, key: &str) -> Option<&WorkItem> {
         (self.needs_you.iter())
             .chain(&self.snoozed)
@@ -311,7 +311,10 @@ fn of_item(item: &WorkStreamItem, call: Option<&PersonCall>, from: &Sources) -> 
         call: item.ask_id.clone().filter(|_| call.is_some()),
         title: item.title.clone(),
         state: item.state,
-        lifecycle: Lifecycle::Finite,
+        lifecycle: match item.lifecycle {
+            WorkLifecycle::Finite => Lifecycle::Finite,
+            WorkLifecycle::Standing => Lifecycle::Standing,
+        },
         production: item.trust_tier == WorkTrustTier::Production,
         since: item.updated_at,
         line: item.one_line_summary.clone(),
@@ -347,6 +350,9 @@ fn of_item(item: &WorkStreamItem, call: Option<&PersonCall>, from: &Sources) -> 
         agent: call.map(|call| call.asker.agent_id.clone()).or(row_agent),
         snoozed_until: None,
         dropped: None,
+        standing: item.standing.clone(),
+        triggers: item.triggers.clone(),
+        rules: item.rules.clone(),
     }
 }
 
@@ -422,6 +428,9 @@ fn snoozed(from: &Sources) -> Vec<WorkItem> {
                 agent: Some(call.asker.agent_id.clone()),
                 snoozed_until: call.snoozed_until,
                 dropped: None,
+                standing: None,
+                triggers: Vec::new(),
+                rules: Vec::new(),
             }
         })
         .collect();
@@ -466,6 +475,9 @@ fn dropped(from: &Sources) -> Vec<WorkItem> {
                 agent: row.holder.as_ref().map(|holder| holder.agent_id.clone()),
                 snoozed_until: None,
                 dropped: Some(why.unwrap_or_default()),
+                standing: None,
+                triggers: Vec::new(),
+                rules: Vec::new(),
             })
         })
         .collect()

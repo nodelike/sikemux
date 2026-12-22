@@ -670,6 +670,7 @@ pub(super) fn board_above() -> BoardAbove {
         work_trigger_summary: |core, project, work_id| {
             core.triggers().work_summary(project, work_id)
         },
+        work_triggers: |core, project, work_id| core.triggers().for_work(project, work_id),
         work_pause_triggers: |core, project, work_id| {
             let paused = core.triggers().pause_for_work(
                 project,
