@@ -134,11 +134,8 @@ struct StubSink {
     questions: Mutex<Vec<Value>>,
     work_started: Mutex<usize>,
     after_compact: Mutex<Option<String>>,
-<<<<<<< HEAD
     gifs: std::sync::atomic::AtomicBool,
-=======
     account_moved: std::sync::atomic::AtomicBool,
->>>>>>> 12b5ccbe21 (Fix Antigravity account switch auth and third-party quota selection)
     done: tokio::sync::Notify,
 }
 
@@ -151,11 +148,8 @@ impl StubSink {
             questions: Mutex::new(Vec::new()),
             work_started: Mutex::new(0),
             after_compact: Mutex::new(None),
-<<<<<<< HEAD
             gifs: std::sync::atomic::AtomicBool::new(true),
-=======
             account_moved: std::sync::atomic::AtomicBool::new(false),
->>>>>>> 12b5ccbe21 (Fix Antigravity account switch auth and third-party quota selection)
             done: tokio::sync::Notify::new(),
         })
     }
