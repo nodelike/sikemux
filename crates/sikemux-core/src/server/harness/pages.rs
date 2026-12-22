@@ -124,18 +124,25 @@ pub(crate) async fn verify_turn_artifact_links(core: &Arc<Core>, agent_id: &str)
         else {
             return Ok(None);
         };
-        let until = events[until_pos].0;
-        let from_pos = events[..until_pos]
-            .iter()
-            .rposition(|(_, event)| {
-                matches!(
-                    event.kind,
-                    sikemux_fold::ChatEventKind::Prompt
-                        | sikemux_fold::ChatEventKind::TurnCompleted
-                )
+        let Some(&(until, _)) = events.get(until_pos) else {
+            return Ok(None);
+        };
+        let from_pos = events
+            .get(..until_pos)
+            .and_then(|prefix| {
+                prefix.iter().rposition(|(_, event)| {
+                    matches!(
+                        event.kind,
+                        sikemux_fold::ChatEventKind::Prompt
+                            | sikemux_fold::ChatEventKind::TurnCompleted
+                    )
+                })
             })
             .map_or(0, |pos| {
-                if events[pos].1.kind == sikemux_fold::ChatEventKind::TurnCompleted {
+                let ended = events.get(pos).is_some_and(|(_, event)| {
+                    event.kind == sikemux_fold::ChatEventKind::TurnCompleted
+                });
+                if ended {
                     pos + 1
                 } else {
                     pos
@@ -144,8 +151,11 @@ pub(crate) async fn verify_turn_artifact_links(core: &Arc<Core>, agent_id: &str)
         let Some(&(from, _)) = events.get(from_pos) else {
             return Ok(None);
         };
+        let Some(turn_events) = events.get(from_pos..=until_pos) else {
+            return Ok(None);
+        };
         let mut answer = String::new();
-        for (_, event) in &events[from_pos..=until_pos] {
+        for (_, event) in turn_events {
             if event.kind != sikemux_fold::ChatEventKind::SessionUpdate {
                 answer.push('\n');
                 continue;
