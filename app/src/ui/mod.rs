@@ -320,7 +320,7 @@ pub fn org_mark(name: &str, id: &str, size: f32, cx: &App) -> Div {
             .rounded(theme::radius_2())
             .overflow_hidden()
             .child(
-                img(logo)
+                img(crate::picture::sharp_cover(logo, size))
                     .size_full()
                     .rounded(theme::radius_2())
                     .object_fit(ObjectFit::Cover),
@@ -358,7 +358,10 @@ pub fn plan_lapsed_mark(size: f32, cx: &App) -> Svg {
 /// A page's site icon, or a globe while the page has none.
 pub fn favicon(site: Option<std::sync::Arc<gpui_kit::Image>>, size: f32, cx: &App) -> AnyElement {
     match site {
-        Some(site) => img(site).size(px(size)).flex_none().into_any_element(),
+        Some(site) => img(crate::picture::sharp_contain(site, size))
+            .size(px(size))
+            .flex_none()
+            .into_any_element(),
         None => icon(Icon::Globe, size)
             .text_color(Tokens::get(cx).text_tertiary)
             .flex_none()

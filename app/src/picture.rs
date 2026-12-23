@@ -253,6 +253,171 @@ impl Asset for SvgThumb {
     }
 }
 
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+enum ScaleFit {
+    Contain,
+    Cover,
+}
+
+#[derive(Clone, Hash)]
+struct ScaledSpec {
+    image: Arc<Image>,
+    side: u32,
+    fit: ScaleFit,
+}
+
+/// Decodes and pre-filters an [`Image`] at its drawn device pixels so GPUI's unmipmapped
+/// bilinear atlas sampler never drops thin strokes when downscaling logos, favicons, or avatars.
+enum ScaledPicture {}
+
+impl Asset for ScaledPicture {
+    type Source = ScaledSpec;
+    type Output = Result<Arc<RenderImage>, ImageCacheError>;
+
+    fn load(
+        spec: ScaledSpec,
+        cx: &mut App,
+    ) -> impl std::future::Future<Output = Self::Output> + Send + 'static {
+        let renderer = cx.svg_renderer();
+        async move {
+            let side = spec.side.max(1);
+            match spec.image.format {
+                ImageFormat::Svg => {
+                    let parsed = renderer.parse_svg(&spec.image.bytes)?;
+                    let side = DevicePixels(side as i32);
+                    Ok(renderer.render_parsed(&parsed, SvgSize::Size(size(side, side)))?)
+                }
+                ImageFormat::Gif => spec
+                    .image
+                    .to_image_data(renderer)
+                    .map_err(|error| ImageCacheError::Other(Arc::new(error))),
+                format => {
+                    let format = image_format(format);
+                    match render_raster_at(
+                        &spec.image.bytes,
+                        format,
+                        side,
+                        spec.fit == ScaleFit::Cover,
+                    ) {
+                        Ok(rendered) => Ok(rendered),
+                        Err(_) => spec
+                            .image
+                            .to_image_data(renderer)
+                            .map_err(|error| ImageCacheError::Other(Arc::new(error))),
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn image_format(format: ImageFormat) -> Option<image::ImageFormat> {
+    match format {
+        ImageFormat::Png => Some(image::ImageFormat::Png),
+        ImageFormat::Jpeg => Some(image::ImageFormat::Jpeg),
+        ImageFormat::Webp => Some(image::ImageFormat::WebP),
+        ImageFormat::Bmp => Some(image::ImageFormat::Bmp),
+        ImageFormat::Tiff => Some(image::ImageFormat::Tiff),
+        ImageFormat::Ico => Some(image::ImageFormat::Ico),
+        ImageFormat::Pnm => Some(image::ImageFormat::Pnm),
+        ImageFormat::Gif | ImageFormat::Svg => None,
+    }
+}
+
+fn target_size(w: u32, h: u32, side: u32, cover: bool) -> Option<(u32, u32)> {
+    let side = side.max(1);
+    let basis = if cover { w.min(h) } else { w.max(h) };
+    if basis <= side || w == 0 || h == 0 {
+        return None;
+    }
+    let scale = f64::from(side) / f64::from(basis);
+    let dst_w = (f64::from(w) * scale).round().max(1.) as u32;
+    let dst_h = (f64::from(h) * scale).round().max(1.) as u32;
+    Some((dst_w, dst_h))
+}
+
+fn downsample_rgba(mut rgba: image::RgbaImage, dst_w: u32, dst_h: u32) -> image::RgbaImage {
+    // Premultiply RGB by alpha before filtering so transparent pixels never bleed dark halos.
+    for pixel in rgba.pixels_mut() {
+        let a = u16::from(pixel.0[3]);
+        if a < 255 {
+            pixel.0[0] = ((u16::from(pixel.0[0]) * a + 127) / 255) as u8;
+            pixel.0[1] = ((u16::from(pixel.0[1]) * a + 127) / 255) as u8;
+            pixel.0[2] = ((u16::from(pixel.0[2]) * a + 127) / 255) as u8;
+        }
+    }
+    let mut resized =
+        image::imageops::resize(&rgba, dst_w, dst_h, image::imageops::FilterType::CatmullRom);
+    for pixel in resized.pixels_mut() {
+        let a = u16::from(pixel.0[3]);
+        if a == 0 {
+            pixel.0 = [0, 0, 0, 0];
+        } else if a < 255 {
+            let half = a / 2;
+            pixel.0[0] = ((u16::from(pixel.0[0]) * 255 + half) / a).min(255) as u8;
+            pixel.0[1] = ((u16::from(pixel.0[1]) * 255 + half) / a).min(255) as u8;
+            pixel.0[2] = ((u16::from(pixel.0[2]) * 255 + half) / a).min(255) as u8;
+        }
+    }
+    resized
+}
+
+/// Decodes a static raster picture and downsamples it to `side` device pixels when larger.
+pub(crate) fn render_raster_at(
+    bytes: &[u8],
+    format: Option<image::ImageFormat>,
+    side: u32,
+    cover: bool,
+) -> Result<Arc<RenderImage>, String> {
+    use image::ImageDecoder as _;
+
+    let reader = match format {
+        Some(format) => image::ImageReader::with_format(std::io::Cursor::new(bytes), format),
+        None => image::ImageReader::new(std::io::Cursor::new(bytes))
+            .with_guessed_format()
+            .map_err(|error| error.to_string())?,
+    };
+    let mut decoder = reader.into_decoder().map_err(|error| error.to_string())?;
+    let orientation = decoder.orientation().ok();
+    let mut decoded =
+        image::DynamicImage::from_decoder(decoder).map_err(|error| error.to_string())?;
+    if let Some(orientation) = orientation {
+        decoded.apply_orientation(orientation);
+    }
+    let mut pixels = decoded.into_rgba8();
+    if let Some((dst_w, dst_h)) = target_size(pixels.width(), pixels.height(), side, cover) {
+        pixels = downsample_rgba(pixels, dst_w, dst_h);
+    }
+    for pixel in pixels.pixels_mut() {
+        pixel.0.swap(0, 2);
+    }
+    Ok(Arc::new(RenderImage::new([image::Frame::new(pixels)])))
+}
+
+fn sharp_source(image: Arc<Image>, points: f32, fit: ScaleFit) -> ImageSource {
+    ImageSource::Custom(Arc::new(move |window, cx| {
+        let side = (points * window.scale_factor()).ceil().max(1.) as u32;
+        window.use_asset::<ScaledPicture>(
+            &ScaledSpec {
+                image: image.clone(),
+                side,
+                fit,
+            },
+            cx,
+        )
+    }))
+}
+
+/// A small mark rendered at the device pixels it covers for `ObjectFit::Cover`.
+pub fn sharp_cover(image: Arc<Image>, points: f32) -> ImageSource {
+    sharp_source(image, points, ScaleFit::Cover)
+}
+
+/// A small mark rendered at the device pixels it covers for `ObjectFit::Contain`.
+pub fn sharp_contain(image: Arc<Image>, points: f32) -> ImageSource {
+    sharp_source(image, points, ScaleFit::Contain)
+}
+
 /// The picture in `bytes` no larger than `longest` along its longer side.
 fn shrink(bytes: &[u8], longest: u32) -> Result<Arc<RenderImage>, String> {
     let decoded = match jpeg_near(bytes, longest) {
