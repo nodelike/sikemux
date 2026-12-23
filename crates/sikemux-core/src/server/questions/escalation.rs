@@ -125,7 +125,8 @@ pub(super) fn unwoken(core: &Core, agent_id: &str) -> Option<String> {
         || chat.feed.has_queued()
         || now.waits_on_something()
         || now.workers_busy(agent_id)
-        || crate::server::turn_state::set_a_wake(core, agent_id);
+        || crate::server::turn_state::set_a_wake(core, agent_id)
+        || core.triggers().has_wake(agent_id);
     (!woken).then_some(to)
 }
 

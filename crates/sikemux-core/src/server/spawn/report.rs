@@ -35,7 +35,8 @@ pub(in crate::server) fn report_to_lead(core: &Arc<Core>, agent_id: &str, ending
     let wrote_nothing = matches!((&ending, &chat_answer), (Ending::Finished, Some(None)));
     let comes_back = super::super::questions::sent_back_unwoken(core, agent_id)
         || core.agent_now(agent_id).in_background();
-    let unwoken = super::super::questions::waits_unwoken(core, agent_id);
+    let unwoken = matches!(ending, Ending::Finished)
+        && super::super::questions::waits_unwoken(core, agent_id);
     core.harness().mailbox.report_begins(agent_id);
     let (core, worker) = (core.clone(), agent_id.to_owned());
     tokio::spawn(async move {
@@ -212,7 +213,7 @@ fn calm_line(
     Some(line)
 }
 
-fn quiet(
+pub(crate) fn quiet(
     core: &Core,
     worker: &str,
     ending: &Ending,
@@ -241,6 +242,11 @@ fn quiet(
                 || sounds_auth_required(said) =>
         {
             false
+        }
+        Some(TerminalAnswer::Said(said))
+            if super::super::questions::waits_in(said) && core.triggers().has_wake(worker) =>
+        {
+            true
         }
         _ => comes_back || super::super::turn_state::set_a_wake(core, worker),
     }

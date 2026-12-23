@@ -60,7 +60,7 @@ mod tests;
 pub(crate) use answers::{answer, answer_all, answer_from_client, lead_answered, views};
 pub(crate) use escalation::{
     asks_in, offer_in, open_calls, prune_agents, reply_read, sent_back_unwoken, settle, turn_ended,
-    waits_unwoken,
+    waits_in, waits_unwoken,
 };
 pub(crate) use relay::{
     answer_relayed, answer_turned_away, closed_elsewhere, relay_arrived, relayed_here,
@@ -68,8 +68,6 @@ pub(crate) use relay::{
 pub(crate) use store::Questions;
 
 use answers::*;
-#[cfg(test)]
-use escalation::waits_in;
 use pictures::*;
 use relay::*;
 use reply::*;
