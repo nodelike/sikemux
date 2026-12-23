@@ -33,6 +33,7 @@ sentry-core = { version = "0.49", default-features = false }
 sha2 = "0.11"
 zstd = { version = "0.14.3", default-features = false }
 sikemux-pty = { path = "../sikemux-pty" }
+sikemux-sandbox = { path = "../sikemux-sandbox" }
 sikemux-plugin-api = { path = "../sikemux-plugin-api" }
 sikemux-grid = { path = "../sikemux-grid" }
 sikemux-wire = { path = "../sikemux-wire" }

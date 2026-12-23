@@ -1,0 +1,432 @@
+//! Cross-platform OS process containment for Sikemux agent and task subprocesses.
+//!
+//! Provides a unified [`SandboxBackend`] trait and policy model across macOS Seatbelt (`sandbox-exec`),
+//! Linux Bubblewrap / Landlock / seccomp probing, and Windows Job Object / restricted-token
+//! scaffolding, with zero additional third-party dependencies.
+
+pub mod linux;
+pub mod macos;
+pub mod windows;
+
+#[cfg(test)]
+mod tests;
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// Filesystem containment level for a child process.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxMode {
+    /// No OS sandbox wrapper is applied; commands execute directly with zero overhead.
+    #[default]
+    Off,
+    /// Workspace and system libraries are readable; filesystem writes are denied except `/dev/null` and `/dev/tty`.
+    ReadOnly,
+    /// Writes are restricted to the allowed workspace, temporary directories, and explicit writable roots.
+    WorkspaceWrite,
+}
+
+/// Network containment level for a child process.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "mode")]
+pub enum NetworkPolicy {
+    /// Outbound and inbound networking are not restricted by the OS sandbox.
+    #[default]
+    Unrestricted,
+    /// Direct internet and DNS access are denied; outbound TCP is permitted only to listed localhost ports.
+    LoopbackProxyOnly { allowed_ports: Vec<u16> },
+    /// All network access is denied (offline mode).
+    DenyAll,
+}
+
+/// Complete containment policy for one child process launch.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SandboxPolicy {
+    pub mode: SandboxMode,
+    pub network: NetworkPolicy,
+    pub workspace_root: PathBuf,
+    pub extra_writable_roots: Vec<PathBuf>,
+    pub extra_readable_roots: Vec<PathBuf>,
+    pub deny_read_paths: Vec<PathBuf>,
+    pub deny_write_paths: Vec<PathBuf>,
+    pub deny_unix_sockets: Vec<PathBuf>,
+    pub deny_mach_services: Vec<String>,
+    /// When true, refusing to run unsandboxed if the host OS lacks a usable containment backend.
+    pub require_enforced: bool,
+}
+
+impl SandboxPolicy {
+    /// Pass-through policy with OS sandboxing disabled.
+    pub fn off(workspace_root: impl Into<PathBuf>) -> Self {
+        Self {
+            mode: SandboxMode::Off,
+            network: NetworkPolicy::Unrestricted,
+            workspace_root: workspace_root.into(),
+            extra_writable_roots: Vec::new(),
+            extra_readable_roots: Vec::new(),
+            deny_read_paths: Vec::new(),
+            deny_write_paths: Vec::new(),
+            deny_unix_sockets: Vec::new(),
+            deny_mach_services: Vec::new(),
+            require_enforced: false,
+        }
+    }
+
+    /// Standard workspace-write policy with default secret read denies and persistence write denies.
+    pub fn workspace_write(workspace_root: impl Into<PathBuf>) -> Self {
+        let workspace_root = workspace_root.into();
+        let home = detected_home_dir();
+        Self::with_defaults(
+            SandboxMode::WorkspaceWrite,
+            workspace_root,
+            home.as_deref(),
+            None,
+        )
+    }
+
+    /// Read-only workspace policy with default secret read denies and persistence write denies.
+    pub fn read_only(workspace_root: impl Into<PathBuf>) -> Self {
+        let workspace_root = workspace_root.into();
+        let home = detected_home_dir();
+        Self::with_defaults(SandboxMode::ReadOnly, workspace_root, home.as_deref(), None)
+    }
+
+    /// Builds a containment policy with explicit `home_dir` and optional Sikemux account dir.
+    pub fn with_defaults(
+        mode: SandboxMode,
+        workspace_root: PathBuf,
+        home_dir: Option<&Path>,
+        sikemux_account_dir: Option<&Path>,
+    ) -> Self {
+        Self {
+            mode,
+            network: NetworkPolicy::Unrestricted,
+            deny_read_paths: default_deny_read_paths(home_dir, sikemux_account_dir),
+            deny_write_paths: default_deny_write_paths(
+                &workspace_root,
+                home_dir,
+                sikemux_account_dir,
+            ),
+            deny_unix_sockets: default_deny_unix_sockets(home_dir),
+            deny_mach_services: default_deny_mach_services(),
+            workspace_root,
+            extra_writable_roots: Vec::new(),
+            extra_readable_roots: Vec::new(),
+            require_enforced: false,
+        }
+    }
+
+    pub fn with_network(mut self, network: NetworkPolicy) -> Self {
+        self.network = network;
+        self
+    }
+
+    pub fn with_require_enforced(mut self, require_enforced: bool) -> Self {
+        self.require_enforced = require_enforced;
+        self
+    }
+
+    pub fn with_extra_writable_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.extra_writable_roots.push(root.into());
+        self
+    }
+
+    pub fn with_extra_readable_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.extra_readable_roots.push(root.into());
+        self
+    }
+
+    pub fn with_sikemux_account_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        let dir = dir.into();
+        if !self.deny_read_paths.contains(&dir) {
+            self.deny_read_paths.push(dir.clone());
+        }
+        if !self.deny_write_paths.contains(&dir) {
+            self.deny_write_paths.push(dir);
+        }
+        self
+    }
+
+    /// True when neither filesystem nor network containment is requested.
+    pub fn is_unrestricted(&self) -> bool {
+        self.mode == SandboxMode::Off && matches!(self.network, NetworkPolicy::Unrestricted)
+    }
+}
+
+/// Identifies which OS backend enforces a [`SandboxedCommand`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxBackendKind {
+    None,
+    MacOsSeatbelt,
+    LinuxBubblewrap,
+    LinuxLandlock,
+    WindowsRestricted,
+}
+
+/// Host sandbox capability probe result.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SandboxCapability {
+    pub backend: SandboxBackendKind,
+    pub available: bool,
+    pub filesystem_enforced: bool,
+    pub network_enforced: bool,
+    pub landlock_abi: Option<u32>,
+    pub seccomp_supported: bool,
+    pub detail: String,
+}
+
+/// Platform-neutral command specification to wrap with a [`SandboxBackend`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommandSpec {
+    pub program: OsString,
+    pub args: Vec<OsString>,
+    pub cwd: Option<PathBuf>,
+    pub env: Vec<(OsString, OsString)>,
+    pub env_remove: Vec<OsString>,
+}
+
+impl CommandSpec {
+    pub fn new(program: impl Into<OsString>) -> Self {
+        Self {
+            program: program.into(),
+            args: Vec::new(),
+            cwd: None,
+            env: Vec::new(),
+            env_remove: Vec::new(),
+        }
+    }
+
+    pub fn args<I, S>(mut self, args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<OsString>,
+    {
+        self.args.extend(args.into_iter().map(Into::into));
+        self
+    }
+
+    pub fn cwd(mut self, cwd: impl Into<PathBuf>) -> Self {
+        self.cwd = Some(cwd.into());
+        self
+    }
+}
+
+/// Wrapped command produced by a [`SandboxBackend`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SandboxedCommand {
+    pub program: OsString,
+    pub args: Vec<OsString>,
+    pub cwd: Option<PathBuf>,
+    pub env: Vec<(OsString, OsString)>,
+    pub env_remove: Vec<OsString>,
+    pub backend: SandboxBackendKind,
+    pub enforced: bool,
+    pub profile_summary: Option<String>,
+}
+
+impl SandboxedCommand {
+    /// Pass-through wrapper used when containment is disabled or gracefully degraded.
+    pub fn passthrough(cmd: CommandSpec) -> Self {
+        Self {
+            program: cmd.program,
+            args: cmd.args,
+            cwd: cmd.cwd,
+            env: cmd.env,
+            env_remove: cmd.env_remove,
+            backend: SandboxBackendKind::None,
+            enforced: false,
+            profile_summary: None,
+        }
+    }
+}
+
+/// Errors produced when building or enforcing an OS sandbox wrapper.
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
+pub enum SandboxError {
+    #[error("OS sandbox unavailable: {0}")]
+    Unavailable(String),
+    #[error("invalid sandbox policy: {0}")]
+    InvalidPolicy(String),
+    #[error("failed to generate sandbox profile: {0}")]
+    ProfileGeneration(String),
+}
+
+/// Extensible backend abstraction so OS sandboxes and future microVM backends share one contract.
+pub trait SandboxBackend: Send + Sync {
+    fn kind(&self) -> SandboxBackendKind;
+    fn probe(&self) -> SandboxCapability;
+    fn wrap(
+        &self,
+        policy: &SandboxPolicy,
+        cmd: CommandSpec,
+    ) -> Result<SandboxedCommand, SandboxError>;
+}
+
+/// Probes the current host OS's available containment backend.
+pub fn probe_capability() -> SandboxCapability {
+    #[cfg(target_os = "macos")]
+    {
+        macos::MacOsSeatbeltBackend.probe()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::LinuxSandboxBackend.probe()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::WindowsSandboxBackend.probe()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        SandboxCapability {
+            backend: SandboxBackendKind::None,
+            available: false,
+            filesystem_enforced: false,
+            network_enforced: false,
+            landlock_abi: None,
+            seccomp_supported: false,
+            detail: "unsupported operating system for OS sandboxing".into(),
+        }
+    }
+}
+
+/// Wraps `cmd` using the active host's OS containment backend, or returns it unchanged when
+/// `policy.is_unrestricted()` is true.
+pub fn wrap_command(
+    policy: &SandboxPolicy,
+    cmd: CommandSpec,
+) -> Result<SandboxedCommand, SandboxError> {
+    if policy.is_unrestricted() {
+        return Ok(SandboxedCommand::passthrough(cmd));
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        macos::MacOsSeatbeltBackend.wrap(policy, cmd)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::LinuxSandboxBackend.wrap(policy, cmd)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::WindowsSandboxBackend.wrap(policy, cmd)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        if policy.require_enforced {
+            return Err(SandboxError::Unavailable(
+                "strict containment requested on unsupported OS".into(),
+            ));
+        }
+        Ok(SandboxedCommand::passthrough(cmd))
+    }
+}
+
+/// Secret & credential paths denied to sandboxed child processes across any org workflow.
+pub fn default_deny_read_paths(
+    home_dir: Option<&Path>,
+    sikemux_account_dir: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(home) = home_dir {
+        for rel in [
+            ".ssh",
+            ".aws",
+            ".gnupg",
+            ".kube",
+            ".netrc",
+            ".npmrc",
+            ".pypirc",
+            ".config/gcloud",
+            ".config/gh",
+            ".azure",
+            ".docker/config.json",
+            "Library/Keychains",
+            ".local/share/keyrings",
+            ".password-store",
+        ] {
+            paths.push(home.join(rel));
+        }
+    }
+    if let Some(account_dir) = sikemux_account_dir {
+        paths.push(account_dir.to_path_buf());
+    }
+    paths
+}
+
+/// Persistence & configuration-poisoning paths denied for writes even inside allowed roots.
+pub fn default_deny_write_paths(
+    workspace_root: &Path,
+    home_dir: Option<&Path>,
+    sikemux_account_dir: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut paths = vec![
+        workspace_root.join(".git/hooks"),
+        workspace_root.join(".git/config"),
+    ];
+    if let Some(home) = home_dir {
+        for rel in [
+            ".ssh",
+            ".zshrc",
+            ".zprofile",
+            ".zshenv",
+            ".bashrc",
+            ".bash_profile",
+            ".profile",
+            ".gitconfig",
+            "Library/LaunchAgents",
+            ".config/systemd",
+            ".config/sikemux",
+            ".sikemux",
+        ] {
+            paths.push(home.join(rel));
+        }
+    }
+    if let Some(account_dir) = sikemux_account_dir {
+        paths.push(account_dir.to_path_buf());
+    }
+    paths
+}
+
+/// Container runtime Unix sockets blocked to prevent trivial host-root escapes.
+pub fn default_deny_unix_sockets(home_dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut sockets = vec![
+        PathBuf::from("/var/run/docker.sock"),
+        PathBuf::from("/private/var/run/docker.sock"),
+        PathBuf::from("/run/docker.sock"),
+        PathBuf::from("/run/podman/podman.sock"),
+    ];
+    if let Some(home) = home_dir {
+        for rel in [
+            ".docker/run/docker.sock",
+            ".orbstack/run/docker.sock",
+            ".colima/default/docker.sock",
+            ".rd/docker.sock",
+        ] {
+            sockets.push(home.join(rel));
+        }
+    }
+    sockets
+}
+
+/// macOS Mach service prefixes blocked to prevent container-daemon escape via XPC/Mach IPC.
+pub fn default_deny_mach_services() -> Vec<String> {
+    vec![
+        "com.docker.".to_owned(),
+        "dev.orbstack.".to_owned(),
+        "io.rancherdesktop.".to_owned(),
+    ]
+}
+
+fn detected_home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}

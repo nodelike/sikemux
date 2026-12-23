@@ -251,6 +251,11 @@ impl ModelProxy {
         Ok(serving)
     }
 
+    /// The bound loopback port, if the proxy has been started.
+    pub fn port(&self) -> Option<u16> {
+        self.serving.locked().map(|serving| serving.port)
+    }
+
     /// The listening socket, which a core that replaces this one keeps serving, so a running
     /// agent's address stays good. `None` before any agent has used the proxy.
     #[cfg(unix)]

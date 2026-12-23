@@ -116,6 +116,7 @@ pub(super) fn workspace_above() -> WorkspaceAbove {
             core.line().agent_closed(core, agent_id);
             swarm_safety::forget_agent(core, agent_id);
             auto_classifier::reset_turn_breaker(core, agent_id);
+            core.egress_proxy().revoke_agent(agent_id);
             launching::clear_temp(core, agent_id);
         },
         worktrees_closed: worktree::build_output::closed,
