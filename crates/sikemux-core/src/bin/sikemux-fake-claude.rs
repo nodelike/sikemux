@@ -500,7 +500,7 @@ impl Claude {
                 } else {
                     "count"
                 };
-                self.send(json!({ "type": "system", "subtype": "init", "capabilities": APP_CAPABILITIES }));
+                self.send(json!({ "type": "system", "subtype": "init", "model": model(), "capabilities": APP_CAPABILITIES }));
                 for at in 1..=count {
                     let id = format!("{message_id}-{at}");
                     self.say(&format!("{id}-said"), &format!("Call {at} of {count}."));

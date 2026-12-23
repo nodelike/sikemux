@@ -366,6 +366,14 @@ fn effective_autocompact_model(
         })
 }
 
+/// The full id behind a short name such as `opus`, which is what the person's settings and the
+/// learned windows go by. A name not run on the account yet stays as it is.
+fn full_model(picked: &str, account: Option<&std::path::Path>) -> String {
+    account
+        .and_then(|account| claude_windows::named(account, picked))
+        .unwrap_or_else(|| picked.to_owned())
+}
+
 impl Claude {
     async fn spawn(
         launch: &ChatLaunch,
@@ -401,7 +409,14 @@ impl Claude {
         let rotates = sink.rotates();
         shared.locked().tool_hook = rotates;
         let account = account_root(AgentKind::Claude, None, &launch.env);
-        let autocompact_model = effective_autocompact_model(model, account.as_deref());
+        let picked = effective_autocompact_model(model, account.as_deref())
+            .unwrap_or_else(|| config::DEFAULT.to_owned());
+        let routed = launch.model_provider.is_some();
+        let autocompact_model = Some(match routed {
+            true => picked.clone(),
+            false => full_model(&picked, account.as_deref()),
+        });
+        shared.locked().picked = (!routed).then_some(picked);
         let learned_size = autocompact_model.as_deref().and_then(|model| {
             if claude_model::names_long_window(model) {
                 Some(claude_model::LONG_WINDOW)
@@ -808,6 +823,7 @@ impl Backend for Claude {
                 .control
                 .request(json!({ "subtype": "set_model", "model": model }))
                 .await?;
+            claude.shared.locked().picked = Some(model);
         }
         if apply_effort {
             let level = if claude.kept.effort == config::DEFAULT {
@@ -949,7 +965,12 @@ impl Backend for Claude {
                     .request(json!({ "subtype": "set_model", "model": value }))
                     .await?;
                 self.kept.model = value.to_owned();
-                self.shared.locked().long_picked = claude_model::names_long_window(value);
+                {
+                    let mut shared = self.shared.locked();
+                    shared.long_picked = claude_model::names_long_window(value);
+                    shared.picked =
+                        (self.launch.model_provider.is_none()).then(|| value.to_owned());
+                }
                 let levels = config::effort_levels(&self.kept.models, value);
                 if self.kept.effort != config::DEFAULT && !levels.contains(&self.kept.effort) {
                     self.kept.effort = config::DEFAULT.to_owned();
