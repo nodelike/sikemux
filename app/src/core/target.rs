@@ -355,4 +355,27 @@ impl Target {
     {
         self.request_typed::<call::DeliverableShares>(params)
     }
+
+    pub fn thought_dump(
+        &self,
+        params: sikemux_view::intake::ThoughtDumpRequest,
+    ) -> impl Future<Output = Result<sikemux_view::intake::ThoughtReceiptView, String>> + use<>
+    {
+        self.request_typed::<call::ThoughtDump>(params)
+    }
+
+    pub fn thought_receipt_action(
+        &self,
+        params: sikemux_view::intake::ThoughtReceiptActionRequest,
+    ) -> impl Future<Output = Result<sikemux_view::intake::ThoughtReceiptView, String>> + use<>
+    {
+        self.request_typed::<call::ThoughtReceiptAction>(params)
+    }
+
+    pub fn thought_list(
+        &self,
+        params: sikemux_view::intake::ThoughtListRequest,
+    ) -> impl Future<Output = Result<sikemux_view::intake::ThoughtListView, String>> + use<> {
+        self.request_typed::<call::ThoughtList>(params)
+    }
 }
