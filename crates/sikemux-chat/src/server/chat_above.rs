@@ -36,9 +36,28 @@ type AccountWithRoom = fn(&Core, &str, &ChatLaunch, bool, &dyn Fn(&str) -> bool)
 /// The agent, the person's words and files, and the ask they reply on, to the ask they are.
 pub type PersonAsked = fn(&Core, &str, &str, &[String], Option<u64>) -> Option<u64>;
 
+/// How an untracked chat (such as a remote worker in a managed host mirror) restarts in place
+/// on a new model or harness without creating a workspace record.
+pub struct RestartChat {
+    pub agent_id: String,
+    pub cwd: std::path::PathBuf,
+    pub provider: String,
+    pub profile_id: Option<String>,
+    pub launcher: Option<String>,
+    pub model: Option<String>,
+    pub model_provider: Option<String>,
+    pub effort: Option<String>,
+    pub resume_id: Option<String>,
+    pub permission_mode: crate::launch::PermissionMode,
+    pub started_by: Option<String>,
+    pub waits_for_person: bool,
+}
+
 pub struct ChatAbove {
     /// Starts the agent's chat again on what it saved, waiting for the person or not.
     pub start_saved: for<'a> fn(&'a Arc<Core>, &'a str, bool) -> Doing<'a, CoreResult<()>>,
+    /// Restarts an untracked chat in place on its worktree without persisting a workspace record.
+    pub restart_untracked: for<'a> fn(&'a Arc<Core>, RestartChat) -> Doing<'a, CoreResult<()>>,
     /// Starts the agent's chat when it is not running, as `start_saved` does underneath.
     pub ensure_running: for<'a> fn(&'a Arc<Core>, &'a str, bool) -> Doing<'a, CoreResult<()>>,
     /// Wakes the agent's chat and waits until it is ready for a prompt.

@@ -144,6 +144,7 @@ pub(super) fn workspace_above() -> WorkspaceAbove {
             finished::moved(core);
         },
         chat_agents: |core| core.chats().ids(),
+        open_chat_agents: |core| core.chats().open_ids(),
         permit: |core, peer, needs| core.permit(peer, needs),
         chat_place,
         preference_changed,
@@ -333,6 +334,7 @@ pub(super) fn chat_above() -> ChatAbove {
         start_saved: |core, agent_id, waits| {
             Box::pin(launching::start_saved(core, agent_id, waits))
         },
+        restart_untracked: |core, plan| Box::pin(launching::restart_untracked(core, plan)),
         ensure_running: |core, agent_id, waits| {
             Box::pin(lifecycle::ensure_running(core, agent_id, waits))
         },
