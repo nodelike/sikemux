@@ -959,6 +959,7 @@ calls! { core, client, method, params;
     "voiceDictationAudio" = VoiceDictationAudio: Full => super::voice::dictation_audio(&core, params)?,
     "voiceDictationStop" = VoiceDictationStop: Full => super::voice::dictation_stop(&core, params).await?,
     "voiceDuetStart" = VoiceDuetStart: Full => super::voice::duet_start(&core, params)?,
+    "voiceDuetUpdate" = VoiceDuetUpdate: Full => super::voice::duet_update(&core, params)?,
     "voiceDuetStop" = VoiceDuetStop: Full => super::voice::duet_stop(&core, params)?,
     "voiceConfigGet" = VoiceConfigGet: Watch, any_program => super::voice::config_get(&core),
     "voiceConfigSet" = VoiceConfigSet: Owner => super::voice::config_set(&core, params)?,

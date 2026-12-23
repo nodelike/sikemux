@@ -19,13 +19,14 @@ use std::time::Duration;
 
 use sikemux_calls::voice::{
     VoiceConfigSetParams, VoiceDictationAudioParams, VoiceDictationStartParams,
-    VoiceDictationStopParams, VoiceDuetStartParams, VoiceDuetStopParams,
+    VoiceDictationStopParams, VoiceDuetStartParams, VoiceDuetStopParams, VoiceDuetUpdateParams,
 };
 use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;
 use sikemux_view::voice::{
-    VoiceAudioEncoding, VoiceConfigView, VoiceDictationChunkResult, VoiceDictationResult,
-    VoiceDictationSession, VoiceDuetSession, VoiceDuetStopResult, VoiceDuetTool,
+    VoiceAudioEncoding, VoiceCallPhase, VoiceCallSnapshot, VoiceConfigView,
+    VoiceDictationChunkResult, VoiceDictationResult, VoiceDictationSession, VoiceDuetSession,
+    VoiceDuetStopResult, VoiceDuetTool,
 };
 
 use crate::server::kept::Kept;
@@ -50,6 +51,7 @@ pub(crate) struct Voice {
     http: OnceLock<reqwest::Client>,
     dictation: Mutex<HashMap<String, DictationSessionState>>,
     duet: Mutex<HashMap<String, DuetSessionState>>,
+    active_call: Mutex<Option<VoiceCallSnapshot>>,
 }
 
 impl Voice {
@@ -63,7 +65,12 @@ impl Voice {
             http: OnceLock::new(),
             dictation: Mutex::new(HashMap::new()),
             duet: Mutex::new(HashMap::new()),
+            active_call: Mutex::new(None),
         }
+    }
+
+    pub(crate) fn active_call(&self) -> Option<VoiceCallSnapshot> {
+        self.active_call.locked().clone()
     }
 
     pub fn set_managed_edge(&self, edge: Arc<dyn ManagedVoiceEdge>) {
@@ -300,10 +307,25 @@ pub(crate) fn duet_start(
     let provider =
         VoiceProviderRegistry::resolve_duet(cfg.duet_provider, params.provider, &secrets);
     let glossary = SessionGlossary::extract(core, params.project.as_deref(), None, &[]);
-    let chief_agent_id = glossary
-        .project_folder
+    let chief_agent_id = params.agent_id.clone().or_else(|| {
+        glossary
+            .project_folder
+            .as_deref()
+            .and_then(|folder| chief::chief_at(core, folder))
+    });
+    let agent_name = params
+        .agent_name
         .as_deref()
-        .and_then(|folder| chief::chief_at(core, folder));
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(|name| {
+            if name.starts_with('@') {
+                name.to_owned()
+            } else {
+                format!("@{name}")
+            }
+        })
+        .unwrap_or_else(|| "@Chief".to_owned());
 
     let default_rate = bridge::duet_endpoint_spec(provider, secrets.managed_edge_url.as_deref())
         .map_or(DEFAULT_SAMPLE_RATE_HZ, |spec| spec.input_sample_rate_hz);
@@ -340,6 +362,19 @@ pub(crate) fn duet_start(
         started_at,
     };
 
+    let snapshot = VoiceCallSnapshot {
+        session_id: session_id.clone(),
+        agent_id: chief_agent_id.clone(),
+        agent_name,
+        phase: VoiceCallPhase::Listening,
+        muted: false,
+        started_at,
+        status_text: None,
+        caption_prev: None,
+        caption_now: None,
+        speaker_now: None,
+    };
+
     let state = DuetSessionState {
         session_id: session_id.clone(),
         provider,
@@ -358,18 +393,90 @@ pub(crate) fn duet_start(
     };
 
     core.voice().duet.locked().insert(session_id, state);
+    *core.voice().active_call.locked() = Some(snapshot);
+    core.device_view().mark_due();
     Ok(view)
+}
+
+pub(crate) fn duet_update(
+    core: &Core,
+    params: VoiceDuetUpdateParams,
+) -> CoreResult<Option<VoiceCallSnapshot>> {
+    let updated = {
+        let mut active = core.voice().active_call.locked();
+        let Some(call) = active.as_mut() else {
+            return Ok(None);
+        };
+        if !params.session_id.is_empty() && call.session_id != params.session_id {
+            return Ok(Some(call.clone()));
+        }
+        if let Some(muted) = params.muted {
+            call.muted = muted;
+            if muted {
+                call.phase = VoiceCallPhase::Muted;
+            } else if call.phase == VoiceCallPhase::Muted {
+                call.phase = VoiceCallPhase::Listening;
+            }
+        }
+        if let Some(phase) = params.phase {
+            call.phase = if call.muted && phase == VoiceCallPhase::Listening {
+                VoiceCallPhase::Muted
+            } else {
+                phase
+            };
+        }
+        if let Some(status) = params.status_text {
+            call.status_text = (!status.trim().is_empty()).then_some(status);
+        }
+        if let Some(prev) = params.caption_prev {
+            call.caption_prev = (!prev.trim().is_empty()).then_some(prev);
+        }
+        if let Some(now) = params.caption_now {
+            call.caption_now = (!now.trim().is_empty()).then_some(now);
+        }
+        if let Some(speaker) = params.speaker_now {
+            call.speaker_now = (!speaker.trim().is_empty()).then_some(speaker);
+        }
+        Some(call.clone())
+    };
+    core.device_view().mark_due();
+    Ok(updated)
 }
 
 pub(crate) fn duet_stop(
     core: &Core,
     params: VoiceDuetStopParams,
 ) -> CoreResult<VoiceDuetStopResult> {
-    let removed = core.voice().duet.locked().remove(&params.session_id);
+    let removed = {
+        let mut duet = core.voice().duet.locked();
+        if params.session_id.is_empty() {
+            duet.keys()
+                .next()
+                .cloned()
+                .and_then(|key| duet.remove(&key))
+        } else {
+            duet.remove(&params.session_id)
+        }
+    };
+    let cleared = {
+        let mut active = core.voice().active_call.locked();
+        let matches = active.as_ref().is_some_and(|call| {
+            params.session_id.is_empty() || call.session_id == params.session_id
+        });
+        if matches {
+            *active = None;
+            true
+        } else {
+            false
+        }
+    };
+    if removed.is_some() || cleared {
+        core.device_view().mark_due();
+    }
     let Some(session) = removed else {
         return Ok(VoiceDuetStopResult {
             session_id: params.session_id,
-            stopped: false,
+            stopped: cleared,
             turns_completed: 0,
             compactions: 0,
             duration_ms: 0,

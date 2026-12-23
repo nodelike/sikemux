@@ -41,6 +41,8 @@ pub struct DeviceView {
     pub swarm_safety: Option<crate::swarm_safety::SwarmSafetySummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shed: Option<ShedMeta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_call: Option<crate::voice::VoiceCallSnapshot>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

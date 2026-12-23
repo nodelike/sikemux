@@ -325,7 +325,7 @@ let full = DeviceView(
     workspace: standing(decoded.workspace, agents: agents, calls: (decoded.calls ?? []) + demoCalls),
     attentions: decoded.attentions,
     inbox: Inbox(items: decoded.inbox.items, working: decoded.inbox.working, remoteAgents: decoded.inbox.remoteAgents, agents: agents, rollup: decoded.inbox.rollup, teamNeedsYou: decoded.inbox.teamNeedsYou),
-    calls: (decoded.calls ?? []) + demoCalls, now: decoded.now, faceStyle: decoded.faceStyle, load: nil
+    calls: (decoded.calls ?? []) + demoCalls, now: decoded.now, faceStyle: decoded.faceStyle, load: nil, voiceCall: nil
 )
 
 let overloaded = HostLoad(overloaded: true, loadAverage: 180, cores: 10, builds: [
@@ -333,8 +333,13 @@ let overloaded = HostLoad(overloaded: true, loadAverage: 180, cores: 10, builds:
     AgentBuild(agentId: "a5", command: "cargo build"),
 ])
 
-func view(keeping ids: Set<String>?, load: HostLoad? = nil) -> DeviceView {
-    guard let ids else { return full }
+func view(keeping ids: Set<String>?, load: HostLoad? = nil, voiceCall: VoiceCallSnapshot? = nil) -> DeviceView {
+    guard let ids else {
+        return DeviceView(
+            workspace: full.workspace, attentions: full.attentions, inbox: full.inbox,
+            calls: full.calls, now: full.now, faceStyle: full.faceStyle, load: load ?? full.load, voiceCall: voiceCall
+        )
+    }
     let items = decoded.inbox.items.filter { $0.agentId.map(ids.contains) ?? ids.contains($0.id) }
     let agents = full.inbox.agents.filter { ids.contains($0.agentId) }
     let calls = ((full.calls ?? []) + chiefCalls).filter { ids.contains($0.asker.agentId) }
@@ -348,7 +353,7 @@ func view(keeping ids: Set<String>?, load: HostLoad? = nil) -> DeviceView {
             rollup: AgentRollup(subagents: agents.reduce(0) { $0 + $1.subagents }, tasks: agents.reduce(0) { $0 + $1.tasks }),
             teamNeedsYou: full.inbox.teamNeedsYou
         ),
-        calls: calls, now: full.now, faceStyle: full.faceStyle, load: load
+        calls: calls, now: full.now, faceStyle: full.faceStyle, load: load, voiceCall: voiceCall
     )
 }
 
@@ -361,7 +366,7 @@ let questions = [AgentQuestion(
 let notch = NotchGeometry(notchWidth: 221, height: 38, centerX: 0)
 let plain = NotchGeometry(notchWidth: 0, height: 24, centerX: 0)
 
-func render(_ name: String, agents: Set<String>? = nil, load: HostLoad? = nil, geometry: NotchGeometry = notch, height: CGFloat = 140,
+func render(_ name: String, agents: Set<String>? = nil, load: HostLoad? = nil, voiceCall: VoiceCallSnapshot? = nil, geometry: NotchGeometry = notch, height: CGFloat = 140,
             dev: Bool = false, devices: [PendingDevice] = [], palette: [String: String] = [:],
             card: (NotchStore) -> Void = { _ in },
             setup: (IslandModel) -> Void = { _ in })
@@ -369,7 +374,7 @@ func render(_ name: String, agents: Set<String>? = nil, load: HostLoad? = nil, g
     var options = Options()
     options.dev = dev
     let store = NotchStore(options: options)
-    store.apply(view(keeping: agents, load: load))
+    store.apply(view(keeping: agents, load: load, voiceCall: voiceCall))
     Theme.worn.wear(palette)
     store.apply(questions)
     store.apply(devices, now: Date().addingTimeInterval(-8))
@@ -550,3 +555,31 @@ render("T1-dark-theme", agents: ["a1", "a2", "a4", "a10"], height: 420, palette:
 render("T2-light-theme", agents: ["a1", "a2", "a4", "a10"], height: 420, palette: auraDay) { $0.mode = .open }
 render("X-plain-working", geometry: plain, height: 100)
 render("X-plain-open", geometry: plain, height: 440) { $0.mode = .open }
+
+let liveListening = VoiceCallSnapshot(
+    sessionId: "duet-demo-1",
+    agentId: "c1",
+    agentName: "Chief",
+    phase: .listening,
+    muted: false,
+    startedAt: now - 42_000,
+    statusText: nil,
+    captionPrev: "Hey, did @Suzi finish reviewing the notch fix?",
+    captionNow: "Go ahead, I am listening.",
+    speakerNow: "@Chief"
+)
+let liveThinking = VoiceCallSnapshot(
+    sessionId: "duet-demo-2",
+    agentId: "c1",
+    agentName: "Chief",
+    phase: .thinking,
+    muted: false,
+    startedAt: now - 95_000,
+    statusText: "@Chief checking PR #389",
+    captionPrev: nil,
+    captionNow: "Let me check if @Suzi approved PR #389 and ping @Reiner about the icons.",
+    speakerNow: "@Chief"
+)
+render("V2-voice-call-closed", agents: ["c1", "a2"], voiceCall: liveListening, height: 120)
+render("V3-voice-call-open", agents: ["c1", "a2"], voiceCall: liveListening, height: 320) { $0.mode = .open }
+render("V4-voice-call-thinking", agents: ["c1", "a2"], voiceCall: liveThinking, height: 320) { $0.mode = .open }

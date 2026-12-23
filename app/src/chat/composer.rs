@@ -149,9 +149,11 @@ pub struct Composer {
     notice: Option<Notice>,
     /// What takes a SnapShot of another app's window into the draft.
     snapshot: Option<Act>,
-    /// The mic, and what it has heard so far.
+    /// The mic, what it has heard so far, inline dictation panel, and live call button.
     dictation: Option<AnyView>,
     heard: Option<SharedString>,
+    inline_dictation: Option<crate::voice::dictation::InlineDictation>,
+    live_call: Option<(bool, Act)>,
     /// A control of the composer's owner at the end of the bar, before the mic and send, told
     /// whether it keeps its words.
     aside: Option<(AsideRoom, DrawAside)>,
@@ -212,6 +214,8 @@ impl Composer {
             snapshot: None,
             dictation: None,
             heard: None,
+            inline_dictation: None,
+            live_call: None,
             aside: None,
             leading: None,
             header: None,
@@ -342,6 +346,19 @@ impl Composer {
 
     pub fn dictation(mut self, mic: impl Into<AnyView>, heard: Option<SharedString>) -> Self {
         (self.dictation, self.heard) = (Some(mic.into()), heard);
+        self
+    }
+
+    pub fn inline_dictation(
+        mut self,
+        inline: Option<crate::voice::dictation::InlineDictation>,
+    ) -> Self {
+        self.inline_dictation = inline;
+        self
+    }
+
+    pub fn live_call(mut self, active: bool, toggle: Act) -> Self {
+        self.live_call = Some((active, toggle));
         self
     }
 
@@ -540,6 +557,31 @@ impl RenderOnce for Composer {
                 )
             }));
         }
+        let morph_live =
+            !stopping && !drafted && self.send_label.is_none() && self.live_call.is_some();
+        let (aux_live, primary_live) = match (self.live_call, morph_live) {
+            (Some((active, act)), true) => (
+                None,
+                Some(crate::voice::call::live_call_button(
+                    "composer-live-call",
+                    true,
+                    active,
+                    act,
+                    cx,
+                )),
+            ),
+            (Some((active, act)), false) => (
+                Some(crate::voice::call::live_call_button(
+                    "composer-live-call-aux",
+                    false,
+                    active,
+                    act,
+                    cx,
+                )),
+                None,
+            ),
+            (None, _) => (None, None),
+        };
         let bar = bar
             .children(self.usage.map(|usage| {
                 context_meter(usage, self.compactions, self.expired, &self.provider, cx)
@@ -549,8 +591,10 @@ impl RenderOnce for Composer {
             .children(self.aside.map(|(_, aside)| aside(labelled)))
             .children(self.snapshot.map(|take| snapshot_button(take, cx)))
             .children(self.dictation)
-            .child(match self.send_label {
-                Some(label) => {
+            .children(aux_live)
+            .child(match (primary_live, self.send_label) {
+                (Some(live_btn), _) => live_btn,
+                (None, Some(label)) => {
                     let on_send = self.on_send;
                     ui::Button::new("composer-labelled-send", label, ui::Variant::Primary)
                         .icon(Icon::Send)
@@ -558,7 +602,7 @@ impl RenderOnce for Composer {
                         .on_click(move |_, window, cx| on_send(window, cx))
                         .into_any_element()
                 }
-                None => send(
+                (None, None) => send(
                     stopping,
                     drafted,
                     self.running.then_some(self.steers),
@@ -596,6 +640,10 @@ impl RenderOnce for Composer {
                     .map(|notice| notice_line_row(notice, full_width, cx)),
             )
             .child({
+                let inline_panel = self
+                    .inline_dictation
+                    .map(|info| crate::voice::dictation::panel(info, cx));
+                let dictating_inline = inline_panel.is_some();
                 let card = div()
                     .relative()
                     .w_full()
@@ -611,7 +659,12 @@ impl RenderOnce for Composer {
                         .flex()
                         .flex_col()
                         .border(crate::theme::border())
-                        .border_color(if yolo_on {
+                        .border_color(if dictating_inline {
+                            Hsla {
+                                a: 0.48,
+                                ..t.accent
+                            }
+                        } else if yolo_on {
                             Hsla {
                                 a: YOLO_EDGE,
                                 ..t.accent
@@ -624,6 +677,7 @@ impl RenderOnce for Composer {
                         .when(!self.slim, |box_| box_.backdrop_blur(px(COMPOSER_BLUR)))
                         .children(self.header)
                         .children(tiles)
+                        .children(inline_panel)
                         .child(
                             div()
                                 .relative()
@@ -651,7 +705,7 @@ impl RenderOnce for Composer {
                                         }),
                                 ),
                         )
-                        .children(self.heard.map(|heard| {
+                        .children(self.heard.filter(|_| !dictating_inline).map(|heard| {
                             div()
                                 .px(SPACE_2H)
                                 .pb(SPACE_1)

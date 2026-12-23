@@ -1,4 +1,4 @@
-//! The language the app speaks and dictation; the folders the person keeps projects in, and how
+//! The language the app speaks, the folders the person keeps projects in, and how
 //! deep each is searched; and when Sikemux tells the person something.
 
 use std::path::PathBuf;
@@ -47,7 +47,7 @@ pub(in crate::settings) const NOTIFICATIONS: &[Entry] = &[
 
 /// What a search finds on this page.
 pub(in crate::settings) const ENTRIES: &[Entry] = &[
-    section(General, "Basics", "language dictation"),
+    section(General, "Basics", "language"),
     row(
         General,
         "Basics",
@@ -363,10 +363,7 @@ pub fn render(
     let Some(fields) = &pages.general else {
         return Vec::new();
     };
-    let mac = cfg!(target_os = "macos");
-    let basics = div()
-        .child(rows::row(t!("Language"), None, fields.language.view(), cx))
-        .children(mac.then(|| super::agents::dictation(bench, this, cx)));
+    let basics = div().child(rows::row(t!("Language"), None, fields.language.view(), cx));
     let roots = &bench.preferences().project_roots;
     let folders: AnyElement = match roots.is_empty() {
         true => no_folders(this, cx),

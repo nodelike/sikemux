@@ -100,6 +100,7 @@ impl Workbench {
                 if self.agent_setup.found.is_none() && self.agent_setup.load_error.is_some() {
                     crate::agents::setup::read(self, cx);
                 }
+                self.read_voice_config(cx);
                 self.redraw_all(cx);
             }
             Update::View(place, view) => self.view_arrived(place, *view, cx),
@@ -384,6 +385,9 @@ impl Workbench {
         if prev.chief_targets != next.chief_targets {
             dirty |= PartSet::STAGE;
         }
+        if prev.voice_call != next.voice_call && here {
+            dirty |= PartSet::AGENTS | PartSet::STAGE;
+        }
         (dirty, agents_dirty)
     }
 
@@ -414,8 +418,10 @@ impl Workbench {
         });
         match &place {
             Place::This => {
+                let voice_call = view.voice_call.clone();
                 crate::ui::moving_face::set_on(view.face_style.motion, cx);
                 self.feeds.this.view = Some(view);
+                self.sync_voice_call_from_view(voice_call.as_ref(), cx);
                 if team_moved {
                     crate::settings::team_changed(self, cx);
                     crate::team_presence::moved(self, cx);

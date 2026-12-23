@@ -252,10 +252,27 @@ pub fn pane(
         .children(permissions)
         .children(notice)
         .children(dock)
+        .child(bench.minimized_call_bar.clone())
         .children(
             chat.composer
                 .as_ref()
                 .map(|composing| composing.view.clone().into_element().isolated()),
+        )
+        .when(
+            bench
+                .live_call
+                .read(cx)
+                .active()
+                .is_some_and(|call| !call.minimized),
+            |pane| {
+                pane.child(
+                    div()
+                        .absolute()
+                        .right(px(22.))
+                        .bottom(px(164.))
+                        .child(bench.live_call_overlay.clone()),
+                )
+            },
         )
         .child({
             let gone = chat.welcome_gone(cx);

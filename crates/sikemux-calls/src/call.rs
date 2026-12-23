@@ -439,6 +439,7 @@ crate::calls! {
     "voiceDictationAudio" VoiceDictationAudio (crate::voice::VoiceDictationAudioParams) -> sikemux_view::voice::VoiceDictationChunkResult;
     "voiceDictationStop" VoiceDictationStop (crate::voice::VoiceDictationStopParams) -> sikemux_view::voice::VoiceDictationResult;
     "voiceDuetStart" VoiceDuetStart (Option<crate::voice::VoiceDuetStartParams>) -> sikemux_view::voice::VoiceDuetSession;
+    "voiceDuetUpdate" VoiceDuetUpdate (crate::voice::VoiceDuetUpdateParams) -> Option<sikemux_view::voice::VoiceCallSnapshot>;
     "voiceDuetStop" VoiceDuetStop (crate::voice::VoiceDuetStopParams) -> sikemux_view::voice::VoiceDuetStopResult;
     "voiceConfigGet" VoiceConfigGet (crate::params::NoParams) -> sikemux_view::voice::VoiceConfigView;
     "voiceConfigSet" VoiceConfigSet (crate::voice::VoiceConfigSetParams) -> sikemux_view::voice::VoiceConfigView;

@@ -1517,6 +1517,7 @@ mod tests {
             attention: None,
             swarm_safety: None,
             shed: None,
+            voice_call: None,
         }
     }
 
