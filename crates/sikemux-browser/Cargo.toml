@@ -68,6 +68,10 @@ name = "browser_friction"
 harness = false
 
 [[test]]
+name = "artifact_quote"
+harness = false
+
+[[test]]
 name = "window_print"
 harness = false
 

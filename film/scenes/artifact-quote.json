@@ -1,0 +1,3 @@
+[
+ {"when": "what we charge", "steps": [{"tool": "mcp__sikemux-tools__page_show", "call": "page.show", "input": {"path": "notes/prices.html", "title": "What we charge"}, "ms": 400}, {"say": "It is up."}]}
+]

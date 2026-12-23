@@ -1,0 +1,15 @@
+diff --git a/notes/prices.html b/notes/prices.html
+new file mode 100644
+--- /dev/null
++++ b/notes/prices.html
+@@ -0,0 +1,10 @@
++<!doctype html><html><head><title>Autumn prices</title><style>
++body{margin:0;padding:24px 28px;background:#fff;color:#1d1d1f;font:15px/1.55 -apple-system,sans-serif}
++h1{font-size:18px;font-weight:600;margin:0 0 14px}
++table{width:100%;border-collapse:collapse;font-size:14px} td{padding:13px 0;border-top:1px solid #e3e3e6} td+td{text-align:right}
++p{margin:0 0 16px;color:#3a3a3f}
++</style></head><body>
++<h1>Autumn prices</h1>
++<p>Most prices go up by a euro or two. The walnut board comes down by six, to 56.00, so it sells through before the new boards come in.</p>
++<table><tr><td>Oat tote</td><td>412</td><td>24.00</td></tr><tr><td>Linen apron</td><td>288</td><td>38.00</td></tr><tr><td>Enamel mug</td><td>1,940</td><td>14.50</td></tr><tr><td>Walnut board</td><td>96</td><td>56.00</td></tr><tr><td>Brass hook</td><td>2,310</td><td>9.00</td></tr><tr><td>Wool throw</td><td>141</td><td>118.00</td></tr><tr><td>Stone planter</td><td>87</td><td>45.00</td></tr><tr><td>Cotton napkins</td><td>630</td><td>22.00</td></tr></table>
++</body></html>

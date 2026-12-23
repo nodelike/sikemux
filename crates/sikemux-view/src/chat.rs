@@ -1017,7 +1017,7 @@ impl SentContext {
     }
 
     pub fn with_text(mut self, text: &str) -> Self {
-        if self.uri.starts_with(REPLY_URI) {
+        if self.uri.starts_with(REPLY_URI) || self.uri.starts_with(QUOTE_URI) {
             let text = text.trim();
             self.quote = (!text.is_empty()).then(|| text.to_owned());
         }

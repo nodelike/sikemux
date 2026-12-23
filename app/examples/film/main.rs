@@ -65,6 +65,7 @@
 //!   click [P] / dclick [P] / rclick [P]    clicks, gliding to P first
 //!   press / release / drag P [S]           holds the button, lets it go, or drags to P
 //!   drop P FILE...              drops FILEs, as from Finder, at P
+//!   js "SCRIPT"                 runs SCRIPT in every web page showing, as a hand on it would
 //!   type "TEXT" [PER_SECOND]    types at a person's pace
 //!   key NAME                    presses a key such as enter or cmd-k
 //!   zoom P SCALE [S] / zoom BOX [S] / zoom out [S]    moves the camera

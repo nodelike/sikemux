@@ -52,6 +52,7 @@ pub use linux::choose_page_rendering;
 #[cfg(target_os = "linux")]
 pub use linux::page::give_keyboard_back;
 pub use manager::{ArtifactOpen, ArtifactOutcome, BrowserManager};
+pub use quote::QuoteLook;
 pub use strip::TabPage;
 pub use tab::{Opener, ParentView, ProfileStore, Tab, TabProfile, TabSpec};
 #[cfg(windows)]
@@ -81,6 +82,18 @@ pub static RECORDS_SCRIPT: &str = include_str!("records.js");
 pub(crate) static PAGE_FOCUS_SCRIPT: &str = include_str!("page_focus.js");
 /// Called with how much room a page leaves at its end for what the app draws over it.
 pub(crate) static PAGE_FOOT_SCRIPT: &str = include_str!("page_foot.js");
+
+/// What a shown artifact runs whenever the room under it changes: that room at its end, and the
+/// Add to chat pill in the app's `look`. One expression, since `Tab::eval` wraps what it runs in
+/// parentheses.
+pub fn artifact_page_script(covered: f64, look: &QuoteLook) -> String {
+    format!(
+        "{}({covered}),{}({covered},{})",
+        PAGE_FOOT_SCRIPT,
+        quote::PAGE_QUOTE_SCRIPT,
+        look.variables()
+    )
+}
 
 /// WebKit's own agent string names no browser at all, and sites answer that
 /// with an "unsupported browser" page, so tabs — and the fetch that goes after
