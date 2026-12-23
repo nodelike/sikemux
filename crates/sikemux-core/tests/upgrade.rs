@@ -153,13 +153,8 @@ impl CoreProcess {
         self.until_answering();
     }
 
-    /// Waits for `files` of the core's own files to hold `text`, since a crash loses what
-    /// it has not written down yet.
-    async fn until_written(&self, files: usize, text: &str) {
-        self.until_written_in("", files, text).await;
-    }
-
-    /// As [`Self::until_written`], counting only `place` in the data folder, a file or a folder.
+    /// Waits for `files` of the core's own files inside `place` (a file or folder in the data
+    /// folder) to hold `text`, since a crash loses what it has not written down yet.
     async fn until_written_in(&self, place: &str, files: usize, text: &str) {
         fn holding(path: &Path, text: &str) -> usize {
             // The folder also holds links to the core's binary, which takes seconds to read.
@@ -1217,8 +1212,10 @@ async fn a_core_that_crashes_mid_turn_carries_the_turn_on_when_it_starts_again()
     }
     drop(client);
     drop(events);
-    core.until_written(chats.len(), "holding").await;
-    core.until_written(chats.len(), "\"working\":true").await;
+    core.until_written_in("chat-history", chats.len(), "holding")
+        .await;
+    core.until_written_in("chats", chats.len(), "\"working\":true")
+        .await;
 
     core.crash_and_start_again();
 
@@ -1309,8 +1306,10 @@ async fn a_core_that_crashes_while_a_turn_waits_on_a_background_shell_wakes_the_
     .await;
     drop(client);
     drop(events);
-    core.until_written(1, "Poll the render").await;
-    core.until_written(1, "waiting on the render").await;
+    core.until_written_in("chat-history", 1, "Poll the render")
+        .await;
+    core.until_written_in("chat-history", 1, "waiting on the render")
+        .await;
     core.until_written_in("chats", 1, "\"resumeId\":\"").await;
 
     core.crash_and_start_again();
