@@ -139,11 +139,11 @@ extension Subprocess {
     logger?.log("\(processName) Launched with pid \(processIdentifier)")
 
     let exit = ExitBroadcast()
-    let readers = [stdOut.reader, stdErr.reader].compactMap { $0 }
+    let readers = ReaderBox(readers: [stdOut.reader, stdErr.reader].compactMap { $0 })
     Task {
       let statLoc = await HostSubprocess.exitStatLoc(of: processIdentifier, logger: logger)
       exit.markReaped()
-      for reader in readers {
+      for reader in readers.readers {
         _ = try? await bridgeFBFuture(reader.finishedReading(withTimeout: HostSubprocess.drainTimeout))
       }
       let status = TerminationStatus(statLoc: statLoc)
@@ -157,6 +157,16 @@ extension Subprocess {
     }
     return RunningSubprocess(processIdentifier: processIdentifier, exit: exit, logger: logger)
   }
+}
+
+/// Carries the active `FileReader` drains into the exit monitor task.
+///
+// SAFETY: after `startOnHost` spawns the child, neither caller touches the
+// readers again; the exit monitor task is their sole consumer and
+// `FileReader.finishedReading(withTimeout:)` dispatches onto `readQueue`.
+// patternlint-disable-next-line unchecked-sendable
+private struct ReaderBox: @unchecked Sendable {
+  let readers: [FileReader]
 }
 
 /// A one-shot, multi-awaiter termination status.
