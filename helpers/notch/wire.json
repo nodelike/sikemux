@@ -1,6 +1,7 @@
 {
   "fields": {
-    "DeviceView": "workspace attentions inbox calls now faceStyle load",
+    "DeviceView": "workspace attentions inbox calls now faceStyle load voiceCall",
+    "VoiceCallSnapshot": "sessionId agentId agentName phase muted startedAt statusText captionPrev captionNow speakerNow",
     "ProjectNow": "project rows release closed",
     "NowRow": "agent group lead since",
     "NowRelease": "branch tag taggedAt sinceTag ci releasing running",

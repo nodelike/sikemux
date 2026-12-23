@@ -33,7 +33,7 @@ struct IslandView: View {
 
     private var shows: Bool {
         guard !island.hidden else { return false }
-        return geometry.hasNotch || !store.rollups.isEmpty || island.mode != .closed
+        return geometry.hasNotch || !store.rollups.isEmpty || store.voiceCall != nil || island.mode != .closed
     }
 
     private var expanded: Bool {
@@ -197,6 +197,9 @@ struct ClosedWings: View {
     /// Each wing as wide as what it holds, so a quiet right wing stays small
     /// and grows when a state mark arrives.
     static func widths(_ store: NotchStore) -> (left: CGFloat, right: CGFloat) {
+        if store.voiceCall != nil {
+            return (VoiceCallClosedWings.leftWidth, VoiceCallClosedWings.rightWidth)
+        }
         let rollups = store.rollups
         guard !rollups.isEmpty else { return (0, 0) }
         let count = store.entries.count
@@ -224,49 +227,53 @@ struct ClosedWings: View {
     }
 
     var body: some View {
-        let wings = Self.widths(store)
-        HStack(spacing: 0) {
-            if wings.left > 0 {
-                HStack(spacing: -3) {
-                    ForEach(shown.prefix(3)) { entry in
-                        AgentLook(entry: entry, size: 20)
-                            .matchedGeometryEffect(id: entry.id, in: marks)
+        if let call = store.voiceCall {
+            VoiceCallClosedWings(store: store, call: call, geometry: geometry)
+        } else {
+            let wings = Self.widths(store)
+            HStack(spacing: 0) {
+                if wings.left > 0 {
+                    HStack(spacing: -3) {
+                        ForEach(shown.prefix(3)) { entry in
+                            AgentLook(entry: entry, size: 20)
+                                .matchedGeometryEffect(id: entry.id, in: marks)
+                        }
+                        if shown.count > 3 {
+                            Text(verbatim: "+\(shown.count - 3)")
+                                .font(Theme.ui(10.5, .semibold))
+                                .foregroundStyle(Theme.inkDim)
+                                .padding(.leading, 9)
+                        }
                     }
-                    if shown.count > 3 {
-                        Text(verbatim: "+\(shown.count - 3)")
-                            .font(Theme.ui(10.5, .semibold))
-                            .foregroundStyle(Theme.inkDim)
-                            .padding(.leading, 9)
-                    }
+                    .padding(.leading, 14)
+                    .frame(width: wings.left, alignment: .leading)
                 }
-                .padding(.leading, 14)
-                .frame(width: wings.left, alignment: .leading)
-            }
-            Color.clear.frame(width: geometry.notchWidth)
-            if wings.right > 0 {
-                HStack(spacing: Self.groupGap) {
-                    ForEach(store.rollups, id: \.mark) { group in
-                        if group.mark == .calls {
-                            CallCount(count: group.count)
-                        } else {
-                            HStack(spacing: Self.countGap) {
-                                if group.mark.showsCount(group.count) {
-                                    Text(verbatim: "\(group.count)").font(Theme.ui(12, .semibold)).monospacedDigit().foregroundStyle(Theme.ink)
-                                }
-                                switch group.mark {
-                                case .mark(let mark): StateMark(mark: mark)
-                                case .subagents: RunningGlyph(icon: Icons.agent, size: 10, colour: Theme.live)
-                                case .calls: EmptyView()
+                Color.clear.frame(width: geometry.notchWidth)
+                if wings.right > 0 {
+                    HStack(spacing: Self.groupGap) {
+                        ForEach(store.rollups, id: \.mark) { group in
+                            if group.mark == .calls {
+                                CallCount(count: group.count)
+                            } else {
+                                HStack(spacing: Self.countGap) {
+                                    if group.mark.showsCount(group.count) {
+                                        Text(verbatim: "\(group.count)").font(Theme.ui(12, .semibold)).monospacedDigit().foregroundStyle(Theme.ink)
+                                    }
+                                    switch group.mark {
+                                    case .mark(let mark): StateMark(mark: mark)
+                                    case .subagents: RunningGlyph(icon: Icons.agent, size: 10, colour: Theme.live)
+                                    case .calls: EmptyView()
+                                    }
                                 }
                             }
                         }
                     }
+                    .padding(.trailing, 14)
+                    .frame(width: wings.right, alignment: .trailing)
                 }
-                .padding(.trailing, 14)
-                .frame(width: wings.right, alignment: .trailing)
             }
+            .frame(height: geometry.height)
         }
-        .frame(height: geometry.height)
     }
 }
 

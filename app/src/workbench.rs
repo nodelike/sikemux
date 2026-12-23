@@ -69,7 +69,13 @@ pub struct Workbench {
     pub(crate) preferences: Option<Preferences>,
     /// Dictation, heard into the chat or terminal holding the keyboard.
     pub voice: Entity<crate::voice::Dictation>,
-    _voice_heard: [Subscription; 4],
+    /// Live two-way voice call controller (zero CPU when idle).
+    pub live_call: Entity<crate::voice::call::LiveCall>,
+    pub live_call_overlay: Entity<crate::voice::call::LiveCallOverlay>,
+    pub minimized_call_bar: Entity<crate::voice::call::MinimizedCallBar>,
+    /// Unified voice config shared across desktop and mobile, once read from the core.
+    pub voice_config: Option<sikemux_view::voice::VoiceConfigView>,
+    _voice_heard: [Subscription; 5],
     pub keys: Keyboard,
     window_active: bool,
     /// The agents last told to the core as on screen, and whether the window was in front.
@@ -345,9 +351,19 @@ impl Workbench {
         })
         .detach();
         let voice = cx.new(|_| crate::voice::Dictation::default());
+        let live_call = cx.new(|_| crate::voice::call::LiveCall::default());
+        let bench_weak = cx.weak_entity();
+        let live_call_overlay = cx.new(|cx| {
+            crate::voice::call::LiveCallOverlay::new(bench_weak.clone(), live_call.clone(), cx)
+        });
+        let minimized_call_bar = cx
+            .new(|cx| crate::voice::call::MinimizedCallBar::new(bench_weak, live_call.clone(), cx));
         let voice_heard = [
             cx.subscribe_in(&voice, window, |bench, _, heard, window, cx| {
                 bench.dictated(heard, window, cx)
+            }),
+            cx.subscribe_in(&live_call, window, |bench, _, event, window, cx| {
+                bench.on_live_call_event(event, window, cx)
             }),
             cx.observe_window_activation(window, |bench, window, cx| {
                 bench.window_active = window.is_window_active();
@@ -369,7 +385,10 @@ impl Workbench {
             cx.observe_window_visibility(window, |bench, _, _, cx| {
                 crate::terminal::keep_blinking(bench, cx)
             }),
-            cx.observe(&voice, |bench, _, cx| {
+            cx.observe(&voice, |bench, voice, cx| {
+                if let Some(agent) = voice.read(cx).affected_chat().map(str::to_owned) {
+                    bench.redraw_composer(&agent, cx);
+                }
                 if bench.settings.read(cx).is_open() {
                     bench.parts.redraw_stage(cx);
                 }
@@ -426,6 +445,10 @@ impl Workbench {
             reads: Reads::default(),
             preferences: None,
             voice,
+            live_call,
+            live_call_overlay,
+            minimized_call_bar,
+            voice_config: None,
             _voice_heard: voice_heard,
             keys: Keyboard::new(window, cx),
             window_active: window.is_window_active(),

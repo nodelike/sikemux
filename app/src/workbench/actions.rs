@@ -103,6 +103,8 @@ commands! {
     LastPlace = "session.lastUsed" acts |bench, _, cx| bench.go_to_last_place(cx);
     /// Jumps from the projects to the hosts, or back.
     NextGroup = "session.nextGroup" acts |bench, _, cx| bench.next_group(cx);
+    /// Starts or ends a live voice call with the active agent or @Chief.
+    ToggleLiveCall = "voice.liveCall" acts |bench, window, cx| bench.toggle_live_call(window, cx);
     /// Lets the agent in front run without asking, or has it ask again.
     ToggleYolo = "agent.permissions" acts |bench, _, _| bench.toggle_yolo_in_front();
     /// The tab rail's terminals.

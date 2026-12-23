@@ -62,6 +62,7 @@ fn context(id: &str, keys: &str) -> String {
         "Workbench && !Modal"
     };
     match kept(keys) {
+        Some(Keeps::Typing) if id == "voice.liveCall" => format!("{place} && !Terminal"),
         Some(Keeps::Typing) => format!("{place} && !Terminal && !Input"),
         Some(Keeps::Shell) => format!("{place} && !Terminal"),
         None => place.to_owned(),

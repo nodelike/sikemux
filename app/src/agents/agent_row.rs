@@ -459,6 +459,9 @@ pub(super) fn agent_row(
             }),
         ),
     };
+    let live_badge = bench
+        .is_agent_live_call(&agent.id, agent.chief, cx)
+        .then(|| crate::voice::call::rail_live_badge(cx));
     let row = Row::new(
         surface.id(format!("agent-{}", agent.id)),
         agent.title.clone(),
@@ -503,6 +506,7 @@ pub(super) fn agent_row(
             }
         }
     }))
+    .children(live_badge)
     .children(place)
     .children(lead_apart)
     .children(name)
@@ -696,6 +700,9 @@ fn chief_row(
         Some((home.host.clone(), copy.project.clone()))
     });
     let chief_place = chief.map(|chief| chief.place.clone());
+    let live_badge = bench
+        .is_agent_live_call(chief.map_or("", |c| c.id.as_str()), true, cx)
+        .then(|| crate::voice::call::rail_live_badge(cx));
     Row::new(
         surface.id(format!("chief-{}", project.id)),
         rows::CHIEF.to_owned(),
@@ -705,6 +712,7 @@ fn chief_row(
     .compact(bench.rail_compact())
     .status(status)
     .detail(rows::chief_role())
+    .children(live_badge)
     .children(fold_count_pill(fold, cx))
     .tip(home)
     .children(place)

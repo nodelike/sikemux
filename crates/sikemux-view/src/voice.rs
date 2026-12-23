@@ -145,6 +145,97 @@ impl VoiceDuetTool {
     }
 }
 
+/// Speaking voice tone used for Live Voice Call replies.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceTone {
+    #[default]
+    Calm,
+    Bright,
+    Warm,
+}
+
+impl VoiceTone {
+    pub const ALL: [VoiceTone; 3] = [VoiceTone::Calm, VoiceTone::Bright, VoiceTone::Warm];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            VoiceTone::Calm => "calm",
+            VoiceTone::Bright => "bright",
+            VoiceTone::Warm => "warm",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            VoiceTone::Calm => "Calm",
+            VoiceTone::Bright => "Bright",
+            VoiceTone::Warm => "Warm",
+        }
+    }
+}
+
+/// Live voice call phase mirrored across Desktop GPUI, Mac Notch, and Mobile clients.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceCallPhase {
+    #[default]
+    Listening,
+    Thinking,
+    Speaking,
+    BargeIn,
+    Muted,
+}
+
+impl VoiceCallPhase {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            VoiceCallPhase::Listening => "listening",
+            VoiceCallPhase::Thinking => "thinking",
+            VoiceCallPhase::Speaking => "speaking",
+            VoiceCallPhase::BargeIn => "barge_in",
+            VoiceCallPhase::Muted => "muted",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            VoiceCallPhase::Listening => "Listening",
+            VoiceCallPhase::Thinking => "Thinking",
+            VoiceCallPhase::Speaking => "Speaking",
+            VoiceCallPhase::BargeIn => "Go ahead, I stopped",
+            VoiceCallPhase::Muted => "Muted",
+        }
+    }
+}
+
+/// Live call state broadcast in `DeviceView` so GPUI desktop and the Mac Notch stay in sync.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceCallSnapshot {
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    pub agent_name: String,
+    #[serde(default)]
+    pub phase: VoiceCallPhase,
+    #[serde(default)]
+    pub muted: bool,
+    pub started_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caption_prev: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caption_now: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker_now: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
 /// Secret-free snapshot of the unified voice configuration and active provider resolution.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -185,6 +276,14 @@ pub struct VoiceConfigView {
     pub resolved_polish_provider: PolishProvider,
     #[serde(default)]
     pub local_parakeet_available: bool,
+    #[serde(default)]
+    pub speaking_voice: VoiceTone,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_agent: Option<String>,
+    #[serde(default = "default_true")]
+    pub live_captions: bool,
+    #[serde(default = "default_true")]
+    pub save_calls_to_chat: bool,
 }
 
 /// Compact active-session glossary seeded into dictation STT and contextual polish.

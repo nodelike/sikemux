@@ -7,7 +7,9 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use sikemux_calls::voice::VoiceConfigSetParams;
-use sikemux_view::voice::{DictationProvider, DuetProvider, PolishProvider, VoiceConfigView};
+use sikemux_view::voice::{
+    DictationProvider, DuetProvider, PolishProvider, VoiceConfigView, VoiceTone,
+};
 
 pub const DEFAULT_DUET_MAX_WORDS: u32 = 90;
 pub const MIN_DUET_MAX_WORDS: u32 = 20;
@@ -80,6 +82,14 @@ pub struct VoiceConfig {
     #[serde(default = "default_duet_progress_tick_secs")]
     pub duet_progress_tick_secs: u32,
     #[serde(default)]
+    pub speaking_voice: VoiceTone,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_agent: Option<String>,
+    #[serde(default = "default_true")]
+    pub live_captions: bool,
+    #[serde(default = "default_true")]
+    pub save_calls_to_chat: bool,
+    #[serde(default)]
     pub keys: VoiceProviderKeys,
 }
 
@@ -107,6 +117,10 @@ impl Default for VoiceConfig {
             locale: None,
             duet_max_words: DEFAULT_DUET_MAX_WORDS,
             duet_progress_tick_secs: DEFAULT_DUET_PROGRESS_TICK_SECS,
+            speaking_voice: VoiceTone::Calm,
+            default_agent: None,
+            live_captions: true,
+            save_calls_to_chat: true,
             keys: VoiceProviderKeys::default(),
         }
     }
@@ -180,6 +194,18 @@ impl VoiceConfig {
         apply_secret(&mut self.keys.cartesia, update.cartesia_api_key);
         apply_secret(&mut self.keys.groq, update.groq_api_key);
         apply_secret(&mut self.keys.anthropic, update.anthropic_api_key);
+        if let Some(tone) = update.speaking_voice {
+            self.speaking_voice = tone;
+        }
+        if let Some(agent) = update.default_agent {
+            self.default_agent = clean_optional(agent);
+        }
+        if let Some(captions) = update.live_captions {
+            self.live_captions = captions;
+        }
+        if let Some(save) = update.save_calls_to_chat {
+            self.save_calls_to_chat = save;
+        }
         Ok(())
     }
 
@@ -291,6 +317,10 @@ impl VoiceConfig {
             resolved_duet_provider: resolved_duet,
             resolved_polish_provider: resolved_polish,
             local_parakeet_available: parakeet_ready,
+            speaking_voice: self.speaking_voice,
+            default_agent: self.default_agent.clone(),
+            live_captions: self.live_captions,
+            save_calls_to_chat: self.save_calls_to_chat,
         }
     }
 }

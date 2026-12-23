@@ -232,13 +232,15 @@ pub fn dictate(agent: &str, this: WeakEntity<Workbench>) -> crate::voice::Act {
     let agent = agent.to_owned();
     Rc::new(move |window, cx| {
         this.update(cx, |bench, cx| {
-            let off = bench.voice.update(cx, |voice, cx| voice.toggle(&agent, cx));
+            let (off, started) = bench.voice.update(cx, |voice, cx| voice.toggle(&agent, cx));
             if off {
                 crate::settings::set(bench, PreferenceChange::VoiceDictation(true));
                 window.push_notification(
                     t!("Dictation is on. The speech model downloads once, about 600 MB, then click the microphone again."),
                     cx,
                 );
+            } else if started {
+                bench.open_core_dictation_session(Some(agent.clone()), cx);
             }
         })
         .ok();
@@ -713,6 +715,63 @@ pub(super) fn composer(
         (on_send, on_stop),
         cx,
     )?;
+    let on_discard: crate::voice::dictation::Act = {
+        let this = this.clone();
+        Rc::new(move |_: &mut Window, cx: &mut App| {
+            this.update(cx, |bench, cx| bench.discard_dictation(cx))
+                .ok();
+        })
+    };
+    let on_keep: crate::voice::dictation::Act = {
+        let this = this.clone();
+        Rc::new(move |_: &mut Window, cx: &mut App| {
+            this.update(cx, |bench, cx| bench.keep_dictation(cx)).ok();
+        })
+    };
+    let on_dictation_send: crate::voice::dictation::Act = {
+        let (this, agent_id) = (this.clone(), agent.id.clone());
+        Rc::new(move |_: &mut Window, cx: &mut App| {
+            this.update(cx, |bench, cx| bench.send_dictation(&agent_id, cx))
+                .ok();
+        })
+    };
+    let inline_dictation =
+        bench
+            .voice
+            .read(cx)
+            .inline_for(&agent.id, on_discard, on_keep, on_dictation_send);
+    let call_active = bench.is_agent_live_call(&agent.id, agent.chief, cx);
+    let on_live_call: Act = {
+        let (this, agent_id, agent_name, project) = (
+            this.clone(),
+            agent.id.clone(),
+            if agent.chief {
+                "Chief".to_owned()
+            } else {
+                agent
+                    .handle()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| agent.title.clone())
+            },
+            (!agent.project.is_empty()).then(|| agent.project.clone()),
+        );
+        Rc::new(move |window: &mut Window, cx: &mut App| {
+            this.update(cx, |bench, cx| {
+                if bench.live_call.read(cx).is_active() {
+                    bench.toggle_live_call(window, cx);
+                } else {
+                    bench.start_live_call(
+                        Some(agent_id.clone()),
+                        agent_name.clone(),
+                        project.clone(),
+                        window,
+                        cx,
+                    );
+                }
+            })
+            .ok();
+        })
+    };
     let composer = composer
         .when(cfg!(target_os = "macos"), |composer| {
             composer.snapshot(snapshot(&agent.id, &this))
@@ -721,6 +780,8 @@ pub(super) fn composer(
             composing.mic.clone(),
             bench.voice.read(cx).heard_for(&agent.id),
         )
+        .inline_dictation(inline_dictation)
+        .live_call(call_active, on_live_call)
         .suggestion(composing.suggested.clone());
     let (mut composer, tray_open) = with_stash(bench, &agent.id, composer, cx);
     let saved = bench.view_at(&agent.place).and_then(|view| {

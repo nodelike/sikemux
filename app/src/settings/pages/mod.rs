@@ -27,6 +27,7 @@ pub(super) mod settled;
 pub(super) mod team;
 mod theme_file;
 pub(super) mod vault;
+pub(super) mod voice;
 mod week_card;
 pub(crate) mod workspaces;
 
@@ -46,6 +47,7 @@ pub struct State {
     pub settled: Option<settled::Fields>,
     pub team: Option<team::Fields>,
     pub vault: Option<vault::Fields>,
+    pub voice: Option<voice::Fields>,
     pub workspaces: workspaces::Fields,
     /// The vault tab a search found before the vault page was first made.
     pub vault_section: Option<&'static str>,
@@ -138,6 +140,14 @@ pub fn prepare(bench: &Workbench, page: Page, window: &Window, cx: &mut Context<
     let wanted: Vec<Make> = match page {
         Page::Vault => [agent_vault].into(),
         Page::General => [missing(pages.general.is_some(), general::make), agents].into(),
+        Page::Voice => {
+            let voice: Option<Make> = match &pages.voice {
+                None => Some(voice::make),
+                Some(fields) if voice::stale(fields, bench) => Some(voice::rebuild_choices),
+                Some(_) => None,
+            };
+            [voice].into()
+        }
         Page::Browser => {
             let bp: Option<Make> = match &pages.browser_profiles {
                 None => Some(browser_profiles::make),
@@ -210,6 +220,7 @@ pub fn render(
         (Page::Team, None) => team::render(bench, pages, &lit, this, cx),
         (Page::Vault, None) => vault::render(bench, pages, &lit, this, cx),
         (Page::General, None) => general::render(bench, pages, &lit, this, cx),
+        (Page::Voice, None) => voice::render(bench, pages, &lit, this, cx),
         (Page::Browser, None) => browser_profiles::render(bench, pages, &lit, this, cx),
         (Page::Workspaces, None) => workspaces::render(bench, pages, &lit, this, cx),
         (Page::Keyboard, None) => keybindings::render(bench, pages, &lit, this, cx),

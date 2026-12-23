@@ -91,7 +91,7 @@ impl DeviceViews {
         self.stale.notify_one();
     }
 
-    pub(super) fn mark_due(&self) {
+    pub(crate) fn mark_due(&self) {
         self.due_flag.store(true, Ordering::Release);
         self.rev.fetch_add(1, Ordering::AcqRel);
         self.due.notify_one();
@@ -456,6 +456,7 @@ impl DeviceViewCore for Core {
             attention,
             swarm_safety: Some(super::swarm_safety::summary(self)),
             shed: self.host_mode().shed_meta(),
+            voice_call: self.voice().active_call(),
         };
         (view, moving)
     }
