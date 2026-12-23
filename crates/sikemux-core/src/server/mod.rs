@@ -17,6 +17,8 @@ mod approvals;
 pub mod auditor;
 pub(crate) mod auto_classifier;
 pub(crate) mod egress_proxy;
+pub mod evidence_gate;
+pub(crate) mod tool_wal;
 pub use sikemux_workspace::server::attachments;
 mod attention_calls;
 mod backdrop;
@@ -41,6 +43,8 @@ pub(crate) use sikemux_chat::server::chat_above;
 mod board_tests;
 #[cfg(test)]
 mod chat_feed_tests;
+#[cfg(test)]
+mod noca_gate_wal_tests;
 #[cfg(test)]
 mod remote_tests;
 #[cfg(test)]
@@ -522,6 +526,8 @@ impl ServerCore for Core {
             data_dir,
         );
         let leases = hosts::lease::LeaseStore::new(data_dir);
+        let tool_wal = tool_wal::ToolWal::new(data_dir);
+        let evidence_gate = evidence_gate::EvidenceLedger::new(data_dir);
         let core = Core::build(started, listening, |me| {
             vec![
                 Box::new(serving::ServeFields {
@@ -645,6 +651,8 @@ impl ServerCore for Core {
                     voice: voice::Voice::new(data_dir),
                     host_mode,
                     leases,
+                    tool_wal,
+                    evidence_gate,
                     intake: intake::Intake::new(),
                 }) as sikemux_kernel::Parts,
             ]

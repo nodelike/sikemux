@@ -252,6 +252,20 @@ async fn move_across(
     serde_json::to_value(view).map_err(|error| error.to_string())
 }
 
+/// Returns the remote home host id when `request` will be forwarded across a host link.
+pub(crate) fn remote_host_for(core: &Core, request: &HarnessRequest) -> Option<String> {
+    let closes_an_ask = request.params.get("asked").is_some();
+    if !TOOL_WRITES.contains(&request.method.as_str())
+        || closes_an_ask
+        || memory::writes_personal(core, &request.method, &request.params)
+    {
+        return None;
+    }
+    let folder = crate::server::caller::project_of(core, request);
+    let (home, _) = away(core, &folder)?;
+    Some(home.host)
+}
+
 /// Has the project's home do an agent's tool call, when its record is kept on another host.
 pub(crate) async fn tool_write(
     core: &Arc<Core>,

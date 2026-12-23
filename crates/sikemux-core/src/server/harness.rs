@@ -644,6 +644,14 @@ fn keeps_text(method: &str) -> bool {
     )
 }
 
+#[cfg(test)]
+pub(crate) async fn dispatch_for_test(
+    core: &Arc<Core>,
+    request: HarnessRequest,
+) -> Result<Value, String> {
+    dispatch(core, request, None).await
+}
+
 #[inline(never)]
 async fn dispatch(
     core: &Arc<Core>,
@@ -670,15 +678,61 @@ async fn dispatch(
             crate::cut::MARK
         ));
     }
-    if let Some(answered) = super::hosts::record::tool_write(core, &request).await {
-        return answered;
-    }
     if let Some(agent_id) = request.agent_id.as_deref() {
         check_egress_taint(core, agent_id, &request.method, &request.params)?;
     }
+    super::evidence_gate::check_harness_gate(
+        core,
+        request.agent_id.as_deref(),
+        &request.method,
+        &request.params,
+    )?;
     super::auto_classifier::gate_harness_call(core, &request).await?;
+    let turn_id_for_wal = request
+        .agent_id
+        .as_deref()
+        .map(|agent_id| core.inbox().current_turn_id(agent_id));
+    let target_host_for_wal = super::hosts::record::remote_host_for(core, &request);
+    let wal_call_id = if let (Some(agent_id), Some(turn_id)) =
+        (request.agent_id.as_deref(), turn_id_for_wal.as_deref())
+    {
+        if super::tool_wal::is_side_effecting_tool(Some(core), &request.method, &request.params) {
+            core.tool_wal()
+                .begin_in_flight(
+                    agent_id,
+                    turn_id,
+                    &request.method,
+                    &request.params,
+                    target_host_for_wal.as_deref(),
+                )
+                .ok()
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if let Some(answered) = super::hosts::record::tool_write(core, &request).await {
+        if let Some(call_id) = wal_call_id.as_deref() {
+            core.tool_wal().settle(call_id, &answered);
+        }
+        if let (Some(agent_id), Some(turn_id)) =
+            (request.agent_id.as_deref(), turn_id_for_wal.as_deref())
+        {
+            super::evidence_gate::record_settled_dispatch(
+                core,
+                agent_id,
+                turn_id,
+                &request.method,
+                &request.params,
+                &answered,
+            );
+        }
+        return answered;
+    }
     let agent_for_taint = request.agent_id.clone();
     let method_for_taint = request.method.clone();
+    let params_for_receipt = request.agent_id.is_some().then(|| request.params.clone());
     let project_for_receipt = request.project.clone();
     let started_at = std::time::Instant::now();
     let nav_url_for_taint = (request.method == "browser.navigate")
@@ -1022,6 +1076,23 @@ async fn dispatch(
         DispatchOutcome::Ready(result) => result,
         DispatchOutcome::Pending(future) => future.await,
     };
+    if let Some(call_id) = wal_call_id.as_deref() {
+        core.tool_wal().settle(call_id, &outcome);
+    }
+    if let (Some(agent_id), Some(turn_id), Some(params)) = (
+        agent_for_taint.as_deref(),
+        turn_id_for_wal.as_deref(),
+        params_for_receipt.as_ref(),
+    ) {
+        super::evidence_gate::record_settled_dispatch(
+            core,
+            agent_id,
+            turn_id,
+            &method_for_taint,
+            params,
+            &outcome,
+        );
+    }
     if let Ok(value) = &mut outcome {
         if let Some(agent_id) = agent_for_taint.as_deref() {
             record_taint_with_tool(
