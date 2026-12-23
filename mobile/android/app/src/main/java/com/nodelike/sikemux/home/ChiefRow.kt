@@ -63,7 +63,7 @@ fun ChiefRow(
     onOpenChat: (core: String, agentId: String) -> Unit,
     modifier: Modifier = Modifier,
     foldCount: Int? = null,
-    foldOpen: Boolean = true,
+    foldOpen: Boolean = false,
     onToggleFold: (() -> Unit)? = null,
     teamNeedsYou: Boolean = false,
 ) {

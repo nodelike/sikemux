@@ -85,7 +85,7 @@ internal sealed interface AgentFeedRow {
 internal data class FeedBuildInput(
     val teams: List<UnifiedTeam>,
     val snoozed: List<UnifiedItem>,
-    val teamFolded: Set<String>,
+    val teamOpen: Set<String> = emptySet(),
     val snoozedFolded: Boolean,
     val mixedProjects: Boolean,
     val recentItems: List<RecentFeedItem>,
@@ -101,7 +101,7 @@ internal fun buildFeedRows(input: FeedBuildInput): List<AgentFeedRow> {
     val hasTeams = input.teams.any { it.project != null || it.items.isNotEmpty() }
     if (hasTeams) {
         input.teams.forEach { team ->
-            appendSingleTeamRows(rows, team, input.teamFolded, input.mixedProjects)
+            appendSingleTeamRows(rows, team, input.teamOpen, input.mixedProjects)
         }
     }
 
@@ -119,7 +119,7 @@ private fun appendSnoozedRows(
     snoozed: List<UnifiedItem>,
     snoozedFolded: Boolean,
 ): Boolean {
-    val awayPlaced = layoutTree(snoozed, UnifiedItem::asLeaf, rootDepth = 0, folded = emptySet())
+    val awayPlaced = layoutTree(snoozed, UnifiedItem::asLeaf, rootDepth = 0) { false }
     if (awayPlaced.isEmpty()) return false
     rows.add(AgentFeedRow.SnoozedHeader(count = awayPlaced.size, folded = snoozedFolded))
     if (!snoozedFolded) {
@@ -157,23 +157,25 @@ private fun appendRecentRows(
 private fun appendSingleTeamRows(
     rows: MutableList<AgentFeedRow>,
     team: UnifiedTeam,
-    teamFolded: Set<String>,
+    teamOpen: Set<String>,
     mixedProjects: Boolean,
 ) {
     val split = if (team.project != null) byStarter(team.items) else StarterSplit(emptyList(), team.items)
     val chiefFoldId = team.project?.let { "chief:${it.id}" }
-    val chiefShut = chiefFoldId != null && split.led.isNotEmpty() && chiefFoldId in teamFolded
+    val chiefShut = chiefFoldId != null && split.led.isNotEmpty() && chiefFoldId !in teamOpen
     val placedLed =
         if (chiefShut) {
             emptyList()
         } else {
-            layoutTree(split.led, UnifiedItem::asLeaf, rootDepth = 1, folded = teamFolded)
+            layoutTree(split.led, UnifiedItem::asLeaf, rootDepth = 1) { it !in teamOpen }
         }
 
     val project = team.project
     val host = team.host
     if (project != null && host != null && chiefFoldId != null) {
-        val foldedNeedsYou = chiefShut && split.led.any { it.agent?.group == AgentGroup.BLOCKED }
+        val foldedNeedsYou =
+            chiefShut &&
+                split.led.any { it.agent?.group == AgentGroup.BLOCKED || it.worker?.group == AgentGroup.BLOCKED }
         rows.add(
             AgentFeedRow.ChiefHeader(
                 key = "chief:${team.id}",
@@ -190,7 +192,7 @@ private fun appendSingleTeamRows(
         )
     }
     appendPlacedTreeRows(rows, placedLed, showProject = false)
-    val placedOwn = layoutTree(split.own, UnifiedItem::asLeaf, rootDepth = 0, folded = teamFolded)
+    val placedOwn = layoutTree(split.own, UnifiedItem::asLeaf, rootDepth = 0) { it !in teamOpen }
     appendPlacedTreeRows(
         rows,
         placedOwn,

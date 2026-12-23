@@ -25,9 +25,11 @@ struct DeviceAgents: View {
         let (open, snoozed) = items()
         let (rawTeams, multiProject) = teams(open)
         let teams = keptStill(rawTeams)
-        let folded = Folded.shared.teams
-        let needingAbove = AgentTree.above(leadsOf(open), from: open.filter { $0.agent?.group == .blocked }.map(\.id))
-        let away = AgentTree.tree(snoozed, id: \.id, lead: \.lead, root: 0, folded: [])
+        let openTeams = Folded.shared.openTeams
+        let needingAbove = AgentTree.above(
+            leadsOf(open),
+            from: open.filter { $0.agent?.group == .blocked || $0.worker?.group == .blocked }.map(\.id))
+        let away = AgentTree.tree(snoozed, id: \.id, lead: \.lead, root: 0)
         let recent = view.recent.contains { scope == nil || $0.project == scope?.id }
 
         MinuteClock { now in
@@ -38,11 +40,14 @@ struct DeviceAgents: View {
                         ForEach(teams, id: \.id) { team in
                             let (led, own) = byStarter(team)
                             let chiefFoldId = team.project.map { "chief:\($0.id)" }
-                            let chiefShut = chiefFoldId.map { !led.isEmpty && folded.contains($0) } == true
-                            let ledNeedsYou = led.contains { $0.agent?.group == .blocked }
+                            let chiefShut = chiefFoldId.map { !led.isEmpty && !openTeams.contains($0) } == true
+                            let ledNeedsYou = led.contains {
+                                $0.agent?.group == .blocked || $0.worker?.group == .blocked
+                            }
                             let placed =
                                 chiefShut
-                                ? [] : AgentTree.tree(led, id: \.id, lead: \.lead, root: 1, folded: folded)
+                                ? []
+                                : AgentTree.tree(led, id: \.id, lead: \.lead, root: 1) { !openTeams.contains($0) }
                             if let project = team.project, let chiefFoldId {
                                 let shown = view.inbox.agents.first { $0.chief == true && $0.project == project.id }
                                 ChiefRow(
@@ -55,7 +60,7 @@ struct DeviceAgents: View {
                             ForEach(placed, id: \.item.id) {
                                 row($0, folds: true, needingAbove: needingAbove, showProject: false, now: now)
                             }
-                            let apart = AgentTree.tree(own, id: \.id, lead: \.lead, root: 0, folded: folded)
+                            let apart = AgentTree.tree(own, id: \.id, lead: \.lead, root: 0) { !openTeams.contains($0) }
                             ForEach(apart, id: \.item.id) {
                                 row(
                                     $0, folds: true, needingAbove: needingAbove,
@@ -290,7 +295,7 @@ struct DeviceAgents: View {
         let item = placed.item
         let lead = name(placed.leadApart)
         let fold = folds && placed.below > 0 ? placed.below : nil
-        let shutNeedsYou = fold != nil && Folded.shared.teams.contains(item.id) && needingAbove.contains(item.id)
+        let shutNeedsYou = fold != nil && !Folded.shared.isTeamOpen(item.id) && needingAbove.contains(item.id)
         let projectTag: String? = showProject && placed.depth == 0 ? item.projectName : nil
         let rowKey = "\(core):\(item.id)"
         let closeTarget: CloseAgentTarget? =
@@ -315,7 +320,9 @@ struct DeviceAgents: View {
             content: {
                 Group {
                     if let worker = item.worker {
-                        WorkerRow(worker: worker, now: now, lead: lead, projectTag: projectTag, fold: fold)
+                        WorkerRow(
+                            worker: worker, now: now, lead: lead, projectTag: projectTag, fold: fold,
+                            teamNeedsYou: shutNeedsYou)
                     } else if let agent = item.agent {
                         let onHold = onHold.map { hold in { hold(agent.agentId) } }
                         if agent.session == nil {
@@ -471,6 +478,7 @@ struct WorkerRow: View {
     var projectTag: String? = nil
     /// How many hang below it, when it has a team to fold.
     var fold: Int?
+    var teamNeedsYou = false
     @State private var told = false
 
     var body: some View {
@@ -511,6 +519,7 @@ struct WorkerRow: View {
             end: {
                 if worker.subagents > 0 { SubagentCount(count: worker.subagents) }
                 if worker.tasks > 0 { ShellCount(count: worker.tasks) }
+                if teamNeedsYou && worker.turn?.state != .needsYou { NeedsYou() }
                 TurnMark(turn: worker.turn, now: now)
             },
             after: after)

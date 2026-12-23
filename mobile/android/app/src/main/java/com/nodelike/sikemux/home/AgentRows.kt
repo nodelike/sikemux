@@ -45,7 +45,7 @@ fun ChatAgentRow(
     leadName: String? = null,
     projectTag: String? = null,
     foldCount: Int? = null,
-    foldOpen: Boolean = true,
+    foldOpen: Boolean = false,
     onToggleFold: (() -> Unit)? = null,
     teamNeedsYou: Boolean = false,
     faceMotion: Boolean = true,
@@ -115,7 +115,7 @@ fun TerminalAgentRow(
     leadName: String? = null,
     projectTag: String? = null,
     foldCount: Int? = null,
-    foldOpen: Boolean = true,
+    foldOpen: Boolean = false,
     onToggleFold: (() -> Unit)? = null,
     teamNeedsYou: Boolean = false,
     faceMotion: Boolean = true,
@@ -173,8 +173,9 @@ fun WorkerAgentRow(
     leadName: String? = null,
     projectTag: String? = null,
     foldCount: Int? = null,
-    foldOpen: Boolean = true,
+    foldOpen: Boolean = false,
     onToggleFold: (() -> Unit)? = null,
+    teamNeedsYou: Boolean = false,
     faceMotion: Boolean = true,
 ) {
     val palette = SikemuxTheme.palette
@@ -214,6 +215,7 @@ fun WorkerAgentRow(
             end = {
                 if (worker.subagents > 0L) SubagentCount(count = worker.subagents.toInt())
                 if (worker.tasks > 0L) ShellCount(count = worker.tasks.toInt())
+                if (teamNeedsYou && worker.turn?.state != TurnPhase.NEEDS_YOU) NeedsYouDot()
                 TurnMark(turn = worker.turn, nowMs = nowMs)
             },
             after = foldAfter(foldCount, foldOpen, onToggleFold),
