@@ -4,7 +4,7 @@
 use gpui_kit::base::{Button as BaseButton, Popover};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, img, px, Anchor, AnyElement, App, Context, Entity, FontWeight, Hsla, InteractiveElement,
+    div, px, Anchor, AnyElement, App, Context, Entity, FontWeight, Hsla, InteractiveElement,
     IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, WeakEntity,
 };
 use sikemux_calls::call;
@@ -700,11 +700,10 @@ fn stack(people: &[TeammatePresence], look: Stack, read: &Workbench, cx: &App) -
 
 fn disc(person: &Teammate, size: f32, read: &Workbench) -> AnyElement {
     if let Some(url) = &person.picture {
-        return img(
-            Picture::Remote(Remote::new(url.clone(), read.asks.clone())).source_at(px(size))
+        return ui::photo(
+            Picture::Remote(Remote::new(url.clone(), read.asks.clone())).source_at(px(size)),
+            size,
         )
-        .size(px(size))
-        .rounded_full()
         .into_any_element();
     }
     let hue = ui::hue_of(&person.member);

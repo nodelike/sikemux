@@ -721,12 +721,10 @@ pub(crate) fn face(
     cx: &App,
 ) -> AnyElement {
     match &person.picture {
-        Some(url) => gpui_kit::img(
+        Some(url) => ui::photo(
             Picture::Remote(Remote::new(url.clone(), asks.clone())).source_at(px(size)),
+            size,
         )
-        .size(px(size))
-        .flex_none()
-        .rounded_full()
         .into_any_element(),
         None => ui::initials(&person.name, &person.member, size, cx).into_any_element(),
     }
