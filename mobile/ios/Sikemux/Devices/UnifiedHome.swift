@@ -225,16 +225,13 @@ struct UnifiedHome: View {
                     }
                     ForEach(placed, id: \.item.id) { entry in
                         treeRow(
-                            entry, folds: true, names: data.names,
-                            needingAbove: data.needingAbove, now: now,
-                            showProject: false,
-                            facesByCore: facesByCore, crewByCore: crewByCore)
+                            entry, folds: true, names: data.names, needingAbove: data.needingAbove, now: now,
+                            showProject: false, facesByCore: facesByCore, crewByCore: crewByCore)
                     }
                     let apart = AgentTree.tree(own, id: \.id, lead: \.lead, root: 0) { !openTeams.contains($0) }
                     ForEach(apart, id: \.item.id) { entry in
                         treeRow(
-                            entry, folds: true, names: data.names,
-                            needingAbove: data.needingAbove, now: now,
+                            entry, folds: true, names: data.names, needingAbove: data.needingAbove, now: now,
                             showProject: data.multiProject && team.project == nil,
                             facesByCore: facesByCore, crewByCore: crewByCore)
                     }
@@ -254,10 +251,8 @@ struct UnifiedHome: View {
         AwayGroup(label: String(localized: "Snoozed"), fold: .snoozed, count: away.count) {
             ForEach(away, id: \.item.id) { entry in
                 treeRow(
-                    entry, folds: false, names: data.names,
-                    needingAbove: [], now: now,
-                    showProject: false,
-                    facesByCore: facesByCore, crewByCore: crewByCore)
+                    entry, folds: false, names: data.names, needingAbove: [], now: now,
+                    showProject: false, facesByCore: facesByCore, crewByCore: crewByCore)
             }
         }
 
@@ -451,10 +446,12 @@ struct UnifiedHome: View {
             .map(\.element)
     }
 
-    private func collectAgents(hosts: [HostData]) -> (
+    private typealias CollectedAgents = (
         teams: [UnifiedTeam], snoozed: [UnifiedItem], names: [String: String],
         needingAbove: Set<String>, recent: [HostRecentItem], multiProject: Bool
-    ) {
+    )
+
+    private func collectAgents(hosts: [HostData]) -> CollectedAgents {
         struct Copy {
             let host: HostData
             let hostIndex: Int
@@ -703,16 +700,7 @@ struct UnifiedHome: View {
         return (teams, snoozed, names, needingAbove, recent, distinctProjects.count > 1)
     }
 
-    private func filterAgents(
-        _ data: (
-            teams: [UnifiedTeam], snoozed: [UnifiedItem], names: [String: String],
-            needingAbove: Set<String>, recent: [HostRecentItem], multiProject: Bool
-        ),
-        selectedProject: SidebarProject?
-    ) -> (
-        teams: [UnifiedTeam], snoozed: [UnifiedItem], names: [String: String],
-        needingAbove: Set<String>, recent: [HostRecentItem], multiProject: Bool
-    ) {
+    private func filterAgents(_ data: CollectedAgents, selectedProject: SidebarProject?) -> CollectedAgents {
         guard let selectedProject else { return data }
         func matches(_ item: UnifiedItem) -> Bool {
             if item.project == selectedProject.key { return true }
