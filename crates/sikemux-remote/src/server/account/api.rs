@@ -23,12 +23,12 @@ const SLOWEST: u64 = 64 * 1024;
 /// How long the accounts server remembers a signature, refusing it if it comes again.
 const SIGNATURE_MEMORY_SECS: u64 = 60;
 
-pub async fn as_host<T: DeserializeOwned>(
+async fn as_host_value(
     core: &Core,
     method: Method,
     path: &str,
     body: Option<Value>,
-) -> CoreResult<T> {
+) -> CoreResult<Value> {
     let answer = host_request(core, method, path, body).await?;
     let body = answer.bytes().await.map_err(|error| {
         CoreError::unreachable(
@@ -37,6 +37,20 @@ pub async fn as_host<T: DeserializeOwned>(
         )
     })?;
     serde_json::from_slice(&body).map_err(|error| {
+        CoreError::from(format!(
+            "the accounts server's answer to {path} is not what this build reads: {error}"
+        ))
+    })
+}
+
+pub async fn as_host<T: DeserializeOwned>(
+    core: &Core,
+    method: Method,
+    path: &str,
+    body: Option<Value>,
+) -> CoreResult<T> {
+    let value = as_host_value(core, method, path, body).await?;
+    serde_json::from_value(value).map_err(|error| {
         CoreError::from(format!(
             "the accounts server's answer to {path} is not what this build reads: {error}"
         ))

@@ -109,7 +109,9 @@ pub fn take(event: CiEvent) -> GithubResult<Option<CiMoved>> {
     let parse = |error: serde_json::Error| GithubError::Response(error.to_string());
     let (repository, run_moved) = match event.event.as_str() {
         "workflow_run" => {
-            let event: RunEvent = serde_json::from_str(&event.body).map_err(parse)?;
+            let event: RunEvent = serde_json::from_str::<serde_json::Value>(&event.body)
+                .and_then(serde_json::from_value)
+                .map_err(parse)?;
             let run = Run::from(event.workflow_run);
             change(
                 &event.repository,
@@ -123,7 +125,9 @@ pub fn take(event: CiEvent) -> GithubResult<Option<CiMoved>> {
             (event.repository, true)
         }
         "workflow_job" => {
-            let event: JobEvent = serde_json::from_str(&event.body).map_err(parse)?;
+            let event: JobEvent = serde_json::from_str::<serde_json::Value>(&event.body)
+                .and_then(serde_json::from_value)
+                .map_err(parse)?;
             let attempt = event.workflow_job.run_attempt.unwrap_or(1);
             let job_id = event.workflow_job.row.id;
             let job = Job::from(event.workflow_job.row);

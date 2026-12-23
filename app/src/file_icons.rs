@@ -90,7 +90,9 @@ fn bundle(icons: &FileIcons) -> Option<&Bundle> {
                 .ok()?
                 .read_to_string(&mut json)
                 .ok()?;
-            serde_json::from_str(&json).ok()
+            serde_json::from_str::<serde_json::Value>(&json)
+                .and_then(serde_json::from_value)
+                .ok()
         })
         .as_ref()
 }

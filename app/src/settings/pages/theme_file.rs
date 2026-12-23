@@ -95,7 +95,8 @@ pub fn import(
             .spawn(async move {
                 let text = std::fs::read_to_string(&path).ok()?;
                 let stem = path.file_stem()?.to_string_lossy().into_owned();
-                serde_json::from_str::<Theme>(&text)
+                serde_json::from_str::<serde_json::Value>(&text)
+                    .and_then(serde_json::from_value::<Theme>)
                     .ok()
                     .or_else(|| sikemux_corekit::themes::from_ghostty_file(&stem, &text))
             })
@@ -120,7 +121,9 @@ pub fn export(bench: &Workbench, cx: &mut Context<Workbench>) {
         let Ok(palette) = asked.await else {
             return;
         };
-        let Ok(text) = serde_json::to_string_pretty(&palette.theme) else {
+        let Ok(text) = serde_json::to_value(&palette.theme)
+            .and_then(|value| serde_json::to_string_pretty(&value))
+        else {
             return;
         };
         let name = format!("{}.json", palette.theme.name);

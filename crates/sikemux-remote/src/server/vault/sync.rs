@@ -831,7 +831,9 @@ fn open_body(key: &Key, entry: &VaultEntry) -> Option<Body> {
         revision: entry.revision,
     };
     let plain = seal::open_entry(key, place, &entry.sealed)?;
-    serde_json::from_slice(&plain).ok()
+    serde_json::from_slice::<serde_json::Value>(&plain)
+        .and_then(serde_json::from_value)
+        .ok()
 }
 
 /// Seals a body for the write made at `read_at`, which the server stores one revision on.

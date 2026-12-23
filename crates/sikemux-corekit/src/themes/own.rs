@@ -33,8 +33,10 @@ impl Shelf {
         if let Some(own) = own {
             let mut own_folder = std::mem::take(&mut self.own);
             own_folder.reload(own, "json", |id, text| {
-                let changes: ThemeChanges = serde_json::from_str(&without_comments(text))
-                    .map_err(|error| error.to_string())?;
+                let changes: ThemeChanges =
+                    serde_json::from_str::<serde_json::Value>(&without_comments(text))
+                        .and_then(serde_json::from_value)
+                        .map_err(|error| error.to_string())?;
                 made(id, changes, |base| self.not_own(base))
             });
             self.own = own_folder;

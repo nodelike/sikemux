@@ -168,12 +168,16 @@ pub(crate) fn classify_cli_err(stderr: &str, target: &Target) -> AwsError {
     }
 }
 
-pub(crate) async fn aws_json<T: DeserializeOwned>(target: &Target, args: &[&str]) -> AwsResult<T> {
+async fn aws_json_value(target: &Target, args: &[&str]) -> AwsResult<serde_json::Value> {
     let (ok, stdout, stderr) = run_aws_cli_async(args, target).await?;
     if !ok {
         return Err(classify_cli_err(&stderr, target));
     }
-    Ok(serde_json::from_str::<T>(&stdout)?)
+    Ok(serde_json::from_str(&stdout)?)
+}
+
+pub(crate) async fn aws_json<T: DeserializeOwned>(target: &Target, args: &[&str]) -> AwsResult<T> {
+    Ok(serde_json::from_value(aws_json_value(target, args).await?)?)
 }
 
 /// Run several `aws ... describe-X --<flag> <arns>` calls in parallel,

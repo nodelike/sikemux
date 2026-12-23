@@ -234,7 +234,11 @@ fn read_entries(data_dir: Option<&Path>, account: &str, org: &str, kept: &KeptKe
             let context = entries_context(account, org, kept.generation);
             seal::open_bytes(&key, &context, &sealed)
         })
-        .and_then(|plain| serde_json::from_slice(&plain).ok())
+        .and_then(|plain| {
+            serde_json::from_slice::<serde_json::Value>(&plain)
+                .and_then(serde_json::from_value)
+                .ok()
+        })
         .unwrap_or_default();
     Held {
         generation: kept.generation,
@@ -514,7 +518,11 @@ fn read_keys(service: &str) -> CoreResult<Option<Keys>> {
     let mut keys: Option<Keys> = sikemux_keychain::read(service, ITEM)
         .map_err(failed)?
         .and_then(|text| URL_SAFE_NO_PAD.decode(text.trim()).ok())
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+        .and_then(|bytes| {
+            serde_json::from_slice::<serde_json::Value>(&bytes)
+                .and_then(serde_json::from_value)
+                .ok()
+        });
     if let Some(keys) = &mut keys {
         for (org, key) in &mut keys.orgs {
             let item = pins_item(&keys.account, org);
@@ -735,7 +743,8 @@ async fn fetch(core: &Core, org: &str, after: Option<i64>) -> CoreResult<Fetched
         )
         .into());
     }
-    let read: OrgVaultState = serde_json::from_slice(&bytes)?;
+    let read: OrgVaultState =
+        serde_json::from_slice::<serde_json::Value>(&bytes).and_then(serde_json::from_value)?;
     Ok(Fetched::Vault(read.vault.map(Box::new)))
 }
 
@@ -1190,7 +1199,9 @@ fn open_entry(key: &Key, org: &str, entry: &OrgVaultEntry) -> Option<(Vec<u8>, V
         entry.revision,
     );
     let plain = seal::open_bound(key, &context, &entry.sealed)?;
-    let body = serde_json::from_slice(&plain).ok()?;
+    let body = serde_json::from_slice::<serde_json::Value>(&plain)
+        .and_then(serde_json::from_value)
+        .ok()?;
     Some((plain, body))
 }
 
@@ -1897,7 +1908,12 @@ pub async fn remake(core: &Arc<Core>, params: OrgParams) -> CoreResult<()> {
     let pins = held.held.pins.cleared(now());
     store_pins(core, &org.id, &pins).await?;
     let answer = host_request(core, Method::POST, &path, Some(json!(remake))).await?;
-    let made = (answer.json::<OrgVaultState>().await.ok())
+    let made = (answer.bytes().await.ok())
+        .and_then(|bytes| {
+            serde_json::from_slice::<serde_json::Value>(&bytes)
+                .and_then(serde_json::from_value::<OrgVaultState>)
+                .ok()
+        })
         .and_then(|state| state.vault)
         .and_then(|vault| vault.remade_at);
     if made.is_some() {
@@ -2176,10 +2192,11 @@ pub async fn put_project(
     let outcome = if status == StatusCode::CONFLICT {
         Put::Stale
     } else if status.is_success() {
+        let raw = answer.bytes().await.map_err(|error| {
+            CoreError::unreachable(&format!("the answer to {path} broke off"), &error)
+        })?;
         let written: OrgVaultEntry =
-            serde_json::from_slice(&answer.bytes().await.map_err(|error| {
-                CoreError::unreachable(&format!("the answer to {path} broke off"), &error)
-            })?)?;
+            serde_json::from_slice::<serde_json::Value>(&raw).and_then(serde_json::from_value)?;
         let orgs = core.vault().orgs();
         if let Some(held) = orgs.state.locked().orgs.get_mut(org) {
             held.held.entries.insert(

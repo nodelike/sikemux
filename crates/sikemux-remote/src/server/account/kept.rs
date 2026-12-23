@@ -21,7 +21,9 @@ struct Kept<T> {
 /// What the account last answered in `file`, or nothing while `user_id` has not been answered.
 pub async fn read<T: DeserializeOwned>(dir: &Path, file: &str, user_id: &str) -> Option<T> {
     let text = tokio::fs::read(dir.join(file)).await.ok()?;
-    let kept: Kept<T> = serde_json::from_slice(&text).ok()?;
+    let kept: Kept<T> = serde_json::from_slice::<serde_json::Value>(&text)
+        .and_then(serde_json::from_value)
+        .ok()?;
     (kept.user_id == user_id).then_some(kept.answer)
 }
 
@@ -46,9 +48,14 @@ pub async fn refresh<T: Serialize + DeserializeOwned>(
             _ => (Ok(()), None),
         },
         status if status.is_success() => {
-            let answer = answer.json::<T>().await.ok()?;
+            let raw = answer.bytes().await.ok()?;
+            let answer: T = serde_json::from_slice::<serde_json::Value>(&raw)
+                .and_then(serde_json::from_value)
+                .ok()?;
             let kept = Kept { user_id, answer };
-            let bytes = serde_json::to_vec(&kept).ok()?;
+            let bytes = serde_json::to_value(&kept)
+                .and_then(|value| serde_json::to_vec(&value))
+                .ok()?;
             let written = tokio::task::spawn_blocking(move || {
                 std::fs::create_dir_all(kept_at.parent().unwrap_or(&kept_at))?;
                 sikemux_process::files::write_atomic(&kept_at, &bytes, true)

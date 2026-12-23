@@ -162,7 +162,10 @@ impl Pins {
     }
 
     pub fn read(text: &str) -> Option<Pins> {
-        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(text.trim()).ok()?).ok()
+        let bytes = URL_SAFE_NO_PAD.decode(text.trim()).ok()?;
+        serde_json::from_slice::<serde_json::Value>(&bytes)
+            .and_then(serde_json::from_value)
+            .ok()
     }
 
     fn holds(&self, host: &str, member: &str) -> bool {
@@ -584,7 +587,9 @@ fn open_introduction(
     if seal::host_public(&vouch.by) != Some(sender) {
         return None;
     }
-    serde_json::from_slice(&plain).ok()
+    serde_json::from_slice::<serde_json::Value>(&plain)
+        .and_then(serde_json::from_value)
+        .ok()
 }
 
 #[cfg(test)]

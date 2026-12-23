@@ -88,7 +88,9 @@ pub(super) fn image_type(bytes: &[u8]) -> Option<&'static str> {
 
 pub async fn read(dir: &Path) -> Option<Profile> {
     let text = tokio::fs::read(dir.join(PROFILE_FILE)).await.ok()?;
-    serde_json::from_slice(&text).ok()
+    serde_json::from_slice::<serde_json::Value>(&text)
+        .and_then(serde_json::from_value)
+        .ok()
 }
 
 pub async fn picture(dir: &Path, hash: &str) -> Option<(&'static str, Vec<u8>)> {

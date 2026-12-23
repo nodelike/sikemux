@@ -157,7 +157,8 @@ async fn written<T: serde::de::DeserializeOwned>(
     let body = response.bytes().await.map_err(|error| {
         CoreError::unreachable(&format!("the answer to {path} broke off"), &error)
     })?;
-    serde_json::from_slice(&body)
+    serde_json::from_slice::<serde_json::Value>(&body)
+        .and_then(serde_json::from_value)
         .map(Written::Done)
         .map_err(|error| {
             CoreError::from(format!(

@@ -94,6 +94,7 @@ function bundleCore(binary) {
     "--force",
     "--options",
     "runtime",
+    ...(process.arch === "arm64" ? ["--pagesize", "16384"] : []),
     ...(identity === "-" ? [] : ["--timestamp"]),
     "--entitlements",
     join(packaging, "Entitlements.plist"),

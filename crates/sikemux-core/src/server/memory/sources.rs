@@ -1462,7 +1462,9 @@ pub(crate) fn list_active_theses_for_stores(
         }
         match row.kind {
             EntryKind::Knowledge => {
-                let Ok(known) = serde_json::from_str::<Knowledge>(&row.body) else {
+                let Ok(known) = serde_json::from_str::<serde_json::Value>(&row.body)
+                    .and_then(serde_json::from_value::<Knowledge>)
+                else {
                     continue;
                 };
                 if known.superseded_by.is_some() || known.stale.is_some() {

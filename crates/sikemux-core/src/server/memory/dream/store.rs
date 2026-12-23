@@ -486,7 +486,8 @@ pub(in crate::server::memory) fn load_preimage(
     };
     let decompressed = zstd::stream::decode_all(Cursor::new(&blob))
         .map_err(|e| format!("failed to zstd-decompress preimage {id}: {e}"))?;
-    let held_before: Held = serde_json::from_slice(&decompressed)
+    let held_before: Held = serde_json::from_slice::<serde_json::Value>(&decompressed)
+        .and_then(serde_json::from_value)
         .map_err(|e| format!("failed to deserialize preimage {id}: {e}"))?;
     Ok(Some(LoadedPreimage {
         held_before,

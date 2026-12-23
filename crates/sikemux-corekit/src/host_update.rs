@@ -91,7 +91,9 @@ pub enum HostAction {
 
 /// How the last update ended, when one was ever recorded.
 pub fn read_outcome() -> Option<UpdateOutcome> {
-    serde_json::from_slice(&std::fs::read(OUTCOME_FILE).ok()?).ok()
+    serde_json::from_slice::<serde_json::Value>(&std::fs::read(OUTCOME_FILE).ok()?)
+        .and_then(serde_json::from_value)
+        .ok()
 }
 
 fn single_normal_component(path: &Path) -> Option<&std::ffi::OsStr> {
@@ -251,9 +253,11 @@ pub async fn ask_root(request: &HostRequest, mut seen: impl FnMut(&UpdateStep)) 
     let mut lines = BufReader::new(stream).lines();
     loop {
         let step = match lines.next_line().await {
-            Ok(Some(line)) => serde_json::from_str(&line).unwrap_or_else(|_| {
-                failed(format!("the update service said something unreadable: {line}"))
-            }),
+            Ok(Some(line)) => serde_json::from_str::<serde_json::Value>(&line)
+                .and_then(serde_json::from_value)
+                .unwrap_or_else(|_| {
+                    failed(format!("the update service said something unreadable: {line}"))
+                }),
             Ok(None) => failed(
                 "the update service stopped before it finished; see `journalctl -u 'sikemux-update@*'`"
                     .into(),

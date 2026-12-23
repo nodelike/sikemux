@@ -129,31 +129,50 @@ fn settings_path(data_dir: &Path) -> PathBuf {
     data_dir.join("config.json")
 }
 
-/// What a plugin saved in `path`, or the empty value before anything was. A
-/// file that cannot be read is an error rather than empty, so the next save
-/// never writes over what it held.
-pub fn read_file<T: DeserializeOwned + Default>(path: &Path) -> Result<T, SettingsError> {
+fn read_file_value(path: &Path) -> Result<Option<serde_json::Value>, SettingsError> {
     let unreadable = |error: &dyn fmt::Display| {
         SettingsError(format!("{} cannot be read: {error}", path.display()))
     };
     match std::fs::read(path) {
-        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| unreadable(&error)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|error| unreadable(&error)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(unreadable(&error)),
     }
 }
 
-/// Writes beside the file and moves it into place, so a crash never leaves half of it.
-pub fn write_file<T: Serialize>(path: &Path, value: &T) -> Result<(), SettingsError> {
+/// What a plugin saved in `path`, or the empty value before anything was. A
+/// file that cannot be read is an error rather than empty, so the next save
+/// never writes over what it held.
+pub fn read_file<T: DeserializeOwned + Default>(path: &Path) -> Result<T, SettingsError> {
+    match read_file_value(path)? {
+        Some(value) => serde_json::from_value(value)
+            .map_err(|error| SettingsError(format!("{} cannot be read: {error}", path.display()))),
+        None => Ok(T::default()),
+    }
+}
+
+fn write_file_value(
+    path: &Path,
+    value: serde_json::Result<serde_json::Value>,
+) -> Result<(), SettingsError> {
     let failed =
         |error: &dyn fmt::Display| SettingsError(format!("saving {}: {error}", path.display()));
     let staged = path.with_extension("json.tmp");
-    let bytes = serde_json::to_vec_pretty(value).map_err(|error| failed(&error))?;
+    let bytes = value
+        .and_then(|value| serde_json::to_vec_pretty(&value))
+        .map_err(|error| failed(&error))?;
     path.parent()
         .map_or(Ok(()), std::fs::create_dir_all)
         .and_then(|()| std::fs::write(&staged, bytes))
         .and_then(|()| std::fs::rename(&staged, path))
         .map_err(|error| failed(&error))
+}
+
+/// Writes beside the file and moves it into place, so a crash never leaves half of it.
+pub fn write_file<T: Serialize>(path: &Path, value: &T) -> Result<(), SettingsError> {
+    write_file_value(path, serde_json::to_value(value))
 }
 
 /// The plugin's settings file.
