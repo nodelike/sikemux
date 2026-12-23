@@ -421,12 +421,15 @@ impl Chat {
             activity.bind_reader(reader.downgrade());
             activity
         });
+        reader.update(cx, |reading, _| {
+            reading.live_head = Some(activity_line.clone().into());
+        });
         let footer = cx.new(|cx| {
             Footer::new(
                 stage.clone(),
                 chat.clone(),
                 calls.clone(),
-                activity_line.clone().into(),
+                activity_line.clone(),
                 vault_signal,
                 cx,
             )
@@ -523,33 +526,35 @@ impl Chat {
     }
 
     fn follow_activity(&self, cx: &mut App) {
-        let running = self.running();
-        if !running && self.reader.read(cx).live_open {
-            self.reader.update(cx, |reading, cx| {
-                reading.live_open = false;
-                cx.notify();
-            });
-        }
-        let doing = self.activity().map(|doing| {
-            if self.live_run_shown(cx) {
-                doing.without_what()
-            } else {
-                doing
-            }
-        });
-        let (thought_peek, has_live_work) = if running {
-            self.live_work_summary(cx)
-        } else {
-            (None, false)
-        };
-        let live_open = self.reader.read(cx).live_open;
+        let (live_from, thought_peek) = self.live_work(cx);
         let turn = (self.state.as_ref())
             .and_then(|head| head.turn.as_ref())
             .filter(|_| !self.is_new(cx));
+        let doing = self.activity();
+        // Work the reader opened folds again once it is over or another message takes over, and
+        // is headed by the line only while the line says what the agent is doing.
+        let (was_open, was_headed) = {
+            let reading = self.reader.read(cx);
+            (reading.live_open.clone(), reading.live_headed)
+        };
+        let open = was_open
+            .clone()
+            .filter(|open| Some(open) == live_from.as_ref());
+        let headed = open.is_some() && doing.is_some() && turn.is_none_or(|turn| turn.on.is_none());
+        if (&open, headed) != (&was_open, was_headed) {
+            self.reader.update(cx, |reading, cx| {
+                (reading.live_open, reading.live_headed) = (open, headed);
+                cx.notify();
+            });
+        }
+        let doing = doing.map(|doing| match self.live_run_shown(cx) {
+            true => doing.without_what(),
+            false => doing,
+        });
         let step = doing.as_ref().map(status::Doing::whole);
         self.activity_line.update(cx, |activity, cx| {
             activity.set_turn(turn, cx);
-            activity.set_live(thought_peek, has_live_work, live_open, cx);
+            activity.set_live(thought_peek, live_from, headed, cx);
             activity.set(doing, cx)
         });
         let transcript = self.transcript.clone();
@@ -560,50 +565,33 @@ impl Chat {
         });
     }
 
-    fn live_work_summary(&self, cx: &App) -> (Option<SharedString>, bool) {
+    /// The first row of the work `Quiet` tucks away while the turn runs, when it has any, and
+    /// a line of its latest thought.
+    fn live_work(&self, cx: &App) -> (Option<String>, Option<SharedString>) {
         let transcript = self.transcript.read(cx);
         let rows = transcript.rows();
-        let mut thought_peek = None;
-        let mut has_live_work = false;
-        for row in rows.iter().rev() {
-            if row.message.role != ChatRole::Assistant
-                || row.message.fold.is_some()
-                || row.message.team.is_some()
-            {
-                break;
-            }
-            for part in row.message.parts.iter().rev() {
-                match part {
-                    ChatPart::Thought { text, .. } => {
-                        has_live_work = true;
-                        if thought_peek.is_none() {
-                            thought_peek = rows::thought_preview(text);
-                        }
-                    }
-                    ChatPart::Tool {
-                        page: None,
-                        deliverables: None,
-                        app: None,
-                        gif: None,
-                        failure: None,
-                        ..
-                    } => {
-                        has_live_work = true;
-                    }
-                    _ => {}
-                }
-            }
-            if row.message.opens_turn.is_some() {
-                break;
-            }
+        let Some(from) = rows::live_from(rows, self.running()) else {
+            return (None, None);
+        };
+        let live = rows.get(from..).unwrap_or_default();
+        let mut work = (live.iter().rev())
+            .flat_map(|row| row.message.parts.iter().rev())
+            .filter(|part| rows::tucked_while_live(part))
+            .peekable();
+        if work.peek().is_none() {
+            return (None, None);
         }
-        (thought_peek, has_live_work)
+        let thought_peek = work.find_map(|part| match part {
+            ChatPart::Thought { text, .. } => rows::thought_preview(text),
+            _ => None,
+        });
+        (live.first().map(|row| row.message.id.clone()), thought_peek)
     }
 
     fn live_run_shown(&self, cx: &App) -> bool {
         let detail = detail::current(cx);
         let reading = self.reader.read(cx);
-        if detail == sikemux_view::prefs::ChatDetail::Quiet && !reading.live_open {
+        if detail == sikemux_view::prefs::ChatDetail::Quiet && !reading.live_headed {
             return false;
         }
         let Some(active) = self

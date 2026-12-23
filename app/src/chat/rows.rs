@@ -97,27 +97,32 @@ fn preceding_system_count(rows: &[ChatRow], ix: usize) -> u64 {
     count
 }
 
-fn is_in_live_turn(rows: &[ChatRow], ix: usize, running: bool) -> bool {
-    if !running || ix >= rows.len() {
-        return false;
+/// Where the work of the turn still running starts: the agent's rows at the end of the chat
+/// that no fold has taken yet, back to where the agent began them.
+pub(super) fn live_from(rows: &[ChatRow], running: bool) -> Option<usize> {
+    if !running {
+        return None;
     }
-    let mut start = rows.len();
-    while start > 0 {
-        let Some(candidate) = rows.get(start - 1).map(|row| &row.message) else {
+    let mut from = rows.len();
+    while let Some(message) = from
+        .checked_sub(1)
+        .and_then(|at| rows.get(at))
+        .map(|row| &row.message)
+    {
+        if message.role != ChatRole::Assistant || message.fold.is_some() || message.team.is_some() {
             break;
-        };
-        if candidate.role == ChatRole::Assistant && candidate.fold.is_none() {
-            start -= 1;
-        } else {
+        }
+        from -= 1;
+        if message.opens_turn.is_some() {
             break;
         }
     }
-    ix >= start
+    (from < rows.len()).then_some(from)
 }
 
 /// Parts tucked while an agent is actively streaming in `Quiet` mode until the reader clicks the
 /// live bar to expand them (replies, artifacts, failures, and system dividers always stay visible).
-fn part_tucked_while_live(part: &ChatPart) -> bool {
+pub(super) fn tucked_while_live(part: &ChatPart) -> bool {
     matches!(
         part,
         ChatPart::Thought { .. }
@@ -213,12 +218,16 @@ pub(super) fn row(
                     (before.message.fold.as_ref()).is_none_or(|before| before.id != fold.id)
                 }))
     });
-    let live_tuck = detail == ChatDetail::Quiet
-        && !user
-        && team.is_none()
-        && fold.is_none()
-        && !looks.reading.live_open
-        && is_in_live_turn(rows, ix, looks.reading.running.get());
+    let live_from = live_from(rows, looks.reading.running.get())
+        .filter(|from| detail == ChatDetail::Quiet && ix >= *from);
+    let live_open = looks.reading.live_headed
+        && (live_from.and_then(|from| rows.get(from)))
+            .is_some_and(|first| looks.reading.live_open.as_ref() == Some(&first.message.id));
+    let live_tuck = live_from.is_some() && !live_open;
+    // The line that says what the agent is doing heads the work it opened, which runs on under it.
+    let live_head = (live_open && live_from == Some(ix))
+        .then(|| looks.reading.live_head.clone())
+        .flatten();
     let work_shown = if user || team_open {
         1.
     } else if team.is_some() {
@@ -233,7 +242,7 @@ pub(super) fn row(
     };
     let mut segments: Vec<(bool, Vec<&ChatPart>)> = Vec::new();
     for (index, part) in message.parts.iter().enumerate() {
-        if live_tuck && part_tucked_while_live(part) {
+        if live_tuck && tucked_while_live(part) {
             continue;
         }
         let tucked = match team {
@@ -352,7 +361,12 @@ pub(super) fn row(
                 .text_color(Tokens::get(cx).text_tertiary),
             )
     });
-    if parts.is_empty() && message.letters.is_empty() && summary.is_none() && !carried {
+    if parts.is_empty()
+        && message.letters.is_empty()
+        && summary.is_none()
+        && live_head.is_none()
+        && !carried
+    {
         return div().children(lost).into_any_element();
     }
     let lettered = !message.letters.is_empty();
@@ -448,6 +462,7 @@ pub(super) fn row(
                     .flex_col()
                     .gap(px(PART_GAP))
                     .min_w_0()
+                    .children(live_head)
                     .children(summary)
                     .children(parts)
                     .children(left_out(row, looks, cx)),
@@ -2612,25 +2627,7 @@ pub(super) fn part(
             };
             let detail = super::detail::current(cx);
             if detail == ChatDetail::Quiet {
-                return div()
-                    .w_full()
-                    .min_w_0()
-                    .pl(SPACE_3)
-                    .py(SPACE_0)
-                    .border_l(crate::theme::border())
-                    .border_color(looks.rule)
-                    .flex()
-                    .flex_col()
-                    .gap(SPACE_1)
-                    .child(
-                        div()
-                            .text_size(crate::theme::ui_text(TEXT_2XS_H))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(looks.faint)
-                            .child(t!("Thought")),
-                    )
-                    .child(rendered)
-                    .into_any_element();
+                return rendered;
             }
             let thought_key = format!("thought:{}:{}", row.message.id, part.id());
             let default_open = detail == ChatDetail::Full;
@@ -2652,14 +2649,7 @@ pub(super) fn part(
             }
             let head = fold_toggle_with(&thought_key, open, default_open, says, looks).min_w_0();
             let opened = unfolding(&thought_key, open, window, cx, |_, _| {
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .pt(SPACE_1)
-                    .pl(SPACE_3)
-                    .border_l(crate::theme::border())
-                    .border_color(looks.rule)
-                    .child(rendered)
+                div().w_full().min_w_0().pt(SPACE_1).child(rendered)
             });
             div()
                 .w_full()

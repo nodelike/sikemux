@@ -52,7 +52,9 @@ pub struct Activity {
     agent: Option<AgentRow>,
     reader: Option<WeakEntity<super::Reading>>,
     thought_peek: Option<SharedString>,
-    has_live_work: bool,
+    /// The first row of the work the running turn has tucked away, when it has any.
+    live_from: Option<String>,
+    /// The reader opened that work, so the line heads it in the rows rather than closing them.
     live_open: bool,
     label: Option<Doing>,
     /// The words the label had before, fading out as the new ones fade in, and since when.
@@ -126,7 +128,7 @@ impl Activity {
             agent: None,
             reader: None,
             thought_peek: None,
-            has_live_work: false,
+            live_from: None,
             live_open: false,
             label: None,
             before: None,
@@ -141,19 +143,29 @@ impl Activity {
     pub fn set_live(
         &mut self,
         thought_peek: Option<SharedString>,
-        has_live_work: bool,
+        live_from: Option<String>,
         live_open: bool,
         cx: &mut Context<Self>,
     ) {
         if self.thought_peek != thought_peek
-            || self.has_live_work != has_live_work
+            || self.live_from != live_from
             || self.live_open != live_open
         {
             self.thought_peek = thought_peek;
-            self.has_live_work = has_live_work;
+            self.live_from = live_from;
             self.live_open = live_open;
             cx.notify();
         }
+    }
+
+    /// Whether the line says what the agent is doing, rather than how its turn stands.
+    pub(super) fn says_doing(&self) -> bool {
+        self.label.is_some() && self.turn.as_ref().is_none_or(|turn| turn.on.is_none())
+    }
+
+    /// Whether the rows draw the line over the work it opened, in place of the footer.
+    pub(super) fn heads_rows(&self) -> bool {
+        self.live_open && self.says_doing()
     }
 
     pub fn wear(&mut self, agent: &AgentRow, bench: WeakEntity<Workbench>, cx: &mut Context<Self>) {
@@ -400,8 +412,9 @@ impl Render for Activity {
                     .child(before.clone())
             }));
         let quiet = super::detail::current(cx) == sikemux_view::prefs::ChatDetail::Quiet;
-        let expandable = quiet && self.has_live_work;
-        let live_open = self.live_open;
+        let live_from = self.live_from.clone().filter(|_| quiet);
+        let expandable = live_from.is_some();
+        let live_open = self.live_open && expandable;
         let matrix = div().flex_none().child(crate::ui::state_mark::twinkle(
             SharedString::from(format!("activity-matrix:{}", cx.entity_id())),
             t.accent,
@@ -428,7 +441,7 @@ impl Render for Activity {
             ))
         });
         let reader = self.reader.clone();
-        let activity_entity = cx.entity().downgrade();
+        let chat = (self.bench.clone()).zip(self.agent.as_ref().map(|agent| agent.id.clone()));
         let hover_bg = t.surface_hover;
         let bar = div()
             .id(SharedString::from(format!(
@@ -447,18 +460,22 @@ impl Render for Activity {
                 bar.cursor_pointer()
                     .hover(move |bar| bar.bg(hover_bg))
                     .clicks(move |_, _, cx| {
-                        let Some(reader) = reader.as_ref().and_then(WeakEntity::upgrade) else {
+                        let (Some(reader), Some((bench, agent))) =
+                            (reader.as_ref().and_then(WeakEntity::upgrade), &chat)
+                        else {
                             return;
                         };
-                        let now = reader.update(cx, |reading, cx| {
-                            reading.live_open = !reading.live_open;
-                            cx.notify();
-                            reading.live_open
-                        });
-                        activity_entity
-                            .update(cx, |activity, cx| {
-                                activity.live_open = now;
-                                cx.notify();
+                        let opened = (!live_open).then(|| live_from.clone()).flatten();
+                        bench
+                            .update(cx, |bench, cx| {
+                                let Some(chat) = bench.chats.open.get(agent) else {
+                                    return;
+                                };
+                                reader.update(cx, |reading, cx| {
+                                    reading.live_open = opened;
+                                    cx.notify();
+                                });
+                                chat.follow_activity(cx);
                             })
                             .ok();
                     })
@@ -477,6 +494,9 @@ impl Render for Activity {
             })
             .children(peek)
             .children(chevron);
+        if live_open {
+            return div().flex().min_w_0().child(bar).into_any_element();
+        }
         centred(div().px(px(22.)).child(bar), cx)
             .pt(SPACE_3)
             .into_any_element()

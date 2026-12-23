@@ -200,18 +200,24 @@ fn closes_with_writing(parts: &[(usize, usize, &ChatPart)]) -> bool {
     )
 }
 
-/// A finished turn folds behind the writing it closed with, or the messages it sent when it
-/// closed with none. One that was stopped or failed before closing with any stays open.
-fn work_fold(rows: &[Row], start: usize, end: usize) -> Option<TurnFold> {
-    let parts = turn_parts(rows, start, end);
-    let wrote = closes_with_writing(&parts);
-    let finished = || {
-        rows.iter()
+/// Whether the run `start..=end` is over: its turn ended with it, or a later row took over from
+/// it, as a steer or a message that lands mid-turn does.
+fn run_over(rows: &[Row], start: usize, end: usize) -> bool {
+    end + 1 < rows.len()
+        || rows
+            .iter()
             .take(end + 1)
             .skip(start)
             .any(|row| row.finished)
-    };
-    if !wrote && !finished() {
+}
+
+/// A finished turn folds behind the writing it closed with, or the messages it sent when it
+/// closed with none. One that was stopped or failed before closing with any stays open for as
+/// long as nothing follows it.
+fn work_fold(rows: &[Row], start: usize, end: usize) -> Option<TurnFold> {
+    let parts = turn_parts(rows, start, end);
+    let wrote = closes_with_writing(&parts);
+    if !wrote && !run_over(rows, start, end) {
         return None;
     }
     let is_reply: fn(&ChatPart) -> bool = if wrote { is_reply } else { is_reply_or_sent };
@@ -518,12 +524,7 @@ fn inspect_wake(
 ) -> Option<CandidateWake> {
     let parts = turn_parts(rows, asst_start, asst_end);
     let wrote = closes_with_writing(&parts);
-    let finished = rows
-        .iter()
-        .take(asst_end + 1)
-        .skip(asst_start)
-        .any(|row| row.finished);
-    if !wrote && !finished {
+    if !wrote && !run_over(rows, asst_start, asst_end) {
         return None;
     }
     let is_reply_fn: fn(&ChatPart) -> bool = if wrote { is_reply } else { is_reply_or_sent };
@@ -780,12 +781,7 @@ fn can_join_stretch_back(rows: &[Row], run_start: usize, run_end: usize) -> bool
     }
     let parts = turn_parts(rows, run_start, run_end);
     let wrote = closes_with_writing(&parts);
-    let finished = rows
-        .iter()
-        .take(run_end + 1)
-        .skip(run_start)
-        .any(|row| row.finished);
-    if !finished || wrote {
+    if wrote || !run_over(rows, run_start, run_end) {
         return false;
     }
     let from = reply_from(&parts, is_reply_or_sent);
@@ -814,6 +810,17 @@ fn stretch_settle_start(rows: &[Row], from: usize) -> usize {
         .get(start)
         .is_some_and(|row| row.msg.role == ChatRole::Assistant)
     {
+        while start > 0 && !opens_run(rows, start) {
+            start -= 1;
+        }
+    }
+    // A run that had no fold may get one now that a row follows it.
+    if start > 0
+        && rows
+            .get(start - 1)
+            .is_some_and(|row| row.msg.role == ChatRole::Assistant && row.msg.fold.is_none())
+    {
+        start -= 1;
         while start > 0 && !opens_run(rows, start) {
             start -= 1;
         }
