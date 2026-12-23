@@ -232,7 +232,6 @@ final class TranscriptController: UIViewController, UICollectionViewDelegate, UI
         }
         self.drawn = drawn
         guard initial || reordered || !changed.isEmpty || reconfigureHeader || reconfigureFooter else {
-            askForEarlierInReach()
             return
         }
         var snapshot: NSDiffableDataSourceSnapshot<Int, Item>
@@ -254,12 +253,32 @@ final class TranscriptController: UIViewController, UICollectionViewDelegate, UI
         if !edges.isEmpty { snapshot.reconfigureItems(edges) }
         source.apply(snapshot, animatingDifferences: false)
         if pinned { stickToEnd() }
-        askForEarlierInReach()
     }
 
-    /// Earlier rows are fetched as the top comes into reach, including a chat too short to scroll at all.
+    static func shouldAutoLoadEarlier(
+        hasEarlier: Bool,
+        pinned: Bool,
+        contentHeight: CGFloat,
+        visibleHeight: CGFloat,
+        distanceFromTop: CGFloat
+    ) -> Bool {
+        hasEarlier && !pinned && contentHeight > visibleHeight + 1 && distanceFromTop < earlierReach
+    }
+
+    /// Earlier rows are fetched only once the reader scrolls up into reach on an overflowing transcript.
     private func askForEarlierInReach() {
-        guard hasEarlier, collection.contentOffset.y + collection.adjustedContentInset.top < Self.earlierReach else {
+        let inset = collection.adjustedContentInset
+        let visibleHeight = collection.bounds.height - inset.top - inset.bottom
+        let distanceFromTop = collection.contentOffset.y + inset.top
+        guard
+            Self.shouldAutoLoadEarlier(
+                hasEarlier: hasEarlier,
+                pinned: pinned,
+                contentHeight: collection.contentSize.height,
+                visibleHeight: visibleHeight,
+                distanceFromTop: distanceFromTop
+            )
+        else {
             return
         }
         loadEarlier()
@@ -328,12 +347,13 @@ final class TranscriptController: UIViewController, UICollectionViewDelegate, UI
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
         let fromEnd = bottomOffset - scrollView.contentOffset.y
-        if scrollView.isDragging || scrollView.isDecelerating {
+        let userScrolling = scrollView.isDragging || scrollView.isDecelerating
+        if userScrolling {
             pinned = fromEnd < Self.pinSlack
         }
         let away = !pinned && fromEnd > Self.pinSlack
         if scroll?.away != away { scroll?.away = away }
-        askForEarlierInReach()
+        if userScrolling { askForEarlierInReach() }
     }
 
     func scrollViewDidEndScrollingAnimation(_ scrollView: UIScrollView) {

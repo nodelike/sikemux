@@ -11,15 +11,25 @@ enum ChatDetailFolding {
         return false
     }
 
-    /// When `messages[index]` is a routine system row right before a folded assistant turn, returns that turn's fold.
-    static func tuckedByFollowingWork(_ messages: [ChatMessage], at index: Int) -> WorkFold? {
-        guard index >= 0, index < messages.count, isTuckableSystemRow(messages[index]) else { return nil }
-        var next = index + 1
-        while next < messages.count, isTuckableSystemRow(messages[next]) { next += 1 }
-        guard next < messages.count else { return nil }
-        let candidate = messages[next]
-        guard candidate.role == .assistant, candidate.team == nil else { return nil }
-        return candidate.fold
+    /// Indices of routine system rows tucked into a following collapsed `Worked for Ns` curtain in `Quiet`.
+    static func tuckedByFollowingWork(
+        _ messages: [ChatMessage],
+        detail: ChatDetail,
+        isWorkOpen: (String) -> Bool
+    ) -> Set<Int> {
+        guard detail.normalized == .quiet else { return [] }
+        var tucked = Set<Int>()
+        for (index, row) in messages.enumerated() {
+            guard row.role == .assistant, row.team == nil, let fold = row.fold, row.id == fold.id,
+                !isWorkOpen(fold.id)
+            else { continue }
+            var cursor = index - 1
+            while cursor >= 0, isTuckableSystemRow(messages[cursor]) {
+                tucked.insert(cursor)
+                cursor -= 1
+            }
+        }
+        return tucked
     }
 
     /// Number of routine team/trigger messages tucked immediately before a folded assistant row.

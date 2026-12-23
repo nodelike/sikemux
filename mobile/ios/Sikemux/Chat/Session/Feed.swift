@@ -171,10 +171,13 @@ final class Feed {
                 let page = try await Task.detached { try JSONDecoder().decode(ChatPage.self, from: Data(json.utf8)) }
                     .value
                 guard let self, generation == self.generation else { return false }
-                chat.addPage(page)
+                var sanitized = page
+                sanitized.olderBefore = page.olderBefore.flatMap { $0 < before ? $0 : nil }
+                let beforeCount = chat.messages.count
+                chat.addPage(sanitized)
                 touched.all = true
                 earlier = .idle
-                return true
+                return chat.messages.count > beforeCount || sanitized.olderBefore != nil
             } catch {
                 guard let self, generation == self.generation else { return false }
                 if case MobileError.Refused = error {

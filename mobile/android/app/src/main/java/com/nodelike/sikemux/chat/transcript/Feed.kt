@@ -203,10 +203,12 @@ class Feed(
                             WireJson.decodeFromString<ChatPage>(raw)
                         }
                     if (expectedGen != generation) return@async false
-                    chat = chat.addPage(page)
+                    val nextOlder = page.olderBefore?.takeIf { it < before }
+                    val beforeCount = chat.messages.size
+                    chat = chat.addPage(page.copy(olderBefore = nextOlder))
                     touched = touched.copy(all = true)
                     earlier = EarlierState.Idle
-                    true
+                    chat.messages.size > beforeCount || nextOlder != null
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (_: MobileException.Refused) {
