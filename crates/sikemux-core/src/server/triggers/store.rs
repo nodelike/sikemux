@@ -241,7 +241,8 @@ impl Triggers {
                     | TriggerWhen::Daily { .. } => trigger.next_at.is_some(),
                     TriggerWhen::Ci { .. }
                     | TriggerWhen::Webhook { .. }
-                    | TriggerWhen::Mod { .. } => true,
+                    | TriggerWhen::Mod { .. }
+                    | TriggerWhen::Mail { .. } => true,
                 }
             });
         active
