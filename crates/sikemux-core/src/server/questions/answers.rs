@@ -81,8 +81,13 @@ pub(crate) async fn answer_from_client(
     params: AnswersParams,
 ) -> crate::server::CoreResult<()> {
     let mut fallback = Vec::new();
+    let mut answered_via_calls = HashSet::new();
     for mut given in params.answers {
+        if answered_via_calls.contains(&given.id) {
+            continue;
+        }
         if let Some(call) = super::person_calls::asked_by(core, &given.id) {
+            let covered = core.person_calls().questions_of(&call.id);
             given.written_out();
             let option = given
                 .choice
@@ -97,6 +102,7 @@ pub(crate) async fn answer_from_client(
                 ..sikemux_view::calls::AnswerCallParams::default()
             };
             super::person_calls::answer(core, peer, answer_params).await?;
+            answered_via_calls.extend(covered);
         } else {
             fallback.push(given);
         }
@@ -152,7 +158,7 @@ pub(crate) async fn answer_all(core: &Arc<Core>, mut params: AnswersParams) -> R
                 .open
                 .iter()
                 .find(|question| question.id == given.id)
-                .ok_or("That question has been answered already")?;
+                .ok_or(sikemux_calls::questions::ALREADY_ANSWERED)?;
             let text = answer_text(question, &given)?;
             let held = (state.open.iter())
                 .filter(|open| question.holds.contains(&open.id))

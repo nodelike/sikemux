@@ -1,19 +1,20 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use sikemux_calls::questions::AnswerParams;
+use sikemux_calls::questions::{AnswerParams, ALREADY_ANSWERED};
 use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;
 use sikemux_view::calls::{AnswerCallParams, CallAnswer, CallClient, CallResult, PersonCall};
+use sikemux_wire::protocol::ErrorKind;
 
 use super::{
-    attached, client_of, kept, key_of, open, AfterStart, Source, ACCOUNT_REFUSED, GONE,
+    attached, client_of, gone, kept, key_of, open, AfterStart, Source, ACCOUNT_REFUSED, GONE,
     NOT_A_CLIENT, ORG_WAITING, TEAMMATE_TRUST, TEAMMATE_WORK_REQUEST,
 };
 use crate::server::access::Peer;
 use crate::server::desktop_holds::{self, DesktopHolds};
 use crate::server::repo_state::RepoParts;
-use crate::server::{Core, CoreResult};
+use crate::server::{Core, CoreError, CoreResult};
 
 /// The option of a held action that lets it run once.
 pub const HOLD_ALLOW: &str = "allow";
@@ -78,8 +79,11 @@ pub async fn answer(core: &Arc<Core>, peer: &Peer, params: AnswerCallParams) -> 
     let core = core.clone();
     let mut delivering = tokio::spawn(async move {
         let reached = Box::pin(deliver(&core, &call, &source, typed, params.paths)).await;
-        if reached.is_err() {
+        if let Err(ref error) = reached {
             core.person_calls().reopen(&call.id);
+            if error.kind == Some(ErrorKind::NotPending) {
+                core.person_calls().settle(&call.id, CallResult::Withdrawn);
+            }
             core.person_calls().changed(&core);
         }
         reached
@@ -122,7 +126,7 @@ pub(super) async fn deliver(
             let index = |option: &String| call.options.iter().position(|known| known.id == *option);
             let ids = core.person_calls().questions_of(&call.id);
             if ids.is_empty() {
-                return Err(GONE.into());
+                return Err(gone());
             }
             let answered_by = match &answer.by {
                 CallClient::Teammate { name, .. } => Some(name.clone()),
@@ -130,7 +134,12 @@ pub(super) async fn deliver(
             };
             let mut failed = None;
             let mut delivered = Vec::new();
+            let mut already_answered = Vec::new();
             for id in ids {
+                if !(core.repo_above().questions_is_open)(core, &id) {
+                    already_answered.push(id);
+                    continue;
+                }
                 let params = AnswerParams {
                     id: id.clone(),
                     answer: typed.clone(),
@@ -141,15 +150,19 @@ pub(super) async fn deliver(
                 };
                 match (core.repo_above().questions_answer)(core, params).await {
                     Ok(()) => delivered.push(id),
+                    Err(error) if error == ALREADY_ANSWERED => already_answered.push(id),
                     Err(error) => failed = failed.or(Some(error)),
                 }
             }
             if let Some(error) = failed {
-                for id in delivered {
+                for id in delivered.into_iter().chain(already_answered) {
                     core.person_calls()
                         .leave_source(&call.id, Source::Question(id));
                 }
                 return Err(error.into());
+            }
+            if delivered.is_empty() {
+                return Err(CoreError::of(ErrorKind::NotPending, ALREADY_ANSWERED));
             }
             core.person_calls().settle(&call.id, CallResult::Heard);
         }
@@ -313,10 +326,10 @@ async fn redeliver(core: &Arc<Core>, id: &str) {
             return;
         }
     }
-    if deliver(core, &call, &source, typed, Vec::new())
-        .await
-        .is_err()
-    {
+    if let Err(error) = deliver(core, &call, &source, typed, Vec::new()).await {
         core.person_calls().reopen(id);
+        if error.kind == Some(ErrorKind::NotPending) {
+            core.person_calls().settle(id, CallResult::Withdrawn);
+        }
     }
 }
