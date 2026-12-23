@@ -1,75 +1,11 @@
 package com.nodelike.sikemux.chat.transcript
 
 import com.nodelike.sikemux.core.AgentLetter
-import com.nodelike.sikemux.core.ChatDetail
-import com.nodelike.sikemux.core.ChatMessage
 import com.nodelike.sikemux.core.ChatPart
 import com.nodelike.sikemux.core.ChatRole
-import com.nodelike.sikemux.core.LetterKind
-import com.nodelike.sikemux.core.NoticeSeverity
 import com.nodelike.sikemux.core.ToolStatus
-import com.nodelike.sikemux.core.normalized
 
 internal object ChatDetailFolding {
-    fun isTuckableSystemRow(row: ChatMessage): Boolean {
-        val letters = row.letters
-        if (!letters.isNullOrEmpty()) {
-            return letters.all { letter ->
-                letter.kind != LetterKind.ANSWER &&
-                    (letter.trigger == null || letter.trigger.request == null)
-            }
-        }
-        if (row.role != ChatRole.ASSISTANT || row.fold != null) return false
-        if (row.parts.isEmpty()) return false
-        return row.parts.all(::isTuckableSystemPart)
-    }
-
-    private fun isTuckableSystemPart(part: ChatPart): Boolean =
-        when (part) {
-            is ChatPart.Notice -> true
-            is ChatPart.Tasks -> true
-            is ChatPart.AgentNotice ->
-                part.notice.severity == NoticeSeverity.INFO &&
-                    part.notice.closedCard == null &&
-                    part.notice.signIn == null
-            else -> false
-        }
-
-    fun tuckedByFollowingWork(
-        messages: List<ChatMessage>,
-        detail: ChatDetail,
-        isWorkOpen: (String) -> Boolean,
-    ): Map<Int, String> {
-        if (detail.normalized() != ChatDetail.QUIET) return emptyMap()
-        val tucked = HashMap<Int, String>()
-        for ((index, row) in messages.withIndex()) {
-            val fold = row.fold
-            if (fold != null && row.id == fold.id && !isWorkOpen(fold.id)) {
-                var cursor = index - 1
-                while (cursor >= 0 && isTuckableSystemRow(messages[cursor])) {
-                    tucked[cursor] = fold.id
-                    cursor -= 1
-                }
-            }
-        }
-        return tucked
-    }
-
-    fun precedingSystemCount(
-        messages: List<ChatMessage>,
-        workIndex: Int,
-        detail: ChatDetail,
-    ): Int {
-        if (detail.normalized() != ChatDetail.QUIET) return 0
-        var count = 0
-        var cursor = workIndex - 1
-        while (cursor >= 0 && isTuckableSystemRow(messages[cursor])) {
-            count += 1
-            cursor -= 1
-        }
-        return count
-    }
-
     fun liveTurnStart(rows: ChatRows): Int? {
         if (!rows.running) return null
         val messages = rows.messages
@@ -152,8 +88,6 @@ internal object ChatDetailFolding {
         val raw = answers.firstOrNull { !it.question.isNullOrBlank() }?.question ?: return null
         return thoughtPreview(raw, maxChars = maxChars)
     }
-
-    fun extraMessagesLabel(count: Int): String = if (count == 1) "1 message" else "$count messages"
 
     fun attachmentCountLabel(count: Int): String = if (count == 1) "1 attachment" else "$count attachments"
 

@@ -1,0 +1,5 @@
+<agent-message from="Trigger" agent-id="trigger">
+Recheck the sync
+
+Open the dashboard again.
+</agent-message>

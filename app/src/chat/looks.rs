@@ -273,6 +273,17 @@ impl Looks {
                     })
                 },
             )),
+            file_chip: Some(Rc::new({
+                let (bench, agent, files) = (bench.clone(), agent.clone(), files.clone());
+                move |name: &str, kind, size, cx: &mut App| {
+                    let (bench, agent, files) = (bench.clone(), agent.clone(), files.clone());
+                    let pressed: gpui_transcript::OnFile =
+                        Rc::new(move |name, kind, press, window, cx| {
+                            files::pressed(&agent, &files, &bench, (name, kind, press), window, cx)
+                        });
+                    Some(super::path_chip::chip(name, kind, size, pressed, cx))
+                }
+            })),
             link_title: Some(Rc::new(|title, window, cx| {
                 crate::ui::tooltip(title)(window, cx)
             })),

@@ -14,7 +14,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -31,65 +30,8 @@ import com.nodelike.sikemux.design.AgentBuddyMark
 import com.nodelike.sikemux.design.BrandMark
 import com.nodelike.sikemux.design.BuddyFace
 import com.nodelike.sikemux.design.BuddyState
-import com.nodelike.sikemux.design.Hairline
 import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxTheme
-import com.nodelike.sikemux.design.mixedWith
-import com.nodelike.sikemux.haptics.Haptics
-
-@Composable
-fun WorkSummaryRow(
-    tookMs: Long?,
-    calls: Long,
-    thought: Boolean,
-    open: Boolean,
-    provider: String,
-    chief: Boolean,
-    onToggle: () -> Unit,
-    modifier: Modifier = Modifier,
-    face: AgentFace? = null,
-    extraMessages: Int = 0,
-) {
-    val palette = SikemuxTheme.palette
-    val typography = SikemuxTheme.typography
-    val ink = palette.ink.mixedWith(palette.inkDim, 0.6f)
-    val worked = ChatWords.worked(tookMs, thought)
-    Column(modifier = modifier.fillMaxWidth().padding(top = 8.dp, bottom = 4.dp)) {
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            modifier =
-                Modifier
-                    .height(24.dp)
-                    .clickable {
-                        Haptics.treeFold(!open)
-                        onToggle()
-                    },
-        ) {
-            AgentMarkIcon(provider = provider, chief = chief, sizeDp = 17f, face = face)
-            Text(text = worked, style = typography.ui(12.5f), color = ink)
-            if (calls > 0L) {
-                Text(text = "·", style = typography.ui(12.5f), color = ink)
-                Text(text = ChatWords.calls(calls.toInt()), style = typography.ui(12.5f), color = ink)
-            }
-            if (extraMessages > 0) {
-                Text(text = "·", style = typography.ui(12.5f), color = ink)
-                Text(
-                    text = ChatDetailFolding.extraMessagesLabel(extraMessages),
-                    style = typography.ui(12.5f),
-                    color = ink,
-                )
-            }
-            BrandMark(
-                vector = PhoneIcons.Chevron,
-                size = 10.dp,
-                tint = ink.copy(alpha = 0.7f),
-                modifier = Modifier.rotate(if (open) 90f else 0f),
-            )
-        }
-        Hairline(color = palette.ink.copy(alpha = 0.14f), modifier = Modifier.padding(top = 4.dp))
-    }
-}
 
 @Composable
 fun AgentMarkIcon(

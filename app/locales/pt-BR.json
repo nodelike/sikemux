@@ -4167,12 +4167,10 @@
   "{work}: {problem}": "{work}: {problem}",
   "~/.ssh/config did not open: {error}": "~/.ssh/config não abriu: {error}",
   "~{thousands}k tokens": "~{thousands} mil tokens",
-  "· 1 tool call": "· 1 chamada de ferramenta",
   "· @{name} carried on": "· @{name} continuou",
   "· new issue by sikemux-bot": "· nova issue por sikemux-bot",
   "· new issue by sikemux-bot, reported by @{handle}": "· nova issue por sikemux-bot, relatada por @{handle}",
   "· shown {ago}": "· exibido {ago}",
-  "· {calls} tool calls": "· {calls} chamadas de ferramentas",
   "“{text}”": "“{text}”",
   "“{title}” will be removed from disk for good and can no longer be resumed.": "“{title}” será removido do disco para sempre e não poderá mais ser retomado.",
   "… More in the chat": "… Mais no chat"

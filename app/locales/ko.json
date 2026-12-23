@@ -4167,12 +4167,10 @@
   "{work}: {problem}": "{work}: {problem}",
   "~/.ssh/config did not open: {error}": "~/.ssh/config를 열 수 없음: {error}",
   "~{thousands}k tokens": "토큰 약 {thousands}천 개",
-  "· 1 tool call": "· 도구 호출 1회",
   "· @{name} carried on": "· @{name}이(가) 계속 진행함",
   "· new issue by sikemux-bot": "· sikemux-bot의 새 이슈",
   "· new issue by sikemux-bot, reported by @{handle}": "· sikemux-bot의 새 이슈 (@{handle} 신고)",
   "· shown {ago}": "· {ago} 표시됨",
-  "· {calls} tool calls": "· 도구 호출 {calls}회",
   "“{text}”": "“{text}”",
   "“{title}” will be removed from disk for good and can no longer be resumed.": "“{title}”이(가) 디스크에서 완전히 제거되어 더 이상 재개할 수 없습니다.",
   "… More in the chat": "… 나머지는 채팅에서"

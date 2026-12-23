@@ -5,7 +5,10 @@ import android.content.Intent
 import android.net.Uri
 import com.nodelike.sikemux.BuildConfig
 import com.nodelike.sikemux.core.ShowcaseWorld
+import com.nodelike.sikemux.core.WireJson
 import com.nodelike.sikemux.home.HomeTab
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonObject
 import java.io.File
 
 internal data class ShowcaseLaunch(
@@ -23,6 +26,7 @@ internal object ShowcaseHarness {
     const val CHAT_CHIEF = "showcase-chief"
     const val CHAT_ADAPTER_HUNT = "showcase-adapter-hunt"
     const val CHAT_PAGE_SHOWN = "showcase-page-shown"
+    const val CHAT_QUIET_STRETCH = "showcase-quiet-stretch"
     const val CALL_DB_MIGRATION = "showcase-call-1"
     const val CALL_PROD_SECRET = "showcase-call-2"
     const val PAGE_PERF_REPORT = "showcase-page-1"
@@ -55,6 +59,7 @@ internal object ShowcaseHarness {
     ): Triple<Route, HomeTab, Boolean> =
         when (scene) {
             "chat" -> Triple(Route.Chat(core = core, agentId = CHAT_ADAPTER_HUNT), HomeTab.Agents, false)
+            "quiet_stretch" -> Triple(Route.Chat(core = core, agentId = CHAT_QUIET_STRETCH), HomeTab.Agents, false)
             "call", "ask" -> Triple(Route.Call(core = core, callId = CALL_DB_MIGRATION), HomeTab.Asks, false)
             "secret_call" -> Triple(Route.Call(core = core, callId = CALL_PROD_SECRET), HomeTab.Asks, false)
             "artifact", "page" ->
@@ -74,22 +79,28 @@ internal object ShowcaseHarness {
     private fun buildBundledWorld(context: Context): ShowcaseWorld {
         val adapterChat = readAsset(context, "showcase/adapter-hunt.json") ?: ShowcaseFixtures.fallbackChatJson()
         val pageChat = readAsset(context, "showcase/page-shown.json") ?: ShowcaseFixtures.fallbackChatJson()
-        return buildWorld(adapterChat, pageChat, System.currentTimeMillis())
+        val stretchChat = readAsset(context, "showcase/quiet-stretch.json")
+        return buildWorld(adapterChat, pageChat, System.currentTimeMillis(), stretchChat)
     }
 
     internal fun buildWorld(
         adapterChat: String = ShowcaseFixtures.fallbackChatJson(),
         pageChat: String = ShowcaseFixtures.fallbackChatJson(),
         now: Long = System.currentTimeMillis(),
+        stretchChat: String? = null,
     ): ShowcaseWorld {
         val base = ShowcaseWorld.defaultMultiHost()
+        val chats =
+            mapOf(CHAT_CHIEF to adapterChat, CHAT_ADAPTER_HUNT to adapterChat, CHAT_PAGE_SHOWN to pageChat) +
+                listOfNotNull(stretchChat?.let { CHAT_QUIET_STRETCH to it })
         return base.copy(
             viewsByCore =
                 mapOf(
                     ShowcaseWorld.STUDIO_CORE to ShowcaseFixtures.studioViewJson(now),
                     ShowcaseWorld.MINI_CORE to ShowcaseFixtures.miniViewJson(now),
                 ),
-            chats = mapOf(CHAT_CHIEF to adapterChat, CHAT_ADAPTER_HUNT to adapterChat, CHAT_PAGE_SHOWN to pageChat),
+            chats = chats,
+            toolDetails = chats.mapValues { (_, chat) -> recordedToolDetails(chat) },
             calls =
                 mapOf(
                     "agentCatalog" to ShowcaseFixtures.CATALOG_JSON,
@@ -105,6 +116,12 @@ internal object ShowcaseHarness {
                     "snoozePresets" to ShowcaseFixtures.snoozePresetsJson(now),
                 ),
         )
+    }
+
+    // A recorded chat carries what each of its tool calls answers when opened, by tool call id.
+    private fun recordedToolDetails(chatJson: String): Map<String, String> {
+        val details = runCatching { WireJson.parseToJsonElement(chatJson).jsonObject["details"] }.getOrNull()
+        return (details as? JsonObject)?.mapValues { (_, detail) -> detail.toString() }.orEmpty()
     }
 
     private fun readAsset(

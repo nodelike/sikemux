@@ -2,48 +2,6 @@ import Foundation
 
 /// Folding rules shared across transcript rows and the live activity bar for `Quiet` | `Compact` | `Full`.
 enum ChatDetailFolding {
-    /// Routine team/system or scheduled trigger rows that can tuck into a following `Worked for Ns` curtain in `Quiet`.
-    static func isTuckableSystemRow(_ message: ChatMessage) -> Bool {
-        if let team = message.team { return (team.shown ?? []).isEmpty }
-        if let letters = message.letters, !letters.isEmpty {
-            return letters.allSatisfy { $0.kind == .trigger && $0.trigger?.request == nil }
-        }
-        return false
-    }
-
-    /// Indices of routine system rows tucked into a following collapsed `Worked for Ns` curtain in `Quiet`.
-    static func tuckedByFollowingWork(
-        _ messages: [ChatMessage],
-        detail: ChatDetail,
-        isWorkOpen: (String) -> Bool
-    ) -> Set<Int> {
-        guard detail.normalized == .quiet else { return [] }
-        var tucked = Set<Int>()
-        for (index, row) in messages.enumerated() {
-            guard row.role == .assistant, row.team == nil, let fold = row.fold, row.id == fold.id,
-                !isWorkOpen(fold.id)
-            else { continue }
-            var cursor = index - 1
-            while cursor >= 0, isTuckableSystemRow(messages[cursor]) {
-                tucked.insert(cursor)
-                cursor -= 1
-            }
-        }
-        return tucked
-    }
-
-    /// Number of routine team/trigger messages tucked immediately before a folded assistant row.
-    static func precedingSystemCount(_ messages: [ChatMessage], at index: Int) -> Int {
-        guard index > 0 else { return 0 }
-        var total = 0
-        var prev = index - 1
-        while prev >= 0, isTuckableSystemRow(messages[prev]) {
-            total += messages[prev].letters?.count ?? 0
-            prev -= 1
-        }
-        return total
-    }
-
     /// First index of the trailing live assistant turn when a turn is currently running.
     static func liveTurnStart(_ messages: [ChatMessage], running: Bool) -> Int? {
         guard running else { return nil }
@@ -117,10 +75,6 @@ enum ChatDetailFolding {
             return thoughtPreview(line, maxChars: maxChars)
         }
         return nil
-    }
-
-    static func extraMessagesLabel(_ count: Int) -> String {
-        count == 1 ? String(localized: "1 message") : String(localized: "\(count) messages")
     }
 
     static func attachmentCountLabel(_ count: Int) -> String {

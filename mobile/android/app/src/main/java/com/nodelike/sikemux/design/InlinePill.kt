@@ -95,6 +95,7 @@ class InlinePillSizer(
     )
 
     private val cache = ConcurrentHashMap<Key, Placeholder>()
+    private val pathChips = ConcurrentHashMap<String, Placeholder>()
 
     fun agentPlaceholder(
         agentName: String,
@@ -132,6 +133,25 @@ class InlinePillSizer(
         val measured = measure(label, title, textSizeSp, hasMark, maxWidthDp)
         if (cache.size >= PILL_CACHE_MAX) cache.clear()
         cache[key] = measured
+        return measured
+    }
+
+    fun pathPlaceholder(name: String): Placeholder {
+        pathChips[name]?.let { return it }
+        val measured =
+            with(density) {
+                val text = measureText(name, typography.pathChip())
+                val chromePx =
+                    PATH_CHIP_START_PADDING.roundToPx() + PATH_CHIP_END_PADDING.roundToPx() +
+                        PATH_CHIP_ICON_SIZE.roundToPx() + PILL_GAP.roundToPx() + PILL_SAFETY_SLOP.roundToPx()
+                Placeholder(
+                    width = (chromePx + text.width).coerceAtMost(PILL_MAX_WIDTH.roundToPx()).toSp(),
+                    height = maxOf(PATH_CHIP_HEIGHT.roundToPx(), text.height + PILL_SAFETY_SLOP.roundToPx()).toSp(),
+                    placeholderVerticalAlign = PlaceholderVerticalAlign.TextCenter,
+                )
+            }
+        if (pathChips.size >= PILL_CACHE_MAX) pathChips.clear()
+        pathChips[name] = measured
         return measured
     }
 

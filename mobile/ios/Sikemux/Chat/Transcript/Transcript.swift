@@ -6,6 +6,9 @@ struct Transcript<Footer: View>: View {
     @Environment(\.palette) private var palette
     @Environment(\.crew) private var crew
     @State private var failure: Failure?
+    /// The file whose chip was tapped, shown by its whole path.
+    @State private var named = ""
+    @State private var naming = false
     let rows: ChatRows
     /// Counts each change to the rows, so a redraw that changed nothing is skipped.
     let drawn: Int
@@ -43,6 +46,7 @@ struct Transcript<Footer: View>: View {
         .environment(\.openURL, OpenURLAction { url in opened(url) })
         .sheet(item: Bindable(context).picture) { picture in ImageViewer(picture: picture) }
         .failureAlert($failure)
+        .liftedSheet(shown: $naming) { PathSheet(path: named) { naming = false } }
     }
 
     private func opened(_ url: URL) -> OpenURLAction.Result {
@@ -53,6 +57,9 @@ struct Transcript<Footer: View>: View {
         guard let path = TranscriptLink.filePath(url) else { return .systemAction }
         if let image = HostFiles.imagePath(path), let core = context.core {
             context.showHostImage(core: core, path: image)
+        } else {
+            named = path
+            naming = true
         }
         return .handled
     }
@@ -67,9 +74,7 @@ struct Transcript<Footer: View>: View {
             folds.isOpen(Folds.teamAll(id), false)
                 ? .all : folds.isOpen(Folds.team(id), teamDefaultOpen) ? .open : .closed
         }
-        let tuckedRows = ChatDetailFolding.tuckedByFollowingWork(messages, detail: detail) { id in
-            folds.isOpen(Folds.work(id), false)
-        }
+        let stretches = ShownRows.stretches(messages)
         let liveStart = ChatDetailFolding.liveTurnStart(messages, running: rows.running)
         let liveId = rows.running ? messages.last?.id : nil
         var order: [String] = []
@@ -79,12 +84,11 @@ struct Transcript<Footer: View>: View {
         var prevWasTeamLetter = false
         for (index, message) in messages.enumerated() {
             let run = runs[message.id]
-            let tuckedByWork = tuckedRows.contains(index)
             let liveTuck = detail == .quiet && !liveOpen && (liveStart.map { index >= $0 } ?? false)
             let fold = ShownRows.fold(
-                message, detail: detail, liveTuck: liveTuck, tuckedByWork: tuckedByWork,
+                message, detail: detail, liveTuck: liveTuck, stretches: stretches,
                 { folds.isOpen(Folds.work($0), false) }, run)
-            let showTeamHead = !tuckedByWork && run?.head != nil
+            let showTeamHead = run?.head != nil
             // A folded row that draws nothing stays out of the list, so it costs nothing to measure.
             guard !fold.hidden || fold.summary != nil || showTeamHead else { continue }
             var look = RowLook()
@@ -95,9 +99,6 @@ struct Transcript<Footer: View>: View {
             look.hidden = fold.hidden
             look.summary = fold.summary
             look.workOpen = fold.summary.map { folds.isOpen(Folds.work($0.id), false) } ?? false
-            look.extraMessages =
-                fold.summary != nil && detail == .quiet
-                ? ChatDetailFolding.precedingSystemCount(messages, at: index) : 0
             look.hasResumed = rows.running || index + 1 < messages.count
             if showTeamHead, let run, let head = run.head {
                 look.team = head

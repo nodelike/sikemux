@@ -139,7 +139,21 @@ impl Draw<'_> {
         let on = self.on;
         let style = &*on.style;
         let (place, own) = self.marked(rich);
-        let chips = chips_in(rich, &style.chips, style.link_chip.as_ref());
+        let mut chips = chips_in(rich, &style.chips, style.link_chip.as_ref());
+        let text_size = style.text_size * self.text_scale;
+        if let (Some(file_of), Some(file_chip)) = (&style.file_of, &style.file_chip) {
+            let named: Vec<(Range<usize>, Chip)> = rich
+                .paths
+                .iter()
+                .filter(|(range, _)| !chips.iter().any(|(chip, _)| overlap(chip, range)))
+                .filter_map(|(range, name)| {
+                    let kind = file_of(name, cx)?;
+                    Some((range.clone(), file_chip(name, kind, text_size, cx)?))
+                })
+                .collect();
+            chips.extend(named);
+            chips.sort_by_key(|(range, _)| range.start);
+        }
         let mono: Vec<Range<usize>> = rich
             .marks
             .iter()
@@ -205,7 +219,6 @@ impl Draw<'_> {
             Some(colours) => combine_highlights(colours.iter().cloned(), own).collect(),
             None => own,
         };
-        let text_size = style.text_size * self.text_scale;
         let icon_size = text_size * FILE_ICON_EMS;
         let mut gaps: Vec<(usize, Pixels)> = match &style.file_icon {
             Some(_) => files

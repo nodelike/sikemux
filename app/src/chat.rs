@@ -32,7 +32,7 @@ use sikemux_view::catalog::ChatDriver;
 use sikemux_view::chat::{
     AgentLetter, AgentNotice, ChatConnection, ChatFailure, ChatHead, ChatPart, ChatRole,
     FailureKind, FiredRequest, LetterKind, MoveReason, NoticeSeverity, NoticeState, PermissionAsk,
-    SubagentCard, SubagentState, TeamLine, WorkFold,
+    SubagentCard, SubagentState, TeamLine, WorkFold, WorkStretch,
 };
 use sikemux_view::layout::PaneKind;
 use sikemux_view::questions::{AgentQuestion, QuestionState};
@@ -82,6 +82,7 @@ mod mermaid;
 mod moving;
 mod pane;
 mod passage;
+mod path_chip;
 mod pills;
 mod reading;
 mod rotation;
@@ -103,6 +104,7 @@ mod rows;
 mod schema;
 mod shown;
 pub(crate) mod sign_in_card;
+mod stretch;
 pub(crate) use shown::{turn_picture, turn_picture_held};
 pub(crate) mod bug_cards;
 pub(crate) mod status;

@@ -117,10 +117,7 @@ private fun ToolRowItem(
     val tool = part.tool
     val (icon, tint) = toolVisual(tool, palette)
     val running = tool.isRunning
-    val command = if (tool.kind == "execute") tool.title.trim() else null
-    val canOpen =
-        part.diff != null || part.output != null || part.failure != null ||
-            (command != null && (running || command != tool.row.target))
+    val canOpen = part.hasDetail
     val foldKey = "$group/${part.id}"
     val open = isFoldOpen(foldKey, canOpen && ChatDetailFolding.isToolFailure(part))
     val elapsed =
@@ -183,7 +180,7 @@ private fun ToolRowItem(
         if (open) {
             ToolDetailSection(
                 part = part,
-                command = command?.takeIf { it != tool.row.target },
+                command = part.shellCommand?.takeIf { it != tool.row.target },
                 group = group,
                 isFoldOpen = isFoldOpen,
                 setFold = setFold,
@@ -199,7 +196,7 @@ private fun ToolRowItem(
 }
 
 @Composable
-private fun ToolRowTarget(
+internal fun ToolRowTarget(
     row: ToolRow,
     running: Boolean,
     provider: String,

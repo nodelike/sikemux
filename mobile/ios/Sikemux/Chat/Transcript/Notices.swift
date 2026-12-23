@@ -443,11 +443,6 @@ struct HostPicture: View {
     }
 }
 
-private let subagentWords: [SubagentState: String] = [
-    .running: String(localized: "working"), .completed: String(localized: "done"), .failed: String(localized: "failed"),
-    .cancelled: String(localized: "stopped"), .disconnected: String(localized: "lost"),
-]
-
 /// A subagent as a strip: who, its task, what it is doing now or how it ended, and what it cost; it opens onto its work.
 struct SubagentRow: View {
     @Environment(\.palette) private var palette
@@ -489,7 +484,7 @@ struct SubagentRow: View {
             }
             .buttonStyle(ActiveFill(radius: 10))
             .accessibilityLabel(
-                String(localized: "Subagent \(subagent.name), \(doing ?? subagentWords[subagent.state] ?? "")")
+                String(localized: "Subagent \(subagent.name), \(doing ?? ChatWords.subagent(subagent.state))")
                     + (cost.map { ", \($0)" } ?? "")
             )
             .accessibilityValue(open ? "expanded" : "collapsed")
@@ -556,7 +551,7 @@ private struct SubagentEnd: View {
             }
         HStack(spacing: 6) {
             IconView(icon: icon, size: 12).foregroundStyle(tint)
-            Text(subagentWords[state] ?? "").font(Theme.ui(12.5)).foregroundStyle(loud ? tint : palette.inkDim)
+            Text(ChatWords.subagent(state)).font(Theme.ui(12.5)).foregroundStyle(loud ? tint : palette.inkDim)
         }
     }
 }

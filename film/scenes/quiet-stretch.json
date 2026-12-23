@@ -1,0 +1,126 @@
+[
+  {
+    "when": "Keep an eye",
+    "steps": [
+      {
+        "say": "Watching the order sync. I will check every few minutes and stay quiet unless something needs you.",
+        "perSecond": 60
+      }
+    ]
+  },
+  {
+    "when": "Check the nightly order sync",
+    "steps": [
+      {
+        "think": "The scheduled check needs a worker in the browser, signed in with the default profile, to read the sync dashboard. Nothing has changed for the person yet, so there is nothing to say until the worker reports back with what the last runs show.",
+        "perSecond": 200
+      },
+      {
+        "tool": "mcp__sikemux-tools__agent_spawn",
+        "input": {
+          "name": "Otter",
+          "title": "browser worker"
+        },
+        "result": "started @Otter on this Mac",
+        "ms": 354
+      },
+      {
+        "say": "-"
+      }
+    ]
+  },
+  {
+    "when": "Signed in, reading",
+    "steps": [
+      {
+        "tool": "mcp__sikemux-tools__agent_read",
+        "input": {
+          "agent": "@Otter"
+        },
+        "result": "@Otter is working: reading the sync dashboard",
+        "ms": 900
+      },
+      {
+        "say": "-"
+      }
+    ]
+  },
+  {
+    "when": "3 failed runs",
+    "steps": [
+      {
+        "tool": "mcp__sikemux-tools__agent_read",
+        "input": {
+          "agent": "@Otter"
+        },
+        "result": "@Otter is done: 3 failed runs, all before the schema change",
+        "ms": 1100
+      },
+      {
+        "say": "-"
+      }
+    ]
+  },
+  {
+    "when": "finished its turn",
+    "steps": [
+      {
+        "say": "-"
+      }
+    ]
+  },
+  {
+    "when": "Open the dashboard again",
+    "steps": [
+      {
+        "tool": "mcp__sikemux-tools__browser_navigate",
+        "input": {
+          "url": "https://shop.example.com/admin/sync"
+        },
+        "result": "Order sync: last run passed",
+        "ms": 2300
+      },
+      {
+        "tool": "Bash",
+        "input": {
+          "command": "pnpm test test/orders.test.mjs"
+        },
+        "result": "> shop@1.0.0 test\n> node --test test/orders.test.mjs\n\n✔ syncs a paid order (4.1ms)\n✔ skips a refunded order (0.6ms)\nℹ tests 2\nℹ pass 2\nℹ fail 0",
+        "ms": 1400
+      },
+      {
+        "say": "-"
+      }
+    ]
+  },
+  {
+    "when": "Read the last three runs",
+    "steps": [
+      {
+        "think": "All three new runs pass and the failures came before the schema change. Worth a short note now.",
+        "perSecond": 200
+      },
+      {
+        "tool": "mcp__sikemux-tools__browser_state",
+        "input": {
+          "selector": "main"
+        },
+        "result": "order sync: healthy\nlast failure: 21:32",
+        "ms": 1800
+      },
+      {
+        "tool": "mcp__sikemux-tools__memory_add",
+        "input": {
+          "kind": "knowledge",
+          "text": "Order sync timeline"
+        },
+        "result": "Kept as #200.",
+        "ms": 96
+      },
+      {
+        "say": "The order sync is healthy again. The three failed runs all came before tonight's schema change, so nothing needs you. The change is in db/schema.dbml and the check that now covers it is in test/orders.test.mjs.",
+        "perSecond": 60
+      }
+    ]
+  }
+]

@@ -89,48 +89,69 @@ enum PillWords {
 
 /// Marks runs inside an `AttributedString` that belong to one inline rounded pill.
 enum PillSpan: AttributedStringKey {
-    typealias Value = String
+    struct Value: Hashable, Sendable {
+        var id: String
+        /// A file's chip: a lifted box with an edge, where other pills are a soft fill behind their words.
+        var boxed = false
+    }
+
     static let name = "sikemux.pillSpan"
 
-    static func wrap(_ content: AttributedString, id: String = UUID().uuidString) -> AttributedString {
+    static func wrap(
+        _ content: AttributedString, id: String = UUID().uuidString, boxed: Bool = false
+    ) -> AttributedString {
         var wrapped = content
-        wrapped[PillSpan.self] = id
+        wrapped[PillSpan.self] = Value(id: id, boxed: boxed)
         return wrapped
     }
 }
 
 @available(iOS 18.0, *)
 struct PillAttribute: TextAttribute {
-    let id: String
+    let pill: PillSpan.Value
 }
 
-/// Draws a single unified rounded pill behind consecutive inline runs sharing the same `PillAttribute`.
+/// Draws one rounded pill behind consecutive inline runs sharing the same `PillAttribute`.
 @available(iOS 18.0, *)
 struct PillTextRenderer: TextRenderer {
-    let fill: Color
+    let palette: Palette
     private let cornerRadius: CGFloat = Radius.control * 0.5
+
+    /// A file's box stands taller than a line of small words, so a layer the words are drawn into keeps room for it.
+    var displayPadding: EdgeInsets { EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0) }
 
     func draw(layout: Text.Layout, in ctx: inout GraphicsContext) {
         for line in layout {
-            var groupId: String?
+            let baseline = line.typographicBounds.origin.y
+            var group: PillSpan.Value?
             var groupRect = CGRect.null
             let flush = { (context: inout GraphicsContext) in
-                guard groupId != nil, !groupRect.isNull else { return }
-                let pill = groupRect.insetBy(dx: -1.5, dy: -1.5)
-                context.fill(
-                    Path(roundedRect: pill, cornerRadius: cornerRadius, style: .continuous),
-                    with: .color(fill)
-                )
-                groupId = nil
+                guard let pill = group, !groupRect.isNull else { return }
+                if pill.boxed {
+                    let box = PathChip.box(from: groupRect.minX, to: groupRect.maxX, baseline: baseline)
+                    context.fill(
+                        Path(roundedRect: box, cornerRadius: 5, style: .continuous), with: .color(palette.raised))
+                    context.stroke(
+                        Path(roundedRect: box.insetBy(dx: 0.5, dy: 0.5), cornerRadius: 4.5, style: .continuous),
+                        with: .color(palette.borderStrong), lineWidth: 1)
+                } else {
+                    context.fill(
+                        Path(
+                            roundedRect: groupRect.insetBy(dx: -1.5, dy: -1.5), cornerRadius: cornerRadius,
+                            style: .continuous),
+                        with: .color(palette.active)
+                    )
+                }
+                group = nil
                 groupRect = .null
             }
             for run in line {
-                if let tag = run[PillAttribute.self]?.id {
-                    if tag == groupId {
+                if let pill = run[PillAttribute.self]?.pill {
+                    if pill == group {
                         groupRect = groupRect.union(run.typographicBounds.rect)
                     } else {
                         flush(&ctx)
-                        groupId = tag
+                        group = pill
                         groupRect = run.typographicBounds.rect
                     }
                 } else {
@@ -149,10 +170,97 @@ extension View {
     @ViewBuilder
     func pillRenderer(palette: Palette) -> some View {
         if #available(iOS 18.0, *) {
-            self.textRenderer(PillTextRenderer(fill: palette.active))
+            self.textRenderer(PillTextRenderer(palette: palette))
         } else {
             self
         }
+    }
+}
+
+/// A file the prose names, as one chip that moves to the next line whole: its icon, then its name, in a lifted box.
+/// The words around it could break after the icon and at every `/` and `-` of the path, each piece with a fill of its
+/// own, so the chip is its name alone with every such place closed.
+enum PathChip {
+    /// The box's left edge to the icon, the icon to the name, and the name to the right edge, edges counted in.
+    private static let lead: CGFloat = 6
+    private static let gap: CGFloat = 5
+    private static let trail: CGFloat = 8
+    /// The most letters a name keeps. A chip wider than its line would be split by it, so this fits the narrowest
+    /// line a phone sets prose on.
+    private static let longest = 34
+    private static let joiner: Character = "\u{2060}"
+
+    static func run(_ written: String, href: String, palette: Palette) -> AttributedString {
+        var name = AttributedString(unbroken(cut(self.name(written))))
+        name.font = Theme.mono(12)
+        name.foregroundColor = palette.ink
+        // Before iOS 18 nothing draws the box, and the name stands on a flat lift.
+        name.backgroundColor = palette.raised
+        name.link = TranscriptLink.file(href, shown: true)
+        let icon = FileGlyph.mark(
+            icon: written.hasSuffix("/") ? "IconFolder" : "IconFile", size: 12, tint: palette.tertiary, lead: lead,
+            trail: gap)
+        return PillSpan.wrap(icon + name + FileGlyph.space(trail), id: "file:\(href)", boxed: true)
+    }
+
+    /// The box behind a chip whose runs span `from` to `to` on a line: 21 high and centred on the chip's icon, which
+    /// sits 1.5 under the baseline.
+    static func box(from: CGFloat, to: CGFloat, baseline: CGFloat) -> CGRect {
+        CGRect(x: from, y: baseline - 15, width: to - from, height: 21)
+    }
+
+    /// The file's own name, without the folders it sits in; a folder keeps its closing slash.
+    private static func name(_ written: String) -> String {
+        var end = written.endIndex
+        while end > written.startIndex, written[written.index(before: end)] == "/" {
+            end = written.index(before: end)
+        }
+        guard let slash = written[..<end].lastIndex(of: "/") else { return written }
+        return String(written[written.index(after: slash)...])
+    }
+
+    private static func cut(_ name: String) -> String {
+        name.count > longest ? "\(name.prefix(longest - 1))…" : name
+    }
+
+    /// The name with every place a line could break closed, its two ends too, so the icon before it and the room after
+    /// it stay with it.
+    private static func unbroken(_ name: String) -> String {
+        var out = String(joiner)
+        var last: Character?
+        for letter in name {
+            if let last, !(wordy(last) && wordy(letter)) { out.append(joiner) }
+            out.append(letter)
+            last = letter
+        }
+        out.append(joiner)
+        return out
+    }
+
+    private static func wordy(_ letter: Character) -> Bool {
+        letter.isASCII && (letter.isLetter || letter.isNumber)
+    }
+}
+
+/// What a tapped chip opens: the whole path its name stands for, and a way to take it along.
+struct PathSheet: View {
+    @Environment(\.palette) private var palette
+    let path: String
+    let onClose: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text(verbatim: path).font(Theme.mono(13)).lineSpacing(4).foregroundStyle(palette.ink)
+                .textSelection(.enabled)
+                .padding(.horizontal, 6)
+            MenuItem(icon: Icons.copy, label: "Copy path") {
+                UIPasteboard.general.string = path
+                Haptics.success()
+                onClose()
+            }
+        }
+        .padding(.top, 4)
+        .padding(.bottom, 4)
     }
 }
 

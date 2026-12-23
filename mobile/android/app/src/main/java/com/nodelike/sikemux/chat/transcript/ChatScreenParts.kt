@@ -16,6 +16,7 @@ import com.nodelike.sikemux.core.ChatPart
 import com.nodelike.sikemux.core.DeviceAccess
 import com.nodelike.sikemux.core.DeviceView
 import com.nodelike.sikemux.core.FaceStyle
+import com.nodelike.sikemux.core.FindHit
 import com.nodelike.sikemux.core.Hub
 import com.nodelike.sikemux.core.SubagentCard
 import com.nodelike.sikemux.core.TurnState
@@ -287,17 +288,25 @@ internal fun rememberChatFindController(
             scope = scope,
             searchRemote = session::find,
             reachRow = session::reach,
-            onShowHit = { hit ->
-                val row = session.state.value.rows.messages.firstOrNull { it.id == hit.row }
-                row?.fold?.let { fold ->
-                    if (!session.state.value.isFoldOpen(FoldKeys.work(fold.id), false)) {
-                        val kept = fold.shown.map { it.toInt() }.toHashSet()
-                        val tucked = row.parts.withIndex().none { (idx, p) -> idx in kept && p.partId == hit.part }
-                        if (tucked) session.setFold(FoldKeys.work(fold.id), true)
-                    }
-                }
-                row?.team?.let { team -> session.setFold(FoldKeys.teamAll(team.id), true) }
-                onRevealRow(hit.row)
-            },
+            onShowHit = { hit -> showFindHit(session, hit, onRevealRow) },
         )
     }
+
+private fun showFindHit(
+    session: ChatSession,
+    hit: FindHit,
+    onRevealRow: (String) -> Unit,
+) {
+    val state = session.state.value
+    val rows = state.rows.messages
+    val row = rows.firstOrNull { it.id == hit.row }
+    val tucked = row?.fold?.takeIf { fold -> fold.shown.none { row.parts.getOrNull(it.toInt())?.partId == hit.part } }
+    if (tucked != null && !state.isFoldOpen(FoldKeys.work(tucked.id), false)) {
+        session.setFold(FoldKeys.work(tucked.id), true)
+    }
+    val stretch = tucked?.let { fold -> rows.firstOrNull { it.id == fold.id }?.fold?.stretch }
+    stretch?.wakeHolding(hit.part)?.let { wake -> session.setFold(FoldKeys.wake(wake.id), true) }
+    row?.team?.let { team -> session.setFold(FoldKeys.teamAll(team.id), true) }
+    // A tucked part of a quiet stretch is drawn in the trace under the stretch's first row.
+    onRevealRow(tucked?.id?.takeIf { stretch != null } ?: hit.row)
+}

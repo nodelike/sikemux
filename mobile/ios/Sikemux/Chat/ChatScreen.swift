@@ -264,16 +264,28 @@ private struct ChatPane: View {
         editing = nil
         let folds = session.folds
         find = ChatFind(session: session) { [weak session, scroll] hit in
-            guard let session, let row = session.rows.messages.first(where: { $0.id == hit.row }) else { return }
-            if let fold = row.fold, !folds.isOpen(Folds.work(fold.id), false) {
+            let rows = session?.rows.messages ?? []
+            guard let row = rows.first(where: { $0.id == hit.row }) else { return }
+            var shown = hit.row
+            if let fold = row.fold {
                 let kept = fold.shown
                 let tucked = !row.parts.enumerated().contains { kept.contains($0.offset) && $0.element.id == hit.part }
                 if tucked { folds.set(Folds.work(fold.id), true) }
+                // A quiet stretch draws what it tucked in its trace, on the row that carries its line.
+                if tucked, let wakes = rows.first(where: { $0.id == fold.id })?.fold?.stretch?.wakes {
+                    shown = fold.id
+                    let wake = wakes.first { wake in
+                        (wake.causes ?? []).contains { $0.rowId == hit.row }
+                            || (wake.entries ?? []).contains { $0.rowId == hit.row }
+                    }
+                    if let wake { folds.set(Folds.wake(wake.id), true) }
+                    folds.set(Folds.more(hit.part), true)
+                }
             }
             if let team = row.team { folds.set(Folds.teamAll(team.id), true) }
             let length = row.parts.first { $0.id == hit.part }.map(Self.length) ?? 0
-            let at = length > 0 ? CGFloat(hit.range.first) / CGFloat(length) : 0
-            Task { @MainActor in scroll.reveal(hit.row, at: at) }
+            let at = shown == hit.row && length > 0 ? CGFloat(hit.range.first) / CGFloat(length) : 0
+            Task { @MainActor in scroll.reveal(shown, at: at) }
         }
     }
 
