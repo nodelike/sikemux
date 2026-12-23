@@ -27,7 +27,7 @@ use crate::agent_accounts::defaults::{json_effort, qualify_model};
 use crate::agent_accounts::status::{self, AgentStatus};
 use crate::agent_ops::Pending;
 use crate::agent_ops::{AgentOps, SessionPlaces};
-use crate::launch::providers::{ListedProvider, MODEL_PROVIDERS_ENV};
+use crate::launch::providers::{ChatRoute, ListedProvider, MODEL_PROVIDERS_ENV};
 use crate::launch::skills;
 use crate::launch::tools::TerminalSetup;
 use notify::RecursiveMode;
@@ -300,6 +300,45 @@ impl AgentOps for Pi {
         Box::pin(ready(setup.extension_args(|data_dir| {
             skills::skill_args(data_dir, |dir| Ok(skills::pi_args(dir)))
         })))
+    }
+
+    fn route_chat(
+        &self,
+        route: &ChatRoute<'_>,
+        env: &mut BTreeMap<String, String>,
+        args: &mut Vec<String>,
+    ) {
+        let entry = route.registered_model();
+        let mut registered: Vec<Value> = env
+            .get(MODEL_PROVIDERS_ENV)
+            .and_then(|text| serde_json::from_str(text).ok())
+            .unwrap_or_default();
+        match registered
+            .iter_mut()
+            .find(|provider| provider["id"] == route.id)
+        {
+            Some(provider) => {
+                let listed = provider["models"].as_array_mut();
+                if let Some(models) =
+                    listed.filter(|models| !models.iter().any(|known| known["id"] == route.model))
+                {
+                    models.push(entry);
+                }
+            }
+            None => registered.push(serde_json::json!({
+                "id": route.id,
+                "name": route.label,
+                "baseUrl": route.base_url,
+                "apiKey": route.key_name,
+                "api": "openai-completions",
+                "models": [entry],
+            })),
+        }
+        env.insert(
+            MODEL_PROVIDERS_ENV.into(),
+            Value::from(registered).to_string(),
+        );
+        args.extend(["--model".to_owned(), route.agent_model.clone()]);
     }
 
     fn list_connected(

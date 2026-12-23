@@ -168,7 +168,8 @@ impl ModelProxy {
         scope: Option<String>,
         cwd: &Path,
     ) -> Result<Option<Grant>, String> {
-        if !env.values().any(|value| value == MODEL_TOKEN_SLOT) {
+        let needs_proxy = needs_proxy_slots(env, args);
+        if !needs_proxy {
             return Ok(None);
         }
         let port = self
@@ -351,17 +352,57 @@ async fn forward(
         .ok_or_else(|| refused(StatusCode::NOT_FOUND, "That provider has no such API"))?;
     let api = route.api;
     let (parts, body) = request.into_parts();
-    let mut headers = parts.headers;
+    forward_upstream(
+        &provider,
+        key.as_deref(),
+        api,
+        parts.method,
+        target,
+        parts.headers,
+        reqwest::Body::wrap(body),
+    )
+    .await
+}
+
+fn needs_proxy_slots(env: &BTreeMap<String, String>, args: &[String]) -> bool {
+    env.values()
+        .any(|value| value.contains(MODEL_TOKEN_SLOT) || value.contains(MODEL_PROXY_SLOT))
+        || args
+            .iter()
+            .any(|arg| arg.contains(MODEL_TOKEN_SLOT) || arg.contains(MODEL_PROXY_SLOT))
+}
+
+fn prepare_upstream_headers(
+    headers: &mut HeaderMap,
+    api: Api,
+    provider: &Provider,
+    key: Option<&str>,
+) -> Result<(), Refused> {
     for name in NOT_FORWARDED {
         headers.remove(name);
     }
     headers.remove(AUTHORIZATION);
-    let (name, value) = provider_credential(api, &provider, &key)?;
-    headers.insert(name, value);
-    let upstream = client()
-        .request(parts.method, target)
+    if let Some(key) = key {
+        let (name, value) = provider_credential(api, provider, key)?;
+        headers.insert(name, value);
+    }
+    Ok(())
+}
+
+async fn forward_upstream(
+    provider: &Provider,
+    key: Option<&str>,
+    api: Api,
+    method: hyper::Method,
+    target: url::Url,
+    mut headers: HeaderMap,
+    body: reqwest::Body,
+) -> Result<Response<reqwest::Body>, Refused> {
+    prepare_upstream_headers(&mut headers, api, provider, key)?;
+    let upstream = client_for(provider.kind)
+        .request(method, target)
         .headers(headers)
-        .body(reqwest::Body::wrap(body))
+        .body(body)
         .send()
         .await
         .map_err(|_| {
@@ -377,12 +418,26 @@ async fn forward(
     Ok(response)
 }
 
+fn resolve_key_outcome(
+    provider: Arc<Provider>,
+    key: Option<String>,
+) -> Result<(Arc<Provider>, Option<String>), Refused> {
+    match key {
+        Some(key) => Ok((provider, Some(key))),
+        None if provider.key.is_none() => Ok((provider, None)),
+        None => Err(refused(
+            StatusCode::UNAUTHORIZED,
+            format!("Connect {} in Settings to run chats on it", provider.label),
+        )),
+    }
+}
+
 /// Blocks, as reading a key can start the Keychain, so it runs off the async threads.
 async fn provider_and_key(
     core: Arc<Core>,
     id: String,
     cwd: PathBuf,
-) -> Result<(Arc<Provider>, String), Refused> {
+) -> Result<(Arc<Provider>, Option<String>), Refused> {
     let found = tokio::task::spawn_blocking(move || {
         let providers: &Providers = core.workspaces().providers()?;
         let provider = providers.find(&id)?;
@@ -391,16 +446,13 @@ async fn provider_and_key(
                 return Some(Err(org_only(&org.name)));
             }
         }
-        Some(Ok((provider, providers.key(&id))))
+        let key = provider.key.as_ref().and_then(|_| providers.key(&id));
+        Some(Ok((provider, key)))
     })
     .await;
     match found {
         Ok(Some(Err(refusal))) => Err(refused(StatusCode::FORBIDDEN, refusal)),
-        Ok(Some(Ok((provider, Some(key))))) => Ok((provider, key)),
-        Ok(Some(Ok((provider, None)))) => Err(refused(
-            StatusCode::UNAUTHORIZED,
-            format!("Connect {} in Settings to run chats on it", provider.label),
-        )),
+        Ok(Some(Ok((provider, key)))) => resolve_key_outcome(provider, key),
         _ => Err(refused(
             StatusCode::NOT_FOUND,
             "Sikemux no longer knows this provider",
@@ -500,6 +552,26 @@ fn outbound_proxy() -> Option<String> {
         .find_map(shell_var)
 }
 
+fn client_for(kind: crate::launch::providers::Kind) -> &'static reqwest::Client {
+    match kind {
+        crate::launch::providers::Kind::Local => local_client(),
+        crate::launch::providers::Kind::Api | crate::launch::providers::Kind::Plan => client(),
+    }
+}
+
+fn local_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .no_proxy()
+            .no_gzip()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(CONNECT_TIMEOUT)
+            .build()
+            .unwrap_or_default()
+    })
+}
+
 /// Passes the provider's bytes as they are, follows no redirect so the key cannot be carried
 /// to another host, and has no overall limit since a streamed reply can run for many minutes.
 fn client() -> &'static reqwest::Client {
@@ -510,10 +582,133 @@ fn client() -> &'static reqwest::Client {
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(CONNECT_TIMEOUT);
         if let Some(proxy) = outbound_proxy().and_then(|url| reqwest::Proxy::all(url).ok()) {
-            let exempt = shell_var("NO_PROXY").or_else(|| shell_var("no_proxy"));
-            builder = builder
-                .proxy(proxy.no_proxy(exempt.as_deref().and_then(reqwest::NoProxy::from_string)));
+            let loopback = "localhost,127.0.0.1,::1";
+            let exempt = match shell_var("NO_PROXY").or_else(|| shell_var("no_proxy")) {
+                Some(listed) => format!("{listed},{loopback}"),
+                None => loopback.to_owned(),
+            };
+            builder = builder.proxy(proxy.no_proxy(reqwest::NoProxy::from_string(&exempt)));
         }
         builder.build().unwrap_or_default()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::launch::providers::{catalogue, Custom};
+
+    #[test]
+    fn keyless_local_provider_succeeds_without_key_and_keyed_provider_returns_401() {
+        let ollama = catalogue()
+            .iter()
+            .find(|p| p.id == "ollama")
+            .expect("ollama")
+            .clone();
+        let (provider, key) = resolve_key_outcome(ollama, None).expect("keyless local allowed");
+        assert_eq!(provider.id, "ollama");
+        assert!(key.is_none());
+
+        let groq = catalogue()
+            .iter()
+            .find(|p| p.key.is_some())
+            .expect("keyed provider")
+            .clone();
+        let err = match resolve_key_outcome(groq, None) {
+            Ok(_) => panic!("missing key must fail"),
+            Err(err) => err,
+        };
+        assert_eq!(err.0, StatusCode::UNAUTHORIZED);
+    }
+
+    #[test]
+    fn prepare_upstream_headers_strips_internal_proxy_tokens_for_keyless_local() {
+        let local = Custom {
+            id: "local-test".to_owned(),
+            label: "Local Test".to_owned(),
+            base_url: "http://127.0.0.1:18080/v1".to_owned(),
+            keyed: false,
+            responses: true,
+            anthropic: None,
+        }
+        .provider();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            AUTHORIZATION,
+            HeaderValue::from_static("Bearer sikemux-secret-grant-token"),
+        );
+        headers.insert(
+            X_API_KEY,
+            HeaderValue::from_static("sikemux-secret-grant-token"),
+        );
+        headers.insert(
+            X_GOOG_API_KEY,
+            HeaderValue::from_static("sikemux-secret-grant-token"),
+        );
+        headers.insert(
+            HeaderName::from_static("content-type"),
+            HeaderValue::from_static("application/json"),
+        );
+
+        prepare_upstream_headers(&mut headers, Api::OpenAi, &local, None)
+            .expect("strip headers for keyless local");
+        assert!(!headers.contains_key(AUTHORIZATION));
+        assert!(!headers.contains_key(X_API_KEY));
+        assert!(!headers.contains_key(X_GOOG_API_KEY));
+        assert_eq!(
+            headers
+                .get("content-type")
+                .and_then(|value| value.to_str().ok()),
+            Some("application/json")
+        );
+
+        let keyed = catalogue()
+            .iter()
+            .find(|p| p.key.is_some())
+            .expect("keyed provider");
+        let mut keyed_headers = HeaderMap::new();
+        keyed_headers.insert(
+            AUTHORIZATION,
+            HeaderValue::from_static("Bearer sikemux-secret-grant-token"),
+        );
+        prepare_upstream_headers(&mut keyed_headers, Api::OpenAi, keyed, Some("sk-real-key"))
+            .expect("attach provider key");
+        assert_eq!(
+            keyed_headers
+                .get(AUTHORIZATION)
+                .and_then(|value| value.to_str().ok()),
+            Some("Bearer sk-real-key")
+        );
+    }
+
+    #[test]
+    fn kept_grant_round_trip_and_slot_detection_cover_args_and_env() {
+        let env = BTreeMap::new();
+        let args = vec![format!(
+            "model_providers.ollama.base_url=\"{MODEL_PROXY_SLOT}/ollama/openai\""
+        )];
+        assert!(needs_proxy_slots(&env, &args));
+        assert!(!needs_proxy_slots(&env, &["--model".to_owned()]));
+
+        let proxy = ModelProxy::default();
+        let kept = KeptGrant {
+            token: "handover-token-123".to_owned(),
+            provider: Some("ollama".to_owned()),
+            cwd: PathBuf::from("/tmp/repo"),
+        };
+        let encoded = serde_json::to_string(&kept).expect("serialize");
+        let decoded: KeptGrant = serde_json::from_str(&encoded).expect("deserialize");
+        let restored = proxy.restore(decoded);
+        assert!(proxy
+            .grants
+            .locked()
+            .contains_key(&digest("handover-token-123")));
+        let re_kept = restored.hand_over();
+        assert_eq!(re_kept.token, "handover-token-123");
+        assert_eq!(re_kept.provider.as_deref(), Some("ollama"));
+        assert!(proxy
+            .grants
+            .locked()
+            .contains_key(&digest("handover-token-123")));
+    }
 }
