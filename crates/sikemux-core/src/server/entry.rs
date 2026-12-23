@@ -48,6 +48,8 @@ struct CoreArgs {
     #[cfg(unix)]
     model_proxy_fd: Option<RawFd>,
     #[cfg(unix)]
+    egress_proxy_fd: Option<RawFd>,
+    #[cfg(unix)]
     sessions: Vec<(SessionId, RawFd, Option<u32>)>,
     #[cfg(unix)]
     chat_fds: Vec<RawFd>,
@@ -129,6 +131,10 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<CoreArgs, String
             #[cfg(unix)]
             "--model-proxy-fd" => {
                 parsed.model_proxy_fd = Some(number(args.next(), "--model-proxy-fd")?)
+            }
+            #[cfg(unix)]
+            "--egress-proxy-fd" => {
+                parsed.egress_proxy_fd = Some(number(args.next(), "--egress-proxy-fd")?)
             }
             #[cfg(unix)]
             "--session" => parsed.sessions.push(handed_over_session(args.next())?),
@@ -213,6 +219,7 @@ pub fn main(
             lock_fd: args.lock_fd,
             tools_fd: args.tools_fd,
             model_proxy_fd: args.model_proxy_fd,
+            egress_proxy_fd: args.egress_proxy_fd,
             cli_endpoint: args.cli_endpoint,
             data_dir: args.data_dir,
             idle_exit: args.idle_exit.unwrap_or(DEFAULT_IDLE_EXIT),

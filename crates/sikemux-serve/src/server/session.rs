@@ -126,6 +126,8 @@ pub struct Session {
     setup: AtomicBool,
     /// Keeps good the token an agent in this terminal reaches model providers with.
     pub model_grant: Mutex<Option<ModelGrant>>,
+    /// Keeps good the ephemeral token a sandboxed process reaches EgressProxy with.
+    pub egress_grant: Mutex<Option<ModelGrant>>,
     _capacity_permit: CapacityPermit,
 }
 
@@ -165,6 +167,7 @@ pub struct SessionParts {
     pub shell_integration: Option<ShellLaunchIntegration>,
     pub setup: bool,
     pub model_grant: Option<ModelGrant>,
+    pub egress_grant: Option<ModelGrant>,
 }
 
 impl Session {
@@ -222,6 +225,7 @@ impl Session {
             typed_at_prompt: Mutex::new(None),
             setup: AtomicBool::new(parts.setup),
             model_grant: Mutex::new(parts.model_grant),
+            egress_grant: Mutex::new(parts.egress_grant),
             _capacity_permit: capacity_permit,
         });
         (session, input_jobs)
@@ -465,6 +469,7 @@ pub fn spawn_session(core: &Arc<Core>, launch: PreparedLaunch) -> CoreResult<Pen
         continues,
         setup,
         model_grant,
+        egress_grant,
     } = launch;
     let carried = continues
         .as_ref()
@@ -522,6 +527,7 @@ pub fn spawn_session(core: &Arc<Core>, launch: PreparedLaunch) -> CoreResult<Pen
             shell_integration,
             setup,
             model_grant,
+            egress_grant,
         },
         io,
         child.into_inner(),
@@ -776,6 +782,7 @@ pub fn report_exit(core: &Core, session: &Session, status: Option<&ExitStatus>) 
     };
     let screen = session.screen.locked();
     *session.model_grant.locked() = None;
+    *session.egress_grant.locked() = None;
     if session.exit_reported.swap(true, Ordering::AcqRel) {
         session.exited.store(true, Ordering::Release);
         return;

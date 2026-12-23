@@ -99,6 +99,7 @@ pub struct PreparedLaunch {
     /// It sets a host up, so only the person's own app types into it.
     pub setup: bool,
     pub model_grant: Option<super::session::ModelGrant>,
+    pub egress_grant: Option<super::session::ModelGrant>,
 }
 
 /// The command a terminal starts with, minus the parts only the app can do: it applies the
@@ -236,6 +237,7 @@ pub fn prepare_terminal(
         continues,
         setup,
         model_grant: None,
+        egress_grant: None,
     })
 }
 
@@ -345,5 +347,6 @@ pub fn prepare_task(
         continues: None,
         setup: false,
         model_grant: None,
+        egress_grant: None,
     })
 }

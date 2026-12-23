@@ -1211,7 +1211,19 @@ fn check_egress_taint(
     match method {
         "browser.navigate" => {
             if let Some(url) = params.get("url").and_then(Value::as_str) {
+                let org_policy =
+                    super::yolo_policy::resolve_for_agent(core, agent_id).unwrap_or_default();
+                let taint = core.space().taint().state(agent_id);
+                super::egress_proxy::check_browser_url_policy(url, &org_policy, &taint, true)?;
                 core.space().taint().check_navigate(agent_id, url)?;
+            }
+        }
+        "browser.evaluate" | "browser.drive" => {
+            if let Some(script) = params.get("script").and_then(Value::as_str) {
+                let org_policy =
+                    super::yolo_policy::resolve_for_agent(core, agent_id).unwrap_or_default();
+                let taint = core.space().taint().state(agent_id);
+                super::egress_proxy::scan_browser_script_urls(script, &org_policy, &taint)?;
             }
         }
         "plugins.call" => {

@@ -16,6 +16,7 @@ pub mod agent_view;
 mod approvals;
 pub mod auditor;
 pub(crate) mod auto_classifier;
+pub(crate) mod egress_proxy;
 pub use sikemux_workspace::server::attachments;
 mod attention_calls;
 mod backdrop;
@@ -614,6 +615,7 @@ impl ServerCore for Core {
                     project_cards: project_cards::ProjectCards::new(data_dir),
                     swarm_safety: swarm_safety::SwarmSafety::default(),
                     auto_classifier: auto_classifier::AutoClassifier::default(),
+                    egress_proxy: egress_proxy::EgressProxy::default(),
                     voice: voice::Voice::new(data_dir),
                 }) as sikemux_kernel::Parts,
             ]

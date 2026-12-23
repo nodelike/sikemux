@@ -18,9 +18,9 @@ use tokio::sync::Notify;
 use super::{streams, themes, ServerConfig};
 
 use super::{
-    agent_vault, auto_classifier, batons, bug_reports, chief, device_view, finished, git,
-    goal_summary, goals, harness, hooks, host_stats, hosts, inbox, layout, lifecycle, line, mail,
-    memory, mods, now, outside, pictures, pins, project_cards, remote_image, session_watch,
+    agent_vault, auto_classifier, batons, bug_reports, chief, device_view, egress_proxy, finished,
+    git, goal_summary, goals, harness, hooks, host_stats, hosts, inbox, layout, lifecycle, line,
+    mail, memory, mods, now, outside, pictures, pins, project_cards, remote_image, session_watch,
     settling, space, spare, stalls, swarm_safety, tasks, tools, triggers, updates, voice, Core,
 };
 
@@ -75,6 +75,7 @@ pub(crate) struct Fields {
     pub(super) project_cards: project_cards::ProjectCards,
     pub(super) swarm_safety: swarm_safety::SwarmSafety,
     pub(super) auto_classifier: auto_classifier::AutoClassifier,
+    pub(super) egress_proxy: egress_proxy::EgressProxy,
     pub(super) voice: voice::Voice,
 }
 
@@ -123,6 +124,7 @@ pub(crate) trait Parts {
     fn project_cards(&self) -> &project_cards::ProjectCards;
     fn swarm_safety(&self) -> &swarm_safety::SwarmSafety;
     fn auto_classifier(&self) -> &auto_classifier::AutoClassifier;
+    fn egress_proxy(&self) -> &egress_proxy::EgressProxy;
     fn voice(&self) -> &voice::Voice;
 }
 
@@ -301,6 +303,10 @@ impl Parts for Core {
 
     fn auto_classifier(&self) -> &auto_classifier::AutoClassifier {
         &self.kept::<Fields>().auto_classifier
+    }
+
+    fn egress_proxy(&self) -> &egress_proxy::EgressProxy {
+        &self.kept::<Fields>().egress_proxy
     }
 
     fn voice(&self) -> &voice::Voice {

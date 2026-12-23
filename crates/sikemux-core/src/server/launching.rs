@@ -36,6 +36,7 @@ use sikemux_wire::protocol::{
 
 use super::chat;
 use super::connection::{blocking, ClientConn};
+use super::egress_proxy::EgressGrant;
 use super::model_proxy::Grant as ModelGrant;
 use super::prepare::{prepare_task, prepare_terminal};
 use super::session::PendingStart;
@@ -1188,6 +1189,12 @@ pub(crate) async fn spawn(
         }
         model_grant = terminal_agent(&core, spawn).await;
     }
+
+    // Resolve Layer 3 containment (OS sandbox + taint-coupled loopback EgressProxy).
+    // Zero overhead when containment is inactive (standard untainted workflow).
+    let (egress_grant, sandbox_policy) =
+        prepare_containment(&core, target.as_mut(), model_grant.is_some()).await?;
+
     blocking(move || {
         let mut prepared = match *target {
             SpawnTarget::Terminal(mut spawn) => {
@@ -1224,12 +1231,179 @@ pub(crate) async fn spawn(
                 prepare_task(&launch, request)?
             }
         };
+        if let Some(policy) = sandbox_policy.as_ref() {
+            apply_sandbox_to_command(&mut prepared.command, policy)?;
+        }
         prepared.owner.started_by = started_by;
         prepared.model_grant =
             model_grant.map(|grant| Box::new(grant) as super::session::ModelGrant);
+        prepared.egress_grant =
+            egress_grant.map(|grant| Box::new(grant) as super::session::ModelGrant);
         super::session::spawn_session(&core, prepared)
     })
     .await
+}
+
+async fn prepare_containment(
+    core: &Arc<Core>,
+    target: &mut SpawnTarget,
+    has_model_proxy: bool,
+) -> CoreResult<(Option<EgressGrant>, Option<sikemux_sandbox::SandboxPolicy>)> {
+    let (agent_id, cwd) = match target {
+        SpawnTarget::Task { request } => (request.agent_id.clone(), PathBuf::from(&request.cwd)),
+        SpawnTarget::Terminal(spawn) => {
+            let agent = spawn
+                .context
+                .as_ref()
+                .and_then(|c| c.agent_id.clone())
+                .filter(|id| !id.is_empty());
+            let dir = spawn
+                .cwd
+                .as_deref()
+                .or_else(|| spawn.context.as_ref().and_then(|c| c.project.as_deref()))
+                .filter(|p| !p.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_default();
+            (agent, dir)
+        }
+    };
+    let Some(agent_id) = agent_id else {
+        return Ok((None, None));
+    };
+
+    let org_policy = super::yolo_policy::resolve_for_cwd(core, &cwd)
+        .or_else(|| super::yolo_policy::resolve_for_agent(core, &agent_id))
+        .unwrap_or_default();
+    let taint = core.space().taint().state(&agent_id);
+    let env_override = std::env::var("SIKEMUX_SANDBOX").ok();
+    let Some(mode) = desired_sandbox_mode(&org_policy, &taint, env_override.as_deref()) else {
+        return Ok((None, None));
+    };
+
+    let (grant, network) = if org_policy.egress_mode == sikemux_drivers::policy::EgressMode::Offline
+    {
+        (None, sikemux_sandbox::NetworkPolicy::DenyAll)
+    } else {
+        let grant = core
+            .egress_proxy()
+            .issue_grant(core, &agent_id, cwd.clone())
+            .await
+            .map_err(|err| CoreError::from(format!("failed to start EgressProxy: {err}")))?;
+        let env_vars = grant.env_vars(has_model_proxy);
+        match target {
+            SpawnTarget::Task { request } => {
+                for (k, v) in env_vars {
+                    request.env.insert(k, v);
+                }
+            }
+            SpawnTarget::Terminal(spawn) => {
+                for (k, v) in env_vars {
+                    spawn.env.insert(k, v);
+                }
+            }
+        }
+        let mut allowed_ports = vec![grant.port()];
+        if has_model_proxy {
+            if let Some(model_port) = core.model_proxy().port() {
+                allowed_ports.push(model_port);
+            }
+        }
+        (
+            Some(grant),
+            sikemux_sandbox::NetworkPolicy::LoopbackProxyOnly { allowed_ports },
+        )
+    };
+
+    let workspace_root = if cwd.as_os_str().is_empty() {
+        std::env::temp_dir()
+    } else {
+        cwd
+    };
+    let mut policy = match mode {
+        sikemux_sandbox::SandboxMode::ReadOnly => {
+            sikemux_sandbox::SandboxPolicy::read_only(workspace_root)
+        }
+        sikemux_sandbox::SandboxMode::WorkspaceWrite => {
+            sikemux_sandbox::SandboxPolicy::workspace_write(workspace_root)
+        }
+        sikemux_sandbox::SandboxMode::Off => sikemux_sandbox::SandboxPolicy::off(workspace_root),
+    };
+    policy = policy
+        .with_network(network)
+        .with_require_enforced(org_policy.enforce_fail_closed);
+    if let Some(account_dir) = core.config().data_dir.as_deref() {
+        policy = policy.with_sikemux_account_dir(account_dir);
+    }
+
+    Ok((grant, Some(policy)))
+}
+
+pub(crate) fn desired_sandbox_mode(
+    org_policy: &sikemux_drivers::policy::OrgAutonomyPolicy,
+    taint: &super::space::taint::TaintState,
+    env_override: Option<&str>,
+) -> Option<sikemux_sandbox::SandboxMode> {
+    if let Some(raw) = env_override.map(str::trim).filter(|s| !s.is_empty()) {
+        match raw.to_ascii_lowercase().as_str() {
+            "0" | "off" | "false" => {
+                if !org_policy.enforce_fail_closed {
+                    return None;
+                }
+            }
+            "read_only" | "readonly" | "ro" => return Some(sikemux_sandbox::SandboxMode::ReadOnly),
+            "1" | "true" | "on" | "workspace_write" | "workspace" => {
+                return Some(sikemux_sandbox::SandboxMode::WorkspaceWrite);
+            }
+            _ => {}
+        }
+    }
+
+    let strict_org = org_policy.egress_mode != sikemux_drivers::policy::EgressMode::Standard
+        || org_policy.max_autonomous_shell_risk.is_some()
+        || org_policy.enforce_fail_closed;
+    let is_tainted = taint.read_private || taint.read_untrusted;
+    if !strict_org && !is_tainted {
+        return None;
+    }
+
+    if org_policy.effective_shell_risk_cap() == sikemux_drivers::policy::ShellRiskCap::ReadOnly {
+        Some(sikemux_sandbox::SandboxMode::ReadOnly)
+    } else {
+        Some(sikemux_sandbox::SandboxMode::WorkspaceWrite)
+    }
+}
+
+fn apply_sandbox_to_command(
+    command: &mut portable_pty::CommandBuilder,
+    policy: &sikemux_sandbox::SandboxPolicy,
+) -> CoreResult<()> {
+    let argv = command.get_argv();
+    let Some((program, args)) = argv.split_first() else {
+        return Ok(());
+    };
+    let mut spec = sikemux_sandbox::CommandSpec::new(program.clone());
+    spec.args = args.to_vec();
+    spec.cwd = command.get_cwd().map(PathBuf::from);
+    let wrapped = sikemux_sandbox::wrap_command(policy, spec)
+        .map_err(|err| CoreError::from(err.to_string()))?;
+    if !wrapped.enforced {
+        return Ok(());
+    }
+    let mut rebuilt = portable_pty::CommandBuilder::new(&wrapped.program);
+    rebuilt.args(&wrapped.args);
+    if let Some(dir) = &wrapped.cwd {
+        rebuilt.cwd(dir);
+    }
+    for (key, _) in std::env::vars_os() {
+        if command.get_env(&key).is_none() {
+            rebuilt.env_remove(key);
+        }
+    }
+    for (key, value) in command.iter_extra_env_as_str() {
+        rebuilt.env(key, value);
+    }
+    *command = rebuilt;
+    Ok(())
 }
 
 fn give_agent_environment(
