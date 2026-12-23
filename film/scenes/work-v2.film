@@ -1,8 +1,9 @@
 # Work on the Tasks desk beside the chief's chat (split-pane 2-line rows) and expanded wide
 # (4-column table): three calls need the person (a live-store price behind the Production gate,
-# a wording pick handed from Support to Marketing, a launch day), one waits snoozed, and the rest
-# run, wait outside or are done today. Then the one-column memo of the Production gate (plus its
-# ... overflow menu), Gift note with Handoffs toggled, the blocked review and a running fix.
+# a wording pick handed from Support to Marketing, a launch day), and the rest run, wait outside
+# or are done today, in one feed. One call waits snoozed, shown under the Needs you chip. Then
+# the one-column memo of the Production gate (plus its ... overflow menu), Gift note with
+# Handoffs toggled, the blocked review and a running fix.
 # Two standing works follow: an hourly failed order watch with a manual run and a playbook rule,
 # and a weekly digest that is paused. Shot in Dark, then Light.
 stage 1440 900
@@ -74,12 +75,17 @@ front Chief
 settle 2
 key cmd-alt-7
 settle 62
-click "1 snoozed"
-settle 2
 snap work-v2-split-dark
 key cmd-k
 settle 3
 snap work-v2-wide-dark
+click "Needs you"
+settle 1
+click "1 snoozed"
+settle 2
+snap work-v2-needs-you-dark
+click "Needs you"
+settle 1
 click "Annual price"
 settle 2
 snap work-v2-gate-memo-dark
