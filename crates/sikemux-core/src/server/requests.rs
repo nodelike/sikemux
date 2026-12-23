@@ -632,7 +632,12 @@ pub(super) async fn run(
                 client.watches_view.store(true, Ordering::Release);
                 core.view_watched();
                 client.answer::<ask::WatchView>(request_id, Ok(()));
-                let _ = tokio::task::spawn_blocking(move || core.send_device_view(&client)).await;
+                let _ = sikemux_process::lanes::run(
+                    sikemux_process::lanes::Lane::View,
+                    "requests.watch_view",
+                    move || core.send_device_view(&client),
+                )
+                .await;
             }
             Request::Host => {
                 tokio::spawn(async move {

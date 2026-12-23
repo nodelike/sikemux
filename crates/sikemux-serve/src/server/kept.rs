@@ -332,6 +332,36 @@ impl Kept {
         );
     }
 
+    /// Waits until every [`Kept::save_soon`] so far is on disk, or until `deadline`.
+    /// Returns `false` if the write is still in progress past `deadline`; any active atomic write
+    /// finishes safely on the saver thread.
+    pub fn flush_until(&self, deadline: Instant) -> bool {
+        {
+            let mut pending = self.queue.state.locked();
+            if !pending.writing {
+                return true;
+            }
+            pending.hurry = true;
+        }
+        saver().hurry(&self.queue);
+        let mut pending = self.queue.state.locked();
+        while pending.writing {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            let (guard, wait) = self
+                .queue
+                .changed
+                .wait_timeout(pending, remaining)
+                .unwrap_or_else(PoisonError::into_inner);
+            pending = guard;
+            if wait.timed_out() && pending.writing {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Why the latest change handed to [`Kept::save_soon`] is not on disk,
     /// once its writes, tries again included, are over.
     pub fn unsaved(&self) -> Option<String> {
@@ -381,4 +411,47 @@ fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
         eprintln!("sikemux core: {error}");
         error
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flush_until_persists_promptly_and_bounds_wait_when_busy() {
+        let dir = std::env::temp_dir().join(format!(
+            "sikemux-kept-flush-until-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let kept = Kept::new(Some(&dir), "state.json");
+        assert!(kept.save_soon(&serde_json::json!({ "ok": true })));
+        assert!(kept.flush_until(Instant::now() + Duration::from_secs(2)));
+        assert_eq!(
+            kept.load::<serde_json::Value>(),
+            serde_json::json!({ "ok": true })
+        );
+
+        {
+            let mut pending = kept.queue.state.locked();
+            pending.writing = true;
+        }
+        let started = Instant::now();
+        let finished = kept.flush_until(Instant::now() + Duration::from_millis(60));
+        let elapsed = started.elapsed();
+        {
+            let mut pending = kept.queue.state.locked();
+            pending.writing = false;
+            kept.queue.changed.notify_all();
+        }
+        assert!(!finished);
+        assert!(elapsed >= Duration::from_millis(45));
+        assert!(elapsed < Duration::from_millis(500));
+        assert_eq!(
+            kept.load::<serde_json::Value>(),
+            serde_json::json!({ "ok": true })
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

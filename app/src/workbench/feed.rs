@@ -206,6 +206,14 @@ impl Workbench {
                 self.connection.hang(pid);
                 cx.notify();
             }
+            Update::Restarting(pid, phase) => {
+                self.connection.restart_phase(pid, phase);
+                cx.notify();
+            }
+            Update::RestartFailed(pid, reason) => {
+                self.connection.restart_failed(pid, reason);
+                cx.notify();
+            }
             Update::ShutDown => cx.quit(),
             Update::Notice {
                 title,

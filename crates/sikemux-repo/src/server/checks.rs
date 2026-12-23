@@ -445,9 +445,13 @@ async fn run_batch(
     full: String,
 ) {
     let ordering = dir.clone();
-    let (commits, later) = tokio::task::spawn_blocking(move || newest_with(&ordering, commits))
-        .await
-        .unwrap_or_default();
+    let (commits, later) = sikemux_process::lanes::run(
+        sikemux_process::lanes::Lane::Git,
+        "checks.newest_with",
+        move || newest_with(&ordering, commits),
+    )
+    .await
+    .unwrap_or_default();
     if commits.is_empty() {
         core.checks().state.locked().running.remove(&project);
         core.checks().wake.now();
@@ -485,16 +489,20 @@ async fn run_batch(
             let (owner, command, newest, dir) =
                 (core.clone(), command.clone(), newest.clone(), dir.clone());
             let agents = agents.clone();
-            tokio::task::spawn_blocking(move || {
-                use crate::server::edits::generate::regenerate;
-                match regenerate(&owner, &dir, &checkout, &newest, &agents) {
-                    Ok(Some(generated)) => Ok(BatchRun::Generated(generated)),
-                    Ok(None) => run_check(&checkout, &command, seed, RUN_LIMIT).map(BatchRun::Ran),
-                    Err(error) => Err(format!(
-                        "the files the project generates could not be brought up to date: {error}"
-                    )),
-                }
-            })
+            sikemux_process::lanes::run(
+                sikemux_process::lanes::Lane::Git,
+                "checks.run_batch",
+                move || {
+                    use crate::server::edits::generate::regenerate;
+                    match regenerate(&owner, &dir, &checkout, &newest, &agents) {
+                        Ok(Some(generated)) => Ok(BatchRun::Generated(generated)),
+                        Ok(None) => run_check(&checkout, &command, seed, RUN_LIMIT).map(BatchRun::Ran),
+                        Err(error) => Err(format!(
+                            "the files the project generates could not be brought up to date: {error}"
+                        )),
+                    }
+                },
+            )
             .await
             .unwrap_or_else(|error| Err(error.to_string()))
         }
@@ -553,20 +561,24 @@ async fn run_batch(
         let passed = ran.passed;
         let took_ms = ran.took_ms;
         let excerpt = (!passed).then(|| tail(&ran.text));
-        tokio::task::spawn_blocking(move || {
-            record_check_receipt(
-                &owner,
-                &project_owned,
-                &dir_owned,
-                ProofKind::ProjectCheck,
-                command_owned,
-                passed,
-                &sha_owned,
-                agents_owned,
-                took_ms,
-                excerpt,
-            );
-        });
+        sikemux_process::lanes::spawn(
+            sikemux_process::lanes::Lane::Git,
+            "checks.receipt",
+            move || {
+                record_check_receipt(
+                    &owner,
+                    &project_owned,
+                    &dir_owned,
+                    ProofKind::ProjectCheck,
+                    command_owned,
+                    passed,
+                    &sha_owned,
+                    agents_owned,
+                    took_ms,
+                    excerpt,
+                );
+            },
+        );
     }
     if ran.passed {
         core.checks().state.locked().running.remove(&project);
@@ -620,11 +632,14 @@ async fn run_batch(
     };
     let (keeping, sha, tier_word, text) =
         (dir.clone(), newest.clone(), tier.word(), ran.text.clone());
-    let log =
-        tokio::task::spawn_blocking(move || report::keep_log(&keeping, &sha, tier_word, &text))
-            .await
-            .ok()
-            .flatten();
+    let log = sikemux_process::lanes::run(
+        sikemux_process::lanes::Lane::Git,
+        "checks.keep_log",
+        move || report::keep_log(&keeping, &sha, tier_word, &text),
+    )
+    .await
+    .ok()
+    .flatten();
     let digest = report::digest(&ran.text, log.as_deref());
     blame(&core, &project, &command, &commits, &digest, &hunted).await;
     {
@@ -659,14 +674,18 @@ struct Ruled {
 /// cancelled only because a newer push took its place, and the newer tip's run rules instead.
 async fn tip_moved(dir: &Path, tip: &str) -> bool {
     let (dir, tip) = (dir.to_owned(), tip.to_owned());
-    tokio::task::spawn_blocking(move || {
-        let Some(upstream) = crate::git::upstream(&dir) else {
-            return false;
-        };
-        Git::quick(&dir)
-            .trimmed(&["rev-parse", &upstream])
-            .is_ok_and(|now| now != tip)
-    })
+    sikemux_process::lanes::run(
+        sikemux_process::lanes::Lane::Git,
+        "checks.tip_moved",
+        move || {
+            let Some(upstream) = crate::git::upstream(&dir) else {
+                return false;
+            };
+            Git::quick(&dir)
+                .trimmed(&["rev-parse", &upstream])
+                .is_ok_and(|now| now != tip)
+        },
+    )
     .await
     .unwrap_or(false)
 }
@@ -760,9 +779,13 @@ async fn wait_for_ci(
                 .map(|commit| commit.sha.clone())
                 .collect::<Vec<_>>(),
         );
-        let looked = tokio::task::spawn_blocking(move || look(&at, &waiting))
-            .await
-            .unwrap_or_default();
+        let looked = sikemux_process::lanes::run(
+            sikemux_process::lanes::Lane::Git,
+            "checks.look",
+            move || look(&at, &waiting),
+        )
+        .await
+        .unwrap_or_default();
         let now = epoch_ms();
         gone_since.retain(|sha, _| looked.gone.contains(sha));
         let mut ruled: Vec<Ruled> = Vec::new();
@@ -834,20 +857,24 @@ async fn wait_for_ci(
                         label.clone(),
                         tip.clone(),
                     );
-                    tokio::task::spawn_blocking(move || {
-                        record_check_receipt(
-                            &owner,
-                            &project_owned,
-                            &dir_owned,
-                            ProofKind::Ci,
-                            label_owned,
-                            true,
-                            &tip_owned,
-                            ci_agents,
-                            0,
-                            None,
-                        );
-                    });
+                    sikemux_process::lanes::spawn(
+                        sikemux_process::lanes::Lane::Git,
+                        "checks.ci_receipt",
+                        move || {
+                            record_check_receipt(
+                                &owner,
+                                &project_owned,
+                                &dir_owned,
+                                ProofKind::Ci,
+                                label_owned,
+                                true,
+                                &tip_owned,
+                                ci_agents,
+                                0,
+                                None,
+                            );
+                        },
+                    );
                 }
                 Ok(CiChecks::Failed(what)) => {
                     if let Some(failed) = codehost::failed_jobs(repo, tip, &workflows).await {
@@ -866,20 +893,24 @@ async fn wait_for_ci(
                         tip.clone(),
                         Some(what.clone()),
                     );
-                    tokio::task::spawn_blocking(move || {
-                        record_check_receipt(
-                            &owner,
-                            &project_owned,
-                            &dir_owned,
-                            ProofKind::Ci,
-                            label_owned,
-                            false,
-                            &tip_owned,
-                            ci_agents,
-                            0,
-                            excerpt,
-                        );
-                    });
+                    sikemux_process::lanes::spawn(
+                        sikemux_process::lanes::Lane::Git,
+                        "checks.ci_receipt",
+                        move || {
+                            record_check_receipt(
+                                &owner,
+                                &project_owned,
+                                &dir_owned,
+                                ProofKind::Ci,
+                                label_owned,
+                                false,
+                                &tip_owned,
+                                ci_agents,
+                                0,
+                                excerpt,
+                            );
+                        },
+                    );
                 }
                 _ => {}
             }
@@ -997,13 +1028,17 @@ async fn vouched_by(core: &Core, project: &str, dir: &Path, tip: &str) -> Vec<Co
         return Vec::new();
     }
     let (dir, tip) = (dir.to_owned(), tip.to_owned());
-    let (held, others): (Vec<_>, Vec<_>) = tokio::task::spawn_blocking(move || {
-        kept.into_iter().partition(|(commit, _)| {
-            Git::quick(&dir)
-                .output(&["merge-base", "--is-ancestor", &commit.sha, &tip])
-                .is_ok_and(|output| output.status.success())
-        })
-    })
+    let (held, others): (Vec<_>, Vec<_>) = sikemux_process::lanes::run(
+        sikemux_process::lanes::Lane::Git,
+        "checks.vouched_by",
+        move || {
+            kept.into_iter().partition(|(commit, _)| {
+                Git::quick(&dir)
+                    .output(&["merge-base", "--is-ancestor", &commit.sha, &tip])
+                    .is_ok_and(|output| output.status.success())
+            })
+        },
+    )
     .await
     .unwrap_or_default();
     if !others.is_empty() {
@@ -1572,17 +1607,21 @@ pub async fn run_in_queue(
     let command = command.to_owned();
     let seed = sample_seed(agent);
     let env = before_commit(agent);
-    let ran = tokio::task::spawn_blocking(move || {
-        refresh(&checkout)?;
-        drop_old_builds(&checkout);
-        let ran = run_timed(&checkout, &command, seed, RUN_LIMIT, env.clone())?;
-        if ran.passed || !compiler_cache_failed(&ran.text) {
-            return Ok(ran);
-        }
-        let mut env = env;
-        env.push(("RUSTC_WRAPPER".to_owned(), String::new()));
-        run_timed(&checkout, &command, seed, RUN_LIMIT, env)
-    })
+    let ran = sikemux_process::lanes::run(
+        sikemux_process::lanes::Lane::Git,
+        "checks.run_in_queue",
+        move || {
+            refresh(&checkout)?;
+            drop_old_builds(&checkout);
+            let ran = run_timed(&checkout, &command, seed, RUN_LIMIT, env.clone())?;
+            if ran.passed || !compiler_cache_failed(&ran.text) {
+                return Ok(ran);
+            }
+            let mut env = env;
+            env.push(("RUSTC_WRAPPER".to_owned(), String::new()));
+            run_timed(&checkout, &command, seed, RUN_LIMIT, env)
+        },
+    )
     .await
     .map_err(|error| error.to_string())??;
     Ok(QueueRun {

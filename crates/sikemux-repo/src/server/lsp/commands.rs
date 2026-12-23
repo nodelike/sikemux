@@ -1,8 +1,8 @@
 use std::sync::atomic::Ordering;
 
 use serde_json::json;
+use sikemux_process::lanes::{self, Lane};
 use sikemux_process::sync::Locked;
-use tokio::task;
 
 use super::discovery::{command_available, install_by_brew, install_gopls, server_command};
 use super::documents::{change_document, open_document, restore_last_change};
@@ -22,24 +22,30 @@ use super::types::{LspDocumentSymbol, LspKind, LspLocation};
 use super::{LspError, LspResult, Publish};
 
 pub async fn lsp_languages() -> LspResult<Vec<String>> {
-    task::spawn_blocking(super::discovery::server_languages)
-        .await
-        .map_err(|e| LspError::new(format!("join: {e}")))
+    lanes::run(
+        Lane::Lsp,
+        "lsp.languages",
+        super::discovery::server_languages,
+    )
+    .await
+    .map_err(|e| LspError::new(format!("join: {e}")))
 }
 
 pub async fn lsp_install_server(language: String) -> LspResult<String> {
     match language.as_str() {
-        "go" => task::spawn_blocking(install_gopls)
+        "go" => lanes::run(Lane::Lsp, "lsp.install.go", install_gopls)
             .await
             .map_err(|e| LspError::new(format!("join: {e}")))?,
-        "java" => task::spawn_blocking(|| install_by_brew("jdtls", "jdtls"))
-            .await
-            .map_err(|e| LspError::new(format!("join: {e}")))?,
-        "kotlin" => {
-            task::spawn_blocking(|| install_by_brew("JetBrains/utils/kotlin-lsp", "kotlin-lsp"))
-                .await
-                .map_err(|e| LspError::new(format!("join: {e}")))?
-        }
+        "java" => lanes::run(Lane::Lsp, "lsp.install.java", || {
+            install_by_brew("jdtls", "jdtls")
+        })
+        .await
+        .map_err(|e| LspError::new(format!("join: {e}")))?,
+        "kotlin" => lanes::run(Lane::Lsp, "lsp.install.kotlin", || {
+            install_by_brew("JetBrains/utils/kotlin-lsp", "kotlin-lsp")
+        })
+        .await
+        .map_err(|e| LspError::new(format!("join: {e}")))?,
         _ => Err(LspError::new(format!(
             "no language-server installer configured for `{language}`"
         ))),
@@ -53,8 +59,10 @@ pub async fn lsp_start(publish: Publish, project: String, language: String) -> L
     // The initialize handshake blocks up to 20 s on slow servers, so it runs off the
     // async threads. The start lock spans admission, process initialization, and registry
     // insertion, making the cap a hard pre-spawn admission limit rather than an eventual backstop.
-    let spawned =
-        task::spawn_blocking(move || -> LspResult<Option<super::server::ServerHandle>> {
+    let spawned = lanes::run(
+        Lane::Lsp,
+        "lsp.start",
+        move || -> LspResult<Option<super::server::ServerHandle>> {
             let _guard = start_lock().locked();
             if live_server_exists(&server_key) {
                 let existing = registry()
@@ -92,9 +100,10 @@ pub async fn lsp_start(publish: Publish, project: String, language: String) -> L
                 return Err(error);
             }
             Ok(Some(server))
-        })
-        .await
-        .map_err(|e| LspError::new(format!("join: {e}")))??;
+        },
+    )
+    .await
+    .map_err(|e| LspError::new(format!("join: {e}")))??;
     if let Some(server) = spawned {
         schedule_idle_shutdown(idle_key, server);
     }
@@ -112,7 +121,7 @@ pub async fn lsp_stop(project: String) -> LspResult<()> {
     }
     // Serialize against start so a stop racing a 20-second initialize cannot
     // miss the process and let it appear in the registry after stop returns.
-    task::spawn_blocking(move || -> LspResult<()> {
+    lanes::run(Lane::Lsp, "lsp.stop", move || -> LspResult<()> {
         let _guard = start_lock().locked();
         let to_kill = {
             let mut registry = registry().locked();
@@ -131,7 +140,7 @@ pub async fn lsp_stop(project: String) -> LspResult<()> {
 }
 
 pub async fn lsp_stop_prefix(old_root: std::path::PathBuf, old_worktrees: std::path::PathBuf) {
-    let _ = task::spawn_blocking(move || {
+    let _ = lanes::run(Lane::Lsp, "lsp.stop_prefix", move || {
         let _guard = start_lock().locked();
         let real_root = sikemux_process::files::real_path(&old_root).ok();
         let real_wt = sikemux_process::files::real_path(&old_worktrees).ok();
@@ -177,7 +186,7 @@ pub async fn lsp_open(
     server
         .idle_generation
         .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-    task::spawn_blocking(move || {
+    lanes::run(Lane::Lsp, "lsp.open", move || {
         let language_id = language_id.unwrap_or(language);
         open_document(&server, &path, content, &language_id)
     })
@@ -196,9 +205,11 @@ pub async fn lsp_change(
     validate_document_path(&path)?;
     let server =
         server_for(&project, &language).ok_or(LspError::new("server not started".into()))?;
-    task::spawn_blocking(move || change_document(&server, &path, content, version))
-        .await
-        .map_err(|e| LspError::new(format!("join: {e}")))?
+    lanes::run(Lane::Lsp, "lsp.change", move || {
+        change_document(&server, &path, content, version)
+    })
+    .await
+    .map_err(|e| LspError::new(format!("join: {e}")))?
 }
 
 pub async fn lsp_save(
@@ -212,7 +223,7 @@ pub async fn lsp_save(
     let Some(server) = server_for(&project, &language) else {
         return Ok(());
     };
-    task::spawn_blocking(move || {
+    lanes::run(Lane::Lsp, "lsp.save", move || {
         let mut params = json!({ "textDocument": { "uri": path_to_uri(&path) } });
         if let (Some(text), Some(fields)) = (content, params.as_object_mut()) {
             fields.insert("text".to_owned(), json!(text));
@@ -231,7 +242,7 @@ pub async fn lsp_close(project: String, language: String, path: String) -> LspRe
     };
     let server_key = ServerKey::new(&project, &language);
     let idle_server = server.clone();
-    let became_idle = task::spawn_blocking(move || -> LspResult<bool> {
+    let became_idle = lanes::run(Lane::Lsp, "lsp.close", move || -> LspResult<bool> {
         let mut documents = server.open_docs.locked();
         let Some(document) = documents.get(&path).copied() else {
             return Ok(false);
@@ -291,9 +302,11 @@ pub async fn lsp_locations(
     if let (true, Some(fields)) = (with_context, params.as_object_mut()) {
         fields.insert("context".to_owned(), json!({ "includeDeclaration": false }));
     }
-    let result = task::spawn_blocking(move || request(&server, method, params))
-        .await
-        .map_err(|e| LspError::new(format!("join: {e}")))??;
+    let result = lanes::run(Lane::Lsp, "lsp.locations", move || {
+        request(&server, method, params)
+    })
+    .await
+    .map_err(|e| LspError::new(format!("join: {e}")))??;
     Ok(parse_locations(&result))
 }
 
@@ -309,9 +322,10 @@ pub async fn lsp_document_symbols(
     let params = json!({ "textDocument": { "uri": path_to_uri(&path) } });
     // Use the same bounded blocking request path as locations: shutdown drops
     // the response sender, and timeout removes the pending request in 4 s.
-    let result =
-        task::spawn_blocking(move || request(&server, "textDocument/documentSymbol", params))
-            .await
-            .map_err(|error| LspError::new(format!("join: {error}")))??;
+    let result = lanes::run(Lane::Lsp, "lsp.symbols", move || {
+        request(&server, "textDocument/documentSymbol", params)
+    })
+    .await
+    .map_err(|error| LspError::new(format!("join: {error}")))??;
     Ok(parse_document_symbols(&result))
 }

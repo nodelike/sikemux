@@ -20,6 +20,13 @@ use super::target::{CallError, Method, Part};
 use crate::hosts::Place;
 use crate::reads::Read;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RestartPhase {
+    Stopping,
+    ForceStopping,
+    Starting,
+}
+
 pub enum Update {
     Connected(String),
     View(Place, Box<DeviceView>),
@@ -33,6 +40,10 @@ pub enum Update {
     Stopped,
     /// Core PID holds the socket without answering; user can terminate and restart via `Ask::StartCore`.
     Stuck(u32),
+    /// Progress while stopping and restarting a stuck core.
+    Restarting(u32, RestartPhase),
+    /// Stopping or restarting a stuck core did not finish; user can retry.
+    RestartFailed(u32, String),
     ShutDown,
     Remote(Box<RemoteStatus>),
     TerminalExited(SessionId, Option<u32>),

@@ -1,9 +1,11 @@
 use std::time::Duration;
 
+use super::{StopPhase, StopStep};
+
 /// Asked to by signal first, then forced, each with the time it gets to exit.
-pub(super) const STOPS: [(fn(u32), Duration); 2] = [
-    (terminate, Duration::from_secs(5)),
-    (kill, Duration::from_secs(2)),
+pub(super) const STOPS: [StopStep; 2] = [
+    (StopPhase::Stopping, terminate, Duration::from_secs(2)),
+    (StopPhase::ForceStopping, kill, Duration::from_secs(2)),
 ];
 
 fn terminate(pid: u32) {

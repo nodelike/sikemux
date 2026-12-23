@@ -1728,3 +1728,41 @@ async fn upgrade_refuses_a_symlink_to_the_running_core() {
         other => panic!("expected Refused for symlink to running core, got {other:?}"),
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sigterm_exits_core_within_bounded_shutdown_budget() {
+    let mut core = CoreProcess::start("first");
+    let pid = core.pid();
+    let started = Instant::now();
+    // SAFETY: signaling this test's own child pid with SIGTERM.
+    unsafe {
+        assert_eq!(libc::kill(pid as libc::pid_t, libc::SIGTERM), 0);
+    }
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Some(status) = core.child.try_wait().expect("poll child") {
+            let elapsed = started.elapsed();
+            assert!(
+                status.success(),
+                "expected clean exit on SIGTERM, got {status:?}\n{}",
+                core.log()
+            );
+            assert!(
+                elapsed < Duration::from_millis(2500),
+                "SIGTERM shutdown took {elapsed:?}, expected < 2.5s\n{}",
+                core.log()
+            );
+            assert!(
+                !core.socket.exists(),
+                "socket should be removed on clean SIGTERM exit"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "core pid {pid} did not exit within 3s of SIGTERM\n{}",
+            core.log()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}

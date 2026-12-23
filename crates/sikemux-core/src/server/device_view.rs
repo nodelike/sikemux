@@ -694,10 +694,13 @@ pub(super) async fn serve(core: Arc<Core>) {
             core.changed(What::Agents);
         }
         let publishing = core.clone();
-        (moving, next_remote_due) =
-            tokio::task::spawn_blocking(move || publishing.publish_device_view(urgent))
-                .await
-                .unwrap_or((true, None));
+        (moving, next_remote_due) = sikemux_process::lanes::run(
+            sikemux_process::lanes::Lane::View,
+            "device_view.publish",
+            move || publishing.publish_device_view(urgent),
+        )
+        .await
+        .unwrap_or((true, None));
         built = tokio::time::Instant::now();
     }
 }
