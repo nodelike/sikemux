@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Option A live thinking mark: 3x3 animated accent squares inside a 22x22 rounded-6 halo.
+/// Option A live thinking mark: 3x3 animated accent squares with no frame around them.
 /// Drops to static cells under Reduce Motion and unmounts to 0 Hz when the turn settles.
 struct LivingMatrix: View {
     @Environment(\.palette) private var palette
@@ -10,31 +10,25 @@ struct LivingMatrix: View {
 
     var body: some View {
         let paused = still || phase != .active
-        let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
-        ZStack {
-            shape.fill(palette.accent.opacity(0.11))
-            shape.strokeBorder(palette.accent.opacity(0.24), lineWidth: 1)
-            TimelineView(.animation(minimumInterval: 1 / 30, paused: paused)) { timeline in
-                let time = timeline.date.timeIntervalSinceReferenceDate
-                Canvas { context, _ in
-                    for (index, period) in Self.periods.enumerated() {
-                        let rect = CGRect(
-                            x: Double(index % 3) * 4.2,
-                            y: Double(index / 3) * 4.2,
-                            width: 2.6,
-                            height: 2.6
-                        )
-                        context.opacity =
-                            paused
-                            ? 0.65
-                            : Self.opacity(time, period: period, delay: Double(index * 230 % Int(period * 1000)) / 1000)
-                        context.fill(Path(roundedRect: rect, cornerRadius: 0.7), with: .color(palette.accent))
-                    }
+        TimelineView(.animation(minimumInterval: 1 / 30, paused: paused)) { timeline in
+            let time = timeline.date.timeIntervalSinceReferenceDate
+            Canvas { context, _ in
+                for (index, period) in Self.periods.enumerated() {
+                    let rect = CGRect(
+                        x: Double(index % 3) * 4.2,
+                        y: Double(index / 3) * 4.2,
+                        width: 2.6,
+                        height: 2.6
+                    )
+                    context.opacity =
+                        paused
+                        ? 0.65
+                        : Self.opacity(time, period: period, delay: Double(index * 230 % Int(period * 1000)) / 1000)
+                    context.fill(Path(roundedRect: rect, cornerRadius: 0.7), with: .color(palette.accent))
                 }
             }
-            .frame(width: 11, height: 11)
         }
-        .frame(width: 22, height: 22)
+        .frame(width: 11, height: 11)
         .accessibilityHidden(true)
     }
 
@@ -91,7 +85,7 @@ struct LivingActivityLine: View {
                     .foregroundStyle(palette.tertiary)
                     .lineLimit(1)
                     .truncationMode(.tail)
-                    .padding(.leading, 31)
+                    .padding(.leading, 20)
                     .transition(.opacity)
             }
         }

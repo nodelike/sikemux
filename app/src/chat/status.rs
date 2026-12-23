@@ -402,21 +402,11 @@ impl Render for Activity {
         let quiet = super::detail::current(cx) == sikemux_view::prefs::ChatDetail::Quiet;
         let expandable = quiet && self.has_live_work;
         let live_open = self.live_open;
-        let matrix = div()
-            .size(px(22.))
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(6.))
-            .bg(t.accent.opacity(0.11))
-            .border(crate::theme::border())
-            .border_color(t.accent.opacity(0.24))
-            .child(crate::ui::state_mark::twinkle(
-                SharedString::from(format!("activity-matrix:{}", cx.entity_id())),
-                t.accent,
-                0.92,
-            ));
+        let matrix = div().flex_none().child(crate::ui::state_mark::twinkle(
+            SharedString::from(format!("activity-matrix:{}", cx.entity_id())),
+            t.accent,
+            0.92,
+        ));
         let peek = (expandable && !live_open)
             .then(|| self.thought_peek.clone())
             .flatten()

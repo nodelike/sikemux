@@ -27,7 +27,7 @@ struct TurnLine: View {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 8) {
                         if turn.state == .working {
-                            LivingMatrix()
+                            LivingMatrix().frame(width: 18)
                         } else {
                             OwnMark(agentId: agentId, provider: provider, chief: chief, turn: turn, size: 18)
                         }
