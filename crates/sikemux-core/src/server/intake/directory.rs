@@ -13,12 +13,15 @@ use std::sync::{Arc, Mutex};
 use sha2::{Digest, Sha256};
 use sikemux_process::sync::Locked;
 use sikemux_view::calls::CallState;
-use sikemux_view::intake::ThoughtTrustTier;
+use sikemux_view::intake::{
+    ThoughtScopeLock, ThoughtScopeOption, ThoughtTargetKind, ThoughtTargetOption, ThoughtTrustTier,
+};
 use sikemux_view::work::{WorkLifecycle, WorkState};
 
 use crate::server::pii_scrub::scrub_pii;
 use crate::server::workspace_state::WorkspaceParts;
 use crate::server::{chief, person_calls, project_cards, shares, work, Core};
+use sikemux_remote::server::remote_state::RemoteParts;
 
 pub(crate) const MAX_DIRECTORY_TOKENS: usize = 1_500;
 pub(crate) const MAX_DIRECTORY_CHARS: usize = MAX_DIRECTORY_TOKENS * 4;
@@ -36,6 +39,7 @@ pub(crate) struct DirectorySpace {
     pub(crate) org_id: Option<String>,
     pub(crate) org_label: Option<String>,
     pub(crate) chief_name: Option<String>,
+    pub(crate) chief_cli: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,6 +53,7 @@ pub(crate) struct DirectoryProject {
     pub(crate) mission: String,
     pub(crate) owns: Vec<String>,
     pub(crate) chief_name: Option<String>,
+    pub(crate) chief_cli: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -150,6 +155,142 @@ impl RoutingDirectory {
             .iter()
             .filter(|work| work.id == work_id)
             .collect()
+    }
+
+    pub(crate) fn work_by_id_and_project(
+        &self,
+        work_id: u64,
+        project: Option<&str>,
+    ) -> Option<&DirectoryWork> {
+        self.works
+            .iter()
+            .find(|work| work.id == work_id && project.is_none_or(|p| work.project == p))
+    }
+
+    /// Returns a directory filtered to match a composer `ThoughtScopeLock`.
+    pub(crate) fn filter_by_scope(&self, scope: &ThoughtScopeLock) -> Self {
+        let matches_org = |org_id: Option<&str>| match scope {
+            ThoughtScopeLock::All => true,
+            ThoughtScopeLock::PersonalOnly => org_id.is_none(),
+            ThoughtScopeLock::Org { org_id: wanted } => org_id == Some(wanted.as_str()),
+        };
+        if scope.is_all() {
+            return self.clone();
+        }
+        let spaces = self
+            .spaces
+            .iter()
+            .filter(|s| matches_org(s.org_id.as_deref()))
+            .cloned()
+            .collect();
+        let projects = self
+            .projects
+            .iter()
+            .filter(|p| matches_org(p.org_id.as_deref()))
+            .cloned()
+            .collect();
+        let works = self
+            .works
+            .iter()
+            .filter(|w| matches_org(w.org_id.as_deref()))
+            .cloned()
+            .collect();
+        let asks = self
+            .asks
+            .iter()
+            .filter(|a| matches_org(a.org_id.as_deref()))
+            .cloned()
+            .collect();
+        build_routing_directory(spaces, projects, works, asks)
+    }
+
+    /// Lists live routing destinations for Move / Forward / Send-note pickers in Dedicated Space.
+    pub(crate) fn target_options(&self) -> Vec<ThoughtTargetOption> {
+        let mut out =
+            Vec::with_capacity(self.projects.len() + self.spaces.len() + self.works.len());
+        for project in &self.projects {
+            let space_label = project
+                .space_id
+                .as_deref()
+                .and_then(|sid| self.space_by_id(sid))
+                .map(|s| s.name.clone());
+            out.push(ThoughtTargetOption {
+                kind: ThoughtTargetKind::ProjectChief,
+                label: project.name.clone(),
+                org_id: project.org_id.clone(),
+                org_label: project.org_label.clone(),
+                space_id: project.space_id.clone(),
+                space_label,
+                project: Some(project.path.clone()),
+                work_id: None,
+                agent_cli: project.chief_cli.clone(),
+                chief_name: project.chief_name.clone(),
+            });
+        }
+        for space in &self.spaces {
+            out.push(ThoughtTargetOption {
+                kind: ThoughtTargetKind::SpaceChief,
+                label: space.name.clone(),
+                org_id: space.org_id.clone(),
+                org_label: space.org_label.clone(),
+                space_id: Some(space.id.clone()),
+                space_label: Some(space.name.clone()),
+                project: None,
+                work_id: None,
+                agent_cli: space.chief_cli.clone(),
+                chief_name: space.chief_name.clone(),
+            });
+        }
+        for work in &self.works {
+            let project_entry = self.project_by_path(&work.project);
+            let space_label = work
+                .space_id
+                .as_deref()
+                .and_then(|sid| self.space_by_id(sid))
+                .map(|s| s.name.clone());
+            let org_label = work
+                .org_id
+                .as_deref()
+                .and_then(|oid| self.org_label_for(oid))
+                .map(str::to_owned);
+            out.push(ThoughtTargetOption {
+                kind: ThoughtTargetKind::Work,
+                label: format!("#{} {}", work.id, work.title),
+                org_id: work.org_id.clone(),
+                org_label,
+                space_id: work.space_id.clone(),
+                space_label,
+                project: Some(work.project.clone()),
+                work_id: Some(work.id),
+                agent_cli: project_entry.and_then(|p| p.chief_cli.clone()),
+                chief_name: project_entry.and_then(|p| p.chief_name.clone()),
+            });
+        }
+        out
+    }
+
+    /// Lists dynamic composer scope-lock options without hardcoding any organization names.
+    pub(crate) fn scope_options(&self) -> Vec<ThoughtScopeOption> {
+        let mut out = vec![
+            ThoughtScopeOption {
+                scope: ThoughtScopeLock::All,
+                label: "All projects".to_owned(),
+            },
+            ThoughtScopeOption {
+                scope: ThoughtScopeLock::PersonalOnly,
+                label: "Personal only".to_owned(),
+            },
+        ];
+        for org_id in self.org_ids() {
+            let display = self.org_label_for(&org_id).unwrap_or(&org_id);
+            out.push(ThoughtScopeOption {
+                scope: ThoughtScopeLock::Org {
+                    org_id: org_id.clone(),
+                },
+                label: format!("{display} only"),
+            });
+        }
+        out
     }
 
     pub(crate) fn org_label_for(&self, org_id: &str) -> Option<&str> {
@@ -518,6 +659,16 @@ impl RoutingDirectoryCache {
             .filter(|call| call.state == CallState::Open && !call.snoozed())
             .collect();
         let seated = chief::seated(core);
+        let org_names: HashMap<String, String> = core
+            .account()
+            .shown()
+            .map(|acct| {
+                acct.orgs
+                    .into_iter()
+                    .map(|org| (org.id, org.name))
+                    .collect()
+            })
+            .unwrap_or_default();
 
         // Compute fast metadata fingerprint before rebuilding.
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -527,12 +678,31 @@ impl RoutingDirectoryCache {
             space.name.hash(&mut hasher);
             space.org_id.hash(&mut hasher);
             space.chief.hash(&mut hasher);
+            if let Some(chief_id) = space.chief.as_deref() {
+                core.workspaces()
+                    .agent(chief_id)
+                    .map(|a| a.provider)
+                    .hash(&mut hasher);
+            }
         }
         ws_projects.len().hash(&mut hasher);
         for project in &ws_projects {
+            project.id.hash(&mut hasher);
             project.path.hash(&mut hasher);
             project.name.hash(&mut hasher);
+            project.chief.hash(&mut hasher);
+            if let Some(chief_id) = seated
+                .get(&project.id)
+                .map(String::as_str)
+                .or(project.chief.as_deref())
+            {
+                core.workspaces()
+                    .agent(chief_id)
+                    .map(|a| a.provider)
+                    .hash(&mut hasher);
+            }
         }
+        org_names.len().hash(&mut hasher);
         open_asks.len().hash(&mut hasher);
         for ask in &open_asks {
             ask.id.hash(&mut hasher);
@@ -574,7 +744,17 @@ impl RoutingDirectoryCache {
                 .as_deref()
                 .and_then(|agent_id| core.names().get(agent_id))
                 .map(|named| named.name);
-            let org_label = space.org_id.clone();
+            let chief_cli = space
+                .chief
+                .as_deref()
+                .and_then(|agent_id| core.workspaces().agent(agent_id))
+                .map(|agent| agent.provider);
+            let org_label = space.org_id.as_deref().map(|oid| {
+                org_names
+                    .get(oid)
+                    .cloned()
+                    .unwrap_or_else(|| oid.to_owned())
+            });
             let entry = DirectorySpace {
                 id: space.id.clone(),
                 name: space.name.clone(),
@@ -582,6 +762,7 @@ impl RoutingDirectoryCache {
                 org_id: space.org_id.clone(),
                 org_label,
                 chief_name,
+                chief_cli,
             };
             space_by_id.insert(space.id.clone(), entry.clone());
             dir_spaces.push(entry);
@@ -598,11 +779,23 @@ impl RoutingDirectoryCache {
                 .as_ref()
                 .and_then(|s| s.org_id.clone())
                 .or_else(|| shares::effective_shared_org(core, &path_str).map(|s| s.org));
-            let org_label = org_id.clone();
-            let chief_name = seated
-                .get(&path_str)
+            let org_label = org_id.as_deref().map(|oid| {
+                org_names
+                    .get(oid)
+                    .cloned()
+                    .unwrap_or_else(|| oid.to_owned())
+            });
+            let chief_agent_id = seated
+                .get(&project.id)
+                .or_else(|| seated.get(&path_str))
+                .map(String::as_str)
+                .or(project.chief.as_deref());
+            let chief_name = chief_agent_id
                 .and_then(|agent_id| core.names().get(agent_id))
                 .map(|named| named.name);
+            let chief_cli = chief_agent_id
+                .and_then(|agent_id| core.workspaces().agent(agent_id))
+                .map(|agent| agent.provider);
             project_meta.insert(path_str.clone(), (space_id.clone(), org_id.clone()));
             dir_projects.push(DirectoryProject {
                 path: path_str,
@@ -622,6 +815,7 @@ impl RoutingDirectoryCache {
                 mission: card.mission,
                 owns: card.owns,
                 chief_name,
+                chief_cli,
             });
         }
 

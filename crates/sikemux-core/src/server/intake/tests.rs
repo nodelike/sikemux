@@ -15,9 +15,9 @@ use sikemux_agents::launch::providers::{
     AnthropicApi, AnthropicAuth, KeySpec, Kind, Provider, ProviderOrg,
 };
 use sikemux_view::intake::{
-    ThoughtAction, ThoughtDelivery, ThoughtDispatchState, ThoughtDumpRequest,
-    ThoughtReceiptActionKind, ThoughtReceiptActionRequest, ThoughtReceiptView, ThoughtSource,
-    ThoughtTrustTier,
+    ThoughtAction, ThoughtDelivery, ThoughtDispatchState, ThoughtDumpRequest, ThoughtListRequest,
+    ThoughtReceiptActionKind, ThoughtReceiptActionRequest, ThoughtReceiptView, ThoughtScopeLock,
+    ThoughtSource, ThoughtTargetKind, ThoughtTrustTier,
 };
 use sikemux_view::work::WorkLifecycle;
 
@@ -82,6 +82,7 @@ fn sample_directory() -> RoutingDirectory {
             org_id: Some("org-acme".into()),
             org_label: Some("Acme Corp".into()),
             chief_name: Some("Clara".into()),
+            chief_cli: Some("claude".into()),
         },
         DirectorySpace {
             id: "space-beta-legal".into(),
@@ -90,6 +91,7 @@ fn sample_directory() -> RoutingDirectory {
             org_id: Some("org-beta".into()),
             org_label: Some("Beta LLC".into()),
             chief_name: Some("Marcus".into()),
+            chief_cli: Some("codex".into()),
         },
         DirectorySpace {
             id: "space-personal".into(),
@@ -98,6 +100,7 @@ fn sample_directory() -> RoutingDirectory {
             org_id: None,
             org_label: None,
             chief_name: Some("Nova".into()),
+            chief_cli: Some("antigravity".into()),
         },
     ];
 
@@ -112,6 +115,7 @@ fn sample_directory() -> RoutingDirectory {
             mission: "Manage quarterly cashflow and vendor invoices".into(),
             owns: vec!["invoices".into(), "pricing".into(), "budget".into()],
             chief_name: Some("Elena".into()),
+            chief_cli: Some("claude".into()),
         },
         DirectoryProject {
             path: "/work/beta/contracts".into(),
@@ -123,6 +127,7 @@ fn sample_directory() -> RoutingDirectory {
             mission: "Review vendor agreements and NDA renewals".into(),
             owns: vec!["msa".into(), "nda".into(), "redlines".into()],
             chief_name: Some("Devon".into()),
+            chief_cli: Some("codex".into()),
         },
         DirectoryProject {
             path: "/personal/travel".into(),
@@ -134,6 +139,7 @@ fn sample_directory() -> RoutingDirectory {
             mission: "Plan flights and hotels".into(),
             owns: vec!["flights".into(), "hotels".into()],
             chief_name: None,
+            chief_cli: None,
         },
     ];
 
@@ -630,7 +636,7 @@ async fn offline_or_failing_local_omlx_falls_back_to_personal_cloud() {
         },
     ];
 
-    let intake = Intake::new();
+    let intake = Intake::in_memory();
     let messages = vec![RouterMessage {
         role: "user",
         content: "route this".into(),
@@ -756,6 +762,10 @@ async fn grace_hold_undo_move_retraction_and_production_confirmation_lifecycle()
         view: ThoughtReceiptView {
             receipt_id: "rcpt-1".into(),
             dump_id: env.dump_id.clone(),
+            raw_text: env.raw_text.clone(),
+            attachments: Vec::new(),
+            scope_lock: ThoughtScopeLock::All,
+            dismissed: false,
             source: ThoughtSource::Typed,
             created_at: 100_000,
             routing_ms: 1,
@@ -796,7 +806,9 @@ async fn grace_hold_undo_move_retraction_and_production_confirmation_lifecycle()
                     message_id: "thought-dump-lifecycle-1-0".into(),
                 }),
                 agent_id: Some("agent-elena".into()),
+                agent_cli: Some("claude".into()),
                 work_id: None,
+                work_title: None,
                 queued_message_id: Some("thought-dump-lifecycle-1-0".into()),
             },
         )
@@ -864,7 +876,9 @@ async fn grace_hold_undo_move_retraction_and_production_confirmation_lifecycle()
                     message_id: "thought-dump-lifecycle-1-0".into(),
                 }),
                 agent_id: Some("agent-nova".into()),
+                agent_cli: Some("antigravity".into()),
                 work_id: None,
+                work_title: None,
                 queued_message_id: None,
             },
         )
@@ -885,6 +899,10 @@ async fn grace_hold_undo_move_retraction_and_production_confirmation_lifecycle()
         view: ThoughtReceiptView {
             receipt_id: "rcpt-2".into(),
             dump_id: env2.dump_id,
+            raw_text: env2.raw_text,
+            attachments: Vec::new(),
+            scope_lock: ThoughtScopeLock::All,
+            dismissed: false,
             source: ThoughtSource::Typed,
             created_at: 200_000,
             routing_ms: 1,
@@ -905,7 +923,9 @@ async fn grace_hold_undo_move_retraction_and_production_confirmation_lifecycle()
                 card_id: 55,
             }),
             agent_id: None,
+            agent_cli: None,
             work_id: Some(55),
+            work_title: Some("Follow up on Q3 audit".into()),
             queued_message_id: None,
         },
     );
@@ -926,4 +946,415 @@ async fn grace_hold_undo_move_retraction_and_production_confirmation_lifecycle()
             card_id: 55,
         }]
     );
+}
+
+#[tokio::test]
+async fn sqlite_store_persists_chronological_transcript_pagination_and_grace_recovery() {
+    let dir = sample_directory();
+    let taint = TaintRegistry::default();
+    let temp = tempfile::tempdir().expect("tempdir");
+
+    {
+        let store = ReceiptStore::open(Some(temp.path()));
+        for (idx, (ts, text)) in [
+            (1_000u64, "@q3-treasury First thought"),
+            (2_000u64, "@partner-contracts Second thought"),
+            (3_000u64, "@family-travel Third thought"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let env = ThoughtEnvelope::from_request(
+                ThoughtDumpRequest {
+                    dump_id: Some(format!("dump-persist-{idx}")),
+                    raw_text: text.into(),
+                    ..ThoughtDumpRequest::default()
+                },
+                ts,
+            );
+            let routed = route_thought(&env, &dir, &taint, None).await;
+            store.insert(ReceiptRecord {
+                view: ThoughtReceiptView {
+                    receipt_id: format!("rcpt-p-{idx}"),
+                    dump_id: env.dump_id,
+                    raw_text: env.raw_text,
+                    attachments: Vec::new(),
+                    scope_lock: ThoughtScopeLock::All,
+                    dismissed: false,
+                    source: ThoughtSource::Typed,
+                    created_at: ts,
+                    routing_ms: 1,
+                    provider_used: routed.provider_used,
+                    parts: routed.parts,
+                },
+                delivery: ThoughtDelivery::Steer,
+                attachments: Vec::new(),
+                payloads: HashMap::new(),
+            });
+        }
+    }
+
+    // Reopen SQLite store from disk to verify persistence across restarts.
+    let reopened = ReceiptStore::open(Some(temp.path()));
+    assert_eq!(
+        reopened
+            .existing_for_dump("dump-persist-1")
+            .map(|v| v.receipt_id),
+        Some("rcpt-p-1".into())
+    );
+
+    // Page 1: newest 2 entries returned in chronological (oldest-to-newest) order.
+    let (page1, has_more1) = reopened.list_chronological(&ThoughtListRequest {
+        limit: Some(2),
+        before_created_at: None,
+        include_dismissed: false,
+    });
+    assert!(has_more1);
+    let ids1: Vec<&str> = page1.iter().map(|v| v.receipt_id.as_str()).collect();
+    assert_eq!(ids1, vec!["rcpt-p-1", "rcpt-p-2"]);
+    assert_eq!(page1[0].raw_text, "@partner-contracts Second thought");
+
+    // Page 2: older entries before page 1's earliest timestamp.
+    let (page2, has_more2) = reopened.list_chronological(&ThoughtListRequest {
+        limit: Some(2),
+        before_created_at: Some(page1[0].created_at),
+        include_dismissed: false,
+    });
+    assert!(!has_more2);
+    let ids2: Vec<&str> = page2.iter().map(|v| v.receipt_id.as_str()).collect();
+    assert_eq!(ids2, vec!["rcpt-p-0"]);
+
+    // GraceHold recovery lists all persisted receipts awaiting flush.
+    let pending = reopened.pending_grace_receipts();
+    assert_eq!(pending.len(), 3);
+}
+
+#[tokio::test]
+async fn needs_you_count_only_tracks_routing_disambiguation_not_asks_or_saved_notes() {
+    let dir = sample_directory();
+    let taint = TaintRegistry::default();
+    let temp = tempfile::tempdir().expect("tempdir");
+    let store = ReceiptStore::open(Some(temp.path()));
+
+    // 1. Disambiguate thought (medium confidence) -> counts toward needs_you.
+    let (mock_disambig, _) = MockBackend::new(
+        r#"{"parts":[{"segment":"Follow up on contracts","action":"routeProjectChief","orgId":"org-beta","spaceId":"space-beta-legal","project":"partner-contracts","trustTier":"internal","confidence":0.72,"rationale":"Ambiguous"}]}"#,
+    );
+    let env_disambig = ThoughtEnvelope::from_request(
+        ThoughtDumpRequest {
+            dump_id: Some("dump-disambig".into()),
+            raw_text: "Follow up on contracts".into(),
+            ..ThoughtDumpRequest::default()
+        },
+        10_000,
+    );
+    let routed_disambig = route_thought(&env_disambig, &dir, &taint, Some(&mock_disambig)).await;
+    assert_eq!(
+        routed_disambig.parts[0].state,
+        ThoughtDispatchState::Disambiguate
+    );
+    store.insert(ReceiptRecord {
+        view: ThoughtReceiptView {
+            receipt_id: "rcpt-disambig".into(),
+            dump_id: env_disambig.dump_id,
+            raw_text: env_disambig.raw_text,
+            attachments: Vec::new(),
+            scope_lock: ThoughtScopeLock::All,
+            dismissed: false,
+            source: ThoughtSource::Typed,
+            created_at: 10_000,
+            routing_ms: 2,
+            provider_used: routed_disambig.provider_used,
+            parts: routed_disambig.parts,
+        },
+        delivery: ThoughtDelivery::Steer,
+        attachments: Vec::new(),
+        payloads: HashMap::new(),
+    });
+    assert_eq!(store.needs_you_count(), 1);
+
+    // 2. Production Ask (AwaitingConfirmation) -> must NOT count toward Thought Dump needs_you (Decision #1103).
+    let env_prod = ThoughtEnvelope::from_request(
+        ThoughtDumpRequest {
+            dump_id: Some("dump-prod-ask".into()),
+            raw_text: "ask-prd9 Approve wire transfer".into(),
+            ..ThoughtDumpRequest::default()
+        },
+        11_000,
+    );
+    let routed_prod = route_thought(&env_prod, &dir, &taint, None).await;
+    assert_eq!(
+        routed_prod.parts[0].state,
+        ThoughtDispatchState::AwaitingConfirmation
+    );
+    store.insert(ReceiptRecord {
+        view: ThoughtReceiptView {
+            receipt_id: "rcpt-prod".into(),
+            dump_id: env_prod.dump_id,
+            raw_text: env_prod.raw_text,
+            attachments: Vec::new(),
+            scope_lock: ThoughtScopeLock::All,
+            dismissed: false,
+            source: ThoughtSource::Typed,
+            created_at: 11_000,
+            routing_ms: 1,
+            provider_used: routed_prod.provider_used,
+            parts: routed_prod.parts,
+        },
+        delivery: ThoughtDelivery::Steer,
+        attachments: Vec::new(),
+        payloads: HashMap::new(),
+    });
+    assert_eq!(store.needs_you_count(), 1);
+
+    // 3. TriageDraft (no LLM available, ambiguous) -> increments needs_you to 2.
+    let env_triage = ThoughtEnvelope::from_request(
+        ThoughtDumpRequest {
+            dump_id: Some("dump-triage".into()),
+            raw_text: "Remember to check quarterly numbers later".into(),
+            ..ThoughtDumpRequest::default()
+        },
+        12_000,
+    );
+    let routed_triage = route_thought(&env_triage, &dir, &taint, None).await;
+    assert_eq!(
+        routed_triage.parts[0].state,
+        ThoughtDispatchState::TriageDraft
+    );
+    store.insert(ReceiptRecord {
+        view: ThoughtReceiptView {
+            receipt_id: "rcpt-triage".into(),
+            dump_id: env_triage.dump_id,
+            raw_text: env_triage.raw_text,
+            attachments: Vec::new(),
+            scope_lock: ThoughtScopeLock::All,
+            dismissed: false,
+            source: ThoughtSource::Typed,
+            created_at: 12_000,
+            routing_ms: 1,
+            provider_used: routed_triage.provider_used,
+            parts: routed_triage.parts,
+        },
+        delivery: ThoughtDelivery::Steer,
+        attachments: Vec::new(),
+        payloads: HashMap::new(),
+    });
+    assert_eq!(store.needs_you_count(), 2);
+
+    // 4. Saving one as a note clears its needs_you status.
+    store
+        .apply_save_note("rcpt-disambig", Some(0), 13_000)
+        .expect("saveNote");
+    assert_eq!(store.needs_you_count(), 1);
+
+    // 5. Dismissing the remaining triage item drops needs_you to 0 and persists across reopen.
+    store.apply_dismiss("rcpt-triage", 14_000).expect("dismiss");
+    assert_eq!(store.needs_you_count(), 0);
+
+    let reopened = ReceiptStore::open(Some(temp.path()));
+    assert_eq!(reopened.needs_you_count(), 0);
+}
+
+#[tokio::test]
+async fn save_note_move_forward_and_dismiss_lifecycle() {
+    let dir = sample_directory();
+    let taint = TaintRegistry::default();
+    let store = ReceiptStore::in_memory();
+
+    let env = ThoughtEnvelope::from_request(
+        ThoughtDumpRequest {
+            dump_id: Some("dump-actions".into()),
+            raw_text: "@q3-treasury Compare vendor payment terms".into(),
+            ..ThoughtDumpRequest::default()
+        },
+        50_000,
+    );
+    let routed = route_thought(&env, &dir, &taint, None).await;
+    store.insert(ReceiptRecord {
+        view: ThoughtReceiptView {
+            receipt_id: "rcpt-act".into(),
+            dump_id: env.dump_id,
+            raw_text: env.raw_text,
+            attachments: Vec::new(),
+            scope_lock: ThoughtScopeLock::All,
+            dismissed: false,
+            source: ThoughtSource::Typed,
+            created_at: 50_000,
+            routing_ms: 1,
+            provider_used: routed.provider_used,
+            parts: routed.parts,
+        },
+        delivery: ThoughtDelivery::Steer,
+        attachments: Vec::new(),
+        payloads: HashMap::new(),
+    });
+
+    // Save as note cancels GraceHold so it won't auto-dispatch.
+    let saved = store
+        .apply_save_note("rcpt-act", Some(0), 51_000)
+        .expect("saveNote");
+    assert_eq!(saved.parts[0].state, ThoughtDispatchState::SavedNote);
+    assert!(store
+        .take_due_grace_parts("rcpt-act", 50_000 + GRACE_HOLD_MS + 1)
+        .is_empty());
+
+    // Later send the SavedNote to a project via Move (no retraction needed).
+    let moved = store
+        .prepare_move(
+            &ThoughtReceiptActionRequest {
+                receipt_id: "rcpt-act".into(),
+                part_idx: Some(0),
+                action: ThoughtReceiptActionKind::Move,
+                chip_id: None,
+                target_space_id: Some("space-acme-fin".into()),
+                target_project: Some("q3-treasury".into()),
+                target_work_id: None,
+                target_ask_id: None,
+                target_action: Some(ThoughtAction::RouteProjectChief),
+                confirm_production: false,
+            },
+            &dir,
+            60_000,
+        )
+        .expect("move from SavedNote");
+    assert!(moved.retraction.is_none());
+    store.mark_moved(
+        "rcpt-act",
+        0,
+        60_000,
+        DispatchedResult {
+            payload: None,
+            agent_id: Some("agent-elena".into()),
+            agent_cli: Some("claude".into()),
+            work_id: None,
+            work_title: None,
+            queued_message_id: None,
+        },
+    );
+
+    // Forward appends a second part without retracting or modifying part 0.
+    let forwarded = store
+        .prepare_forward(
+            &ThoughtReceiptActionRequest {
+                receipt_id: "rcpt-act".into(),
+                part_idx: Some(0),
+                action: ThoughtReceiptActionKind::Forward,
+                chip_id: None,
+                target_space_id: Some("space-beta-legal".into()),
+                target_project: Some("partner-contracts".into()),
+                target_work_id: None,
+                target_ask_id: None,
+                target_action: Some(ThoughtAction::RouteProjectChief),
+                confirm_production: false,
+            },
+            &dir,
+        )
+        .expect("forward");
+    assert_eq!(forwarded.part.part_idx, 1);
+    assert_eq!(
+        forwarded.part.project.as_deref(),
+        Some("/work/beta/contracts")
+    );
+    assert_eq!(forwarded.part.target_agent_cli.as_deref(), Some("codex"));
+
+    let after_forward = store
+        .mark_dispatched(
+            "rcpt-act",
+            1,
+            70_000,
+            DispatchedResult {
+                payload: None,
+                agent_id: Some("agent-devon".into()),
+                agent_cli: Some("codex".into()),
+                work_id: None,
+                work_title: None,
+                queued_message_id: None,
+            },
+        )
+        .expect("receipt exists");
+    assert_eq!(after_forward.parts.len(), 2);
+    assert_eq!(after_forward.parts[0].state, ThoughtDispatchState::Moved);
+    assert_eq!(
+        after_forward.parts[1].state,
+        ThoughtDispatchState::Dispatched
+    );
+
+    // Dismiss hides from default chronological list, visible when include_dismissed is true.
+    let dismissed = store.apply_dismiss("rcpt-act", 80_000).expect("dismiss");
+    assert!(dismissed.dismissed);
+    let (visible, _) = store.list_chronological(&ThoughtListRequest::default());
+    assert!(visible.is_empty());
+    let (all, _) = store.list_chronological(&ThoughtListRequest {
+        limit: None,
+        before_created_at: None,
+        include_dismissed: true,
+    });
+    assert_eq!(all.len(), 1);
+}
+
+#[tokio::test]
+async fn scope_lock_filters_routing_and_populates_targets_scopes_and_agent_cli() {
+    let dir = sample_directory();
+    let taint = TaintRegistry::default();
+
+    // Target & scope catalogs expose all directory options without hardcoding orgs.
+    let targets = dir.target_options();
+    assert!(targets.iter().any(|t| {
+        t.kind == ThoughtTargetKind::ProjectChief
+            && t.project.as_deref() == Some("/work/acme/treasury")
+            && t.agent_cli.as_deref() == Some("claude")
+            && t.chief_name.as_deref() == Some("Elena")
+    }));
+    let scopes = dir.scope_options();
+    assert_eq!(scopes[0].scope, ThoughtScopeLock::All);
+    assert!(scopes
+        .iter()
+        .any(|s| s.scope == ThoughtScopeLock::PersonalOnly));
+    assert!(scopes.iter().any(|s| {
+        s.scope
+            == ThoughtScopeLock::Org {
+                org_id: "org-acme".into(),
+            }
+            && s.label == "Acme Corp only"
+    }));
+
+    // PersonalOnly lock prevents Stage 0 from routing into an org project.
+    let env_personal = ThoughtEnvelope::from_request(
+        ThoughtDumpRequest {
+            raw_text: "@q3-treasury Check invoices".into(),
+            scope_lock: ThoughtScopeLock::PersonalOnly,
+            ..ThoughtDumpRequest::default()
+        },
+        90_000,
+    );
+    let out_personal = route_thought(&env_personal, &dir, &taint, None).await;
+    assert_ne!(
+        out_personal.parts[0].project.as_deref(),
+        Some("/work/acme/treasury")
+    );
+    assert!(out_personal.parts[0]
+        .chips
+        .iter()
+        .all(|chip| chip.org_id.is_none()));
+
+    // Org lock keeps Stage 0 working inside that org and populates agent_cli/chief/work metadata.
+    let env_org = ThoughtEnvelope::from_request(
+        ThoughtDumpRequest {
+            raw_text: "#42 Add Q3 receipt details".into(),
+            scope_lock: ThoughtScopeLock::Org {
+                org_id: "org-acme".into(),
+            },
+            ..ThoughtDumpRequest::default()
+        },
+        91_000,
+    );
+    let out_org = route_thought(&env_org, &dir, &taint, None).await;
+    assert_eq!(out_org.parts[0].stage, 0);
+    assert_eq!(out_org.parts[0].target_work_id, Some(42));
+    assert_eq!(
+        out_org.parts[0].target_work_title.as_deref(),
+        Some("Reconcile September vendor ledger")
+    );
+    assert_eq!(out_org.parts[0].target_agent_cli.as_deref(), Some("claude"));
+    assert_eq!(out_org.parts[0].target_chief_name.as_deref(), Some("Elena"));
 }

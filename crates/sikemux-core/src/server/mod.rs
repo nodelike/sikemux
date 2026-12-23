@@ -654,7 +654,7 @@ impl ServerCore for Core {
                     leases,
                     tool_wal,
                     evidence_gate,
-                    intake: intake::Intake::new(),
+                    intake: intake::Intake::new(data_dir),
                     exact_call_auth: sikemux_trust::ExactCallAuthGate::new(),
                     mcp_discovery: mcp_discovery::McpDiscoveryIndex::default(),
                 }) as sikemux_kernel::Parts,

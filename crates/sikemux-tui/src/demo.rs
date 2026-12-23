@@ -732,6 +732,7 @@ fn sample_device_view() -> DeviceView {
         attention: None,
         swarm_safety: None,
         voice_call: None,
+        thoughts_need_you: 0,
     }
 }
 

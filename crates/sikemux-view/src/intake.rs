@@ -72,6 +72,7 @@ pub enum ThoughtDispatchState {
     BlockedBoundary,
     Undone,
     Moved,
+    SavedNote,
 }
 
 /// Action a person can take on an existing thought receipt or part.
@@ -82,6 +83,28 @@ pub enum ThoughtReceiptActionKind {
     Move,
     SendNow,
     ConfirmChip,
+    SaveNote,
+    Forward,
+    Dismiss,
+}
+
+/// Optional routing scope lock selected in the Thought Dump composer ("Auto-route" pill).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+pub enum ThoughtScopeLock {
+    #[default]
+    All,
+    PersonalOnly,
+    #[serde(rename_all = "camelCase")]
+    Org {
+        org_id: String,
+    },
+}
+
+impl ThoughtScopeLock {
+    pub fn is_all(&self) -> bool {
+        matches!(self, Self::All)
+    }
 }
 
 /// Inbound request for the `thoughtDump` Call RPC.
@@ -103,6 +126,9 @@ pub struct ThoughtDumpRequest {
     pub active_work_id: Option<String>,
     #[serde(default)]
     pub focus_locked: bool,
+    /// Optional scope lock constraining Stage 0/Stage 1 routing and disambiguation targets.
+    #[serde(default, skip_serializing_if = "ThoughtScopeLock::is_all")]
+    pub scope_lock: ThoughtScopeLock,
     /// Epoch milliseconds when an offline capture (e.g. `VoiceNote`) was originally recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offline_captured_at: Option<u64>,
@@ -133,6 +159,10 @@ pub struct DisambiguationChip {
     pub project_label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_work_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_agent_cli: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ask_id: Option<String>,
     pub action: ThoughtAction,
@@ -168,7 +198,13 @@ pub struct RoutedPartView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_agent_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_agent_cli: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_chief_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_work_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_work_title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_ask_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -201,10 +237,106 @@ pub struct ThoughtReceiptView {
     pub routing_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_used: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub raw_text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<String>,
+    #[serde(default, skip_serializing_if = "ThoughtScopeLock::is_all")]
+    pub scope_lock: ThoughtScopeLock,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dismissed: bool,
     pub parts: Vec<RoutedPartView>,
 }
 
-/// Request for `thoughtReceiptAction` (`undo`, `move`, `sendNow`, `confirmChip`).
+impl ThoughtReceiptView {
+    /// Returns true when this active thought needs routing disambiguation from the person.
+    /// Strictly routing disambiguation (`Disambiguate` / `TriageDraft`), never general Asks
+    /// or production approval gates (Decision #1103).
+    pub fn needs_disambiguation(&self) -> bool {
+        !self.dismissed
+            && self.parts.iter().any(|part| {
+                matches!(
+                    part.state,
+                    ThoughtDispatchState::Disambiguate | ThoughtDispatchState::TriageDraft
+                )
+            })
+    }
+}
+
+/// Destination kind listed in the Dedicated Space Move / Forward / Send-note pickers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ThoughtTargetKind {
+    ProjectChief,
+    SpaceChief,
+    Work,
+}
+
+/// Candidate routing destination derived from the live workspace directory.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThoughtTargetOption {
+    pub kind: ThoughtTargetKind,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_cli: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chief_name: Option<String>,
+}
+
+/// Scope option for the Thought Dump composer ("Auto-route", "Personal only", "<Org> only").
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThoughtScopeOption {
+    pub scope: ThoughtScopeLock,
+    pub label: String,
+}
+
+/// Request for `thoughtList` to load the chronological Dedicated Space transcript.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThoughtListRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_created_at: Option<u64>,
+    #[serde(default)]
+    pub include_dismissed: bool,
+}
+
+/// Chronological Dedicated Space transcript snapshot returned by `thoughtList`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThoughtListView {
+    /// Chronological entries (oldest-to-newest within the returned page).
+    #[serde(default)]
+    pub entries: Vec<ThoughtReceiptView>,
+    /// Global count of active thoughts awaiting routing disambiguation (`Disambiguate` / `TriageDraft`).
+    #[serde(default)]
+    pub needs_you_count: u32,
+    #[serde(default)]
+    pub has_more: bool,
+    /// Available routing targets for Move / Forward / Send-note pickers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub targets: Vec<ThoughtTargetOption>,
+    /// Available scope-lock options derived dynamically from workspace spaces/orgs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scopes: Vec<ThoughtScopeOption>,
+}
+
+/// Request for `thoughtReceiptAction` (`undo`, `move`, `sendNow`, `confirmChip`, `saveNote`, `forward`, `dismiss`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThoughtReceiptActionRequest {

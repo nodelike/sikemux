@@ -19,7 +19,7 @@ use serde_json::{json, Value};
 use sikemux_agents::launch::providers::{self, AnthropicAuth, Kind, Provider, Providers};
 use sikemux_view::intake::{
     DisambiguationChip, RoutedPartView, ThoughtAction, ThoughtDelivery, ThoughtDispatchState,
-    ThoughtDumpRequest, ThoughtSource, ThoughtTrustTier, ThoughtWorkKindHint,
+    ThoughtDumpRequest, ThoughtScopeLock, ThoughtSource, ThoughtTrustTier, ThoughtWorkKindHint,
 };
 
 use super::directory::{normalize_slug, DirectoryAsk, RoutingDirectory};
@@ -47,6 +47,7 @@ pub(crate) struct ThoughtEnvelope {
     pub(crate) active_project: Option<String>,
     pub(crate) active_work_id: Option<String>,
     pub(crate) focus_locked: bool,
+    pub(crate) scope_lock: ThoughtScopeLock,
     pub(crate) offline_captured_at: Option<u64>,
     pub(crate) read_untrusted: bool,
     pub(crate) delivery: ThoughtDelivery,
@@ -69,6 +70,7 @@ impl ThoughtEnvelope {
             active_project: req.active_project,
             active_work_id: req.active_work_id,
             focus_locked: req.focus_locked,
+            scope_lock: req.scope_lock,
             offline_captured_at: req.offline_captured_at,
             read_untrusted: req.read_untrusted,
             delivery: req.delivery,
@@ -654,6 +656,14 @@ pub(crate) async fn route_thought(
             routing_ms: started.elapsed().as_millis() as u64,
         };
     }
+
+    let scoped_dir;
+    let directory = if envelope.scope_lock.is_all() {
+        directory
+    } else {
+        scoped_dir = directory.filter_by_scope(&envelope.scope_lock);
+        &scoped_dir
+    };
 
     if let Some(stage0_part) = try_stage0(envelope, directory) {
         let mut parts = vec![stage0_part];
@@ -1492,6 +1502,12 @@ fn finalize_parts(
             .as_deref()
             .and_then(|path| directory.project_by_path(path))
             .map(|p| p.name.clone());
+        let (target_agent_cli, target_chief_name, target_work_title) = resolve_target_meta(
+            directory,
+            part.project.as_deref(),
+            part.space_id.as_deref(),
+            part.work_id,
+        );
 
         // Guard 1: Cross-org boundary hard-block via space/taint.rs.
         if let Err(reason) = boundary_check {
@@ -1509,7 +1525,10 @@ fn finalize_parts(
                 project: part.project,
                 project_label,
                 target_agent_id: None,
+                target_agent_cli,
+                target_chief_name,
                 target_work_id: part.work_id,
+                target_work_title,
                 target_ask_id: part.ask_id,
                 prefilled_answer: None,
                 confidence: part.confidence,
@@ -1554,7 +1573,10 @@ fn finalize_parts(
                 project: part.project,
                 project_label,
                 target_agent_id: None,
+                target_agent_cli,
+                target_chief_name,
                 target_work_id: part.work_id,
+                target_work_title,
                 target_ask_id: part.ask_id,
                 prefilled_answer: Some(part.segment),
                 confidence: part.confidence,
@@ -1590,7 +1612,10 @@ fn finalize_parts(
                 project: part.project,
                 project_label,
                 target_agent_id: None,
+                target_agent_cli,
+                target_chief_name,
                 target_work_id: part.work_id,
+                target_work_title,
                 target_ask_id: part.ask_id,
                 prefilled_answer: Some(part.segment),
                 confidence: part.confidence,
@@ -1632,7 +1657,10 @@ fn finalize_parts(
                 project: part.project,
                 project_label,
                 target_agent_id: None,
+                target_agent_cli,
+                target_chief_name,
                 target_work_id: part.work_id,
+                target_work_title,
                 target_ask_id: part.ask_id,
                 prefilled_answer: None,
                 confidence: part.confidence,
@@ -1681,7 +1709,10 @@ fn finalize_parts(
                 project: part.project,
                 project_label,
                 target_agent_id: None,
+                target_agent_cli,
+                target_chief_name,
                 target_work_id: part.work_id,
+                target_work_title,
                 target_ask_id: part.ask_id,
                 prefilled_answer: None,
                 confidence: part.confidence,
@@ -1708,7 +1739,10 @@ fn finalize_parts(
                 project: part.project,
                 project_label,
                 target_agent_id: None,
+                target_agent_cli,
+                target_chief_name,
                 target_work_id: part.work_id,
+                target_work_title,
                 target_ask_id: part.ask_id,
                 prefilled_answer: None,
                 confidence: part.confidence,
@@ -1726,6 +1760,34 @@ fn finalize_parts(
     out
 }
 
+fn resolve_target_meta(
+    directory: &RoutingDirectory,
+    project: Option<&str>,
+    space_id: Option<&str>,
+    work_id: Option<u64>,
+) -> (Option<String>, Option<String>, Option<String>) {
+    let resolved_project = project.and_then(|path| directory.project_by_path(path));
+    let resolved_space = space_id
+        .and_then(|sid| directory.space_by_id(sid))
+        .or_else(|| {
+            resolved_project
+                .and_then(|p| p.space_id.as_deref())
+                .and_then(|sid| directory.space_by_id(sid))
+        });
+    let agent_cli = resolved_project
+        .and_then(|p| p.chief_cli.clone())
+        .or_else(|| resolved_space.and_then(|s| s.chief_cli.clone()));
+    let chief_name = resolved_project
+        .and_then(|p| p.chief_name.clone())
+        .or_else(|| resolved_space.and_then(|s| s.chief_name.clone()));
+    let work_title = work_id.and_then(|wid| {
+        directory
+            .work_by_id_and_project(wid, project)
+            .map(|w| w.title.clone())
+    });
+    (agent_cli, chief_name, work_title)
+}
+
 fn chip_from_ask(
     ask: &DirectoryAsk,
     directory: &RoutingDirectory,
@@ -1741,6 +1803,7 @@ fn chip_from_ask(
         .as_deref()
         .and_then(|oid| directory.org_label_for(oid))
         .map(str::to_owned);
+    let project_entry = directory.project_by_path(&ask.project);
     DisambiguationChip {
         chip_id: format!("chip-ask-{}", ask.id),
         label: format!("Answer Ask {}: {}", ask.nonce, ask.title),
@@ -1749,10 +1812,10 @@ fn chip_from_ask(
         space_id: ask.space_id.clone(),
         space_label,
         project: Some(ask.project.clone()),
-        project_label: directory
-            .project_by_path(&ask.project)
-            .map(|p| p.name.clone()),
+        project_label: project_entry.map(|p| p.name.clone()),
         work_id: None,
+        target_work_title: None,
+        target_agent_cli: project_entry.and_then(|p| p.chief_cli.clone()),
         ask_id: Some(ask.id.clone()),
         action: ThoughtAction::AnswerAsk,
         trust_tier: ask.trust_tier,
@@ -1767,6 +1830,11 @@ fn build_disambiguation_chips(
     let mut chips = Vec::new();
     if let Some(project_path) = part.project.as_deref() {
         if let Some(project) = directory.project_by_path(project_path) {
+            let work_title = part.work_id.and_then(|wid| {
+                directory
+                    .work_by_id_and_project(wid, Some(project_path))
+                    .map(|w| w.title.clone())
+            });
             chips.push(DisambiguationChip {
                 chip_id: format!("chip-proj-{}", project.slug),
                 label: project.name.clone(),
@@ -1781,6 +1849,8 @@ fn build_disambiguation_chips(
                 project: Some(project.path.clone()),
                 project_label: Some(project.name.clone()),
                 work_id: part.work_id,
+                target_work_title: work_title,
+                target_agent_cli: project.chief_cli.clone(),
                 ask_id: part.ask_id.clone(),
                 action: if part.action == ThoughtAction::EscalateDisambiguate {
                     ThoughtAction::RouteProjectChief
@@ -1803,6 +1873,8 @@ fn build_disambiguation_chips(
                 project: None,
                 project_label: None,
                 work_id: part.work_id,
+                target_work_title: None,
+                target_agent_cli: space.chief_cli.clone(),
                 ask_id: part.ask_id.clone(),
                 action: ThoughtAction::RouteSpaceChief,
                 trust_tier: part.trust_tier,
@@ -1855,6 +1927,8 @@ fn lexical_chips(text: &str, directory: &RoutingDirectory) -> Vec<Disambiguation
                     project: Some(project.path.clone()),
                     project_label: Some(project.name.clone()),
                     work_id: None,
+                    target_work_title: None,
+                    target_agent_cli: project.chief_cli.clone(),
                     ask_id: None,
                     action: ThoughtAction::RouteProjectChief,
                     trust_tier: ThoughtTrustTier::Internal,
@@ -1880,6 +1954,8 @@ fn lexical_chips(text: &str, directory: &RoutingDirectory) -> Vec<Disambiguation
                     project: None,
                     project_label: None,
                     work_id: None,
+                    target_work_title: None,
+                    target_agent_cli: space.chief_cli.clone(),
                     ask_id: None,
                     action: ThoughtAction::RouteSpaceChief,
                     trust_tier: ThoughtTrustTier::Internal,
@@ -1908,7 +1984,10 @@ fn make_triage_part(part_idx: u16, segment: String, stage: u8, rationale: &str) 
         project: None,
         project_label: None,
         target_agent_id: None,
+        target_agent_cli: None,
+        target_chief_name: None,
         target_work_id: None,
+        target_work_title: None,
         target_ask_id: None,
         prefilled_answer: None,
         confidence: 0.0,
