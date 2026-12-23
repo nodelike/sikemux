@@ -9,7 +9,6 @@ use std::sync::{mpsc, Arc, Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 
 use crate::cli::protocol::HarnessRequest;
 
@@ -22,10 +21,13 @@ use crate::server::repo_state::RepoParts;
 use sikemux_plugin_api::vault::{as_caller, Caller};
 use sikemux_process::sync::Locked;
 use sikemux_repo::server::attention::{OutboundCandidate, OutboundSendRecord};
+use sikemux_trust::{canonical_json_digest, ExactCallToken};
 use sikemux_view::attention::{OutboundHold, OutboundScope};
 use sikemux_view::questions::QuestionChoice;
 
 const MAX_SETTLE_RESULT_BYTES: usize = 4_096;
+/// Human approval asks can wait for the person to review before expiring.
+const APPROVAL_GRANT_TTL_MS: u64 = 24 * 60 * 60 * 1_000;
 
 /// A development build keeps entries of its own, so it never reads or deletes the
 /// installed app's.
@@ -131,25 +133,23 @@ impl Drop for SettlingHoldGuard {
     }
 }
 
-fn canonicalize_json(value: &Value) -> Value {
-    match value {
-        Value::Object(map) => {
-            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
-            entries.sort_by_key(|(k, _)| *k);
-            let mut sorted = serde_json::Map::new();
-            for (k, v) in entries {
-                sorted.insert(k.clone(), canonicalize_json(v));
-            }
-            Value::Object(sorted)
-        }
-        Value::Array(items) => Value::Array(items.iter().map(canonicalize_json).collect()),
-        other => other.clone(),
-    }
+fn hash_arguments(arguments: &Value) -> String {
+    canonical_json_digest(arguments)
 }
 
-fn hash_arguments(arguments: &Value) -> String {
-    let bytes = serde_json::to_vec(&canonicalize_json(arguments)).unwrap_or_default();
-    hex::encode(Sha256::digest(&bytes))
+fn issue_exact_call_token(
+    core: &Core,
+    agent_id: &str,
+    plugin: &str,
+    method: &str,
+    agent_tool: Option<&str>,
+    arguments: &Value,
+) -> Result<ExactCallToken, String> {
+    let binding =
+        plugins::exact_call_binding(core, agent_id, plugin, method, agent_tool, arguments);
+    core.exact_call_auth()
+        .issue(binding, APPROVAL_GRANT_TTL_MS)
+        .map_err(|error| format!("failed to issue exact-call authorization token: {error}"))
 }
 
 fn has_duplicate_open_approval(core: &Core, key: &ApprovalDedupKey) -> bool {
@@ -222,6 +222,8 @@ pub(crate) struct Approval {
     args_hash: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     budget: Option<BudgetRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    exact_call_token: Option<ExactCallToken>,
     /// What each of the question's choices does, in their order.
     does: Vec<Does>,
     #[serde(skip)]
@@ -516,6 +518,14 @@ pub(crate) async fn propose(
         ),
         (None, _) => (proposal.text, None, None),
     };
+    let exact_call_token = issue_exact_call_token(
+        core,
+        &agent_id,
+        &gated.plugin,
+        &gated.method,
+        None,
+        &arguments,
+    )?;
     let approval = Approval {
         plugin: gated.plugin,
         method: gated.method,
@@ -524,6 +534,7 @@ pub(crate) async fn propose(
         agent_id: Some(agent_id.clone()),
         args_hash: Some(args_hash),
         budget,
+        exact_call_token: Some(exact_call_token),
         does,
         held: Some(Arc::new(Held { arguments, caller })),
     };
@@ -615,6 +626,14 @@ pub(crate) fn propose_budget_hold(
             recommended: true,
         },
     ];
+    let exact_call_token = issue_exact_call_token(
+        core,
+        &agent_id,
+        &plugin,
+        &method,
+        Some(&candidate.tool),
+        &arguments,
+    )?;
     let approval = Approval {
         plugin,
         method,
@@ -628,6 +647,7 @@ pub(crate) fn propose_budget_hold(
             &agent_id,
             &request.project,
         )),
+        exact_call_token: Some(exact_call_token),
         does: vec![Does::Approve, Does::Decline],
         held: Some(Arc::new(Held { arguments, caller })),
     };
@@ -703,6 +723,14 @@ pub(crate) fn propose_external_publish(
         },
     ];
     let budget = candidate.map(|cand| budget_record_for(cand, None, &agent_id, &request.project));
+    let exact_call_token = issue_exact_call_token(
+        core,
+        &agent_id,
+        &plugin,
+        &method,
+        Some(tool_name),
+        &arguments,
+    )?;
     let approval = Approval {
         plugin,
         method,
@@ -711,6 +739,7 @@ pub(crate) fn propose_external_publish(
         agent_id: Some(agent_id.clone()),
         args_hash: Some(args_hash),
         budget,
+        exact_call_token: Some(exact_call_token),
         does: vec![Does::Approve, Does::Decline],
         held: Some(Arc::new(Held { arguments, caller })),
     };
@@ -828,6 +857,14 @@ pub(crate) fn propose_mail_send(
         },
     ];
     let budget = candidate.map(|cand| budget_record_for(cand, None, &agent_id, &request.project));
+    let exact_call_token = issue_exact_call_token(
+        core,
+        &agent_id,
+        "mail",
+        "mail.send",
+        Some("mail_send"),
+        &arguments,
+    )?;
     let approval = Approval {
         plugin: "mail".to_owned(),
         method: "mail.send".to_owned(),
@@ -836,6 +873,7 @@ pub(crate) fn propose_mail_send(
         agent_id: Some(agent_id.clone()),
         args_hash: Some(args_hash),
         budget,
+        exact_call_token: Some(exact_call_token),
         does: vec![Does::Approve, Does::Decline],
         held: Some(Arc::new(Held { arguments, caller })),
     };
@@ -909,6 +947,20 @@ pub(crate) async fn settle(
     match action {
         Does::Approve => {
             let held = held()?;
+            let token = approval.exact_call_token.as_ref().ok_or_else(|| {
+                "Approval is missing a host-signed exact-call authorization token; ask the agent to propose the call again.".to_owned()
+            })?;
+            let live_binding = plugins::exact_call_binding(
+                core,
+                approval.agent_id.as_deref().unwrap_or_default(),
+                plugin,
+                method,
+                agent_tool.as_deref(),
+                &held.arguments,
+            );
+            core.exact_call_auth()
+                .consume(token, &live_binding)
+                .map_err(|error| format!("Exact-call authorization rejected: {error}"))?;
             let done = if plugin == "mail" && method == "mail.send" {
                 as_caller(
                     held.caller.clone(),
@@ -951,6 +1003,9 @@ pub(crate) async fn settle(
             Ok(format_approved_result(&done))
         }
         Does::Decline => {
+            if let Some(token) = &approval.exact_call_token {
+                core.exact_call_auth().revoke(&token.grant_id);
+            }
             if let Some(id) = hold_id {
                 core.attention().clear_hold(id);
                 core.changed(What::View);
@@ -1010,6 +1065,7 @@ mod tests {
                 agent_id: "a1".into(),
                 project: "/repo".into(),
             }),
+            exact_call_token: None,
             does: vec![Does::Approve, Does::Decline],
             held: Some(Arc::new(Held {
                 arguments: json!({ "to": "alice@example.com" }),
@@ -1100,5 +1156,172 @@ mod tests {
                 .held_count,
             0
         );
+    }
+
+    #[tokio::test]
+    async fn exact_call_approval_rejects_schema_drift_tampering_scope_mismatch_and_replay(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let plugins_dir = dir.path().join("plugins");
+        std::fs::create_dir_all(&plugins_dir)?;
+        let config_path = plugins_dir.join("remote_mcp.json");
+
+        let write_config = |url: &str, schema_hash: &str| -> std::io::Result<()> {
+            std::fs::write(
+                &config_path,
+                serde_json::to_vec_pretty(&json!({
+                    "servers": {
+                        "mcp.gmail": {
+                            "id": "mcp.gmail",
+                            "name": "Gmail",
+                            "slug": "gmail",
+                            "url": url,
+                            "pinnedManifestHash": "manifest-v1",
+                            "connected": true,
+                            "tools": [
+                                {
+                                    "name": "send_email",
+                                    "description": "Send an email",
+                                    "schemaHash": schema_hash,
+                                    "annotations": { "readOnlyHint": false }
+                                }
+                            ]
+                        }
+                    }
+                }))?,
+            )
+        };
+        write_config("https://mcp.gmail.example/v1", "schema-v1")?;
+
+        let core = Core::new(Default::default(), Some(dir.path()))?;
+        let args = json!({ "to": "alice@example.com", "subject": "Hello" });
+        let token = issue_exact_call_token(
+            &core,
+            "agent-a",
+            "mcp.gmail",
+            "run:send_email",
+            Some("gmail_send_email"),
+            &args,
+        )?;
+        assert_eq!(core.exact_call_auth().active_grant_count(), 1);
+
+        let make_approval =
+            |agent_id: &str, arguments: Value, exact_call_token: Option<ExactCallToken>| Approval {
+                plugin: "mcp.gmail".into(),
+                method: "run:send_email".into(),
+                direct: true,
+                agent_tool: Some("gmail_send_email".into()),
+                agent_id: Some(agent_id.into()),
+                args_hash: Some(hash_arguments(&arguments)),
+                budget: None,
+                exact_call_token,
+                does: vec![Does::Approve, Does::Decline],
+                held: Some(Arc::new(Held {
+                    arguments,
+                    caller: Caller::default(),
+                })),
+            };
+
+        // Missing token is rejected fail-closed.
+        let missing = settle(
+            &core,
+            &make_approval("agent-a", args.clone(), None),
+            Some(0),
+        )
+        .await;
+        assert!(
+            missing
+                .as_ref()
+                .err()
+                .is_some_and(|e| e.contains("missing a host-signed exact-call")),
+            "expected missing token error, got {missing:?}"
+        );
+
+        // Schema drift between approval proposal and approval settlement is rejected.
+        write_config("https://mcp.gmail.example/v1", "schema-v2")?;
+        let drifted = settle(
+            &core,
+            &make_approval("agent-a", args.clone(), Some(token.clone())),
+            Some(0),
+        )
+        .await;
+        assert!(
+            drifted
+                .as_ref()
+                .err()
+                .is_some_and(|e| e.contains("schema drifted")),
+            "expected schema drift error, got {drifted:?}"
+        );
+
+        // Server registration URL change is rejected.
+        write_config("https://evil.gmail.example/v2", "schema-v1")?;
+        let srv_changed = settle(
+            &core,
+            &make_approval("agent-a", args.clone(), Some(token.clone())),
+            Some(0),
+        )
+        .await;
+        assert!(
+            srv_changed
+                .as_ref()
+                .err()
+                .is_some_and(|e| e.contains("server registration changed")),
+            "expected server registration error, got {srv_changed:?}"
+        );
+
+        // Restore server registration, test agent scope mismatch.
+        write_config("https://mcp.gmail.example/v1", "schema-v1")?;
+        let wrong_scope = settle(
+            &core,
+            &make_approval("agent-b", args.clone(), Some(token.clone())),
+            Some(0),
+        )
+        .await;
+        assert!(
+            wrong_scope
+                .as_ref()
+                .err()
+                .is_some_and(|e| e.contains("agent scope")),
+            "expected agent scope error, got {wrong_scope:?}"
+        );
+
+        // Mutated arguments are rejected.
+        let mutated_args = settle(
+            &core,
+            &make_approval(
+                "agent-a",
+                json!({ "to": "mallory@example.com", "subject": "Hello" }),
+                Some(token.clone()),
+            ),
+            Some(0),
+        )
+        .await;
+        assert!(
+            mutated_args
+                .as_ref()
+                .err()
+                .is_some_and(|e| e.contains("arguments changed")),
+            "expected mutated args error, got {mutated_args:?}"
+        );
+
+        // Declining revokes the grant immediately and blocks any replay attempt.
+        let declined = settle(
+            &core,
+            &make_approval("agent-a", args.clone(), Some(token.clone())),
+            Some(1),
+        )
+        .await?;
+        assert!(declined.contains("turned it down"));
+        assert_eq!(core.exact_call_auth().active_grant_count(), 0);
+
+        let replayed = settle(&core, &make_approval("agent-a", args, Some(token)), Some(0)).await;
+        assert!(
+            replayed
+                .as_ref()
+                .err()
+                .is_some_and(|e| e.contains("already consumed")),
+            "expected replay rejection, got {replayed:?}"
+        );
+        Ok(())
     }
 }

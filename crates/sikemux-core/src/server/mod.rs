@@ -111,6 +111,7 @@ pub use sikemux_repo::server::lsp;
 pub(crate) use sikemux_serve::server::local_peer;
 pub(crate) use sikemux_serve::server::log_times;
 pub mod mail;
+pub mod mcp_discovery;
 pub mod memory;
 pub mod messages;
 pub(crate) use sikemux_chat::server::model_proxy;
@@ -654,6 +655,8 @@ impl ServerCore for Core {
                     tool_wal,
                     evidence_gate,
                     intake: intake::Intake::new(),
+                    exact_call_auth: sikemux_trust::ExactCallAuthGate::new(),
+                    mcp_discovery: mcp_discovery::McpDiscoveryIndex::default(),
                 }) as sikemux_kernel::Parts,
             ]
         });

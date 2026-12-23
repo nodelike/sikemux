@@ -662,7 +662,12 @@ impl Manifest {
                 merge_always_load_antigravity(decl);
             }
         }
-        declared.extend(family::declarations(&families, theirs));
+        let eager_plugins: Vec<&Tool> = theirs
+            .iter()
+            .copied()
+            .filter(|tool| !tool.gateway_only && !tool.is_external_mcp())
+            .collect();
+        declared.extend(family::declarations(&families, &eager_plugins));
         declared
     }
 }
@@ -815,6 +820,10 @@ fn declaration(
 }
 
 impl Tool {
+    pub fn is_external_mcp(&self) -> bool {
+        self.method.starts_with("run:")
+    }
+
     pub fn description(&self) -> &str {
         &self.description
     }

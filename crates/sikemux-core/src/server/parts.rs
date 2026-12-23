@@ -20,9 +20,9 @@ use super::{streams, themes, ServerConfig};
 use super::{
     agent_vault, auto_classifier, batons, bug_reports, chief, device_view, egress_proxy,
     evidence_gate, finished, git, goal_summary, goals, harness, hooks, host_mode, host_stats,
-    hosts, inbox, intake, layout, lifecycle, line, mail, memory, mods, now, outside, pictures,
-    pins, project_cards, remote_image, session_watch, settling, space, spare, stalls, swarm_safety,
-    tasks, tool_wal, tools, triggers, updates, voice, Core,
+    hosts, inbox, intake, layout, lifecycle, line, mail, mcp_discovery, memory, mods, now, outside,
+    pictures, pins, project_cards, remote_image, session_watch, settling, space, spare, stalls,
+    swarm_safety, tasks, tool_wal, tools, triggers, updates, voice, Core,
 };
 
 pub(crate) struct Fields {
@@ -83,6 +83,8 @@ pub(crate) struct Fields {
     pub(super) tool_wal: tool_wal::ToolWal,
     pub(super) evidence_gate: evidence_gate::EvidenceLedger,
     pub(super) intake: intake::Intake,
+    pub(super) exact_call_auth: sikemux_trust::ExactCallAuthGate,
+    pub(super) mcp_discovery: mcp_discovery::McpDiscoveryIndex,
 }
 
 pub(crate) trait Parts {
@@ -137,6 +139,8 @@ pub(crate) trait Parts {
     fn tool_wal(&self) -> &tool_wal::ToolWal;
     fn evidence_gate(&self) -> &evidence_gate::EvidenceLedger;
     fn intake(&self) -> &intake::Intake;
+    fn exact_call_auth(&self) -> &sikemux_trust::ExactCallAuthGate;
+    fn mcp_discovery(&self) -> &mcp_discovery::McpDiscoveryIndex;
 }
 
 impl Parts for Core {
@@ -342,6 +346,14 @@ impl Parts for Core {
 
     fn intake(&self) -> &intake::Intake {
         &self.kept::<Fields>().intake
+    }
+
+    fn exact_call_auth(&self) -> &sikemux_trust::ExactCallAuthGate {
+        &self.kept::<Fields>().exact_call_auth
+    }
+
+    fn mcp_discovery(&self) -> &mcp_discovery::McpDiscoveryIndex {
+        &self.kept::<Fields>().mcp_discovery
     }
 }
 

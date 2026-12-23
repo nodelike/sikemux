@@ -984,6 +984,10 @@ async fn dispatch(
         "plugins.tools" => DispatchOutcome::Pending(Box::pin(async move {
             super::plugins::agent_tools(core, &request.project).await
         })),
+        "plugins.search" => DispatchOutcome::Ready(super::plugins::search_external_tools_rpc(
+            core,
+            &request.params,
+        )),
         "plugins.call" => DispatchOutcome::Pending(Box::pin(async move {
             super::plugins::call_agent_tool(core, &request).await
         })),

@@ -498,3 +498,165 @@ async fn yolo_agent_runs_non_destructive_remote_mcp_without_approval_and_preserv
     assert_eq!(fake.run_count.load(Ordering::SeqCst), 1);
     assert_eq!(core.harness().questions.open_ids().len(), 4);
 }
+
+#[test]
+fn search_external_tools_rpc_indexes_and_updates_incrementally_from_disk(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let plugins_dir = dir.path().join("plugins");
+    std::fs::create_dir_all(&plugins_dir)?;
+    let config_path = plugins_dir.join("remote_mcp.json");
+
+    std::fs::write(
+        &config_path,
+        serde_json::to_vec_pretty(&json!({
+            "servers": {
+                "mcp.notion": {
+                    "id": "mcp.notion",
+                    "name": "Notion",
+                    "slug": "notion",
+                    "connected": true,
+                    "tools": [
+                        {
+                            "name": "search_pages",
+                            "description": "Search workspace documentation pages",
+                            "schemaHash": "h1",
+                            "inputSchema": { "properties": { "query": { "type": "string" } } },
+                            "annotations": { "readOnlyHint": true }
+                        }
+                    ]
+                },
+                "mcp.sentry": {
+                    "id": "mcp.sentry",
+                    "name": "Sentry",
+                    "slug": "sentry",
+                    "connected": true,
+                    "tools": [
+                        {
+                            "name": "list_issues",
+                            "description": "List crash issues and stack traces",
+                            "schemaHash": "h2",
+                            "inputSchema": { "properties": { "projectSlug": { "type": "string" } } },
+                            "annotations": { "readOnlyHint": true }
+                        },
+                        {
+                            "name": "resolve_issue",
+                            "description": "Mark a Sentry crash issue resolved",
+                            "schemaHash": "h3",
+                            "inputSchema": { "properties": { "issueId": { "type": "string" } } },
+                            "annotations": { "readOnlyHint": false }
+                        }
+                    ]
+                },
+                "mcp.offline": {
+                    "id": "mcp.offline",
+                    "name": "Offline",
+                    "slug": "offline",
+                    "connected": false,
+                    "tools": [
+                        {
+                            "name": "hidden_tool",
+                            "description": "Should never be indexed while disconnected"
+                        }
+                    ]
+                }
+            }
+        }))?,
+    )?;
+
+    let core = Core::new(Default::default(), Some(dir.path()))?;
+    let first =
+        search_external_tools_rpc(&core, &json!({ "query": "sentry_list_issues", "limit": 5 }))?;
+    assert_eq!(first.get("indexedServers").and_then(Value::as_u64), Some(2));
+    assert_eq!(first.get("indexedTools").and_then(Value::as_u64), Some(3));
+    let v1 = first.get("version").and_then(Value::as_u64).unwrap_or(0);
+    assert!(v1 >= 1);
+    let top_tool = first.pointer("/hits/0/toolName").and_then(Value::as_str);
+    assert_eq!(top_tool, Some("sentry_list_issues"));
+
+    // Second search without disk changes must be a no-op (version stays identical).
+    let second = search_external_tools_rpc(
+        &core,
+        &json!({ "query": "workspace documentation", "limit": 5 }),
+    )?;
+    assert_eq!(second.get("version").and_then(Value::as_u64), Some(v1));
+    assert_eq!(
+        second.pointer("/hits/0/toolName").and_then(Value::as_str),
+        Some("notion_search_pages")
+    );
+
+    // Disconnecting Sentry and adding a Notion tool incrementally updates the index.
+    std::fs::write(
+        &config_path,
+        serde_json::to_vec_pretty(&json!({
+            "servers": {
+                "mcp.notion": {
+                    "id": "mcp.notion",
+                    "name": "Notion",
+                    "slug": "notion",
+                    "connected": true,
+                    "tools": [
+                        {
+                            "name": "search_pages",
+                            "description": "Search workspace documentation pages",
+                            "schemaHash": "h1",
+                            "inputSchema": { "properties": { "query": { "type": "string" } } },
+                            "annotations": { "readOnlyHint": true }
+                        },
+                        {
+                            "name": "create_database",
+                            "description": "Create a structured table database in Notion",
+                            "schemaHash": "h4",
+                            "inputSchema": { "properties": { "parentPageId": { "type": "string" } } },
+                            "annotations": { "readOnlyHint": false }
+                        }
+                    ]
+                },
+                "mcp.sentry": {
+                    "id": "mcp.sentry",
+                    "name": "Sentry",
+                    "slug": "sentry",
+                    "connected": false,
+                    "tools": [
+                        {
+                            "name": "list_issues",
+                            "description": "List crash issues and stack traces",
+                            "schemaHash": "h2"
+                        }
+                    ]
+                }
+            }
+        }))?,
+    )?;
+
+    let after_update = search_external_tools_rpc(
+        &core,
+        &json!({ "query": "structured table database", "limit": 5 }),
+    )?;
+    assert_eq!(
+        after_update.get("indexedServers").and_then(Value::as_u64),
+        Some(1)
+    );
+    assert_eq!(
+        after_update.get("indexedTools").and_then(Value::as_u64),
+        Some(2)
+    );
+    let v2 = after_update
+        .get("version")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    assert!(v2 > v1);
+    assert_eq!(
+        after_update
+            .pointer("/hits/0/toolName")
+            .and_then(Value::as_str),
+        Some("notion_create_database")
+    );
+
+    let removed = search_external_tools_rpc(&core, &json!({ "query": "sentry_list_issues" }))?;
+    assert!(removed
+        .get("hits")
+        .and_then(Value::as_array)
+        .is_some_and(Vec::is_empty));
+    Ok(())
+}

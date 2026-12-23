@@ -459,6 +459,8 @@ impl RemoteMcpManager {
                     "description": description,
                     "properties": properties,
                     "required": required,
+                    "schemaHash": tool.schema_hash,
+                    "gatewayOnly": true,
                     "row": { "kind": kind },
                     "family": family,
                 }));
