@@ -127,6 +127,8 @@ pub struct Meter {
     needs_after_compaction: AtomicBool,
     /// When the core asked for the compaction still running, or 0.
     compacting_since: AtomicU64,
+    /// Wakes callers waiting for an in-flight compaction to finish or stop.
+    compaction_done: tokio::sync::Notify,
     /// The person chose to keep the full history for the next message after the cache expired.
     keeps_history: AtomicBool,
     /// The person stopped the turn while the chat was summarised ahead of its message.
@@ -271,6 +273,11 @@ impl Meter {
 
     pub fn compaction_over(&self) {
         self.compacting_since.store(0, Ordering::Release);
+        self.compaction_done.notify_waiters();
+    }
+
+    pub fn compaction_notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.compaction_done.notified()
     }
 
     pub fn turn_ended(&self, finished: bool) {
@@ -675,12 +682,18 @@ pub fn summarises_first(chat: &Chat) -> bool {
 pub fn stop_summarising(chat: &Chat) {
     if chat.meter.compacting() {
         chat.meter.summarise_stopped.store(true, Ordering::Release);
+        chat.meter.compaction_done.notify_waiters();
     }
 }
 
 /// Whether the person stopped the turn since its summary began.
 pub fn summarise_stopped(chat: &Chat) -> bool {
     chat.meter.summarise_stopped.load(Ordering::Acquire)
+}
+
+/// Clears a previous stop before waiting for an in-flight compaction ahead of a new message.
+pub fn clear_summarise_stopped(chat: &Chat) {
+    chat.meter.summarise_stopped.store(false, Ordering::Release);
 }
 
 /// The core is summarising the chat ahead of its next message.
@@ -747,6 +760,7 @@ fn compact_over_cap_when(chat: &Chat, waiting: bool, now: u64) -> bool {
         && chat.meter.context() >= cap
         && !waiting;
     if due {
+        chat.meter.summarise_stopped.store(false, Ordering::Release);
         chat.meter.compacted.store(true, Ordering::Release);
         chat.meter.compacting_since.store(now, Ordering::Release);
     }
@@ -809,6 +823,7 @@ pub fn compact_before_sleep(core: &Core, agent_id: &str, now: u64) -> bool {
 }
 
 fn compact(core: &Core, chat: &Chat, now: u64) {
+    chat.meter.summarise_stopped.store(false, Ordering::Release);
     chat.meter.compacted.store(true, Ordering::Release);
     chat.meter.compacting_since.store(now, Ordering::Release);
     let command = if chat.is_persistent() && super::rotation::on(core) {

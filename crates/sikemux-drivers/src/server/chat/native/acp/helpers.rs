@@ -24,7 +24,7 @@ use super::super::rpc::{error_text, Rpc};
 use super::super::session::{Telling, TurnEnd};
 
 pub(super) const COMPACT: &str = "compact";
-pub(super) const IDLE_COMPACT_WAIT: Duration = Duration::from_secs(60);
+pub(super) const IDLE_COMPACT_WAIT: Duration = Duration::from_secs(180);
 pub(super) const COMPACT_CANCEL_SETTLE: Duration = Duration::from_secs(2);
 pub(super) const POST_COMPACT_DRAIN: Duration = Duration::from_secs(5);
 

@@ -936,7 +936,7 @@ pub async fn run<B: Backend>(
     let end = loop {
         if !running.chat.prompted() && commands.is_empty() {
             running.ready_rotation(commands).await;
-            if !running.chat.working() {
+            if !running.chat.working() && !running.chat.prompted() && commands.is_empty() {
                 running.compact_over_cap().await;
             }
         }
@@ -977,6 +977,19 @@ pub async fn run<B: Backend>(
                     }
                 }
                 running.chat.meter.compaction_over();
+                ControlFlow::Continue(())
+            }
+            Woke::Command(Some(ChatCommand::Compact)) => {
+                if running.chat.working()
+                    || running.chat.prompted()
+                    || running.chat.feed.has_queued()
+                    || !commands.is_empty()
+                {
+                    running.chat.meter.compaction_over();
+                } else if let Err(error) = running.backend.compact().await {
+                    running.chat.meter.compaction_over();
+                    eprintln!("sikemux core: an idle chat was not compacted: {error}");
+                }
                 ControlFlow::Continue(())
             }
             Woke::Command(Some(command)) => running.command(command).await,
@@ -1206,20 +1219,21 @@ impl<B: Backend> Running<'_, B> {
         (core.chats().handoffs).carry(self.chat.agent_id(), brief.message, &self.state.session_id);
     }
 
-    /// Summarises a big chat whose prompt cache expired before its message goes, unless the
-    /// person keeps the full history, so the message reads the summary rather than all of it.
-    async fn summarise_first(&mut self) -> Summarise {
+    /// Waits for any in-flight backend compaction to finish before starting a turn, so
+    /// messages never race with compaction or miss post-compaction context.
+    async fn wait_for_compaction(&mut self) -> Summarise {
         const LOOK: std::time::Duration = std::time::Duration::from_millis(200);
-        if !cap::summarises_first(&self.chat) {
+        if !self.chat.meter.compacting() {
             return Summarise::Ready;
         }
-        cap::summarising(&self.chat);
-        if let Err(error) = self.backend.compact().await {
-            eprintln!("sikemux core: the chat goes as it is, as it was not summarised: {error}");
-            self.chat.meter.compaction_over();
-            return Summarise::Ready;
-        }
+        cap::clear_summarise_stopped(&self.chat);
         while self.chat.meter.compacting() && !cap::summarise_stopped(&self.chat) {
+            let notified = self.chat.meter.compaction_notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !self.chat.meter.compacting() || cap::summarise_stopped(&self.chat) {
+                break;
+            }
             tokio::select! {
                 biased;
                 Some(reason) = self.broken.recv() => {
@@ -1230,6 +1244,7 @@ impl<B: Backend> Running<'_, B> {
                     self.chat.meter.compaction_over();
                     return Summarise::Stopped { broke: false, reason };
                 }
+                () = notified => {}
                 () = tokio::time::sleep(LOOK) => {}
             }
         }
@@ -1239,6 +1254,21 @@ impl<B: Backend> Running<'_, B> {
             return Summarise::Cancelled;
         }
         Summarise::Ready
+    }
+
+    /// Summarises a big chat whose prompt cache expired before its message goes, unless the
+    /// person keeps the full history, so the message reads the summary rather than all of it.
+    async fn summarise_first(&mut self) -> Summarise {
+        if !cap::summarises_first(&self.chat) {
+            return Summarise::Ready;
+        }
+        cap::summarising(&self.chat);
+        if let Err(error) = self.backend.compact().await {
+            eprintln!("sikemux core: the chat goes as it is, as it was not summarised: {error}");
+            self.chat.meter.compaction_over();
+            return Summarise::Ready;
+        }
+        self.wait_for_compaction().await
     }
 
     /// Writes down where the chat stands before the loop waits for what comes next.
@@ -1935,7 +1965,7 @@ impl<B: Backend> Running<'_, B> {
                 paths,
                 context,
                 reply,
-            } => self.edit(message_id, text, paths, context, reply).await,
+            } => return self.edit(message_id, text, paths, context, reply).await,
             ChatCommand::SwitchAccount { account, moved } => {
                 return self.switch_account(account, moved).await;
             }
@@ -1962,7 +1992,7 @@ impl<B: Backend> Running<'_, B> {
             }
             ChatCommand::Resume { prompt } => {
                 if !self.chat.start_prompted() {
-                    self.again(prompt).await;
+                    return self.again(prompt).await;
                 }
             }
             ChatCommand::RetryFailed => return self.retry_failed().await,
@@ -1993,14 +2023,7 @@ impl<B: Backend> Running<'_, B> {
                     let _ = reply.send(asking.await);
                 });
             }
-            ChatCommand::Compact => {
-                if self.chat.working() {
-                    self.chat.meter.compaction_over();
-                } else if let Err(error) = self.backend.compact().await {
-                    self.chat.meter.compaction_over();
-                    eprintln!("sikemux core: an idle chat was not compacted: {error}");
-                }
-            }
+            ChatCommand::Compact => self.chat.meter.compaction_over(),
             ChatCommand::Suggest => {
                 if !self.chat.turn_running() {
                     self.backend.suggest();
@@ -2121,9 +2144,19 @@ impl<B: Backend> Running<'_, B> {
             self.take_calm_reports(&mut replay);
             self.show(&replay);
         }
+        match self.wait_for_compaction().await {
+            Summarise::Ready => {}
+            Summarise::Cancelled => {
+                self.chat.finish_turn(turn_answer(StopReason::Cancelled));
+                return ControlFlow::Continue(());
+            }
+            Summarise::Stopped { broke, reason } => {
+                return ControlFlow::Break(self.stopped(broke, reason).await);
+            }
+        }
         if self.provider == "claude" && replay.text.split_whitespace().next() == Some("/clear") {
-            rotation::shrank(chat);
-            chat.meter.started_fresh();
+            rotation::shrank(&self.chat);
+            self.chat.meter.started_fresh();
         }
         if !crate::server::chat::prompt::is_command(&replay.text) {
             self.rotate_if_due().await;
@@ -2151,10 +2184,21 @@ impl<B: Backend> Running<'_, B> {
         paths: Vec<String>,
         mut context: Vec<ChatContext>,
         reply: tokio::sync::oneshot::Sender<Result<(), String>>,
-    ) {
+    ) -> ControlFlow<Outcome> {
         if self.chat.prompted() {
             let _ = reply.send(Err("Stop the current turn before editing a message".into()));
-            return;
+            return ControlFlow::Continue(());
+        }
+        match self.wait_for_compaction().await {
+            Summarise::Ready => {}
+            Summarise::Cancelled => {
+                let _ = reply.send(Err("Compaction was stopped before editing".into()));
+                return ControlFlow::Continue(());
+            }
+            Summarise::Stopped { broke, reason } => {
+                let _ = reply.send(Err(reason.clone()));
+                return ControlFlow::Break(self.stopped(broke, reason).await);
+            }
         }
         if !crate::server::chat::prompt::is_command(&text) {
             context.extend(self.chat.feed.for_agent_of(&message_id));
@@ -2163,7 +2207,7 @@ impl<B: Backend> Running<'_, B> {
             Ok(moved) => moved,
             Err(error) => {
                 let _ = reply.send(Err(error));
-                return;
+                return ControlFlow::Continue(());
             }
         };
         self.chat.feed.rewound(&message_id);
@@ -2188,6 +2232,7 @@ impl<B: Backend> Running<'_, B> {
         self.show(&replay);
         self.chat.start_prompted();
         self.send(replay).await;
+        ControlFlow::Continue(())
     }
 
     /// Moves the chat to `account`, once the running turn has stopped. Asked for the account
@@ -2402,9 +2447,21 @@ impl<B: Backend> Running<'_, B> {
     }
 
     /// Sends a prompt that ran before as a new turn.
-    async fn again(&mut self, prompt: Replay) {
+    async fn again(&mut self, prompt: Replay) -> ControlFlow<Outcome> {
         self.state.fresh_turn(&self.chat);
-        self.send(prompt).await;
+        match self.wait_for_compaction().await {
+            Summarise::Ready => {
+                self.send(prompt).await;
+                ControlFlow::Continue(())
+            }
+            Summarise::Cancelled => {
+                self.chat.finish_turn(turn_answer(StopReason::Cancelled));
+                ControlFlow::Continue(())
+            }
+            Summarise::Stopped { broke, reason } => {
+                ControlFlow::Break(self.stopped(broke, reason).await)
+            }
+        }
     }
 
     async fn retry_failed(&mut self) -> ControlFlow<Outcome> {
@@ -2438,8 +2495,7 @@ impl<B: Backend> Running<'_, B> {
                 })));
             }
         }
-        self.again(prompt).await;
-        ControlFlow::Continue(())
+        self.again(prompt).await
     }
 
     async fn cancel(&mut self) {
