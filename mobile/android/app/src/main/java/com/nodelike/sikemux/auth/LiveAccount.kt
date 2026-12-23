@@ -95,7 +95,7 @@ class LiveAccount(
         try {
             return listen(socket, signals)
         } finally {
-            socket.cancel()
+            http.runOffCallingThread { socket.cancel() }
         }
     }
 

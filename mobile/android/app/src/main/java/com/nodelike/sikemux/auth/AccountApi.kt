@@ -1,5 +1,8 @@
 package com.nodelike.sikemux.auth
 
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.json.JsonElement
 import okhttp3.MediaType.Companion.toMediaType
@@ -11,6 +14,7 @@ import java.io.IOException
 class AccountApi(
     private val config: AccountConfig,
     private val http: OkHttpClient,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val token: suspend (fresh: Boolean) -> String?,
 ) {
     suspend fun <T> send(
@@ -21,20 +25,22 @@ class AccountApi(
         signedIn: Boolean = true,
     ): T {
         val bearer = if (signedIn) bearer() else null
-        val request =
-            Request
-                .Builder()
-                .url(config.apiUrl + path)
-                .method(method, body?.toString()?.toRequestBody(JSON) ?: EMPTY.takeIf { method != "GET" })
-                .apply { bearer?.let { header("Authorization", "Bearer $it") } }
-                .build()
-        val (status, text) =
-            try {
-                http.newCall(request).await().use { it.code to it.body?.string().orEmpty() }
-            } catch (error: IOException) {
-                throw AccountProblem.offline(error)
-            }
-        return readAnswer(status, text, answer)
+        return withContext(ioDispatcher) {
+            val request =
+                Request
+                    .Builder()
+                    .url(config.apiUrl + path)
+                    .method(method, body?.toString()?.toRequestBody(JSON) ?: EMPTY.takeIf { method != "GET" })
+                    .apply { bearer?.let { header("Authorization", "Bearer $it") } }
+                    .build()
+            val (status, text) =
+                try {
+                    http.await(request, ioDispatcher) { it.code to it.body?.string().orEmpty() }
+                } catch (error: IOException) {
+                    throw AccountProblem.offline(error)
+                }
+            readAnswer(status, text, answer)
+        }
     }
 
     suspend fun send(
