@@ -1,0 +1,36 @@
+# The composer at rest, then dictating into a chat: the words land in the composer's own text
+# area, and its one row turns into the level strip, the timer and discard, keep and send. Then
+# while the words are cleaned up, before anything is said, and into a draft that already has words.
+stage 1440 900
+window 1440 900
+prefer themeId aura-noir
+prefer starAsked true
+prefer keptRunningNoticeShown true
+replies voice.json
+project storefront shop
+chat Wren
+title "Take card payments"
+say "Wire card payments into checkout"
+settle 8
+front Wren
+settle 2
+snap composer-idle
+voice dictate "Add Apple Pay to the checkout sheet and keep the receipts flow as it is"
+hold 1
+snap dictation-listening
+voice cleaning
+hold 1
+snap dictation-cleaning
+voice off
+settle 1
+voice dictate ""
+hold 1
+snap dictation-waiting
+voice off
+settle 1
+click 700,805
+type "Before that, "
+settle 1
+voice dictate "check the Stripe webhook retries"
+hold 1
+snap dictation-into-draft

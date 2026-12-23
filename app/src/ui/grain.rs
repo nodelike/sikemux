@@ -25,23 +25,8 @@ use sikemux_view::prefs::{
 };
 use sikemux_wire::protocol::AgentGroup;
 
+use super::shader_program as program;
 use crate::theme::{self, radius_3, Tokens};
-
-macro_rules! program {
-    ($name:literal) => {
-        RawShaderProgram {
-            name: $name,
-            #[cfg(target_os = "macos")]
-            wgsl: "",
-            #[cfg(not(target_os = "macos"))]
-            wgsl: include_str!(concat!(env!("OUT_DIR"), "/shaders/", $name, ".wgsl")),
-            #[cfg(target_os = "macos")]
-            msl: include_str!(concat!(env!("OUT_DIR"), "/shaders/", $name, ".metal")),
-            #[cfg(not(target_os = "macos"))]
-            msl: "",
-        }
-    };
-}
 
 static PANE_FILL: RawShaderProgram = program!("pane_fill");
 static FIELD: RawShaderProgram = program!("field");

@@ -1,6 +1,24 @@
 //! The shared component set. Screens are built from these; one a screen needs
 //! that is missing belongs here, once.
 
+/// A program the build made of `assets/shaders/<name>.wgsl`, for `Window::paint_raw_shader`.
+macro_rules! shader_program {
+    ($name:literal) => {
+        gpui::RawShaderProgram {
+            name: $name,
+            #[cfg(target_os = "macos")]
+            wgsl: "",
+            #[cfg(not(target_os = "macos"))]
+            wgsl: include_str!(concat!(env!("OUT_DIR"), "/shaders/", $name, ".wgsl")),
+            #[cfg(target_os = "macos")]
+            msl: include_str!(concat!(env!("OUT_DIR"), "/shaders/", $name, ".metal")),
+            #[cfg(not(target_os = "macos"))]
+            msl: "",
+        }
+    };
+}
+pub(crate) use shader_program;
+
 pub mod clock;
 mod controls;
 pub(crate) mod dialog;

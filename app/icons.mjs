@@ -86,6 +86,8 @@ const DRAWN = {
   "shield-bolt": [ICONS, "IconShieldBolt"],
   "arrow-up": [ICONS, "IconArrowUp"],
   mic: [ICONS, "IconMic"],
+  "mic-off": [ICONS, "IconMicOff"],
+  captions: [ICONS, "IconCaptions"],
   "file-plus": [ICONS, "IconFilePlus"],
   "folder-plus": [ICONS, "IconFolderPlus"],
   "collapse-all": [ICONS, "IconCollapseAll"],

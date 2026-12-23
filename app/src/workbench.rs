@@ -354,7 +354,12 @@ impl Workbench {
         let live_call = cx.new(|_| crate::voice::call::LiveCall::default());
         let bench_weak = cx.weak_entity();
         let live_call_overlay = cx.new(|cx| {
-            crate::voice::call::LiveCallOverlay::new(bench_weak.clone(), live_call.clone(), cx)
+            crate::voice::call::LiveCallOverlay::new(
+                bench_weak.clone(),
+                live_call.clone(),
+                &voice,
+                cx,
+            )
         });
         let minimized_call_bar = cx
             .new(|cx| crate::voice::call::MinimizedCallBar::new(bench_weak, live_call.clone(), cx));

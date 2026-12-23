@@ -1,18 +1,38 @@
-//! Audio-reactive Cymatics (Chladni nodal) orb and compact waveform bars for unified voice UX.
-//!
-//! Draws GPU-batched soft particles on a polar lattice modulated by Chladni standing-wave modes
-//! `(n, m)` per call phase. Runs zero background work on its own; callers pass a monotonically
-//! advancing `phase_t` only while a call or recording is active.
+//! What voice draws of the sound itself: a live call's orb of sand on a ringing plate, the
+//! bars beside a minimized call's name, and the strip of them under dictated words. The
+//! graphics card works each out from the time alone (`voice_orb.wgsl`, `voice_bars.wgsl`), so
+//! to move them the window shows its last frame again with the clock moved on: no view is
+//! rendered, laid out or painted, and it stops as soon as none of them is in sight.
 
-use std::f32::consts::{PI, TAU};
+use std::collections::HashMap;
+use std::f32::consts::{FRAC_2_PI, TAU};
+#[cfg(feature = "drive")]
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
-use gpui_kit::{
-    canvas, div, fill, point, px, size, AnyElement, App, Bounds, Hsla, IntoElement, ParentElement,
-    Pixels, Styled,
+use gpui::{
+    canvas, div, px, App, Global, Hsla, IntoElement, ParentElement, RawShaderProgram, Styled,
+    Window, WindowId,
 };
 use sikemux_view::voice::VoiceCallPhase;
 
 use crate::theme::Tokens;
+use crate::ui::shader_program;
+use crate::ui::welcome_dots::Palette;
+
+static ORB: RawShaderProgram = shader_program!("voice_orb");
+static BARS: RawShaderProgram = shader_program!("voice_bars");
+
+/// How many grains of sand the orb has; its shader tells 4095 apart.
+const GRAINS: u32 = 2400;
+/// How long a state takes to turn into the next, in seconds.
+const CHANGES_FOR: f32 = 0.6;
+/// How long heard words take to swell the orb, and how fast the swell dies away after.
+const HEARD_RISES: f32 = 0.16;
+const HEARD_FADES: f32 = 2.2;
+/// How long a strip's bar stands for, and how long words are taken to go on after some are heard.
+const BAR_SECONDS: f32 = 0.055;
+const SPEECH_GOES_ON: Duration = Duration::from_millis(650);
 
 /// Formats elapsed milliseconds as `M:SS` (e.g. `0:14`, `2:05`).
 pub fn format_elapsed_ms(elapsed_ms: u64) -> String {
@@ -22,154 +42,503 @@ pub fn format_elapsed_ms(elapsed_ms: u64) -> String {
     format!("{mins}:{secs:02}")
 }
 
-/// Compact vertical audio waveform glyph used in the composer Live Call button, minimized call
-/// bar, dictation panel, and agent rail `Live` badge.
-pub fn waveform_bars(
-    heights: &[f32],
-    bar_width: f32,
-    gap: f32,
-    color: Hsla,
-    active_phase: Option<f32>,
-) -> AnyElement {
-    let mut row = div().flex().items_center().gap(px(gap));
-    for (idx, base) in heights.iter().enumerate() {
-        let h = match active_phase {
-            Some(t) => {
-                let wave = ((t * 2.4 + idx as f32 * 1.15).sin() * 0.5 + 0.5).clamp(0.18, 1.0);
-                (base * (0.45 + 0.65 * wave)).max(3.)
-            }
-            None => *base,
-        };
-        row = row.child(div().w(px(bar_width)).h(px(h)).rounded_full().bg(color));
-    }
-    row.into_any_element()
+/// The still glyph of a voice: a few upright bars of the heights given.
+pub fn waveform_bars(heights: &[f32], bar_width: f32, gap: f32, color: Hsla) -> impl IntoElement {
+    div().flex().items_center().gap(px(gap)).children(
+        (heights.iter()).map(|tall| div().w(px(bar_width)).h(px(*tall)).rounded_full().bg(color)),
+    )
 }
 
-/// Chladni nodal particle field orb matching the approved Aura Noir unified voice UX.
-pub fn cymatics_orb(phase: VoiceCallPhase, time_secs: f32, diameter: f32, cx: &App) -> AnyElement {
-    let t = Tokens::get(cx).clone();
-    let (primary, secondary, modes, energy, spin) = match phase {
-        VoiceCallPhase::Listening => (t.accent, t.live, (2.0_f32, 3.0_f32), 0.72_f32, 0.42_f32),
-        VoiceCallPhase::Thinking => (t.warn, t.accent, (3.0_f32, 4.0_f32), 0.80_f32, 0.75_f32),
-        VoiceCallPhase::Speaking => (t.accent, t.live, (3.0_f32, 5.0_f32), 1.00_f32, 0.62_f32),
-        VoiceCallPhase::BargeIn => (t.live, t.accent, (2.0_f32, 5.0_f32), 0.95_f32, 0.95_f32),
-        VoiceCallPhase::Muted => (
-            t.text_tertiary,
-            t.text_disabled,
-            (2.0_f32, 2.0_f32),
-            0.22_f32,
-            0.0_f32,
-        ),
+/// What moves, the smoother first.
+#[derive(Clone, Copy)]
+pub enum Moves {
+    Orb,
+    Bars,
+}
+
+impl Moves {
+    fn every(self) -> Duration {
+        match self {
+            Moves::Orb => Duration::from_micros(16_600),
+            Moves::Bars => Duration::from_micros(33_300),
+        }
+    }
+}
+
+/// How long after it was last painted something is still taken to be in sight. Each is painted
+/// again every second for its timer, so this spans a second that comes late on a busy machine.
+const IN_SIGHT: Duration = Duration::from_millis(2500);
+/// How much sooner than asked a frame may come, so a display's own beat is never skipped.
+const EARLY: Duration = Duration::from_millis(3);
+
+#[derive(Default)]
+struct Moving {
+    windows: HashMap<WindowId, Pump>,
+}
+
+impl Global for Moving {}
+
+#[derive(Default)]
+struct Pump {
+    /// Until when the orb and the bars are taken to be in sight.
+    orb: Option<Instant>,
+    bars: Option<Instant>,
+    asked: bool,
+    shown: Option<Instant>,
+}
+
+impl Pump {
+    fn until(&mut self, moves: Moves) -> &mut Option<Instant> {
+        match moves {
+            Moves::Orb => &mut self.orb,
+            Moves::Bars => &mut self.bars,
+        }
+    }
+}
+
+#[cfg(feature = "drive")]
+static FRAMES_MOVED: AtomicU64 = AtomicU64::new(0);
+
+/// How many frames have been shown again to move the orb or the bars.
+#[cfg(feature = "drive")]
+pub fn frames_moved() -> u64 {
+    FRAMES_MOVED.load(Ordering::Relaxed)
+}
+
+/// Keeps the window's shaders moving for something just painted with them.
+fn keep_moving(moves: Moves, window: &mut Window, cx: &mut App) {
+    if cx.reduce_motion() || !(window.is_window_active() && window.is_visible()) {
+        return;
+    }
+    let pump = (cx.default_global::<Moving>().windows)
+        .entry(window.window_handle().window_id())
+        .or_default();
+    *pump.until(moves) = Some(Instant::now() + IN_SIGHT);
+    if !pump.asked {
+        pump.asked = true;
+        window.on_next_frame(next_frame);
+    }
+}
+
+/// Stops moving the window's shaders for `moves` at once, as what it draws goes out of sight.
+pub fn rest(moves: Moves, window: &Window, cx: &mut App) {
+    let id = window.window_handle().window_id();
+    if let Some(pump) = cx.default_global::<Moving>().windows.get_mut(&id) {
+        *pump.until(moves) = None;
+    }
+}
+
+fn next_frame(window: &mut Window, cx: &mut App) {
+    let in_front = window.is_window_active() && window.is_visible();
+    let id = window.window_handle().window_id();
+    let Some(pump) = cx.default_global::<Moving>().windows.get_mut(&id) else {
+        return;
     };
-
-    let rings = if diameter >= 100. { 9usize } else { 5usize };
-    let border_ring = Hsla {
-        a: if phase == VoiceCallPhase::Muted {
-            0.14
-        } else {
-            0.24
-        },
-        ..primary
+    pump.asked = false;
+    let now = Instant::now();
+    let every = [Moves::Orb, Moves::Bars]
+        .into_iter()
+        .filter(|moves| pump.until(*moves).is_some_and(|until| now < until))
+        .map(Moves::every)
+        .min();
+    let Some(every) = every.filter(|_| in_front) else {
+        return;
     };
-    let core_glow = Hsla {
-        a: if phase == VoiceCallPhase::Muted {
-            0.05
-        } else {
-            0.12
-        },
-        ..primary
-    };
-    let inner_glow = Hsla {
-        a: if phase == VoiceCallPhase::Muted {
-            0.04
-        } else {
-            0.14
-        },
-        ..secondary
-    };
+    if pump
+        .shown
+        .is_none_or(|shown| now.duration_since(shown) + EARLY >= every)
+    {
+        pump.shown = Some(now);
+        window.present_shaders();
+        #[cfg(feature = "drive")]
+        FRAMES_MOVED.fetch_add(1, Ordering::Relaxed);
+    }
+    pump.asked = true;
+    window.on_next_frame(next_frame);
+}
 
-    canvas(
-        |_, _, _| (),
-        move |bounds: Bounds<Pixels>, (), window, _| {
-            let cx_px = f32::from(bounds.origin.x) + f32::from(bounds.size.width) * 0.5;
-            let cy_px = f32::from(bounds.origin.y) + f32::from(bounds.size.height) * 0.5;
-            let max_r =
-                (f32::from(bounds.size.width).min(f32::from(bounds.size.height)) * 0.46).max(8.);
+/// The states `voice_orb.wgsl` knows, by its numbers.
+#[derive(Clone, Copy, PartialEq)]
+enum State {
+    Listening,
+    Thinking,
+    Speaking,
+    Interrupted,
+    Muted,
+}
 
-            // Soft ambient halo behind nodal field.
-            let halo_r = max_r * (1.02 + 0.04 * energy * (time_secs * 1.9).sin());
-            let halo_bounds = Bounds {
-                origin: point(px(cx_px - halo_r), px(cy_px - halo_r)),
-                size: size(px(halo_r * 2.), px(halo_r * 2.)),
-            };
-            window.paint_quad(fill(halo_bounds, core_glow).corner_radii(px(halo_r)));
+impl State {
+    fn of(phase: VoiceCallPhase) -> Self {
+        match phase {
+            VoiceCallPhase::Listening => State::Listening,
+            VoiceCallPhase::Thinking => State::Thinking,
+            VoiceCallPhase::Speaking => State::Speaking,
+            VoiceCallPhase::BargeIn => State::Interrupted,
+            VoiceCallPhase::Muted => State::Muted,
+        }
+    }
 
-            let inner_r = max_r * (0.56 + 0.05 * energy * (time_secs * 2.5 + 1.1).cos());
-            let inner_bounds = Bounds {
-                origin: point(px(cx_px - inner_r), px(cy_px - inner_r)),
-                size: size(px(inner_r * 2.), px(inner_r * 2.)),
-            };
-            window.paint_quad(fill(inner_bounds, inner_glow).corner_radii(px(inner_r)));
+    /// The figure the state rings on its `turn`th go.
+    fn figure(self, turn: usize) -> [f32; 2] {
+        match self {
+            State::Thinking => match turn % 4 {
+                0 => [2., 3.],
+                1 => [3., 4.],
+                2 => [2., 5.],
+                _ => [4., 5.],
+            },
+            State::Speaking => match turn % 3 {
+                0 => [4., 7.],
+                1 => [5., 6.],
+                _ => [3., 7.],
+            },
+            State::Interrupted => [1., 4.],
+            State::Listening | State::Muted => [3., 5.],
+        }
+    }
 
-            // Thin circular horizon ring.
-            let ring_dots = if diameter >= 100. { 48usize } else { 24usize };
-            let ring_dot_size = if diameter >= 100. { 1.4 } else { 1.1 };
-            for i in 0..ring_dots {
-                let theta = (i as f32 / ring_dots as f32) * TAU + time_secs * spin * 0.25;
-                let rx = cx_px + theta.cos() * max_r;
-                let ry = cy_px + theta.sin() * max_r;
-                let dot = Bounds {
-                    origin: point(px(rx - ring_dot_size * 0.5), px(ry - ring_dot_size * 0.5)),
-                    size: size(px(ring_dot_size), px(ring_dot_size)),
-                };
-                window.paint_quad(fill(dot, border_ring).corner_radii(px(ring_dot_size * 0.5)));
+    /// How long the state stays on one figure, in seconds.
+    fn figure_lasts(self) -> f32 {
+        match self {
+            State::Thinking => 1.3,
+            State::Speaking => 1.8,
+            _ => 100_000.,
+        }
+    }
+
+    /// The figure `since` seconds into the state, which began on `before`.
+    fn shape(self, since: f32, before: [f32; 2]) -> [f32; 2] {
+        let turn = (since / self.figure_lasts()).floor();
+        let into = since - turn * self.figure_lasts();
+        let turn = turn as usize;
+        let last = match turn {
+            0 => before,
+            _ => self.figure(turn - 1),
+        };
+        let next = self.figure(turn);
+        let share = smoothstep(0., 0.9, into);
+        [mix(last[0], next[0], share), mix(last[1], next[1], share)]
+    }
+
+    /// How fast the state turns the plate, in radians a second.
+    fn spin(self) -> f32 {
+        match self {
+            State::Thinking => 0.5,
+            State::Muted => 0.01,
+            _ => 0.04,
+        }
+    }
+
+    /// The deep, tint, other and bright inks of the state's sand.
+    fn inks(self, cx: &App) -> [[f32; 3]; 4] {
+        let sand = Palette::from_app(cx);
+        let t = Tokens::get(cx);
+        let parts = |ink: Hsla| {
+            let ink = ink.to_rgb();
+            [ink.r, ink.g, ink.b]
+        };
+        match self {
+            State::Muted => [
+                parts(t.text_disabled),
+                parts(t.text_tertiary),
+                parts(t.text_tertiary),
+                parts(t.text_secondary),
+            ],
+            State::Interrupted => [sand.deep, sand.tint, parts(t.warn), sand.bright],
+            _ => [sand.deep, sand.tint, sand.alt, sand.bright],
+        }
+    }
+}
+
+fn mix(a: f32, b: f32, share: f32) -> f32 {
+    a + (b - a) * share
+}
+
+fn smoothstep(low: f32, high: f32, at: f32) -> f32 {
+    let share = ((at - low) / (high - low)).clamp(0., 1.);
+    share * share * (3. - 2. * share)
+}
+
+/// How much of its swell speech heard `ago` seconds back still has.
+fn heard_swell(ago: f32) -> f32 {
+    if ago < 0. {
+        0.
+    } else if ago < HEARD_RISES {
+        (ago * 0.25 * TAU / HEARD_RISES).sin().powi(2)
+    } else {
+        (-(ago - HEARD_RISES) * HEARD_FADES).exp()
+    }
+}
+
+/// Where a call's orb is in its motion. The shader moves it by the time alone from what is
+/// kept here, and each change of state starts from wherever the last had brought it, worked
+/// out as `voice_orb.wgsl` does.
+#[derive(Default)]
+pub struct Orb {
+    shown: Option<Shown>,
+}
+
+struct Shown {
+    state: State,
+    was: State,
+    /// When the state changed, the orb appeared and words were last heard, on the shaders' clock.
+    changed: f32,
+    appeared: f32,
+    heard: f32,
+    /// The figure and the plate's turn as the state changed.
+    figure: [f32; 2],
+    turn: f32,
+    inks: [[f32; 3]; 4],
+    inks_were: [[f32; 3]; 4],
+}
+
+impl Shown {
+    fn turn_to(&mut self, state: State, inks: [[f32; 3]; 4], now: f32) {
+        let since = now - self.changed;
+        let fast = self.state.spin();
+        self.turn =
+            (self.turn + fast * since + (self.was.spin() - fast) * (1. - (-3. * since).exp()) / 3.)
+                % TAU;
+        self.figure = self.state.shape(since, self.figure);
+        let changed = smoothstep(0., CHANGES_FOR, since);
+        for (was, now) in self.inks_were.iter_mut().zip(self.inks) {
+            for (was, now) in was.iter_mut().zip(now) {
+                *was = mix(*was, now, changed);
             }
+        }
+        (self.was, self.state, self.inks, self.changed) = (self.state, state, inks, now);
+    }
 
-            // Chladni nodal particles across concentric polar rings.
-            let (n_mode, m_mode) = modes;
-            let drift = time_secs * spin;
-            let breathe = 1.0 + 0.06 * energy * (time_secs * 2.7).sin();
+    /// Swells for words heard at `at`, rising on from whatever swell the last left.
+    fn hear(&mut self, at: f32) {
+        let left = heard_swell(at - self.heard);
+        self.heard = at - HEARD_RISES * FRAC_2_PI * left.sqrt().asin();
+    }
+}
 
-            for ring in 1..=rings {
-                let frac = ring as f32 / (rings as f32 + 0.35);
-                let count = (ring * 7).max(6);
-                for k in 0..count {
-                    let base_theta =
-                        (k as f32 / count as f32) * TAU + (ring as f32) * 0.41 + drift * 0.35;
-                    let u = frac * base_theta.cos() * PI;
-                    let v = frac * base_theta.sin() * PI;
-                    let chladni = (n_mode * u + drift).cos() * (m_mode * v - drift * 0.6).cos()
-                        - (m_mode * u - drift * 0.5).cos() * (n_mode * v + drift).cos();
-                    // Particles brighten along Chladni nodal lines (where |chladni| is near 0).
-                    let nodal = (1.0 - (chladni.abs() * 0.82).min(1.0)).powf(1.8);
-                    if nodal < 0.14 {
-                        continue;
+impl Orb {
+    /// Forgets the motion, so the orb gathers afresh when it is next shown.
+    pub fn hide(&mut self, window: &Window, cx: &mut App) {
+        self.shown = None;
+        rest(Moves::Orb, window, cx);
+    }
+
+    /// The orb of a call in `phase`, `side` points across, swelling for words that came in at
+    /// `heard`.
+    pub fn show(
+        &mut self,
+        phase: VoiceCallPhase,
+        heard: Option<Instant>,
+        side: f32,
+        window: &Window,
+        cx: &App,
+    ) -> impl IntoElement {
+        let now = window.shader_time();
+        let state = State::of(phase);
+        let inks = state.inks(cx);
+        let shown = self.shown.get_or_insert_with(|| Shown {
+            state,
+            was: state,
+            changed: now - 10.,
+            appeared: now,
+            heard: now - 60.,
+            figure: state.figure(0),
+            turn: 0.,
+            inks,
+            inks_were: inks,
+        });
+        if shown.state != state {
+            shown.turn_to(state, inks, now);
+        } else if shown.inks != inks {
+            (shown.inks, shown.inks_were) = (inks, inks);
+        }
+        if let Some(heard) = heard {
+            shown.hear(now - heard.elapsed().as_secs_f32());
+        }
+
+        let still = cx.reduce_motion();
+        let dark = Tokens::get(cx).dark;
+        let packed = |ink: [f32; 3]| {
+            let byte = |part: f32| (part.clamp(0., 1.) * 255.).round();
+            byte(ink[0]) * 65536. + byte(ink[1]) * 256. + byte(ink[2])
+        };
+        let mut params = [0.; gpui::RAW_SHADER_PARAMS];
+        params[..8].copy_from_slice(&[
+            4096. * (window.scale_factor() * 8.).round(),
+            shown.changed,
+            (shown.was as u32 + 8 * shown.state as u32 + 64 * dark as u32 + 128 * still as u32)
+                as f32,
+            shown.heard,
+            shown.figure[0],
+            shown.figure[1],
+            shown.turn,
+            shown.appeared,
+        ]);
+        for (slot, ink) in params[8..]
+            .iter_mut()
+            .zip(shown.inks.into_iter().chain(shown.inks_were))
+        {
+            *slot = packed(ink);
+        }
+        canvas(
+            |_, _, _| {},
+            move |bounds, (), window, cx| {
+                // One layer, so the glow and every grain go to the graphics card in one call.
+                window.paint_layer(bounds, |window| {
+                    for grain in 0..=GRAINS {
+                        let mut one = params;
+                        one[0] += grain as f32;
+                        let _ = window.paint_raw_shader(bounds, &ORB, one, None);
                     }
-                    let radial_nudge = 1.0 + 0.08 * energy * chladni * (time_secs * 3.1).sin();
-                    let r = max_r * frac * breathe * radial_nudge;
-                    let x = cx_px + base_theta.cos() * r;
-                    let y = cy_px + base_theta.sin() * r;
-                    let mix = (frac * 0.65 + (base_theta.sin() * 0.5 + 0.5) * 0.35).clamp(0., 1.);
-                    let base_color = if mix > 0.58 { secondary } else { primary };
-                    let alpha = (0.16 + 0.78 * nodal * (0.45 + 0.55 * energy)).clamp(0.08, 0.96);
-                    let dot_r = if diameter >= 100. {
-                        1.15 + nodal * 1.95
-                    } else {
-                        0.9 + nodal * 1.1
-                    };
-                    let dot_bounds = Bounds {
-                        origin: point(px(x - dot_r), px(y - dot_r)),
-                        size: size(px(dot_r * 2.), px(dot_r * 2.)),
-                    };
-                    let color = Hsla {
-                        a: alpha,
-                        ..base_color
-                    };
-                    window.paint_quad(fill(dot_bounds, color).corner_radii(px(dot_r)));
+                });
+                keep_moving(Moves::Orb, window, cx);
+            },
+        )
+        .size(px(side))
+    }
+}
+
+/// A speaking call's orb on its own, for `ground_bench` to time.
+#[cfg(feature = "drive")]
+pub fn alone(side: f32, window: &Window, cx: &App) -> impl IntoElement {
+    Orb::default().show(VoiceCallPhase::Speaking, None, side, window, cx)
+}
+
+/// The stretches of time in which words were being heard, the last three, for a strip of bars.
+#[derive(Clone, Default, PartialEq)]
+pub struct Speech {
+    stretches: [Option<(Instant, Instant)>; 3],
+}
+
+impl Speech {
+    /// Notes that words came in just now.
+    pub fn hear(&mut self) {
+        let now = Instant::now();
+        let until = now + SPEECH_GOES_ON;
+        match self.stretches.iter_mut().rev().flatten().next() {
+            Some((_, ended)) if now <= *ended + Duration::from_millis(200) => *ended = until,
+            _ => {
+                self.stretches.rotate_left(1);
+                self.stretches[2] = Some((now, until));
+            }
+        }
+    }
+
+    /// When words last came in.
+    pub fn last(&self) -> Option<Instant> {
+        self.stretches[2].map(|(_, ended)| ended - SPEECH_GOES_ON)
+    }
+
+    /// The stretches as a film stages them: words a while ago, and words now.
+    #[cfg(feature = "drive")]
+    pub fn staged() -> Self {
+        let now = Instant::now();
+        let ago = |millis| {
+            now.checked_sub(Duration::from_millis(millis))
+                .unwrap_or(now)
+        };
+        Self {
+            stretches: [
+                None,
+                Some((ago(2700), ago(1500))),
+                Some((ago(1000), now + Duration::from_secs(600))),
+            ],
+        }
+    }
+}
+
+/// Bars drawn by the graphics card in `ink`, each `wide` points with `gap` between, in a row
+/// `tall` points high: `count` of them, or as many of the last as there is room for.
+struct Bars {
+    count: usize,
+    wide: f32,
+    gap: f32,
+    tall: f32,
+    ink: Hsla,
+}
+
+impl Bars {
+    fn paint(self, voice: impl Fn(f32) -> [f32; 8] + 'static, moves: bool) -> impl IntoElement {
+        let Bars {
+            count,
+            wide,
+            gap,
+            tall,
+            ink,
+        } = self;
+        let ink = ink.to_rgb();
+        canvas(
+            |_, _, _| {},
+            move |bounds, (), window, cx| {
+                let room = ((bounds.size.width / px(1.) + gap) / (wide + gap) + 0.01).floor();
+                let mut params = [0.; gpui::RAW_SHADER_PARAMS];
+                params[..8].copy_from_slice(&[
+                    room.min(count as f32),
+                    wide,
+                    gap,
+                    window.scale_factor(),
+                    ink.r,
+                    ink.g,
+                    ink.b,
+                    ink.a,
+                ]);
+                params[8..].copy_from_slice(&voice(window.shader_time()));
+                let _ = window.paint_raw_shader(bounds, &BARS, params, None);
+                if moves {
+                    keep_moving(Moves::Bars, window, cx);
+                }
+            },
+        )
+        .w(px(count as f32 * (wide + gap) - gap))
+        .h(px(tall))
+    }
+}
+
+/// The five bars beside a minimized call's name, swinging while the call is `lively`.
+pub fn call_bars(ink: Hsla, lively: bool, cx: &App) -> impl IntoElement {
+    let moves = lively && !cx.reduce_motion();
+    Bars {
+        count: 5,
+        wide: 2.5,
+        gap: 2.,
+        tall: 16.,
+        ink,
+    }
+    .paint(
+        move |_| [0., f32::from(moves), 0., 0., 0., 0., 0., 0.],
+        moves,
+    )
+}
+
+/// The strip under dictated words: `count` bars for the last few seconds, tall where `speech`
+/// has words being heard.
+pub fn speech_strip(speech: &Speech, count: usize, ink: Hsla, cx: &App) -> impl IntoElement {
+    let stretches = speech.stretches;
+    let still = cx.reduce_motion();
+    let moves = !still && stretches.iter().any(Option::is_some);
+    Bars {
+        count,
+        wide: 2.5,
+        gap: 2.,
+        tall: 24.,
+        ink,
+    }
+    .paint(
+        move |shader_now| {
+            let now = Instant::now();
+            let on_clock = |at: Instant| match at.checked_duration_since(now) {
+                Some(ahead) => shader_now + ahead.as_secs_f32(),
+                None => shader_now - now.duration_since(at).as_secs_f32(),
+            };
+            let mut voice = [0.; 8];
+            voice[0] = BAR_SECONDS;
+            for (slot, stretch) in voice[2..].chunks_mut(2).zip(stretches) {
+                if let (Some((began, ended)), [from, to]) = (stretch, slot) {
+                    (*from, *to) = (on_clock(began), on_clock(ended));
                 }
             }
+            voice
         },
+        moves,
     )
-    .size(px(diameter))
-    .into_any_element()
 }

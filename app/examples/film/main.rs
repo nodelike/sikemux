@@ -89,6 +89,12 @@
 //!                               as NAME and the milliseconds it took, failing if its placeholder,
 //!                               trust mode or model changes
 //!   toast "TEXT"                shows a toast saying TEXT, as a finished download does
+//!   voice dictate "WORDS" / voice cleaning / voice off
+//!                               dictation into the chat in front as the mic hears WORDS, then as
+//!                               they are cleaned up, then done
+//!   voice call STATE ["STATUS"] a live call with the chat in front that is listening, thinking
+//!                               (doing STATUS), speaking, barge or muted; minimized, open or end;
+//!                               or `says WHO "NOW" ["BEFORE"]` for its captions
 //!   calls FILE                  puts the calls FILE lists, as the core's view writes them, to
 //!                               the person: each asked by the agent of its asker's name, in the
 //!                               project of its project's name, raised its raisedAt ms ago

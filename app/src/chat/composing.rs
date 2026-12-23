@@ -776,10 +776,7 @@ pub(super) fn composer(
         .when(cfg!(target_os = "macos"), |composer| {
             composer.snapshot(snapshot(&agent.id, &this))
         })
-        .dictation(
-            composing.mic.clone(),
-            bench.voice.read(cx).heard_for(&agent.id),
-        )
+        .dictation(composing.mic.clone())
         .inline_dictation(inline_dictation)
         .live_call(call_active, on_live_call)
         .suggestion(composing.suggested.clone());
@@ -1475,8 +1472,7 @@ impl Workbench {
                 self.voice.clone(),
                 crate::chat::dictate(owner, cx.weak_entity()),
             );
-            let owner = owner.to_owned();
-            cx.new(|cx| crate::voice::MicButton::new(voice, owner, toggle, cx))
+            cx.new(|cx| crate::voice::MicButton::new(voice, toggle, cx))
         };
         let bench = cx.weak_entity();
         let agent = self.agent_by_id(owner);

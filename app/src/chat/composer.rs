@@ -149,9 +149,9 @@ pub struct Composer {
     notice: Option<Notice>,
     /// What takes a SnapShot of another app's window into the draft.
     snapshot: Option<Act>,
-    /// The mic, what it has heard so far, inline dictation panel, and live call button.
+    /// The mic, what the box shows in place of its draft and bar while words are spoken into
+    /// it, and whether a live call is on with what its button does.
     dictation: Option<AnyView>,
-    heard: Option<SharedString>,
     inline_dictation: Option<crate::voice::dictation::InlineDictation>,
     live_call: Option<(bool, Act)>,
     /// A control of the composer's owner at the end of the bar, before the mic and send, told
@@ -213,7 +213,6 @@ impl Composer {
             notice: None,
             snapshot: None,
             dictation: None,
-            heard: None,
             inline_dictation: None,
             live_call: None,
             aside: None,
@@ -344,8 +343,8 @@ impl Composer {
         self
     }
 
-    pub fn dictation(mut self, mic: impl Into<AnyView>, heard: Option<SharedString>) -> Self {
-        (self.dictation, self.heard) = (Some(mic.into()), heard);
+    pub fn dictation(mut self, mic: impl Into<AnyView>) -> Self {
+        self.dictation = Some(mic.into());
         self
     }
 
@@ -444,10 +443,32 @@ impl RenderOnce for Composer {
             cx,
         );
         let focused = self.draft.focus_handle(cx).contains_focused(window, cx);
+        let dictation = self.inline_dictation.map(|dictation| {
+            let draft = self.draft.read(cx);
+            let (value, caret) = (draft.value(), draft.selected_range().start);
+            let (before, after) = value.split_at_checked(caret).unwrap_or((&value, ""));
+            let key =
+                ElementId::NamedInteger("composer-heard".into(), self.draft.entity_id().as_u64());
+            (
+                dictation.promise(cx),
+                dictation.words(
+                    (before, after),
+                    text_size,
+                    if self.slim { 1. } else { 2. },
+                    cx,
+                ),
+                dictation.controls(key, cx),
+            )
+        });
+        let dictating = dictation.is_some();
         let edge = crate::motion::fade(
             &ElementId::NamedInteger("composer-edge".into(), self.draft.entity_id().as_u64()),
             "border",
-            if focused { t.border_selected } else { t.border },
+            match (focused, dictating) {
+                (true, _) => t.border_selected,
+                (false, true) => t.border_strong,
+                (false, false) => t.border,
+            },
             FOCUS_EDGE,
             window,
             cx,
@@ -615,7 +636,13 @@ impl RenderOnce for Composer {
             });
         let full_width = self.full_width;
         let has_strip = self.strip.is_some();
-        let context = self.strip.map(|strip| context_line(strip, full_width, cx));
+        // While words are spoken in, the line under the box says dictation works elsewhere too.
+        let context = match dictating {
+            true => Some(crate::voice::dictation::anywhere(full_width, cx).into_any_element()),
+            false => {
+                (self.strip).map(|strip| context_line(strip, full_width, cx).into_any_element())
+            }
+        };
         div()
             .w_full()
             .px(SPACE_4)
@@ -640,10 +667,10 @@ impl RenderOnce for Composer {
                     .map(|notice| notice_line_row(notice, full_width, cx)),
             )
             .child({
-                let inline_panel = self
-                    .inline_dictation
-                    .map(|info| crate::voice::dictation::panel(info, cx));
-                let dictating_inline = inline_panel.is_some();
+                let (promise, words, controls) = match dictation {
+                    Some((promise, words, controls)) => (promise, Some(words), Some(controls)),
+                    None => (None, None, None),
+                };
                 let card = div()
                     .relative()
                     .w_full()
@@ -651,7 +678,7 @@ impl RenderOnce for Composer {
                     .rounded(theme::radius_3());
                 #[cfg(test)]
                 let card = card.debug_selector(|| "composer-card".into());
-                card.child(
+                card.children(promise).child(
                     div()
                         .relative()
                         .w_full()
@@ -659,12 +686,7 @@ impl RenderOnce for Composer {
                         .flex()
                         .flex_col()
                         .border(crate::theme::border())
-                        .border_color(if dictating_inline {
-                            Hsla {
-                                a: 0.48,
-                                ..t.accent
-                            }
-                        } else if yolo_on {
+                        .border_color(if yolo_on {
                             Hsla {
                                 a: YOLO_EDGE,
                                 ..t.accent
@@ -677,7 +699,6 @@ impl RenderOnce for Composer {
                         .when(!self.slim, |box_| box_.backdrop_blur(px(COMPOSER_BLUR)))
                         .children(self.header)
                         .children(tiles)
-                        .children(inline_panel)
                         .child(
                             div()
                                 .relative()
@@ -686,34 +707,35 @@ impl RenderOnce for Composer {
                                     * self.text_scale
                                     * 1.75
                                     * if self.slim { 1. } else { 2.5 }))
-                                .children(suggestion)
+                                .children(suggestion.filter(|_| !dictating))
+                                .children(words)
+                                // The draft keeps the keyboard under the words heard, unseen.
                                 .child(
-                                    Textarea::new(&self.draft)
-                                        .appearance(false)
-                                        .text_size(px(14.5 * self.text_scale))
-                                        .line_height(gpui_kit::relative(1.75))
-                                        .text_color(t.text_primary)
-                                        .when_some(on_paste, |draft, on_paste| {
-                                            draft.on_paste(move |item, window, cx| {
-                                                on_paste(item, window, cx)
-                                            })
-                                        })
-                                        .when_some(chip, |draft, chip| {
-                                            draft.token(move |token, window, cx| {
-                                                chip(token, window, cx)
-                                            })
-                                        }),
+                                    div()
+                                        .when(dictating, |draft| draft.h_0().overflow_hidden())
+                                        .child(
+                                            Textarea::new(&self.draft)
+                                                .appearance(false)
+                                                .text_size(px(14.5 * self.text_scale))
+                                                .line_height(gpui_kit::relative(1.75))
+                                                .text_color(t.text_primary)
+                                                .when_some(on_paste, |draft, on_paste| {
+                                                    draft.on_paste(move |item, window, cx| {
+                                                        on_paste(item, window, cx)
+                                                    })
+                                                })
+                                                .when_some(chip, |draft, chip| {
+                                                    draft.token(move |token, window, cx| {
+                                                        chip(token, window, cx)
+                                                    })
+                                                }),
+                                        ),
                                 ),
                         )
-                        .children(self.heard.filter(|_| !dictating_inline).map(|heard| {
-                            div()
-                                .px(SPACE_2H)
-                                .pb(SPACE_1)
-                                .text_size(px(14.5 * self.text_scale))
-                                .text_color(t.text_disabled)
-                                .child(heard)
-                        }))
-                        .child(bar)
+                        .child(match controls {
+                            Some(controls) => controls.into_any_element(),
+                            None => bar.into_any_element(),
+                        })
                         .children(self.menu)
                         .children(self.tray.map(|tray| ui::dock_shell(cx).child(tray))),
                 )

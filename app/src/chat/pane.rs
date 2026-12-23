@@ -245,6 +245,7 @@ pub fn pane(
                 &cx.weak_entity(),
             )
         })
+        .child(bench.minimized_call_bar.clone())
         .child(rows)
         .children(file_menu)
         .children(status::plan(agent, chat, cx))
@@ -252,7 +253,6 @@ pub fn pane(
         .children(permissions)
         .children(notice)
         .children(dock)
-        .child(bench.minimized_call_bar.clone())
         .children(
             chat.composer
                 .as_ref()

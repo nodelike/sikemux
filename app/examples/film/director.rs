@@ -1135,6 +1135,23 @@ impl Director {
                     })
                     .map_err(|error| anyhow!("{error}"))?;
             }
+            // The film is built with `drive`; without it the step is unknown.
+            #[cfg(feature = "drive")]
+            "voice" => {
+                let words: Vec<String> = (0..)
+                    .map_while(|at| step.text(at).ok().map(str::to_owned))
+                    .collect();
+                let bench = self.bench.clone().ok_or_else(|| anyhow!("no workbench"))?;
+                self.cx
+                    .update_window(self.window, |_, _, cx| {
+                        bench.update(cx, |bench, cx| {
+                            sikemux_gpui::drive::stage_voice(bench, &words, cx)
+                        })
+                    })
+                    .map_err(|error| anyhow!("{error}"))?
+                    .map_err(|error| anyhow!("line {}: {error}", step.line))?;
+                self.wait(0.3)?;
+            }
             "snap" => {
                 self.snap = Some(self.stills.join(format!("{}.png", step.text(0)?)));
                 self.frame()?;
