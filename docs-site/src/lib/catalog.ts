@@ -640,6 +640,11 @@ export function navInfoForUrl(url: string) {
   return FLAT_NAV_ITEMS.find((item) => normalizeUrl(item.url) === norm);
 }
 
+export function sectionIdForUrl(url: string): string {
+  const number = navInfoForUrl(url)?.sectionNumber;
+  return (NAV_SECTIONS.find((section) => section.number === number) ?? NAV_SECTIONS[0]).id;
+}
+
 export function neighborsForUrl(url: string): { prev?: NavItem; next?: NavItem } {
   const norm = normalizeUrl(url);
   const idx = FLAT_NAV_ITEMS.findIndex((item) => normalizeUrl(item.url) === norm);

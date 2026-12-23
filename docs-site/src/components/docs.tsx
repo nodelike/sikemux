@@ -17,11 +17,13 @@ import {
   X,
 } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
+import { flushSync } from "react-dom";
 import {
   NAV_SECTIONS,
   navInfoForUrl,
   neighborsForUrl,
   normalizeUrl,
+  sectionIdForUrl,
   sectionPageCount,
 } from "@/lib/catalog";
 import { BrandMark, PageGlyph, agentBrandOf } from "./brand-mark";
@@ -68,9 +70,9 @@ export function Docs(props: DocsProps) {
 
 function LedgerShell(props: DocsProps) {
   const { setOpenSearch } = useSearchContext();
-  const [closed, setClosed] = useState<Record<string, boolean>>({});
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const currentUrl = normalizeUrl(props.pathname);
+  const [openSection, setOpenSection] = useState<string | null>(() => sectionIdForUrl(currentUrl));
   const navInfo = navInfoForUrl(currentUrl);
   const neighbors = neighborsForUrl(currentUrl);
   const agentBrand = agentBrandOf(currentUrl);
@@ -79,6 +81,7 @@ function LedgerShell(props: DocsProps) {
 
   useEffect(() => {
     setMobileNavOpen(false);
+    setOpenSection(sectionIdForUrl(currentUrl));
   }, [currentUrl]);
 
   useEffect(() => {
@@ -116,7 +119,7 @@ function LedgerShell(props: DocsProps) {
   }, [mobileNavOpen]);
 
   const toggleSection = (id: string) => {
-    setClosed((prev) => ({ ...prev, [id]: !prev[id] }));
+    setOpenSection((prev) => (prev === id ? null : id));
   };
 
   return (
@@ -184,7 +187,7 @@ function LedgerShell(props: DocsProps) {
                 <X size={16} aria-hidden={true} />
               </button>
             </div>
-            <SidebarContent currentUrl={currentUrl} closed={closed} onToggle={toggleSection} />
+            <SidebarContent currentUrl={currentUrl} openSection={openSection} onToggle={toggleSection} />
           </nav>
         </div>
       )}
@@ -192,7 +195,7 @@ function LedgerShell(props: DocsProps) {
       <div className={`a-frame${isHome || isMissing ? " is-home" : ""}`}>
         <aside className="a-side" aria-label="Documentation sections">
           <div className="a-side-in">
-            <SidebarContent currentUrl={currentUrl} closed={closed} onToggle={toggleSection} />
+            <SidebarContent currentUrl={currentUrl} openSection={openSection} onToggle={toggleSection} />
           </div>
         </aside>
 
@@ -321,24 +324,31 @@ function LedgerShell(props: DocsProps) {
 
 function SidebarContent({
   currentUrl,
-  closed,
+  openSection,
   onToggle,
 }: {
   currentUrl: string;
-  closed: Record<string, boolean>;
+  openSection: string | null;
   onToggle: (id: string) => void;
 }) {
   return (
     <>
       {NAV_SECTIONS.map((section) => {
-        const isClosed = Boolean(closed[section.id]);
+        const isClosed = openSection !== section.id;
         return (
           <section key={section.id} className={`a-sec-nav${isClosed ? " is-closed" : ""}`}>
             <button
               type="button"
               className="a-sec-h"
               aria-expanded={!isClosed}
-              onClick={() => onToggle(section.id)}
+              onClick={(event) => {
+                const header = event.currentTarget;
+                const scroller = header.closest(".a-side-in, .a-drawer");
+                const top = header.getBoundingClientRect().top;
+                flushSync(() => onToggle(section.id));
+                // Folding a long section above can pull this header out of view.
+                scroller?.scrollBy({ top: header.getBoundingClientRect().top - top, behavior: "instant" });
+              }}
             >
               <i>{section.number}</i>
               <span>{section.title}</span>
