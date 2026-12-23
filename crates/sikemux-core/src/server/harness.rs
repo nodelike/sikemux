@@ -1470,7 +1470,17 @@ pub(super) fn handing(
     if reached.is_empty() {
         return answer;
     }
-    let named: Vec<u64> = (request.params.get("task").and_then(Value::as_u64))
+    let named: Vec<u64> = request
+        .params
+        .get("task")
+        .and_then(|value| {
+            value.as_u64().or_else(|| {
+                value
+                    .as_str()
+                    .map(|text| text.trim().trim_start_matches('#'))
+                    .and_then(|text| text.parse::<u64>().ok())
+            })
+        })
         .into_iter()
         .collect();
     let title = request.params.get("title").and_then(Value::as_str);

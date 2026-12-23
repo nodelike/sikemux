@@ -45,6 +45,15 @@ pub struct Asked {
     pub landed_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub in_build_at: Option<u64>,
+    /// When the ask completed via an explicit outcome (no git commit required; Rule #134).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at: Option<u64>,
+    /// Actor that completed the ask by outcome.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_by: Option<String>,
+    /// Outcome summary recorded when closing without a commit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
     /// What opened on the desk of `to` while it answered this or the person had it open.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pages: Vec<DeskPage>,
@@ -70,14 +79,20 @@ pub struct Stood {
 
 impl Asked {
     fn waits_on_its_turn(&self) -> bool {
-        self.in_turn && self.owners.is_empty()
+        self.in_turn && self.owners.is_empty() && !self.is_completed()
     }
 
-    fn status(&self) -> CardStatus {
-        match (&self.commit, self.owners.is_empty() && !self.in_turn) {
-            (Some(_), _) => CardStatus::Done,
-            (None, true) => CardStatus::Open,
-            (None, false) => CardStatus::Progress,
+    pub fn is_completed(&self) -> bool {
+        self.commit.is_some() || self.completed_at.is_some()
+    }
+
+    pub fn status(&self) -> CardStatus {
+        if self.is_completed() {
+            CardStatus::Done
+        } else if self.owners.is_empty() && !self.in_turn {
+            CardStatus::Open
+        } else {
+            CardStatus::Progress
         }
     }
 }
@@ -139,11 +154,19 @@ impl Card {
         let asked = self.asked.as_mut()?;
         let changed = change(asked);
         let status = asked.status();
+        if status == CardStatus::Done {
+            self.active_asks.clear();
+            self.status_before_ask = None;
+        }
         if status != self.status {
             self.status = status;
             self.updated_at = at;
         }
         Some(changed)
+    }
+
+    pub fn set_result(&mut self, result: Option<String>) {
+        self.result = result;
     }
 }
 
@@ -197,6 +220,8 @@ impl Board {
             status_before_ask: None,
             lifecycle: sikemux_view::work::WorkLifecycle::Finite,
             standing: None,
+            subject_keys: Vec::new(),
+            quiet_noop: false,
         });
         self.places.take();
         id

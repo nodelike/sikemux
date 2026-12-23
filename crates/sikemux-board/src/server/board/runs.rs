@@ -791,6 +791,12 @@ pub fn on_agent_turn_ended(core: &Core, agent_id: &str, failed: Option<&str>) {
         return;
     };
     let waits = waits_on_person(core, card);
+    let is_quiet_noop = failed.is_none()
+        && !waits
+        && card
+            .result
+            .as_deref()
+            .is_some_and(super::arrival::is_noop_outcome);
     let outcome = if failed.is_some() {
         RunOutcome::Failed
     } else if waits {
@@ -826,6 +832,9 @@ pub fn on_agent_turn_ended(core: &Core, agent_id: &str, failed: Option<&str>) {
         now,
         card.standing.as_ref(),
     ));
+    if card.is_standing() {
+        card.result = None;
+    }
     if card.is_standing()
         && card.status != CardStatus::Paused
         && card.status != CardStatus::Done
@@ -836,7 +845,9 @@ pub fn on_agent_turn_ended(core: &Core, agent_id: &str, failed: Option<&str>) {
     {
         card.status = CardStatus::Watching;
     }
-    card.updated_at = now;
+    if !is_quiet_noop {
+        card.updated_at = now;
+    }
     boards.save(&mut state, &active.project);
 }
 

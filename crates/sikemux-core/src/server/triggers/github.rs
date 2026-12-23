@@ -105,15 +105,47 @@ pub(super) fn named(headers: &[(String, String)], body: &[u8]) -> (Option<String
 
 fn subject(body: &Value) -> Option<Subject> {
     let number = |path: &str| body.pointer(path).and_then(Value::as_u64);
+    let text = |path: &str| {
+        body.pointer(path)
+            .and_then(Value::as_str)
+            .map(crate::text::one_line)
+            .filter(|line| !line.is_empty())
+    };
     let repository = body.pointer("/repository/full_name")?.as_str()?;
-    let number = (number("/pull_request/number"))
-        .or_else(|| number("/issue/number"))
-        .or_else(|| number("/number"))?;
+    let pr_number = number("/pull_request/number");
+    let issue_number = number("/issue/number");
+    let number = pr_number.or(issue_number).or_else(|| number("/number"))?;
+    let is_pr = pr_number.is_some()
+        || body.pointer("/pull_request").is_some()
+        || body.pointer("/issue/pull_request").is_some();
+    let is_issue = !is_pr && (issue_number.is_some() || body.pointer("/issue").is_some());
+    let key = if is_pr {
+        format!("github:pr:{repository}#{number}")
+    } else if is_issue {
+        format!("github:issue:{repository}#{number}")
+    } else {
+        format!("github:item:{repository}#{number}")
+    };
+    let title = if is_pr {
+        match text("/pull_request/title").or_else(|| text("/issue/title")) {
+            Some(pr_title) => Some(format!("PR #{number}: {pr_title}")),
+            None => Some(format!("PR #{number} ({repository})")),
+        }
+    } else if is_issue {
+        match text("/issue/title") {
+            Some(issue_title) => Some(format!("Issue #{number}: {issue_title}")),
+            None => Some(format!("Issue #{number} ({repository})")),
+        }
+    } else {
+        None
+    };
     Some(Subject {
         about: format!("{repository}#{number}"),
         head: (body.pointer("/pull_request/head/sha"))
             .and_then(Value::as_str)
             .map(str::to_owned),
+        keys: vec![key],
+        title,
     })
 }
 

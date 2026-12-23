@@ -13,7 +13,7 @@ pub fn task_rows(core: &Core, folder: &str) -> Vec<TaskRow> {
         return Vec::new();
     };
     (board.cards.iter())
-        .filter(|card| card.listed())
+        .filter(|card| card.listed() && !card.is_quiet_noop())
         .map(|card| row(core, board, card))
         .collect()
 }

@@ -4,6 +4,14 @@ use super::*;
 pub(super) fn new_card(core: &Core, id: u64, adding: Adding, maker: Option<String>) -> Card {
     let now = epoch_ms();
     let is_standing = adding.lifecycle.is_standing();
+    let mut subject_keys = Vec::new();
+    for raw in &adding.subject_keys {
+        if let Some(norm) = arrival::normalize_subject_key(raw) {
+            if subject_keys.len() < arrival::MAX_SUBJECT_KEYS && !subject_keys.contains(&norm) {
+                subject_keys.push(norm);
+            }
+        }
+    }
     Card {
         id,
         title: adding.title,
@@ -50,6 +58,8 @@ pub(super) fn new_card(core: &Core, id: u64, adding: Adding, maker: Option<Strin
         status_before_ask: None,
         lifecycle: adding.lifecycle,
         standing: is_standing.then(sikemux_view::work::StandingSummary::default),
+        subject_keys,
+        quiet_noop: false,
     }
 }
 
@@ -63,14 +73,22 @@ pub fn add_card(
     let boards = core.boards();
     let mut state = boards.state.locked();
     archive::make_room(boards, &mut state, project);
+    let now = epoch_ms();
     let board = state.made(project);
-    if board.cards.len() >= MAX_CARDS {
-        return Err(format!(
-            "This project's board already holds {MAX_CARDS} cards, the most it may, and none of its finished ones can leave it yet; finish or remove some before adding more"
-        ));
+    let matched = if !adding.lifecycle.is_standing() && !adding.subject_keys.is_empty() {
+        board.find_by_subject_id_at(&adding.subject_keys, now)
+    } else {
+        None
     }
-    if let Some(id) = arrival::Key::of(&adding).and_then(|key| arrival::holder(board, &key)) {
-        let notice = arrival::arrived_again(board.card_mut(id)?, &adding);
+    .or_else(|| arrival::Key::of(&adding).and_then(|key| arrival::holder(board, &key)));
+    if let Some(id) = matched {
+        let card = board.card_mut(id)?;
+        if card.status == CardStatus::Done {
+            card.status = CardStatus::Open;
+            card.checked = None;
+            card.quiet_noop = false;
+        }
+        let notice = arrival::arrived_again(card, &adding);
         let mut view = agent_view(core, board, board.card(id)?, true);
         boards.save(&mut state, project);
         send_notices(core, notice.into_iter().collect());
@@ -81,6 +99,11 @@ pub fn add_card(
             );
         }
         return Ok((id, view));
+    }
+    if board.cards.len() >= MAX_CARDS {
+        return Err(format!(
+            "This project's board already holds {MAX_CARDS} cards, the most it may, and none of its finished ones can leave it yet; finish or remove some before adding more"
+        ));
     }
     let goal = adding.parent.is_none();
     board.check_parent(None, adding.parent)?;
@@ -130,6 +153,12 @@ pub struct Subject {
     /// The commit it brought, which is no news to the card's agent when that agent made it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head: Option<String>,
+    /// Canonical domain-agnostic subject keys (`github:pr:...`, `sentry:issue:...`, `mail:thread:...`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keys: Vec<String>,
+    /// Human-readable subject title derived from structured event metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
 }
 
 /// Where a trigger's firing went on the board.
@@ -149,9 +178,9 @@ pub enum TriggerCard {
     },
 }
 
-/// Adds a card for trigger `trigger` of `host` that came due, as the person's own; to the card it
-/// added before instead, while that is still open, or, for a firing about a subject, to the card
-/// of that subject however long ago it finished.
+/// Single serialized SignalWithStart choke point for trigger arrivals: correlates against
+/// existing Finite Work by `subject_keys` (or trigger key) and atomically updates or creates +
+/// reserves `taking_up` under one lock so concurrent webhook storms never race into duplicates.
 pub fn add_for_trigger(
     core: &Arc<Core>,
     project: &str,
@@ -170,88 +199,201 @@ pub fn add_for_trigger(
     if own_writes::sent_home(core, project, write) {
         return Ok(TriggerCard::Kept);
     }
+    let effective_title = subject
+        .as_ref()
+        .and_then(|sub| sub.title.as_deref())
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .unwrap_or(title);
+    let mut subject_keys = Vec::new();
+    if let Some(sub) = &subject {
+        for raw in &sub.keys {
+            if let Some(norm) = arrival::normalize_subject_key(raw) {
+                if !subject_keys.contains(&norm) {
+                    subject_keys.push(norm);
+                }
+            }
+        }
+    }
     let adding = Adding {
-        title: title.to_owned(),
+        title: effective_title.to_owned(),
         details: details.to_owned(),
         trigger: Some(trigger),
         fired_on: Some(host.to_owned()),
-        about: subject.as_ref().map(|subject| subject.about.clone()),
+        about: subject
+            .as_ref()
+            .map(|sub| sub.about.trim().to_owned())
+            .filter(|about| !about.is_empty()),
+        subject_keys,
         ..Adding::default()
     };
-    if let Some(went) =
-        (subject.as_ref()).and_then(|subject| to_owner(core, project, &adding, subject))
-    {
-        return Ok(went);
-    }
-    let (id, _) = add_card(core, project, &By::Auto("Trigger"), adding, None)?;
-    let mut state = core.boards().state.locked();
-    let board = state.of(project).ok_or("The board is gone")?;
-    let card = board.card(id)?;
-    let free = card.status != CardStatus::Done
-        && holder(core, card).is_none()
-        && board.waits_on(card).is_empty()
-        && !state
-            .work_of(project, id)
-            .is_some_and(|work| work.taking_up);
-    if !free {
-        return Ok(TriggerCard::Kept);
-    }
-    let task = sikemux_fold::trigger::titled(&card.title, &card.details);
-    state.change_work(project, id, |work| work.taking_up = true);
-    Ok(TriggerCard::TakeUp { card: id, task })
-}
 
-/// Keeps a firing about `subject` on the newest card of it an agent ever held, reopened when it
-/// finished, and answers what that agent should hear. Its own push it is not told of, nor
-/// anything on a card the person dropped.
-pub(super) fn to_owner(
-    core: &Arc<Core>,
-    project: &str,
-    adding: &Adding,
-    subject: &Subject,
-) -> Option<TriggerCard> {
     let boards = core.boards();
     let mut state = boards.state.locked();
-    let board = state.of_mut(project)?;
-    let key = arrival::Key::of(adding)?;
-    let id = board.cards.iter().rev().find(|card| key.held_by(card))?.id;
-    let card = board.card_mut(id).ok()?;
-    arrival::keep(card, adding);
-    let agent = card.owner_id()?.to_owned();
-    let own_push = (subject.head.as_ref())
-        .is_some_and(|head| card.commits.iter().any(|commit| commit.sha == *head));
-    if own_push || card.dropped.is_some() {
+    archive::make_room(boards, &mut state, project);
+    let now = epoch_ms();
+    let board = state.made(project);
+    let keys = arrival::keys_from_adding(&adding);
+
+    let matched = if !keys.is_empty() {
+        board.find_by_subject_id_at(&keys, now)
+    } else {
+        None
+    }
+    .or_else(|| {
+        if subject.is_some() {
+            let key = arrival::Key::of(&adding)?;
+            board
+                .cards
+                .iter()
+                .rev()
+                .find(|card| !card.is_standing() && key.held_by(card))
+                .map(|card| card.id)
+        } else {
+            arrival::Key::of(&adding).and_then(|key| arrival::holder(board, &key))
+        }
+    });
+
+    if let Some(id) = matched {
+        if let Some(sub) = &subject {
+            let card = board.card_mut(id)?;
+            arrival::keep(card, &adding);
+            let own_push = (sub.head.as_ref())
+                .is_some_and(|head| card.commits.iter().any(|commit| commit.sha == *head));
+            if own_push || card.dropped.is_some() {
+                boards.save(&mut state, project);
+                return Ok(TriggerCard::Kept);
+            }
+            if let Some(agent) = card.owner_id().map(str::to_owned) {
+                let reopened = card.status == CardStatus::Done;
+                card.status = CardStatus::Progress;
+                card.checked = None;
+                card.quiet_noop = false;
+                let about_label = if !sub.about.trim().is_empty() {
+                    sub.about.as_str()
+                } else {
+                    keys.first().map(String::as_str).unwrap_or("this subject")
+                };
+                let text = format!(
+                    "{}\n\nThis came again about {}, which {} holds{}.\n\n{}",
+                    adding.title,
+                    about_label,
+                    card.label(),
+                    if reopened { " and is open again" } else { "" },
+                    adding.details
+                );
+                let task = sikemux_fold::trigger::titled(&card.title, &adding.details);
+                let starting = state
+                    .work_of(project, id)
+                    .is_some_and(|work| work.taking_up);
+                if !starting && !core.agent_now(&agent).open() {
+                    state.change_work(project, id, |work| work.taking_up = true);
+                }
+                boards.save(&mut state, project);
+                return Ok(match starting {
+                    true => TriggerCard::Kept,
+                    false => TriggerCard::Owner {
+                        card: id,
+                        agent,
+                        text,
+                        task,
+                    },
+                });
+            }
+            if let Some(asked) = card.asked.as_ref() {
+                let notify_to = asked
+                    .owners
+                    .last()
+                    .map(|holder| holder.agent.clone())
+                    .or_else(|| asked.in_turn.then(|| asked.to.clone()));
+                let card_label = card.label();
+                if card.status == CardStatus::Done {
+                    card.quiet_noop = false;
+                }
+                boards.save(&mut state, project);
+                drop(state);
+                if let Some(to) = notify_to {
+                    send_notices(
+                        core,
+                        vec![Notice {
+                            to,
+                            text: format!(
+                                "A follow-up event (\"{}\") arrived on the same subject, and it went to {card_label}, which already holds it, rather than a new task. task_list with task {id} shows what arrived, under arrivals.",
+                                adding.title
+                            ),
+                        }],
+                    );
+                }
+                return Ok(TriggerCard::Kept);
+            }
+            if card.status == CardStatus::Done {
+                card.status = CardStatus::Open;
+                card.checked = None;
+                card.quiet_noop = false;
+            }
+            let (can_take, task) = {
+                let card = board.card(id)?;
+                let can_take = card.status != CardStatus::Done
+                    && holder(core, card).is_none()
+                    && board.waits_on(card).is_empty();
+                let task =
+                    can_take.then(|| sikemux_fold::trigger::titled(&card.title, &card.details));
+                (can_take, task)
+            };
+            let taking_up = state
+                .work_of(project, id)
+                .is_some_and(|work| work.taking_up);
+            if !can_take || taking_up {
+                boards.save(&mut state, project);
+                return Ok(TriggerCard::Kept);
+            }
+            let task = task.unwrap_or_default();
+            state.change_work(project, id, |work| work.taking_up = true);
+            boards.save(&mut state, project);
+            return Ok(TriggerCard::TakeUp { card: id, task });
+        }
+
+        let notice = arrival::arrived_again(board.card_mut(id)?, &adding);
+        let (can_take, task) = {
+            let card = board.card(id)?;
+            let can_take = card.status != CardStatus::Done
+                && holder(core, card).is_none()
+                && board.waits_on(card).is_empty();
+            let task = can_take.then(|| sikemux_fold::trigger::titled(&card.title, &card.details));
+            (can_take, task)
+        };
+        let taking_up = state
+            .work_of(project, id)
+            .is_some_and(|work| work.taking_up);
+        let result = if can_take && !taking_up {
+            state.change_work(project, id, |work| work.taking_up = true);
+            TriggerCard::TakeUp {
+                card: id,
+                task: task.unwrap_or_default(),
+            }
+        } else {
+            TriggerCard::Kept
+        };
         boards.save(&mut state, project);
-        return Some(TriggerCard::Kept);
+        drop(state);
+        send_notices(core, notice.into_iter().collect());
+        return Ok(result);
     }
-    let reopened = card.status == CardStatus::Done;
-    card.status = CardStatus::Progress;
-    card.checked = None;
-    let text = format!(
-        "{}\n\nThis came again about {}, which {} holds{}.\n\n{}",
-        adding.title,
-        subject.about,
-        card.label(),
-        if reopened { " and is open again" } else { "" },
-        adding.details
-    );
-    let task = sikemux_fold::trigger::titled(&card.title, &adding.details);
-    let starting = state
-        .work_of(project, id)
-        .is_some_and(|work| work.taking_up);
-    if !starting && !core.agent_now(&agent).open() {
-        state.change_work(project, id, |work| work.taking_up = true);
+
+    if board.cards.len() >= MAX_CARDS {
+        return Err(format!(
+            "This project's board already holds {MAX_CARDS} cards, the most it may, and none of its finished ones can leave it yet; finish or remove some before adding more"
+        ));
     }
+    let id = board.next.max(1);
+    board.next = id + 1;
+    let card = new_card(core, id, adding, None);
+    let task = sikemux_fold::trigger::titled(&card.title, &card.details);
+    board.cards.push(card);
+    remember_team(core, board, id);
+    state.change_work(project, id, |work| work.taking_up = true);
     boards.save(&mut state, project);
-    Some(match starting {
-        true => TriggerCard::Kept,
-        false => TriggerCard::Owner {
-            card: id,
-            agent,
-            text,
-            task,
-        },
-    })
+    Ok(TriggerCard::TakeUp { card: id, task })
 }
 
 /// The agent being started or reopened on trigger card `card` has started, or could not.
@@ -620,6 +762,20 @@ fn change_in_with_side_effects(
             "Nothing changed: those details are card #{id}'s cut short, as a list shows them. Read them whole with task_list task {id} first."
         ));
     }
+    let is_result_only_change = changes.result.is_some()
+        && changes.title.is_none()
+        && changes.details.is_none()
+        && changes.acceptance.is_none()
+        && changes.status.is_none()
+        && changes.drop.is_none()
+        && changes.lifecycle.is_none()
+        && changes.depends_on.is_none()
+        && changes.parent.is_none()
+        && changes.group.is_none()
+        && changes.stage.is_none()
+        && changes.trust_tier.is_none()
+        && changes.external_blocker.is_none()
+        && changes.baton_hop.is_none();
     if let Some(title) = changes.title {
         card.title = title;
     }
@@ -676,14 +832,21 @@ fn change_in_with_side_effects(
     {
         card.checked = None;
     }
+    let mut quiet_noop_close = false;
     match changes.status {
         Some(CardStatus::Open) => {
             card.status = CardStatus::Open;
             card.owner = None;
             card.team = None;
+            card.quiet_noop = false;
+            if let Some(asked) = card.asked.as_mut() {
+                asked.completed_at = None;
+                asked.completed_by = None;
+            }
         }
         Some(CardStatus::Watching) => {
             card.status = CardStatus::Watching;
+            card.quiet_noop = false;
             if let Some(summary) = card.standing.as_mut() {
                 summary.paused_at = None;
                 summary.paused_by = None;
@@ -702,12 +865,34 @@ fn change_in_with_side_effects(
             card.status = CardStatus::Done;
             card.active_asks.clear();
             card.status_before_ask = None;
+            if let Some(asked) = card.asked.as_mut() {
+                asked.completed_at.get_or_insert(now);
+                asked.completed_by = Some(actor_label(core, by));
+                if asked.outcome.is_none() {
+                    asked.outcome = card.result.clone();
+                }
+                asked.owners.clear();
+                asked.in_turn = false;
+                asked.nobody_since = None;
+            }
+            if card.trigger.is_some()
+                && card.asked.is_none()
+                && card.result.as_deref().is_some_and(arrival::is_noop_outcome)
+            {
+                card.quiet_noop = true;
+                quiet_noop_close = true;
+            }
             if let (None, By::Agent(agent)) = (holder(core, card), by) {
                 card.owner = Some(Owner::of(core, agent));
             }
         }
         Some(CardStatus::Progress) => {
             card.status = CardStatus::Progress;
+            card.quiet_noop = false;
+            if let Some(asked) = card.asked.as_mut() {
+                asked.completed_at = None;
+                asked.completed_by = None;
+            }
             if let Some(summary) = card.standing.as_mut() {
                 summary.paused_at = None;
                 summary.paused_by = None;
@@ -737,7 +922,10 @@ fn change_in_with_side_effects(
     if changes.opened {
         card.opened_at = Some(now);
     }
-    if !only_opened {
+    let quiet_noop_result_only = card.is_standing()
+        && is_result_only_change
+        && card.result.as_deref().is_some_and(arrival::is_noop_outcome);
+    if !only_opened && !quiet_noop_close && !quiet_noop_result_only {
         card.updated_at = now;
     }
     remember_team(core, board, id);
@@ -860,7 +1048,6 @@ pub fn record_standing_seat(core: &Core, project: &str, work_id: u64, agent_id: 
     }
     card.owner = Some(Owner::of(core, agent_id));
     card.acted_at = now;
-    card.updated_at = now;
     remember_team(core, board, work_id);
     boards.save(&mut state, project);
 }
@@ -1052,8 +1239,13 @@ pub fn promote_run(
 pub(super) fn has_open_ask(state: &State, agent: &str) -> bool {
     state.boards.values().any(|board| {
         board.cards.iter().filter_map(Card::asked).any(|asked| {
+            if asked.completed_at.is_some() && asked.commit.is_none() {
+                return false;
+            }
             asked.owners.iter().any(|holder| holder.agent == agent)
-                || asked.in_build_at.is_none() && asked.landed_by.as_deref() == Some(agent)
+                || (asked.commit.is_some()
+                    && asked.in_build_at.is_none()
+                    && asked.landed_by.as_deref() == Some(agent))
         })
     })
 }

@@ -116,6 +116,8 @@ pub struct Adding {
     pub baton_history: Vec<sikemux_view::work::BatonHop>,
     /// Whether this card is finite (closes to Done) or standing (continuous).
     pub lifecycle: sikemux_view::work::WorkLifecycle,
+    /// Domain-agnostic correlation keys (e.g. `github:pr:owner/repo#42`, `stripe:invoice:in_123`).
+    pub subject_keys: Vec<String>,
 }
 
 fn optional_lifecycle(
@@ -210,6 +212,18 @@ impl AddingExt for Adding {
             stage: optional_label(params, "stage")?,
             trust_tier: optional_trust_tier(params, "trustTier")?.unwrap_or_default(),
             lifecycle: optional_lifecycle(params, "lifecycle")?.unwrap_or_default(),
+            subject_keys: match params.get("subjectKeys") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(Value::Array(items)) => items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter_map(arrival::normalize_subject_key)
+                    .collect(),
+                Some(Value::String(one)) => {
+                    arrival::normalize_subject_key(one).into_iter().collect()
+                }
+                Some(_) => return Err("subjectKeys must be a string or list of strings".into()),
+            },
             ..Self::default()
         })
     }
@@ -912,6 +926,9 @@ pub(super) fn agent_view(core: &Core, board: &Board, card: &Card, full: bool) ->
     if !card.active_asks.is_empty() {
         fields.insert("activeAsks".into(), json!(card.active_asks));
     }
+    if full && !card.subject_keys.is_empty() {
+        fields.insert("subjectKeys".into(), json!(card.subject_keys));
+    }
     if let Some(dropped) = &card.dropped {
         fields.insert("dropped".into(), dropped.why.clone().into());
         if let Some(instead) = dropped.instead {
@@ -1107,7 +1124,9 @@ pub fn cards_done_since(core: &Core, since: u64) -> Vec<Summary> {
     state.boards.values().for_each(Board::place_cards);
     let cards = (state.boards.values())
         .flat_map(|board| board.cards.iter().map(move |card| (board, card)))
-        .filter(|(_, card)| card.status == CardStatus::Done && card.updated_at >= since)
+        .filter(|(_, card)| {
+            card.status == CardStatus::Done && !card.is_quiet_noop() && card.updated_at >= since
+        })
         .map(|(board, card)| card.summary(core, board))
         .collect();
     state.boards.values().for_each(Board::forget_places);
