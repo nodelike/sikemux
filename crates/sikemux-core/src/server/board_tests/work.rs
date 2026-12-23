@@ -20,6 +20,7 @@ use sikemux_view::work::{
 
 use crate::server::workspace_state::WorkspaceParts;
 use crate::server::{task_list, work, Core, ServerCore};
+use sikemux_process::sync::Locked;
 
 const PROJECT: &str = "/project";
 const DAY_100: u64 = 100 * MS_PER_DAY + 3_600_000;
@@ -1454,4 +1455,514 @@ async fn work_detail_hydrates_single_rtt_living_work_payload_and_errors_on_missi
     )
     .await;
     assert!(missing.is_err());
+}
+
+#[tokio::test]
+async fn standing_webhook_and_recurring_triggers_on_chief_never_block_open_cards() {
+    use crate::server::triggers::{self, AddTriggerParams, TriggerOn, TriggerWakes};
+    use crate::server::workspace::{add_project, new_agent, AddProjectParams, AddProjectParamsExt};
+    use sikemux_board::server::board::asked;
+    use sikemux_board::server::board_state::BoardParts;
+    use sikemux_view::work::WorkLifecycle;
+    use sikemux_wire::protocol::PermissionMode;
+
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let project_dir = dir.path().join("sikemux-repo");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&project_dir).unwrap();
+
+    let core = Core::new(Default::default(), Some(&data)).unwrap();
+    let project = add_project(&core, AddProjectParams::at(project_dir))
+        .await
+        .unwrap();
+    let folder = project.path.to_string_lossy().into_owned();
+
+    let chief_id = "agent-chief";
+    core.workspaces()
+        .put_agent(new_agent(
+            chief_id.to_owned(),
+            "claude".to_owned(),
+            project.id.clone(),
+            project.path.clone(),
+            PermissionMode::default(),
+        ))
+        .unwrap();
+    core.workspaces()
+        .set_chief(&project.id, chief_id, 1)
+        .unwrap();
+    core.names().pin(HashSet::from([chief_id.to_owned()]));
+
+    // Open asked cards touched by @Chief (mirrors real-world multi-card chief queue).
+    let (asked_a, asked_b) = {
+        let mut state = core.boards().state.locked();
+        let board = state.made(&folder);
+        let a = board.ask(
+            "Unblock Temple Shipping Batch".to_owned(),
+            DAY_100 - 9 * MS_PER_DAY,
+            asked::Asked {
+                to: chief_id.to_owned(),
+                name: Some("Unblock Temple Shipping Batch".to_owned()),
+                in_turn: false,
+                owners: vec![asked::Holder {
+                    agent: chief_id.to_owned(),
+                    before: None,
+                }],
+                ..Default::default()
+            },
+        );
+        let b = board.ask(
+            "Audit Sikemux Entities".to_owned(),
+            DAY_100 - 5 * MS_PER_DAY,
+            asked::Asked {
+                to: chief_id.to_owned(),
+                name: Some("Audit Sikemux Entities".to_owned()),
+                in_turn: false,
+                owners: vec![asked::Holder {
+                    agent: chief_id.to_owned(),
+                    before: None,
+                }],
+                ..Default::default()
+            },
+        );
+        (a, b)
+    };
+
+    // Standing Work card bound to a recurring schedule trigger.
+    let (standing_id, _) = add_card(
+        &core,
+        &folder,
+        &By::Person,
+        Adding {
+            title: "Sentry Auto-Fix Watch".to_owned(),
+            lifecycle: WorkLifecycle::Standing,
+            ..Adding::default()
+        },
+        None,
+    )
+    .unwrap();
+
+    // Add a standing-work trigger via real trigger API and recurring/webhook triggers on @Chief.
+    triggers::add_own(
+        &core,
+        AddTriggerParams {
+            title: Some("Standing Sentry Poll".to_owned()),
+            prompt: "Check Sentry issues".to_owned(),
+            wakes: TriggerWakes::Work {
+                project: folder.clone(),
+                work_id: standing_id,
+            },
+            when: TriggerOn::Every { seconds: 1800 },
+        },
+    )
+    .await
+    .unwrap();
+    triggers::push_for_test(
+        &core,
+        json!({
+            "id": 8100,
+            "agentId": chief_id,
+            "title": "Daily Chief Sweep",
+            "prompt": "Sweep open items",
+            "when": { "kind": "daily", "minute": 600, "weekdays": [] },
+            "nextAt": 1_000,
+        }),
+    );
+
+    // Add standing webhook triggers on @Chief (e.g. Sentry auto-fix and GitHub PR fan).
+    triggers::push_for_test(
+        &core,
+        json!({
+            "id": 8224,
+            "agentId": chief_id,
+            "title": "Sentry auto-fix",
+            "prompt": "Fix incoming Sentry issues",
+            "when": { "kind": "webhook", "url": "https://hooks.internal/sentry" },
+            "hookId": "h-sentry",
+            "nextAt": 1_000,
+        }),
+    );
+    triggers::push_for_test(
+        &core,
+        json!({
+            "id": 8820,
+            "agentId": chief_id,
+            "board": folder,
+            "title": "GitHub PR fan",
+            "prompt": "Triage incoming PR events",
+            "when": { "kind": "webhook", "url": "https://hooks.internal/pr-fan" },
+            "hookId": "h-pr-fan",
+            "nextAt": 1_000,
+        }),
+    );
+
+    let view = work::of_folder(&core, &folder);
+    assert_eq!(
+        view.find(&format!("task:{asked_a}")).unwrap().state,
+        WorkState::Running
+    );
+    assert!(view
+        .find(&format!("task:{asked_a}"))
+        .unwrap()
+        .external_blocker
+        .is_none());
+    assert_eq!(
+        view.find(&format!("task:{asked_b}")).unwrap().state,
+        WorkState::Running
+    );
+    assert!(view
+        .find(&format!("task:{asked_b}"))
+        .unwrap()
+        .external_blocker
+        .is_none());
+    assert_eq!(
+        view.find(&format!("task:{standing_id}")).unwrap().state,
+        WorkState::Watching
+    );
+    assert_eq!(view.counts.blocked_external, 0);
+}
+
+#[tokio::test]
+async fn chief_and_multi_card_worker_ci_triggers_never_poison_unrelated_open_cards() {
+    use crate::server::workspace::{add_project, new_agent, AddProjectParams, AddProjectParamsExt};
+    use sikemux_board::server::board::asked;
+    use sikemux_board::server::board_state::BoardParts;
+    use sikemux_wire::protocol::PermissionMode;
+
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let project_dir = dir.path().join("org-project");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&project_dir).unwrap();
+
+    let core = Core::new(Default::default(), Some(&data)).unwrap();
+    let project = add_project(&core, AddProjectParams::at(project_dir))
+        .await
+        .unwrap();
+    let folder = project.path.to_string_lossy().into_owned();
+
+    let chief_id = "agent-chief";
+    let multi_worker = "worker-multi";
+    for agent_id in [chief_id, multi_worker] {
+        core.workspaces()
+            .put_agent(new_agent(
+                agent_id.to_owned(),
+                "claude".to_owned(),
+                project.id.clone(),
+                project.path.clone(),
+                PermissionMode::default(),
+            ))
+            .unwrap();
+    }
+    core.workspaces()
+        .set_chief(&project.id, chief_id, 1)
+        .unwrap();
+    core.names().pin(HashSet::from([
+        chief_id.to_owned(),
+        multi_worker.to_owned(),
+    ]));
+
+    // Even when @Chief only has ONE open asked card, @Chief's unlinked CI trigger must NOT mark it Blocked.
+    let chief_asked = {
+        let mut state = core.boards().state.locked();
+        let board = state.made(&folder);
+        board.ask(
+            "Fix Sign In On Host Crash".to_owned(),
+            DAY_100 - 2 * MS_PER_DAY,
+            asked::Asked {
+                to: chief_id.to_owned(),
+                name: Some("Fix Sign In On Host Crash".to_owned()),
+                in_turn: false,
+                owners: vec![asked::Holder {
+                    agent: chief_id.to_owned(),
+                    before: None,
+                }],
+                ..Default::default()
+            },
+        )
+    };
+
+    // Non-chief worker holding TWO open cards with an unlinked CI trigger must NOT poison either card.
+    let (multi_a, _) = add_card(
+        &core,
+        &folder,
+        &By::Person,
+        Adding {
+            title: "Task A owned by multi-card worker".to_owned(),
+            ..Adding::default()
+        },
+        Some(multi_worker),
+    )
+    .unwrap();
+    let (multi_b, _) = add_card(
+        &core,
+        &folder,
+        &By::Person,
+        Adding {
+            title: "Task B owned by multi-card worker".to_owned(),
+            ..Adding::default()
+        },
+        Some(multi_worker),
+    )
+    .unwrap();
+
+    // Explicit trigger bound to multi_a must match ONLY multi_a, never leak onto multi_b via agent_id.
+    let triggers = vec![
+        WorkExternalTrigger {
+            id: 501,
+            title: "PR #413 CI".to_owned(),
+            label: "Waiting on CI (PR #413)".to_owned(),
+            since: DAY_100 - 60_000,
+            next_check_at: None,
+            can_check_now: true,
+            source_hint: Some("github".to_owned()),
+            agent_id: Some(chief_id.to_owned()),
+            card_id: None,
+        },
+        WorkExternalTrigger {
+            id: 502,
+            title: "Unlinked worker CI".to_owned(),
+            label: "Waiting on CI (abc1234)".to_owned(),
+            since: DAY_100 - 30_000,
+            next_check_at: None,
+            can_check_now: true,
+            source_hint: Some("github".to_owned()),
+            agent_id: Some(multi_worker.to_owned()),
+            card_id: None,
+        },
+        WorkExternalTrigger {
+            id: 503,
+            title: "Explicit card A wait".to_owned(),
+            label: "Waiting on explicit check for A".to_owned(),
+            since: DAY_100 - 10_000,
+            next_check_at: None,
+            can_check_now: true,
+            source_hint: None,
+            agent_id: Some(multi_worker.to_owned()),
+            card_id: Some(multi_a),
+        },
+    ];
+
+    let view = work_stream(
+        &core,
+        &folder,
+        WorkFoldContext {
+            now_ms: DAY_100,
+            external_triggers: triggers,
+            ..WorkFoldContext::default()
+        },
+    );
+
+    let chief_item = view.find(&format!("task:{chief_asked}")).unwrap();
+    assert_eq!(chief_item.state, WorkState::Running);
+    assert!(chief_item.external_blocker.is_none());
+
+    let item_a = view.find(&format!("task:{multi_a}")).unwrap();
+    assert_eq!(item_a.state, WorkState::BlockedExternal);
+    assert_eq!(
+        item_a.external_blocker.as_ref().unwrap().trigger_id,
+        Some(503)
+    );
+
+    let item_b = view.find(&format!("task:{multi_b}")).unwrap();
+    assert_eq!(item_b.state, WorkState::Running);
+    assert!(item_b.external_blocker.is_none());
+}
+
+#[tokio::test]
+async fn dedicated_worker_ci_wait_still_surfaces_as_blocked_external() {
+    use crate::server::workspace::{add_project, new_agent, AddProjectParams, AddProjectParamsExt};
+    use sikemux_board::server::board::asked;
+    use sikemux_board::server::board_state::BoardParts;
+    use sikemux_wire::protocol::PermissionMode;
+
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let project_dir = dir.path().join("ci-project");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&project_dir).unwrap();
+
+    let core = Core::new(Default::default(), Some(&data)).unwrap();
+    let project = add_project(&core, AddProjectParams::at(project_dir))
+        .await
+        .unwrap();
+    let folder = project.path.to_string_lossy().into_owned();
+
+    let chief_id = "agent-chief";
+    let solo_worker = "worker-ci-solo";
+    let asked_worker = "worker-ci-asked";
+    for agent_id in [chief_id, solo_worker, asked_worker] {
+        core.workspaces()
+            .put_agent(new_agent(
+                agent_id.to_owned(),
+                "claude".to_owned(),
+                project.id.clone(),
+                project.path.clone(),
+                PermissionMode::default(),
+            ))
+            .unwrap();
+    }
+    core.workspaces()
+        .set_chief(&project.id, chief_id, 1)
+        .unwrap();
+    core.names().pin(HashSet::from([
+        chief_id.to_owned(),
+        solo_worker.to_owned(),
+        asked_worker.to_owned(),
+    ]));
+
+    // Previous Done card for solo_worker must NOT prevent its single open card from matching.
+    let (done_id, _) = add_card(
+        &core,
+        &folder,
+        &By::Person,
+        Adding {
+            title: "Earlier finished task".to_owned(),
+            ..Adding::default()
+        },
+        Some(solo_worker),
+    )
+    .unwrap();
+    change_card(
+        &core,
+        &folder,
+        &By::Agent(solo_worker.to_owned()),
+        done_id,
+        Changes {
+            status: Some(CardStatus::Done),
+            result: Some("Merged".to_owned()),
+            ..Changes::default()
+        },
+    )
+    .unwrap();
+
+    let (open_task_id, _) = add_card(
+        &core,
+        &folder,
+        &By::Person,
+        Adding {
+            title: "Fix flaky integration check".to_owned(),
+            ..Adding::default()
+        },
+        Some(solo_worker),
+    )
+    .unwrap();
+
+    // Person-asked card held by both @Chief and a dedicated worker: only the worker's CI wait matches.
+    let (asked_with_worker, asked_chief_only) = {
+        let mut state = core.boards().state.locked();
+        let board = state.made(&folder);
+        let with_worker = board.ask(
+            "Ship webhook fix".to_owned(),
+            DAY_100 - 120_000,
+            asked::Asked {
+                to: chief_id.to_owned(),
+                name: Some("Ship webhook fix".to_owned()),
+                in_turn: false,
+                owners: vec![
+                    asked::Holder {
+                        agent: chief_id.to_owned(),
+                        before: None,
+                    },
+                    asked::Holder {
+                        agent: asked_worker.to_owned(),
+                        before: None,
+                    },
+                ],
+                ..Default::default()
+            },
+        );
+        let chief_only = board.ask(
+            "Unrelated open ask".to_owned(),
+            DAY_100 - 240_000,
+            asked::Asked {
+                to: chief_id.to_owned(),
+                name: Some("Unrelated open ask".to_owned()),
+                in_turn: false,
+                owners: vec![asked::Holder {
+                    agent: chief_id.to_owned(),
+                    before: None,
+                }],
+                ..Default::default()
+            },
+        );
+        (with_worker, chief_only)
+    };
+
+    let view = work_stream(
+        &core,
+        &folder,
+        WorkFoldContext {
+            now_ms: DAY_100,
+            external_triggers: vec![
+                WorkExternalTrigger {
+                    id: 601,
+                    title: "Chief CI watch".to_owned(),
+                    label: "Waiting on CI (chief-pr)".to_owned(),
+                    since: DAY_100 - 50_000,
+                    next_check_at: None,
+                    can_check_now: true,
+                    source_hint: Some("github".to_owned()),
+                    agent_id: Some(chief_id.to_owned()),
+                    card_id: None,
+                },
+                WorkExternalTrigger {
+                    id: 602,
+                    title: "Solo worker CI".to_owned(),
+                    label: "Waiting on CI (deadbeef)".to_owned(),
+                    since: DAY_100 - 40_000,
+                    next_check_at: None,
+                    can_check_now: true,
+                    source_hint: Some("github".to_owned()),
+                    agent_id: Some(solo_worker.to_owned()),
+                    card_id: None,
+                },
+                WorkExternalTrigger {
+                    id: 603,
+                    title: "Asked worker CI".to_owned(),
+                    label: "Waiting on CI (cafebabe)".to_owned(),
+                    since: DAY_100 - 30_000,
+                    next_check_at: None,
+                    can_check_now: true,
+                    source_hint: Some("github".to_owned()),
+                    agent_id: Some(asked_worker.to_owned()),
+                    card_id: None,
+                },
+            ],
+            ..WorkFoldContext::default()
+        },
+    );
+
+    let solo_item = view.find(&format!("task:{open_task_id}")).unwrap();
+    assert_eq!(solo_item.state, WorkState::BlockedExternal);
+    assert_eq!(
+        solo_item.external_blocker.as_ref().unwrap().label,
+        "Waiting on CI (deadbeef)"
+    );
+    assert_eq!(
+        solo_item.external_blocker.as_ref().unwrap().trigger_id,
+        Some(602)
+    );
+
+    let asked_worker_item = view.find(&format!("task:{asked_with_worker}")).unwrap();
+    assert_eq!(asked_worker_item.state, WorkState::BlockedExternal);
+    assert_eq!(
+        asked_worker_item.external_blocker.as_ref().unwrap().label,
+        "Waiting on CI (cafebabe)"
+    );
+    assert_eq!(
+        asked_worker_item
+            .external_blocker
+            .as_ref()
+            .unwrap()
+            .trigger_id,
+        Some(603)
+    );
+
+    let chief_only_item = view.find(&format!("task:{asked_chief_only}")).unwrap();
+    assert_eq!(chief_only_item.state, WorkState::Running);
+    assert!(chief_only_item.external_blocker.is_none());
+
+    let done_item = view.find(&format!("task:{done_id}")).unwrap();
+    assert_eq!(done_item.state, WorkState::Done);
 }

@@ -3,7 +3,7 @@
 //! Combines board cards, open/forwarded person calls, baton signals, teammate work, and
 //! external-wait triggers into a single `WorkStreamView` with five universal states.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use sikemux_view::calls::{CallState, PersonCall};
 use sikemux_view::proof::{ProofBadge, ProofState};
@@ -127,6 +127,20 @@ pub(crate) fn fold_board_and_context(
     let mut items: Vec<WorkStreamItem> = Vec::new();
 
     if let Some(board) = board {
+        let chiefs = core.workspaces().chiefs();
+        let mut open_card_counts: HashMap<&str, usize> = HashMap::new();
+        for card in board.cards.iter().filter(|card| {
+            card.listed()
+                && card.dropped.is_none()
+                && !matches!(
+                    card.status,
+                    CardStatus::Done | CardStatus::Paused | CardStatus::Watching
+                )
+        }) {
+            for agent in card_active_holders(card) {
+                *open_card_counts.entry(agent).or_insert(0) += 1;
+            }
+        }
         for card in board
             .cards
             .iter()
@@ -143,6 +157,8 @@ pub(crate) fn fold_board_and_context(
                 matched_call,
                 &context.batons,
                 &context.external_triggers,
+                &chiefs,
+                &open_card_counts,
                 now_ms,
             ));
         }
@@ -202,21 +218,59 @@ fn match_call_for_card<'a>(
     })
 }
 
+fn card_active_holders(card: &Card) -> Vec<&str> {
+    if let Some(owner) = card.owner_id() {
+        return vec![owner];
+    }
+    let mut ids: Vec<&str> = Vec::new();
+    if let Some(asked) = card.asked.as_ref() {
+        for holder in &asked.owners {
+            if !ids.contains(&holder.agent.as_str()) {
+                ids.push(holder.agent.as_str());
+            }
+        }
+    }
+    ids
+}
+
 fn match_trigger_for_card<'a>(
     card: &Card,
     triggers: &'a [WorkExternalTrigger],
+    chiefs: &HashSet<String>,
+    open_card_counts: &HashMap<&str, usize>,
 ) -> Option<&'a WorkExternalTrigger> {
-    let agents = card_agent_ids(card);
-    triggers.iter().find(|trigger| {
+    let explicit_trigger_id = card
+        .external_blocker
+        .as_ref()
+        .and_then(|blocker| blocker.trigger_id);
+    if let Some(trigger) = triggers.iter().find(|trigger| {
         trigger.card_id == Some(card.id)
             || card.trigger == Some(trigger.id)
-            || trigger
-                .agent_id
-                .as_deref()
-                .is_some_and(|agent| agents.contains(&agent))
+            || explicit_trigger_id == Some(trigger.id)
+    }) {
+        return Some(trigger);
+    }
+
+    if matches!(
+        card.status,
+        CardStatus::Done | CardStatus::Paused | CardStatus::Watching
+    ) {
+        return None;
+    }
+
+    // Only fall back to agent matching for a non-chief worker dedicated to this one open card.
+    let holders = card_active_holders(card);
+    triggers.iter().find(|trigger| {
+        trigger.card_id.is_none()
+            && trigger.agent_id.as_deref().is_some_and(|agent| {
+                holders.contains(&agent)
+                    && !chiefs.contains(agent)
+                    && open_card_counts.get(agent).copied() == Some(1)
+            })
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fold_card(
     core: &Core,
     board: &Board,
@@ -224,6 +278,8 @@ fn fold_card(
     matched_call: Option<&PersonCall>,
     batons: &[WorkBatonSignal],
     external_triggers: &[WorkExternalTrigger],
+    chiefs: &HashSet<String>,
+    open_card_counts: &HashMap<&str, usize>,
     now_ms: u64,
 ) -> WorkStreamItem {
     let title = card
@@ -258,7 +314,7 @@ fn fold_card(
         collect_call_artifacts(call, &mut artifact_ids);
     }
 
-    let matched_trigger = match_trigger_for_card(card, external_triggers);
+    let matched_trigger = match_trigger_for_card(card, external_triggers, chiefs, open_card_counts);
     let resolved_blocker = resolve_external_blocker(card, matched_trigger);
 
     let requester_agent = card.asked.is_none() && card.created_by.is_some();
@@ -297,11 +353,11 @@ fn fold_card(
         WorkState::Done
     } else if card.status == CardStatus::Paused {
         WorkState::Paused
+    } else if card.status == CardStatus::Watching {
+        WorkState::Watching
     } else if let Some(blocker) = resolved_blocker {
         external_blocker = Some(blocker);
         WorkState::BlockedExternal
-    } else if card.status == CardStatus::Watching {
-        WorkState::Watching
     } else {
         WorkState::Running
     };
