@@ -154,6 +154,12 @@ pub enum Latest {
     Npm(&'static str),
     /// Its own arguments that print JSON naming the newest release as `latestVersion`.
     Command(&'static [&'static str]),
+    /// A JSON endpoint naming the newest release in `field`, with `{os}`, `{arch}`, and
+    /// `{platform}` (`{os}_{arch}`) expanded for this host.
+    JsonUrl {
+        url: &'static str,
+        field: &'static str,
+    },
 }
 
 pub enum ProviderUse {
@@ -682,7 +688,7 @@ pub const AGENTS: &[AgentEntry] = &[
         login: Some(&["acp", "--login"]),
         update: Some(&["update"]),
         models_since: &[],
-        latest: None,
+        latest: Some(Latest::JsonUrl { url: "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/{platform}.json", field: "version" }),
         probe: &["--version"],
         install_paths: &["~/.local/bin/agy"],
         git_shim_args: &[],

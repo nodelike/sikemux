@@ -139,17 +139,64 @@ fn latest(core: &Arc<Core>, def: &'static AgentEntry, program: Option<PathBuf>) 
 
 async fn look_up(source: &Latest, program: Option<&Path>) -> Option<String> {
     match source {
-        Latest::Npm(package) => npm_latest(package).await,
+        Latest::Npm(package) => {
+            json_url_latest(
+                &format!("https://registry.npmjs.org/{package}/latest"),
+                "version",
+            )
+            .await
+        }
         Latest::Command(args) => command_latest(program?, args).await,
+        Latest::JsonUrl { url, field } => {
+            let url = resolve_latest_url(url, std::env::consts::OS, std::env::consts::ARCH)?;
+            json_url_latest(&url, field).await
+        }
     }
 }
 
-async fn npm_latest(package: &str) -> Option<String> {
+fn manifest_os(os: &str) -> Option<&'static str> {
+    match os {
+        "macos" => Some("darwin"),
+        "linux" => Some("linux"),
+        "windows" => Some("windows"),
+        "android" => Some("android"),
+        _ => None,
+    }
+}
+
+fn manifest_arch(arch: &str) -> Option<&'static str> {
+    match arch {
+        "x86_64" | "amd64" => Some("amd64"),
+        "aarch64" | "arm64" => Some("arm64"),
+        _ => None,
+    }
+}
+
+fn resolve_latest_url(template: &str, os: &str, arch: &str) -> Option<String> {
+    let mut url = template.to_owned();
+    if url.contains("{platform}") {
+        let platform = format!("{}_{}", manifest_os(os)?, manifest_arch(arch)?);
+        url = url.replace("{platform}", &platform);
+    }
+    if url.contains("{os}") {
+        url = url.replace("{os}", manifest_os(os)?);
+    }
+    if url.contains("{arch}") {
+        url = url.replace("{arch}", manifest_arch(arch)?);
+    }
+    Some(url)
+}
+
+fn parse_json_release(answer: &Value, field: &str) -> Option<String> {
+    release(answer.get(field)?.as_str()?)
+}
+
+async fn json_url_latest(url: &str, field: &str) -> Option<String> {
     static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     let client =
         crate::http::shared(&CLIENT, || crate::http::builder().timeout(LOOKUP_TIMEOUT)).ok()?;
     let answer: Value = client
-        .get(format!("https://registry.npmjs.org/{package}/latest"))
+        .get(url)
         .send()
         .await
         .ok()?
@@ -158,7 +205,7 @@ async fn npm_latest(package: &str) -> Option<String> {
         .json()
         .await
         .ok()?;
-    release(answer.get("version")?.as_str()?)
+    parse_json_release(&answer, field)
 }
 
 async fn command_latest(program: &Path, args: &[&str]) -> Option<String> {
@@ -544,5 +591,69 @@ mod tests {
         assert!(check_install_platform("windows", "aarch64", Some("arm64")).is_ok());
         assert!(check_install_platform("freebsd", "x86_64", None).is_err());
         assert!(check_install_platform("linux", "riscv64", None).is_err());
+    }
+
+    #[test]
+    fn manifest_url_resolves_host_platform_and_parses_version() {
+        let Some(Latest::JsonUrl { url, field }) =
+            agent_catalog::agent("antigravity").and_then(|def| def.latest.as_ref())
+        else {
+            panic!("antigravity should declare a JsonUrl latest source");
+        };
+        assert_eq!(*field, "version");
+        assert_eq!(
+            resolve_latest_url(url, "macos", "aarch64").as_deref(),
+            Some("https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/darwin_arm64.json"),
+        );
+        assert_eq!(
+            resolve_latest_url(url, "macos", "x86_64").as_deref(),
+            Some("https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/darwin_amd64.json"),
+        );
+        assert_eq!(
+            resolve_latest_url(url, "linux", "x86_64").as_deref(),
+            Some("https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json"),
+        );
+        assert_eq!(
+            resolve_latest_url(url, "linux", "aarch64").as_deref(),
+            Some("https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_arm64.json"),
+        );
+        assert_eq!(
+            resolve_latest_url(url, "windows", "x86_64").as_deref(),
+            Some("https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/windows_amd64.json"),
+        );
+        assert_eq!(
+            resolve_latest_url(url, "windows", "aarch64").as_deref(),
+            Some("https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/windows_arm64.json"),
+        );
+        assert_eq!(
+            resolve_latest_url("https://example.com/{os}/{arch}.json", "macos", "aarch64")
+                .as_deref(),
+            Some("https://example.com/darwin/arm64.json"),
+        );
+        assert_eq!(
+            resolve_latest_url("https://example.com/latest.json", "freebsd", "riscv64").as_deref(),
+            Some("https://example.com/latest.json"),
+        );
+        assert_eq!(resolve_latest_url(url, "freebsd", "x86_64"), None);
+        assert_eq!(resolve_latest_url(url, "linux", "riscv64"), None);
+
+        let manifest = serde_json::json!({
+            "version": "1.6.3",
+            "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.3/cli.tar.gz",
+            "sha512": "deadbeef"
+        });
+        assert_eq!(
+            parse_json_release(&manifest, field).as_deref(),
+            Some("1.6.3")
+        );
+        assert_eq!(
+            parse_json_release(&serde_json::json!({ "version": "v1.6.3" }), field).as_deref(),
+            Some("1.6.3"),
+        );
+        assert_eq!(parse_json_release(&manifest, "missing"), None);
+        assert_eq!(
+            parse_json_release(&serde_json::json!({ "version": "not-a-version" }), field),
+            None,
+        );
     }
 }
