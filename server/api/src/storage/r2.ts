@@ -364,10 +364,12 @@ export class R2Client {
       queryParams = [],
       headers = {},
       body,
+      signal,
     }: {
       queryParams?: ReadonlyArray<readonly [string, string]>;
       headers?: Record<string, string>;
       body?: Uint8Array;
+      signal?: AbortSignal;
     } = {},
   ): Promise<Response> {
     const uri = this.canonicalUri(key);
@@ -379,6 +381,7 @@ export class R2Client {
       method,
       headers: signed,
       ...(body ? { body: new Uint8Array(body) } : {}),
+      ...(signal ? { signal } : {}),
     });
   }
 
@@ -508,10 +511,14 @@ export class R2Client {
   async get(
     key: string,
     range?: { start: number; end: number },
+    signal?: AbortSignal,
   ): Promise<R2Object | null> {
     const headers: Record<string, string> = {};
     if (range) headers.range = `bytes=${range.start}-${range.end}`;
-    const response = await this.request("GET", key, { headers });
+    const response = await this.request("GET", key, {
+      headers,
+      ...(signal ? { signal } : {}),
+    });
     if (response.status === 404) {
       await response.body?.cancel();
       return null;

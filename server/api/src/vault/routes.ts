@@ -262,7 +262,9 @@ export function vaultRoutes({
           asker(c),
           id,
           c.get("log"),
+          c.req.raw.signal,
         );
+        if (!stream) return new Response(null, { status: 499 });
         return c.body(stream, 200, {
           "content-type": "application/octet-stream",
           "cache-control": "private, no-store",

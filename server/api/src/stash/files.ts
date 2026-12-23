@@ -13,7 +13,7 @@ import type { ReadableStream as WebReadableStream } from "node:stream/web";
 
 import { ApiFailure } from "../http.ts";
 import type { Logger } from "../log.ts";
-import type { R2Client, R2Head } from "../storage/r2.ts";
+import type { R2Client, R2Head, R2Object } from "../storage/r2.ts";
 import { ITEM_ID } from "./items.ts";
 
 const VERSION = Buffer.from([1]);
@@ -129,6 +129,48 @@ function decryptStream(id: string, key: Buffer): Transform {
       } catch (error) {
         callback(error as Error);
       }
+    },
+  });
+}
+
+function decryptedWebStream(
+  id: string,
+  source: Readable,
+  decrypt: Transform,
+  log: Logger,
+  signal?: AbortSignal,
+): ReadableStream {
+  let cancelled = false;
+  const onAbort = () => {
+    decrypt.destroy();
+  };
+  if (signal) {
+    if (signal.aborted) decrypt.destroy();
+    else signal.addEventListener("abort", onAbort, { once: true });
+  }
+  // Client disconnects cancel the web stream or abort the request signal; only log storage/decryption errors.
+  pipeline(source, decrypt, (error) => {
+    signal?.removeEventListener("abort", onAbort);
+    if (error && !cancelled && !signal?.aborted)
+      log.error({ err: error, id }, "a stashed file failed to read");
+  });
+  const reader = (
+    Readable.toWeb(decrypt) as ReadableStream<Uint8Array>
+  ).getReader();
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const { done, value } = await reader.read();
+        if (cancelled) return;
+        if (done) controller.close();
+        else controller.enqueue(value);
+      } catch (error) {
+        if (!cancelled && !signal?.aborted) throw error;
+      }
+    },
+    cancel(reason) {
+      cancelled = true;
+      return reader.cancel(reason);
     },
   });
 }
@@ -401,41 +443,61 @@ export class StashFiles implements StashTarget {
   async readSealedPage(
     id: string,
     log: Logger,
+    signal?: AbortSignal,
   ): Promise<ReadableStream | null> {
     assertItemId(id);
+    if (signal?.aborted) return null;
     if (this.r2) {
-      const direct = await this.r2.get(pageObjectKey(id));
-      if (direct) return direct.body;
+      try {
+        const direct = await this.r2.get(pageObjectKey(id), undefined, signal);
+        if (direct) return direct.body;
+      } catch (error) {
+        if (signal?.aborted) return null;
+        throw error;
+      }
     }
-    return this.read(id, log);
+    return this.read(id, log, signal);
   }
 
   /** The item's file, decrypted as it is read; null when there is none. A tampered file fails the stream at its end. */
-  async read(id: string, log: Logger): Promise<ReadableStream | null> {
+  async read(
+    id: string,
+    log: Logger,
+    signal?: AbortSignal,
+  ): Promise<ReadableStream | null> {
     assertItemId(id);
+    if (signal?.aborted) return null;
     if (this.r2) {
-      const obj = await this.r2.get(stashObjectKey(id));
+      let obj: R2Object | null;
+      try {
+        obj = await this.r2.get(stashObjectKey(id), undefined, signal);
+      } catch (error) {
+        if (signal?.aborted) return null;
+        throw error;
+      }
       if (obj) {
         const source = Readable.fromWeb(
           obj.body as unknown as WebReadableStream<Uint8Array>,
         );
-        const transform = decryptStream(id, this.keyFor(id));
-        pipeline(source, transform, (error) => {
-          if (error)
-            log.error({ err: error, id }, "a stashed file failed to read");
-        });
-        return Readable.toWeb(transform) as ReadableStream;
+        return decryptedWebStream(
+          id,
+          source,
+          decryptStream(id, this.keyFor(id)),
+          log,
+          signal,
+        );
       }
       if (!this.dir) return null;
     }
-    return this.readFromDisk(id, log);
+    return this.readFromDisk(id, log, signal);
   }
 
   private async readFromDisk(
     id: string,
     log: Logger,
+    signal?: AbortSignal,
   ): Promise<ReadableStream | null> {
-    if (!this.dir) return null;
+    if (!this.dir || signal?.aborted) return null;
     const file = await open(pathOf(this.dir, id), "r").catch(
       (error: NodeJS.ErrnoException) => {
         if (error.code === "ENOENT") return null;
@@ -453,6 +515,10 @@ export class StashFiles implements StashTarget {
       await file.read(tag, 0, TAG_BYTES, size - TAG_BYTES);
       if (header[0] !== VERSION[0])
         throw new Error(`stash file ${id} has an unknown version`);
+      if (signal?.aborted) {
+        await file.close();
+        return null;
+      }
       const decipher = createDecipheriv(
         "aes-256-gcm",
         this.keyFor(id),
@@ -467,11 +533,7 @@ export class StashFiles implements StashTarget {
             })
           : Readable.from([]);
       if (length === 0) await file.close();
-      pipeline(source, decipher, (error) => {
-        if (error)
-          log.error({ err: error, id }, "a stashed file failed to read");
-      });
-      return Readable.toWeb(decipher) as ReadableStream;
+      return decryptedWebStream(id, source, decipher, log, signal);
     } catch (error) {
       await file.close();
       throw error;

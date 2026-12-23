@@ -424,7 +424,8 @@ export async function readPersonalDoc(
   asker: Asker,
   id: string,
   log: Logger,
-): Promise<ReadableStream> {
+  signal?: AbortSignal,
+): Promise<ReadableStream | null> {
   await heldGeneration(db, asker);
   const row = await db
     .selectFrom("vault_personal_docs")
@@ -432,7 +433,12 @@ export async function readPersonalDoc(
     .where("user_id", "=", asker.userId)
     .where("id", "=", id)
     .executeTakeFirst();
-  const stream = row ? await store.read(row.stored_as, log) : null;
+  if (!row) throw notFound("No document with that id is in the vault.");
+  const stream = await store.read(row.stored_as, log, signal);
+  if (signal?.aborted) {
+    await stream?.cancel().catch(() => {});
+    return null;
+  }
   if (!stream) throw notFound("No document with that id is in the vault.");
   return stream;
 }

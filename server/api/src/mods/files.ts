@@ -129,9 +129,15 @@ export async function readFile(
   userId: string,
   file: ModFile,
   log: Logger,
-): Promise<ReadableStream> {
+  signal?: AbortSignal,
+): Promise<ReadableStream | null> {
   const name = await storedAs(db, userId, file);
-  const stream = name ? await store.read(name, log) : null;
+  if (!name) throw notFound("The account holds no such file of that mod.");
+  const stream = await store.read(name, log, signal);
+  if (signal?.aborted) {
+    await stream?.cancel().catch(() => {});
+    return null;
+  }
   if (!stream) throw notFound("The account holds no such file of that mod.");
   return stream;
 }
