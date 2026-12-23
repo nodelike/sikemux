@@ -361,8 +361,8 @@ const afterCompactNote = extractRustString(
 );
 const compactionKeepList = extractRustString(
   capSrc,
-  "pub fn keep_list(core: &Core, chat: &Chat) -> String {\n    let mut text =",
-  "cap.rs keep_list",
+  "fn format_keep_list(",
+  "cap.rs format_keep_list",
 );
 
 const promptSections = [
