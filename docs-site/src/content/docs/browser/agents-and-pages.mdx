@@ -18,7 +18,7 @@ Click **Pin** in an artifact's toolbar to drop numbered element feedback pins (w
 
 ## The Vault
 
-**Settings → Vault** stores encrypted local records in four tabs — **Contact details**, **Passwords & keys** (local or `op://` [1Password](/agents/secrets/), plus on-host auto-TOTP), **Cards** (CVC never saved), and **Documents** (up to 25 MB) — plus **History** (audit log without values).
+**Settings → Vault** stores encrypted local records in four tabs (**Contact details**, **Passwords & keys** via local or `op://` [1Password](/agents/secrets/) plus on-host auto-TOTP, **Cards** with CVC never saved, and **Documents** up to 25 MB), plus **History** (audit log without values).
 
 - Agents never see plaintext values; they pass opaque references (`vault:<id>.<field>` for inputs, `vault:<id>` for file uploads and HTTP Basic/Digest auth).
 - Missing credentials use `vault_request` (never `ask`), opening a host-sealed card (**Save to Vault & fill** or **Use once**). Only payment cards prompt (**Approve with Touch ID**); secrets, details, and documents blind-fill silently.

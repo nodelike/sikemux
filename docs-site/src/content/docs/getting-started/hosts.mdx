@@ -20,7 +20,7 @@ Lists paired phones and browsers with platform, last-seen time, and permission (
 Click any host for its detail panel (**Terminal**, **+** new chat, `⋯` actions, specs, and live charts).
 
 - **Alerts trigger when:** memory pressure lasts ≥1 min (clears after 3 min), disk ≥90%, CPU ≥90% for 10 min, or a linked host is unreachable for 2 min.
-- **Unreachable diagnosis:** steps through local remote access, internet, account, route/relay, core health, and host trust — offering inline fixes (**Turn on remote access**, **Start Sikemux** over SSH, **Copy diagnosis**).
+- **Unreachable diagnosis:** steps through local remote access, internet, account, route/relay, core health, and host trust, offering inline fixes (**Turn on remote access**, **Start Sikemux** over SSH, **Copy diagnosis**).
 - **`@Chief` failover:** if a project's `@Chief` host goes offline (or you want to relocate it), click **Take over here** on the `@Chief` row to move the project's home and triggers to this host; offline work merges back when the old host returns.
 - **Load shedding:** when an agent drives an alert, click **Move @Name to \<host\>** to migrate its project (chats, tabs, uncommitted changes) to the healthiest host with the most free RAM.
 - **Resources & Agents:** 15m / 1h / 24h CPU, memory, and disk charts with command/cleanup markers, disk breakdown (build output & worktrees), busiest agents by CPU/RAM, and **Top processes**. Process sampling runs every 3s only while **Devices** is open (light 15s heartbeat when closed).

@@ -25,7 +25,7 @@ Configure update channel and auto-install in **Settings → About → Updates**:
 
 Headless cores verify release signatures and auto-update in place via their systemd root helper, keeping terminals and chats alive.
 
-- `sikemux update` — update immediately (waits up to 2 minutes for active turns).
-- `sikemux status` — show version, auto-update state, and last check.
-- `sudo sikemux update --off` / `--on` — freeze or re-enable updates (or toggle **Update automatically** in the host's menu; agents cannot change this).
+- `sikemux update`: update immediately (waits up to 2 minutes for active turns).
+- `sikemux status`: show version, auto-update state, and last check.
+- `sudo sikemux update --off` / `--on`: freeze or re-enable updates (or toggle **Update automatically** in the host's menu; agents cannot change this).
 - Update status and errors appear on the host's row in **Hosts** / **Devices** and are persisted at `/usr/local/lib/sikemux/update-outcome.json`.

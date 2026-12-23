@@ -9,11 +9,11 @@ description: "Exact verbatim system prompts Sikemux injects for @Chief, Space @C
 
 Every native chat in Sikemux receives a deterministic stack of prompt layers (frozen per vendor session to preserve prompt caching):
 
-1. **Tool contract & formatting** — Base `sikemux-tools` instructions (+ optional simulator line + gateway tool list), `CHAT_VISUALS`, optional `PERSONALITY` (when reaction GIFs are enabled), and harness collision overrides (e.g. Antigravity).
-2. **Seat identity** — Project `@Chief` kernel contract, Space `@Chief` entourage contract (+ space project list), or Standing Role (`agent_hire`) seat line.
-3. **Default playbooks** — Editable skills `sikemux-chief` (for `@Chief`) and `sikemux-workflows` (for all agents).
-4. **Memory brief** — Pinned & active rules, pinned decisions/knowledge, active goal rules, and FTS5/BM25-retrieved knowledge/decisions for the task.
-5. **Turn envelopes & continuity** — Worker task envelope (`<agent-message>` with reporting rules), session rotation handoff brief, and post-compaction keep-list / rule re-injection.
+1. **Tool contract & formatting:** Base `sikemux-tools` instructions (+ optional simulator line + gateway tool list), `CHAT_VISUALS`, optional `PERSONALITY` (when reaction GIFs are enabled), and harness collision overrides (e.g. Antigravity).
+2. **Seat identity:** Project `@Chief` kernel contract, Space `@Chief` entourage contract (+ space project list), or Standing Role (`agent_hire`) seat line.
+3. **Default playbooks:** Editable skills `sikemux-chief` (for `@Chief`) and `sikemux-workflows` (for all agents).
+4. **Memory brief:** Pinned & active rules, pinned decisions/knowledge, active goal rules, and FTS5/BM25-retrieved knowledge/decisions for the task.
+5. **Turn envelopes & continuity:** Worker task envelope (`<agent-message>` with reporting rules), session rotation handoff brief, and post-compaction keep-list / rule re-injection.
 
 ## Project @Chief seat
 
