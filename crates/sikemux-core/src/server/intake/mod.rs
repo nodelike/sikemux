@@ -22,7 +22,10 @@ use sikemux_view::intake::{
 
 use self::directory::RoutingDirectoryCache;
 use self::receipts::{handle_receipt_action, schedule_grace_flush, ReceiptRecord, ReceiptStore};
-use self::router::{route_thought, NonOrgProviderBackend, ThoughtEnvelope};
+use self::router::{
+    route_thought, NonOrgProviderBackend, ThoughtEnvelope, CLOUD_STAGE1_TIMEOUT,
+    LOCAL_CONNECT_TIMEOUT, LOCAL_STAGE1_TIMEOUT,
+};
 use crate::server::access::Peer;
 use crate::server::parts::Parts;
 use crate::server::{Core, CoreResult};
@@ -30,7 +33,8 @@ use crate::server::{Core, CoreResult};
 pub(crate) struct Intake {
     pub(crate) directory: RoutingDirectoryCache,
     pub(crate) receipts: ReceiptStore,
-    http: OnceLock<reqwest::Client>,
+    http_local: OnceLock<reqwest::Client>,
+    http_cloud: OnceLock<reqwest::Client>,
 }
 
 impl Default for Intake {
@@ -44,17 +48,32 @@ impl Intake {
         Self {
             directory: RoutingDirectoryCache::default(),
             receipts: ReceiptStore::default(),
-            http: OnceLock::new(),
+            http_local: OnceLock::new(),
+            http_cloud: OnceLock::new(),
         }
     }
 
-    /// Lazily constructs the shared Stage 1 router HTTP client on first outbound request so
-    /// `Core::new()` and offline/unit tests never panic when no rustls crypto provider is installed.
-    pub(crate) fn http(&self) -> &reqwest::Client {
-        self.http.get_or_init(|| {
+    /// Lazily constructs the tight-timeout local Stage 1 HTTP client (`500ms` connect, `2s`
+    /// total) so offline/cold local providers fail over quickly without initializing rustls on
+    /// `Core::new()` or offline unit tests.
+    pub(crate) fn http_local(&self) -> &reqwest::Client {
+        self.http_local.get_or_init(|| {
             let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
             reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(10))
+                .connect_timeout(LOCAL_CONNECT_TIMEOUT)
+                .timeout(LOCAL_STAGE1_TIMEOUT)
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new())
+        })
+    }
+
+    /// Lazily constructs the personal cloud Stage 1 HTTP client (`10s` timeout) on first
+    /// outbound request.
+    pub(crate) fn http_cloud(&self) -> &reqwest::Client {
+        self.http_cloud.get_or_init(|| {
+            let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
+            reqwest::Client::builder()
+                .timeout(CLOUD_STAGE1_TIMEOUT)
                 .build()
                 .unwrap_or_else(|_| reqwest::Client::new())
         })

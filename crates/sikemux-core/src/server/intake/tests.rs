@@ -29,9 +29,10 @@ use super::receipts::{
     DispatchedResult, MovePayload, ReceiptRecord, ReceiptStore, GRACE_HOLD_MS, RETRACT_WINDOW_MS,
 };
 use super::router::{
-    route_thought, select_non_org_provider_from, ResolvedRouterEndpoint, RouterCompletion,
-    RouterLlmBackend, RouterMessage, ThoughtEnvelope,
+    complete_with_endpoints, route_thought, select_non_org_providers_from, ResolvedRouterEndpoint,
+    RouterCompletion, RouterLlmBackend, RouterMessage, ThoughtEnvelope,
 };
+use super::Intake;
 use crate::server::space::taint::TaintRegistry;
 
 struct MockBackend {
@@ -461,39 +462,197 @@ fn non_org_provider_guard_prefers_omlx_then_personal_and_rejects_org_keys() {
     let omlx = provider_fixture("omlx", "oMLX Local", Kind::Local, None);
     let personal_anthropic = provider_fixture("anthropic", "Anthropic", Kind::Api, None);
 
-    // 1. Only employer org-paid keys -> hard refusal!
-    let err = select_non_org_provider_from(
+    // 1. Only employer org-paid keys -> hard refusal, even when configured as helper!
+    let err = select_non_org_providers_from(
         &[&org_route, &org_colon, &org_tagged],
         Some("org-acme-openai"),
-        None,
+        Some("gpt-4o-mini"),
         |_| Some("sk-org-key".into()),
     )
     .expect_err("org-paid keys must never be selected");
     assert!(err.contains("org-paid keys are forbidden"));
 
-    // 2. Local oMLX wins over other local providers and over personal cloud
-    let picked = select_non_org_provider_from(
-        &[&org_route, &personal_anthropic, &ollama, &omlx],
-        Some("anthropic"),
+    // 2. Without helper: ordered fallback chain is oMLX -> other local -> personal cloud (org keys excluded)
+    let ordered = select_non_org_providers_from(
+        &[&org_route, &org_tagged, &personal_anthropic, &ollama, &omlx],
+        None,
         None,
         |_| Some("sk-personal".into()),
     )
-    .expect("omlx should be selected");
-    assert!(
-        matches!(picked, ResolvedRouterEndpoint::OpenAi { ref provider_id, is_local: true, .. } if provider_id == "omlx"),
-        "expected local oMLX, got {picked:?}"
+    .expect("ordered non-org fallback chain should resolve");
+    let labels: Vec<String> = ordered.iter().map(ResolvedRouterEndpoint::label).collect();
+    assert_eq!(
+        labels,
+        vec![
+            "local:omlx/small-router-v1",
+            "local:ollama/small-router-v1",
+            "personal:anthropic/small-router-v1",
+        ]
     );
 
-    // 3. Personal cloud fallback works when no local provider is connected (still skipping org keys)
-    let fallback = select_non_org_provider_from(
-        &[&org_route, &org_tagged, &personal_anthropic],
-        None,
-        None,
-        |id| (id == "anthropic").then(|| "sk-ant-personal".into()),
+    // 3. Org-paid helper is strictly rejected even when non-org fallbacks exist
+    let org_helper_rejected = select_non_org_providers_from(
+        &[&org_route, &org_tagged, &personal_anthropic, &omlx],
+        Some("org-acme-openai"),
+        Some("gpt-4o-mini"),
+        |_| Some("sk-key".into()),
     )
-    .expect("personal anthropic fallback should work");
+    .expect("non-org fallbacks should still resolve without org helper");
     assert!(
-        matches!(fallback, ResolvedRouterEndpoint::Anthropic { ref provider_id, .. } if provider_id == "anthropic")
+        org_helper_rejected
+            .iter()
+            .all(|ep| !ep.label().contains("org-acme") && !ep.label().contains("custom-corp")),
+        "org-paid helper must never enter candidate list: {org_helper_rejected:?}"
+    );
+    assert_eq!(org_helper_rejected[0].label(), "local:omlx/small-router-v1");
+}
+
+#[test]
+fn explicit_non_org_helper_has_priority_ahead_of_local_omlx() {
+    let omlx = provider_fixture("omlx", "oMLX Local", Kind::Local, None);
+    let ollama = provider_fixture("ollama", "Ollama Local", Kind::Local, None);
+    let personal_anthropic = provider_fixture("anthropic", "Anthropic", Kind::Api, None);
+    let mut gemini = provider_fixture("gemini", "Google AI Studio", Kind::Api, None);
+    gemini.openai = "https://generativelanguage.googleapis.com/v1beta/openai".into();
+    gemini.model = None;
+
+    // 1. Explicit personal cloud helper (Gemini Flash) is tried first, then local oMLX -> other local -> remaining personal
+    let ordered = select_non_org_providers_from(
+        &[&omlx, &ollama, &personal_anthropic, &gemini],
+        Some("gemini"),
+        Some("gemini-2.5-flash"),
+        |_| Some("sk-personal".into()),
+    )
+    .expect("gemini helper should resolve ahead of local oMLX");
+    let labels: Vec<String> = ordered.iter().map(ResolvedRouterEndpoint::label).collect();
+    assert_eq!(
+        labels,
+        vec![
+            "personal:gemini/gemini-2.5-flash",
+            "local:omlx/small-router-v1",
+            "local:ollama/small-router-v1",
+            "personal:anthropic/small-router-v1",
+        ]
+    );
+
+    // 2. Explicit local oMLX helper uses its configured small model once (no duplicate oMLX entry)
+    let omlx_helper = select_non_org_providers_from(
+        &[&omlx, &ollama, &personal_anthropic],
+        Some("omlx"),
+        Some("qwen3-4b"),
+        |_| Some("sk-personal".into()),
+    )
+    .expect("explicit local oMLX helper should resolve");
+    let labels: Vec<String> = omlx_helper
+        .iter()
+        .map(ResolvedRouterEndpoint::label)
+        .collect();
+    assert_eq!(
+        labels,
+        vec![
+            "local:omlx/qwen3-4b",
+            "local:ollama/small-router-v1",
+            "personal:anthropic/small-router-v1",
+        ]
+    );
+}
+
+async fn spawn_one_shot_http_server(status_line: &'static str, body: &'static str) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        }
+    });
+    format!("http://{addr}/v1")
+}
+
+#[tokio::test]
+async fn offline_or_failing_local_omlx_falls_back_to_personal_cloud() {
+    use tokio::net::TcpListener;
+
+    // Grab an unused localhost port and drop the listener so connection is immediately refused.
+    let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_addr = dead_listener.local_addr().unwrap();
+    drop(dead_listener);
+
+    // Second local candidate returns HTTP 503; third returns empty content; fourth (personal cloud) succeeds.
+    let failing_local_url =
+        spawn_one_shot_http_server("503 Service Unavailable", r#"{"error":"loading"}"#).await;
+    let empty_local_url =
+        spawn_one_shot_http_server("200 OK", r#"{"choices":[{"message":{"content":"   "}}]}"#)
+            .await;
+    let cloud_url = spawn_one_shot_http_server(
+        "200 OK",
+        r#"{"choices":[{"message":{"content":"{\"parts\":[]}"}}]}"#,
+    )
+    .await;
+
+    let endpoints = vec![
+        ResolvedRouterEndpoint::OpenAi {
+            provider_id: "omlx".into(),
+            url: format!("http://{dead_addr}/v1"),
+            api_key: None,
+            model: "qwen3-4b".into(),
+            is_local: true,
+        },
+        ResolvedRouterEndpoint::OpenAi {
+            provider_id: "ollama".into(),
+            url: failing_local_url,
+            api_key: None,
+            model: "qwen3-4b".into(),
+            is_local: true,
+        },
+        ResolvedRouterEndpoint::OpenAi {
+            provider_id: "lmstudio".into(),
+            url: empty_local_url,
+            api_key: None,
+            model: "qwen3-4b".into(),
+            is_local: true,
+        },
+        ResolvedRouterEndpoint::OpenAi {
+            provider_id: "openai".into(),
+            url: cloud_url,
+            api_key: Some("sk-personal".into()),
+            model: "gpt-4o-mini".into(),
+            is_local: false,
+        },
+    ];
+
+    let intake = Intake::new();
+    let messages = vec![RouterMessage {
+        role: "user",
+        content: "route this".into(),
+        cache_ephemeral: false,
+    }];
+    let started = std::time::Instant::now();
+    let completion = complete_with_endpoints(
+        &endpoints,
+        intake.http_local(),
+        intake.http_cloud(),
+        &messages,
+        128,
+    )
+    .await
+    .expect("should fall back from offline/failing local providers to personal cloud");
+
+    assert_eq!(completion.provider_label, "personal:openai/gpt-4o-mini");
+    assert_eq!(completion.text, r#"{"parts":[]}"#);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "local failover should complete quickly, took {:?}",
+        started.elapsed()
     );
 }
 

@@ -33,7 +33,9 @@ use crate::server::Core;
 pub(crate) const AUTO_ROUTE_CONFIDENCE: f32 = 0.85;
 pub(crate) const DISAMBIGUATE_CONFIDENCE: f32 = 0.55;
 pub(crate) const STAGE1_MAX_TOKENS: u32 = 768;
-pub(crate) const STAGE1_TIMEOUT: Duration = Duration::from_millis(6_000);
+pub(crate) const LOCAL_CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
+pub(crate) const LOCAL_STAGE1_TIMEOUT: Duration = Duration::from_secs(2);
+pub(crate) const CLOUD_STAGE1_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug)]
 pub(crate) struct ThoughtEnvelope {
@@ -140,17 +142,44 @@ impl ResolvedRouterEndpoint {
             }
         }
     }
+
+    pub(crate) fn is_local(&self) -> bool {
+        matches!(self, Self::OpenAi { is_local: true, .. })
+    }
 }
 
-/// Pure provider selector prioritizing local `oMLX` -> any local provider -> personal cloud API,
-/// and strictly rejecting every employer org-paid key.
-pub(crate) fn select_non_org_provider_from(
+/// Pure ordered provider selector prioritizing:
+/// 1. Explicit non-org helper model (if configured in `providers.helper()`),
+/// 2. Remaining local `oMLX` providers,
+/// 3. Remaining local providers (e.g. Ollama, LM Studio),
+/// 4. Remaining personal cloud providers.
+///
+/// Employer org-paid keys are strictly rejected in every slot, even if configured as helper.
+#[cfg(test)]
+pub(crate) fn select_non_org_providers_from(
+    candidates: &[&Provider],
+    helper_provider_id: Option<&str>,
+    helper_model: Option<&str>,
+    key_lookup: impl FnMut(&str) -> Option<String>,
+) -> Result<Vec<ResolvedRouterEndpoint>, String> {
+    select_non_org_providers_with(
+        candidates,
+        helper_provider_id,
+        helper_model,
+        key_lookup,
+        |_| None,
+    )
+}
+
+fn select_non_org_providers_with(
     candidates: &[&Provider],
     helper_provider_id: Option<&str>,
     helper_model: Option<&str>,
     mut key_lookup: impl FnMut(&str) -> Option<String>,
-) -> Result<ResolvedRouterEndpoint, String> {
+    mut model_lookup: impl FnMut(&str) -> Option<String>,
+) -> Result<Vec<ResolvedRouterEndpoint>, String> {
     let mut saw_org_only = false;
+    let mut helper_provider: Option<&Provider> = None;
     let mut local_omlx: Vec<&Provider> = Vec::new();
     let mut local_other: Vec<&Provider> = Vec::new();
     let mut personal_api: Vec<&Provider> = Vec::new();
@@ -159,6 +188,9 @@ pub(crate) fn select_non_org_provider_from(
         if is_org_paid_provider(provider) {
             saw_org_only = true;
             continue;
+        }
+        if helper_provider_id == Some(provider.id.as_str()) {
+            helper_provider = Some(provider);
         }
         if provider.kind == Kind::Local {
             let lower_id = provider.id.to_ascii_lowercase();
@@ -173,46 +205,72 @@ pub(crate) fn select_non_org_provider_from(
         }
     }
 
+    let mut ordered = Vec::new();
+    let mut seen_ids = BTreeSet::new();
+
+    // 1. Explicit non-org helper endpoint comes first when configured.
+    if let Some(provider) = helper_provider {
+        if let Some(endpoint) =
+            build_router_endpoint(provider, helper_model, &mut key_lookup, &mut model_lookup)
+        {
+            seen_ids.insert(provider.id.clone());
+            ordered.push(endpoint);
+        }
+    }
+
+    // 2. Remaining local oMLX, then other local providers.
     for provider in local_omlx.into_iter().chain(local_other) {
-        let model = if helper_provider_id == Some(provider.id.as_str()) {
-            helper_model
-        } else {
-            None
-        };
-        if let Some(endpoint) = build_router_endpoint(provider, model, &mut key_lookup) {
-            return Ok(endpoint);
+        if seen_ids.contains(&provider.id) {
+            continue;
+        }
+        if let Some(endpoint) =
+            build_router_endpoint(provider, None, &mut key_lookup, &mut model_lookup)
+        {
+            seen_ids.insert(provider.id.clone());
+            ordered.push(endpoint);
         }
     }
 
-    if let Some(helper_id) = helper_provider_id {
-        if let Some(provider) = personal_api.iter().find(|p| p.id == helper_id) {
-            if let Some(endpoint) = build_router_endpoint(provider, helper_model, &mut key_lookup) {
-                return Ok(endpoint);
-            }
-        }
-    }
-
+    // 3. Remaining personal cloud providers.
     const PERSONAL_ORDER: &[&str] = &[
         "anthropic",
         "openai",
+        "gemini",
+        "google",
         "openrouter",
         "groq",
         "fireworks",
         "together",
         "deepseek",
-        "google",
+        "mistral",
     ];
     for preferred in PERSONAL_ORDER {
         if let Some(provider) = personal_api.iter().find(|p| p.id == *preferred) {
-            if let Some(endpoint) = build_router_endpoint(provider, None, &mut key_lookup) {
-                return Ok(endpoint);
+            if seen_ids.contains(&provider.id) {
+                continue;
+            }
+            if let Some(endpoint) =
+                build_router_endpoint(provider, None, &mut key_lookup, &mut model_lookup)
+            {
+                seen_ids.insert(provider.id.clone());
+                ordered.push(endpoint);
             }
         }
     }
     for provider in personal_api {
-        if let Some(endpoint) = build_router_endpoint(provider, None, &mut key_lookup) {
-            return Ok(endpoint);
+        if seen_ids.contains(&provider.id) {
+            continue;
         }
+        if let Some(endpoint) =
+            build_router_endpoint(provider, None, &mut key_lookup, &mut model_lookup)
+        {
+            seen_ids.insert(provider.id.clone());
+            ordered.push(endpoint);
+        }
+    }
+
+    if !ordered.is_empty() {
+        return Ok(ordered);
     }
 
     if saw_org_only {
@@ -226,6 +284,7 @@ fn build_router_endpoint(
     provider: &Provider,
     explicit_model: Option<&str>,
     key_lookup: &mut impl FnMut(&str) -> Option<String>,
+    model_lookup: &mut impl FnMut(&str) -> Option<String>,
 ) -> Option<ResolvedRouterEndpoint> {
     if is_org_paid_provider(provider) {
         return None;
@@ -237,10 +296,13 @@ fn build_router_endpoint(
     } else {
         return None;
     };
+    let explicit_model = explicit_model
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(str::to_owned);
 
     if let (Some(anthropic), Some(key)) = (&provider.anthropic, api_key.as_ref()) {
         let model = explicit_model
-            .map(str::to_owned)
             .or_else(|| provider.agent_models.get("claude").cloned())
             .or_else(|| provider.model.clone())
             .unwrap_or_else(|| "claude-haiku-4-5".to_owned());
@@ -255,8 +317,8 @@ fn build_router_endpoint(
 
     if !provider.openai.trim().is_empty() {
         let model = explicit_model
-            .map(str::to_owned)
             .or_else(|| provider.model.clone())
+            .or_else(|| model_lookup(&provider.id))
             .or_else(|| {
                 if provider.kind == Kind::Local {
                     Some("default".to_owned())
@@ -276,9 +338,9 @@ fn build_router_endpoint(
     None
 }
 
-pub(crate) fn select_non_org_provider(
+pub(crate) fn select_non_org_providers(
     providers: &Providers,
-) -> Result<ResolvedRouterEndpoint, String> {
+) -> Result<Vec<ResolvedRouterEndpoint>, String> {
     let connected = providers.connected();
     let mut candidates = Vec::new();
     for id in &connected {
@@ -288,11 +350,12 @@ pub(crate) fn select_non_org_provider(
     }
     let helper = providers.helper();
     let refs: Vec<&Provider> = candidates.iter().map(Arc::as_ref).collect();
-    select_non_org_provider_from(
+    select_non_org_providers_with(
         &refs,
         helper.as_ref().and_then(|h| h.provider.as_deref()),
         helper.as_ref().and_then(|h| h.model.as_deref()),
         |id| providers.key(id),
+        |id| providers.coding_model(id, "opencode"),
     )
 }
 
@@ -305,17 +368,97 @@ impl NonOrgProviderBackend {
         Self { core }
     }
 
-    async fn resolve(&self) -> Result<ResolvedRouterEndpoint, String> {
+    async fn resolve(&self) -> Result<Vec<ResolvedRouterEndpoint>, String> {
         let core = self.core.clone();
         tokio::task::spawn_blocking(move || {
             let Some(providers) = core.workspaces().providers() else {
                 return Err("no model provider registry available".to_owned());
             };
-            select_non_org_provider(providers)
+            select_non_org_providers(providers)
         })
         .await
         .map_err(|e| format!("provider resolution join error: {e}"))?
     }
+}
+
+/// Tries each resolved non-org endpoint in priority order, falling through on transport,
+/// timeout, non-2xx HTTP, decode, or empty-response errors, and recording the winning provider.
+pub(crate) async fn complete_with_endpoints(
+    endpoints: &[ResolvedRouterEndpoint],
+    http_local: &reqwest::Client,
+    http_cloud: &reqwest::Client,
+    messages: &[RouterMessage],
+    max_tokens: u32,
+) -> Result<RouterCompletion, String> {
+    if endpoints.is_empty() {
+        return Err("no router endpoints available".to_owned());
+    }
+    let mut errors = Vec::new();
+    for endpoint in endpoints {
+        let provider_label = endpoint.label();
+        let timeout = if endpoint.is_local() {
+            LOCAL_STAGE1_TIMEOUT
+        } else {
+            CLOUD_STAGE1_TIMEOUT
+        };
+        let result = match endpoint {
+            ResolvedRouterEndpoint::Anthropic {
+                url,
+                use_bearer,
+                api_key,
+                model,
+                ..
+            } => {
+                call_anthropic(
+                    http_cloud,
+                    AnthropicTarget {
+                        base_url: url,
+                        use_bearer: *use_bearer,
+                        api_key,
+                        model,
+                    },
+                    messages,
+                    max_tokens,
+                    timeout,
+                )
+                .await
+            }
+            ResolvedRouterEndpoint::OpenAi {
+                url,
+                api_key,
+                model,
+                is_local,
+                ..
+            } => {
+                let http = if *is_local { http_local } else { http_cloud };
+                call_openai(
+                    http,
+                    url,
+                    api_key.as_deref(),
+                    model,
+                    messages,
+                    max_tokens,
+                    timeout,
+                )
+                .await
+            }
+        };
+        match result {
+            Ok(text) => {
+                return Ok(RouterCompletion {
+                    text,
+                    provider_label,
+                });
+            }
+            Err(err) => {
+                errors.push(format!("{provider_label}: {err}"));
+            }
+        }
+    }
+    Err(format!(
+        "all router providers failed: {}",
+        errors.join("; ")
+    ))
 }
 
 impl RouterLlmBackend for NonOrgProviderBackend {
@@ -325,50 +468,29 @@ impl RouterLlmBackend for NonOrgProviderBackend {
         max_tokens: u32,
     ) -> Pin<Box<dyn Future<Output = Result<RouterCompletion, String>> + Send + 'a>> {
         Box::pin(async move {
-            let endpoint = self.resolve().await?;
-            let provider_label = endpoint.label();
-            let http = self.core.intake().http();
-            let text = match endpoint {
-                ResolvedRouterEndpoint::Anthropic {
-                    url,
-                    use_bearer,
-                    api_key,
-                    model,
-                    ..
-                } => {
-                    call_anthropic(
-                        http, &url, use_bearer, &api_key, &model, messages, max_tokens,
-                    )
-                    .await?
-                }
-                ResolvedRouterEndpoint::OpenAi {
-                    url,
-                    api_key,
-                    model,
-                    ..
-                } => {
-                    call_openai(http, &url, api_key.as_deref(), &model, messages, max_tokens)
-                        .await?
-                }
-            };
-            Ok(RouterCompletion {
-                text,
-                provider_label,
-            })
+            let endpoints = self.resolve().await?;
+            let http_local = self.core.intake().http_local();
+            let http_cloud = self.core.intake().http_cloud();
+            complete_with_endpoints(&endpoints, http_local, http_cloud, messages, max_tokens).await
         })
     }
 }
 
+struct AnthropicTarget<'a> {
+    base_url: &'a str,
+    use_bearer: bool,
+    api_key: &'a str,
+    model: &'a str,
+}
+
 async fn call_anthropic(
     http: &reqwest::Client,
-    base_url: &str,
-    use_bearer: bool,
-    api_key: &str,
-    model: &str,
+    target: AnthropicTarget<'_>,
     messages: &[RouterMessage],
     max_tokens: u32,
+    timeout: Duration,
 ) -> Result<String, String> {
-    let endpoint = format!("{}/v1/messages", base_url.trim_end_matches('/'));
+    let endpoint = format!("{}/v1/messages", target.base_url.trim_end_matches('/'));
     let mut system_blocks = Vec::new();
     let mut chat_messages = Vec::new();
     for msg in messages {
@@ -388,7 +510,7 @@ async fn call_anthropic(
         }
     }
     let body = json!({
-        "model": model,
+        "model": target.model,
         "max_tokens": max_tokens,
         "temperature": 0.0,
         "system": system_blocks,
@@ -398,11 +520,11 @@ async fn call_anthropic(
         .post(&endpoint)
         .header("anthropic-version", "2023-06-01")
         .header("content-type", "application/json")
-        .timeout(STAGE1_TIMEOUT);
-    req = if use_bearer {
-        req.bearer_auth(api_key)
+        .timeout(timeout);
+    req = if target.use_bearer {
+        req.bearer_auth(target.api_key)
     } else {
-        req.header("x-api-key", api_key)
+        req.header("x-api-key", target.api_key)
     };
     let resp = req
         .json(&body)
@@ -425,6 +547,9 @@ async fn call_anthropic(
                 .and_then(|block| block.get("text").and_then(Value::as_str))
         })
         .ok_or_else(|| "router response missing text block".to_owned())?;
+    if text.trim().is_empty() {
+        return Err("router response returned empty text".to_owned());
+    }
     Ok(text.to_owned())
 }
 
@@ -435,14 +560,13 @@ async fn call_openai(
     model: &str,
     messages: &[RouterMessage],
     max_tokens: u32,
+    timeout: Duration,
 ) -> Result<String, String> {
     let base = base_url.trim_end_matches('/');
     let endpoint = if base.ends_with("/chat/completions") {
         base.to_owned()
-    } else if base.ends_with("/v1") {
-        format!("{base}/chat/completions")
     } else {
-        format!("{base}/v1/chat/completions")
+        format!("{base}/chat/completions")
     };
     let msgs: Vec<Value> = messages
         .iter()
@@ -457,7 +581,7 @@ async fn call_openai(
     let mut req = http
         .post(&endpoint)
         .header("content-type", "application/json")
-        .timeout(STAGE1_TIMEOUT);
+        .timeout(timeout);
     if let Some(key) = api_key {
         req = req.bearer_auth(key);
     }
@@ -477,6 +601,9 @@ async fn call_openai(
         .pointer("/choices/0/message/content")
         .and_then(Value::as_str)
         .ok_or_else(|| "router response missing choice content".to_owned())?;
+    if text.trim().is_empty() {
+        return Err("router response returned empty content".to_owned());
+    }
     Ok(text.to_owned())
 }
 
