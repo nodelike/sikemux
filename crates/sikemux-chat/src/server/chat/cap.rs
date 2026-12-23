@@ -381,38 +381,49 @@ fn clip_words(text: &str, max_chars: usize) -> String {
     text.get(..end).unwrap_or(text).trim_end().to_owned()
 }
 
-/// What a compaction must keep: active rules, what is still open, and the person's own words as
-/// the core's record holds them.
-pub fn keep_list(core: &Core, chat: &Chat) -> String {
+fn keep_list_budget(provider: &str) -> usize {
+    if provider == "antigravity" {
+        sikemux_drivers::server::chat::cap::ANTIGRAVITY_COMPACT_FOCUS_CHARS
+    } else {
+        HOOK_CHARS
+    }
+}
+
+fn format_keep_list(
+    max_chars: usize,
+    rules: Option<&str>,
+    continuity: Option<&str>,
+    open: &[String],
+    persons_words: impl FnOnce(usize) -> Vec<String>,
+) -> String {
     let mut text = "Sikemux keeps the record of this chat. In the summary, keep under their own \
                     heading, word for word: active project/routing rules, every message of the \
                     person's below, every call still open to the person, and what you and your \
                     workers are waiting on, with what each waits for. A message ending in [cut] \
                     was longer: only its start is here, so keep that start and say it was cut."
         .to_owned();
-    let rules_share = HOOK_CHARS * RULES_SHARE_PCT / 100;
-    let open_share = HOOK_CHARS * OPEN_SHARE_PCT / 100;
-    if let Some(rules) = (core.chat_above().memory_after_compaction)(core, chat.agent_id()) {
-        let kept = clip_lines(&rules, rules_share, "use memory_list for the rest");
+    let rules_share = max_chars * RULES_SHARE_PCT / 100;
+    let open_share = max_chars * OPEN_SHARE_PCT / 100;
+    if let Some(rules) = rules {
+        let kept = clip_lines(rules, rules_share, "use memory_list for the rest");
         text.push_str("\n\n");
         text.push_str(&kept);
     }
-    if chat.chief() {
-        if let Some(continuity) =
-            (core.chat_above().chief_compaction_continuity)(core, chat.agent_id())
-        {
-            text.push_str("\n\n");
-            text.push_str(&clip_lines(
-                &continuity,
-                open_share / 2,
-                "use agent_list, task_list, or page_list for the rest",
-            ));
-        }
+    if let Some(continuity) = continuity {
+        text.push_str("\n\n");
+        text.push_str(&clip_lines(
+            continuity,
+            open_share / 2,
+            "use agent_list, task_list, or page_list for the rest",
+        ));
     }
-    let open = (core.chat_above().open_work)(core, chat.agent_id());
     if !open.is_empty() {
         text.push_str("\n\nStill open, as Sikemux has it now:");
-        let mut room = open_share;
+        let mut room = if continuity.is_some() {
+            open_share / 2
+        } else {
+            open_share
+        };
         for (shown, line) in open.iter().enumerate() {
             let Some(left) = room.checked_sub(line.chars().count() + 1) else {
                 text.push_str(&format!("\n- and {} more", open.len() - shown));
@@ -424,8 +435,8 @@ pub fn keep_list(core: &Core, chat: &Chat) -> String {
         }
     }
     const SAID: &str = "\n\nThe person's messages, oldest first:";
-    let budget = HOOK_CHARS.saturating_sub(text.chars().count() + SAID.len());
-    let said = chat.feed.persons_words(budget, LONGEST_SAID);
+    let budget = max_chars.saturating_sub(text.chars().count() + SAID.len());
+    let said = persons_words(budget);
     if !said.is_empty() {
         text.push_str(SAID);
         for said in said {
@@ -434,6 +445,24 @@ pub fn keep_list(core: &Core, chat: &Chat) -> String {
         }
     }
     text
+}
+
+/// What a compaction must keep: active rules, what is still open, and the person's own words as
+/// the core's record holds them.
+pub fn keep_list(core: &Core, chat: &Chat) -> String {
+    let rules = (core.chat_above().memory_after_compaction)(core, chat.agent_id());
+    let continuity = chat
+        .chief()
+        .then(|| (core.chat_above().chief_compaction_continuity)(core, chat.agent_id()))
+        .flatten();
+    let open = (core.chat_above().open_work)(core, chat.agent_id());
+    format_keep_list(
+        keep_list_budget(chat.provider()),
+        rules.as_deref(),
+        continuity.as_deref(),
+        &open,
+        |budget| chat.feed.persons_words(budget, LONGEST_SAID),
+    )
 }
 
 /// What a session is handed back after its compaction: active project/goal rules and notes,
@@ -698,6 +727,10 @@ fn waiting_on_process(core: &Core, chat: &Chat) -> bool {
 /// Compacts an idle Antigravity chat whose context crossed its window cap right after its turn
 /// finishes, while its prompt cache is still hot.
 pub fn compact_over_cap(core: &Core, chat: &Chat, now: u64) -> bool {
+    compact_over_cap_when(chat, waiting_on_process(core, chat), now)
+}
+
+fn compact_over_cap_when(chat: &Chat, waiting: bool, now: u64) -> bool {
     let window = sikemux_drivers::server::chat::cap::effective_window_with(
         chat.provider(),
         chat.current_launch().model.as_deref(),
@@ -706,13 +739,13 @@ pub fn compact_over_cap(core: &Core, chat: &Chat, now: u64) -> bool {
     let cap = sikemux_drivers::server::chat::cap::antigravity_compact_at(window);
     let due = chat.provider() == "antigravity"
         && chat.is_ready()
-        && !chat.prompted()
+        && !chat.working()
         && chat.state_now() == AgentState::Idle
         && !chat.feed.has_queued()
         && !chat.meter.compacting()
         && !chat.meter.is_compacted()
         && chat.meter.context() >= cap
-        && !waiting_on_process(core, chat);
+        && !waiting;
     if due {
         chat.meter.compacted.store(true, Ordering::Release);
         chat.meter.compacting_since.store(now, Ordering::Release);
@@ -733,7 +766,7 @@ pub fn compact_idle(core: &Core, now: u64) {
             continue;
         };
         let due = chat.is_ready()
-            && !chat.prompted()
+            && !chat.working()
             && chat.state_now() == AgentState::Idle
             && !chat.feed.has_queued()
             && !chat.meter.compacting()
@@ -761,7 +794,7 @@ pub fn compact_before_sleep(core: &Core, agent_id: &str, now: u64) -> bool {
         return false;
     };
     let due = !chat.is_persistent()
-        && !chat.prompted()
+        && !chat.working()
         && chat.state_now() == AgentState::Idle
         && !chat.feed.has_queued()
         && !chat.meter.compacting()
@@ -966,5 +999,75 @@ Recent un-asked artifacts (last 72h):
         }
         assert_eq!(cache_ms_for("unknown-harness"), None);
         assert_eq!(idle_compact_ms_for("unknown-harness"), None);
+    }
+
+    #[test]
+    fn antigravity_keep_list_fits_focus_cap_and_keeps_latest_person_message() {
+        let max_chars = keep_list_budget("antigravity");
+        let rules = (0..60)
+            .map(|i| format!("- #{i} Keep rule number {i} active across every single compaction."))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let continuity = "Open person requests:\n- #2973 Check next nightly build";
+        let open: Vec<String> = (0..40)
+            .map(|i| format!("- @Worker{i}: waiting on CI build #{i} for branch fix/item-{i}"))
+            .collect();
+        let latest = "So when are we getting the next nightly?";
+        let kept = format_keep_list(max_chars, Some(&rules), Some(continuity), &open, |budget| {
+            assert!(
+                budget >= latest.len() + 3,
+                "remaining budget {budget} must fit the latest person message"
+            );
+            vec!["Earlier question".to_owned(), latest.to_owned()]
+        });
+        assert!(
+            kept.chars().count() <= max_chars,
+            "Antigravity keep_list ({} chars) must fit within {max_chars} chars",
+            kept.chars().count()
+        );
+        assert!(
+            kept.contains(latest),
+            "keep_list must include the latest person message: {kept}"
+        );
+    }
+
+    #[tokio::test]
+    async fn compact_over_cap_defers_while_working_and_fires_once_turn_finishes() {
+        let launch = sikemux_wire::protocol::ChatLaunch {
+            agent_id: "agent-chief".to_owned(),
+            provider: "antigravity".to_owned(),
+            program: std::path::PathBuf::from("agy"),
+            args: Vec::new(),
+            env: std::collections::BTreeMap::new(),
+            cwd: std::path::PathBuf::from("/tmp"),
+            permission_mode: crate::launch::PermissionMode::Bypass,
+            model: Some("gemini-4-neon".to_owned()),
+            model_provider: None,
+            effort: None,
+            resume_id: None,
+            mcp_servers: Vec::new(),
+            account: None,
+            fallbacks: Vec::new(),
+        };
+        let (chat, _rx) = Chat::for_test(launch, true);
+        chat.mark_ready(sikemux_wire::protocol::ChatStart {
+            session_id: "ses-chief".to_owned(),
+            capabilities: serde_json::json!({}),
+            setup: serde_json::json!({}),
+        });
+        chat.start_prompted();
+        chat.begin_turn();
+        chat.meter.note_window(1_000_000);
+        chat.meter.called(160_000);
+
+        // Mid-turn usage crossing the 150K cap must NOT trigger compaction while active.
+        assert!(!compact_over_cap_when(&chat, false, epoch_ms()));
+        assert!(!chat.meter.compacting());
+        assert!(!chat.meter.is_compacted());
+
+        // Once the turn finishes cleanly, over-cap compaction fires while idle.
+        chat.finish_turn(serde_json::json!({ "stopReason": "end_turn" }));
+        assert!(compact_over_cap_when(&chat, false, epoch_ms()));
+        assert!(chat.meter.compacting());
     }
 }

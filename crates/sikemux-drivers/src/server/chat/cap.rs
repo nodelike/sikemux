@@ -2,8 +2,7 @@ use serde_json::{json, Value};
 
 pub const CLAUDE_WINDOW: u64 = 183_000;
 pub const ANTIGRAVITY_AUTO_COMPACT: u64 = 150_000;
-pub const ANTIGRAVITY_MID_TURN_COMPACT_STEP: u64 = 30_000;
-pub const ANTIGRAVITY_MAX_MID_TURN_COMPACTIONS: u32 = 8;
+pub const ANTIGRAVITY_COMPACT_FOCUS_CHARS: usize = 4_000;
 pub const ANTIGRAVITY_COMPACT_ENV_KEY: &str = "AGY_CLI_AUTO_COMPACT_OVERRIDE";
 const FABLE_WINDOW: u64 = 283_000;
 const RESERVE: u64 = 33_000;
@@ -34,13 +33,6 @@ pub fn antigravity_compact_at(window: u64) -> u64 {
         return ANTIGRAVITY_AUTO_COMPACT;
     }
     window_pct(window, 75, 64_000, ANTIGRAVITY_AUTO_COMPACT)
-}
-
-pub fn antigravity_mid_turn_step(window: u64) -> u64 {
-    if window == 0 {
-        return ANTIGRAVITY_MID_TURN_COMPACT_STEP;
-    }
-    window_pct(window, 15, 16_000, ANTIGRAVITY_MID_TURN_COMPACT_STEP)
 }
 
 pub fn effective_window(provider: &str, model: Option<&str>) -> u64 {

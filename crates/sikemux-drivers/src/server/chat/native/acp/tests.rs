@@ -125,10 +125,27 @@ fn antigravity_compact_focus_keeps_rules_and_falls_back_when_empty() {
     let cut = antigravity_compact_focus(&huge);
     assert!(cut.ends_with(" [cut]"));
     assert!(cut.chars().count() <= ANTIGRAVITY_COMPACT_FOCUS_CHARS + 6);
+
+    let rules_and_open = "r".repeat(ANTIGRAVITY_COMPACT_FOCUS_CHARS + 2_000);
+    let latest = "So when are we getting the next nightly?";
+    let with_person = format!(
+        "{rules_and_open}\n\nThe person's messages, oldest first:\n- Earlier question\n- {latest}"
+    );
+    let focused = antigravity_compact_focus(&with_person);
+    assert!(
+        focused.contains(latest),
+        "antigravity_compact_focus must preserve the latest person message: {focused}"
+    );
+    assert!(
+        focused.chars().count() <= ANTIGRAVITY_COMPACT_FOCUS_CHARS,
+        "antigravity_compact_focus exceeded cap: {}",
+        focused.chars().count()
+    );
 }
 
 struct StubSink {
     ended: Mutex<Vec<(u64, TurnEnd)>>,
+    called: Mutex<Vec<u64>>,
     compacted: Mutex<Vec<u64>>,
     updates: Mutex<Vec<Value>>,
     questions: Mutex<Vec<Value>>,
@@ -136,6 +153,7 @@ struct StubSink {
     after_compact: Mutex<Option<String>>,
     gifs: std::sync::atomic::AtomicBool,
     account_moved: std::sync::atomic::AtomicBool,
+    keep: Mutex<String>,
     done: tokio::sync::Notify,
 }
 
@@ -143,6 +161,7 @@ impl StubSink {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             ended: Mutex::new(Vec::new()),
+            called: Mutex::new(Vec::new()),
             compacted: Mutex::new(Vec::new()),
             updates: Mutex::new(Vec::new()),
             questions: Mutex::new(Vec::new()),
@@ -150,6 +169,7 @@ impl StubSink {
             after_compact: Mutex::new(None),
             gifs: std::sync::atomic::AtomicBool::new(true),
             account_moved: std::sync::atomic::AtomicBool::new(false),
+            keep: Mutex::new(String::new()),
             done: tokio::sync::Notify::new(),
         })
     }
@@ -191,12 +211,14 @@ impl super::super::session::Told for StubSink {
     }
     fn compaction_over(&self) {}
     fn keep_list(&self) -> String {
-        String::new()
+        self.keep.locked().clone()
     }
     fn after_compaction(&self) -> Option<String> {
         self.after_compact.locked().clone()
     }
-    fn called(&self, _context: u64) {}
+    fn called(&self, context: u64) {
+        self.called.locked().push(context);
+    }
     fn compacted(&self, context: u64) {
         self.compacted.locked().push(context);
     }
@@ -463,9 +485,8 @@ async fn antigravity_non_cancel_error_still_refuses_immediately() {
 }
 
 #[tokio::test]
-async fn antigravity_mid_turn_150k_cap_waits_for_tool_completion_then_compacts_and_resumes() {
+async fn antigravity_mid_turn_usage_over_cap_never_cancels_parallel_tools_or_injects_compact() {
     let (mut driver, sink, mut rx) = test_driver();
-    *sink.after_compact.locked() = Some("Rules:\n- #1 Keep tests green.".to_owned());
     {
         let mut turns = driver.turns.locked();
         turns.prompted = 1;
@@ -473,245 +494,42 @@ async fn antigravity_mid_turn_150k_cap_waits_for_tool_completion_then_compacts_a
         turns.native_compact = true;
         turns.session_id = "ses-cap".to_owned();
         turns.context_window = 1_000_000;
-        turns.next_compact_at = turns.compact_threshold();
     }
     driver
-        .send_prompt(1, json!({ "sessionId": "ses-cap", "prompt": ["work"] }))
+        .send_prompt(
+            1,
+            json!({ "sessionId": "ses-cap", "prompt": ["So when are we getting the next nightly?"] }),
+        )
         .expect("initial prompt");
     let initial = rx.recv().await.expect("initial session/prompt");
 
-    // 149K on a 1M model stays below the 150K cap.
-    driver.message(json!({
-        "jsonrpc": "2.0",
-        "method": CLIENT_METHOD_NAMES.session_update,
-        "params": {
-            "sessionId": "ses-cap",
-            "update": {
-                "sessionUpdate": "usage_update",
-                "used": 149_000,
-                "size": 1_000_000
+    // Start a parallel batch of tools (run_command + 2x trigger_add).
+    for (id, name) in [
+        ("tc-cmd", "run_command"),
+        ("tc-trig-1", "trigger_add"),
+        ("tc-trig-2", "trigger_add"),
+    ] {
+        driver.message(json!({
+            "jsonrpc": "2.0",
+            "method": CLIENT_METHOD_NAMES.session_update,
+            "params": {
+                "sessionId": "ses-cap",
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": id,
+                    "status": "in_progress",
+                    "name": name
+                }
             }
-        }
-    }));
-    assert_eq!(driver.turns.locked().mid_turn_compact, MidTurnCompact::Idle);
-
-    // Tool call is in progress when usage crosses the 150K cap: must NOT cancel mid-tool.
-    driver.message(json!({
-        "jsonrpc": "2.0",
-        "method": CLIENT_METHOD_NAMES.session_update,
-        "params": {
-            "sessionId": "ses-cap",
-            "update": {
-                "sessionUpdate": "tool_call",
-                "toolCallId": "tc-1",
-                "status": "in_progress",
-                "name": "run_command"
-            }
-        }
-    }));
-    driver.message(json!({
-        "jsonrpc": "2.0",
-        "method": CLIENT_METHOD_NAMES.session_update,
-        "params": {
-            "sessionId": "ses-cap",
-            "update": {
-                "sessionUpdate": "usage_update",
-                "used": 156_000,
-                "size": 1_000_000
-            }
-        }
-    }));
-    assert!(
-        tokio::time::timeout(Duration::from_millis(80), rx.recv())
-            .await
-            .is_err(),
-        "must not cancel while tool call tc-1 is still running"
-    );
-    assert_eq!(
-        driver.turns.locked().mid_turn_compact,
-        MidTurnCompact::Pending
-    );
-
-    // Once tc-1 completes, the driver hits a clean step boundary and pauses with session/cancel.
-    driver.message(json!({
-        "jsonrpc": "2.0",
-        "method": CLIENT_METHOD_NAMES.session_update,
-        "params": {
-            "sessionId": "ses-cap",
-            "update": {
-                "sessionUpdate": "tool_call_update",
-                "toolCallId": "tc-1",
-                "status": "completed"
-            }
-        }
-    }));
-    let cancel = tokio::time::timeout(Duration::from_secs(1), rx.recv())
-        .await
-        .expect("session/cancel sent")
-        .expect("cancel payload");
-    assert_eq!(cancel["method"], AGENT_METHOD_NAMES.session_cancel);
-    assert!(sink.ended.locked().is_empty());
-
-    // The paused prompt returns cancelled -> driver runs /compact without ending the turn.
-    driver.message(json!({
-        "jsonrpc": "2.0",
-        "id": initial["id"],
-        "result": { "stopReason": "cancelled" }
-    }));
-    let compact_req = tokio::time::timeout(Duration::from_secs(1), rx.recv())
-        .await
-        .expect("/compact sent")
-        .expect("compact payload");
-    assert_eq!(compact_req["method"], AGENT_METHOD_NAMES.session_prompt);
-    let compact_text = compact_req["params"]["prompt"][0]["text"]
-        .as_str()
-        .expect("compact text");
-    assert!(compact_text.starts_with("/compact "), "{compact_text}");
-    assert!(sink.ended.locked().is_empty());
-
-    // Antigravity reports compacted context size and finishes /compact.
-    driver.message(json!({
-        "jsonrpc": "2.0",
-        "method": CLIENT_METHOD_NAMES.session_update,
-        "params": {
-            "sessionId": "ses-cap",
-            "update": {
-                "sessionUpdate": "usage_update",
-                "used": 22_000,
-                "size": 1_000_000
-            }
-        }
-    }));
-    driver.message(json!({
-        "jsonrpc": "2.0",
-        "id": compact_req["id"],
-        "result": { "stopReason": "end_turn" }
-    }));
-
-    // Driver records compaction and seamlessly resumes the same logical turn with rules.
-    let resume_req = tokio::time::timeout(Duration::from_secs(1), rx.recv())
-        .await
-        .expect("continuation prompt sent")
-        .expect("resume payload");
-    assert_eq!(resume_req["method"], AGENT_METHOD_NAMES.session_prompt);
-    let resume_text = resume_req["params"]["prompt"][0]["text"]
-        .as_str()
-        .expect("resume text");
-    assert!(resume_text.contains("Keep tests green"), "{resume_text}");
-    assert!(resume_text.contains(MID_TURN_CONTINUE), "{resume_text}");
-    assert_eq!(*sink.compacted.locked(), vec![22_000]);
-    assert!(sink.ended.locked().is_empty());
-
-    // Resumed turn finishes normally and closes turn 1 once.
-    driver.message(json!({
-        "jsonrpc": "2.0",
-        "id": resume_req["id"],
-        "result": { "stopReason": "end_turn" }
-    }));
-    let (turn, end) = tokio::time::timeout(Duration::from_secs(1), sink.next_end())
-        .await
-        .expect("turn ends");
-    assert_eq!(turn, 1);
-    assert!(matches!(end, TurnEnd::Completed(_)));
-}
-
-#[tokio::test]
-async fn antigravity_mid_turn_compact_does_not_loop_when_post_compact_stays_high() {
-    let mut turns = Turns {
-        prompted: 1,
-        unanswered: 1,
-        native_compact: true,
-        session_id: "ses-high".to_owned(),
-        context_window: 200_000,
-        next_compact_at: crate::server::chat::cap::ANTIGRAVITY_AUTO_COMPACT,
-        ..Turns::default()
-    };
-    assert!(!turns.mid_turn_compact_due(149_999));
-    assert!(turns.mid_turn_compact_due(150_000));
-
-    // Simulate post-compact usage staying at 155K on a 200K model: next trigger bumps by 30K step.
-    turns.next_compact_at = turns
-        .compact_threshold()
-        .max(155_000 + turns.compact_step());
-    assert!(!turns.mid_turn_compact_due(160_000));
-    assert!(!turns.mid_turn_compact_due(184_999));
-    assert!(turns.mid_turn_compact_due(185_000));
-
-    // 1M window caps at 150K with 30K backoff step so long-context sessions stay lean.
-    turns.context_window = 1_000_000;
-    turns.next_compact_at = turns.compact_threshold();
-    assert!(!turns.mid_turn_compact_due(149_999));
-    assert!(turns.mid_turn_compact_due(150_000));
-    turns.next_compact_at = turns
-        .compact_threshold()
-        .max(155_000 + turns.compact_step());
-    assert!(!turns.mid_turn_compact_due(184_999));
-    assert!(turns.mid_turn_compact_due(185_000));
-
-    // Smaller windows scale proportionally.
-    turns.context_window = 128_000;
-    turns.next_compact_at = turns.compact_threshold();
-    assert!(!turns.mid_turn_compact_due(95_999));
-    assert!(turns.mid_turn_compact_due(96_000));
-
-    // Reaching max compactions stops further mid-turn triggers.
-    turns.mid_turn_compactions = crate::server::chat::cap::ANTIGRAVITY_MAX_MID_TURN_COMPACTIONS;
-    assert!(!turns.mid_turn_compact_due(300_000));
-}
-
-#[tokio::test]
-async fn antigravity_mid_turn_compact_preserves_in_compact_continuation_without_extra_prompt() {
-    let (mut driver, sink, mut rx) = test_driver();
-    *sink.after_compact.locked() = Some("Keep tests green".to_owned());
-    {
-        let mut turns = driver.turns.locked();
-        turns.prompted = 1;
-        turns.unanswered = 1;
-        turns.native_compact = true;
-        turns.session_id = "ses-cont".to_owned();
-        turns.context_window = 1_000_000;
-        turns.next_compact_at = turns.compact_threshold();
+        }));
     }
-    driver
-        .send_prompt(1, json!({ "sessionId": "ses-cont", "prompt": ["work"] }))
-        .expect("initial prompt");
-    let initial = rx.recv().await.expect("initial session/prompt");
 
+    // Mid-turn usage crosses the 150K cap while tools are running.
     driver.message(json!({
         "jsonrpc": "2.0",
         "method": CLIENT_METHOD_NAMES.session_update,
         "params": {
-            "sessionId": "ses-cont",
-            "update": {
-                "sessionUpdate": "usage_update",
-                "used": 156_000,
-                "size": 1_000_000
-            }
-        }
-    }));
-    let cancel = tokio::time::timeout(Duration::from_secs(1), rx.recv())
-        .await
-        .expect("session/cancel sent")
-        .expect("cancel payload");
-    assert_eq!(cancel["method"], AGENT_METHOD_NAMES.session_cancel);
-
-    driver.message(json!({
-        "jsonrpc": "2.0",
-        "id": initial["id"],
-        "result": { "stopReason": "cancelled" }
-    }));
-    let compact_req = tokio::time::timeout(Duration::from_secs(1), rx.recv())
-        .await
-        .expect("/compact sent")
-        .expect("compact payload");
-    assert_eq!(compact_req["method"], AGENT_METHOD_NAMES.session_prompt);
-
-    // Antigravity runs the rest of the task and emits its final report inside /compact itself.
-    driver.message(json!({
-        "jsonrpc": "2.0",
-        "method": CLIENT_METHOD_NAMES.session_update,
-        "params": {
-            "sessionId": "ses-cont",
+            "sessionId": "ses-cap",
             "update": {
                 "sessionUpdate": "usage_update",
                 "used": 165_000,
@@ -719,191 +537,77 @@ async fn antigravity_mid_turn_compact_preserves_in_compact_continuation_without_
             }
         }
     }));
-    driver.message(json!({
-        "jsonrpc": "2.0",
-        "method": CLIENT_METHOD_NAMES.session_update,
-        "params": {
-            "sessionId": "ses-cont",
-            "update": {
-                "sessionUpdate": "tool_call",
-                "toolCallId": "tc-post",
-                "status": "in_progress",
-                "name": "read_file"
+
+    // Even as every tool completes and hits a step boundary, Antigravity must NOT receive
+    // session/cancel or /compact mid-turn.
+    for id in ["tc-cmd", "tc-trig-1", "tc-trig-2"] {
+        driver.message(json!({
+            "jsonrpc": "2.0",
+            "method": CLIENT_METHOD_NAMES.session_update,
+            "params": {
+                "sessionId": "ses-cap",
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": id,
+                    "status": "completed"
+                }
             }
-        }
-    }));
+        }));
+    }
+
+    // Another high usage update at a clean boundary with zero tools running still must not
+    // interrupt the active turn.
     driver.message(json!({
         "jsonrpc": "2.0",
         "method": CLIENT_METHOD_NAMES.session_update,
         "params": {
-            "sessionId": "ses-cont",
-            "update": {
-                "sessionUpdate": "agent_message_chunk",
-                "content": { "type": "text", "text": "Both PRs are open and verified." }
-            }
-        }
-    }));
-    driver.message(json!({
-        "jsonrpc": "2.0",
-        "method": CLIENT_METHOD_NAMES.session_update,
-        "params": {
-            "sessionId": "ses-cont",
+            "sessionId": "ses-cap",
             "update": {
                 "sessionUpdate": "usage_update",
-                "used": 28_000,
+                "used": 172_000,
                 "size": 1_000_000
             }
         }
     }));
-    driver.message(json!({
-        "jsonrpc": "2.0",
-        "id": compact_req["id"],
-        "result": { "stopReason": "end_turn" }
-    }));
-
-    // Turn 1 ends directly with the in-/compact report preserved and no redundant resume prompt.
-    let (turn, end) = tokio::time::timeout(Duration::from_secs(1), sink.next_end())
-        .await
-        .expect("turn ends");
-    assert_eq!(turn, 1);
-    assert!(matches!(end, TurnEnd::Completed(_)));
-    assert_eq!(*sink.compacted.locked(), vec![28_000]);
-    assert_eq!(*sink.work_started.locked(), 0);
     assert!(
-        sink.updates
-            .locked()
-            .iter()
-            .any(|u| u.pointer("/content/text").and_then(Value::as_str)
-                == Some("Both PRs are open and verified.")),
-        "final report emitted during /compact must not be dropped"
-    );
-    assert!(
-        tokio::time::timeout(Duration::from_millis(80), rx.recv())
+        tokio::time::timeout(Duration::from_millis(350), rx.recv())
             .await
             .is_err(),
-        "must not send redundant MID_TURN_CONTINUE prompt when /compact already continued"
+        "must never send session/cancel or /compact mid-turn"
     );
-}
+    assert!(!driver.turns.locked().compacting);
+    assert!(sink.ended.locked().is_empty());
 
-#[tokio::test]
-async fn antigravity_mid_turn_compact_suppresses_canned_compact_ack_and_preserves_turn() {
-    let (mut driver, sink, mut rx) = test_driver();
-    {
-        let mut turns = driver.turns.locked();
-        turns.prompted = 1;
-        turns.unanswered = 1;
-        turns.native_compact = true;
-        turns.session_id = "ses-ack".to_owned();
-        turns.context_window = 1_000_000;
-        turns.next_compact_at = turns.compact_threshold();
-    }
-    driver
-        .send_prompt(1, json!({ "sessionId": "ses-ack", "prompt": ["audit"] }))
-        .expect("initial prompt");
-    let initial = rx.recv().await.expect("initial session/prompt");
-
+    // The assistant emits its visible reply and ends the turn cleanly.
     driver.message(json!({
         "jsonrpc": "2.0",
         "method": CLIENT_METHOD_NAMES.session_update,
         "params": {
-            "sessionId": "ses-ack",
+            "sessionId": "ses-cap",
             "update": {
-                "sessionUpdate": "usage_update",
-                "used": 156_000,
-                "size": 1_000_000
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Next nightly builds at 00:00 UTC." }
             }
         }
     }));
-    let cancel = tokio::time::timeout(Duration::from_secs(1), rx.recv())
-        .await
-        .expect("session/cancel sent")
-        .expect("cancel payload");
-    assert_eq!(cancel["method"], AGENT_METHOD_NAMES.session_cancel);
-
     driver.message(json!({
         "jsonrpc": "2.0",
         "id": initial["id"],
-        "result": { "stopReason": "cancelled" }
-    }));
-    let compact_req = tokio::time::timeout(Duration::from_secs(1), rx.recv())
-        .await
-        .expect("/compact sent")
-        .expect("compact payload");
-    assert_eq!(compact_req["method"], AGENT_METHOD_NAMES.session_prompt);
-
-    // Antigravity streams its canned compaction acknowledgement across multiple chunks.
-    driver.message(json!({
-        "jsonrpc": "2.0",
-        "method": CLIENT_METHOD_NAMES.session_update,
-        "params": {
-            "sessionId": "ses-ack",
-            "update": {
-                "sessionUpdate": "agent_message_chunk",
-                "content": { "type": "text", "text": "Context compacted." }
-            }
-        }
-    }));
-    driver.message(json!({
-        "jsonrpc": "2.0",
-        "method": CLIENT_METHOD_NAMES.session_update,
-        "params": {
-            "sessionId": "ses-ack",
-            "update": {
-                "sessionUpdate": "agent_message_chunk",
-                "content": { "type": "text", "text": " Ready for the next instruction." }
-            }
-        }
-    }));
-    driver.message(json!({
-        "jsonrpc": "2.0",
-        "method": CLIENT_METHOD_NAMES.session_update,
-        "params": {
-            "sessionId": "ses-ack",
-            "update": {
-                "sessionUpdate": "usage_update",
-                "used": 24_000,
-                "size": 1_000_000
-            }
-        }
-    }));
-    driver.message(json!({
-        "jsonrpc": "2.0",
-        "id": compact_req["id"],
         "result": { "stopReason": "end_turn" }
     }));
 
-    // Canned ack must NOT be forwarded into the feed and must NOT finish the turn;
-    // the driver must resume with MID_TURN_CONTINUE instead.
-    let resume = tokio::time::timeout(Duration::from_secs(1), rx.recv())
-        .await
-        .expect("MID_TURN_CONTINUE prompt sent")
-        .expect("resume payload");
-    assert_eq!(resume["method"], AGENT_METHOD_NAMES.session_prompt);
-    assert!(
-        !sink.updates.locked().iter().any(|u| {
-            u.pointer("/content/text")
-                .and_then(Value::as_str)
-                .is_some_and(|text| text.contains("Context compacted"))
-        }),
-        "canned compaction ack must never leak into chat feed"
-    );
-    assert!(
-        tokio::time::timeout(Duration::from_millis(80), sink.next_end())
-            .await
-            .is_err(),
-        "turn must not end on canned compaction ack"
-    );
-
-    driver.message(json!({
-        "jsonrpc": "2.0",
-        "id": resume["id"],
-        "result": { "stopReason": "end_turn" }
-    }));
     let (turn, end) = tokio::time::timeout(Duration::from_secs(1), sink.next_end())
         .await
-        .expect("turn ends once resumed prompt finishes");
+        .expect("turn ends cleanly");
     assert_eq!(turn, 1);
     assert!(matches!(end, TurnEnd::Completed(_)));
+    assert_eq!(*sink.called.locked(), vec![165_000, 172_000]);
+    assert!(sink
+        .updates
+        .locked()
+        .iter()
+        .any(|u| u.pointer("/content/text").and_then(Value::as_str)
+            == Some("Next nightly builds at 00:00 UTC.")));
 }
 
 #[tokio::test]
@@ -991,186 +695,24 @@ async fn antigravity_idle_compact_suppresses_late_compact_ack_and_never_starts_u
     );
 }
 
-#[tokio::test]
-async fn antigravity_mid_turn_compact_survives_core_handover_without_hiding_updates_or_sticking() {
-    let (mut driver, _old_sink, mut old_rx) = test_driver();
-    {
-        let mut turns = driver.turns.locked();
-        turns.prompted = 1;
-        turns.unanswered = 1;
-        turns.native_compact = true;
-        turns.session_id = "ses-handover".to_owned();
-        turns.context_window = 1_000_000;
-        turns.next_compact_at = turns.compact_threshold();
-    }
-    driver
-        .send_prompt(
-            1,
-            json!({ "sessionId": "ses-handover", "prompt": ["work"] }),
-        )
-        .expect("initial prompt");
-    let initial = old_rx.recv().await.expect("initial session/prompt");
-
-    driver.message(json!({
-        "jsonrpc": "2.0",
-        "method": CLIENT_METHOD_NAMES.session_update,
-        "params": {
-            "sessionId": "ses-handover",
-            "update": {
-                "sessionUpdate": "usage_update",
-                "used": 156_000,
-                "size": 1_000_000
-            }
-        }
-    }));
-    let cancel = tokio::time::timeout(Duration::from_secs(1), old_rx.recv())
-        .await
-        .expect("session/cancel sent")
-        .expect("cancel payload");
-    assert_eq!(cancel["method"], AGENT_METHOD_NAMES.session_cancel);
-
-    driver.message(json!({
-        "jsonrpc": "2.0",
-        "id": initial["id"],
-        "result": { "stopReason": "cancelled" }
-    }));
-    let compact_req = tokio::time::timeout(Duration::from_secs(1), old_rx.recv())
-        .await
-        .expect("/compact sent")
-        .expect("compact payload");
-    assert_eq!(compact_req["method"], AGENT_METHOD_NAMES.session_prompt);
-
-    // Simulate core handover while /compact is still in flight.
-    let rpc_state = driver.rpc.state();
-    assert!(
-        rpc_state
-            .waiting
-            .iter()
-            .any(|(_, purpose)| *purpose == Purpose::MidTurnCompact(1)),
-        "in-flight mid-turn /compact must carry Purpose::MidTurnCompact across handover"
-    );
-    let frozen_turns = serde_json::to_value(&*driver.turns.locked()).expect("serialize turns");
-    let frozen_rpc = serde_json::to_value(&rpc_state).expect("serialize rpc");
-    drop(driver);
-
-    let mut restored_turns: Turns =
-        serde_json::from_value(frozen_turns).expect("deserialize turns");
-    let restored_rpc: RpcState = serde_json::from_value(frozen_rpc).expect("deserialize rpc");
-    let reconciled = reconcile_adopted_turns(&mut restored_turns, &restored_rpc.waiting, true);
-    assert!(!reconciled.stale_compacting);
-    assert!(reconciled.resume_mid_turn_compact.is_none());
-    assert!(reconciled.orphaned_turn.is_none());
-    assert!(!restored_turns.hides_updates());
-
-    let (writer, _new_rx) = Writer::test_pipe();
-    let new_sink = StubSink::new();
-    let mut adopted = Driver {
-        rpc: Rpc::restored(writer, restored_rpc),
-        sink: Sink::new(new_sink.clone()),
-        turns: Arc::new(Mutex::new(restored_turns)),
-        servers: Arc::from([]),
-        compact: COMPACT,
-        free_models: false,
-        antigravity: true,
-        account_config: None,
-        subagents: Default::default(),
-        gateway_calls: Arc::default(),
-        asked_questions: Arc::default(),
-    };
-
-    // Tool calls and messages arriving after core takeover must remain visible.
-    adopted.message(json!({
-        "jsonrpc": "2.0",
-        "method": CLIENT_METHOD_NAMES.session_update,
-        "params": {
-            "sessionId": "ses-handover",
-            "update": {
-                "sessionUpdate": "tool_call",
-                "toolCallId": "tc-after-takeover",
-                "status": "in_progress",
-                "name": "git_commit"
-            }
-        }
-    }));
-    adopted.message(json!({
-        "jsonrpc": "2.0",
-        "method": CLIENT_METHOD_NAMES.session_update,
-        "params": {
-            "sessionId": "ses-handover",
-            "update": {
-                "sessionUpdate": "agent_message_chunk",
-                "content": { "type": "text", "text": "Committed and pushed." }
-            }
-        }
-    }));
-    adopted.message(json!({
-        "jsonrpc": "2.0",
-        "method": CLIENT_METHOD_NAMES.session_update,
-        "params": {
-            "sessionId": "ses-handover",
-            "update": {
-                "sessionUpdate": "usage_update",
-                "used": 26_000,
-                "size": 1_000_000
-            }
-        }
-    }));
-    assert!(
-        new_sink
-            .updates
-            .locked()
-            .iter()
-            .any(|u| u["toolCallId"] == "tc-after-takeover"),
-        "tool calls after takeover must not be hidden"
-    );
-    assert!(
-        new_sink
-            .updates
-            .locked()
-            .iter()
-            .any(|u| u.pointer("/content/text").and_then(Value::as_str)
-                == Some("Committed and pushed.")),
-        "messages after takeover must not be hidden"
-    );
-
-    // When agy finishes /compact after takeover, turn 1 must complete instead of sticking.
-    adopted.message(json!({
-        "jsonrpc": "2.0",
-        "id": compact_req["id"],
-        "result": { "stopReason": "end_turn" }
-    }));
-    let (turn, end) = tokio::time::timeout(Duration::from_secs(1), new_sink.next_end())
-        .await
-        .expect("turn ends after adopted /compact completes");
-    assert_eq!(turn, 1);
-    assert!(matches!(end, TurnEnd::Completed(_)));
-    assert_eq!(*new_sink.compacted.locked(), vec![26_000]);
-    assert!(!adopted.turns.locked().compacting);
-}
-
 #[test]
 fn adopted_stale_compacting_without_waiting_request_clears_and_ends_orphaned_turn() {
     let mut idle_turns = Turns {
         compacting: true,
-        mid_turn_compact: MidTurnCompact::Idle,
         session_id: "ses-old".to_owned(),
         ..Turns::default()
     };
     assert!(idle_turns.hides_updates());
     let adopted = reconcile_adopted_turns(&mut idle_turns, &[], false);
     assert!(adopted.stale_compacting);
-    assert!(adopted.resume_mid_turn_compact.is_none());
     assert!(adopted.orphaned_turn.is_none());
     assert!(!idle_turns.compacting);
     assert!(!idle_turns.hides_updates());
 
-    // Matches a pre-fix mid-turn /compact handover: running=true, compacting=true,
-    // mid_turn_compact=Idle, unanswered=0, waiting=[]. Must not leave working stuck forever.
     let mut wedged = Turns {
         prompted: 1,
         unanswered: 0,
         compacting: true,
-        mid_turn_compact: MidTurnCompact::Idle,
         steered_during_compact: vec![
             BufferedSteer {
                 text: "Done".to_owned(),
@@ -1186,7 +728,6 @@ fn adopted_stale_compacting_without_waiting_request_clears_and_ends_orphaned_tur
     };
     let adopted = reconcile_adopted_turns(&mut wedged, &[], true);
     assert!(adopted.stale_compacting);
-    assert!(adopted.resume_mid_turn_compact.is_none());
     assert!(matches!(
         adopted.orphaned_turn,
         Some((1, TurnEnd::Refused(_)))
@@ -1194,189 +735,17 @@ fn adopted_stale_compacting_without_waiting_request_clears_and_ends_orphaned_tur
     assert!(!wedged.compacting);
     assert!(wedged.steered_during_compact.is_empty());
 
-    // When a steer prompt is already waiting for the turn, clearing stale Compacting must
-    // keep the turn alive instead of resuming /compact or ending the turn.
-    let mut steered = Turns {
+    let mut active_prompt = Turns {
         prompted: 1,
         unanswered: 1,
         compacting: true,
-        mid_turn_compact: MidTurnCompact::Compacting { turn: 1 },
-        mid_turn_compact_continued: true,
-        session_id: "ses-steered".to_owned(),
+        session_id: "ses-active".to_owned(),
         ..Turns::default()
     };
-    let adopted = reconcile_adopted_turns(&mut steered, &[(7, Purpose::Prompt(1))], true);
+    let adopted = reconcile_adopted_turns(&mut active_prompt, &[(7, Purpose::Prompt(1))], true);
     assert!(adopted.stale_compacting);
-    assert!(adopted.resume_mid_turn_compact.is_none());
     assert!(adopted.orphaned_turn.is_none());
-    assert_eq!(steered.mid_turn_compact, MidTurnCompact::Idle);
-    assert!(!steered.compacting);
-}
-
-#[tokio::test]
-async fn antigravity_steers_live_after_mid_turn_compact_continues() {
-    let (mut driver, sink, mut rx) = test_driver();
-    {
-        let mut turns = driver.turns.locked();
-        turns.prompted = 1;
-        turns.unanswered = 1;
-        turns.native_compact = true;
-        turns.session_id = "ses-steer-compact".to_owned();
-        turns.context_window = 1_000_000;
-        turns.next_compact_at = turns.compact_threshold();
-    }
-    driver
-        .send_prompt(
-            1,
-            json!({ "sessionId": "ses-steer-compact", "prompt": ["work"] }),
-        )
-        .expect("initial prompt");
-    let initial = rx.recv().await.expect("initial session/prompt");
-
-    driver.message(json!({
-        "jsonrpc": "2.0",
-        "method": CLIENT_METHOD_NAMES.session_update,
-        "params": {
-            "sessionId": "ses-steer-compact",
-            "update": { "sessionUpdate": "usage_update", "used": 156_000, "size": 1_000_000 }
-        }
-    }));
-    let _cancel = tokio::time::timeout(Duration::from_secs(1), rx.recv())
-        .await
-        .expect("cancel")
-        .expect("cancel payload");
-    driver.message(json!({
-        "jsonrpc": "2.0",
-        "id": initial["id"],
-        "result": { "stopReason": "cancelled" }
-    }));
-    let compact_req = tokio::time::timeout(Duration::from_secs(1), rx.recv())
-        .await
-        .expect("/compact sent")
-        .expect("compact payload");
-    assert_eq!(compact_req["method"], AGENT_METHOD_NAMES.session_prompt);
-
-    // Steer arriving BEFORE checkpoint finishes is buffered, not sent immediately.
-    let buffered = driver
-        .steer_into_turn(
-            "ses-steer-compact",
-            false,
-            false,
-            Prompt {
-                message_id: None,
-                text: "OTP: 111111".to_owned(),
-                paths: Vec::new(),
-                context: Vec::new(),
-                letter: true,
-                resent: false,
-            },
-        )
-        .expect("buffered steer");
-    assert_eq!(buffered, Steered::Injected);
-    assert!(
-        tokio::time::timeout(Duration::from_millis(50), rx.recv())
-            .await
-            .is_err(),
-        "steer during checkpoint must wait until continuation begins"
-    );
-
-    // Once agy starts continuing inside /compact, the buffered steer is flushed live.
-    driver.message(json!({
-        "jsonrpc": "2.0",
-        "method": CLIENT_METHOD_NAMES.session_update,
-        "params": {
-            "sessionId": "ses-steer-compact",
-            "update": {
-                "sessionUpdate": "agent_thought_chunk",
-                "content": { "type": "text", "text": "Continuing task..." }
-            }
-        }
-    }));
-    let flushed_req = tokio::time::timeout(Duration::from_secs(1), rx.recv())
-        .await
-        .expect("buffered steer flushed on continuation")
-        .expect("flushed payload");
-    assert_eq!(flushed_req["method"], AGENT_METHOD_NAMES.session_prompt);
-    assert_eq!(
-        flushed_req
-            .pointer("/params/prompt/0/text")
-            .and_then(Value::as_str),
-        Some("OTP: 111111")
-    );
-
-    // Post-compaction usage arrives, then a second steer arrives live while /compact is
-    // settling.
-    driver.message(json!({
-        "jsonrpc": "2.0",
-        "method": CLIENT_METHOD_NAMES.session_update,
-        "params": {
-            "sessionId": "ses-steer-compact",
-            "update": { "sessionUpdate": "usage_update", "used": 24_000, "size": 1_000_000 }
-        }
-    }));
-    let live = driver
-        .steer_into_turn(
-            "ses-steer-compact",
-            false,
-            false,
-            Prompt {
-                message_id: None,
-                text: "STOP browsing".to_owned(),
-                paths: Vec::new(),
-                context: Vec::new(),
-                letter: true,
-                resent: false,
-            },
-        )
-        .expect("live steer");
-    assert_eq!(live, Steered::Injected);
-    let live_req = tokio::time::timeout(Duration::from_secs(1), rx.recv())
-        .await
-        .expect("second steer sent immediately")
-        .expect("live steer payload");
-    assert_eq!(
-        live_req
-            .pointer("/params/prompt/0/text")
-            .and_then(Value::as_str),
-        Some("STOP browsing")
-    );
-
-    // Earlier /compact RPC resolves with cancelled because steers superseded it: must NOT end
-    // the turn prematurely, must record compacted(24_000), and must clear compacting.
-    driver.message(json!({
-        "jsonrpc": "2.0",
-        "id": compact_req["id"],
-        "result": { "stopReason": "cancelled" }
-    }));
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert!(
-        sink.ended.locked().is_empty(),
-        "turn must stay open for live steers"
-    );
-    assert_eq!(*sink.compacted.locked(), vec![24_000]);
-    assert!(!driver.turns.locked().compacting);
-    assert_eq!(driver.turns.locked().mid_turn_compact, MidTurnCompact::Idle);
-
-    // First steer prompt superseded by second steer prompt: still does not end turn.
-    driver.message(json!({
-        "jsonrpc": "2.0",
-        "id": flushed_req["id"],
-        "result": { "stopReason": "cancelled" }
-    }));
-    tokio::time::sleep(Duration::from_millis(30)).await;
-    assert!(sink.ended.locked().is_empty());
-
-    // Final steer prompt finishes: turn 1 ends cleanly once.
-    driver.message(json!({
-        "jsonrpc": "2.0",
-        "id": live_req["id"],
-        "result": { "stopReason": "end_turn" }
-    }));
-    let (turn, end) = tokio::time::timeout(Duration::from_secs(1), sink.next_end())
-        .await
-        .expect("turn ends once final steer completes");
-    assert_eq!(turn, 1);
-    assert!(matches!(end, TurnEnd::Completed(_)));
+    assert!(!active_prompt.compacting);
 }
 
 #[tokio::test]
@@ -1398,14 +767,13 @@ async fn antigravity_drops_live_user_message_chunk_echoes_while_keeping_session_
     assert_eq!(sink.updates.locked().len(), 1);
     sink.updates.locked().clear();
 
-    // Once the session is open, live Antigravity user_message_chunk echoes (such as steered
-    // trigger XML and /compact instructions) must never leak into the transcript.
+    // Once the session is open, live Antigravity user_message_chunk echoes must never leak into
+    // the transcript.
     {
         let mut turns = driver.turns.locked();
         turns.session_id = "ses-live".to_owned();
         turns.prompted = 1;
-        turns.compacting = true;
-        turns.mid_turn_compact = MidTurnCompact::Compacting { turn: 1 };
+        turns.unanswered = 1;
     }
     driver.message(json!({
         "jsonrpc": "2.0",
@@ -1427,233 +795,14 @@ async fn antigravity_drops_live_user_message_chunk_echoes_while_keeping_session_
         "params": {
             "sessionId": "ses-live",
             "update": {
-                "sessionUpdate": "user_message_chunk",
-                "content": {
-                    "type": "text",
-                    "text": " Sikemux keeps the record of this chat. In the summary, keep..."
-                }
-            }
-        }
-    }));
-    assert!(
-        sink.updates.locked().is_empty(),
-        "live Antigravity user_message_chunk echoes must be dropped during mid-turn compact"
-    );
-
-    // Assistant output during mid-turn compact still flows through, while post-compact live
-    // user_message_chunk echoes stay dropped.
-    driver.message(json!({
-        "jsonrpc": "2.0",
-        "method": CLIENT_METHOD_NAMES.session_update,
-        "params": {
-            "sessionId": "ses-live",
-            "update": {
                 "sessionUpdate": "agent_message_chunk",
                 "content": { "type": "text", "text": "Continuing work." }
-            }
-        }
-    }));
-    {
-        let mut turns = driver.turns.locked();
-        turns.compacting = false;
-        turns.mid_turn_compact = MidTurnCompact::Idle;
-        turns.unanswered = 1;
-    }
-    driver.message(json!({
-        "jsonrpc": "2.0",
-        "method": CLIENT_METHOD_NAMES.session_update,
-        "params": {
-            "sessionId": "ses-live",
-            "update": {
-                "sessionUpdate": "user_message_chunk",
-                "content": { "type": "text", "text": "steered user echo" }
             }
         }
     }));
     let updates = sink.updates.locked();
     assert_eq!(updates.len(), 1);
     assert_eq!(updates[0]["sessionUpdate"], "agent_message_chunk");
-}
-
-#[tokio::test]
-async fn antigravity_buffers_and_flushes_steered_prompt_with_paths_and_context_during_compact() {
-    let (mut driver, sink, mut rx) = test_driver();
-    {
-        let mut turns = driver.turns.locked();
-        turns.prompted = 1;
-        turns.unanswered = 1;
-        turns.native_compact = true;
-        turns.session_id = "ses-media".to_owned();
-        turns.context_window = 1_000_000;
-        turns.next_compact_at = turns.compact_threshold();
-    }
-    driver
-        .send_prompt(1, json!({ "sessionId": "ses-media", "prompt": ["work"] }))
-        .expect("initial prompt");
-    let initial = rx.recv().await.expect("initial session/prompt");
-
-    driver.message(json!({
-        "jsonrpc": "2.0",
-        "method": CLIENT_METHOD_NAMES.session_update,
-        "params": {
-            "sessionId": "ses-media",
-            "update": { "sessionUpdate": "usage_update", "used": 156_000, "size": 1_000_000 }
-        }
-    }));
-    let _cancel = tokio::time::timeout(Duration::from_secs(1), rx.recv())
-        .await
-        .expect("cancel")
-        .expect("cancel payload");
-    driver.message(json!({
-        "jsonrpc": "2.0",
-        "id": initial["id"],
-        "result": { "stopReason": "cancelled" }
-    }));
-    let compact_req = tokio::time::timeout(Duration::from_secs(1), rx.recv())
-        .await
-        .expect("/compact sent")
-        .expect("compact payload");
-
-    #[cfg(unix)]
-    let steer_paths = vec!["/tmp/shot-1.png".to_owned(), "/tmp/shot-2.jpg".to_owned()];
-    #[cfg(windows)]
-    let steer_paths = vec![
-        r"C:\tmp\shot-1.png".to_owned(),
-        r"C:\tmp\shot-2.jpg".to_owned(),
-    ];
-
-    // Steering a message with image paths and context during compaction must buffer and return
-    // Injected (never PromptRequired), preserving attachments and order.
-    let steered = driver
-        .steer_into_turn(
-            "ses-media",
-            true,
-            false,
-            Prompt {
-                message_id: None,
-                text: "[Image #1] tf is this [Image #2]".to_owned(),
-                paths: steer_paths,
-                context: vec![ChatContext {
-                    uri: "sikemux://note/1".to_owned(),
-                    title: "Note".to_owned(),
-                    text: "extra context".to_owned(),
-                }],
-                letter: false,
-                resent: false,
-            },
-        )
-        .expect("buffered media steer");
-    assert_eq!(steered, Steered::Injected);
-
-    // Once continuation starts inside /compact, the buffered prompt flushes with paths + context.
-    driver.message(json!({
-        "jsonrpc": "2.0",
-        "method": CLIENT_METHOD_NAMES.session_update,
-        "params": {
-            "sessionId": "ses-media",
-            "update": {
-                "sessionUpdate": "agent_thought_chunk",
-                "content": { "type": "text", "text": "Resuming..." }
-            }
-        }
-    }));
-    let flushed = tokio::time::timeout(Duration::from_secs(1), rx.recv())
-        .await
-        .expect("flushed media steer")
-        .expect("flushed payload");
-    assert_eq!(flushed["method"], AGENT_METHOD_NAMES.session_prompt);
-    let serialized = flushed.to_string();
-    assert!(serialized.contains("tf is this"), "{serialized}");
-    assert!(serialized.contains("/tmp/shot-1.png"), "{serialized}");
-    assert!(serialized.contains("/tmp/shot-2.jpg"), "{serialized}");
-    assert!(serialized.contains("extra context"), "{serialized}");
-
-    driver.message(json!({
-        "jsonrpc": "2.0",
-        "id": compact_req["id"],
-        "result": { "stopReason": "cancelled" }
-    }));
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert!(sink.ended.locked().is_empty());
-
-    driver.message(json!({
-        "jsonrpc": "2.0",
-        "id": flushed["id"],
-        "result": { "stopReason": "end_turn" }
-    }));
-    let (turn, end) = tokio::time::timeout(Duration::from_secs(1), sink.next_end())
-        .await
-        .expect("turn completes");
-    assert_eq!(turn, 1);
-    assert!(matches!(end, TurnEnd::Completed(_)));
-}
-
-#[tokio::test]
-async fn antigravity_flushes_buffered_steer_when_turn_ends_before_mid_turn_cancel() {
-    let (mut driver, sink, mut rx) = test_driver();
-    {
-        let mut turns = driver.turns.locked();
-        turns.prompted = 1;
-        turns.unanswered = 1;
-        turns.native_compact = true;
-        turns.session_id = "ses-pending".to_owned();
-        turns.mid_turn_compact = MidTurnCompact::Pending;
-    }
-    driver
-        .send_prompt(1, json!({ "sessionId": "ses-pending", "prompt": ["work"] }))
-        .expect("initial prompt");
-    let initial = rx.recv().await.expect("initial session/prompt");
-
-    #[cfg(unix)]
-    let steer_paths = vec!["/tmp/screen.png".to_owned()];
-    #[cfg(windows)]
-    let steer_paths = vec![r"C:\tmp\screen.png".to_owned()];
-
-    // User steers while mid-turn compact is Pending (waiting on a tool).
-    let steered = driver
-        .steer_into_turn(
-            "ses-pending",
-            false,
-            false,
-            Prompt {
-                message_id: None,
-                text: "check this screenshot".to_owned(),
-                paths: steer_paths,
-                context: Vec::new(),
-                letter: false,
-                resent: false,
-            },
-        )
-        .expect("steer buffered");
-    assert_eq!(steered, Steered::Injected);
-
-    // Initial prompt finishes with end_turn before cancel fires: buffered steer must be flushed
-    // instead of silently cleared.
-    driver.message(json!({
-        "jsonrpc": "2.0",
-        "id": initial["id"],
-        "result": { "stopReason": "end_turn" }
-    }));
-    let flushed = tokio::time::timeout(Duration::from_secs(1), rx.recv())
-        .await
-        .expect("buffered steer flushed instead of dropped")
-        .expect("flushed payload");
-    assert_eq!(flushed["method"], AGENT_METHOD_NAMES.session_prompt);
-    let serialized = flushed.to_string();
-    assert!(serialized.contains("check this screenshot"), "{serialized}");
-    assert!(serialized.contains("/tmp/screen.png"), "{serialized}");
-    assert!(sink.ended.locked().is_empty());
-
-    driver.message(json!({
-        "jsonrpc": "2.0",
-        "id": flushed["id"],
-        "result": { "stopReason": "end_turn" }
-    }));
-    let (turn, end) = tokio::time::timeout(Duration::from_secs(1), sink.next_end())
-        .await
-        .expect("turn completes after flushed steer");
-    assert_eq!(turn, 1);
-    assert!(matches!(end, TurnEnd::Completed(_)));
 }
 
 #[tokio::test]

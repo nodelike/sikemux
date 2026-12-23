@@ -18,10 +18,10 @@ use super::super::session::{Prompt, RestartReason, Sink, TurnEnd};
 use super::helpers::{
     append_steered_blocks, call, combine_buffered_steers, describe, free_model_failure,
     in_own_words, is_cancelling_prompt_error, is_command_request, params, with_pictures,
-    BufferedSteer, AUTH_REQUIRED, CANCEL_RETRY_DELAYS, COMPACT, COMPACT_CANCEL_SETTLE,
+    AUTH_REQUIRED, CANCEL_RETRY_DELAYS, COMPACT, COMPACT_CANCEL_SETTLE,
 };
 use super::prefix_diff::{self, CacheCliffUsage, PrefixDiff};
-use super::turns::{MidTurnCompact, Turns};
+use super::turns::Turns;
 
 #[derive(Clone)]
 pub(super) struct Driver {
@@ -90,23 +90,15 @@ impl Driver {
             turns.session_id = session_id.clone();
             turns.embedded_context = embedded_context;
             turns.images = images;
-            turns.in_flight_tools.clear();
             turns.turn_had_tools = false;
             turns.started_tool_ids.clear();
             turns.missing_mcp_tool_ids.clear();
             turns.missing_sikemux_tools = false;
             turns.unknown_model_key = None;
             turns.saw_network_notice = false;
-            turns.pending_permissions = 0;
-            turns.mid_turn_compact = MidTurnCompact::Idle;
-            turns.mid_turn_compact_continued = false;
-            turns.clear_mid_turn_compact_buffer();
             turns.clear_post_compact_drain();
-            turns.next_compact_at = turns.compact_threshold();
-            turns.mid_turn_compactions = 0;
             turns.steered_during_compact.clear();
             turns.cancel_retrying = 0;
-            turns.boundary_token = turns.boundary_token.wrapping_add(1);
             turns.log = None;
             let compact_done = turns
                 .compacting
@@ -319,7 +311,6 @@ impl Driver {
                 && turns.unanswered > 0
                 && turns.cancelled != turn
                 && !turns.gone
-                && turns.mid_turn_compact == MidTurnCompact::Idle
                 && !turns.compacting
                 && turns.cancel_retrying == 0
                 && !turns.steered_during_compact.is_empty()
@@ -414,7 +405,6 @@ impl Driver {
                 }
                 let merge = !is_command_request(&request)
                     && turns.manual_compact_turn != Some(turn)
-                    && turns.mid_turn_compact == MidTurnCompact::Idle
                     && !turns.compacting
                     && turns.prompt_waiting.is_none();
                 let steered = if merge {
@@ -451,79 +441,38 @@ impl Driver {
             return;
         }
         self.gateway_calls.clear();
-        enum AfterAnswer {
-            Compact(String),
-            FlushSteered {
-                session_id: String,
-                steered: Vec<BufferedSteer>,
-                embedded_context: bool,
-                images: bool,
-            },
-            Finish,
-        }
-        let next = {
+        let flush = {
             let mut turns = self.turns.locked();
-            turns.in_flight_tools.clear();
-            turns.pending_permissions = 0;
-            turns.boundary_token = turns.boundary_token.wrapping_add(1);
-            let cancelling = turns.mid_turn_compact == MidTurnCompact::Cancelling { turn };
-            let paused = answer.as_ref().is_ok_and(|response| {
-                response.get("stopReason").and_then(Value::as_str) == Some("cancelled")
-            });
-            if cancelling && paused && turns.cancelled != turn && !turns.gone {
-                turns.mid_turn_compact = MidTurnCompact::Compacting { turn };
-                turns.mid_turn_compact_continued = false;
-                turns.clear_mid_turn_compact_buffer();
-                turns.compacting = true;
-                turns.mid_turn_compactions = turns.mid_turn_compactions.saturating_add(1);
-                AfterAnswer::Compact(turns.session_id.clone())
+            if turns.cancelled != turn
+                && !turns.gone
+                && !turns.session_id.is_empty()
+                && !turns.steered_during_compact.is_empty()
+            {
+                let steered = std::mem::take(&mut turns.steered_during_compact);
+                turns.unanswered = 1;
+                Some((
+                    turns.session_id.clone(),
+                    steered,
+                    turns.embedded_context,
+                    turns.images,
+                ))
             } else {
-                turns.mid_turn_compact = MidTurnCompact::Idle;
-                turns.mid_turn_compact_continued = false;
-                turns.clear_mid_turn_compact_buffer();
-                if turns.cancelled != turn
-                    && !turns.gone
-                    && !turns.session_id.is_empty()
-                    && !turns.steered_during_compact.is_empty()
-                {
-                    let steered = std::mem::take(&mut turns.steered_during_compact);
-                    turns.unanswered = 1;
-                    AfterAnswer::FlushSteered {
-                        session_id: turns.session_id.clone(),
-                        steered,
-                        embedded_context: turns.embedded_context,
-                        images: turns.images,
-                    }
-                } else {
-                    turns.steered_during_compact.clear();
-                    AfterAnswer::Finish
-                }
+                turns.steered_during_compact.clear();
+                None
             }
         };
-        match next {
-            AfterAnswer::Compact(session_id) => {
-                let driver = self.clone();
-                tokio::spawn(async move {
-                    driver.run_mid_turn_compact(turn, session_id).await;
-                });
+        if let Some((session_id, steered, embedded_context, images)) = flush {
+            let (text, paths, context) = combine_buffered_steers(Vec::new(), steered, None);
+            let sent = prompt_blocks(text, paths, context, embedded_context)
+                .map(|blocks| with_pictures(blocks, images))
+                .and_then(|blocks| params(PromptRequest::new(session_id, blocks)))
+                .and_then(|request| self.send_prompt(turn, request));
+            if let Err(error) = sent {
+                self.turns.locked().unanswered = 0;
+                self.sink.end_turn(turn, TurnEnd::Refused(error));
             }
-            AfterAnswer::FlushSteered {
-                session_id,
-                steered,
-                embedded_context,
-                images,
-            } => {
-                let (text, paths, context) = combine_buffered_steers(Vec::new(), steered, None);
-                let sent = prompt_blocks(text, paths, context, embedded_context)
-                    .map(|blocks| with_pictures(blocks, images))
-                    .and_then(|blocks| params(PromptRequest::new(session_id, blocks)))
-                    .and_then(|request| self.send_prompt(turn, request));
-                if let Err(error) = sent {
-                    self.turns.locked().unanswered = 0;
-                    self.sink.end_turn(turn, TurnEnd::Refused(error));
-                }
-            }
-            AfterAnswer::Finish => self.finish_answered(turn, answer),
+        } else {
+            self.finish_answered(turn, answer);
         }
     }
 

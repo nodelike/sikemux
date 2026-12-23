@@ -1,6 +1,7 @@
 use super::*;
 use sikemux_drivers::server::chat::native::process::{Lines, Process, Writer};
 use sikemux_drivers::server::chat::native::session::Opened;
+use std::sync::atomic::AtomicBool;
 
 struct PoisonBackend {
     sink: Sink,
@@ -1819,6 +1820,206 @@ async fn exhausted_network_retries_surface_failure_and_keep_manual_retry() {
     assert!(chat.offline_failed.load(Ordering::Acquire));
     assert!(chat.retry_waits.load(Ordering::Acquire));
     assert_eq!(chat.feed.reconnecting(), None);
+
+    handle.abort();
+}
+
+struct CompactGuardedBackend {
+    sink: Sink,
+    turn_active: Arc<AtomicBool>,
+    finish_gate: Arc<tokio::sync::Notify>,
+}
+
+impl Backend for CompactGuardedBackend {
+    type Reply = Value;
+
+    async fn start(
+        launch: &ChatLaunch,
+        _brief: Option<&str>,
+        sink: Sink,
+    ) -> Result<(Self, Opened), String> {
+        Ok((
+            Self {
+                sink,
+                turn_active: Arc::new(AtomicBool::new(false)),
+                finish_gate: Arc::new(tokio::sync::Notify::new()),
+            },
+            Opened {
+                session_id: launch
+                    .resume_id
+                    .clone()
+                    .unwrap_or_else(|| "ses-compact".to_owned()),
+                capabilities: json!({}),
+                setup: json!({}),
+            },
+        ))
+    }
+
+    async fn prompt(&mut self, turn: u64, _prompt: Prompt) -> Result<(), String> {
+        self.turn_active.store(true, Ordering::Release);
+        // Simulate mid-turn token usage crossing the 150K Antigravity cap while tools run.
+        self.sink.context_window(1_000_000);
+        self.sink.called(160_000);
+        let sink = self.sink.clone();
+        let active = self.turn_active.clone();
+        let gate = self.finish_gate.clone();
+        tokio::spawn(async move {
+            gate.notified().await;
+            active.store(false, Ordering::Release);
+            sink.end_turn(
+                turn,
+                TurnEnd::Completed(json!({ "stopReason": "end_turn" })),
+            );
+        });
+        Ok(())
+    }
+
+    async fn compact(&mut self) -> Result<(), String> {
+        assert!(
+            !self.turn_active.load(Ordering::Acquire),
+            "backend.compact() must never be called while a turn is active"
+        );
+        self.sink.compacted(25_000);
+        self.sink.compaction_over();
+        Ok(())
+    }
+
+    fn steer(
+        &mut self,
+        _prompt: Prompt,
+    ) -> impl std::future::Future<Output = Result<Steered, String>> + Send + 'static {
+        std::future::ready(Ok(Steered::PromptRequired))
+    }
+
+    async fn cancel(&mut self) -> Result<(), String> {
+        self.finish_gate.notify_one();
+        Ok(())
+    }
+
+    async fn set_permission_mode(&mut self, _mode: PermissionMode) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn set_config(&mut self, _config_id: &str, _value: &str) -> Result<Value, String> {
+        Ok(Value::Null)
+    }
+
+    async fn stop_task(&mut self, _task_id: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn rewind(&mut self, _message_id: &str) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    async fn closed(&self) -> String {
+        std::future::pending().await
+    }
+
+    fn pid(&self) -> u32 {
+        1
+    }
+
+    async fn release(self) -> Result<(Value, Released), String> {
+        Err("unused".into())
+    }
+
+    fn adopt(
+        _launch: &ChatLaunch,
+        _sink: Sink,
+        _state: Value,
+        _agent: (Process, Writer, Lines),
+    ) -> Result<Self, String> {
+        Err("unused".into())
+    }
+
+    fn responder(&self, _reply: Self::Reply) -> Respond {
+        Box::new(|_| {})
+    }
+}
+
+#[tokio::test]
+async fn compact_command_never_runs_mid_turn_and_runs_cleanly_once_idle() {
+    let launch = antigravity_launch();
+    let (chat, mut rx) = Chat::for_test(launch.clone(), true);
+    let chat_run = chat.clone();
+    let handle = tokio::spawn(async move {
+        run::<CompactGuardedBackend>(
+            chat_run,
+            launch,
+            &mut rx,
+            Begin::Start {
+                rebind: None,
+                notice: None,
+            },
+        )
+        .await
+    });
+
+    let question = "So when are we getting the next nightly?";
+    let _ = chat.send(ChatCommand::Prompt {
+        message_id: Some("m-nightly".to_owned()),
+        text: question.to_owned(),
+        paths: Vec::new(),
+        context: Vec::new(),
+        shown: false,
+        whose: Whose::PERSON,
+    });
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if chat.prompted() && chat.meter.context() == 160_000 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("turn started and reported 160K usage");
+
+    // Even if a Compact command arrives mid-turn, session loop must reject it and leave the turn intact.
+    let _ = chat.send(ChatCommand::Compact);
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(chat.working(), "turn must still be active");
+    assert!(
+        !chat.meter.is_compacted(),
+        "mid-turn compact command must not have compacted the active turn"
+    );
+    assert!(
+        !chat.meter.compacting(),
+        "mid-turn compact command must clear compacting wake lock"
+    );
+
+    // Finish the active turn cleanly, then compact once idle.
+    let _ = chat.send(ChatCommand::Cancel);
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if !chat.working() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("turn finished idle");
+
+    assert_eq!(
+        chat.feed.persons_words(4_000, 1_500),
+        vec![question.to_owned()],
+        "latest person question must be preserved for post-turn compaction"
+    );
+
+    let _ = chat.send(ChatCommand::Compact);
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if chat.meter.is_compacted() && chat.meter.context() == 25_000 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("idle compact command ran once the turn finished");
 
     handle.abort();
 }

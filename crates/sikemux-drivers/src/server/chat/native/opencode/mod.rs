@@ -744,13 +744,23 @@ impl Backend for Opencode {
     }
 
     async fn compact(&mut self) -> Result<(), String> {
-        self.driver.session.locked().compact_quietly();
+        {
+            let mut session = self.driver.session.locked();
+            if session.running() {
+                return Err("the chat is working".to_owned());
+            }
+            if session.compacting() {
+                return Ok(());
+            }
+            session.compact_quietly();
+        }
         self.driver
             .client
             .post(&self.driver.path("/compact"), json!({}))
             .await
             .map(drop)
             .map_err(refused)
+            .inspect_err(|_| self.driver.session.locked().clear_quiet())
     }
 
     async fn set_permission_mode(&mut self, mode: PermissionMode) -> Result<(), String> {
