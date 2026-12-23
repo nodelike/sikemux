@@ -355,6 +355,7 @@ pub(super) fn chat_above() -> ChatAbove {
             Box::pin(async move {
                 let mut context = chief::digest(core, agent).await;
                 context.extend(messages::calm_reports(core, agent));
+                context.extend(super::tool_wal::reconciliation_context(core, agent));
                 context
             })
         },
@@ -363,6 +364,7 @@ pub(super) fn chat_above() -> ChatAbove {
         turn_picture_path: |core, id| core.pictures().file_of(id),
         turn_digest_result: |core, agent, ok| {
             chief::digest_delivered(core, agent, ok);
+            core.tool_wal().confirm_directive_delivered(agent, ok);
         },
         agent_accounts_note_live: agent_accounts::note_live,
         board_standing_since: memory::spec::standing_since,

@@ -150,6 +150,15 @@ impl Turns {
         });
     }
 
+    pub(crate) fn current_turn_id(&self, agent_id: &str) -> String {
+        let started_at = self
+            .turns
+            .locked()
+            .get(agent_id)
+            .map_or(0, |turn| turn.started_at);
+        format!("turn-{started_at}")
+    }
+
     pub(crate) fn asked(&self, agent_id: &str) {
         self.change(|turns| {
             if let Some(turn) = turns.get_mut(agent_id) {

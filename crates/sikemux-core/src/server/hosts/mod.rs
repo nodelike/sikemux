@@ -982,6 +982,23 @@ fn adopt(core: &Arc<Core>, host: &str, connection: Connection) -> Connection {
     };
     if let Some(replaced) = replaced {
         replaced.close(DUPLICATE.into(), b"replaced by a newer connection");
+        let agent_ids: Vec<String> = core
+            .hosts()
+            .team
+            .on(host)
+            .into_iter()
+            .map(|foreign| foreign.agent_id)
+            .collect();
+        core.tool_wal().mark_uncertain_for_host(host, &agent_ids);
+    } else if was_down.is_some() {
+        let agent_ids: Vec<String> = core
+            .hosts()
+            .team
+            .on(host)
+            .into_iter()
+            .map(|foreign| foreign.agent_id)
+            .collect();
+        core.tool_wal().mark_uncertain_for_host(host, &agent_ids);
     }
     core.remote().link_seen(host, None);
     tokio::spawn(answer_asks(
