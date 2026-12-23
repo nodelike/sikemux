@@ -1127,7 +1127,7 @@
         "agents": {
           "type": "array",
           "minItems": 1,
-          "maxItems": 8,
+          "maxItems": 100,
           "items": {"type": "string", "minLength": 1, "maxLength": 200}
         },
         "until": {"type": "string", "enum": ["idle", "done", "needs_you", "any"]},
@@ -1145,7 +1145,7 @@
         "agents": {
           "type": "array",
           "minItems": 1,
-          "maxItems": 16,
+          "maxItems": 100,
           "items": {"type": "string", "minLength": 1, "maxLength": 200}
         }
       },
@@ -1160,7 +1160,7 @@
         "agents": {
           "type": "array",
           "minItems": 1,
-          "maxItems": 16,
+          "maxItems": 100,
           "items": {"type": "string", "minLength": 1, "maxLength": 200}
         }
       },
@@ -1175,7 +1175,7 @@
         "agents": {
           "type": "array",
           "minItems": 1,
-          "maxItems": 16,
+          "maxItems": 100,
           "items": {"type": "string", "minLength": 1, "maxLength": 200}
         },
         "account": {"type": "string", "minLength": 1, "maxLength": 200}

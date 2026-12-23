@@ -495,6 +495,7 @@ pub fn run(
         let rows = div()
             .ml(SPACE_1H)
             .py(SPACE_0)
+            .min_w_0()
             .flex()
             .flex_col()
             .children(rows);
@@ -507,9 +508,11 @@ pub fn run(
         )
     });
     let run = div()
+        .min_w_0()
+        .w_full()
         .font_family(theme::mono_font())
         .text_size(crate::theme::ui_text(TEXT_2XS))
-        .child(div().flex().child(sum))
+        .child(div().min_w_0().flex().child(sum))
         .children(body);
     if !run_arrives {
         return run.into_any_element();
@@ -612,6 +615,9 @@ fn row(
         .as_ref()
         .and_then(|ask| teammate_ask_tag(ask, cx));
     let end = div()
+        .flex_none()
+        .h(px(22.))
+        .whitespace_nowrap()
         .flex()
         .items_center()
         .gap(px(7.))
@@ -649,12 +655,13 @@ fn row(
         });
     let line = div()
         .relative()
-        .h(px(22.))
+        .w_full()
+        .min_w_0()
+        .min_h(px(22.))
         .pr(SPACE_1H)
         .flex()
-        .items_center()
+        .items_start()
         .gap(SPACE_2)
-        .max_w_full()
         .child(div().w(px(9.)).flex_none())
         .child(
             div()
@@ -671,18 +678,27 @@ fn row(
         .child(
             div()
                 .w(px(16.))
+                .h(px(22.))
                 .flex_none()
                 .flex()
+                .items_center()
                 .justify_center()
                 .child(ui::picture(icon(call), 11., tint)),
         )
         .child(
             div()
                 .w(px(kind as f32 * MONO_CHAR + 1.))
+                .h(px(22.))
                 .flex_none()
-                .truncate()
-                .text_color(tint)
-                .child(word(row).to_owned()),
+                .flex()
+                .items_center()
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(tint)
+                        .child(word(row).to_owned()),
+                ),
         )
         .children(target)
         .child(end);
@@ -691,6 +707,8 @@ fn row(
         .id(group.clone())
         .group(group)
         .relative()
+        .min_w_0()
+        .w_full()
         .flex()
         .flex_col()
         .child(spine(last, looks))
@@ -752,6 +770,7 @@ fn agent_pills(
     cx: &App,
 ) -> Option<Div> {
     let pills = agents_reached(row, named, TEXT_2XS, looks, cx)?;
+    let wraps = pills.len() > 1;
     let started = row.intent == ToolIntent::Start;
     let words = |said: Div| match started {
         true => said
@@ -760,7 +779,7 @@ fn agent_pills(
         false => said,
     };
     let detail = row.detail.clone().map(|detail| {
-        let said = words(div().ml(px(MONO_CHAR)).min_w_0().truncate());
+        let said = words(div().ml(px(MONO_CHAR)).min_w_0().max_w_full().truncate());
         match (started, running) {
             (true, true) => said.child(shimmer(format!("target:{id}:task"), detail)),
             (true, false) => said.text_color(looks.ink).child(detail),
@@ -773,16 +792,26 @@ fn agent_pills(
             .text_color(looks.quiet)
             .child(format!("· {}", ui::model_name(model)))
     });
-    Some(
+    let group = if wraps {
         div()
             .min_w_0()
+            .min_h(px(22.))
+            .py(px(3.))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_x(px(4.))
+            .gap_y(px(3.))
+    } else {
+        div()
+            .min_w_0()
+            .h(px(22.))
+            .overflow_hidden()
             .flex()
             .items_center()
             .gap(px(4.))
-            .children(pills)
-            .children(detail)
-            .children(model),
-    )
+    };
+    Some(group.children(pills).children(detail).children(model))
 }
 
 /// Where the call reached, in its row: a file it names opens as a file the chat names does,
@@ -808,7 +837,10 @@ fn target(
     if running && !text.is_empty() {
         return div()
             .min_w_0()
+            .h(px(22.))
+            .overflow_hidden()
             .flex()
+            .items_center()
             .child(shimmer(format!("target:{id}:live"), text.to_owned()));
     }
     let (bench, agent) = (looks.bench.clone(), looks.agent.clone());
@@ -841,9 +873,12 @@ fn target(
         .path
         .as_deref()
         .and_then(|path| looks.files.borrow().resolve(path));
+    // GPUI only ellipsizes text inside a block container with min-width: 0, not direct
+    // text children of a flex row, so each text span wraps in its own truncating block.
     let line = div()
         .min_w_0()
-        .truncate()
+        .h(px(22.))
+        .overflow_hidden()
         .flex()
         .items_center()
         .text_color(ink)
@@ -853,16 +888,28 @@ fn target(
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_default();
             div()
+                .flex_none()
                 .mr(px(5.))
                 .child(crate::file_icons::glyph(&name, 12., cx))
         }));
     let line = match opens {
-        Some((range, open)) => line
-            .child(text.get(..range.start).unwrap_or_default().to_owned())
+        Some((range, open)) => {
+            let before = text.get(..range.start).unwrap_or_default();
+            let link = text.get(range.clone()).unwrap_or_default();
+            let after = text.get(range.end..).unwrap_or_default();
+            line.when(!before.is_empty(), |line| {
+                line.child(
+                    div()
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .child(before.to_owned()),
+                )
+            })
             .child(
                 div()
                     .id(SharedString::from(format!("target:{id}")))
-                    .flex_none()
+                    .min_w_0()
+                    .truncate()
                     .text_color(looks.accent)
                     .hover(|link| link.underline())
                     .clicks({
@@ -881,14 +928,19 @@ fn target(
                         cx.stop_propagation();
                         open(FilePress::Menu(event.position), window, cx);
                     })
-                    .child(text.get(range.clone()).unwrap_or_default().to_owned()),
+                    .child(link.to_owned()),
             )
-            .child(text.get(range.end..).unwrap_or_default().to_owned()),
-        None => line.child(text.to_owned()),
+            .when(!after.is_empty(), |line| {
+                line.child(div().min_w_0().truncate().child(after.to_owned()))
+            })
+        }
+        None => line.child(div().min_w_0().truncate().child(text.to_owned())),
     };
     line.children(row.detail.clone().map(|detail| {
         div()
             .ml(px(MONO_CHAR))
+            .min_w_0()
+            .truncate()
             .text_color(looks.quiet)
             .child(detail)
     }))
@@ -1068,6 +1120,7 @@ fn teammate_ask_target(ask: &TeammateAskRow, looks: &Drawn, cx: &App) -> Option<
         div()
             .flex_1()
             .min_w_0()
+            .h(px(22.))
             .flex()
             .items_center()
             .gap(px(10.))

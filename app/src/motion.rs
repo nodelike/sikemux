@@ -677,13 +677,19 @@ fn fold_along(
     let slot = match along {
         Along::Down => slot
             .flex_col()
+            .min_w_0()
+            .w_full()
             .min_h_0()
             .when(!open, |slot| slot.overflow_hidden().h(px(size * shown))),
         Along::Across => slot
             .overflow_hidden()
             .when(!open, |slot| slot.w(px(size * shown)).min_w_0()),
     };
-    slot.child(div().flex_none().child(body))
+    let body = match along {
+        Along::Down => div().flex_none().min_w_0().w_full().child(body),
+        Along::Across => div().flex_none().child(body),
+    };
+    slot.child(body)
         .on_children_prepainted(move |bounds, _, _| {
             if let Some(body) = bounds.first() {
                 measured.set(match along {

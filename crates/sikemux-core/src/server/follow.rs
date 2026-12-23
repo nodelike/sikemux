@@ -28,7 +28,7 @@ use crate::sessions::transcript::{self, Said};
 use std::collections::BTreeMap;
 
 const MAX_WAIT_MS: u64 = 30_000;
-const MAX_AGENTS: usize = 8;
+const MAX_AGENTS: usize = 100;
 /// Turns read when no cursor says where to start.
 const RECENT_TURNS: usize = 3;
 /// Serialized turns budget per read, keeping the full JSON under MCP's 10 KB cap.

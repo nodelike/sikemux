@@ -2614,3 +2614,74 @@ fn hybrid_gateway_dispatches_on_demand_tools_and_aliases() {
     assert_eq!(prompted["isError"], json!(false), "{prompted}");
     assert_eq!(dispatched.locked().last().unwrap().1["accept"], json!(true));
 }
+
+#[test]
+fn agent_family_accepts_large_agent_batches_and_widens_bounds_across_actions() {
+    let manifest = Manifest::load();
+    let listed = manifest.declarations(&[], false);
+    let agent = listed
+        .iter()
+        .find(|tool| tool["name"] == "agent")
+        .expect("agent family declared");
+    let max_items = agent["inputSchema"]["properties"]["agents"]["maxItems"]
+        .as_u64()
+        .expect("agents maxItems");
+    assert!(
+        max_items >= 100,
+        "agent family should allow closing/waiting on large batches, got {max_items}"
+    );
+
+    let fourteen: Vec<Value> = (1..=14).map(|i| json!(format!("agent-{i}"))).collect();
+    for action in ["close", "stop", "wait"] {
+        let called = manifest
+            .chosen(
+                &[],
+                "agent",
+                &json!({ "action": action, "agents": fourteen }),
+            )
+            .expect("agent family")
+            .unwrap_or_else(|err| panic!("agent {action} with 14 agents failed: {err}"));
+        assert_eq!(called.tool.name, format!("agent_{action}"));
+    }
+
+    let families = vec![family::Family {
+        name: "batch".into(),
+        description: "Batch ops.".into(),
+    }];
+    let narrow: Tool = serde_json::from_value(json!({
+        "name": "batch_narrow",
+        "method": "batch.narrow",
+        "description": "Narrow batch.",
+        "properties": {
+            "items": {
+                "type": "array",
+                "minItems": 2,
+                "maxItems": 8,
+                "items": { "type": "integer", "minimum": 5, "maximum": 10 }
+            }
+        },
+        "required": []
+    }))
+    .unwrap();
+    let wide: Tool = serde_json::from_value(json!({
+        "name": "batch_wide",
+        "method": "batch.wide",
+        "description": "Wide batch.",
+        "properties": {
+            "items": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 100,
+                "items": { "type": "integer", "minimum": 1, "maximum": 500 }
+            }
+        },
+        "required": []
+    }))
+    .unwrap();
+    let declared = family::declarations(&families, &[&narrow, &wide]);
+    let prop = &declared[0]["inputSchema"]["properties"]["items"];
+    assert_eq!(prop["minItems"], json!(1));
+    assert_eq!(prop["maxItems"], json!(100));
+    assert_eq!(prop["items"]["minimum"], json!(1));
+    assert_eq!(prop["items"]["maximum"], json!(500));
+}
