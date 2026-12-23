@@ -3,9 +3,12 @@
 //! work away behind the reply they closed with — including grouping consecutive
 //! Quiet-mode background wakes into a single [`WorkStretch`].
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use sikemux_view::chat::{
     ChatPart, ChatRole, LetterKind, NoticeSeverity, RowMeta, SubagentState, ToolAction, ToolCall,
-    ToolFamily, WakeCause, WakeCauseKind, WakeEntry, WorkFold, WorkStretch, WorkWake,
+    ToolFamily, ToolIntent, ToolRow, WakeCause, WakeCauseKind, WakeEntry, WorkDid, WorkFold,
+    WorkKind, WorkStretch, WorkWake,
 };
 
 use super::team::first_words;
@@ -155,8 +158,52 @@ fn reply_from(parts: &[(usize, usize, &ChatPart)], is_reply: fn(&ChatPart) -> bo
     from
 }
 
+/// The kind a fold line counts a call under.
+fn work_kind(row: &ToolRow) -> WorkKind {
+    use ToolFamily as F;
+    use ToolIntent as I;
+    match (row.family, row.intent) {
+        (F::Files, I::Edit | I::Write | I::Move | I::Delete) => WorkKind::Edited,
+        (F::Files | F::Shell, I::Read | I::View) => WorkKind::Read,
+        (F::Files | F::Shell | F::Web, I::Search) => WorkKind::Searched,
+        (F::Shell, _) => WorkKind::Ran,
+        (F::Browser | F::Simulator, _) => WorkKind::Browsed,
+        (F::Web, _) => WorkKind::Fetched,
+        (F::Agents, I::Message) => WorkKind::Messaged,
+        _ => WorkKind::Other,
+    }
+}
+
+/// A turn's folded calls counted by kind. A file edited or read more than once counts once.
+#[derive(Default)]
+struct Did<'a> {
+    counts: BTreeMap<WorkKind, u64>,
+    files: BTreeSet<(WorkKind, &'a str)>,
+}
+
+impl<'a> Did<'a> {
+    fn add(&mut self, row: &'a ToolRow) {
+        let kind = work_kind(row);
+        let file =
+            (row.path.as_deref()).filter(|_| matches!(kind, WorkKind::Edited | WorkKind::Read));
+        let count = match file {
+            Some(path) => u64::from(self.files.insert((kind, path))),
+            None => row.calls(),
+        };
+        *self.counts.entry(kind).or_default() += count;
+    }
+
+    fn said(self) -> Vec<WorkDid> {
+        (self.counts.into_iter())
+            .filter(|(_, count)| *count > 0)
+            .map(|(kind, count)| WorkDid { kind, count })
+            .collect()
+    }
+}
+
 /// How long the run `start..=end` took. A prompted turn starts with its
-/// prompt; one the agent began by itself starts when the core said it did.
+/// prompt; one the agent began by itself starts when the core said it did. A run another
+/// message cut off ended when that message came.
 fn turn_span(rows: &[Row], start: usize, end: usize) -> Option<u64> {
     let before = (start.checked_sub(1))
         .and_then(|at| rows.get(at))
@@ -169,7 +216,8 @@ fn turn_span(rows: &[Row], start: usize, end: usize) -> Option<u64> {
                 .and_then(|row| row.msg.opens_turn.as_ref())
                 .and_then(|opens| opens.at)
         })?;
-    let ended = rows.get(end)?.msg.ended_at?;
+    let ended = (rows.get(end)?.msg.ended_at)
+        .or_else(|| rows.get(end + 1).and_then(|next| next.msg.sent_at))?;
     (ended > began).then(|| ended - began)
 }
 
@@ -225,6 +273,7 @@ fn work_fold(rows: &[Row], start: usize, end: usize) -> Option<TurnFold> {
     let (first, last) = (rows.get(start)?, rows.get(end)?);
     let reply = (parts.get(from)).map_or((end + 1, 0), |(row, at, _)| (*row, *at));
     let (mut calls, mut worked, mut acted) = (0, false, false);
+    let mut did = Did::default();
     for (index, (_, _, part)) in parts.iter().enumerate() {
         if (index >= from && is_reply(part)) || (!wrote && is_sent(part)) || outlives(part) {
             continue;
@@ -234,6 +283,7 @@ fn work_fold(rows: &[Row], start: usize, end: usize) -> Option<TurnFold> {
         } = part
         {
             calls += tool.row.calls();
+            did.add(&tool.row);
         }
         worked |= !is_reply(part);
         acted |= !is_reply(part) && !matches!(part, ChatPart::Thought { .. });
@@ -247,6 +297,8 @@ fn work_fold(rows: &[Row], start: usize, end: usize) -> Option<TurnFold> {
             calls,
             took: turn_span(rows, start, end),
             thought: !acted,
+            did: did.said(),
+            stopped: (rows.iter().take(end + 1).skip(start)).any(|row| row.stopped),
             stretch: None,
         },
         reply,
@@ -509,6 +561,7 @@ struct CandidateWake {
     has_shown: bool,
     replied: bool,
     calls: u64,
+    did: Vec<WorkDid>,
     took: Option<u64>,
     at: Option<u64>,
     has_trigger: bool,
@@ -539,6 +592,7 @@ fn inspect_wake(
     let replied = wrote || (sent_shown && parts.iter().any(|(_, _, part)| is_sent(part)));
     let turn = work_fold(rows, asst_start, asst_end);
     let calls = turn.as_ref().map_or(0, |turn| turn.fold.calls);
+    let did = (turn.as_ref()).map_or_else(Vec::new, |turn| turn.fold.did.clone());
     let took = turn
         .as_ref()
         .and_then(|turn| turn.fold.took)
@@ -574,6 +628,7 @@ fn inspect_wake(
         has_shown,
         replied,
         calls,
+        did,
         took,
         at,
         has_trigger,
@@ -707,11 +762,20 @@ fn flush_stretch(
     let messages = (wakes.iter().flat_map(|wake| &wake.causes))
         .filter(|cause| matches!(cause.kind, WakeCauseKind::Mail | WakeCauseKind::Sikemux))
         .count() as u64;
+    // A file two wakes both touched counts in each.
+    let mut did: BTreeMap<WorkKind, u64> = BTreeMap::new();
+    for done in wakes.iter().flat_map(|wake| &wake.did) {
+        *did.entry(done.kind).or_default() += done.count;
+    }
+    let did = (did.into_iter())
+        .map(|(kind, count)| WorkDid { kind, count })
+        .collect();
     let stretch = WorkStretch {
         at,
         ended_at,
         took,
         calls,
+        did,
         messages,
         replied,
         wakes: work_wakes,
@@ -741,6 +805,8 @@ fn flush_stretch(
                 calls,
                 took,
                 thought,
+                did: Vec::new(),
+                stopped: false,
                 stretch: None,
             };
             if set_fold(row, Some(fold)) {
@@ -763,7 +829,9 @@ fn flush_stretch(
                 calls,
                 took,
                 thought,
-                stretch: (index == first_asst).then(|| stretch.clone()),
+                did: Vec::new(),
+                stopped: false,
+                stretch: (index == first_asst).then(|| Box::new(stretch.clone())),
             };
             let mut changed = set_fold(row, Some(fold));
             changed |= set_meta(row, (index == wake.asst_end).then(|| wake.meta.clone()));

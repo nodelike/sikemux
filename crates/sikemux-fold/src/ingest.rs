@@ -722,6 +722,7 @@ impl Fold {
                 last.drop_said_nothing();
                 last.msg.ended_at = Some(at);
                 last.finished = stop_reason == Some(StopReason::EndTurn);
+                last.stopped = stop_reason == Some(StopReason::Cancelled);
                 last.set("endedAt");
                 let position = self.main.rows.len() - 1;
                 self.main.touch(position);

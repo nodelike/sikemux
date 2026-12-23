@@ -701,10 +701,41 @@ pub struct WorkFold {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub took: Option<u64>,
     pub thought: bool,
+    /// What the folded calls did, the most telling kind first, for the line to say in a phrase
+    /// each. A stretch counts its own in `stretch.did`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub did: Vec<WorkDid>,
+    /// The person stopped the turn before it ended by itself.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stopped: bool,
     /// Present only on the stretch's summary row (`row.id == fold.id`) for Quiet-mode
     /// background wake stretches. Older store builds ignore this field safely.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stretch: Option<WorkStretch>,
+    pub stretch: Option<Box<WorkStretch>>,
+}
+
+/// One kind of thing folded work did, and how many times.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkDid {
+    pub kind: WorkKind,
+    pub count: u64,
+}
+
+/// The kinds a fold line counts apart, in the order it says them. `Edited` and `Read` count
+/// files, the rest count calls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WorkKind {
+    Edited,
+    Ran,
+    Read,
+    Searched,
+    Browsed,
+    Fetched,
+    Messaged,
+    #[serde(other)]
+    Other,
 }
 
 /// Consecutive background/silent wakes grouped into one Quiet-mode stretch.
@@ -718,6 +749,9 @@ pub struct WorkStretch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub took: Option<u64>,
     pub calls: u64,
+    /// What the wakes' calls did, as `WorkFold::did` says it for one turn.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub did: Vec<WorkDid>,
     /// How many of the wakes' causes were written by an agent or by Sikemux, not set off by a timer.
     #[serde(default, skip_serializing_if = "is_default")]
     pub messages: u64,

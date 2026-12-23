@@ -5925,7 +5925,7 @@ fn work_a_steer_cut_off_folds_while_the_turn_runs_on() {
     let rows = chat.rows();
     assert!(chat.head().running);
     let cut = rows[1].fold.as_ref().expect("the work before the steer");
-    assert_eq!((cut.calls, cut.took), (2, None));
+    assert_eq!((cut.calls, cut.took), (2, Some(30_000)));
     assert!(rows[3].fold.is_none(), "the run still at work has no fold");
     assert_eq!(bare_work(&rows), [rows[3].id.as_str()]);
 
