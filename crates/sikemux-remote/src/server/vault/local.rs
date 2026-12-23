@@ -89,7 +89,9 @@ pub fn kept_any_key(data_dir: Option<&Path>, account: &str, vault: &str) -> bool
     let read = || {
         data_dir?;
         let text = sikemux_keychain::read(KEY_SERVICE, account).ok()??;
-        let kept: KeptKey = serde_json::from_str(&text).ok()?;
+        let kept: KeptKey = serde_json::from_str::<serde_json::Value>(&text)
+            .and_then(serde_json::from_value)
+            .ok()?;
         Some(kept.vault == vault)
     };
     read().unwrap_or(false)
@@ -147,7 +149,7 @@ fn path(data_dir: &Path) -> PathBuf {
 
 pub fn read(data_dir: Option<&Path>) -> Option<Local> {
     sikemux_process::files::read_or_set_aside(&path(data_dir?), |bytes| {
-        serde_json::from_slice(bytes)
+        serde_json::from_slice::<serde_json::Value>(bytes).and_then(serde_json::from_value)
     })
 }
 
@@ -162,7 +164,8 @@ pub fn load(data_dir: Option<&Path>, account: &str, vault: &str) -> Local {
 
 pub fn save(data_dir: Option<&Path>, local: &Local) -> Result<(), String> {
     let Some(dir) = data_dir else { return Ok(()) };
-    let bytes = serde_json::to_vec_pretty(local).map_err(|error| error.to_string())?;
+    let value = serde_json::to_value(local).map_err(|error| error.to_string())?;
+    let bytes = serde_json::to_vec_pretty(&value).map_err(|error| error.to_string())?;
     sikemux_process::files::write_atomic(&path(dir), &bytes, true)
         .map(drop)
         .map_err(|error| error.to_string())
@@ -202,12 +205,13 @@ pub fn keep_key(
     if data_dir.is_none() {
         return Ok(());
     }
-    let text = serde_json::to_string(&KeptKey {
+    let value = serde_json::to_value(&KeptKey {
         vault: vault.to_owned(),
         generation,
         key: *key,
     })
     .map_err(|error| error.to_string())?;
+    let text = serde_json::to_string(&value).map_err(|error| error.to_string())?;
     sikemux_keychain::write(KEY_SERVICE, account, &text).map_err(|error| error.to_string())
 }
 
@@ -219,7 +223,9 @@ pub fn kept_key(
 ) -> Option<super::seal::Key> {
     data_dir?;
     let text = sikemux_keychain::read(KEY_SERVICE, account).ok()??;
-    let kept: KeptKey = serde_json::from_str(&text).ok()?;
+    let kept: KeptKey = serde_json::from_str::<serde_json::Value>(&text)
+        .and_then(serde_json::from_value)
+        .ok()?;
     (kept.vault == vault && kept.generation == generation).then_some(kept.key)
 }
 
@@ -310,7 +316,9 @@ pub fn marks(data_dir: Option<&Path>) -> Result<Marks, String> {
         format!("the sign-ins kept on this host (vault-kept.json) do not read: {error}")
     };
     match std::fs::read(marks_path(dir)) {
-        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| unread(&error)),
+        Ok(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes)
+            .and_then(serde_json::from_value)
+            .map_err(|error| unread(&error)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Marks::default()),
         Err(error) => Err(unread(&error)),
     }
@@ -335,7 +343,8 @@ pub fn change_marks(
 
 fn save_marks(data_dir: Option<&Path>, marks: &Marks) -> Result<(), String> {
     let Some(dir) = data_dir else { return Ok(()) };
-    let bytes = serde_json::to_vec_pretty(marks).map_err(|error| error.to_string())?;
+    let value = serde_json::to_value(marks).map_err(|error| error.to_string())?;
+    let bytes = serde_json::to_vec_pretty(&value).map_err(|error| error.to_string())?;
     sikemux_process::files::write_atomic(&marks_path(dir), &bytes, true)
         .map(drop)
         .map_err(|error| error.to_string())
@@ -354,16 +363,21 @@ pub struct Unsent<T> {
     pub uses: Vec<T>,
 }
 
-pub fn keep_uses<T: Serialize>(data_dir: Option<&Path>, unsent: &Unsent<T>) -> Result<(), String> {
+fn keep_uses_value(data_dir: Option<&Path>, value: &serde_json::Value) -> Result<(), String> {
     let Some(dir) = data_dir else { return Ok(()) };
-    let bytes = serde_json::to_vec(unsent).map_err(|error| error.to_string())?;
+    let bytes = serde_json::to_vec(value).map_err(|error| error.to_string())?;
     sikemux_process::files::write_atomic(&uses_path(dir), &bytes, true)
         .map(drop)
         .map_err(|error| error.to_string())
 }
 
+pub fn keep_uses<T: Serialize>(data_dir: Option<&Path>, unsent: &Unsent<T>) -> Result<(), String> {
+    let value = serde_json::to_value(unsent).map_err(|error| error.to_string())?;
+    keep_uses_value(data_dir, &value)
+}
+
 pub fn kept_uses<T: serde::de::DeserializeOwned>(data_dir: Option<&Path>) -> Option<Unsent<T>> {
     sikemux_process::files::read_or_set_aside(&uses_path(data_dir?), |bytes| {
-        serde_json::from_slice(bytes)
+        serde_json::from_slice::<serde_json::Value>(bytes).and_then(serde_json::from_value)
     })
 }

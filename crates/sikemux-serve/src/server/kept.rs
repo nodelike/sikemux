@@ -227,7 +227,12 @@ impl Kept {
     /// overwrite what it held.
     pub fn load<T: DeserializeOwned + Default>(&self) -> T {
         (self.path.as_deref())
-            .and_then(|path| files::read_or_set_aside(path, |bytes| serde_json::from_slice(bytes)))
+            .and_then(|path| {
+                files::read_or_set_aside(path, |bytes| {
+                    serde_json::from_slice::<serde_json::Value>(bytes)
+                        .and_then(serde_json::from_value)
+                })
+            })
             .unwrap_or_default()
     }
 
@@ -253,8 +258,13 @@ impl Kept {
 
     /// Serializes `value` under the caller's lock and returns a write to run after dropping it.
     pub fn prepare<T: Serialize>(&self, value: &T) -> Option<PreparedSave> {
+        self.path.as_ref()?;
+        self.prepare_encoded(serde_json::to_value(value).and_then(|v| serde_json::to_vec(&v)))
+    }
+
+    fn prepare_encoded(&self, encoded: serde_json::Result<Vec<u8>>) -> Option<PreparedSave> {
         let path = self.path.clone()?;
-        match serde_json::to_vec(value) {
+        match encoded {
             Ok(bytes) => {
                 let seq = self.sync.next_seq.fetch_add(1, Ordering::AcqRel) + 1;
                 Some(PreparedSave {
@@ -282,10 +292,17 @@ impl Kept {
     /// after it, only the latest of them. Answers false when `value` is what
     /// was last saved, which is then not written again.
     pub fn save_soon<T: Serialize>(&self, value: &T) -> bool {
+        if self.path.is_none() {
+            return true;
+        }
+        self.save_soon_encoded(serde_json::to_value(value).and_then(|v| serde_json::to_vec(&v)))
+    }
+
+    fn save_soon_encoded(&self, encoded: serde_json::Result<Vec<u8>>) -> bool {
         let Some(path) = &self.path else {
             return true;
         };
-        let bytes = match serde_json::to_vec(value) {
+        let bytes = match encoded {
             Ok(bytes) => bytes,
             Err(error) => {
                 eprintln!("sikemux core: {} was not saved: {error}", path.display());

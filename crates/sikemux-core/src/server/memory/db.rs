@@ -393,7 +393,9 @@ impl Db {
             })?;
             for row in rows {
                 let (key, meta) = row?;
-                match serde_json::from_str::<Held>(&meta) {
+                match serde_json::from_str::<serde_json::Value>(&meta)
+                    .and_then(serde_json::from_value::<Held>)
+                {
                     Ok(held) => {
                         self.written.insert(
                             key.clone(),
@@ -864,7 +866,7 @@ fn fresh(
     Ok(Fresh {
         kind,
         id,
-        body: serde_json::to_string(value)?,
+        body: serde_json::to_value(value).and_then(|v| serde_json::to_string(&v))?,
         text: text.to_owned(),
         about: about.to_owned(),
         why: why.to_owned(),
@@ -872,12 +874,18 @@ fn fresh(
     })
 }
 
+fn parse_entry<T: serde::de::DeserializeOwned>(body: &str) -> Option<T> {
+    serde_json::from_str::<serde_json::Value>(body)
+        .and_then(serde_json::from_value)
+        .ok()
+}
+
 fn put_back(held: &mut Held, kind: &str, body: &str) -> Option<&'static str> {
     match kind {
-        "rule" => held.rules.push(serde_json::from_str(body).ok()?),
-        "knowledge" => held.knowledge.push(serde_json::from_str(body).ok()?),
-        "decision" => held.decisions.push(serde_json::from_str(body).ok()?),
-        RECEIPT => held.spec.receipts.push(serde_json::from_str(body).ok()?),
+        "rule" => held.rules.push(parse_entry(body)?),
+        "knowledge" => held.knowledge.push(parse_entry(body)?),
+        "decision" => held.decisions.push(parse_entry(body)?),
+        RECEIPT => held.spec.receipts.push(parse_entry(body)?),
         _ => return None,
     }
     Some(match kind {

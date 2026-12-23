@@ -198,13 +198,16 @@ pub fn capture_snapshot(
 
 pub fn read_from(path: &Path) -> Option<SavedWindowBounds> {
     files::read_or_set_aside(path, |bytes| {
-        serde_json::from_slice::<SavedWindowBounds>(bytes)
+        serde_json::from_slice::<serde_json::Value>(bytes)
+            .and_then(serde_json::from_value::<SavedWindowBounds>)
     })
     .filter(SavedWindowBounds::is_valid)
 }
 
 pub fn write_to(path: &Path, saved: &SavedWindowBounds) -> std::io::Result<()> {
-    let bytes = serde_json::to_vec_pretty(saved).map_err(std::io::Error::other)?;
+    let bytes = serde_json::to_value(saved)
+        .and_then(|value| serde_json::to_vec_pretty(&value))
+        .map_err(std::io::Error::other)?;
     files::write_atomic_unsynced(path, &bytes, true)
 }
 

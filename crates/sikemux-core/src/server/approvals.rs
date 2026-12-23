@@ -324,7 +324,9 @@ impl Keeper {
             .map_err(|error| error.to_string())
             .and_then(|kept| kept.ok_or_else(|| "nothing was kept".to_owned()))
             .and_then(|kept| {
-                serde_json::from_str::<Held>(&kept).map_err(|error| error.to_string())
+                serde_json::from_str::<serde_json::Value>(&kept)
+                    .and_then(serde_json::from_value::<Held>)
+                    .map_err(|error| error.to_string())
             });
         match held {
             Ok(held) => {

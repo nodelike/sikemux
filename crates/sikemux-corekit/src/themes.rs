@@ -28,14 +28,17 @@ struct Catalogue {
 fn catalogue() -> &'static Catalogue {
     static CATALOGUE: OnceLock<Catalogue> = OnceLock::new();
     CATALOGUE.get_or_init(|| {
-        let sikemux: Vec<Theme> = serde_json::from_str(include_str!("themes/curated.json"))
-            .expect("the Sikemux themes parse");
+        let sikemux: Vec<Theme> =
+            serde_json::from_str::<serde_json::Value>(include_str!("themes/curated.json"))
+                .and_then(serde_json::from_value)
+                .expect("the Sikemux themes parse");
         let taken: Vec<String> = sikemux
             .iter()
             .map(|theme| slugify(&theme.name).replace('-', ""))
             .collect();
         let packed: Vec<(String, String)> =
-            serde_json::from_str(include_str!("themes/ghostty.json"))
+            serde_json::from_str::<serde_json::Value>(include_str!("themes/ghostty.json"))
+                .and_then(serde_json::from_value)
                 .expect("Ghostty's catalogue parses");
         let ghostty = packed
             .into_iter()

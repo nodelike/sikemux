@@ -37,9 +37,10 @@ pub fn packs() -> &'static [Pack] {
         packs: Vec<Pack>,
     }
     static PACKS: std::sync::LazyLock<Vec<Pack>> = std::sync::LazyLock::new(|| {
-        serde_json::from_str::<Catalogue>(include_str!(
+        serde_json::from_str::<serde_json::Value>(include_str!(
             "../../crates/sikemux-core/src/assets/faces.json"
         ))
+        .and_then(serde_json::from_value::<Catalogue>)
         .map(|catalogue| catalogue.packs)
         .unwrap_or_default()
     });
@@ -118,7 +119,9 @@ fn unpack(shape: &str) -> Option<Drawings> {
         if name_buf.as_slice() == shape.as_bytes() {
             let mut json = Vec::with_capacity(usize::try_from(json_len).ok()?);
             reader.take(json_len).read_to_end(&mut json).ok()?;
-            return serde_json::from_slice(&json).ok();
+            return serde_json::from_slice::<serde_json::Value>(&json)
+                .and_then(serde_json::from_value)
+                .ok();
         }
         io::copy(&mut reader.by_ref().take(json_len), &mut io::sink()).ok()?;
     }

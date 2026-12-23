@@ -2161,7 +2161,7 @@ fn default_cache_dir(plugins_data_root: &Path) -> PathBuf {
 
 pub(crate) fn read_state(path: &Path) -> PersistedState {
     sikemux_process::files::read_or_set_aside(path, |bytes| {
-        serde_json::from_slice::<PersistedState>(bytes)
+        serde_json::from_slice::<Value>(bytes).and_then(serde_json::from_value::<PersistedState>)
     })
     .unwrap_or_default()
 }
@@ -2171,7 +2171,8 @@ pub(crate) fn write_state(path: &Path, state: &PersistedState) -> Result<(), Str
         std::fs::create_dir_all(parent)
             .map_err(|error| format!("failed to create {}: {error}", parent.display()))?;
     }
-    let bytes = serde_json::to_vec_pretty(state)
+    let bytes = serde_json::to_value(state)
+        .and_then(|value| serde_json::to_vec_pretty(&value))
         .map_err(|error| format!("failed to encode remote_mcp.json: {error}"))?;
     sikemux_process::files::write_atomic(path, &bytes, false)
         .map_err(|error| format!("failed to save remote_mcp.json: {error}"))

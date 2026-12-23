@@ -172,10 +172,7 @@ pub(crate) async fn get_profile(
         .await
         .map_err(|error| format!("Gmail profile request failed: {error}"))?;
     let resp = check_status(resp, "Gmail profile").await?;
-    let body: ProfileResponse = resp
-        .json()
-        .await
-        .map_err(|error| format!("Gmail profile decode failed: {error}"))?;
+    let body: ProfileResponse = read_json(resp, "Gmail profile").await?;
     Ok(GmailProfile {
         email_address: body.email_address,
         history_id: body.history_id,
@@ -214,9 +211,9 @@ pub(crate) async fn history_list_added(
         let resp = check_status(resp, "Gmail history.list")
             .await
             .map_err(HistoryError::Other)?;
-        let page: HistoryResponse = resp.json().await.map_err(|error| {
-            HistoryError::Other(format!("Gmail history decode failed: {error}"))
-        })?;
+        let page: HistoryResponse = read_json(resp, "Gmail history")
+            .await
+            .map_err(HistoryError::Other)?;
         if let Some(hid) = page.history_id {
             latest_history_id = hid;
         }
@@ -254,10 +251,7 @@ pub(crate) async fn search_messages(
         .await
         .map_err(|error| format!("Gmail search failed: {error}"))?;
     let resp = check_status(resp, "Gmail search").await?;
-    let list: MessageListResponse = resp
-        .json()
-        .await
-        .map_err(|error| format!("Gmail search decode failed: {error}"))?;
+    let list: MessageListResponse = read_json(resp, "Gmail search").await?;
 
     let mut results = Vec::with_capacity(list.messages.len());
     for item in list.messages {
@@ -282,10 +276,7 @@ pub(crate) async fn get_message(
         .await
         .map_err(|error| format!("Gmail messages.get failed: {error}"))?;
     let resp = check_status(resp, "Gmail messages.get").await?;
-    let raw: RawGmailMessage = resp
-        .json()
-        .await
-        .map_err(|error| format!("Gmail message decode failed: {error}"))?;
+    let raw: RawGmailMessage = read_json(resp, "Gmail message").await?;
     Ok(convert_gmail_message(raw))
 }
 
@@ -302,10 +293,7 @@ pub(crate) async fn get_thread(
         .await
         .map_err(|error| format!("Gmail threads.get failed: {error}"))?;
     let resp = check_status(resp, "Gmail threads.get").await?;
-    let raw: RawGmailThread = resp
-        .json()
-        .await
-        .map_err(|error| format!("Gmail thread decode failed: {error}"))?;
+    let raw: RawGmailThread = read_json(resp, "Gmail thread").await?;
     Ok(raw
         .messages
         .into_iter()
@@ -346,10 +334,7 @@ pub(crate) async fn create_or_update_draft(
             .map_err(|error| format!("Gmail drafts.create failed: {error}"))?,
     };
     let resp = check_status(resp, "Gmail draft").await?;
-    let created: DraftResponse = resp
-        .json()
-        .await
-        .map_err(|error| format!("Gmail draft decode failed: {error}"))?;
+    let created: DraftResponse = read_json(resp, "Gmail draft").await?;
     Ok(json!({
         "draftId": created.id,
         "messageId": created.message.as_ref().map(|m| m.id.as_str()),
@@ -419,15 +404,28 @@ pub(crate) async fn send_message(
         return Err("mail_send needs either draftId or to/subject/body".to_owned());
     };
     let resp = check_status(resp, "Gmail send").await?;
-    let sent: SentMessageRef = resp
-        .json()
-        .await
-        .map_err(|error| format!("Gmail send decode failed: {error}"))?;
+    let sent: SentMessageRef = read_json(resp, "Gmail send").await?;
     Ok(json!({
         "sent": true,
         "id": sent.id,
         "threadId": sent.thread_id,
     }))
+}
+
+async fn read_json_value(resp: reqwest::Response, label: &str) -> Result<Value, String> {
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|error| format!("{label} decode failed: {error}"))?;
+    serde_json::from_slice(&bytes).map_err(|error| format!("{label} decode failed: {error}"))
+}
+
+async fn read_json<T: serde::de::DeserializeOwned>(
+    resp: reqwest::Response,
+    label: &str,
+) -> Result<T, String> {
+    let value = read_json_value(resp, label).await?;
+    serde_json::from_value(value).map_err(|error| format!("{label} decode failed: {error}"))
 }
 
 async fn check_status(resp: reqwest::Response, label: &str) -> Result<reqwest::Response, String> {

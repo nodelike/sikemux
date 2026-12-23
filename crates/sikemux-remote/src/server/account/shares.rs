@@ -109,9 +109,12 @@ pub async fn request_repo_approval(
     if !response.status().is_success() {
         return Err(refused(response).await);
     }
-    response
-        .json::<OrgRepoRequest>()
+    let bytes = response
+        .bytes()
         .await
+        .map_err(|error| format!("the accounts server answer could not be read: {error}"))?;
+    serde_json::from_slice::<serde_json::Value>(&bytes)
+        .and_then(serde_json::from_value::<OrgRepoRequest>)
         .map_err(|error| format!("the accounts server answer could not be read: {error}").into())
 }
 

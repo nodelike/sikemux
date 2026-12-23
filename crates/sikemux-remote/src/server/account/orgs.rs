@@ -730,7 +730,9 @@ fn read_autonomy_policies_sync(dir: &Path, user_id: &str) -> PolicyReadOutcome {
         }
         Err(_) => return PolicyReadOutcome::Corrupt,
     };
-    let Ok(kept) = serde_json::from_slice::<KeptPolicyFile>(&bytes) else {
+    let Ok(kept) = serde_json::from_slice::<serde_json::Value>(&bytes)
+        .and_then(serde_json::from_value::<KeptPolicyFile>)
+    else {
         return PolicyReadOutcome::Corrupt;
     };
     if kept.user_id != user_id {

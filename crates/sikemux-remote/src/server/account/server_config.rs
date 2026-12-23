@@ -41,19 +41,23 @@ pub fn read_sync(dir: &Path) -> StoredServerConfig {
     let Ok(bytes) = std::fs::read(path_in(dir)) else {
         return StoredServerConfig::default();
     };
-    serde_json::from_slice(&bytes).unwrap_or_default()
+    serde_json::from_slice::<serde_json::Value>(&bytes)
+        .and_then(serde_json::from_value)
+        .unwrap_or_default()
 }
 
 pub async fn read(dir: &Path) -> StoredServerConfig {
     let Ok(bytes) = tokio::fs::read(path_in(dir)).await else {
         return StoredServerConfig::default();
     };
-    serde_json::from_slice(&bytes).unwrap_or_default()
+    serde_json::from_slice::<serde_json::Value>(&bytes)
+        .and_then(serde_json::from_value)
+        .unwrap_or_default()
 }
 
 pub async fn save(dir: &Path, stored: &StoredServerConfig) -> CoreResult<()> {
     let path = path_in(dir);
-    let bytes = serde_json::to_vec_pretty(stored)?;
+    let bytes = serde_json::to_value(stored).and_then(|value| serde_json::to_vec_pretty(&value))?;
     tokio::task::spawn_blocking(move || {
         std::fs::create_dir_all(path.parent().unwrap_or(&path))?;
         sikemux_process::files::write_atomic(&path, &bytes, true)

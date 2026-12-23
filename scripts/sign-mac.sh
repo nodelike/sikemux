@@ -118,10 +118,11 @@ else
   "$ROOT/scripts/mac-entitlements.sh" app >"$WORK/app.entitlements"
   "$ROOT/scripts/mac-entitlements.sh" core >"$WORK/core.entitlements"
 fi
-/usr/bin/codesign --force --options runtime ${TIMESTAMP[@]+"${TIMESTAMP[@]}"} --sign "$IDENTITY" "$NOTCH_APP"
-/usr/bin/codesign --force --options runtime ${TIMESTAMP[@]+"${TIMESTAMP[@]}"} \
+# macOS 15 codesign defaults to 4 KB CodeDirectory pages; arm64 uses 16 KB hardware pages (~590 KB smaller DMG).
+/usr/bin/codesign --force --options runtime --pagesize 16384 ${TIMESTAMP[@]+"${TIMESTAMP[@]}"} --sign "$IDENTITY" "$NOTCH_APP"
+/usr/bin/codesign --force --options runtime --pagesize 16384 ${TIMESTAMP[@]+"${TIMESTAMP[@]}"} \
   --entitlements "$WORK/core.entitlements" --sign "$IDENTITY" "$CORE_APP"
-/usr/bin/codesign --force --options runtime ${TIMESTAMP[@]+"${TIMESTAMP[@]}"} \
+/usr/bin/codesign --force --options runtime --pagesize 16384 ${TIMESTAMP[@]+"${TIMESTAMP[@]}"} \
   --entitlements "$WORK/app.entitlements" --sign "$IDENTITY" "$APP"
 /usr/bin/codesign --verify --deep --strict --verbose=2 "$APP" || fail "app signature is invalid"
 if [[ "$NOTARIZED" == "1" ]]; then

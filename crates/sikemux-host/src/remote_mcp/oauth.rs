@@ -261,14 +261,16 @@ pub fn load_tokens(server_id: &str) -> Result<Option<TokenBundle>, String> {
     let Some(raw) = raw else {
         return Ok(None);
     };
-    serde_json::from_str(&raw)
+    serde_json::from_str::<Value>(&raw)
+        .and_then(serde_json::from_value)
         .map(Some)
         .map_err(|error| format!("stored credentials for {server_id} are unreadable: {error}"))
 }
 
 pub fn save_tokens(server_id: &str, bundle: &TokenBundle) -> Result<(), String> {
     let account = keychain_account(server_id);
-    let serialized = serde_json::to_string(bundle)
+    let serialized = serde_json::to_value(bundle)
+        .and_then(|value| serde_json::to_string(&value))
         .map_err(|error| format!("failed to serialize credentials: {error}"))?;
     SECRETS
         .write(&account, &serialized)
@@ -1263,7 +1265,8 @@ async fn fetch_broker_json<T: serde::de::DeserializeOwned>(
             short_body(&text)
         ));
     }
-    serde_json::from_str::<T>(&text)
+    serde_json::from_str::<Value>(&text)
+        .and_then(serde_json::from_value::<T>)
         .map_err(|error| format!("invalid OAuth broker response: {error}"))
 }
 
@@ -1305,7 +1308,8 @@ async fn exchange_token_form(
             short_body(&body)
         ));
     }
-    serde_json::from_str::<TokenResponse>(&body)
+    serde_json::from_str::<Value>(&body)
+        .and_then(serde_json::from_value::<TokenResponse>)
         .map_err(|error| format!("invalid OAuth token response: {error}"))
 }
 

@@ -84,7 +84,9 @@ impl Sharing {
             onboarding_complete: bool,
         }
         let saved = match std::fs::read(data_dir.join("preferences.json")) {
-            Ok(bytes) => match serde_json::from_slice::<Saved>(&bytes) {
+            Ok(bytes) => match serde_json::from_slice::<serde_json::Value>(&bytes)
+                .and_then(serde_json::from_value::<Saved>)
+            {
                 Ok(saved) => saved,
                 Err(_) => return Sharing::Off,
             },

@@ -88,8 +88,7 @@ async fn wait_for_approval(signing: &HostSignIn) -> Result<(String, String), Str
         wait = interval;
         match send("/v1/host-sign-ins/poll", &poll).await {
             Ok(response) if response.status().is_success() => {
-                let state: HostSignInState =
-                    response.json().await.map_err(|error| error.to_string())?;
+                let state: HostSignInState = read_json(response).await?;
                 if let (HostSignInStatus::Approved, Some(account), Some(nonce)) =
                     (state.status, state.account, state.nonce)
                 {
@@ -123,14 +122,29 @@ fn retry_after(response: &Response) -> Option<Duration> {
     Some(Duration::from_secs(seconds))
 }
 
-async fn send(path: &str, body: &impl Serialize) -> Result<Response, String> {
+async fn send_value(path: &str, body: serde_json::Value) -> Result<Response, String> {
     let base = crate::accounts::api_base();
     crate::accounts::client()?
         .post(format!("{}{path}", base.trim_end_matches('/')))
-        .json(body)
+        .json(&body)
         .send()
         .await
         .map_err(|error| error.to_string())
+}
+
+async fn send(path: &str, body: &impl Serialize) -> Result<Response, String> {
+    let body = serde_json::to_value(body).map_err(|error| error.to_string())?;
+    send_value(path, body).await
+}
+
+async fn read_json_value(response: Response) -> Result<serde_json::Value, String> {
+    let bytes = response.bytes().await.map_err(|error| error.to_string())?;
+    serde_json::from_slice(&bytes).map_err(|error| error.to_string())
+}
+
+async fn read_json<T: DeserializeOwned>(response: Response) -> Result<T, String> {
+    let value = read_json_value(response).await?;
+    serde_json::from_value(value).map_err(|error| error.to_string())
 }
 
 pub(super) async fn post<T: DeserializeOwned>(
@@ -141,7 +155,7 @@ pub(super) async fn post<T: DeserializeOwned>(
     if !response.status().is_success() {
         return Err(crate::accounts::refusal(response).await);
     }
-    response.json().await.map_err(|error| error.to_string())
+    read_json(response).await
 }
 
 /// Like [`post`], but records `device_pending_approval` on `core` when the server puts host
@@ -162,7 +176,9 @@ pub(super) async fn post_for_host<T: DeserializeOwned>(
             super::show(core).await;
             return Err(reason);
         }
-        if let Ok(parsed) = serde_json::from_str::<crate::accounts::protocol::ApiError>(&text) {
+        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&text)
+            .and_then(serde_json::from_value::<crate::accounts::protocol::ApiError>)
+        {
             return Err(format!(
                 "the account server refused: {}",
                 parsed.error.message
@@ -170,5 +186,5 @@ pub(super) async fn post_for_host<T: DeserializeOwned>(
         }
         return Err(format!("the account server answered {status}"));
     }
-    response.json().await.map_err(|error| error.to_string())
+    read_json(response).await
 }

@@ -1853,7 +1853,9 @@ fn jit_for_topics_and_sources(
         if row.kind != EntryKind::Knowledge {
             continue;
         }
-        let Ok(known) = serde_json::from_str::<sikemux_view::memory::Knowledge>(&row.body) else {
+        let Ok(known) = serde_json::from_str::<serde_json::Value>(&row.body)
+            .and_then(serde_json::from_value::<sikemux_view::memory::Knowledge>)
+        else {
             continue;
         };
         if known.superseded_by.is_some() || known.stale.is_some() || known.pinned {

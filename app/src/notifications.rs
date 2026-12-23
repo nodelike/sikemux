@@ -75,7 +75,11 @@ fn follow_clicks(cx: &mut Context<Workbench>) {
         while let Some(opens) = clicked.recv().await {
             let shown = bench.update(cx, |bench, cx| {
                 cx.activate(true);
-                match opens.and_then(|opens| serde_json::from_str(&opens).ok()) {
+                match opens.and_then(|opens| {
+                    serde_json::from_str::<serde_json::Value>(&opens)
+                        .and_then(serde_json::from_value)
+                        .ok()
+                }) {
                     Some(Opens::Agent(agent)) => bench.open_notified(&agent, cx),
                     None => {}
                 }

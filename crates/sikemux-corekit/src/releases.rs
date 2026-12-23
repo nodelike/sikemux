@@ -419,14 +419,24 @@ async fn get(url: &str) -> Result<reqwest::Response, String> {
 }
 
 async fn get_json<T: DeserializeOwned>(url: &str) -> Result<T, String> {
-    let response = get(url).await?;
-    response.json().await.map_err(|error| error.to_string())
+    let bytes = get(url)
+        .await?
+        .bytes()
+        .await
+        .map_err(|error| error.to_string())?;
+    serde_json::from_slice::<serde_json::Value>(&bytes)
+        .and_then(serde_json::from_value)
+        .map_err(|error| error.to_string())
 }
 
 fn read_cache(dir: &Path) -> HashMap<String, ReleaseNotes> {
     std::fs::read(dir.join(CACHE_FILE))
         .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .and_then(|bytes| {
+            serde_json::from_slice::<serde_json::Value>(&bytes)
+                .and_then(serde_json::from_value)
+                .ok()
+        })
         .unwrap_or_default()
 }
 

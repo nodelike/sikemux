@@ -153,8 +153,10 @@ fn save(bench: &Workbench, cx: &App) -> std::io::Result<()> {
 }
 
 fn read_pages(path: &Path) -> Vec<SavedStrip> {
-    sikemux_process::files::read_or_set_aside(path, |bytes| serde_json::from_slice(bytes))
-        .unwrap_or_default()
+    sikemux_process::files::read_or_set_aside(path, |bytes| {
+        serde_json::from_slice::<Value>(bytes).and_then(serde_json::from_value)
+    })
+    .unwrap_or_default()
 }
 
 fn restore(bench: &mut Workbench, cx: &mut Context<Workbench>) {
@@ -184,7 +186,8 @@ fn restore_simulators(bench: &mut Workbench, cx: &mut Context<Workbench>) -> Vec
         let path = handover_path()?;
         let bytes = std::fs::read(&path).ok()?;
         let _ = std::fs::remove_file(&path);
-        let fresh = serde_json::from_slice::<Handover>(&bytes)
+        let fresh = serde_json::from_slice::<Value>(&bytes)
+            .and_then(serde_json::from_value::<Handover>)
             .ok()
             .filter(|handover| now().saturating_sub(handover.saved_at) <= FRESH_FOR.as_secs());
         let Some(handover) = fresh else {

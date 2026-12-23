@@ -80,8 +80,9 @@ fn decode_link(url: &Url) -> Result<Theme, String> {
 }
 
 fn validate_json(json: &str) -> Result<Theme, String> {
-    let mut theme: Theme =
-        serde_json::from_str(json).map_err(|_| t!("not a valid Sikemux theme").to_owned())?;
+    let mut theme: Theme = serde_json::from_str::<serde_json::Value>(json)
+        .and_then(serde_json::from_value)
+        .map_err(|_| t!("not a valid Sikemux theme").to_owned())?;
     theme.name = theme.name.trim().to_owned();
     if theme.name.chars().any(char::is_control) {
         return Err(t!("theme name has invalid characters").to_owned());
