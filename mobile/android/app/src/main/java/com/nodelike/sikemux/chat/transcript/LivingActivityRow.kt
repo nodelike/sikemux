@@ -10,22 +10,17 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -47,10 +42,9 @@ import kotlin.math.cos
 
 private const val MATRIX_PERIOD_MS = 1280
 private val MATRIX_PHASES = floatArrayOf(0f, 0.35f, 0.68f, 0.2f, 0.52f, 0.84f, 0.42f, 0.76f, 0.12f)
-private val HALO_SHAPE = RoundedCornerShape(6.dp)
 
 @Composable
-internal fun LivingMatrixBadge(modifier: Modifier = Modifier) {
+internal fun LivingMatrix(modifier: Modifier = Modifier) {
     val palette = SikemuxTheme.palette
     val animate = LocalAnimationsActive.current && !SikemuxTheme.reducedMotion
     val phaseState =
@@ -70,38 +64,27 @@ internal fun LivingMatrixBadge(modifier: Modifier = Modifier) {
             null
         }
 
-    Box(
-        contentAlignment = Alignment.Center,
-        modifier =
-            modifier
-                .size(22.dp)
-                .clip(HALO_SHAPE)
-                .background(palette.accent.copy(alpha = 0.11f))
-                .border(1.dp, palette.accent.copy(alpha = 0.24f), HALO_SHAPE)
-                .semantics { contentDescription = "Working" },
-    ) {
-        Canvas(modifier = Modifier.size(12.dp)) {
-            val phase = phaseState?.value
-            val gap = 1.5.dp.toPx()
-            val cell = (size.width - gap * 2f) / 3f
-            val corner = CornerRadius(0.75.dp.toPx(), 0.75.dp.toPx())
-            val cellSize = Size(cell, cell)
-            for (index in 0 until 9) {
-                val col = index % 3
-                val row = index / 3
-                val cellAlpha =
-                    if (phase == null) {
-                        0.72f
-                    } else {
-                        (0.6 + 0.4 * cos(2.0 * PI * (phase - MATRIX_PHASES[index]))).toFloat().coerceIn(0.22f, 1f)
-                    }
-                drawRoundRect(
-                    color = palette.accent.copy(alpha = cellAlpha),
-                    topLeft = Offset(col * (cell + gap), row * (cell + gap)),
-                    size = cellSize,
-                    cornerRadius = corner,
-                )
-            }
+    Canvas(modifier = modifier.size(12.dp).semantics { contentDescription = "Working" }) {
+        val phase = phaseState?.value
+        val gap = 1.5.dp.toPx()
+        val cell = (size.width - gap * 2f) / 3f
+        val corner = CornerRadius(0.75.dp.toPx(), 0.75.dp.toPx())
+        val cellSize = Size(cell, cell)
+        for (index in 0 until 9) {
+            val col = index % 3
+            val row = index / 3
+            val cellAlpha =
+                if (phase == null) {
+                    0.72f
+                } else {
+                    (0.6 + 0.4 * cos(2.0 * PI * (phase - MATRIX_PHASES[index]))).toFloat().coerceIn(0.22f, 1f)
+                }
+            drawRoundRect(
+                color = palette.accent.copy(alpha = cellAlpha),
+                topLeft = Offset(col * (cell + gap), row * (cell + gap)),
+                size = cellSize,
+                cornerRadius = corner,
+            )
         }
     }
 }
@@ -137,7 +120,7 @@ internal fun LivingActivityRow(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier.fillMaxWidth(),
         ) {
-            LivingMatrixBadge()
+            LivingMatrix()
             ShimmerText(
                 text = doing.verb,
                 style = typography.ui(13f, FontWeight.Medium),
@@ -177,7 +160,7 @@ internal fun LivingActivityRow(
                     color = palette.inkFaint,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(start = 30.dp),
+                    modifier = Modifier.padding(start = 20.dp),
                 )
             }
         }
