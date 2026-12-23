@@ -137,19 +137,32 @@ struct Composer: View {
     /// The chooser needs the helper in front; afterwards the person's app is put
     /// back in front and the prompt takes the keyboard again.
     private func chooseFiles() {
-        let previous = NSWorkspace.shared.frontmostApplication
-        let panel = NSOpenPanel()
-        panel.allowsMultipleSelection = true
-        panel.canChooseDirectories = false
-        island.choosingFiles = true
-        NSApp.activate(ignoringOtherApps: true)
-        if panel.runModal() == .OK {
-            island.attachments.append(contentsOf: panel.urls.map(\.path))
+        guard !island.choosingFiles else {
+            NSApp.activate(ignoringOtherApps: true)
+            return
         }
-        if let previous, previous != NSRunningApplication.current { previous.activate() }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [island] in
-            island.choosingFiles = false
-            if island.isOpen { island.keyboard?(.take) }
+        island.choosingFiles = true
+        // Dispatch out of SwiftUI's gesture handler so NSOpenPanel's cold XPC startup never blocks
+        // event delivery or nests a modal run loop inside sendEvent:.
+        DispatchQueue.main.async { [island] in
+            let previous = NSWorkspace.shared.frontmostApplication
+            CrashReports.withoutAppHangTracking {
+                let panel = NSOpenPanel()
+                panel.allowsMultipleSelection = true
+                panel.canChooseDirectories = false
+                panel.level = .modalPanel
+                NSApp.activate(ignoringOtherApps: true)
+                panel.begin { response in
+                    if response == .OK {
+                        island.attachments.append(contentsOf: panel.urls.map(\.path))
+                    }
+                    if let previous, previous != NSRunningApplication.current { previous.activate() }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [island] in
+                        island.choosingFiles = false
+                        if island.isOpen { island.keyboard?(.take) }
+                    }
+                }
+            }
         }
     }
 

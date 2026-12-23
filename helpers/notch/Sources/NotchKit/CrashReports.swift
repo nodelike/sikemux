@@ -46,6 +46,28 @@ enum CrashReports {
         SentrySDK.flush(timeout: 2)
     }
 
+    private static var hangPauses = 0
+
+    /// Pauses Sentry's AppHang watchdog around main-thread AppKit calls that block on macOS XPC
+    /// services, resuming on the next main run-loop turn after the watchdog's ping drains.
+    static func withoutAppHangTracking<T>(_ body: () -> T) -> T {
+        dispatchPrecondition(condition: .onQueue(.main))
+        let pause = SentrySDK.isEnabled
+        if pause {
+            if hangPauses == 0 { AppHangControl.type.pause() }
+            hangPauses += 1
+        }
+        defer {
+            if pause {
+                DispatchQueue.main.async {
+                    hangPauses -= 1
+                    if hangPauses == 0, SentrySDK.isEnabled { AppHangControl.type.resume() }
+                }
+            }
+        }
+        return body()
+    }
+
     /// Where reports wait to be sent, the helper's own so it can drop them.
     private static let waiting = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("com.nodelike.sikemux/notch-crash-reports")
@@ -107,4 +129,19 @@ private final class OnlyWhileShared: URLProtocol {
     }
 
     override func stopLoading() {}
+}
+
+private protocol AppHangControlling {
+    static func pause()
+    static func resume()
+}
+
+private enum AppHangControl: AppHangControlling {
+    static let type: AppHangControlling.Type = AppHangControl.self
+
+    @available(*, deprecated)
+    static func pause() { SentrySDK.pauseAppHangTracking() }
+
+    @available(*, deprecated)
+    static func resume() { SentrySDK.resumeAppHangTracking() }
 }
