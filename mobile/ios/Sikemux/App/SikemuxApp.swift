@@ -37,8 +37,41 @@ struct RootView: View {
             if let required = network.updateRequired {
                 UpdateRequiredScreen(required: required)
             } else {
-                screens
+                VStack(spacing: 0) {
+                    if let call = VoiceStore.shared.call, call.minimized {
+                        VoiceMinimizedBar(
+                            call: call,
+                            onOpen: VoiceStore.shared.restoreCall,
+                            onToggleMute: VoiceStore.shared.toggleMute,
+                            onEnd: VoiceStore.shared.endCall
+                        )
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                    }
+                    screens
+                }
             }
+        }
+        .fullScreenCover(
+            isPresented: Binding(
+                get: { VoiceStore.shared.call.map { !$0.minimized } ?? false },
+                set: { if !$0 { VoiceStore.shared.minimizeCall() } }
+            )
+        ) {
+            if let call = VoiceStore.shared.call {
+                VoiceCallSheet(
+                    call: call,
+                    onBargeIn: VoiceStore.shared.bargeIn,
+                    onToggleMute: VoiceStore.shared.toggleMute,
+                    onToggleCaptions: VoiceStore.shared.toggleCaptions,
+                    onMinimize: VoiceStore.shared.minimizeCall,
+                    onEnd: VoiceStore.shared.endCall
+                )
+            }
+        }
+        .sheet(shown: Bindable(VoiceStore.shared).settingsShown, tall: true) {
+            VoiceSettingsSheet()
         }
         .alert("New device on your account", isPresented: newDeviceShown, presenting: session.newDevice) { device in
             Button("Keep", role: .cancel) {}
@@ -57,7 +90,12 @@ struct RootView: View {
             if state != .loading { lock.follow(signedIn: account.isSignedIn) }
         }
         .onChange(of: scene) { _, phase in
-            if phase == .active { session.foreground() } else if phase == .background { session.background() }
+            if phase == .active {
+                session.foreground()
+            } else if phase == .background {
+                session.background()
+                VoiceStore.shared.handleBackground()
+            }
         }
         .onChange(of: network.updateRequired) { _, required in
             if required != nil { Identity.shared.goOffline() }

@@ -475,6 +475,7 @@ final class Hub {
 
     private func readHost(_ found: HostLive, _ connection: Connection) async {
         ChatDetailStore.shared.sync(from: connection)
+        VoiceStore.shared.sync(from: connection)
         guard let json = try? await connection.host(),
             let host = try? JSONDecoder().decode(HostInfo.self, from: Data(json.utf8))
         else { return }

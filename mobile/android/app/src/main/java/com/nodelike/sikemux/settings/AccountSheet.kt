@@ -44,6 +44,8 @@ import com.nodelike.sikemux.lock.LockRow
 import com.nodelike.sikemux.lock.LockStore
 import com.nodelike.sikemux.updates.UpdateAccountRow
 import com.nodelike.sikemux.updates.UpdateState
+import com.nodelike.sikemux.voice.VoiceSettingsRow
+import com.nodelike.sikemux.voice.VoiceStore
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 
@@ -75,6 +77,7 @@ fun AccountSheet(
     onOpened: () -> Unit = {},
     onPlaybook: (() -> Unit)? = null,
     chatDetail: ChatDetailStore? = null,
+    voice: VoiceStore? = null,
 ) {
     val engine = LocalHaptics.current
     val scope = rememberCoroutineScope()
@@ -132,6 +135,10 @@ fun AccountSheet(
                 if (chatDetail != null) {
                     InsetDivider()
                     ChatDetailRow(store = chatDetail)
+                }
+                if (voice != null) {
+                    InsetDivider()
+                    VoiceSettingsRow(voice = voice, onOpen = voice::openSettings)
                 }
                 InsetDivider()
                 InsetSwitchRow(

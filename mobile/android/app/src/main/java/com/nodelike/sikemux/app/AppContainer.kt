@@ -53,6 +53,7 @@ import com.nodelike.sikemux.stash.StashStore
 import com.nodelike.sikemux.updates.PrefsDismissedUpdateStore
 import com.nodelike.sikemux.updates.UpdateController
 import com.nodelike.sikemux.updates.createUpdateBackend
+import com.nodelike.sikemux.voice.VoiceStore
 import com.nodelike.sikemux.widgets.LimitsWidgetStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -193,6 +194,7 @@ internal class AppContainer(
     val limitsStore = LimitsStore(hub)
     val limitsWidgetStore = LimitsWidgetStore(context)
     val chatDetailStore = ChatDetailStore(context, hub, appScope)
+    val voiceStore = VoiceStore(context, hub, appScope)
 
     private var onSignOutCleanup: (suspend () -> Unit)? = null
     private val signedOutCleanup =
@@ -256,7 +258,10 @@ internal class AppContainer(
         limitsStore.onUsagesChanged = { byHost, nowMs -> limitsWidgetStore.sync(byHost, nowMs) }
         limitsRefresher = { appScope.launch(Dispatchers.IO) { limitsStore.refreshIfDue() } }
         limitsForgetter = { core -> limitsStore.forgetHost(core) }
-        chatDetailSyncer = chatDetailStore::syncFrom
+        chatDetailSyncer = { conn ->
+            chatDetailStore.syncFrom(conn)
+            voiceStore.syncFrom(conn)
+        }
         onSignOutCleanup = ::performSignedOutCleanup
     }
 

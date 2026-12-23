@@ -38,6 +38,9 @@ import com.nodelike.sikemux.design.SikemuxRadius
 import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.design.SikemuxTheme
 import com.nodelike.sikemux.haptics.LocalHaptics
+import com.nodelike.sikemux.voice.ComposerDictationPanel
+import com.nodelike.sikemux.voice.ComposerVoiceBanner
+import com.nodelike.sikemux.voice.LocalVoiceStore
 
 private val PULL_UP = 18.dp
 
@@ -165,6 +168,11 @@ private fun Writing(
     val hasPermissions = PermissionBanner(session, chat)
     if (!hasPermissions) slots.calls?.invoke()
     val menus = Menus(session, mentions)
+    val voice = LocalVoiceStore.current
+    if (voice != null) {
+        ComposerVoiceBanner(voice = voice)
+        ComposerDictationPanel(voice = voice)
+    }
     session.notice?.let { Notice(it) }
     if (!hasPermissions && !menus) slots.strip?.invoke()
 

@@ -375,6 +375,7 @@ struct ChatRow: View {
                 if let until = shown.snoozedUntil.map(Format.date(millis:)) {
                     WakeTime(at: until, now: now)
                 } else {
+                    if VoiceStore.shared.isLive(core: core, agentId: shown.agentId) { VoiceLiveBadge() }
                     if shown.subagents > 0 { SubagentCount(count: shown.subagents) }
                     if shown.tasks > 0 { ShellCount(count: shown.tasks) }
                     if teamNeedsYou && shown.turn?.state != .needsYou { NeedsYou() }

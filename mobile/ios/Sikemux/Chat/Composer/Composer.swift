@@ -139,24 +139,34 @@ struct Composer: View {
                 prompt.undo({ id in try await session.unstashPrompt(id) }, report: session.report)
             }
         }
+        let voice = VoiceStore.shared
+        let dictatingHere =
+            voice.dictation.isActive && (voice.dictation.agentId == session.agentId || voice.dictation.agentId == nil)
+        if case .error(let msg, let opens) = voice.dictation.phase, voice.dictation.agentId == session.agentId {
+            ComposerVoiceBanner(message: msg, opensSettings: opens, onDismiss: voice.dismissDictationError)
+        }
         if permissionDock == nil && matches.isEmpty && stashQuery == nil && typed == nil { strip }
         let edge = session.permissionMode == .bypass ? palette.accent.opacity(YoloToggle.edge) : nil
-        ComposerCard(focused: focused, borderColor: edge) {
-            if !attachments.isEmpty || !chips.isEmpty {
-                ComposerAttachments(
-                    attachments: attachments, core: core, onRemove: session.removeAttachment, onRetry: send
-                ) {
-                    ForEach(chips, id: \.uri) { chip in
-                        StashChip(chip: chip) { session.draft.removeChip(chip.uri) }
+        ComposerCard(focused: focused || dictatingHere, borderColor: edge) {
+            if dictatingHere {
+                ComposerDictationHost(session: session, onSend: send)
+            } else {
+                if !attachments.isEmpty || !chips.isEmpty {
+                    ComposerAttachments(
+                        attachments: attachments, core: core, onRemove: session.removeAttachment, onRetry: send
+                    ) {
+                        ForEach(chips, id: \.uri) { chip in
+                            StashChip(chip: chip) { session.draft.removeChip(chip.uri) }
+                        }
                     }
                 }
+                ComposerInput(
+                    text: Binding(get: { session.draftText }, set: { session.setDraft($0) }),
+                    tokens: draft.tokens, placeholder: placeholder, editable: !uploading, focus: focus,
+                    onFocus: { focused = $0 }, attachments: attachments, core: core
+                )
+                bar(rows: rows, sendable: sendable, uploading: uploading)
             }
-            ComposerInput(
-                text: Binding(get: { session.draftText }, set: { session.setDraft($0) }),
-                tokens: draft.tokens, placeholder: placeholder, editable: !uploading, focus: focus,
-                onFocus: { focused = $0 }, attachments: attachments, core: core
-            )
-            bar(rows: rows, sendable: sendable, uploading: uploading)
         }
         .simultaneousGesture(
             DragGesture(minimumDistance: Self.pullUp).onChanged { drag in
@@ -226,8 +236,18 @@ struct Composer: View {
                 }
             }
             Spacer(minLength: 4)
-            sendOrStop(sendable: sendable, uploading: uploading)
-                .fixedSize()
+            ComposerVoiceActions(
+                core: core, agentId: session.agentId,
+                agentName: session.rows.head.title ?? Catalog.label(provider, core: core),
+                project: nil, sendable: sendable, running: running, uploading: uploading,
+                onDictate: { VoiceStore.shared.startDictation(core: core, agentId: session.agentId, project: nil) },
+                onStartCall: {
+                    let chat = Hub.shared.live(core).view?.chats.first { $0.agentId == session.agentId }
+                    let label = chat?.name ?? session.rows.head.title ?? "@Chief"
+                    VoiceStore.shared.startCall(core: core, agentId: session.agentId, agentName: label, project: nil)
+                }
+            ).fixedSize()
+            if sendable || running { sendOrStop(sendable: sendable, uploading: uploading).fixedSize() }
         }
         .padding(.top, 4)
     }
