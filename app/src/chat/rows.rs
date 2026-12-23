@@ -6,6 +6,7 @@ use gpui_kit::{ClickEvent, ElementId, Pixels};
 
 use super::draft::Quoted;
 use super::*;
+use crate::calls::answered::{self, Answered};
 use crate::ui::Clicks;
 use sikemux_view::chat::{
     ChiefWeek, DeliverableSet, GoalMoment, PageRef, TaskNotice, ToolCall, TriggerFired, REPLY_URI,
@@ -375,22 +376,10 @@ pub(super) fn row(
                     .iter()
                     .any(|letter| letter.kind != LetterKind::Answer && letter.trigger.is_none())
         });
-    let has_resumed = rows
-        .get(ix + 1)
-        .is_some_and(|next| next.message.role == ChatRole::Assistant)
-        || (ix + 1 == rows.len() && looks.reading.running.get());
     let content = if triggered {
         fired(row, pen, looks, window, cx)
     } else if lettered {
-        letters(
-            row,
-            follows_team_letter,
-            has_resumed,
-            pen,
-            looks,
-            window,
-            cx,
-        )
+        letters(row, follows_team_letter, pen, looks, window, cx)
     } else if user {
         let editing = looks
             .reading
@@ -1010,7 +999,6 @@ fn request_payload(
 pub(super) fn letters(
     row: &ChatRow,
     follows_letter: bool,
-    has_resumed: bool,
     pen: &Pen,
     looks: &Drawn,
     window: &mut Window,
@@ -1030,17 +1018,7 @@ pub(super) fn letters(
                     })
                     .count();
                 let answers = rest.get(..run).unwrap_or_default();
-                let is_last_group = ix + run >= letters.len();
-                drawn.push(answer_thread(
-                    row,
-                    answers,
-                    ix,
-                    has_resumed && is_last_group,
-                    pen,
-                    looks,
-                    window,
-                    cx,
-                ));
+                drawn.push(answer_thread(row, answers, ix, pen, looks, window, cx));
                 prev_was_message = false;
                 ix += run;
                 continue;
@@ -1094,294 +1072,165 @@ pub(super) fn letters(
         .children(drawn)
 }
 
-/// A run of answers to one agent's questions, drawn as a visible Answered Ask milestone card
-/// (never tucked inside `Worked for Ns`) with an emerald wakeup spine flowing into the resumed
-/// turn and an inline disclosure for the full original question thread.
-#[allow(clippy::too_many_arguments)]
+/// How large a picture sent with an answer draws at most, at its own shape.
+const SENT_PICTURE: (f32, f32) = (192., 108.);
+
+/// A run of answers to one agent's questions as one card: each question on a line with what the
+/// person said under it, and the whole question in the line's place once opened.
 fn answer_thread(
     row: &ChatRow,
     answers: &[AgentLetter],
     first: usize,
-    has_resumed: bool,
     pen: &Pen,
     looks: &Drawn,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
     let t = Tokens::get(cx).clone();
-    let Some(asker) = answers.first() else {
-        return div().into_any_element();
-    };
-    let detail = super::detail::current(cx);
     let key = format!("answer-ask:{}:{first}", row.message.id);
-    let default_open = detail == ChatDetail::Full;
+    let default_open = super::detail::current(cx) == ChatDetail::Full;
     let open = looks.reading.fold_open(&key, default_open);
-    let headline = sikemux_base::text::one_line(&sikemux_markdown::words(&asker.question));
-    let when = row.message.sent_at.and_then(meta::clock).map(|when| {
-        div()
-            .flex_none()
-            .text_size(crate::theme::ui_text(TEXT_2XS_H))
-            .text_color(t.text_tertiary)
-            .child(when)
-    });
-    let file_count: usize = answers.iter().map(|letter| letter.attachments.len()).sum();
-    let chips: Vec<AnyElement> = answers
-        .iter()
-        .filter_map(|letter| {
-            let text = sikemux_base::text::one_line(&letter.text);
-            (!text.is_empty()).then_some(text)
+    let toggle = {
+        let (reader, key) = (looks.reader.clone(), key.clone());
+        Rc::new(move |cx: &mut App| {
+            reader.update(cx, |reading, cx| {
+                reading.toggle_fold(&key, default_open);
+                cx.notify();
+            });
         })
-        .map(|text| {
-            div()
-                .max_w(px(360.))
-                .px(px(8.))
-                .py(px(2.))
-                .rounded_full()
-                .bg(t.surface_hover)
-                .border(crate::theme::border())
-                .border_color(t.live.opacity(0.3))
-                .text_size(crate::theme::ui_text(TEXT_XS))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(t.text_primary)
-                .truncate()
-                .child(text)
-                .into_any_element()
-        })
-        .collect();
-    let files_chip = (file_count > 0).then(|| {
-        let label = match file_count {
-            1 => t!("1 attachment").to_owned(),
-            n => t!("{n} attachments", n = n),
-        };
-        div()
-            .px(px(7.))
-            .py(px(2.))
-            .rounded_full()
-            .bg(t.surface_sunken)
-            .border(crate::theme::border())
-            .border_color(t.border)
-            .text_size(crate::theme::ui_text(TEXT_2XS_H))
-            .text_color(t.text_secondary)
-            .child(label)
-    });
-    let inspect_label = if open {
+    };
+    let label = if open {
         t!("Hide question")
     } else {
-        t!("Inspect question")
+        t!("Show question")
     };
-    let (reader, toggled, ink) = (looks.reader.clone(), key.clone(), t.text_primary);
-    let inspect = div()
+    let ink = t.text_primary;
+    let folds = div()
         .id(SharedString::from(format!("toggle:{key}")))
-        .ml_auto()
         .flex_none()
+        .h(px(20.))
+        .pl(SPACE_2)
         .flex()
         .items_center()
-        .gap(SPACE_1)
-        .px(px(6.))
-        .py(px(2.))
-        .rounded(theme::radius_1())
-        .text_size(crate::theme::ui_text(TEXT_2XS_H))
+        .gap(SPACE_1H)
         .text_color(t.text_tertiary)
         .cursor_pointer()
         .hover(move |style| style.text_color(ink))
         .role(gpui::Role::Button)
-        .aria_label(inspect_label)
+        .aria_label(label)
         .test_support()
-        .clicks(move |_, _, cx| {
-            reader.update(cx, |reading, cx| {
-                reading.toggle_fold(&toggled, default_open);
-                cx.notify();
-            });
+        .clicks({
+            let toggle = toggle.clone();
+            move |_, _, cx| toggle(cx)
         })
+        .children((row.message.sent_at.and_then(meta::clock)).map(|when| answered::clock(when, &t)))
         .child(motion::turn(
             format!("{key}:chevron"),
             motion::fold_angle(open),
             motion::DETAIL_FOLD,
-            ui::icon(Icon::Chevron, 9.).text_color(t.text_tertiary),
-        ))
-        .child(inspect_label);
+            ui::icon(Icon::Chevron, 9.),
+        ));
+    let mut folds = Some(folds);
+    let mut look = None;
 
-    let body = unfolding(&key, open, window, cx, |window, cx| {
-        let texts: Vec<&str> = answers
-            .iter()
-            .map(|letter| letter.question.as_str())
-            .collect();
-        let base = looks.styles.borrow().user.clone();
-        let look = Rc::new(Style {
-            line_height: 1.6,
-            gap: px(8.),
-            ..(*base).clone()
-        });
-        let look = attach::with_agent_chips(
-            look,
-            &texts,
-            &row.message.named,
-            &looks.agent,
-            &looks.bench,
-            window,
-            cx,
-        );
-        let answered: Vec<Answered> = answers
-            .iter()
-            .enumerate()
-            .map(|(at, letter)| {
-                let files: Vec<AnyElement> = letter
-                    .attachments
-                    .iter()
-                    .enumerate()
-                    .map(|(index, path)| {
-                        let id = format!("{}:{}:{index}", row.message.id, letter_doc(first + at));
-                        let path = PathBuf::from(path);
-                        let bench = looks.bench.clone();
-                        let open = move |path, window: &mut Window, cx: &mut App| {
-                            bench
-                                .update(cx, |bench, cx| bench.show_picture(path, window, cx))
-                                .ok();
-                        };
-                        match attach::is_image(&path) {
-                            true => attach::thumbnail(id, path, open, &t),
-                            false => attach::file_pill(id, path, looks.file_pressed(), &t, cx),
-                        }
-                    })
-                    .collect();
+    let answered = (answers.iter().enumerate())
+        .map(|(at, letter)| {
+            let fold = format!("{key}:{at}");
+            let line = sikemux_base::text::one_line(&sikemux_markdown::words(&letter.question));
+            let folded = unfolding(&format!("{fold}:line"), !open, window, cx, |_, _| {
+                let toggle = toggle.clone();
+                div().child(
+                    answered::asked_line(line, &t)
+                        .id(SharedString::from(format!("line:{fold}")))
+                        .cursor_pointer()
+                        .clicks(move |_, _, cx| toggle(cx)),
+                )
+            });
+            let whole = unfolding(&fold, open, window, cx, |window, cx| {
+                let look = look.get_or_insert_with(|| {
+                    let texts: Vec<&str> = (answers.iter())
+                        .map(|letter| letter.question.as_str())
+                        .collect();
+                    let base = looks.styles.borrow().user.clone();
+                    let look = Rc::new(Style {
+                        line_height: 1.6,
+                        gap: px(8.),
+                        ..(*base).clone()
+                    });
+                    attach::with_agent_chips(
+                        look,
+                        &texts,
+                        &row.message.named,
+                        &looks.agent,
+                        &looks.bench,
+                        window,
+                        cx,
+                    )
+                });
                 let doc_key = question_doc(first + at);
                 let id = SharedString::from(format!("{}:{doc_key}", row.message.id));
-                let question = match row.doc(&doc_key) {
-                    Some(doc) => pen.markdown_with(&look, id, &doc.markdown, window, cx),
+                div().w_full().pb(SPACE_2).child(match row.doc(&doc_key) {
+                    Some(doc) => pen.markdown_with(look, id, &doc.markdown, window, cx),
                     None => div().child(letter.question.clone()).into_any_element(),
-                };
-                Answered {
-                    question,
-                    answer: &letter.text,
-                    files,
-                }
-            })
-            .collect();
-        div()
-            .w_full()
-            .pt(SPACE_2)
-            .mt(SPACE_1)
-            .border_t(crate::theme::border())
-            .border_color(t.border)
-            .child(answered_questions(
-                looks.mark_of(&asker.agent_id, &asker.cli, questions::ASKER_MARK, cx),
-                (asker.agent_id != looks.agent).then_some(asker.name.as_str()),
-                answered,
-                looks,
-            ))
-    });
-
-    let raw_handle = looks
-        .bench
-        .upgrade()
-        .and_then(|bench| bench.read(cx).agent_handle(&looks.agent))
-        .unwrap_or_else(|| asker.name.clone());
-    let resumed_handle = if raw_handle.starts_with('@') {
-        raw_handle
-    } else {
-        format!("@{raw_handle}")
-    };
-
-    let card = div()
-        .w_full()
-        .min_w_0()
-        .px(px(12.))
-        .py(px(10.))
-        .rounded(theme::radius_3())
-        .bg(t.surface_raised)
-        .border(crate::theme::border())
-        .border_color(t.border)
-        .flex()
-        .flex_col()
-        .gap(SPACE_1H)
-        .child(
-            div()
-                .w_full()
-                .min_w_0()
-                .flex()
-                .items_center()
-                .gap(SPACE_2)
-                .child(
-                    div()
-                        .size(px(18.))
-                        .flex_none()
-                        .rounded_full()
-                        .bg(t.live.opacity(0.14))
-                        .border(crate::theme::border())
-                        .border_color(t.live.opacity(0.32))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(ui::icon(Icon::Check, 10.).text_color(t.live)),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .text_size(crate::theme::ui_text(TEXT_XS))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(t.live)
-                        .child(t!("Ask answered")),
-                )
-                .when(!headline.is_empty(), |head| {
-                    head.child(div().text_color(t.text_disabled).child("·"))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(crate::theme::ui_text(TEXT_XS_H))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(t.text_primary)
-                                .child(headline),
-                        )
                 })
-                .children(when),
-        )
-        .child(
-            div()
+            });
+            let asker = (letter.agent_id != looks.agent).then(|| {
+                div()
+                    .text_size(crate::theme::ui_text(TEXT_XS))
+                    .text_color(t.text_tertiary)
+                    .child(format!("@{}", letter.name))
+            });
+            let asked = div()
                 .w_full()
                 .min_w_0()
-                .pl(px(26.))
                 .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(SPACE_1H)
-                .children(chips)
-                .children(files_chip)
-                .child(inspect),
-        )
-        .children(body);
-
-    div()
-        .w_full()
-        .min_w_0()
-        .flex()
-        .flex_col()
-        .child(card)
-        .when(has_resumed, |wrap| {
-            wrap.child(
-                div()
-                    .pl(px(20.))
-                    .flex()
-                    .items_center()
-                    .gap(SPACE_2)
-                    .child(
-                        div()
-                            .w(px(1.5))
-                            .h(px(16.))
-                            .rounded_full()
-                            .bg(t.live.opacity(0.45)),
-                    )
-                    .child(div().size(px(5.)).rounded_full().bg(t.live))
-                    .child(
-                        div()
-                            .text_size(crate::theme::ui_text(TEXT_2XS_H))
-                            .text_color(t.text_tertiary)
-                            .child(t!("Resumed {agent}", agent = resumed_handle)),
-                    ),
-            )
+                .items_start()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .children(asker)
+                        .children(folded)
+                        .children(whole),
+                )
+                .children(folds.take());
+            let words = letter.text.trim();
+            let said = (!words.is_empty()).then(|| {
+                answered::said(words.to_owned(), &t)
+                    .when(!open, |said| said.line_clamp(3).text_ellipsis())
+                    .into_any_element()
+            });
+            let files = (letter.attachments.iter().enumerate())
+                .map(|(index, path)| {
+                    let id = format!("{}:{}:{index}", row.message.id, letter_doc(first + at));
+                    let path = PathBuf::from(path);
+                    match attach::is_image(&path) {
+                        true => crate::picture::thumb(
+                            SharedString::from(id),
+                            crate::picture::Picture::File(path),
+                            px(SENT_PICTURE.0),
+                            px(SENT_PICTURE.1),
+                            looks.bench.clone(),
+                            looks.quiet,
+                            None,
+                            cx,
+                        )
+                        .into_any_element(),
+                        false => attach::file_pill(id, path, looks.file_pressed(), &t, cx),
+                    }
+                })
+                .collect();
+            Answered {
+                mark: looks.mark_of(&letter.agent_id, &letter.cli, 14., cx),
+                asked: asked.into_any_element(),
+                said,
+                files,
+            }
         })
-        .into_any_element()
+        .collect();
+    answered::card(answered, &t).into_any_element()
 }
 
 pub(super) enum Shown<'a> {

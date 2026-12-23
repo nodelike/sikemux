@@ -715,9 +715,12 @@ impl Chat {
     }
 
     fn last_said(&self, cx: &App) -> u64 {
-        (self.transcript.read(cx).rows().iter().rev())
-            .find_map(|row| row.message.ended_at.or(row.message.sent_at))
-            .unwrap_or(0)
+        said_at(self.transcript.read(cx).rows())
+    }
+
+    /// As `last_said`, counting the rows heard since the last frame drawn.
+    fn said_now(&self, cx: &mut App) -> u64 {
+        (self.transcript).update(cx, |transcript, cx| said_at(transcript.settled(cx)))
     }
 
     pub fn rescale(&mut self, scale: f32, cx: &mut App) {
@@ -797,4 +800,11 @@ impl Chat {
     pub fn placed(&self) -> Option<&sikemux_view::chat::AccountMove> {
         self.state.as_ref()?.placed.as_ref()
     }
+}
+
+/// When the last of `rows` was said.
+fn said_at(rows: &[ChatRow]) -> u64 {
+    (rows.iter().rev())
+        .find_map(|row| row.message.ended_at.or(row.message.sent_at))
+        .unwrap_or(0)
 }

@@ -10,8 +10,8 @@ use sikemux_view::device::DeviceView;
 
 use super::popover::{answered_in_chat, CallPlace};
 use super::{
-    forwarded_in, listed_in, open_in, prose, reply, settled_at, snoozed_in, waits, CallsOf,
-    DeckOutcome, PendingCommit,
+    forwarded_in, listed_in, open_in, prose, reply, settled_at, snoozed_in, stands_after, waits,
+    CallsOf, DeckOutcome, PendingCommit,
 };
 use crate::chat::Press;
 use crate::core::Target;
@@ -227,7 +227,7 @@ impl Workbench {
                     of.open.push(call.clone())
                 }
                 CallState::Open => {}
-                _ if settled_at(call) >= last_row => of.settled.push(call.clone()),
+                _ if stands_after(call, last_row) => of.settled.push(call.clone()),
                 _ => {}
             }
         }

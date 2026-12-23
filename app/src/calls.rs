@@ -17,7 +17,7 @@ use gpui_kit::{
 };
 use gpui_transcript::DocSelect;
 use sikemux_calls::call;
-use sikemux_view::calls::{AnswerCallParams, CallOption, CallState, PersonCall};
+use sikemux_view::calls::{AnswerCallParams, CallOption, CallResult, CallState, PersonCall};
 
 use crate::chat::Press;
 use crate::core::Target;
@@ -28,6 +28,7 @@ use crate::ui::{self, Button, Variant};
 use crate::workbench::Workbench;
 
 mod actions;
+pub(crate) mod answered;
 mod card;
 pub(crate) mod list;
 mod page;
@@ -487,10 +488,27 @@ fn waits(call: &PersonCall, agent: &str) -> bool {
     call.asker.agent_id == agent || call.joined.iter().any(|joined| joined.agent_id == agent)
 }
 
+/// When what a settled call's notice says became true: the answer, or an outcome that says
+/// more than that the asker heard it. The core marks an answer heard only after handing it to
+/// the asker, so a notice dated by that would look newer than the answer's own row in the chat.
 pub(crate) fn settled_at(call: &PersonCall) -> u64 {
-    (call.outcome.as_ref().map(|outcome| outcome.at))
-        .or(call.answer.as_ref().map(|answer| answer.at))
-        .unwrap_or(call.raised_at)
+    let answered = call.answer.as_ref().map(|answer| answer.at);
+    let came = (call.outcome.as_ref()).map(|outcome| (outcome.result, outcome.at));
+    match (came, answered) {
+        (
+            Some((CallResult::Heard | CallResult::HandedBack | CallResult::Unknown, _)),
+            Some(answered),
+        ) => answered,
+        (Some((_, came)), _) => came,
+        (None, Some(answered)) => answered,
+        (None, None) => call.raised_at,
+    }
+}
+
+/// Whether a settled call's notice still stands under a chat whose last row is from `last_row`.
+/// A row as late as the notice's news already says it: the answer's own row among them.
+pub(crate) fn stands_after(call: &PersonCall, last_row: u64) -> bool {
+    settled_at(call) > last_row
 }
 
 #[cfg(test)]
@@ -514,6 +532,44 @@ mod tests {
             "shownIn": shown_in,
         }))
         .unwrap()
+    }
+
+    fn answered(at: u64, came: Option<(&str, u64)>) -> PersonCall {
+        let mut call = call("ask", "chief", "chief", &["chief"]);
+        call.state = CallState::Answered;
+        call.answer = serde_json::from_value(serde_json::json!({
+            "option": "merge",
+            "by": { "kind": "app" },
+            "at": at,
+            "waitedMs": 0,
+        }))
+        .unwrap();
+        call.outcome = came.map(|(result, at)| {
+            serde_json::from_value(serde_json::json!({ "result": result, "at": at })).unwrap()
+        });
+        call
+    }
+
+    /// The person answers at 100, the answer reaches the asker's chat as a row at 140, and only
+    /// then does the core mark the call heard, at 153: the row is the answer, drawn once.
+    #[test]
+    fn an_answered_call_leaves_the_chat_foot_once_its_answer_is_a_row() {
+        let (asked, answered_at, answer_row, heard) = (60, 100, 140, 153);
+        let waiting = answered(answered_at, None);
+        assert!(stands_after(&waiting, asked));
+        assert!(!stands_after(&waiting, answer_row));
+
+        let came = answered(answered_at, Some(("heard", heard)));
+        assert!(stands_after(&came, asked));
+        assert!(!stands_after(&came, answer_row));
+        assert!(!stands_after(&came, answered_at));
+    }
+
+    #[test]
+    fn what_came_of_an_answer_stands_after_rows_older_than_it() {
+        let shipped = answered(100, Some(("shipped", 900)));
+        assert!(stands_after(&shipped, 140));
+        assert!(!stands_after(&shipped, 950));
     }
 
     #[test]

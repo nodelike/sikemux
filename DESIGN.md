@@ -42,7 +42,11 @@ made for other apps.
   quiet (secondary and tertiary ink, no accent); its Triggers, Playbook and Runs show only
   when they hold something, so finite work wears none of that chrome.
 - Chat transcript text is reading text at full ink; don't mute it.
-- Chat detail (`Quiet` default, `Compact`, `Full`) controls how much intermediate agent work stays visible in the transcript: `Quiet` tucks thinking, routine tool runs, and routine system/team deliveries behind a single `Worked for Ns` fold while keeping replies, artifacts, failures, account/compaction dividers, and Answered Ask milestone cards (with a subtle emerald vertical wakeup spine into the resumed turn) always visible; `Compact` folds each thinking block, tool run, and system message to one line; `Full` opens them inline. While an agent is live, the activity bar renders a bare 3x3 living matrix (no border, fill or halo behind it) beside a shimmering active-phase label and fading one-line thought peek, honoring reduced motion and sleeping at 0 Hz when settled.
+- Chat detail (`Quiet` default, `Compact`, `Full`) controls how much intermediate agent work stays visible in the transcript: `Quiet` tucks thinking, routine tool runs, and routine system/team deliveries behind a single `Worked for Ns` fold while keeping replies, artifacts, failures, account/compaction dividers, and answered asks always visible; `Compact` folds each thinking block, tool run, and system message to one line; `Full` opens them inline. While an agent is live, the activity bar renders a bare 3x3 living matrix (no border, fill or halo behind it) beside a shimmering active-phase label and fading one-line thought peek, honoring reduced motion and sleeping at 0 Hz when settled.
+- An answered ask is one quiet surface in the chat: the asker's mark and the question on one
+  line, then the person's answer beside a green check, with pictures sent along at their own
+  shape. It opens in place onto the whole question as plain text. Nothing hangs outside the
+  surface, nothing is boxed inside it, and the answer is said once.
 - Sizes under 11px in the rails and lists are deliberate; don't round them up.
 - Colours come from the tokens, so every theme looks right.
 - UI icons are Lucide's, copied into `shared/ui/Icons.tsx` on its 24 grid at

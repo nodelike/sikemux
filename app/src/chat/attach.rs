@@ -1966,35 +1966,6 @@ fn carried(
         .into_any_element()
 }
 
-/// A picture sent with an answer, as a square thumbnail that opens over the window.
-pub fn thumbnail(
-    id: String,
-    path: PathBuf,
-    open: impl Fn(PathBuf, &mut Window, &mut App) + 'static,
-    t: &Tokens,
-) -> gpui_kit::AnyElement {
-    let picture = crate::picture::Picture::File(path.clone()).source_at(px(128.));
-    div()
-        .id(SharedString::from(id))
-        .size(px(64.))
-        .flex_none()
-        .rounded(px(7.))
-        .overflow_hidden()
-        .border(crate::theme::border())
-        .border_color(t.border)
-        .bg(t.surface_sunken)
-        .cursor_pointer()
-        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-            open(path.clone(), window, cx)
-        })
-        .child(
-            gpui_kit::img(picture)
-                .size_full()
-                .object_fit(gpui_kit::ObjectFit::Cover),
-        )
-        .into_any_element()
-}
-
 /// The icon of a file named `name`'s kind.
 fn file_icon(name: &str, t: &Tokens, cx: &App) -> gpui_kit::AnyElement {
     crate::file_icons::icon(&SharedString::from(name.to_owned()), cx)

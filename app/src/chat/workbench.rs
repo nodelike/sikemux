@@ -101,7 +101,12 @@ impl Workbench {
         chat.announcer.update(cx, |announcer, _| {
             announcer.wear(level, agent.name.as_deref())
         });
-        let calls = self.calls_of(chat.target.place(), &agent.id, chat.last_said(cx));
+        let mut calls = self.calls_of(chat.target.place(), &agent.id, chat.last_said(cx));
+        if !calls.settled.is_empty() {
+            // The answer may be a row heard since the last frame, which would draw it twice.
+            let last_row = chat.said_now(cx);
+            (calls.settled).retain(|call| crate::calls::stands_after(call, last_row));
+        }
         chat.calls.update(cx, |shown, cx| shown.show(calls, cx));
         if let Some(composing) = &chat.composer {
             composing.view.update(cx, |view, cx| {

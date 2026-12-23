@@ -11,7 +11,7 @@ use sikemux_calls::questions::AnswerParams;
 use sikemux_calls::questions::AnswersParams;
 
 use crate::theme::{
-    SPACE_1, SPACE_1H, SPACE_2, SPACE_2H, SPACE_3, TEXT_2XS, TEXT_3XS, TEXT_MD, TEXT_SM, TEXT_XS,
+    SPACE_1, SPACE_1H, SPACE_2, SPACE_2H, SPACE_3, TEXT_2XS, TEXT_3XS, TEXT_SM, TEXT_XS,
 };
 
 /// The person's answers on their way to the core, which the questions they answer wait on.
@@ -624,101 +624,6 @@ pub(crate) fn radio(on: bool, t: &Tokens) -> AnyElement {
         })
         .into_any_element()
 }
-
-/// One answer in a thread of answered questions: what was typed and the files sent with it.
-pub(super) struct Answered<'a> {
-    pub question: AnyElement,
-    pub answer: &'a str,
-    pub files: Vec<AnyElement>,
-}
-
-/// The questions an agent asked and the person's answers, as the conversation they were: each
-/// question in the asker's bubble at the left, its mark on the first, and the answer in the
-/// person's bubble at the right. A teammate's questions say who asked above them.
-pub(super) fn answered_questions(
-    mark: AnyElement,
-    asker: Option<&str>,
-    answers: Vec<Answered>,
-    looks: &Looks,
-) -> gpui_kit::Div {
-    let asked_by = asker.map(|name| {
-        div()
-            .pl(px(ASKER_MARK + 10.))
-            .text_size(crate::theme::ui_text(TEXT_XS))
-            .text_color(looks.quiet)
-            .child(format!("@{name}"))
-    });
-    let mut mark = Some(mark);
-    let pairs = answers.into_iter().map(|answered| {
-        let face = match mark.take() {
-            Some(mark) => div().mt(px(13.)).child(mark),
-            None => div().w(px(ASKER_MARK)),
-        };
-        let question = div()
-            .min_w_0()
-            .px(px(14.))
-            .py(SPACE_2H)
-            .rounded(rows::BUBBLE_RADIUS)
-            .rounded_bl(SPACE_1H)
-            .border(crate::theme::border())
-            .border_color(looks.line)
-            .bg(looks.asked)
-            .text_color(looks.ink)
-            .child(answered.question);
-        let said = (!answered.answer.is_empty()).then(|| {
-            div()
-                .text_color(looks.ink)
-                .child(answered.answer.to_owned())
-        });
-        let files = (!answered.files.is_empty()).then(|| {
-            div()
-                .flex()
-                .flex_wrap()
-                .justify_end()
-                .items_end()
-                .gap(SPACE_2)
-                .children(answered.files)
-        });
-        div()
-            .flex()
-            .flex_col()
-            .gap(SPACE_1H)
-            .child(
-                div()
-                    .max_w(relative(0.78))
-                    .flex()
-                    .items_start()
-                    .gap(px(10.))
-                    .child(face.flex_none())
-                    .child(question),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_end()
-                    .gap(SPACE_1H)
-                    .children(files)
-                    .children(said.map(|said| {
-                        div()
-                            .max_w(relative(0.78))
-                            .child(rows::bubble(looks).child(said))
-                    })),
-            )
-    });
-    div()
-        .w_full()
-        .flex()
-        .flex_col()
-        .gap(SPACE_1H)
-        .text_size(crate::theme::ui_text(TEXT_MD))
-        .line_height(relative(1.6))
-        .children(asked_by)
-        .children(pairs)
-}
-
-/// How wide the asker's mark is beside its first question.
-pub(super) const ASKER_MARK: f32 = 16.;
 
 /// The questions the agent put to the person, answered from its chat.
 impl Chat {
