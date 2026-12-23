@@ -72,12 +72,35 @@ mod owner {
     use crate::memory_pressure::{self, Pressure};
 
     const TOKEN: u8 = b'+';
+    const GIB: u64 = 1 << 30;
+    const TINY_RAM_BYTES: u64 = 4 * GIB;
+    const LOW_RAM_BYTES: u64 = 8 * GIB;
+    const BYTES_PER_JOB: u64 = 3 * GIB;
     const CHECK_EVERY: Duration = Duration::from_secs(30);
     const TAKE_BACK_EVERY: Duration = Duration::from_secs(1);
     const NORMAL_HOLD: Duration = Duration::from_secs(45);
     const RELEASE_STEP_EVERY: Duration = Duration::from_secs(15);
 
     static OWNED: AtomicBool = AtomicBool::new(false);
+
+    /// Caps shared jobserver tokens by both CPU cores and total RAM so low-RAM hosts
+    /// (for example 8-core 7-8 GiB Linux boxes) do not spawn 7 parallel rustc instances.
+    pub(super) fn initial_tokens(cores: usize, total_ram_bytes: Option<u64>) -> usize {
+        let by_cores = cores.saturating_sub(1).max(1);
+        let Some(ram) = total_ram_bytes.filter(|&ram| ram > 0) else {
+            return by_cores;
+        };
+        let by_ram = if ram <= TINY_RAM_BYTES {
+            1
+        } else if ram <= LOW_RAM_BYTES {
+            2
+        } else {
+            usize::try_from(ram / BYTES_PER_JOB)
+                .unwrap_or(usize::MAX)
+                .max(2)
+        };
+        by_cores.min(by_ram).max(1)
+    }
 
     pub(super) fn run() -> std::io::Result<()> {
         let path = super::pool().ok_or_else(|| std::io::Error::other("no home folder"))?;
@@ -111,8 +134,9 @@ mod owner {
             .read(true)
             .custom_flags(libc::O_NONBLOCK)
             .open(&path)?;
-        let tokens = std::thread::available_parallelism()
-            .map_or(1, |cores| cores.get().saturating_sub(1).max(1));
+        let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+        let total_ram = crate::machine::memory().map(|mem| mem.total);
+        let tokens = initial_tokens(cores, total_ram);
         (&writer).write_all(&vec![TOKEN; tokens])?;
         let mut pool = Pool {
             path,
@@ -469,8 +493,26 @@ mod platform {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use super::owner::PressureGovernor;
+    use super::owner::{initial_tokens, PressureGovernor};
     use crate::memory_pressure::Pressure;
+
+    #[test]
+    fn initial_tokens_caps_by_ram_on_low_memory_hosts() {
+        const GIB: u64 = 1 << 30;
+        // 8-core 7.34 GiB Linux host (temple) caps at 2 jobs instead of 7.
+        assert_eq!(initial_tokens(8, Some(7_886_422_016)), 2);
+        assert_eq!(initial_tokens(8, Some(8 * GIB)), 2);
+        assert_eq!(initial_tokens(4, Some(4 * GIB)), 1);
+        assert_eq!(initial_tokens(1, Some(8 * GIB)), 1);
+        // Scales sensibly above 8 GiB while keeping 32+ GiB hosts unthrottled by RAM.
+        assert_eq!(initial_tokens(8, Some(12 * GIB)), 4);
+        assert_eq!(initial_tokens(8, Some(16 * GIB)), 5);
+        assert_eq!(initial_tokens(10, Some(32 * GIB)), 9);
+        assert_eq!(initial_tokens(16, Some(64 * GIB)), 15);
+        // Unknown RAM falls back to core count minus one.
+        assert_eq!(initial_tokens(8, None), 7);
+        assert_eq!(initial_tokens(8, Some(0)), 7);
+    }
 
     #[test]
     fn pressure_governor_tightens_immediately_and_releases_gradually_after_hold() {

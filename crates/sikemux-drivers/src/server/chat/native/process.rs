@@ -251,8 +251,12 @@ impl Process {
 
     /// Stops the agent and waits until it has exited.
     pub async fn stop(&self) {
+        let leaf = sikemux_process::cgroups::leaf_of(self.pid);
         kill_group(self.pid);
         self.exited().await;
+        if let Some(leaf) = leaf {
+            sikemux_process::cgroups::kill_leaf(&leaf);
+        }
     }
 
     /// The last lines the agent wrote to its error stream.
@@ -309,9 +313,13 @@ impl Drop for Process {
         if self.released {
             return;
         }
+        let leaf = sikemux_process::cgroups::leaf_of(self.pid);
         let waits = self.grace.zip(tokio::runtime::Handle::try_current().ok());
         let Some((grace, runtime)) = waits else {
             kill_group(self.pid);
+            if let Some(leaf) = leaf {
+                sikemux_process::cgroups::kill_leaf(&leaf);
+            }
             return;
         };
         sikemux_process::terminate_tree(self.pid, false);
@@ -322,6 +330,10 @@ impl Drop for Process {
                 .is_err()
             {
                 kill_group(pid);
+            }
+            // Mop up any detached `start_new_session` descendants that survived the agent's exit.
+            if let Some(leaf) = leaf {
+                sikemux_process::cgroups::kill_leaf(&leaf);
             }
         });
     }
