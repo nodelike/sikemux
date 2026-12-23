@@ -282,15 +282,18 @@ pub fn prompt(
         crate::server::workspace::retitle(core, agent_id, title, true);
     }
     let chat = core.chats().running(agent_id)?;
-    context.extend((core.chat_above().board_take_note)(core, agent_id));
-    if whose.person {
-        context.extend((core.chat_above().questions_open_calls)(core, agent_id));
+    // A slash command only works as the whole prompt, so it goes without these notes.
+    if !super::prompt::is_command(&text) {
+        context.extend((core.chat_above().board_take_note)(core, agent_id));
+        if whose.person {
+            context.extend((core.chat_above().questions_open_calls)(core, agent_id));
+        }
+        context.extend((core.chat_above().memory_take_removed)(core, agent_id));
+        context.extend(
+            (core.chat_above().turn_state_now)(core, agent_id)
+                .and_then(|turn| (core.chat_above().turn_told)(&turn)),
+        );
     }
-    context.extend((core.chat_above().memory_take_removed)(core, agent_id));
-    context.extend(
-        (core.chat_above().turn_state_now)(core, agent_id)
-            .and_then(|turn| (core.chat_above().turn_told)(&turn)),
-    );
     // The agent reads it only once it has started, which takes seconds, so the person
     // sees it sent now.
     chat.note_message_waiting();

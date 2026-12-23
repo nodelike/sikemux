@@ -828,6 +828,10 @@ async fn a_turn_whose_shell_command_wrote_a_file_reads_uncommitted() {
     writer.chat.until(|chat| chat.turns_ended() >= 1).await;
 
     reads(&mut onlooker, &writer.id, "done, uncommitted").await;
+
+    // Told of that turn along with it, Claude took `/autocompact 1m` for plain words.
+    let heard = writer.says("/context".into(), "/context").await;
+    assert_eq!(heard.trim(), "/context");
 }
 
 /// Waits for `agent_list` to say the turn of agent `id` stands as `stands`.
