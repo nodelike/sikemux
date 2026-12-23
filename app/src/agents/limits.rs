@@ -589,6 +589,7 @@ fn refresh_button(view: &View, agents: &[Agent], cx: &App) -> AnyElement {
     .on_click(view.on(move |bench, _, cx| {
         if bench.accounts.limits.reading.is_none() {
             start_reading(bench, cx);
+            crate::accounts::read(bench, cx);
             for provider in &providers {
                 crate::accounts::ask_again(bench, provider, cx);
             }
@@ -1628,8 +1629,11 @@ fn settle_hover(bench: &mut Workbench, cx: &mut Context<Workbench>) {
             if !wanted {
                 reveal.arming = None;
             }
-            if wanted && reading_is_old(bench, ui::time::now_ms()) {
-                start_reading(bench, cx);
+            if wanted {
+                crate::accounts::read(bench, cx);
+                if reading_is_old(bench, ui::time::now_ms()) {
+                    start_reading(bench, cx);
+                }
             }
             bench.parts.redraw(&bench.parts.agents, cx);
         });
