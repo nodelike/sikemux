@@ -165,6 +165,25 @@ pub fn asks(event: &ChatEvent, request_id: &str) -> bool {
         && event.payload.get("requestId").and_then(Value::as_str) == Some(request_id)
 }
 
+fn carries_context_prefix(event: &ChatEvent, prefix: &str) -> bool {
+    let items = match event.kind {
+        ChatEventKind::Prompt => event.payload.get("context"),
+        ChatEventKind::SessionUpdate
+            if UpdateKind::within(&event.payload) == Some(UpdateKind::UserMessageChunk) =>
+        {
+            event.payload.pointer("/update/context")
+        }
+        _ => None,
+    };
+    items.and_then(Value::as_array).is_some_and(|items| {
+        items.iter().any(|item| {
+            item.get("uri")
+                .and_then(Value::as_str)
+                .is_some_and(|uri| uri.starts_with(prefix))
+        })
+    })
+}
+
 fn names_message(event: &ChatEvent, message_id: &str) -> bool {
     match event.kind {
         ChatEventKind::Prompt => event.payload.get("messageId"),
@@ -581,6 +600,16 @@ impl Replay {
             })
             .and_then(|items| serde_json::from_value(items.clone()).ok())
             .unwrap_or_default()
+    }
+
+    pub fn has_context_prefix(&self, prefix: &str) -> bool {
+        let carries = |event: &ChatEvent| carries_context_prefix(event, prefix);
+        self.entries.iter().any(|entry| carries(&entry.event))
+            || self
+                .history
+                .as_ref()
+                .and_then(|history| history.find(carries))
+                .is_some()
     }
 
     /// The event that holds the person's message `message_id`, here or on disk.

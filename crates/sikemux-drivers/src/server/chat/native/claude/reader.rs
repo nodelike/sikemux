@@ -298,9 +298,9 @@ impl Reader {
         });
         if let Some(size) = learned {
             self.data.size = self.data.size.max(size);
-            self.sink.context_window(self.data.size);
         }
         self.data.window = self.compact_window(model, learned);
+        self.sink.context_window(self.data.size);
     }
 
     pub fn note_model(&mut self, model: &str) {

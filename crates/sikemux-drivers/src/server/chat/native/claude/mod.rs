@@ -357,13 +357,10 @@ fn effective_autocompact_model(
     model: Option<&str>,
     account: Option<&std::path::Path>,
 ) -> Option<String> {
-    model
-        .filter(|model| *model != config::DEFAULT)
-        .map(str::to_owned)
-        .or_else(|| {
-            let config_path = account.and_then(|root| root.to_str());
-            crate::agent_accounts::defaults::configured_default_model("claude", config_path)
-        })
+    model.map(str::to_owned).or_else(|| {
+        let config_path = account.and_then(|root| root.to_str());
+        crate::agent_accounts::defaults::configured_default_model("claude", config_path)
+    })
 }
 
 /// The full id behind a short name such as `opus`, which is what the person's settings and the
@@ -513,9 +510,6 @@ impl Claude {
         reader.on_account(account);
         reader.chose_window(chosen_window);
         reader.launched_with(autocompact_model.as_deref());
-        if let Some(model) = model {
-            reader.note_model(model);
-        }
         let asking = reader.asking();
         let (reading, task_stops) = Reading::start(reader, lines);
         apps.nudges(task_stops.clone());
@@ -756,7 +750,7 @@ impl Backend for Claude {
                 model
             })
         });
-        let resumed = match (&chosen, launch.resume_id.as_ref().filter(|_| !lost)) {
+        let saved_resumed = match (&chosen, launch.resume_id.as_ref().filter(|_| !lost)) {
             (None, Some(id)) => {
                 let (launch, id) = (launch.clone(), id.clone());
                 tokio::task::spawn_blocking(move || saved_model(&launch, &id))
@@ -765,9 +759,30 @@ impl Backend for Claude {
                     .flatten()
             }
             _ => None,
-        }
-        .and_then(|resolved| config::row_for_resolved(&models, &resolved));
+        };
+        let resumed = saved_resumed
+            .as_deref()
+            .and_then(|resolved| config::row_for_resolved(&models, resolved));
         let switch_to = resumed.clone().filter(|_| chosen.is_none());
+        if !routed && chosen.is_none() && switch_to.is_none() {
+            let env_model = launch
+                .env
+                .get("ANTHROPIC_MODEL")
+                .is_some_and(|value| !value.is_empty())
+                || settings
+                    .pointer("/env/ANTHROPIC_MODEL")
+                    .and_then(Value::as_str)
+                    .is_some_and(|value| !value.is_empty())
+                || sikemux_process::user_environment::var("ANTHROPIC_MODEL")
+                    .is_some_and(|value| !value.is_empty());
+            if env_model || saved_resumed.is_some() {
+                shared.locked().picked = None;
+            } else if let Some(named) = settings_model {
+                shared.locked().picked = Some(named.to_owned());
+            } else if settings.is_object() {
+                shared.locked().picked = Some(config::DEFAULT.to_owned());
+            }
+        }
         shared.locked().long_picked = launched_long && switch_to.is_none();
         let model = chosen
             .or(resumed)
@@ -823,7 +838,7 @@ impl Backend for Claude {
                 .control
                 .request(json!({ "subtype": "set_model", "model": model }))
                 .await?;
-            claude.shared.locked().picked = Some(model);
+            claude.shared.locked().picked = (!routed).then_some(model);
         }
         if apply_effort {
             let level = if claude.kept.effort == config::DEFAULT {
@@ -1347,7 +1362,7 @@ mod tests {
     }
 
     #[test]
-    fn autocompact_model_reads_accounts_configured_default_when_unset_or_default() {
+    fn autocompact_model_reads_accounts_configured_default_only_when_unset() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("settings.json"),
@@ -1359,7 +1374,7 @@ mod tests {
         assert_eq!(cap::claude_window(resolved.as_deref()), 283_000);
         assert_eq!(
             effective_autocompact_model(Some(config::DEFAULT), Some(dir.path())).as_deref(),
-            Some("claude-fable-5-2")
+            Some(config::DEFAULT)
         );
         assert_eq!(
             effective_autocompact_model(Some("claude-opus-5-5"), Some(dir.path())).as_deref(),

@@ -45,12 +45,18 @@ impl Chat {
             };
             let mut update = sikemux_fold::update::usage(saved.used, size);
             if let (AgentKind::Claude, Some(fields)) = (kind, update.as_object_mut()) {
-                let effective = launch
+                let account = account_root(kind, None, &launch.env);
+                let picked = launch
                     .model
                     .as_deref()
                     .filter(|model| *model != "default")
                     .or(saved.model.as_deref());
-                let account = account_root(kind, None, &launch.env);
+                let resolved = picked.and_then(|model| {
+                    (launch.model_provider.is_none())
+                        .then(|| claude_windows::named(account.as_deref()?, model))
+                        .flatten()
+                });
+                let effective = resolved.as_deref().or(picked);
                 let window = chosen_compact_window(account.as_deref(), &launch.env, effective)
                     .unwrap_or_else(|| claude_window(effective));
                 let compact = compact_at(size, window);
