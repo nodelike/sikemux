@@ -27,9 +27,10 @@ enum AgentTree {
     }
 
     /// `items` as trees, every root at `root` depth, siblings in the order they come. One whose lead is not among them
-    /// is a root and names its lead; the rows under a lead in `folded` are left out.
+    /// is a root and names its lead; the rows under a lead where `isFolded` returns true are left out.
     static func tree<Item>(
-        _ items: [Item], id: (Item) -> String, lead: (Item) -> String?, root: Int, folded: Set<String>
+        _ items: [Item], id: (Item) -> String, lead: (Item) -> String?, root: Int,
+        isFolded: (String) -> Bool = { _ in false }
     ) -> [Placed<Item>] {
         let ids = items.map(id)
         let leads = items.map(lead)
@@ -62,7 +63,7 @@ enum AgentTree {
         for row in order {
             if let fold = hiddenBelow, row.depth > fold { continue }
             hiddenBelow = nil
-            if below[row.index] > 0 && folded.contains(ids[row.index]) { hiddenBelow = row.depth }
+            if below[row.index] > 0 && isFolded(ids[row.index]) { hiddenBelow = row.depth }
             shown.append(row)
         }
         let depths = shown.map { min(root + $0.depth, deepest) }
@@ -362,12 +363,14 @@ private struct TreePath: Shape {
 /// The chevron that folds the team under a row, with how many it hides while folded, as the Mac's rail counts them.
 struct TreeFold: View {
     @Environment(\.palette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var still
     let agentId: String
     let count: Int
 
     var body: some View {
-        let open = !Folded.shared.teams.contains(agentId)
+        let open = Folded.shared.isTeamOpen(agentId)
         Button {
+            Haptics.select()
             Folded.shared.toggleTeam(agentId)
         } label: {
             HStack(spacing: 4) {
@@ -377,11 +380,13 @@ struct TreeFold: View {
                         .monospacedDigit()
                         .foregroundStyle(palette.tertiary)
                         .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
                         .background(palette.active, in: Capsule())
                 }
                 IconView(icon: Icons.chevron, size: 12)
                     .foregroundStyle(palette.tertiary)
                     .rotationEffect(.degrees(open ? 90 : 0))
+                    .animation(still ? nil : .snappy(duration: 0.2), value: open)
             }
             .padding(.leading, 6)
             .frame(minHeight: 36)

@@ -51,7 +51,7 @@ internal fun AgentFeedList(
     PauseBackdropEffect(active = listState.isScrollInProgress)
 
     val foldedKeys by foldedStore.folded.collectAsState()
-    val teamFolded = remember(foldedKeys) { foldedStore.teamFoldedIds() }
+    val teamOpen by foldedStore.openTeams.collectAsState()
     val snoozedFolded = SNOOZED_FOLD_KEY in foldedKeys
 
     var showAllRecent by remember { mutableStateOf(false) }
@@ -78,7 +78,7 @@ internal fun AgentFeedList(
         remember(
             stableTeams,
             treeResult.snoozed,
-            teamFolded,
+            teamOpen,
             snoozedFolded,
             recentItems,
             showAllRecent,
@@ -90,7 +90,7 @@ internal fun AgentFeedList(
                 FeedBuildInput(
                     teams = stableTeams,
                     snoozed = treeResult.snoozed,
-                    teamFolded = teamFolded,
+                    teamOpen = teamOpen,
                     snoozedFolded = snoozedFolded,
                     mixedProjects = showProjectLabels,
                     recentItems = recentItems,
@@ -159,7 +159,7 @@ internal fun AgentFeedList(
                     RenderFeedRow(
                         row = row,
                         names = treeResult.names,
-                        teamFolded = teamFolded,
+                        teamOpen = teamOpen,
                         needingAbove = treeResult.needingAbove,
                         resumingKey = resumingKey,
                         hub = hub,

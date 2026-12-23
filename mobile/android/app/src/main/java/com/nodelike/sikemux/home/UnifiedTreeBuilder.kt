@@ -334,7 +334,9 @@ private fun assembleTeamsResult(
     val leading = ancestorsAbove(allItems.map { it.asLeaf() }, allItems.filterNot { it.away }.map { it.id })
     val main = allItems.filter { !it.away || it.id in leading }
     val snoozed = allItems.filter { it.snoozed && it.id !in leading }
-    val blockedIds = main.filter { it.agent?.group == AgentGroup.BLOCKED }.mapTo(HashSet()) { it.id }
+    val blockedIds =
+        main.filter { it.agent?.group == AgentGroup.BLOCKED || it.worker?.group == AgentGroup.BLOCKED }
+            .mapTo(HashSet()) { it.id }
     val needingAbove = ancestorsAbove(main.map { it.asLeaf() }, blockedIds)
 
     val chiefInputs =
