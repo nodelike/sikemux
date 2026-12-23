@@ -19,6 +19,8 @@ node --check scripts/build-notch-helper.mjs
 node --check scripts/build-sim-helper.mjs
 node --check scripts/build-desktop-helper.mjs
 python3 -c 'import plistlib, sys; plistlib.load(open(sys.argv[1], "rb"))' packaging/Info.plist
+python3 -c 'import plistlib, sys; plistlib.load(open(sys.argv[1], "rb"))' packaging/icons/compiled/PartialInfo.plist
+./scripts/icons.sh --check
 
 if scripts/release.sh 0.2.0 fixture --nightly >/dev/null 2>&1; then
   echo "release tooling accepted a stable semver for the nightly channel" >&2
