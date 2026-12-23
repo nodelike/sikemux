@@ -28,9 +28,9 @@ final class VoiceStore {
                 let view = try? JSONDecoder().decode(VoiceConfigWire.self, from: Data(json.utf8))
             else { return }
             var next = config
-            if let raw = view.dictationProvider { next.dictationProvider = VoiceDictationProvider.parse(raw) }
+            if let raw = view.dictationProvider { next.dictationProvider = DictationProvider.parse(raw) }
             if let raw = view.resolvedDictationProvider {
-                next.resolvedDictationProvider = VoiceDictationProvider.parse(raw)
+                next.resolvedDictationProvider = DictationProvider.parse(raw)
             }
             if let raw = view.speakingVoice { next.speakingVoice = VoiceTone.parse(raw) }
             if let agent = view.defaultAgent, !agent.isEmpty { next.defaultAgent = agent }
@@ -53,9 +53,9 @@ final class VoiceStore {
 
     private func pushConfig(_ cfg: VoiceConfigState) {
         let payload = VoiceConfigSetWire(
-            dictationProvider: cfg.dictationProvider.rawValue,
+            dictationProvider: cfg.dictationProvider.normalized.rawValue,
             polishEnabled: cfg.polishEnabled,
-            speakingVoice: cfg.speakingVoice.rawValue,
+            speakingVoice: cfg.speakingVoice.normalized.rawValue,
             defaultAgent: cfg.defaultAgent,
             liveCaptions: cfg.liveCaptions,
             saveCallsToChat: cfg.saveCallsToChat
@@ -72,7 +72,7 @@ final class VoiceStore {
                 {
                     var updated = config
                     if let resolved = view.resolvedDictationProvider {
-                        updated.resolvedDictationProvider = VoiceDictationProvider.parse(resolved)
+                        updated.resolvedDictationProvider = DictationProvider.parse(resolved)
                     }
                     updated.syncedWithCore = true
                     config = updated
@@ -389,7 +389,7 @@ final class VoiceStore {
             let connection = Hub.shared.live(active.core).connection, connection.isOpen()
         else { return }
         let payload = VoiceDuetUpdateWire(
-            sessionId: active.sessionId, phase: active.phase.rawValue, muted: active.muted)
+            sessionId: active.sessionId, phase: active.phase.normalized.rawValue, muted: active.muted)
         guard let data = try? JSONEncoder().encode(payload), let json = String(data: data, encoding: .utf8) else {
             return
         }

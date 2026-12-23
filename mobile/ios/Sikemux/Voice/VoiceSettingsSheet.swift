@@ -51,7 +51,7 @@ struct VoiceSettingsSheet: View {
 
             InsetSectionLabel("Engine", first: true)
             InsetCard {
-                ForEach(Array(VoiceDictationProvider.allCases.enumerated()), id: \.element.id) { idx, provider in
+                ForEach(Array(DictationProvider.choices.enumerated()), id: \.element.id) { idx, provider in
                     if idx > 0 { InsetDivider() }
                     Button {
                         Haptics.select()
@@ -78,7 +78,7 @@ struct VoiceSettingsSheet: View {
             InsetSectionLabel("Speaking voice")
             InsetCard {
                 HStack(spacing: 6) {
-                    ForEach(VoiceTone.allCases) { tone in
+                    ForEach(VoiceTone.choices) { tone in
                         let selected = cfg.speakingVoice == tone
                         Button {
                             Haptics.select()

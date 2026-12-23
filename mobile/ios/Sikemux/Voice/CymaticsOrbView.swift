@@ -98,7 +98,7 @@ struct CymaticsOrbView: View {
         primary: Color, secondary: Color, nMode: Float, mMode: Float, energy: Float, spin: Float
     ) {
         switch phase {
-        case .listening: (palette.accent, palette.live, 2, 3, 0.72, 0.42)
+        case .listening, .unknown: (palette.accent, palette.live, 2, 3, 0.72, 0.42)
         case .thinking: (palette.warn, palette.accent, 3, 4, 0.80, 0.75)
         case .speaking: (palette.accent, palette.live, 3, 5, 1.00, 0.62)
         case .bargeIn: (palette.live, palette.accent, 2, 5, 0.95, 0.95)

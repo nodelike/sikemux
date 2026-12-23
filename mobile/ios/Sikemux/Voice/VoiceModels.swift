@@ -1,16 +1,16 @@
 import Foundation
 
-/// Live voice call phase mirrored across Mac, iOS, and Android.
-enum VoiceCallPhase: String, Codable, CaseIterable, Sendable {
-    case listening
-    case thinking
-    case speaking
-    case bargeIn = "barge_in"
-    case muted
+extension VoiceCallPhase {
+    var normalized: VoiceCallPhase {
+        switch self {
+        case .listening, .thinking, .speaking, .bargeIn, .muted: self
+        case .unknown: .listening
+        }
+    }
 
     var label: String {
-        switch self {
-        case .listening: String(localized: "Listening")
+        switch normalized {
+        case .listening, .unknown: String(localized: "Listening")
         case .thinking: String(localized: "Thinking")
         case .speaking: String(localized: "Speaking")
         case .bargeIn: String(localized: "Go ahead, I stopped")
@@ -19,63 +19,71 @@ enum VoiceCallPhase: String, Codable, CaseIterable, Sendable {
     }
 
     static func parse(_ raw: String?) -> VoiceCallPhase {
-        guard let raw else { return .listening }
-        return VoiceCallPhase(rawValue: raw) ?? .listening
+        guard let raw, let parsed = VoiceCallPhase(rawValue: raw) else { return .listening }
+        return parsed.normalized
     }
 }
 
-/// Unified dictation provider choice synced with Core `voiceConfigGet` / `voiceConfigSet`.
-enum VoiceDictationProvider: String, Codable, CaseIterable, Sendable, Identifiable {
-    case auto
-    case managedEdge = "managed_edge"
-    case elevenlabsScribe = "elevenlabs_scribe"
-    case deepgramNova3 = "deepgram_nova3"
-    case localParakeet = "local_parakeet"
+extension DictationProvider: Identifiable {
+    static let choices: [DictationProvider] = [
+        .auto, .managedEdge, .elevenLabsScribe, .deepgramNova3, .localParakeet,
+    ]
 
     var id: String { rawValue }
 
-    var label: String {
+    var normalized: DictationProvider {
         switch self {
-        case .auto: String(localized: "Auto (best available)")
+        case .auto, .managedEdge, .elevenLabsScribe, .deepgramNova3, .localParakeet: self
+        case .unknown: .auto
+        }
+    }
+
+    var label: String {
+        switch normalized {
+        case .auto, .unknown: String(localized: "Auto (best available)")
         case .managedEdge: String(localized: "Managed Edge")
-        case .elevenlabsScribe: String(localized: "ElevenLabs Scribe")
+        case .elevenLabsScribe: String(localized: "ElevenLabs Scribe")
         case .deepgramNova3: String(localized: "Deepgram Nova 3")
         case .localParakeet: String(localized: "Local Parakeet")
         }
     }
 
-    static func parse(_ raw: String?) -> VoiceDictationProvider {
-        guard let raw else { return .auto }
-        return VoiceDictationProvider(rawValue: raw) ?? .auto
+    static func parse(_ raw: String?) -> DictationProvider {
+        guard let raw, let parsed = DictationProvider(rawValue: raw) else { return .auto }
+        return parsed.normalized
     }
 }
 
-/// Speaking voice tone used for Live Voice Call replies.
-enum VoiceTone: String, Codable, CaseIterable, Sendable, Identifiable {
-    case calm
-    case bright
-    case warm
+extension VoiceTone: Identifiable {
+    static let choices: [VoiceTone] = [.calm, .bright, .warm]
 
     var id: String { rawValue }
 
-    var label: String {
+    var normalized: VoiceTone {
         switch self {
-        case .calm: String(localized: "Calm")
+        case .calm, .bright, .warm: self
+        case .unknown: .calm
+        }
+    }
+
+    var label: String {
+        switch normalized {
+        case .calm, .unknown: String(localized: "Calm")
         case .bright: String(localized: "Bright")
         case .warm: String(localized: "Warm")
         }
     }
 
     static func parse(_ raw: String?) -> VoiceTone {
-        guard let raw else { return .calm }
-        return VoiceTone(rawValue: raw) ?? .calm
+        guard let raw, let parsed = VoiceTone(rawValue: raw) else { return .calm }
+        return parsed.normalized
     }
 }
 
 /// Local + Core-synced Voice settings state. Decodes defensively so older cores never break.
 struct VoiceConfigState: Equatable, Sendable {
-    var dictationProvider: VoiceDictationProvider = .auto
-    var resolvedDictationProvider: VoiceDictationProvider = .auto
+    var dictationProvider: DictationProvider = .auto
+    var resolvedDictationProvider: DictationProvider = .auto
     var speakingVoice: VoiceTone = .calm
     var defaultAgent: String = "@Chief"
     var polishEnabled: Bool = true
@@ -86,8 +94,8 @@ struct VoiceConfigState: Equatable, Sendable {
     static func loadLocal() -> VoiceConfigState {
         let d = UserDefaults.standard
         return VoiceConfigState(
-            dictationProvider: VoiceDictationProvider.parse(d.string(forKey: Keys.provider)),
-            resolvedDictationProvider: VoiceDictationProvider.parse(d.string(forKey: Keys.provider)),
+            dictationProvider: DictationProvider.parse(d.string(forKey: Keys.provider)),
+            resolvedDictationProvider: DictationProvider.parse(d.string(forKey: Keys.provider)),
             speakingVoice: VoiceTone.parse(d.string(forKey: Keys.tone)),
             defaultAgent: d.string(forKey: Keys.defaultAgent) ?? "@Chief",
             polishEnabled: d.object(forKey: Keys.polish) as? Bool ?? true,
@@ -99,8 +107,8 @@ struct VoiceConfigState: Equatable, Sendable {
 
     func saveLocal() {
         let d = UserDefaults.standard
-        d.set(dictationProvider.rawValue, forKey: Keys.provider)
-        d.set(speakingVoice.rawValue, forKey: Keys.tone)
+        d.set(dictationProvider.normalized.rawValue, forKey: Keys.provider)
+        d.set(speakingVoice.normalized.rawValue, forKey: Keys.tone)
         d.set(defaultAgent, forKey: Keys.defaultAgent)
         d.set(polishEnabled, forKey: Keys.polish)
         d.set(liveCaptions, forKey: Keys.captions)
