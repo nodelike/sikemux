@@ -17,7 +17,7 @@ use super::Held;
 use crate::server::kept;
 
 const DATABASE: &str = "memory.sqlite3";
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 const WAL_SIZE_LIMIT: i64 = 8 * 1024 * 1024;
 const RECEIPT: &str = "receipt";
 
@@ -55,12 +55,16 @@ struct Fresh {
     live: bool,
 }
 
-pub(super) struct Db {
+pub(crate) struct Db {
     connection: Connection,
     written: HashMap<String, Written>,
 }
 
 impl Db {
+    pub(crate) fn connection(&self) -> &Connection {
+        &self.connection
+    }
+
     /// Opens the store, kept in memory alone when the core keeps no data folder, and carries
     /// over the stores an earlier core kept as one JSON file each in `json_folder`.
     pub(super) fn open(data_dir: Option<&Path>, json_folder: &str) -> (Self, Vec<Held>) {
@@ -677,30 +681,160 @@ fn create_schema(connection: &Connection) -> rusqlite::Result<()> {
     if version >= SCHEMA_VERSION {
         return Ok(());
     }
-    connection.execute_batch(&format!(
-        "BEGIN;
-         CREATE TABLE IF NOT EXISTS stores (
-            key TEXT PRIMARY KEY,
-            meta TEXT NOT NULL
-         );
-         CREATE TABLE IF NOT EXISTS entries (
-            rowid INTEGER PRIMARY KEY,
-            key TEXT NOT NULL,
-            kind TEXT NOT NULL,
-            id INTEGER NOT NULL,
-            nth INTEGER NOT NULL,
-            pos INTEGER NOT NULL,
-            body TEXT NOT NULL,
-            UNIQUE (key, kind, id, nth)
-         );
-         CREATE VIRTUAL TABLE IF NOT EXISTS entries_fts USING fts5(
-            text, about, why,
-            content = '', contentless_delete = 1,
-            tokenize = 'porter unicode61'
-         );
-         PRAGMA user_version = {SCHEMA_VERSION};
-         COMMIT;"
-    ))
+    if version < 1 {
+        connection.execute_batch(
+            "BEGIN;
+             CREATE TABLE IF NOT EXISTS stores (
+                key TEXT PRIMARY KEY,
+                meta TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS entries (
+                rowid INTEGER PRIMARY KEY,
+                key TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                id INTEGER NOT NULL,
+                nth INTEGER NOT NULL,
+                pos INTEGER NOT NULL,
+                body TEXT NOT NULL,
+                UNIQUE (key, kind, id, nth)
+             );
+             CREATE VIRTUAL TABLE IF NOT EXISTS entries_fts USING fts5(
+                text, about, why,
+                content = '', contentless_delete = 1,
+                tokenize = 'porter unicode61'
+             );
+             PRAGMA user_version = 1;
+             COMMIT;",
+        )?;
+    }
+    if version < 2 {
+        connection.execute_batch(&format!(
+            "BEGIN;
+             CREATE TABLE IF NOT EXISTS rule_candidates (
+                candidate_id TEXT PRIMARY KEY,
+                store_key TEXT NOT NULL,
+                org_id TEXT,
+                fingerprint TEXT NOT NULL,
+                proposed_text TEXT NOT NULL,
+                proposed_kind TEXT NOT NULL CHECK (proposed_kind IN ('rule','knowledge','lesson','signal')),
+                about_json TEXT NOT NULL DEFAULT '[]',
+                tier INTEGER NOT NULL CHECK (tier BETWEEN 0 AND 3),
+                linguistic_score REAL NOT NULL DEFAULT 0.0,
+                confidence REAL NOT NULL DEFAULT 0.0,
+                distinct_sessions INTEGER NOT NULL DEFAULT 1,
+                distinct_works INTEGER NOT NULL DEFAULT 1,
+                distinct_authors INTEGER NOT NULL DEFAULT 1,
+                evidence_json TEXT NOT NULL DEFAULT '[]',
+                provenance_clean INTEGER NOT NULL DEFAULT 1,
+                source_refs_json TEXT NOT NULL DEFAULT '[]',
+                dismissed_until INTEGER,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL,
+                UNIQUE (store_key, fingerprint)
+             );
+             CREATE INDEX IF NOT EXISTS idx_rule_candidates_store_tier
+                ON rule_candidates(store_key, tier);
+             CREATE INDEX IF NOT EXISTS idx_rule_candidates_org
+                ON rule_candidates(org_id);
+
+             CREATE TABLE IF NOT EXISTS memory_edges (
+                edge_id TEXT PRIMARY KEY,
+                store_key TEXT NOT NULL,
+                org_id TEXT,
+                from_kind TEXT NOT NULL,
+                from_id INTEGER NOT NULL,
+                to_kind TEXT NOT NULL,
+                to_id INTEGER NOT NULL,
+                relation TEXT NOT NULL CHECK (relation IN ('supersedes','contradicts','refines','derived_from','supports')),
+                valid_at INTEGER NOT NULL,
+                invalid_at INTEGER,
+                reason TEXT,
+                created_by TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_memory_edges_store_from
+                ON memory_edges(store_key, from_kind, from_id);
+             CREATE INDEX IF NOT EXISTS idx_memory_edges_store_to
+                ON memory_edges(store_key, to_kind, to_id);
+
+             CREATE TABLE IF NOT EXISTS dream_preimages (
+                dream_run_id TEXT PRIMARY KEY,
+                store_key TEXT NOT NULL,
+                org_id TEXT,
+                created_at INTEGER NOT NULL,
+                entries_before BLOB NOT NULL,
+                ops_applied_json TEXT NOT NULL,
+                rolled_back_at INTEGER
+             );
+             CREATE INDEX IF NOT EXISTS idx_dream_preimages_store
+                ON dream_preimages(store_key, created_at DESC);
+
+             CREATE TABLE IF NOT EXISTS dream_runs (
+                dream_run_id TEXT PRIMARY KEY,
+                store_key TEXT NOT NULL,
+                org_id TEXT,
+                trigger_reason TEXT NOT NULL,
+                started_at INTEGER NOT NULL,
+                finished_at INTEGER,
+                status TEXT NOT NULL,
+                last_run_cursor TEXT,
+                sessions_scanned INTEGER NOT NULL DEFAULT 0,
+                input_tokens INTEGER NOT NULL DEFAULT 0,
+                cached_tokens INTEGER NOT NULL DEFAULT 0,
+                output_tokens INTEGER NOT NULL DEFAULT 0,
+                cost_usd REAL NOT NULL DEFAULT 0.0,
+                summary_md TEXT
+             );
+             CREATE INDEX IF NOT EXISTS idx_dream_runs_store_started
+                ON dream_runs(store_key, started_at DESC);
+
+             CREATE TABLE IF NOT EXISTS audit_runs (
+                audit_id TEXT PRIMARY KEY,
+                project_key TEXT NOT NULL,
+                org_id TEXT,
+                work_id TEXT NOT NULL,
+                run_id TEXT NOT NULL,
+                agent_id TEXT NOT NULL,
+                stage0_flags_json TEXT NOT NULL,
+                stage1_verdict TEXT NOT NULL,
+                findings_json TEXT NOT NULL DEFAULT '[]',
+                input_tokens INTEGER NOT NULL DEFAULT 0,
+                output_tokens INTEGER NOT NULL DEFAULT 0,
+                cost_usd REAL NOT NULL DEFAULT 0.0,
+                audited_at INTEGER NOT NULL,
+                UNIQUE (project_key, work_id, run_id)
+             );
+             CREATE INDEX IF NOT EXISTS idx_audit_runs_org_audited
+                ON audit_runs(org_id, audited_at DESC);
+             CREATE INDEX IF NOT EXISTS idx_audit_runs_project_audited
+                ON audit_runs(project_key, audited_at DESC);
+
+             CREATE TABLE IF NOT EXISTS detector_rules (
+                detector_id TEXT PRIMARY KEY,
+                scope_key TEXT NOT NULL,
+                org_id TEXT,
+                title TEXT NOT NULL,
+                domain_tags_json TEXT NOT NULL DEFAULT '[]',
+                tier TEXT NOT NULL CHECK (tier IN ('tier_a_deterministic','tier_b_classifier','tier_c_grader')),
+                lifecycle TEXT NOT NULL CHECK (lifecycle IN ('shadow','warn','enforce','retired')),
+                spec_json TEXT NOT NULL,
+                source_incident TEXT,
+                fires_total INTEGER NOT NULL DEFAULT 0,
+                confirmed_count INTEGER NOT NULL DEFAULT 0,
+                dismissed_count INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_detector_rules_scope_lifecycle
+                ON detector_rules(scope_key, lifecycle);
+             CREATE INDEX IF NOT EXISTS idx_detector_rules_org
+                ON detector_rules(org_id);
+
+             PRAGMA user_version = {SCHEMA_VERSION};
+             COMMIT;"
+        ))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

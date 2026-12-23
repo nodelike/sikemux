@@ -14,6 +14,7 @@ pub mod agent_updates;
 pub mod agent_vault;
 pub mod agent_view;
 mod approvals;
+pub mod auditor;
 pub(crate) mod auto_classifier;
 pub use sikemux_workspace::server::attachments;
 mod attention_calls;

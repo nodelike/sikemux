@@ -35,6 +35,7 @@ mod anchor;
 mod brief;
 mod check;
 mod db;
+pub mod dream;
 mod hygiene;
 pub(crate) mod index;
 pub(crate) mod moving;
@@ -659,6 +660,10 @@ impl Memory {
 
     pub(crate) fn revision(&self) -> u64 {
         self.rev.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn db(&self) -> &Mutex<db::Db> {
+        &self.db
     }
 
     pub(crate) fn record_change(&self, project: Option<String>, line: String) -> u64 {
