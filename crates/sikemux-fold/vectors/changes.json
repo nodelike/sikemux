@@ -277,7 +277,13 @@
               2
             ],
             "calls": 1,
-            "thought": false
+            "thought": false,
+            "did": [
+              {
+                "kind": "ran",
+                "count": 1
+              }
+            ]
           },
           "meta": {
             "from": "m2",
@@ -429,7 +435,13 @@
             2
           ],
           "calls": 1,
-          "thought": false
+          "thought": false,
+          "did": [
+            {
+              "kind": "ran",
+              "count": 1
+            }
+          ]
         },
         "fromEvent": 2
       }

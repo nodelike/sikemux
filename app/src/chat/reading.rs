@@ -75,7 +75,7 @@ impl RowIndex {
     ) -> Option<&'a WorkStretch> {
         let &(row, _) = self.wakes.get(&fold.id)?;
         let held = rows.get(row)?.message.fold.as_ref()?;
-        held.stretch.as_ref().filter(|_| held.id == fold.id)
+        held.stretch.as_deref().filter(|_| held.id == fold.id)
     }
 
     /// The wake drawn on the row `id`, and whether it is its stretch's first and its last.
