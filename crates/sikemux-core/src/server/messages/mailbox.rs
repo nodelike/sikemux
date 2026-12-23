@@ -495,6 +495,18 @@ impl Mailbox {
         self.state.locked().waiting.contains_key(agent_id)
     }
 
+    /// Whether mail waits for the agent, is being delivered to it, or its turn report is on the way.
+    pub(crate) fn has_pending(&self, agent_id: &str) -> bool {
+        let now = epoch_ms();
+        let state = self.state.locked();
+        state.waiting.contains_key(agent_id)
+            || state.delivering.contains(agent_id)
+            || state
+                .reporting
+                .get(agent_id)
+                .is_some_and(|until| *until > now)
+    }
+
     /// Whether a report from `worker` still waits for its lead to read. A mid-turn calm report
     /// held until the worker itself finishes does not count once idle.
     pub(crate) fn report_unread(&self, worker: &str) -> bool {
