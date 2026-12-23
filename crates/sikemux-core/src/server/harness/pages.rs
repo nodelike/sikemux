@@ -544,6 +544,22 @@ async fn index_deliverable_items(
     }
 }
 
+fn parse_derived_from(params: &Value) -> Vec<String> {
+    let Some(items) = params.get("derivedFrom").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in items {
+        if let Some(raw) = item.as_str() {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
+                out.push(trimmed.to_owned());
+            }
+        }
+    }
+    out
+}
+
 /// Keeps the page an agent wrote, or takes one already kept by its id, and opens it in a tab on
 /// the agent's desk. A chat's reply shows a card with a picture of it that brings the tab forward.
 pub(crate) async fn show_page(
@@ -624,6 +640,7 @@ pub(crate) async fn show_page(
     let asker = request.agent_id.clone();
     let project = crate::server::caller::project_of(core, &request);
     let ask = (asker.as_deref()).and_then(|agent_id| core.chats().get(agent_id)?.answering());
+    let derived_from_param = parse_derived_from(&request.params);
     let (page, owner_agent, content_changed, should_sync, archived_id) = match requested_id {
         Some(id) => {
             if !crate::pages::is_page_id(&id) {
@@ -663,6 +680,7 @@ pub(crate) async fn show_page(
                 .map(|named| named.name)
                 .unwrap_or_default();
             let fallback_project = project.clone();
+            let derived_from_update = derived_from_param.clone();
             blocking(move || {
                 let kept = crate::pages::page_file(&dir, &id).is_some();
                 if !kept {
@@ -756,6 +774,13 @@ pub(crate) async fn show_page(
                         .ok()
                         .flatten()
                 };
+                if !derived_from_update.is_empty() {
+                    if let Err(error) = index.set_derived_from(&id, &derived_from_update) {
+                        eprintln!(
+                            "sikemux core: derived_from for page {id} was not stored: {error}"
+                        );
+                    }
+                }
                 let title = indexed_title
                     .or(new_title)
                     .or(existing_title)
@@ -800,6 +825,7 @@ pub(crate) async fn show_page(
                 source_path,
                 ..Default::default()
             };
+            let derived_from_new = derived_from_param.clone();
             let page = blocking(move || {
                 let page = crate::pages::publish(&dir, &path, &title);
                 if let Ok(page) = &page {
@@ -810,6 +836,14 @@ pub(crate) async fn show_page(
                         .map(|meta| json!({ "bytes": meta.len() }).to_string());
                     if let Err(error) = index.index_generated_asset(&asset_input) {
                         eprintln!("sikemux core: page {} was not indexed: {error}", page.id);
+                    }
+                    if !derived_from_new.is_empty() {
+                        if let Err(error) = index.set_derived_from(&page.id, &derived_from_new) {
+                            eprintln!(
+                                "sikemux core: derived_from for page {} was not stored: {error}",
+                                page.id
+                            );
+                        }
                     }
                     adopt_deliverable_share_for_page(&index, &dir, &page.id, 1);
                 }
@@ -912,19 +946,26 @@ pub(crate) async fn show_page(
             uri = sikemux_view::chat::ARTIFACT_URI,
         )
     };
-    let existing_share = {
+    let (existing_share, stored_derived_from) = {
         let index = core.harness().page_index.clone();
         let id = page.id.clone();
-        blocking(move || Ok(index.share_status(&id).ok().flatten()))
-            .await
-            .ok()
-            .flatten()
-            .map(|(link, problem)| PageShare {
+        blocking(move || {
+            let shared = index.share_status(&id).ok().flatten();
+            let derived = index.derived_from(&id).unwrap_or_default();
+            Ok((shared, derived))
+        })
+        .await
+        .ok()
+        .map(|(shared, derived)| {
+            let share = shared.map(|(link, problem)| PageShare {
                 url: crate::server::share::page::url(&link.id, &link.key),
                 expires_at: 0,
                 anyone: true,
                 problem,
-            })
+            });
+            (share, derived)
+        })
+        .unwrap_or((None, Vec::new()))
     };
     let mut answer = json!({ "page": page, "note": format!("{note} {kept}") });
     if let (Some(shared), Some(object)) = (existing_share, answer.as_object_mut()) {
@@ -932,6 +973,11 @@ pub(crate) async fn show_page(
             "shared".into(),
             serde_json::to_value(shared).unwrap_or_default(),
         );
+    }
+    if !stored_derived_from.is_empty() {
+        if let Some(object) = answer.as_object_mut() {
+            object.insert("derivedFrom".into(), json!(stored_derived_from));
+        }
     }
     Ok(answer)
 }
@@ -1004,10 +1050,14 @@ pub(crate) async fn list_pages(
                         (value, true, None, Some(title))
                     }
                 };
+            let derived_from = index_read.derived_from(&id_read).unwrap_or_default();
             if let Some(object) = meta.as_object_mut() {
                 object.insert("path".into(), json!(page_path.to_string_lossy()));
                 if let Some(source) = source_path {
                     object.insert("sourcePath".into(), json!(source));
+                }
+                if !derived_from.is_empty() {
+                    object.insert("derivedFrom".into(), json!(derived_from));
                 }
                 object.insert("excerpt".into(), json!(excerpt));
                 object.insert("truncated".into(), json!(truncated));

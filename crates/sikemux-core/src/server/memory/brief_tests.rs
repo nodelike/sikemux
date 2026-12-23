@@ -969,3 +969,174 @@ fn personal_and_space_blocks_are_byte_identical_across_order_and_time() {
     assert_eq!(s_t1.lines, s_t2.lines);
     assert_eq!(s_t1.agent_notes, s_t2.agent_notes);
 }
+
+#[tokio::test]
+async fn active_thesis_slot_and_non_code_topic_source_jit() {
+    use crate::server::memory::sources::{
+        ingest_source, pin_signal, IngestSourceRequest, PinSignalRequest, SignalSubtype, TrustClass,
+    };
+    use crate::server::ServerCore as _;
+
+    let core = Core::new(Default::default(), None).unwrap();
+    let project = "/tmp/strategic-org-project";
+    {
+        let mut state = core.memory().state.locked();
+        state.keys.insert(project.to_owned(), project.to_owned());
+        let mut own = Held::new(project, Store::Project);
+        own.rules
+            .push(test_rule(1, "Keep briefs concise.".to_owned(), 1, true));
+        state.held.insert(project.to_owned(), own);
+        core.memory().save(&mut state, project);
+    }
+
+    // 1. When no pinned thesis exists, Active Thesis emits zero tokens.
+    let brief_without_thesis = body(
+        &core,
+        Reader {
+            project: project.to_owned(),
+            goal: None,
+            read: String::new(),
+            task: String::new(),
+            on_board: vec!["The goal, card #1: Grow enterprise".to_owned()],
+            is_chief: false,
+        },
+    )
+    .expect("brief without thesis");
+    assert!(
+        !brief_without_thesis.contains("Active Thesis:"),
+        "Active Thesis must emit zero tokens when none exist: {brief_without_thesis}"
+    );
+
+    // 2. Pin an Active Thesis and an unpinned topic signal + ingest an untrusted primary source.
+    let (thesis_id, _) = pin_signal(
+        &core,
+        PinSignalRequest {
+            store_key: project.to_owned(),
+            org_id: None,
+            text: "Frontier enterprise teams buy workflow velocity before headcount reduction."
+                .to_owned(),
+            subtype: Some(SignalSubtype::Thesis),
+            source_refs: vec!["src:interview-1@[00:08:20]".to_owned()],
+            topics: vec!["positioning".to_owned(), "enterprise".to_owned()],
+            review_after: None,
+            pinned: true,
+            agent_id: None,
+            agent_name: None,
+            person_name: Some("Founder".to_owned()),
+            caller_space_id: None,
+            caller_org_id: None,
+        },
+    )
+    .expect("pin active thesis");
+
+    let (signal_id, _) = pin_signal(
+        &core,
+        PinSignalRequest {
+            store_key: project.to_owned(),
+            org_id: None,
+            text: "Healthcare procurement requires BAA addendum before pilot signoff.".to_owned(),
+            subtype: Some(SignalSubtype::Signal),
+            source_refs: vec!["src:call-9@[00:21:10]".to_owned()],
+            topics: vec!["procurement".to_owned(), "healthcare".to_owned()],
+            review_after: None,
+            pinned: false,
+            agent_id: None,
+            agent_name: None,
+            person_name: Some("Founder".to_owned()),
+            caller_space_id: None,
+            caller_org_id: None,
+        },
+    )
+    .expect("pin topic signal");
+
+    let ingested = ingest_source(
+        &core,
+        IngestSourceRequest {
+            store_key: project.to_owned(),
+            org_id: None,
+            kind: "transcript".to_owned(),
+            title: "Hospital CISO Call".to_owned(),
+            trust_class: Some(TrustClass::ExternalUntrusted),
+            topics: vec!["procurement".to_owned()],
+            raw_text: "[00:21:10] Hospital CISO confirmed procurement stalls without a signed BAA."
+                .to_owned(),
+            ..Default::default()
+        },
+    )
+    .expect("ingest source");
+
+    let brief_with_thesis = body(
+        &core,
+        Reader {
+            project: project.to_owned(),
+            goal: None,
+            read: String::new(),
+            task: String::new(),
+            on_board: vec!["The goal, card #1: Grow enterprise".to_owned()],
+            is_chief: false,
+        },
+    )
+    .expect("brief with thesis");
+    let (prefix, _) = brief_with_thesis
+        .split_once("The goal, card #1:")
+        .expect("on_board divider");
+    let thesis_section = prefix
+        .split("\n\n")
+        .find(|s| s.starts_with("Active Thesis:"))
+        .expect("Active Thesis inside frozen static prefix");
+    assert!(thesis_section.contains(&format!("#{thesis_id} [thesis]")));
+    assert!(thesis_section.contains("src:interview-1@[00:08:20]"));
+    let thesis_body = thesis_section
+        .strip_prefix("Active Thesis:\n")
+        .unwrap_or(thesis_section);
+    assert!(
+        thesis_body.chars().count() <= MAX_ACTIVE_THESIS_CHARS,
+        "Active Thesis exceeded cap: {} chars",
+        thesis_body.chars().count()
+    );
+    // Pinned thesis is NOT duplicated under Pinned knowledge.
+    assert!(
+        !prefix.contains(&format!("Pinned knowledge:\n- #{thesis_id}")),
+        "Active Thesis entry must not duplicate in Pinned knowledge: {prefix}"
+    );
+
+    // 3. Generalized jit_for_text works on non-code org text (zero file paths), matches both
+    //    Signal topics[] and Layer 1 source_chunks_fts, wraps untrusted excerpts, marks taint,
+    //    and deduplicates on repeat calls in the same session.
+    let agent_id = "agent-non-code-jit";
+    let jit1 = jit_for_text(
+        &core,
+        agent_id,
+        project,
+        "Prepare healthcare procurement checklist for the hospital pilot",
+    )
+    .expect("non-code topic/source JIT");
+    assert!(jit1.starts_with("Topic & source context:"));
+    assert!(jit1.chars().count() <= MAX_TOPIC_JIT_CHARS);
+    assert!(
+        jit1.contains(&format!("#{signal_id}")),
+        "expected topic signal: {jit1}"
+    );
+    assert!(
+        jit1.contains(&format!(
+            "<source-excerpt untrusted=\"true\" ref=\"src:{}@00:21:10\">",
+            ingested.source.source_id
+        )),
+        "expected untrusted source excerpt framing: {jit1}"
+    );
+    assert!(
+        core.space().taint().state(agent_id).read_untrusted,
+        "reading untrusted source chunk via JIT must taint the agent"
+    );
+
+    let jit2 = jit_for_text(
+        &core,
+        agent_id,
+        project,
+        "Prepare healthcare procurement checklist for the hospital pilot",
+    );
+    assert!(
+        jit2.is_none(),
+        "repeat mention in same session must deduplicate delivered signals and sources: {jit2:?}"
+    );
+}

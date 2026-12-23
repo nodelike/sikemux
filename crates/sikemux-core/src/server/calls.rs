@@ -702,16 +702,63 @@ calls! { core, client, method, params;
         let mut req: memory::dream::DreamRequest = parse(params)?;
         req.manual = true;
         let backend = memory::dream::ProviderDreamBackend::new(core.clone(), reqwest::Client::new());
+        let remine_hook = memory::SourceReMineHook::new(core.clone());
+        let hooks: [&dyn memory::dream::DreamReMineHook; 1] = [&remine_hook];
         answer(
             memory::dream::run_dream_pass(
                 &core,
                 req,
                 &backend,
-                &[],
+                &hooks,
                 sikemux_process::clock::epoch_ms(),
             )
             .await?,
         )
+    },
+    "sourceList": Watch => {
+        let req: SourceListParams = parse(params)?;
+        answer(memory::list_sources(
+            &core,
+            &req.store_key,
+            req.org_id.as_deref(),
+            req.kind.as_deref(),
+            req.include_archived,
+            req.limit.unwrap_or(50),
+        )?)
+    },
+    "sourceGet": Watch => {
+        let req: SourceGetParams = parse(params)?;
+        if req.anchor.is_some() || req.char_offset.is_some() {
+            answer(memory::read_source_window(
+                &core,
+                &req.source_id,
+                req.org_id.as_deref(),
+                req.anchor.as_deref(),
+                req.char_offset,
+                req.window_chars.unwrap_or(3_600),
+                req.agent_id.as_deref(),
+            )?)
+        } else {
+            answer(memory::get_source(
+                &core,
+                &req.source_id,
+                req.org_id.as_deref(),
+                req.agent_id.as_deref(),
+            )?)
+        }
+    },
+    "sourceIngest": Full => {
+        let req: memory::IngestSourceRequest = parse(params)?;
+        answer(memory::ingest_source(&core, req)?)
+    },
+    "sourceDelete": Full => {
+        let req: SourceDeleteParams = parse(params)?;
+        let deleted = memory::delete_source(
+            &core,
+            &req.source_id,
+            req.org_id.as_deref(),
+        )?;
+        answer(json!({ "ok": true, "deleted": deleted, "sourceId": req.source_id }))
     },
     "memoryDreamRollback": Owner => {
         let req: DreamRollbackParams = parse(params)?;
@@ -1006,6 +1053,44 @@ struct DetectorSetLifecycleParams {
     org_id: Option<String>,
     detector_id: String,
     lifecycle: super::auditor::store::DetectorLifecycle,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SourceListParams {
+    store_key: String,
+    #[serde(default)]
+    org_id: Option<String>,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    include_archived: bool,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SourceGetParams {
+    source_id: String,
+    #[serde(default)]
+    org_id: Option<String>,
+    #[serde(default)]
+    anchor: Option<String>,
+    #[serde(default)]
+    char_offset: Option<usize>,
+    #[serde(default)]
+    window_chars: Option<usize>,
+    #[serde(default)]
+    agent_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SourceDeleteParams {
+    source_id: String,
+    #[serde(default)]
+    org_id: Option<String>,
 }
 
 pub(super) fn parse<T: for<'de> Deserialize<'de>>(params: Value) -> CoreResult<T> {

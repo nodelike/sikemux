@@ -424,7 +424,8 @@ pub(crate) async fn run_dream_pass(
         tell_clients(core, false);
     }
 
-    // Run optional Strategic Signal Memory re-mining hooks.
+    // Run optional Strategic Signal Memory re-mining hooks before locking `db` so hooks may
+    // safely query Layer 1 `sources` without deadlocking on `core.memory().db`.
     if !hooks.is_empty() && !apply_report.aborted_max_loss {
         let ctx = DreamReMineContext {
             store_key: req.store_key.clone(),
@@ -432,9 +433,13 @@ pub(crate) async fn run_dream_pass(
             dream_run_id: dream_run_id.clone(),
             now_ms,
         };
-        let db = core.memory().db.locked();
+        let mut mined_signals = Vec::new();
         for hook in hooks {
-            for signal in hook.on_dream_pass_complete(&ctx) {
+            mined_signals.extend(hook.on_dream_pass_complete(&ctx));
+        }
+        if !mined_signals.is_empty() {
+            let db = core.memory().db.locked();
+            for signal in mined_signals {
                 let taint = signal.read_untrusted.then(|| TaintState {
                     read_untrusted: true,
                     untrusted_sources: vec!["dream_remine_hook".to_owned()],
@@ -614,6 +619,8 @@ pub(crate) fn maybe_schedule_idle_dream(core: &Arc<Core>, now_ms: u64) {
     let core = core.clone();
     tokio::spawn(async move {
         let backend = ProviderDreamBackend::new(core.clone(), reqwest::Client::new());
+        let remine = super::sources::SourceReMineHook::new(core.clone());
+        let hooks: [&dyn DreamReMineHook; 1] = [&remine];
         let req = DreamRequest {
             store_key,
             org_id,
@@ -622,7 +629,7 @@ pub(crate) fn maybe_schedule_idle_dream(core: &Arc<Core>, now_ms: u64) {
             new_updates_since_last: 0,
             trigger_reason: Some("idle_scheduled".to_owned()),
         };
-        let _ = run_dream_pass(&core, req, &backend, &[], now_ms).await;
+        let _ = run_dream_pass(&core, req, &backend, &hooks, now_ms).await;
     });
 }
 

@@ -40,7 +40,9 @@ pub(crate) use delivery::{
     drop_waiting, from_person, person_wrote, prompt_settled, prompt_taken, seed, settle, used_tool,
     worked,
 };
-pub(crate) use format::{task, Answered, Answering, Carried, Sender};
+#[cfg(test)]
+pub(crate) use format::with_brief_and_tail;
+pub(crate) use format::{task, task_with_tail, Answered, Answering, Carried, Sender};
 pub(crate) use mailbox::Mailbox;
 pub(crate) use reports::{
     calm_reports, recheck_calm_for_child, report, report_as, report_calm, report_ci, report_land,

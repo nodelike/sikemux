@@ -31,6 +31,7 @@ const FROM_TEAMMATE_VERSION: i64 = 5;
 const DELIVERABLE_SHARES_VERSION: i64 = 6;
 const PROJECT_GROUPS_VERSION: i64 = 7;
 const ASSET_REF_ANCHORS_VERSION: i64 = 8;
+const DERIVED_FROM_VERSION: i64 = 9;
 const WAL_SIZE_LIMIT: i64 = 8 * 1024 * 1024;
 const SWEEP_EVERY: Duration = Duration::from_secs(60 * 60);
 /// How many pages an agent's page_list gives.
@@ -833,11 +834,11 @@ impl PageIndex {
                 "INSERT INTO pages
                     (id, title, project, agent, name, at, ask, call, kept, pinned, settled, seen,
                      from_teammate, starred, work_id, version_group, version, asset_kind,
-                     source_path, media_meta_json)
+                     source_path, media_meta_json, derived_from_json)
                  SELECT
                     ?2, ?3, project, agent, name, at, ask, call, kept, pinned, settled, seen,
                     from_teammate, starred, work_id, ?4, version, asset_kind,
-                    source_path, media_meta_json
+                    source_path, media_meta_json, derived_from_json
                  FROM pages
                  WHERE id = ?1",
                 params![
@@ -1132,6 +1133,50 @@ impl PageIndex {
                 .map_err(|error| error.to_string())?;
             Ok(())
         });
+    }
+
+    /// Stores optional Layer 3 provenance references (`src:<id>@<anchor>`, signal IDs, etc.)
+    /// on page `id`. Passing an empty slice clears the stored provenance list.
+    pub(crate) fn set_derived_from(&self, id: &str, derived_from: &[String]) -> Result<(), String> {
+        let mut clean = Vec::new();
+        for raw in derived_from {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && !clean.iter().any(|item| item == trimmed) {
+                clean.push(trimmed.to_owned());
+            }
+        }
+        let encoded = if clean.is_empty() {
+            None
+        } else {
+            Some(serde_json::to_string(&clean).map_err(|error| error.to_string())?)
+        };
+        self.with(|connection| {
+            connection
+                .execute(
+                    "UPDATE pages SET derived_from_json = ?2 WHERE id = ?1",
+                    params![id, encoded],
+                )
+                .map_err(|error| error.to_string())?;
+            Ok(())
+        })
+    }
+
+    /// Reads optional Layer 3 provenance references attached to page `id`.
+    pub(crate) fn derived_from(&self, id: &str) -> Result<Vec<String>, String> {
+        self.with(|connection| {
+            let raw: Option<String> = connection
+                .query_row(
+                    "SELECT derived_from_json FROM pages WHERE id = ?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|error| error.to_string())?
+                .flatten();
+            Ok(raw
+                .and_then(|json| serde_json::from_str::<Vec<String>>(&json).ok())
+                .unwrap_or_default())
+        })
     }
 
     pub(crate) fn has_page(&self, id: &str) -> bool {
@@ -2462,10 +2507,8 @@ impl PageIndex {
                     let _ = insert.execute(params![id, title, at, now]);
                 }
             }
-            tx.execute_batch(&format!(
-                "PRAGMA user_version = {ASSET_REF_ANCHORS_VERSION};"
-            ))
-            .map_err(|error| error.to_string())?;
+            tx.execute_batch(&format!("PRAGMA user_version = {DERIVED_FROM_VERSION};"))
+                .map_err(|error| error.to_string())?;
             tx.commit().map_err(|error| error.to_string())
         })
     }
@@ -2545,15 +2588,16 @@ fn open(path: &Path) -> Result<Connection, String> {
         add_deliverable_shares(&mut connection).map_err(failed)?;
         migrate_project_groups(&mut connection).map_err(failed)?;
         assets::migrate_asset_ref_anchors(&mut connection).map_err(failed)?;
+        add_derived_from(&mut connection).map_err(failed)?;
         let next = if version == 1 {
-            ASSET_REF_ANCHORS_VERSION
+            DERIVED_FROM_VERSION
         } else {
             SCHEMA_VERSION
         };
         connection
             .execute_batch(&format!("PRAGMA user_version = {next};"))
             .map_err(failed)?;
-    } else if version < ASSET_REF_ANCHORS_VERSION {
+    } else if version < DERIVED_FROM_VERSION {
         if version < PINNED_VERSION {
             add_pinned(&mut connection).map_err(failed)?;
         }
@@ -2566,16 +2610,35 @@ fn open(path: &Path) -> Result<Connection, String> {
         if version < PROJECT_GROUPS_VERSION {
             migrate_project_groups(&mut connection).map_err(failed)?;
         }
-        assets::migrate_asset_ref_anchors(&mut connection).map_err(failed)?;
+        if version < ASSET_REF_ANCHORS_VERSION {
+            assets::migrate_asset_ref_anchors(&mut connection).map_err(failed)?;
+        }
+        add_derived_from(&mut connection).map_err(failed)?;
         if version >= BACKFILLED_VERSION {
             connection
-                .execute_batch(&format!(
-                    "PRAGMA user_version = {ASSET_REF_ANCHORS_VERSION};"
-                ))
+                .execute_batch(&format!("PRAGMA user_version = {DERIVED_FROM_VERSION};"))
                 .map_err(failed)?;
         }
     }
     Ok(connection)
+}
+
+fn add_derived_from(connection: &mut Connection) -> rusqlite::Result<()> {
+    let has = |connection: &Connection| {
+        connection.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('pages') WHERE name = 'derived_from_json'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+    };
+    if has(connection)? > 0 {
+        return Ok(());
+    }
+    let adding = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if has(&adding)? == 0 {
+        adding.execute_batch("ALTER TABLE pages ADD COLUMN derived_from_json TEXT;")?;
+    }
+    adding.commit()
 }
 
 /// Migrates `page_shares` from `(agent, title)` to canonical `(scope, title)` project-scoped

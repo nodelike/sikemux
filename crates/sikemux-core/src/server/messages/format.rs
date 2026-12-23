@@ -288,6 +288,24 @@ pub(crate) fn task(
     reports: bool,
     text: String,
 ) -> String {
+    task_with_tail(
+        core, agent_id, lead_id, lead_name, lead_cli, reports, text, None,
+    )
+}
+
+/// The task a lead gives an agent it started, with an optional Turn-1 Dynamic Tail appended
+/// strictly after the frozen memory brief so static prefix caching is preserved.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn task_with_tail(
+    core: &Core,
+    agent_id: &str,
+    lead_id: &str,
+    lead_name: &str,
+    lead_cli: &str,
+    reports: bool,
+    text: String,
+    dynamic_tail: Option<String>,
+) -> String {
     let lead = called(lead_name, lead_id);
     let lead_shown = at_name(lead_name);
     let answer = if reports {
@@ -303,7 +321,7 @@ pub(crate) fn task(
         from_id: lead_id.to_owned(),
         from_name: lead_name.to_owned(),
         cli: lead_cli.to_owned(),
-        text: with_brief(text, brief),
+        text: with_brief_and_tail(text, brief, dynamic_tail),
         at: epoch_ms(),
         answers: None,
         puts: None,
@@ -318,13 +336,22 @@ pub(crate) fn task(
     })
 }
 
-/// A new agent's task with what Sikemux keeps for its project after it, in
-/// the same letter.
-fn with_brief(task: String, brief: Option<String>) -> String {
-    match brief {
+/// A new agent's task with what Sikemux keeps for its project after it, followed by any
+/// Turn-1 Dynamic Tail (never mutating the frozen static prefix inside `brief`).
+pub(crate) fn with_brief_and_tail(
+    task: String,
+    brief: Option<String>,
+    dynamic_tail: Option<String>,
+) -> String {
+    let mut out = match brief {
         Some(brief) => format!("{task}\n\n{brief}"),
         None => task,
+    };
+    if let Some(tail) = dynamic_tail.filter(|t| !t.trim().is_empty()) {
+        out.push_str("\n\n");
+        out.push_str(tail.trim());
     }
+    out
 }
 
 pub(super) fn letter_from(
