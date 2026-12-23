@@ -26,9 +26,7 @@ struct DeviceAgents: View {
         let (rawTeams, multiProject) = teams(open)
         let teams = keptStill(rawTeams)
         let openTeams = Folded.shared.openTeams
-        let needingAbove = AgentTree.above(
-            leadsOf(open),
-            from: open.filter { $0.agent?.group == .blocked || $0.worker?.group == .blocked }.map(\.id))
+        let needingAbove = AgentTree.above(leadsOf(open), from: open.filter(\.blocked).map(\.id))
         let away = AgentTree.tree(snoozed, id: \.id, lead: \.lead, root: 0)
         let recent = view.recent.contains { scope == nil || $0.project == scope?.id }
 
@@ -41,13 +39,10 @@ struct DeviceAgents: View {
                             let (led, own) = byStarter(team)
                             let chiefFoldId = team.project.map { "chief:\($0.id)" }
                             let chiefShut = chiefFoldId.map { !led.isEmpty && !openTeams.contains($0) } == true
-                            let ledNeedsYou = led.contains {
-                                $0.agent?.group == .blocked || $0.worker?.group == .blocked
-                            }
+                            let ledNeedsYou = led.contains(where: \.blocked)
                             let placed =
                                 chiefShut
-                                ? []
-                                : AgentTree.tree(led, id: \.id, lead: \.lead, root: 1) { !openTeams.contains($0) }
+                                ? [] : AgentTree.tree(led, id: \.id, lead: \.lead, root: 1) { !openTeams.contains($0) }
                             if let project = team.project, let chiefFoldId {
                                 let shown = view.inbox.agents.first { $0.chief == true && $0.project == project.id }
                                 ChiefRow(
@@ -106,6 +101,7 @@ struct DeviceAgents: View {
         let chiefLed: Bool
         var agent: AgentShown?
         var worker: RemoteAgent?
+        var blocked: Bool { agent?.group == .blocked || worker?.group == .blocked }
 
         var urgencyRank: Int {
             if let agent { return AgentTree.urgencyRank(agent) }
