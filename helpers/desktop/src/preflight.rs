@@ -744,4 +744,52 @@ mod tests {
         assert!(!report.ok);
         assert_eq!(report.failed_check, Some(PreflightCheck::NotMinimized));
     }
+
+    #[test]
+    fn focus_preflight_checks_focus_owner_match_and_mismatch() {
+        let win = base_window();
+        let ok_probe = MockProbe {
+            live: Some(LiveWindowState {
+                exists: true,
+                visible: true,
+                minimized: false,
+                on_current_space: true,
+                app_hidden: false,
+                bounds: win.bounds,
+            }),
+            hit: HitTestResult::Unavailable,
+            occ: OcclusionResult::Clear,
+            focus: FocusOwnerResult::Owner {
+                pid: 500,
+                app: Some("Notes".into()),
+                window_id: Some(77),
+            },
+        };
+        let ok_report = evaluate_focus_preflight(
+            &ok_probe,
+            &FocusPreflightInput {
+                window: &win,
+                action_kind: "key",
+            },
+        );
+        assert!(ok_report.ok);
+
+        let wrong_probe = MockProbe {
+            focus: FocusOwnerResult::Owner {
+                pid: 999,
+                app: Some("Terminal".into()),
+                window_id: Some(88),
+            },
+            ..ok_probe
+        };
+        let fail_report = evaluate_focus_preflight(
+            &wrong_probe,
+            &FocusPreflightInput {
+                window: &win,
+                action_kind: "key",
+            },
+        );
+        assert!(!fail_report.ok);
+        assert_eq!(fail_report.failed_check, Some(PreflightCheck::FocusOwner));
+    }
 }
