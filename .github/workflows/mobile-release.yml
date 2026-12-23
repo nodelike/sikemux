@@ -13,6 +13,17 @@ on:
     types: [completed]
     branches: [main]
   workflow_dispatch:
+    inputs:
+      mac_runner:
+        description: iOS runner route (auto probes own Mac then falls back to Blacksmith)
+        required: false
+        default: auto
+        type: choice
+        options:
+          - auto
+          - host
+          - blacksmith
+          - github-macos-15
 
 permissions:
   contents: read
@@ -40,6 +51,9 @@ jobs:
       tag: ${{ steps.plan.outputs.tag }}
       build: ${{ steps.plan.outputs.build }}
       promoted_build: ${{ steps.plan.outputs.promoted_build }}
+      mac_route: ${{ steps.mac_runner.outputs.mac_route }}
+      mac_build_mode: ${{ steps.mac_runner.outputs.mac_build_mode }}
+      mac_cloud_runner: ${{ steps.mac_runner.outputs.mac_cloud_runner }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -76,6 +90,21 @@ jobs:
             mobile/ios/project.yml
             mobile/RELEASE_NOTES.md
           if-no-files-found: error
+
+      - name: Probe iOS release runner
+        id: mac_runner
+        if: steps.plan.outputs.version != '' && steps.plan.outputs.channel == 'nightly'
+        env:
+          MAC_RUNNER_OVERRIDE: ${{ inputs.mac_runner || 'auto' }}
+          RELEASE_ORCHESTRATOR_TOKEN: ${{ secrets.RELEASE_ORCHESTRATOR_TOKEN }}
+        run: |
+          probe="$(./scripts/probe-mac-runner.sh)"
+          echo "$probe" >>"$GITHUB_OUTPUT"
+          reason="$(sed -n 's/^mac_probe_reason=//p' <<<"$probe")"
+          route="$(sed -n 's/^mac_route=//p' <<<"$probe")"
+          mode="$(sed -n 's/^mac_build_mode=//p' <<<"$probe")"
+          cloud="$(sed -n 's/^mac_cloud_runner=//p' <<<"$probe")"
+          echo "iOS runner route: $route (mode=$mode, cloud=$cloud) - $reason" | tee -a "$GITHUB_STEP_SUMMARY"
 
       # Google Play takes the notes with the bundle at the end of the run; a stale or overlong file
       # would only fail there, after the build.
@@ -444,12 +473,52 @@ jobs:
           VERSION: ${{ needs.plan.outputs.version }}
         run: node mobile/scripts/play-release.mjs upload "$VERSION" "dist/Sikemux_${VERSION}_android.aab"
 
+  ios-orchestrate:
+    name: Build and sign iOS (sikemux-release)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    needs: [plan, keep-workflows]
+    if: ${{ !cancelled() && needs.plan.outputs.channel == 'nightly' && needs.plan.outputs.mac_route == 'orchestrator' }}
+    steps:
+      - name: Checkout orchestrator helper
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
+
+      - name: Take the planned version and notes
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: phone-plan
+          path: ${{ runner.temp }}/phone-plan
+
+      - name: Run iOS nightly pipeline on sikemux/sikemux-release
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_ORCHESTRATOR_TOKEN }}
+          SHA: ${{ needs.plan.outputs.sha }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          BUILD: ${{ needs.plan.outputs.build }}
+          COMMIT: ${{ needs.plan.outputs.commit }}
+          MAC_BUILD_MODE: ${{ needs.plan.outputs.mac_build_mode }}
+          MAC_CLOUD_RUNNER: ${{ needs.plan.outputs.mac_cloud_runner }}
+        run: |
+          tar -cf "$RUNNER_TEMP/phone-plan.tar" -C "$RUNNER_TEMP/phone-plan" ios/project.yml RELEASE_NOTES.md
+          ./scripts/dispatch-mac-release.sh \
+            --kind ios \
+            --sha "$SHA" \
+            --version "$VERSION" \
+            --build "$BUILD" \
+            --commit "$COMMIT" \
+            --build-mode "$MAC_BUILD_MODE" \
+            --cloud-runner "$MAC_CLOUD_RUNNER" \
+            --plan-tar "$RUNNER_TEMP/phone-plan.tar"
+
   ios-build:
-    name: Build iOS
+    name: Build iOS (GitHub fallback)
     runs-on: macos-26
     timeout-minutes: 90
     needs: [plan, keep-workflows]
-    if: needs.plan.outputs.channel == 'nightly'
+    if: ${{ !cancelled() && needs.plan.outputs.channel == 'nightly' && needs.plan.outputs.mac_route == 'github' }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
