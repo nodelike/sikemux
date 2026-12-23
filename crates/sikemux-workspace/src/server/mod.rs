@@ -7,6 +7,7 @@ pub mod drafts;
 pub mod faces;
 pub mod followed_spaces;
 pub mod gifs;
+pub mod local_models;
 pub mod model_providers;
 pub mod names;
 pub mod new_project;

@@ -162,7 +162,17 @@ pub(crate) async fn terminal_agent(
     super::yolo_policy::enforce_terminal_args(core, &cwd, &mut command.args);
     let grant = core
         .model_proxy()
-        .grant(core, &mut listed, &mut [], None, &cwd)
+        .grant(
+            core,
+            &mut listed,
+            &mut [],
+            None,
+            &cwd,
+            super::model_proxy::GrantMetadata {
+                agent_id: context.agent_id.clone(),
+                session_id: context.agent_id.clone(),
+            },
+        )
         .inspect_err(|error| eprintln!("sikemux core: {error}"))
         .ok()
         .flatten();

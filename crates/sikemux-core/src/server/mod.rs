@@ -1304,4 +1304,141 @@ mod tests {
         drop(permits);
         assert_eq!(capacity.active.load(Ordering::Acquire), 0);
     }
+
+    #[tokio::test]
+    async fn local_discovery_deduplicates_ports_and_checks_send_isolation_headers_only_to_local() {
+        use std::collections::BTreeSet;
+        use std::net::Ipv4Addr;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+        // 1. Live loopback probe deduplication + manifest claim suppression
+        let probe_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind probe");
+        let probe_port = probe_listener.local_addr().expect("probe addr").port();
+        let probe_task = tokio::spawn(async move {
+            let body = r#"{"data":[{"id":"qwen3-coder-30b","owned_by":"omlx"}]}"#;
+            loop {
+                let Ok((mut stream, _)) = probe_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = stream.read(&mut buf).await;
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nServer: omlx\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+
+        let discovered = sikemux_workspace::server::local_models::probe::probe_loopback_ports(
+            &[probe_port, probe_port],
+            &BTreeSet::new(),
+        )
+        .await;
+        assert_eq!(discovered.len(), 1, "duplicate port probed once");
+        assert_eq!(discovered[0].models, vec!["qwen3-coder-30b".to_owned()]);
+
+        let claimed = BTreeSet::from([
+            sikemux_workspace::server::local_models::manifest::HostPort::loopback(probe_port),
+        ]);
+        let suppressed = sikemux_workspace::server::local_models::probe::probe_loopback_ports(
+            &[probe_port],
+            &claimed,
+        )
+        .await;
+        assert!(suppressed.is_empty());
+        probe_task.abort();
+
+        // 2. Live wire check for probe-isolation headers on local vs built-in cloud
+        async fn capture_req(listener: &TcpListener, body: &'static str) -> String {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut buf = vec![0u8; 8192];
+            let n = stream.read(&mut buf).await.expect("read");
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(reply.as_bytes()).await.expect("write");
+            String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase()
+        }
+
+        let check_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind check");
+        let check_port = check_listener.local_addr().expect("check addr").port();
+        let openai_ok = r#"{"choices":[{"message":{"tool_calls":[{"function":{"name":"get_weather","arguments":"{\"city\":\"Paris\"}"}}]}}]}"#;
+        let anthropic_ok =
+            r#"{"content":[{"type":"tool_use","name":"get_weather","input":{"city":"Paris"}}]}"#;
+        let check_server = tokio::spawn(async move {
+            let mut local_hdrs = Vec::new();
+            for _ in 0..2 {
+                let (mut stream, _) = check_listener.accept().await.expect("accept");
+                let mut buf = vec![0u8; 8192];
+                let n = stream.read(&mut buf).await.expect("read");
+                let raw = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                let body = if raw.contains("/v1/messages") {
+                    anthropic_ok
+                } else {
+                    openai_ok
+                };
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(reply.as_bytes()).await.expect("write");
+                local_hdrs.push(raw);
+            }
+            let cloud_hdrs = capture_req(&check_listener, openai_ok).await;
+            (local_hdrs, cloud_hdrs)
+        });
+
+        let checks = sikemux_workspace::server::model_providers::checks::Checks::new(None);
+        let local = sikemux_agents::launch::providers::Custom {
+            id: "local-wire".to_owned(),
+            label: "Local Wire".to_owned(),
+            base_url: format!("http://127.0.0.1:{check_port}/v1"),
+            keyed: false,
+            responses: true,
+            anthropic: Some(format!("http://127.0.0.1:{check_port}")),
+        }
+        .provider();
+        let _ = checks.run(&local, None, "test-model").await;
+
+        let mut cloud = sikemux_agents::launch::providers::Custom {
+            id: "cloud-wire".to_owned(),
+            label: "Cloud Wire".to_owned(),
+            base_url: format!("http://127.0.0.1:{check_port}/v1"),
+            keyed: true,
+            responses: false,
+            anthropic: None,
+        }
+        .provider();
+        cloud.kind = sikemux_agents::launch::providers::Kind::Api;
+        cloud.custom = false;
+        let _ = checks.run(&cloud, Some("sk-test"), "test-model").await;
+
+        let (local_hdrs, cloud_hdrs) = check_server.await.expect("check server");
+        for hdrs in &local_hdrs {
+            assert!(
+                hdrs.contains("x-sikemux-purpose: check"),
+                "local check missing X-Sikemux-Purpose: {hdrs}"
+            );
+            assert!(
+                hdrs.contains("x-omlx-cache-store: off"),
+                "local check missing X-oMLX-Cache-Store: {hdrs}"
+            );
+        }
+        assert!(!cloud_hdrs.contains("x-sikemux-purpose"));
+        assert!(!cloud_hdrs.contains("x-omlx-cache-store"));
+    }
 }

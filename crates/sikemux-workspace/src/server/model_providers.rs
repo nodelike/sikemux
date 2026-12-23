@@ -19,7 +19,9 @@ use reqwest::{Client, StatusCode};
 use serde::Deserialize;
 
 use crate::launch::model_feed::Snapshot;
-use crate::launch::providers::{self, Helper, Kind, Provider, Providers, KEY_SERVICE};
+use crate::launch::providers::{
+    self, DiscoveredModelFacts, Helper, Kind, Provider, Providers, KEY_SERVICE,
+};
 use sikemux_wire::protocol::ChatLaunch;
 
 use super::connection::blocking;
@@ -59,7 +61,12 @@ fn known(core: &Core, id: &str) -> CoreResult<Arc<Provider>> {
         .ok_or_else(|| CoreError::from(format!("Sikemux does not know a provider called {id}")))
 }
 
-fn choices(provider: &Provider, feed: &Snapshot, served: Option<&[String]>) -> Choices {
+fn choices(
+    provider: &Provider,
+    feed: &Snapshot,
+    served: Option<&[String]>,
+    discovered_facts: Option<&BTreeMap<String, DiscoveredModelFacts>>,
+) -> Choices {
     let model = provider.coding_model("", feed, served);
     let defaults: BTreeMap<_, _> = providers::routed_agents()
         .filter(|agent| provider.routes(agent))
@@ -84,13 +91,23 @@ fn choices(provider: &Provider, feed: &Snapshot, served: Option<&[String]>) -> C
     let facts = named
         .into_iter()
         .filter_map(|name| {
-            let model = listed?.get(name)?;
-            let cost = model.cost.unwrap_or_default();
+            let from_feed = listed.and_then(|map| map.get(name));
+            let from_manifest = discovered_facts.and_then(|map| map.get(name));
+            if from_feed.is_none() && from_manifest.is_none() {
+                return None;
+            }
+            let cost = from_feed.and_then(|m| m.cost).unwrap_or_default();
             let facts = ModelFacts {
-                context: model.limit.context,
+                context: from_manifest
+                    .and_then(|m| m.context_window)
+                    .or_else(|| from_feed.map(|m| m.limit.context))
+                    .unwrap_or(0),
                 input: cost.input,
                 output: cost.output,
-                tool_call: model.tool_call,
+                tool_call: from_manifest
+                    .and_then(|m| m.tools)
+                    .or_else(|| from_feed.map(|m| m.tool_call))
+                    .unwrap_or(false),
             };
             Some((name.to_owned(), facts))
         })
@@ -108,10 +125,12 @@ fn entry(
     connected: bool,
     feed: &Snapshot,
     models: Option<Vec<String>>,
+    discovered_facts: Option<&BTreeMap<String, DiscoveredModelFacts>>,
 ) -> ModelProvider {
+    let local_meta = core.workspaces().local_models.meta_for(&provider.id);
     ModelProvider {
         connected,
-        choices: choices(&provider, feed, models.as_deref()),
+        choices: choices(&provider, feed, models.as_deref(), discovered_facts),
         models,
         agents: providers::routed_agents()
             .filter(|agent| provider.routes(agent))
@@ -129,6 +148,7 @@ fn entry(
         anthropic: provider.anthropic.clone(),
         custom: provider.custom,
         org: provider.org.clone(),
+        local_meta,
     }
 }
 
@@ -286,77 +306,45 @@ async fn listed_models(
         .ok()
 }
 
-/// Probes local runners in the background when the cached snapshot is missing
-/// or stale, so startup and turn hot paths never stall on dead ports.
-pub fn trigger_local_refresh(providers: &Providers) {
-    let Ok(handle) = tokio::runtime::Handle::try_current() else {
-        return;
-    };
-    let Some((guard, locals)) = providers.begin_local_probe() else {
-        return;
-    };
-    if locals.is_empty() {
-        guard.finish(BTreeMap::new());
-        return;
-    }
-    handle.spawn(async move {
-        let asking: Vec<_> = locals
-            .into_iter()
-            .map(|provider| {
-                tokio::spawn(async move {
-                    let models = listed_models(&provider, None, RUNNER_TIMEOUT).await;
-                    (provider.id.clone(), models)
-                })
-            })
-            .collect();
-        let mut discovered = BTreeMap::new();
-        for asked in asking {
-            if let Ok((id, Some(models))) = asked.await {
-                if !models.is_empty() {
-                    discovered.insert(id, models);
-                }
-            }
-        }
-        guard.finish(discovered);
-    });
-}
-
-/// Every provider, and whether it is connected. Runners on this host are
-/// asked what they have on every call, so only when settings ask.
+/// Every provider, and whether it is connected. Local runners and drop-in
+/// manifests on this host are probed freshly via `LocalModelWatcher`.
 pub async fn list(core: &Arc<Core>) -> CoreResult<Vec<ModelProvider>> {
-    let (all, saved, feed) =
-        on_store(core, |store| (store.all(), store.connected(), store.feed())).await?;
-    let asking: Vec<_> = all
-        .iter()
-        .map(|provider| {
-            let provider = provider.clone();
-            tokio::spawn(async move {
-                match provider.kind {
-                    Kind::Local => listed_models(&provider, None, RUNNER_TIMEOUT).await,
-                    Kind::Api | Kind::Plan => None,
-                }
-            })
-        })
-        .collect();
-    let mut discovered = BTreeMap::new();
-    let mut listed = Vec::with_capacity(asking.len());
-    for (provider, asked) in all.into_iter().zip(asking) {
-        let models = asked.await.ok().flatten();
-        if provider.kind == Kind::Local {
-            if let Some(served) = &models {
-                if !served.is_empty() {
-                    discovered.insert(provider.id.clone(), served.clone());
-                }
-            }
-        }
-        let connected = models.is_some()
+    let snapshot = core.workspaces().local_models.probe_now(core).await;
+    let (all, saved, feed, local_models) = on_store(core, |store| {
+        (
+            store.all(),
+            store.connected(),
+            store.feed(),
+            store.all_local_models(),
+        )
+    })
+    .await?;
+    let mut listed = Vec::with_capacity(all.len());
+    for provider in all {
+        let models = if provider.kind == Kind::Local {
+            local_models
+                .get(&provider.id)
+                .cloned()
+                .or_else(|| snapshot.models.get(&provider.id).cloned())
+        } else {
+            None
+        };
+        let discovered_facts = store(core)
+            .ok()
+            .map(|s| s.discovered_model_facts(&provider.id));
+        let connected = models.as_ref().is_some_and(|m| !m.is_empty())
+            || snapshot.runner_meta.contains_key(&provider.id)
             || provider.custom
             || provider.org.is_some()
             || saved.contains(&provider.id);
-        listed.push(entry(core, provider, connected, &feed, models));
-    }
-    if let Ok(store) = store(core) {
-        store.finish_local_probe(discovered);
+        listed.push(entry(
+            core,
+            provider,
+            connected,
+            &feed,
+            models,
+            discovered_facts.as_ref(),
+        ));
     }
     Ok(listed)
 }
@@ -376,7 +364,7 @@ pub fn on_hand(core: &Core, cwd: &Path) -> Vec<OnHand> {
     let Some(store) = core.workspaces().providers() else {
         return Vec::new();
     };
-    trigger_local_refresh(store);
+    core.workspaces().local_models.trigger_if_stale();
     let (saved, feed, local_models) = (store.connected(), store.feed(), store.all_local_models());
     let org = project_org(core, cwd);
     (store.all().into_iter())
@@ -393,12 +381,13 @@ pub fn on_hand(core: &Core, cwd: &Path) -> Vec<OnHand> {
         })
         .map(|provider| {
             let served = local_models.get(&provider.id).map(Vec::as_slice);
+            let discovered_facts = store.discovered_model_facts(&provider.id);
             let mut checked: Vec<_> = (core.workspaces().model_checks.of(&provider))
                 .into_iter()
                 .filter(|(_, check)| check.works)
                 .collect();
             checked.sort_by_key(|(_, check)| std::cmp::Reverse(check.at));
-            let picked = choices(&provider, &feed, served);
+            let picked = choices(&provider, &feed, served, Some(&discovered_facts));
             let mut models: Vec<String> = checked.into_iter().map(|(model, _)| model).collect();
             for model in (picked.model.iter()).chain(picked.defaults.values()) {
                 let model = api_model(model);
@@ -434,7 +423,7 @@ async fn served_models(core: &Arc<Core>, id: String) -> CoreResult<(Vec<String>,
     let models = listed_models(&provider, Some(&key), CHECK_TIMEOUT)
         .await
         .ok_or_else(|| format!("{} did not list its models", provider.label))?;
-    let choices = choices(&provider, &feed, Some(&models));
+    let choices = choices(&provider, &feed, Some(&models), None);
     Ok((models, choices))
 }
 

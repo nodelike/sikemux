@@ -30,17 +30,20 @@ use sikemux_wire::protocol::ChatLaunch;
 use super::Core;
 use crate::agent_catalog::{self, ProviderUse};
 use crate::launch::providers::{
-    AnthropicAuth, Provider, Providers, MODEL_PROXY_SLOT, MODEL_TOKEN_SLOT,
+    AnthropicAuth, Kind, Provider, Providers, MODEL_PROXY_SLOT, MODEL_TOKEN_SLOT,
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const ACCEPT_RETRY: Duration = Duration::from_millis(50);
 const X_API_KEY: HeaderName = HeaderName::from_static("x-api-key");
 const X_GOOG_API_KEY: HeaderName = HeaderName::from_static("x-goog-api-key");
+const X_SIKEMUX_AGENT_ID: HeaderName = HeaderName::from_static("x-sikemux-agent-id");
+const X_SIKEMUX_SESSION_ID: HeaderName = HeaderName::from_static("x-sikemux-session-id");
+const X_SIKEMUX_SHED_REASON: HeaderName = HeaderName::from_static("x-sikemux-shed-reason");
 
-/// Headers about one connection, which stop at the proxy, with `host` and what the agent sent
-/// as its key.
-const NOT_FORWARDED: [&str; 11] = [
+/// Headers about one connection, which stop at the proxy, with `host`, what the agent sent
+/// as its key, and internal Sikemux routing headers that only the proxy may attach.
+const NOT_FORWARDED: [&str; 13] = [
     "connection",
     "keep-alive",
     "proxy-authenticate",
@@ -52,7 +55,24 @@ const NOT_FORWARDED: [&str; 11] = [
     "host",
     "x-api-key",
     "x-goog-api-key",
+    "x-sikemux-agent-id",
+    "x-sikemux-session-id",
 ];
+
+/// Metadata attached to a proxy grant for local/custom sticky KV-prefix routing.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GrantMetadata {
+    pub agent_id: Option<String>,
+    pub session_id: Option<String>,
+}
+
+/// Structured pre-first-byte shedding metadata returned by a local or custom upstream on HTTP 503.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpstreamShed {
+    pub provider_id: String,
+    pub reason: Option<String>,
+    pub retry_after_secs: Option<u64>,
+}
 
 /// By a token's digest, what the token may reach.
 type Grants = Mutex<HashMap<Vec<u8>, Scope>>;
@@ -63,6 +83,10 @@ struct Scope {
     provider: Option<String>,
     /// Where its agent works, which decides whether an org's keys are good there.
     cwd: PathBuf,
+    /// Stable agent identity for local/custom sticky KV-prefix routing.
+    agent_id: Option<String>,
+    /// Stable session identity for local/custom sticky KV-prefix routing.
+    session_id: Option<String>,
 }
 
 #[derive(Default)]
@@ -84,6 +108,8 @@ pub struct Grant {
     token: String,
     provider: Option<String>,
     cwd: PathBuf,
+    agent_id: Option<String>,
+    session_id: Option<String>,
     grants: Arc<Grants>,
 }
 
@@ -95,6 +121,10 @@ pub struct KeptGrant {
     provider: Option<String>,
     #[serde(default)]
     cwd: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session_id: Option<String>,
 }
 
 impl Grant {
@@ -104,6 +134,8 @@ impl Grant {
             token: std::mem::take(&mut self.token),
             provider: self.provider.take(),
             cwd: std::mem::take(&mut self.cwd),
+            agent_id: self.agent_id.take(),
+            session_id: self.session_id.take(),
         }
     }
 
@@ -113,6 +145,8 @@ impl Grant {
             token: self.token.clone(),
             provider: self.provider.clone(),
             cwd: self.cwd.clone(),
+            agent_id: self.agent_id.clone(),
+            session_id: self.session_id.clone(),
         }
     }
 }
@@ -147,12 +181,22 @@ impl ModelProxy {
             .or_else(picked)
             .filter(|_| !reads_any);
         let mut resolved = launch.clone();
+        let agent_id = (!launch.agent_id.is_empty()).then(|| launch.agent_id.clone());
+        let session_id = launch
+            .resume_id
+            .clone()
+            .filter(|id| !id.is_empty())
+            .or_else(|| agent_id.clone());
         let grant = self.grant(
             core,
             &mut resolved.env,
             &mut resolved.args,
             scope,
             &launch.cwd,
+            GrantMetadata {
+                agent_id,
+                session_id,
+            },
         )?;
         Ok(grant.map(|grant| (grant, resolved)))
     }
@@ -167,6 +211,7 @@ impl ModelProxy {
         args: &mut [String],
         scope: Option<String>,
         cwd: &Path,
+        meta: GrantMetadata,
     ) -> Result<Option<Grant>, String> {
         let needs_proxy = needs_proxy_slots(env, args);
         if !needs_proxy {
@@ -182,6 +227,8 @@ impl ModelProxy {
             Scope {
                 provider: scope.clone(),
                 cwd: cwd.to_owned(),
+                agent_id: meta.agent_id.clone(),
+                session_id: meta.session_id.clone(),
             },
         );
         let origin = format!("http://{}:{port}", Ipv4Addr::LOCALHOST);
@@ -208,6 +255,8 @@ impl ModelProxy {
             token,
             provider: scope,
             cwd: cwd.to_owned(),
+            agent_id: meta.agent_id,
+            session_id: meta.session_id,
             grants: self.grants.clone(),
         }))
     }
@@ -219,12 +268,16 @@ impl ModelProxy {
             Scope {
                 provider: kept.provider.clone(),
                 cwd: kept.cwd.clone(),
+                agent_id: kept.agent_id.clone(),
+                session_id: kept.session_id.clone(),
             },
         );
         Grant {
             token: kept.token,
             provider: kept.provider,
             cwd: kept.cwd,
+            agent_id: kept.agent_id,
+            session_id: kept.session_id,
             grants: self.grants.clone(),
         }
     }
@@ -346,15 +399,17 @@ async fn forward(
     let core = core
         .upgrade()
         .ok_or_else(|| refused(StatusCode::SERVICE_UNAVAILABLE, "Sikemux is stopping"))?;
-    let (provider, key) = provider_and_key(core, provider_id, scope.cwd).await?;
+    let (provider, key) = provider_and_key(core.clone(), provider_id, scope.cwd.clone()).await?;
     let target = route
         .target(&provider, request.uri().query())
         .ok_or_else(|| refused(StatusCode::NOT_FOUND, "That provider has no such API"))?;
     let api = route.api;
     let (parts, body) = request.into_parts();
     forward_upstream(
+        Some(&core),
         &provider,
         key.as_deref(),
+        &scope,
         api,
         parts.method,
         target,
@@ -372,11 +427,16 @@ fn needs_proxy_slots(env: &BTreeMap<String, String>, args: &[String]) -> bool {
             .any(|arg| arg.contains(MODEL_TOKEN_SLOT) || arg.contains(MODEL_PROXY_SLOT))
 }
 
+fn is_local_or_custom(provider: &Provider) -> bool {
+    provider.kind == Kind::Local || provider.custom
+}
+
 fn prepare_upstream_headers(
     headers: &mut HeaderMap,
     api: Api,
     provider: &Provider,
     key: Option<&str>,
+    scope: &Scope,
 ) -> Result<(), Refused> {
     for name in NOT_FORWARDED {
         headers.remove(name);
@@ -386,19 +446,60 @@ fn prepare_upstream_headers(
         let (name, value) = provider_credential(api, provider, key)?;
         headers.insert(name, value);
     }
+    if is_local_or_custom(provider) {
+        if let Some(agent_id) = scope.agent_id.as_deref().filter(|s| !s.is_empty()) {
+            if let Ok(value) = HeaderValue::from_str(agent_id) {
+                headers.insert(X_SIKEMUX_AGENT_ID, value);
+            }
+        }
+        if let Some(session_id) = scope.session_id.as_deref().filter(|s| !s.is_empty()) {
+            if let Ok(value) = HeaderValue::from_str(session_id) {
+                headers.insert(X_SIKEMUX_SESSION_ID, value);
+            }
+        }
+    }
     Ok(())
 }
 
+pub(crate) fn parse_upstream_shed(
+    provider_id: &str,
+    status: StatusCode,
+    headers: &HeaderMap,
+) -> Option<UpstreamShed> {
+    if status != StatusCode::SERVICE_UNAVAILABLE {
+        return None;
+    }
+    let reason = headers
+        .get(&X_SIKEMUX_SHED_REASON)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let retry_after_secs = headers
+        .get(hyper::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .and_then(|s| s.parse::<u64>().ok());
+    Some(UpstreamShed {
+        provider_id: provider_id.to_owned(),
+        reason,
+        retry_after_secs,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn forward_upstream(
+    core: Option<&Core>,
     provider: &Provider,
     key: Option<&str>,
+    scope: &Scope,
     api: Api,
     method: hyper::Method,
     target: url::Url,
     mut headers: HeaderMap,
     body: reqwest::Body,
 ) -> Result<Response<reqwest::Body>, Refused> {
-    prepare_upstream_headers(&mut headers, api, provider, key)?;
+    prepare_upstream_headers(&mut headers, api, provider, key, scope)?;
     let upstream = client_for(provider.kind)
         .request(method, target)
         .headers(headers)
@@ -406,11 +507,40 @@ async fn forward_upstream(
         .send()
         .await
         .map_err(|_| {
+            if provider.kind == Kind::Local {
+                if let Some(core) = core {
+                    core.workspaces()
+                        .local_models
+                        .trigger_reprobe("proxy_connect_error");
+                }
+            }
             refused(
                 StatusCode::BAD_GATEWAY,
                 format!("{} could not be reached", provider.label),
             )
         })?;
+    let status = upstream.status();
+    if let Some(shed) = parse_upstream_shed(&provider.id, status, upstream.headers()) {
+        if is_local_or_custom(provider) {
+            eprintln!(
+                "sikemux model proxy: {} shed request with 503 (reason={}, retry_after_secs={:?})",
+                shed.provider_id,
+                shed.reason.as_deref().unwrap_or("unspecified"),
+                shed.retry_after_secs,
+            );
+            if provider.kind == Kind::Local {
+                if let Some(core) = core {
+                    core.workspaces()
+                        .local_models
+                        .trigger_reprobe("proxy_503_shed");
+                }
+            }
+        }
+    } else if status == StatusCode::BAD_GATEWAY && provider.kind == Kind::Local {
+        if let Some(core) = core {
+            core.workspaces().local_models.trigger_reprobe("proxy_502");
+        }
+    }
     let mut response = Response::<reqwest::Body>::from(upstream);
     for name in NOT_FORWARDED {
         response.headers_mut().remove(name);
@@ -650,7 +780,13 @@ mod tests {
             HeaderValue::from_static("application/json"),
         );
 
-        prepare_upstream_headers(&mut headers, Api::OpenAi, &local, None)
+        let empty_scope = Scope {
+            provider: None,
+            cwd: PathBuf::new(),
+            agent_id: None,
+            session_id: None,
+        };
+        prepare_upstream_headers(&mut headers, Api::OpenAi, &local, None, &empty_scope)
             .expect("strip headers for keyless local");
         assert!(!headers.contains_key(AUTHORIZATION));
         assert!(!headers.contains_key(X_API_KEY));
@@ -671,13 +807,137 @@ mod tests {
             AUTHORIZATION,
             HeaderValue::from_static("Bearer sikemux-secret-grant-token"),
         );
-        prepare_upstream_headers(&mut keyed_headers, Api::OpenAi, keyed, Some("sk-real-key"))
-            .expect("attach provider key");
+        prepare_upstream_headers(
+            &mut keyed_headers,
+            Api::OpenAi,
+            keyed,
+            Some("sk-real-key"),
+            &empty_scope,
+        )
+        .expect("attach provider key");
         assert_eq!(
             keyed_headers
                 .get(AUTHORIZATION)
                 .and_then(|value| value.to_str().ok()),
             Some("Bearer sk-real-key")
+        );
+    }
+
+    #[test]
+    fn sticky_kv_headers_attach_only_for_local_and_custom_upstreams() {
+        let scope = Scope {
+            provider: None,
+            cwd: PathBuf::from("/tmp/repo"),
+            agent_id: Some("agent-123".to_owned()),
+            session_id: Some("sess-456".to_owned()),
+        };
+
+        let local = Custom {
+            id: "ollama".to_owned(),
+            label: "Ollama".to_owned(),
+            base_url: "http://127.0.0.1:11434/v1".to_owned(),
+            keyed: false,
+            responses: true,
+            anthropic: None,
+        }
+        .provider();
+        let mut local_headers = HeaderMap::new();
+        local_headers.insert(
+            X_SIKEMUX_AGENT_ID,
+            HeaderValue::from_static("spoofed-agent"),
+        );
+        prepare_upstream_headers(&mut local_headers, Api::OpenAi, &local, None, &scope)
+            .expect("local headers");
+        assert_eq!(
+            local_headers
+                .get(&X_SIKEMUX_AGENT_ID)
+                .and_then(|v| v.to_str().ok()),
+            Some("agent-123")
+        );
+        assert_eq!(
+            local_headers
+                .get(&X_SIKEMUX_SESSION_ID)
+                .and_then(|v| v.to_str().ok()),
+            Some("sess-456")
+        );
+
+        let custom_remote = Custom {
+            id: "fleet-router".to_owned(),
+            label: "Fleet Router".to_owned(),
+            base_url: "https://router.internal.example/v1".to_owned(),
+            keyed: true,
+            responses: true,
+            anthropic: None,
+        }
+        .provider();
+        assert!(custom_remote.custom);
+        let mut custom_headers = HeaderMap::new();
+        prepare_upstream_headers(
+            &mut custom_headers,
+            Api::OpenAi,
+            &custom_remote,
+            Some("sk-router"),
+            &scope,
+        )
+        .expect("custom headers");
+        assert_eq!(
+            custom_headers
+                .get(&X_SIKEMUX_AGENT_ID)
+                .and_then(|v| v.to_str().ok()),
+            Some("agent-123")
+        );
+        assert_eq!(
+            custom_headers
+                .get(&X_SIKEMUX_SESSION_ID)
+                .and_then(|v| v.to_str().ok()),
+            Some("sess-456")
+        );
+
+        let cloud = catalogue()
+            .iter()
+            .find(|p| p.kind != Kind::Local && !p.custom)
+            .expect("cloud provider");
+        let mut cloud_headers = HeaderMap::new();
+        cloud_headers.insert(
+            X_SIKEMUX_AGENT_ID,
+            HeaderValue::from_static("spoofed-agent"),
+        );
+        cloud_headers.insert(
+            X_SIKEMUX_SESSION_ID,
+            HeaderValue::from_static("spoofed-session"),
+        );
+        prepare_upstream_headers(
+            &mut cloud_headers,
+            Api::OpenAi,
+            cloud,
+            Some("sk-cloud"),
+            &scope,
+        )
+        .expect("cloud headers");
+        assert!(!cloud_headers.contains_key(&X_SIKEMUX_AGENT_ID));
+        assert!(!cloud_headers.contains_key(&X_SIKEMUX_SESSION_ID));
+    }
+
+    #[test]
+    fn parse_upstream_shed_extracts_503_reason_and_retry_after() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            X_SIKEMUX_SHED_REASON,
+            HeaderValue::from_static("kv_cache_full"),
+        );
+        headers.insert(hyper::header::RETRY_AFTER, HeaderValue::from_static("12"));
+
+        assert_eq!(
+            parse_upstream_shed("local-router", StatusCode::OK, &headers),
+            None
+        );
+        assert_eq!(
+            parse_upstream_shed("local-router", StatusCode::SERVICE_UNAVAILABLE, &headers),
+            Some(UpstreamShed {
+                provider_id: "local-router".to_owned(),
+                reason: Some("kv_cache_full".to_owned()),
+                retry_after_secs: Some(12),
+            })
         );
     }
 
@@ -695,20 +955,33 @@ mod tests {
             token: "handover-token-123".to_owned(),
             provider: Some("ollama".to_owned()),
             cwd: PathBuf::from("/tmp/repo"),
+            agent_id: Some("agent-99".to_owned()),
+            session_id: Some("sess-88".to_owned()),
         };
         let encoded = serde_json::to_string(&kept).expect("serialize");
         let decoded: KeptGrant = serde_json::from_str(&encoded).expect("deserialize");
         let restored = proxy.restore(decoded);
-        assert!(proxy
+        let scope = proxy
             .grants
             .locked()
-            .contains_key(&digest("handover-token-123")));
+            .get(&digest("handover-token-123"))
+            .cloned()
+            .expect("restored scope");
+        assert_eq!(scope.agent_id.as_deref(), Some("agent-99"));
+        assert_eq!(scope.session_id.as_deref(), Some("sess-88"));
         let re_kept = restored.hand_over();
         assert_eq!(re_kept.token, "handover-token-123");
         assert_eq!(re_kept.provider.as_deref(), Some("ollama"));
+        assert_eq!(re_kept.agent_id.as_deref(), Some("agent-99"));
+        assert_eq!(re_kept.session_id.as_deref(), Some("sess-88"));
         assert!(proxy
             .grants
             .locked()
             .contains_key(&digest("handover-token-123")));
+
+        let legacy: KeptGrant = serde_json::from_str(r#"{"token":"old-tok","provider":"ollama"}"#)
+            .expect("legacy json without sticky fields");
+        assert_eq!(legacy.agent_id, None);
+        assert_eq!(legacy.session_id, None);
     }
 }
