@@ -27,6 +27,7 @@ LINUX_PSI_FULL_WARN = 10.0
 LINUX_AVAIL_MIN_PCT = 15
 LINUX_AVAIL_MIN_BYTES = 512 << 20
 SCCACHE_UDS_MAX_BYTES = 90
+LINUX_TMPDIR_MAX_BYTES = 64
 LIMIT_VARIABLE = "SIKEMUX_CARGO_RUNS"
 PRIORITY_VARIABLE = "SIKEMUX_CARGO_PRIORITY"
 FINAL_CHECKS = {"clippy", "nextest", "t", "test"}
@@ -237,6 +238,14 @@ def default_sccache_uds(platform, uid, xdg_runtime_dir):
     return f"/tmp/sccache-{uid}.sock"
 
 
+def short_linux_tmpdir(platform, tmpdir, var_tmp_ok):
+    if not platform.startswith("linux") or not tmpdir:
+        return None
+    if len(tmpdir.encode("utf-8")) <= LINUX_TMPDIR_MAX_BYTES:
+        return None
+    return "/var/tmp" if var_tmp_ok else "/tmp"
+
+
 def admitted_lately():
     try:
         return time.time() - os.path.getmtime(os.path.join(SLOTS, "admitted")) < ADMIT_GAP
@@ -387,6 +396,14 @@ def main():
     if os.environ.get("CI"):
         os.execve(cargo, command, dict(os.environ, PATH=path))
     env = dict(os.environ, PATH=path)
+    if sys.platform.startswith("linux"):
+        # Long Linux TMPDIRs (e.g. ~/.local/share/.../temp/agent-<hex>, ~92 bytes) exceed Linux's
+        # 108-byte Unix socket sun_path limit for sccache's startup notify socket and test sockets.
+        # Prefer disk-backed /var/tmp so build scratch files stay off /tmp tmpfs RAM.
+        var_tmp_ok = os.path.isdir("/var/tmp") and os.access("/var/tmp", os.W_OK | os.X_OK)
+        short_tmp = short_linux_tmpdir(sys.platform, env.get("TMPDIR"), var_tmp_ok)
+        if short_tmp:
+            env["TMPDIR"] = short_tmp
     cache = next(filter(None, (shutil.which(name, path=path) for name in COMPILER_CACHES)), None)
     if cache and "RUSTC_WRAPPER" not in env:
         env["RUSTC_WRAPPER"] = cache

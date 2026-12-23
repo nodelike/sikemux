@@ -180,8 +180,89 @@ pub fn confine_to_project(project: &str, path: &str) -> std::io::Result<Option<P
 /// The folder under Sikemux's data directory where per-agent temporary files live.
 pub const AGENT_TEMP_DIR: &str = "temp";
 
+/// Short disk-backed parent on Linux (`/var/tmp/smx-<uid>`) so per-agent `TMPDIR` paths stay
+/// well below Linux's 108-byte `SUN_LEN` Unix socket limit (needed by `sccache` and tests).
+#[cfg(target_os = "linux")]
+pub fn short_agent_temp_parent() -> Option<PathBuf> {
+    if !crate::machine::var_tmp_on_disk() {
+        return None;
+    }
+    // SAFETY: `geteuid` has no preconditions and always returns the process's effective UID.
+    let uid = unsafe { libc::geteuid() };
+    Some(PathBuf::from(format!("/var/tmp/smx-{uid}")))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn short_agent_temp_parent() -> Option<PathBuf> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn is_owned_private_dir(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    // SAFETY: `geteuid` has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    meta.file_type().is_dir() && meta.uid() == uid && (meta.mode() & 0o077) == 0
+}
+
+#[cfg(target_os = "linux")]
+fn ensure_owned_private_dir(path: &Path) -> bool {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    if let Err(err) = fs::DirBuilder::new().mode(0o700).create(path) {
+        if err.kind() != io::ErrorKind::AlreadyExists {
+            return false;
+        }
+        // Tighten an already-existing dir owned by this user (never following a symlink).
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            // SAFETY: `geteuid` has no preconditions.
+            let uid = unsafe { libc::geteuid() };
+            if meta.file_type().is_dir() && meta.uid() == uid && (meta.mode() & 0o077) != 0 {
+                let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+            }
+        }
+    }
+    is_owned_private_dir(path)
+}
+
+/// Creates a per-agent disk-backed temp folder, preferring `/var/tmp/smx-<uid>/<agent_id>` on
+/// Linux to stay under `SUN_LEN`, and falling back to `<data_dir>/temp/<agent_id>`.
+pub fn create_agent_temp_dir(data_dir: Option<&Path>, agent_id: &str) -> Option<PathBuf> {
+    if !is_single_normal_component(agent_id) {
+        return None;
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(parent) =
+        short_agent_temp_parent().filter(|parent| ensure_owned_private_dir(parent))
+    {
+        let folder = parent.join(agent_id);
+        if private_folder(&folder).is_ok() {
+            return Some(folder);
+        }
+    }
+    let folder = data_dir?.join(AGENT_TEMP_DIR).join(agent_id);
+    fs::create_dir_all(&folder).ok()?;
+    Some(folder)
+}
+
+/// Removes a closed agent's temporary folder from both the short Linux parent and `data_dir`.
+pub fn remove_agent_temp_dir(data_dir: Option<&Path>, agent_id: &str) {
+    if !is_single_normal_component(agent_id) {
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(parent) = short_agent_temp_parent().filter(|parent| is_owned_private_dir(parent)) {
+        let _ = fs::remove_dir_all(parent.join(agent_id));
+    }
+    if let Some(data) = data_dir {
+        let _ = fs::remove_dir_all(data.join(AGENT_TEMP_DIR).join(agent_id));
+    }
+}
+
 /// The temporary roots Sikemux tools allow: `std::env::temp_dir()` when present, `/tmp` on Unix,
-/// and the calling agent's own `<data_dir>/temp/<agent_id>` folder when `agent_id` is given.
+/// and the calling agent's own temp folder when `agent_id` is given.
 pub fn temp_roots_for(agent_id: Option<&str>) -> Vec<PathBuf> {
     let env_temp = std::env::temp_dir();
     let data_dir = crate::paths::data_dir();
@@ -204,9 +285,9 @@ pub fn temp_roots_with(
     push_dir(env_temp);
     #[cfg(unix)]
     push_dir(Path::new("/tmp"));
-    if let (Some(data), Some(agent_id)) = (data_dir, agent_id) {
-        if is_single_normal_component(agent_id) {
-            if let Ok(parent) = real_path(data.join(AGENT_TEMP_DIR)) {
+    if let Some(agent_id) = agent_id.filter(|id| is_single_normal_component(id)) {
+        let mut push_agent_dir = |parent_path: PathBuf| {
+            if let Ok(parent) = real_path(&parent_path) {
                 if let Ok(agent_dir) = real_path(parent.join(agent_id)) {
                     if agent_dir.is_dir()
                         && agent_dir.starts_with(&parent)
@@ -217,6 +298,15 @@ pub fn temp_roots_with(
                     }
                 }
             }
+        };
+        if let Some(data) = data_dir {
+            push_agent_dir(data.join(AGENT_TEMP_DIR));
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(parent) =
+            short_agent_temp_parent().filter(|parent| is_owned_private_dir(parent))
+        {
+            push_agent_dir(parent);
         }
     }
     roots
@@ -243,17 +333,22 @@ pub fn should_clear_inherited_tmpdir(tmpdir: &Path, data_dir: Option<&Path>) -> 
     if tmpdir.as_os_str().is_empty() || !tmpdir.is_dir() {
         return true;
     }
+    let under_parent = |parent: &Path| {
+        tmpdir.starts_with(parent)
+            || matches!(
+                (real_path(tmpdir), real_path(parent)),
+                (Ok(real_tmpdir), Ok(real_parent)) if real_tmpdir.starts_with(&real_parent)
+            )
+    };
+    if let Some(parent) = short_agent_temp_parent() {
+        if under_parent(&parent) {
+            return true;
+        }
+    }
     let Some(data) = data_dir else {
         return false;
     };
-    let agent_temp = data.join(AGENT_TEMP_DIR);
-    if tmpdir.starts_with(&agent_temp) {
-        return true;
-    }
-    if let (Ok(real_tmpdir), Ok(real_agent_temp)) = (real_path(tmpdir), real_path(&agent_temp)) {
-        return real_tmpdir.starts_with(&real_agent_temp);
-    }
-    false
+    under_parent(&data.join(AGENT_TEMP_DIR))
 }
 
 /// Clears `CLAUDE_CODE_TMPDIR` and any `TMPDIR` inherited from a Sikemux agent or a deleted folder,
@@ -492,6 +587,9 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let agent_tmp = data.path().join(AGENT_TEMP_DIR).join("agent-old");
         fs::create_dir_all(&agent_tmp).unwrap();
+        #[cfg(unix)]
+        let system_tmp = tempfile::tempdir_in("/tmp").unwrap();
+        #[cfg(not(unix))]
         let system_tmp = tempfile::tempdir().unwrap();
         let deleted_tmp = system_tmp.path().join("removed");
 
@@ -504,5 +602,34 @@ mod tests {
             system_tmp.path(),
             Some(data.path())
         ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_agent_temp_dir_stays_short_for_unix_sockets_and_cleans_up() {
+        let data = tempfile::tempdir().unwrap();
+        let agent_id = format!("agent-{:032x}", std::process::id());
+        let created = create_agent_temp_dir(Some(data.path()), &agent_id).unwrap();
+        assert!(created.is_dir());
+        if let Some(parent) = short_agent_temp_parent() {
+            assert!(
+                created.starts_with(&parent),
+                "expected {} under {}",
+                created.display(),
+                parent.display()
+            );
+            assert!(
+                created.as_os_str().len() <= 64,
+                "expected short Linux TMPDIR under SUN_LEN headroom, got {} ({} bytes)",
+                created.display(),
+                created.as_os_str().len()
+            );
+            assert!(should_clear_inherited_tmpdir(&created, None));
+            let roots = temp_roots_with(&data.path().join("missing"), None, Some(&agent_id));
+            let created_real = real_path(&created).unwrap();
+            assert!(roots.contains(&created_real), "{roots:?}");
+        }
+        remove_agent_temp_dir(Some(data.path()), &agent_id);
+        assert!(!created.exists());
     }
 }

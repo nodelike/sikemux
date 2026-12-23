@@ -64,12 +64,8 @@ fn own_temp(core: &Core, agent_id: &str) -> Vec<(String, String)> {
     if !sikemux_process::machine::tmp_in_memory() {
         return Vec::new();
     }
-    let Some(folder) = (core.config().data_dir.as_ref())
-        .map(|data| {
-            data.join(sikemux_process::files::AGENT_TEMP_DIR)
-                .join(agent_id)
-        })
-        .filter(|folder| std::fs::create_dir_all(folder).is_ok())
+    let Some(folder) =
+        sikemux_process::files::create_agent_temp_dir(core.config().data_dir.as_deref(), agent_id)
     else {
         return Vec::new();
     };
@@ -82,12 +78,7 @@ fn own_temp(core: &Core, agent_id: &str) -> Vec<(String, String)> {
 
 /// Deletes the temporary files a closed agent left.
 pub(crate) fn clear_temp(core: &Core, agent_id: &str) {
-    if let Some(data) = core.config().data_dir.as_ref() {
-        let _ = std::fs::remove_dir_all(
-            data.join(sikemux_process::files::AGENT_TEMP_DIR)
-                .join(agent_id),
-        );
-    }
+    sikemux_process::files::remove_agent_temp_dir(core.config().data_dir.as_deref(), agent_id);
 }
 
 const TERMINAL_FIRST_ONLY: &str =
