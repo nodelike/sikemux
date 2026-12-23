@@ -10590,16 +10590,17 @@ dependencies = [
  "iroh",
  "libc",
  "rustls",
+ "rustls-platform-verifier",
  "semver",
  "serde",
  "serde_json",
+ "sha2 0.11.0",
  "sikemux-wire",
  "socket2",
  "thiserror 1.0.69",
  "tokio",
  "tokio-rustls",
  "url",
- "webpki-roots",
  "windows-sys 0.61.2",
 ]
 

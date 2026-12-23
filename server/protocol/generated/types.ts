@@ -141,13 +141,26 @@ export type AppVersion = string;
 
 /** Public authentication discovery payload returned by GET /v1/auth/config before sign-in. */
 export interface AuthConfig {
+  /** Version of the unified multi-server auth discovery contract. */
+  schemaVersion?: number;
+  /** Human-readable name of this Sikemux server. */
+  serverName?: string;
+  /** Optional brand icon URL for this server. */
+  iconUrl?: string;
   provider: AuthProviderKind;
+  authMode?: AuthProviderKind;
   /** The API server's public origin. */
   apiOrigin: string;
   /** The web app's public origin. */
   appOrigin: string;
+  /** Email domains verified to belong to this server for auto-discovery. */
+  allowedDomains?: string[];
   clerk?: ClerkAuthConfig;
   oidc?: OidcAuthConfig;
+  network?: Network;
+  push?: PushConfig;
+  /** Capabilities enabled on this server. */
+  features?: string[];
 }
 
 /** Which authentication provider the API server uses for sign-in. */
@@ -352,6 +365,8 @@ export interface CheckoutRequest {
 export interface ClerkAuthConfig {
   /** The Clerk instance origin. */
   issuer: string;
+  /** The Clerk frontend API origin for mobile and desktop clients. */
+  frontendApi?: string;
   /** Optional Clerk publishable key for the web console. */
   publishableKey?: string;
   /** Optional web sign-in page URL. */
@@ -360,6 +375,8 @@ export interface ClerkAuthConfig {
   macClientId: string;
   /** The OAuth authorize endpoint opened in the user's browser. */
   authorizeUrl: string;
+  /** The OAuth authorize endpoint opened for desktop PKCE sign-in. */
+  macAuthorizeUrl?: string;
   /** OAuth scopes requested during desktop sign-in. */
   scopes: string[];
 }
@@ -1228,6 +1245,10 @@ export interface OidcAuthConfig {
   authorizeUrl: string;
   /** Server endpoint that exchanges a one-time web callback code for an access token. */
   exchangeUrl: string;
+  /** Optional server endpoint that exchanges a desktop PKCE code for an access token. */
+  macExchangeUrl?: string;
+  /** Optional server endpoint that exchanges a mobile PKCE code for access and refresh tokens. */
+  mobileExchangeUrl?: string;
   /** Server endpoint that rotates the web refresh cookie and issues a fresh access token. */
   refreshUrl: string;
   /** Server endpoint that revokes the active web session and clears its refresh cookie. */
@@ -2133,6 +2154,13 @@ export type ProjectKey = string;
 export type PushApp = "production" | "dev";
 export const pushAppValues: readonly PushApp[] = ["production", "dev"];
 
+/** Push notification capability advertised by GET /v1/auth/config. */
+export interface PushConfig {
+  mode: PushMode;
+  /** Whether blind push relay delivery is allowed by this server. */
+  relayAllowed: boolean;
+}
+
 /** alert shows a notification. clear removes one shown before with the same collapseId, and is delivered at a lower priority. activity updates the phone's Live Activity named by activityToken, and activity_end ends it. */
 export type PushKind = "alert" | "clear" | "activity" | "activity_end";
 export const pushKindValues: readonly PushKind[] = [
@@ -2140,6 +2168,14 @@ export const pushKindValues: readonly PushKind[] = [
   "clear",
   "activity",
   "activity_end",
+];
+
+/** How mobile push notifications are delivered for this server. */
+export type PushMode = "cloud" | "none" | "blind_proxy";
+export const pushModeValues: readonly PushMode[] = [
+  "cloud",
+  "none",
+  "blind_proxy",
 ];
 
 /** Which service delivers to the phone: Apple's push service, or Firebase Cloud Messaging. */
@@ -3308,7 +3344,9 @@ export interface Definitions {
   PluginId: PluginId;
   ProjectKey: ProjectKey;
   PushApp: PushApp;
+  PushConfig: PushConfig;
   PushKind: PushKind;
+  PushMode: PushMode;
   PushPlatform: PushPlatform;
   PushRef: PushRef;
   PushResult: PushResult;

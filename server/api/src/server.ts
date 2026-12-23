@@ -108,11 +108,14 @@ export async function startServer(
           standingCache: standing,
         })
       : createClerkAuthProvider({
+          serverName: config.serverName,
+          iconUrl: config.serverIconUrl,
           apiOrigin: config.apiOrigin,
           appOrigin: config.appOrigin,
           issuer: config.clerkIssuer ?? "",
           macClientId: config.macClientId ?? "",
           publishableKey: config.clerkPublishableKey,
+          network: config.network,
           clerk,
           log,
         });

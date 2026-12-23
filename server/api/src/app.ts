@@ -218,12 +218,19 @@ export function createApp(services: Services) {
 
   app.route("/v1/health", healthRoutes(database));
   app.route("/v1/network", networkRoutes(network, limiter));
-  const discoveryConfig = () =>
-    services.authProvider
-      ? services.authProvider.discoveryConfig()
-      : Promise.resolve(
-          defaultClerkDiscoveryConfig(appOrigin, services.apiOrigin),
-        );
+  const discoveryConfig = async () => {
+    const raw = services.authProvider
+      ? await services.authProvider.discoveryConfig()
+      : defaultClerkDiscoveryConfig(appOrigin, services.apiOrigin, {
+          network,
+        });
+    return {
+      schemaVersion: 1,
+      authMode: raw.authMode ?? raw.provider,
+      ...raw,
+      network: raw.network ?? network,
+    };
+  };
   app.get(
     "/v1/auth/config",
     limit<Env>(limiter, "auth-config", 60, clientAddress),

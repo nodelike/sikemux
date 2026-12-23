@@ -1,26 +1,26 @@
 //! What a client signs for the accounts server at api.sikemux.com, how it
 //! reaches the server, and which relays it meets hosts through.
 
+pub mod config;
 pub mod network;
 
 pub use sikemux_wire::accounts::protocol;
 
-/// TLS for the accounts API, trusting the usual web roots.
+/// TLS for the accounts API, trusting the platform certificate store
+/// (including corporate/enterprise CAs installed on the device).
 pub fn tls_config() -> Option<std::sync::Arc<tokio_rustls::rustls::ClientConfig>> {
+    use rustls_platform_verifier::BuilderVerifierExt;
     use std::sync::{Arc, OnceLock};
     use tokio_rustls::rustls;
     static CONFIG: OnceLock<Option<Arc<rustls::ClientConfig>>> = OnceLock::new();
     CONFIG
         .get_or_init(|| {
-            let roots = rustls::RootCertStore {
-                roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-            };
             let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
             let builder = rustls::ClientConfig::builder_with_provider(provider)
                 .with_safe_default_protocol_versions()
                 .ok()?;
             Some(Arc::new(
-                builder.with_root_certificates(roots).with_no_client_auth(),
+                builder.with_platform_verifier().ok()?.with_no_client_auth(),
             ))
         })
         .clone()
@@ -124,6 +124,11 @@ mod tests {
             text("signature")
         );
         Ok(())
+    }
+
+    #[test]
+    fn tls_config_initializes_platform_verifier() {
+        assert!(super::tls_config().is_some());
     }
 
     #[test]

@@ -1,7 +1,10 @@
+import facts from "@sikemux/protocol/release.json" with { type: "json" };
 import type {
   AccountProfile,
   AuthConfig,
   AuthProviderKind,
+  Network,
+  PushConfig,
 } from "@sikemux/protocol";
 import type { Kysely } from "kysely";
 
@@ -114,40 +117,76 @@ export async function endAuthSession(
   await revoker.revokeSession(sessionId);
 }
 
+const DEFAULT_CLOUD_FEATURES = ["orgs", "orgVault", "cloudPush"] as const;
+const DEFAULT_CLOUD_PUSH: PushConfig = {
+  mode: "cloud",
+  relayAllowed: false,
+};
+
+function defaultPublishableKey(issuer: string): string | null {
+  if (issuer === "https://clerk.sikemux.com")
+    return facts.accounts.production.clerkPublishableKey;
+  if (issuer === "https://immense-llama-6668.clerk.accounts.dev")
+    return facts.accounts.dev.clerkPublishableKey;
+  return null;
+}
+
 export function defaultClerkDiscoveryConfig(
   appOrigin: string,
   apiOrigin: string,
   options: {
+    serverName?: string;
+    iconUrl?: string | null;
     issuer?: string;
     macClientId?: string;
     publishableKey?: string | null;
+    allowedDomains?: string[];
+    network?: Network;
+    push?: PushConfig;
+    features?: string[];
   } = {},
 ): AuthDiscoveryConfig {
   const issuer = options.issuer ?? "https://clerk.sikemux.com";
   const macClientId = options.macClientId ?? "mac_client";
+  const publishableKey =
+    options.publishableKey === undefined
+      ? defaultPublishableKey(issuer)
+      : options.publishableKey;
+  const authorizeUrl = `${issuer}/oauth/authorize`;
   return {
+    schemaVersion: 1,
+    serverName: options.serverName ?? "Sikemux",
+    ...(options.iconUrl ? { iconUrl: options.iconUrl } : {}),
     provider: "clerk",
+    authMode: "clerk",
     apiOrigin,
     appOrigin,
+    allowedDomains: options.allowedDomains ?? [],
     clerk: {
       issuer,
-      ...(options.publishableKey
-        ? { publishableKey: options.publishableKey }
-        : {}),
+      frontendApi: issuer,
+      ...(publishableKey ? { publishableKey } : {}),
       signInUrl: `${appOrigin}/sign-in`,
       macClientId,
-      authorizeUrl: `${issuer}/oauth/authorize`,
+      authorizeUrl,
+      macAuthorizeUrl: authorizeUrl,
       scopes: ["openid", "profile", "email"],
     },
+    ...(options.network ? { network: options.network } : {}),
+    push: options.push ?? DEFAULT_CLOUD_PUSH,
+    features: options.features ?? [...DEFAULT_CLOUD_FEATURES],
   };
 }
 
 export interface ClerkAuthProviderOptions {
+  serverName?: string;
+  iconUrl?: string | null;
   apiOrigin: string;
   appOrigin: string;
   issuer: string;
   macClientId: string;
   publishableKey?: string | null;
+  network?: Network;
   clerk: ClerkBackend | null;
   verifier?: Verifier;
   macSignIn?: MacSignInExchange;
@@ -158,18 +197,24 @@ export function createClerkAuthProvider(
   options: ClerkAuthProviderOptions,
 ): AuthProvider {
   const {
+    serverName,
+    iconUrl,
     apiOrigin,
     appOrigin,
     issuer,
     macClientId,
     publishableKey,
+    network,
     clerk,
     log,
   } = options;
   const discovery = defaultClerkDiscoveryConfig(appOrigin, apiOrigin, {
+    ...(serverName ? { serverName } : {}),
+    iconUrl: iconUrl ?? null,
     issuer,
     macClientId,
     publishableKey: publishableKey ?? null,
+    ...(network ? { network } : {}),
   });
   return {
     kind: "clerk",
