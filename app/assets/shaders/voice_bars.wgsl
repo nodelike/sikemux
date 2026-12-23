@@ -5,9 +5,13 @@
 // params[0]: how many bars, a bar's width and the gap to the next in points, device pixels
 //            per point
 // params[1]: the ink and how solid it is
-// params[2]: how many seconds one bar stands for, or 0 to swing; how lively the swing is,
-//            0 to 1; then when the first stretch of speech began and ended
+// params[2]: how many seconds one bar stands for, or 0 to swing; then how lively the swing is,
+//            0 to 1, or for speech how many newer bars stand to the right of these; then when
+//            the first stretch of speech began and ended
 // params[3]: the same for the second and third stretches
+//
+// A wide strip of speech is drawn as several of these side by side, a few bars each, so each
+// has only the stretches its own bars pass through.
 //
 // Nothing measures the microphone yet, so a stretch is when the recognizer was hearing
 // words, and the heights within it take the rhythm of speech.
@@ -45,7 +49,7 @@ fn fs_main(input: Varying) -> @location(0) vec4<f32> {
     let voice = shader.params[2];
     var tall = 0.0;
     if (voice.x > 0.0) {
-        let slot = floor(globals.time / voice.x) - (setup.x - 1.0 - bar);
+        let slot = floor(globals.time / voice.x) - (voice.y + setup.x - 1.0 - bar);
         let moment = (slot + 0.5) * voice.x;
         let later = shader.params[3];
         let spoken = max(

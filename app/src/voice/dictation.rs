@@ -40,8 +40,6 @@ pub struct InlineDictation {
     pub acts: Acts,
 }
 
-/// How many bars the strip has where there is room for them all.
-const BARS: usize = 56;
 /// How many lines of words show before the first of them scroll out above, as many as the
 /// draft grows to.
 const LINES: f32 = 12.;
@@ -267,19 +265,7 @@ impl Render for Listening {
             .flex()
             .items_center()
             .gap(SPACE_1H)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .items_center()
-                    .child(speech_strip(
-                        &self.speech,
-                        BARS,
-                        t.text_primary.opacity(0.85),
-                        cx,
-                    )),
-            )
+            .child(speech_strip(&self.speech, t.text_primary.opacity(0.85), cx))
             .child(
                 div()
                     .flex_none()
