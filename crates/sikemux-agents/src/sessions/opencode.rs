@@ -453,13 +453,13 @@ impl AgentOps for Opencode {
             let models = provider_entry(
                 &mut config,
                 &provider.id,
-                provider.label,
+                &provider.label,
                 &provider.base_url,
                 MODEL_TOKEN_ENV,
             );
-            for (id, model) in &provider.models {
-                let input = ListedProvider::input(model);
-                models[*id] = model_entry(id, input, Some(model), model.cost);
+            for model in &provider.models {
+                let input = ListedProvider::input(model.about);
+                models[&model.id] = model_entry(&model.id, input, model.about, model.cost);
             }
         }
         env.insert(CONFIG_ENV.into(), config.to_string());

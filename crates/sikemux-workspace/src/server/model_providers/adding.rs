@@ -14,8 +14,8 @@ use url::Url;
 use crate::launch::providers::{self, Custom, Kind, Provider, Providers};
 
 use super::{
-    check_key, client, entry, listed_models, model_list, on_store, ModelProvider, ProviderParams,
-    Unlisted, CHECK_TIMEOUT, RUNNER_TIMEOUT,
+    check_key, client_for, entry, listed_models, model_list, on_store, ModelProvider,
+    ProviderParams, Unlisted, CHECK_TIMEOUT, RUNNER_TIMEOUT,
 };
 use crate::server::{Core, CoreResult};
 
@@ -67,6 +67,7 @@ pub async fn add(core: &Arc<Core>, entered: Entered) -> CoreResult<ModelProvider
         .provider
         .ok_or("Enter the provider's base URL, such as https://api.example.com/v1")?;
     let (known, entered_key, key) = (examined.known, examined.entered_key, examined.key);
+    let cached_served = served.clone();
     let (provider, feed) = on_store(core, move |store| {
         let provider = match (known, entered_key) {
             (true, Some(key)) if provider.key.is_some() => {
@@ -76,6 +77,9 @@ pub async fn add(core: &Arc<Core>, entered: Entered) -> CoreResult<ModelProvider
             (true, _) => provider,
             (false, _) => store.add_custom(Custom::of(&provider), key)?,
         };
+        if provider.kind == Kind::Local {
+            store.set_local_models(&provider.id, Some(cached_served));
+        }
         Ok::<_, String>((provider, store.feed()))
     })
     .await??;
@@ -149,12 +153,13 @@ async fn examine(core: &Arc<Core>, entered: Entered) -> CoreResult<Examined> {
             (provider, true, served)
         }
         Found::New(mut custom) => {
-            let served = model_list(&custom.base_url, key.as_deref(), CHECK_TIMEOUT)
+            let local = is_local_url(&custom.base_url);
+            let served = model_list(&custom.base_url, key.as_deref(), CHECK_TIMEOUT, local)
                 .await
                 .map_err(|unlisted| unlisted_failure(&custom, key.is_some(), unlisted));
             if served.is_ok() {
                 (custom.responses, custom.anthropic) =
-                    other_apis(&custom.base_url, key.as_deref()).await;
+                    other_apis(&custom.base_url, key.as_deref(), local).await;
             }
             custom.keyed = key.is_some();
             (Arc::new(custom.provider()), false, served)
@@ -323,23 +328,33 @@ fn unlisted_failure(custom: &Custom, keyed: bool, unlisted: Unlisted) -> String 
     }
 }
 
+fn is_local_url(base_url: &str) -> bool {
+    Url::parse(base_url)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_owned))
+        .is_some_and(|host| matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]"))
+}
+
 /// Whether the API at `base_url` also serves OpenAI's Responses API, and the
 /// base URL of the Anthropic-compatible API beside it, when it serves one.
-async fn other_apis(base_url: &str, key: Option<&str>) -> (bool, Option<String>) {
+async fn other_apis(base_url: &str, key: Option<&str>, local: bool) -> (bool, Option<String>) {
     let anthropic = base_url.strip_suffix("/v1");
-    let (responses, messages) =
-        tokio::join!(answers(format!("{base_url}/responses"), key), async {
+    let (responses, messages) = tokio::join!(
+        answers(format!("{base_url}/responses"), key, local),
+        async {
             match anthropic {
-                Some(_) => answers(format!("{base_url}/messages"), key).await,
+                Some(_) => answers(format!("{base_url}/messages"), key, local).await,
                 None => false,
             }
-        });
+        }
+    );
     (responses, anthropic.filter(|_| messages).map(str::to_owned))
 }
 
 /// Whether `url` takes requests: an empty one is refused as malformed, not as missing.
-async fn answers(url: String, key: Option<&str>) -> bool {
-    let Ok(client) = client() else {
+async fn answers(url: String, key: Option<&str>, local: bool) -> bool {
+    let kind = if local { Kind::Local } else { Kind::Api };
+    let Ok(client) = client_for(kind) else {
         return false;
     };
     let mut request = client

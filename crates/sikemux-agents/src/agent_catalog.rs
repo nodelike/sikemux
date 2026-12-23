@@ -490,7 +490,10 @@ pub const AGENTS: &[AgentEntry] = &[
         },
         chat: Some(ChatDriver::Pi),
         providers: Some(ProviderUse::Reads),
-        routed: None,
+        routed: Some(Routed {
+            api: RoutedApi::Chat,
+            rank: 4,
+        }),
     },
     AgentEntry {
         kind: "opencode",
@@ -535,7 +538,7 @@ pub const AGENTS: &[AgentEntry] = &[
         providers: Some(ProviderUse::Reads),
         routed: Some(Routed {
             api: RoutedApi::Chat,
-            rank: 4,
+            rank: 5,
         }),
     },
     AgentEntry {
@@ -713,7 +716,7 @@ pub const AGENTS: &[AgentEntry] = &[
         providers: Some(ProviderUse::Routed),
         routed: Some(Routed {
             api: RoutedApi::Gemini,
-            rank: 5,
+            rank: 6,
         }),
     },
     AgentEntry {

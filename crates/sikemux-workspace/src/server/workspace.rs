@@ -428,6 +428,9 @@ impl Workspaces {
         if upgraded || pruned || reconciled {
             workspaces.file.save(&workspaces.published.locked().saved);
         }
+        if let Some(providers) = &workspaces.providers {
+            super::model_providers::trigger_local_refresh(providers);
+        }
         workspaces
     }
 

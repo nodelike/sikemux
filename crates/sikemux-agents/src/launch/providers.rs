@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use sikemux_process::sync::Locked;
@@ -68,6 +68,13 @@ pub(crate) const OMP_EXTENSION: &str = "export default function (pi) {
 
 /// Keeps the list an agent is told of within what one environment variable can hold on Linux.
 const MAX_LISTED_MODELS: usize = 100;
+
+/// How long a local runner discovery snapshot stays fresh before hot paths trigger a
+/// non-blocking background refresh.
+const LOCAL_PROBE_TTL: Duration = Duration::from_secs(30);
+
+/// Default context window reported to chat harnesses when a local model is absent from models.dev.
+const DEFAULT_LOCAL_CONTEXT_WINDOW: u64 = 128_000;
 
 /// The agents Sikemux can point at a provider in place of their makers'
 /// accounts, the one a provider runs with first.
@@ -135,17 +142,24 @@ pub struct ChatRoute<'a> {
     pub(crate) omp_extension: &'a Path,
 }
 
+/// One model listed beside an agent's own, from models.dev or a discovered local runner.
+pub struct ListedModel<'a> {
+    pub id: String,
+    pub about: Option<&'a Model>,
+    pub cost: Option<Cost>,
+}
+
 /// A connected provider an agent lists beside its own, reached through the model proxy.
 pub struct ListedProvider<'a> {
     pub id: String,
-    pub label: &'a str,
+    pub label: String,
     pub base_url: String,
-    pub models: Vec<(&'a str, &'a Model)>,
+    pub models: Vec<ListedModel<'a>>,
 }
 
 impl ListedProvider<'_> {
-    pub fn input(model: &Model) -> &'static [&'static str] {
-        if model.images.unwrap_or(true) {
+    pub fn input(model: Option<&Model>) -> &'static [&'static str] {
+        if model.and_then(|model| model.images).unwrap_or(true) {
             &["text", "image"]
         } else {
             &["text"]
@@ -157,26 +171,8 @@ impl ListedProvider<'_> {
         let models: Vec<_> = self
             .models
             .iter()
-            .map(|(id, model)| {
-                let cost = model.cost.unwrap_or_default();
-                let mut entry = serde_json::json!({
-                    "id": id,
-                    "name": id,
-                    "reasoning": model.reasoning,
-                    "input": Self::input(model),
-                    "cost": {
-                        "input": cost.input.unwrap_or_default(),
-                        "output": cost.output.unwrap_or_default(),
-                        "cacheRead": cost.cache_read.unwrap_or_default(),
-                        "cacheWrite": cost.cache_write.unwrap_or_default(),
-                    },
-                    "contextWindow": model.limit.context,
-                    "maxTokens": LISTED_MAX_OUTPUT_TOKENS,
-                });
-                if let (Some(compat), Some(fields)) = (chat_compat(id), entry.as_object_mut()) {
-                    fields.insert("compat".to_owned(), compat);
-                }
-                entry
+            .map(|model| {
+                registered_model_json(&model.id, Self::input(model.about), model.about, model.cost)
             })
             .collect();
         serde_json::json!({
@@ -188,6 +184,37 @@ impl ListedProvider<'_> {
             "models": models,
         })
     }
+}
+
+pub(crate) fn registered_model_json(
+    id: &str,
+    input: &[&str],
+    about: Option<&Model>,
+    cost: Option<Cost>,
+) -> serde_json::Value {
+    let cost = cost.unwrap_or_default();
+    let context_window = about
+        .map(|model| model.limit.context)
+        .filter(|&context| context > 0)
+        .unwrap_or(DEFAULT_LOCAL_CONTEXT_WINDOW);
+    let mut entry = serde_json::json!({
+        "id": id,
+        "name": id,
+        "reasoning": about.is_some_and(|model| model.reasoning),
+        "input": input,
+        "cost": {
+            "input": cost.input.unwrap_or_default(),
+            "output": cost.output.unwrap_or_default(),
+            "cacheRead": cost.cache_read.unwrap_or_default(),
+            "cacheWrite": cost.cache_write.unwrap_or_default(),
+        },
+        "contextWindow": context_window,
+        "maxTokens": LISTED_MAX_OUTPUT_TOKENS,
+    });
+    if let (Some(compat), Some(fields)) = (chat_compat(id), entry.as_object_mut()) {
+        fields.insert("compat".to_owned(), compat);
+    }
+    entry
 }
 
 /// models.dev does not say how long a reply can be, and agents only use this as a ceiling.
@@ -204,13 +231,18 @@ pub(crate) fn chat_compat(model: &str) -> Option<serde_json::Value> {
 }
 
 impl ChatRoute<'_> {
-    /// What the model takes in, as both OMP and OpenCode list it.
+    /// What the model takes in, as OMP, Pi and OpenCode list it.
     pub fn input(&self) -> &'static [&'static str] {
         if self.images {
             &["text", "image"]
         } else {
             &["text"]
         }
+    }
+
+    /// As Pi's extension registers this routed model.
+    pub fn registered_model(&self) -> serde_json::Value {
+        registered_model_json(self.model, self.input(), self.about, self.cost)
     }
 }
 
@@ -482,20 +514,53 @@ impl Provider {
 
     /// It as an agent lists it beside its own, with the models models.dev says it can code
     /// with, newest first.
-    fn listed<'a>(&'a self, feed: &'a Snapshot) -> Option<ListedProvider<'a>> {
+    fn listed<'a>(&self, feed: &'a Snapshot) -> Option<ListedProvider<'a>> {
         self.key.as_ref()?;
         let mut models: Vec<_> = feed
             .models(self.models_dev.as_deref()?)?
             .iter()
             .filter(|(_, model)| model.tool_call && model.status.is_none())
-            .map(|(id, model)| (id.as_str(), model))
             .collect();
         models
             .sort_by(|(a_id, a), (b_id, b)| (&b.release_date, b_id).cmp(&(&a.release_date, a_id)));
         models.truncate(MAX_LISTED_MODELS);
         (!models.is_empty()).then(|| ListedProvider {
             id: self.agent_id(),
-            label: &self.label,
+            label: self.label.clone(),
+            base_url: self.reached_at("openai", &self.openai),
+            models: models
+                .into_iter()
+                .map(|(id, model)| ListedModel {
+                    id: id.clone(),
+                    about: Some(model),
+                    cost: model.cost,
+                })
+                .collect(),
+        })
+    }
+
+    /// A discovered local runner as an agent lists it beside its own, reached through the
+    /// model proxy with the models it reported.
+    fn listed_local<'a>(
+        &self,
+        feed: &'a Snapshot,
+        served: &[String],
+    ) -> Option<ListedProvider<'a>> {
+        if self.kind != Kind::Local || served.is_empty() {
+            return None;
+        }
+        let models = served
+            .iter()
+            .take(MAX_LISTED_MODELS)
+            .map(|id| ListedModel {
+                id: id.clone(),
+                about: feed.serving(id),
+                cost: None,
+            })
+            .collect();
+        Some(ListedProvider {
+            id: self.agent_id(),
+            label: self.label.clone(),
             base_url: self.reached_at("openai", &self.openai),
             models,
         })
@@ -577,10 +642,16 @@ impl Provider {
         }
     }
 
+    /// Whether launches reach this provider through the core's model proxy: keyed providers
+    /// so agents never hold keys, and local runners so every request crosses one proxy boundary.
+    pub fn uses_proxy(&self) -> bool {
+        self.key.is_some() || self.kind == Kind::Local
+    }
+
     /// Where an agent reaches this provider's `api` at `url`: through the model proxy when
-    /// it takes a key, so the agent never holds one, and directly when it does not.
+    /// it takes a key or runs locally, and directly otherwise.
     fn reached_at(&self, api: &str, url: &str) -> String {
-        if self.key.is_some() {
+        if self.uses_proxy() {
             format!("{MODEL_PROXY_SLOT}/{}/{api}", self.id)
         } else {
             url.to_owned()
@@ -591,7 +662,7 @@ impl Provider {
     /// swaps for the key.
     fn gemini_env(&self, env: &mut BTreeMap<String, String>) -> Option<()> {
         let url = self.gemini.as_ref()?;
-        let token = if self.key.is_some() {
+        let token = if self.uses_proxy() {
             MODEL_TOKEN_SLOT.to_owned()
         } else {
             self.id.clone()
@@ -605,7 +676,7 @@ impl Provider {
     }
 
     /// `agent` pointed at this provider and running `model`.
-    /// Local runners take any token; Ollama's and LM Studio's guides use their names.
+    /// Keyed providers and local runners both route through the model proxy with a minted token.
     /// OMP loads the extension at `omp_extension` to learn of the provider.
     /// Agents that speak chat completions are told what models.dev in `feed` says of the model.
     fn wiring(
@@ -620,7 +691,7 @@ impl Provider {
             return None;
         }
         let Wiring { mut env, mut args } = listed;
-        let token = if self.key.is_some() {
+        let token = if self.uses_proxy() {
             MODEL_TOKEN_SLOT.to_owned()
         } else {
             self.id.clone()
@@ -631,7 +702,7 @@ impl Provider {
             let picked = model?;
             let listed_here = self.listed_model(feed, agent, picked);
             let model = self.api_model(agent, picked);
-            let key_name = if self.key.is_some() {
+            let key_name = if self.uses_proxy() {
                 MODEL_TOKEN_ENV
             } else {
                 CUSTOM_KEY_ENV
@@ -681,14 +752,15 @@ impl Provider {
             args.push("-c".to_owned());
             args.push(format!("{key}={}", serde_json::Value::from(value)));
         };
-        if let Some(spec) = &self.key {
-            let name = spec.env.first()?;
-            let table = format!("model_providers.{}", self.id);
-            config(&format!("{table}.name"), &self.label);
-            config(&format!("{table}.base_url"), &openai);
-            config(&format!("{table}.env_key"), name);
-            env.insert(name.clone(), token);
-        }
+        let key_env = match &self.key {
+            Some(spec) => spec.env.first()?.as_str(),
+            None => MODEL_TOKEN_ENV,
+        };
+        let table = format!("model_providers.{}", self.id);
+        config(&format!("{table}.name"), &self.label);
+        config(&format!("{table}.base_url"), &openai);
+        config(&format!("{table}.env_key"), key_env);
+        env.insert(key_env.to_owned(), token);
         config("model_provider", &self.id);
         if let Some(model) = model {
             config("model", model);
@@ -705,7 +777,7 @@ pub struct Providers {
     custom_path: PathBuf,
     helper_path: PathBuf,
     omp_extension: PathBuf,
-    state: Mutex<State>,
+    state: Arc<Mutex<State>>,
     feed: Feed,
 }
 
@@ -719,6 +791,34 @@ struct State {
     keys: HashMap<String, String>,
     /// The org keys this host's org vaults hold, by route. Never written to disk.
     org: BTreeMap<String, (Arc<Provider>, String)>,
+    /// Models last discovered on reachable `Kind::Local` runners, refreshed off hot paths.
+    local_models: BTreeMap<String, Vec<String>>,
+    local_probed_at: Option<Instant>,
+    local_probing: bool,
+}
+
+/// Holds the in-flight discovery slot for [`Providers`] and releases it on drop.
+pub struct LocalProbeGuard {
+    state: Arc<Mutex<State>>,
+    finished: bool,
+}
+
+impl LocalProbeGuard {
+    pub fn finish(mut self, discovered: BTreeMap<String, Vec<String>>) {
+        let mut state = self.state.locked();
+        state.local_models = discovered;
+        state.local_probed_at = Some(Instant::now());
+        state.local_probing = false;
+        self.finished = true;
+    }
+}
+
+impl Drop for LocalProbeGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.state.locked().local_probing = false;
+        }
+    }
 }
 
 impl State {
@@ -739,7 +839,7 @@ impl Providers {
             custom_path: data_dir.join("custom-model-providers.json"),
             helper_path: data_dir.join("model-helper.json"),
             omp_extension: data_dir.join("omp-model-provider.js"),
-            state: Mutex::default(),
+            state: Arc::default(),
             feed: Feed::new(data_dir),
         }
     }
@@ -828,6 +928,7 @@ impl Providers {
         }
         state.custom.remove(at);
         state.keys.remove(id);
+        state.local_models.remove(id);
         self.write_custom(&mut state)
     }
 
@@ -852,7 +953,67 @@ impl Providers {
     /// The model a chat of `agent` starts on at the provider `id` when none
     /// is picked. Reads the disk, so it blocks.
     pub fn coding_model(&self, id: &str, agent: &str) -> Option<String> {
-        self.find(id)?.coding_model(agent, &self.feed(), None)
+        let served = self.local_models(id);
+        self.find(id)?
+            .coding_model(agent, &self.feed(), served.as_deref())
+    }
+
+    /// Claims a background local-runner probe when the cached snapshot is missing or stale.
+    pub fn begin_local_probe(&self) -> Option<(LocalProbeGuard, Vec<Arc<Provider>>)> {
+        let mut state = self.fresh();
+        if state.local_probing
+            || state
+                .local_probed_at
+                .is_some_and(|at| at.elapsed() < LOCAL_PROBE_TTL)
+        {
+            return None;
+        }
+        state.local_probing = true;
+        let locals: Vec<Arc<Provider>> = catalogue()
+            .iter()
+            .chain(state.custom.iter())
+            .filter(|provider| provider.kind == Kind::Local)
+            .cloned()
+            .collect();
+        drop(state);
+        Some((
+            LocalProbeGuard {
+                state: Arc::clone(&self.state),
+                finished: false,
+            },
+            locals,
+        ))
+    }
+
+    /// Replaces the cached discovered models for local runners after a full sweep.
+    pub fn finish_local_probe(&self, discovered: BTreeMap<String, Vec<String>>) {
+        let mut state = self.state.locked();
+        state.local_models = discovered;
+        state.local_probed_at = Some(Instant::now());
+        state.local_probing = false;
+    }
+
+    /// Updates one local runner's cached models after it is added, probed, or removed.
+    pub fn set_local_models(&self, id: &str, models: Option<Vec<String>>) {
+        let mut state = self.state.locked();
+        match models {
+            Some(models) => {
+                state.local_models.insert(id.to_owned(), models);
+            }
+            None => {
+                state.local_models.remove(id);
+            }
+        }
+    }
+
+    /// Cached models last seen on local runner `id`, without probing.
+    pub fn local_models(&self, id: &str) -> Option<Vec<String>> {
+        self.fresh().local_models.get(id).cloned()
+    }
+
+    /// Cached models last seen on all discovered local runners, without probing.
+    pub fn all_local_models(&self) -> BTreeMap<String, Vec<String>> {
+        self.fresh().local_models.clone()
     }
 
     fn fresh(&self) -> MutexGuard<'_, State> {
@@ -868,6 +1029,14 @@ impl Providers {
             .map(|custom| Arc::new(custom.provider()))
             .collect();
             state.keys.clear();
+            let custom_ids: BTreeSet<String> = state
+                .custom
+                .iter()
+                .map(|provider| provider.id.clone())
+                .collect();
+            state
+                .local_models
+                .retain(|id, _| catalogued(id).is_some() || custom_ids.contains(id));
             state.custom_stamp = custom_stamp;
         }
         let stamp = modified(&self.path);
@@ -1020,11 +1189,28 @@ impl Providers {
             return Ok(());
         };
         let feed = self.feed();
-        let listed: Vec<_> = self
-            .connected()
+        let (connected, custom, local_models) = {
+            let state = self.fresh();
+            (
+                state.connected.clone(),
+                state.custom.clone(),
+                state.local_models.clone(),
+            )
+        };
+        let mut listed: Vec<_> = connected
             .iter()
             .filter_map(|id| catalogued(id)?.listed(&feed))
             .collect();
+        for provider in catalogue().iter().chain(custom.iter()) {
+            let agent_id = provider.agent_id();
+            if provider.kind == Kind::Local && !listed.iter().any(|item| item.id == agent_id) {
+                if let Some(served) = local_models.get(&provider.id) {
+                    if let Some(local) = provider.listed_local(&feed, served) {
+                        listed.push(local);
+                    }
+                }
+            }
+        }
         if listed.is_empty() {
             return Ok(());
         }
@@ -1161,5 +1347,151 @@ mod tests {
         assert_eq!(unrouted_model("sikemux-/foo"), "sikemux-/foo");
         assert_eq!(routed_id("sikemux-groq/"), None);
         assert_eq!(unrouted_model("sikemux-groq/"), "sikemux-groq/");
+    }
+
+    #[test]
+    fn local_providers_route_through_model_proxy_and_fix_codex_keyless_base_url() {
+        let ollama = catalogued("ollama").expect("ollama in catalogue");
+        assert!(ollama.uses_proxy());
+        assert_eq!(
+            ollama.reached_at("openai", &ollama.openai),
+            format!("{MODEL_PROXY_SLOT}/ollama/openai")
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ext = dir.path().join("omp.ts");
+        let feed = Snapshot::default();
+        let codex = ollama
+            .wiring(
+                "codex",
+                Some("qwen3-coder:30b"),
+                &ext,
+                &feed,
+                Wiring::default(),
+            )
+            .expect("codex wiring for ollama");
+        assert_eq!(
+            codex.env.get(MODEL_TOKEN_ENV).map(String::as_str),
+            Some(MODEL_TOKEN_SLOT)
+        );
+        let expected_base =
+            format!("model_providers.ollama.base_url=\"{MODEL_PROXY_SLOT}/ollama/openai\"");
+        assert!(
+            codex.args.contains(&expected_base),
+            "codex args missing base_url: {:?}",
+            codex.args
+        );
+        assert!(codex.args.contains(&format!(
+            "model_providers.ollama.env_key=\"{MODEL_TOKEN_ENV}\""
+        )));
+        assert!(codex.args.contains(&"model_provider=\"ollama\"".to_owned()));
+        assert!(codex.args.contains(&"model=\"qwen3-coder:30b\"".to_owned()));
+
+        let custom_local = Custom {
+            id: "local-18080".to_owned(),
+            label: "Local 18080".to_owned(),
+            base_url: "http://127.0.0.1:18080/v1".to_owned(),
+            keyed: false,
+            responses: true,
+            anthropic: None,
+        }
+        .provider();
+        assert_eq!(custom_local.kind, Kind::Local);
+        assert!(custom_local.uses_proxy());
+        let custom_codex = custom_local
+            .wiring("codex", Some("qwen3"), &ext, &feed, Wiring::default())
+            .expect("codex wiring for custom keyless local");
+        assert!(custom_codex.args.contains(&format!(
+            "model_providers.local-18080.base_url=\"{MODEL_PROXY_SLOT}/local-18080/openai\""
+        )));
+        assert_eq!(
+            custom_codex.env.get(MODEL_TOKEN_ENV).map(String::as_str),
+            Some(MODEL_TOKEN_SLOT)
+        );
+    }
+
+    #[test]
+    fn pi_routes_local_models_at_rank_4() {
+        let agents: Vec<_> = routed_agents().collect();
+        let omp_pos = agents
+            .iter()
+            .position(|agent| *agent == "omp")
+            .expect("omp");
+        let pi_pos = agents.iter().position(|agent| *agent == "pi").expect("pi");
+        let opencode_pos = agents
+            .iter()
+            .position(|agent| *agent == "opencode")
+            .expect("opencode");
+        assert!(omp_pos < pi_pos && pi_pos < opencode_pos, "{agents:?}");
+
+        let ollama = catalogued("ollama").expect("ollama in catalogue");
+        assert!(ollama.routes("pi"));
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ext = dir.path().join("omp.ts");
+        let feed = Snapshot::default();
+        let wired = ollama
+            .wiring("pi", Some("qwen3:14b"), &ext, &feed, Wiring::default())
+            .expect("pi wiring for ollama");
+        assert_eq!(
+            wired.env.get(MODEL_TOKEN_ENV).map(String::as_str),
+            Some(MODEL_TOKEN_SLOT)
+        );
+        assert!(wired
+            .args
+            .windows(2)
+            .any(|pair| pair == ["--model", "sikemux-ollama/qwen3:14b"]));
+        let registered: serde_json::Value = serde_json::from_str(
+            wired
+                .env
+                .get(MODEL_PROVIDERS_ENV)
+                .expect("SIKEMUX_MODEL_PROVIDERS"),
+        )
+        .expect("json");
+        let list = registered.as_array().expect("provider array");
+        let entry = list
+            .iter()
+            .find(|item| item["id"] == "sikemux-ollama")
+            .expect("sikemux-ollama entry");
+        assert_eq!(
+            entry["baseUrl"],
+            format!("{MODEL_PROXY_SLOT}/ollama/openai")
+        );
+        assert_eq!(entry["apiKey"], MODEL_TOKEN_ENV);
+        assert_eq!(entry["models"][0]["id"], "qwen3:14b");
+    }
+
+    #[test]
+    fn list_connected_and_coding_model_expose_cached_local_runners_without_key() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Providers::new(dir.path());
+        store.set_local_models("ollama", Some(vec!["qwen3-coder:30b".to_owned()]));
+        assert_eq!(
+            store.coding_model("ollama", "pi"),
+            Some("qwen3-coder:30b".to_owned())
+        );
+
+        let mut env = BTreeMap::new();
+        let mut args = Vec::new();
+        store
+            .list_connected("pi", &mut env, &mut args)
+            .expect("list_connected");
+        assert_eq!(
+            env.get(MODEL_TOKEN_ENV).map(String::as_str),
+            Some(MODEL_TOKEN_SLOT)
+        );
+        let registered: serde_json::Value =
+            serde_json::from_str(env.get(MODEL_PROVIDERS_ENV).expect("providers json"))
+                .expect("json");
+        let list = registered.as_array().expect("array");
+        let ollama = list
+            .iter()
+            .find(|item| item["id"] == "sikemux-ollama")
+            .expect("ollama listed");
+        assert_eq!(
+            ollama["baseUrl"],
+            format!("{MODEL_PROXY_SLOT}/ollama/openai")
+        );
+        assert_eq!(ollama["models"][0]["id"], "qwen3-coder:30b");
     }
 }

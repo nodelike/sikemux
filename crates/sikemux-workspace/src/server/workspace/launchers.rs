@@ -707,7 +707,10 @@ impl Workspaces {
         args: &mut Vec<String>,
     ) -> Result<(), String> {
         match &self.providers {
-            Some(providers) => providers.list_connected(agent, env, args),
+            Some(providers) => {
+                crate::server::model_providers::trigger_local_refresh(providers);
+                providers.list_connected(agent, env, args)
+            }
             None => Ok(()),
         }
     }
