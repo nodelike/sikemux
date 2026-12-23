@@ -8,6 +8,12 @@ final class TranscriptContext {
     var provider: String
     /// The chat is its project's chief, whose rows wear Sikemux's S.
     var chief = false
+    /// Active transcript detail level (`Quiet` | `Compact` | `Full`).
+    var detail: ChatDetail = .quiet
+    /// Whether the user unfolded the trailing live turn's tucked work in `Quiet` mode.
+    var liveOpen = false
+    /// Current chat agent handle for `Resumed @<agent>` wakeup spines.
+    var chatName: String?
     /// The host the chat is on, which keeps the files it names; nil where none can be read.
     let core: String?
     let agentId: String?

@@ -100,6 +100,7 @@ internal fun ShareChatRoute(
         onShareImage = { img, name -> shareImageBitmap(context, img, name) },
         httpClient = container.httpClient,
         apiUrl = container.accountStore.config.apiUrl,
+        chatDetail = container.chatDetailStore,
     )
 }
 
@@ -218,6 +219,7 @@ private fun AppOverlays(
             crashReports = container.crashReports,
             onNotifications = container.router::openNotifySheet,
             onPlaybook = attentionCore?.let { core -> { container.router.openPlaybookSheet(core) } },
+            chatDetail = container.chatDetailStore,
             onCheckUpdates = container.updateController::checkNow,
             onUpdate = { container.updateController.startDownloadOrInstall(activity) },
             onDelete = {
@@ -229,12 +231,7 @@ private fun AppOverlays(
         )
     }
     if (playbookCore != null) {
-        PlaybookSheet(
-            hub = container.hub,
-            core = playbookCore,
-            projectPath = null,
-            onClose = container.router::closePlaybookSheet,
-        )
+        PlaybookSheet(container.hub, playbookCore, null, container.router::closePlaybookSheet)
     }
     if (notifySheetOpen) {
         NotifySettingsSheet(

@@ -9,6 +9,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import com.nodelike.sikemux.core.ChatDetail
 import com.nodelike.sikemux.core.ChatMessage
 import com.nodelike.sikemux.core.ChatPart
 import com.nodelike.sikemux.core.ChatRole
@@ -16,6 +17,7 @@ import com.nodelike.sikemux.core.PartTree
 import com.nodelike.sikemux.core.SubagentCard
 import com.nodelike.sikemux.core.SubagentState
 import com.nodelike.sikemux.core.WhyChip
+import com.nodelike.sikemux.core.normalized
 import com.nodelike.sikemux.design.SikemuxTheme
 import com.nodelike.sikemux.haptics.Haptics
 
@@ -37,6 +39,7 @@ fun MessageRow(
                 onShowAll = { callbacks.onShowTeamAll(look.teamId) },
                 onOpenAgent = callbacks.onOpenAgent,
                 crew = ctx.crew,
+                detail = ctx.detail,
             )
         }
         if (look.summary != null) {
@@ -49,6 +52,7 @@ fun MessageRow(
                 chief = ctx.chief,
                 onToggle = { callbacks.onToggleWork(look.summary.id) },
                 face = ctx.face,
+                extraMessages = look.extraMessages,
             )
         }
         if (!look.hidden) {
@@ -62,6 +66,7 @@ fun MessageRow(
                         followsTeamLetter = look.followsTeamLetter,
                         ctx = ctx,
                         callbacks = callbacks,
+                        hasResumed = look.hasResumed,
                     )
                 message.role == ChatRole.USER ->
                     UserMessageRow(message = message, look = look, ctx = ctx, callbacks = callbacks)
@@ -169,6 +174,7 @@ fun MessagePartsColumn(
                         loadDetail = ctx.loadToolDetail,
                         onOpenAgent = callbacks.onOpenAgent,
                         onOpenImage = callbacks.onOpenImage,
+                        detail = ctx.detail,
                     )
                 is PartGroup.Pages -> PageCardView(group.pages, callbacks.onOpenArtifact, ctx.core, ctx.fileCache)
                 is PartGroup.Deliverables -> DeliverableCardView(group.id, group.set, ctx, callbacks)
@@ -221,23 +227,17 @@ private fun SinglePartView(
                         mdCallbacks = mdCallbacks,
                     )
                 }
-            is ChatPart.Thought -> {
-                val words = part.text.trim()
-                if (words.isNotEmpty()) {
-                    ProsePartView(
-                        partId = part.id,
-                        text = words,
-                        tree = part.md,
-                        last = last,
-                        style = ProseStyle.thought(palette),
-                        rowCrew = rowCrew,
-                        whyChips = whyChips,
-                        ctx = ctx,
-                        mdCallbacks = mdCallbacks,
-                        modifier = Modifier.padding(vertical = 6.dp),
-                    )
-                }
-            }
+            is ChatPart.Thought ->
+                ThoughtPartRow(
+                    partId = part.id,
+                    text = part.text,
+                    tree = part.md,
+                    last = last,
+                    rowCrew = rowCrew,
+                    whyChips = whyChips,
+                    ctx = ctx,
+                    mdCallbacks = mdCallbacks,
+                )
             is ChatPart.Subagent -> SubagentPartItem(part.subagent, rowCrew, ctx, callbacks)
             is ChatPart.Notice -> NoticeOrSubagentPart(part, rowCrew, ctx, callbacks)
             is ChatPart.Tasks -> EndedTasksRow(tasks = part.tasks)
@@ -303,7 +303,7 @@ private fun NoticeOrSubagentPart(
         SubagentPartItem(card, rowCrew, ctx, callbacks)
     } else {
         val key = FoldKeys.notice(part.id)
-        val open = ctx.isFoldOpen(key, false)
+        val open = ctx.isFoldOpen(key, ctx.detail.normalized() == ChatDetail.FULL)
         TaskNoticeRow(notice = part.notice, open = open, onToggle = { ctx.setFold(key, !open) })
     }
 }
@@ -317,7 +317,7 @@ private fun SentToolPartView(
 ) {
     val sent = part.sent ?: return
     val key = FoldKeys.sent(part.id)
-    val open = ctx.isFoldOpen(key, false)
+    val open = ctx.isFoldOpen(key, ctx.detail.normalized() == ChatDetail.FULL)
     SentInterAgentLine(
         row = part.tool.row,
         sent = sent,

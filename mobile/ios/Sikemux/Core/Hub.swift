@@ -474,6 +474,7 @@ final class Hub {
     }
 
     private func readHost(_ found: HostLive, _ connection: Connection) async {
+        ChatDetailStore.shared.sync(from: connection)
         guard let json = try? await connection.host(),
             let host = try? JSONDecoder().decode(HostInfo.self, from: Data(json.utf8))
         else { return }
@@ -518,12 +519,8 @@ final class Hub {
         if hadSettled { found.overlays.removeAll { $0.settled } }
         found.rawView = view
         let projected = projectView(found)
-        if projected != found.view {
-            found.view = projected
-        }
-        if rawChanged {
-            KeptView.shared.save(found.core, view: view)
-        }
+        if projected != found.view { found.view = projected }
+        if rawChanged { KeptView.shared.save(found.core, view: view) }
         if let viewKind = view.hostKind, viewKind != .unknown, device(found.core)?.hostKind != viewKind {
             let core = found.core
             Task { await update(core) { $0.hostKind = viewKind } }

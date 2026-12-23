@@ -59,10 +59,15 @@ struct Transcript<Footer: View>: View {
 
     private func shownRows() -> (order: [String], entries: [String: RowEntry]) {
         let folds = context.folds
+        let detail = context.detail.normalized
+        let liveOpen = context.liveOpen
+        let teamDefaultOpen = detail == .full
         let messages = rows.messages
         let runs = ShownRows.teamRows(messages) { id in
-            folds.isOpen(Folds.teamAll(id), false) ? .all : folds.isOpen(Folds.team(id), false) ? .open : .closed
+            folds.isOpen(Folds.teamAll(id), false)
+                ? .all : folds.isOpen(Folds.team(id), teamDefaultOpen) ? .open : .closed
         }
+        let liveStart = ChatDetailFolding.liveTurnStart(messages, running: rows.running)
         let liveId = rows.running ? messages.last?.id : nil
         var order: [String] = []
         order.reserveCapacity(messages.count)
@@ -71,19 +76,31 @@ struct Transcript<Footer: View>: View {
         var prevWasTeamLetter = false
         for (index, message) in messages.enumerated() {
             let run = runs[message.id]
-            let fold = ShownRows.fold(message, { folds.isOpen(Folds.work($0), false) }, run)
+            let tuckedWork = detail == .quiet ? ChatDetailFolding.tuckedByFollowingWork(messages, at: index) : nil
+            let tuckedByWork = tuckedWork.map { !folds.isOpen(Folds.work($0.id), false) } ?? false
+            let liveTuck = detail == .quiet && !liveOpen && (liveStart.map { index >= $0 } ?? false)
+            let fold = ShownRows.fold(
+                message, detail: detail, liveTuck: liveTuck, tuckedByWork: tuckedByWork,
+                { folds.isOpen(Folds.work($0), false) }, run)
+            let showTeamHead = !tuckedByWork && run?.head != nil
             // A folded row that draws nothing stays out of the list, so it costs nothing to measure.
-            guard !fold.hidden || fold.summary != nil || run?.head != nil else { continue }
+            guard !fold.hidden || fold.summary != nil || showTeamHead else { continue }
             var look = RowLook()
+            look.detail = detail
+            look.liveTucked = liveTuck
             look.live = message.id == liveId
             look.kept = fold.kept
             look.hidden = fold.hidden
             look.summary = fold.summary
             look.workOpen = fold.summary.map { folds.isOpen(Folds.work($0.id), false) } ?? false
-            if let run, let head = run.head {
+            look.extraMessages =
+                fold.summary != nil && detail == .quiet
+                ? ChatDetailFolding.precedingSystemCount(messages, at: index) : 0
+            look.hasResumed = rows.running || index + 1 < messages.count
+            if showTeamHead, let run, let head = run.head {
                 look.team = head
                 look.teamId = run.id
-                look.teamOpen = folds.isOpen(Folds.team(run.id), false)
+                look.teamOpen = folds.isOpen(Folds.team(run.id), teamDefaultOpen)
                 look.teamAll = folds.isOpen(Folds.teamAll(run.id), false)
             }
             if message.plainlySent {

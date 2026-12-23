@@ -27,6 +27,7 @@ import androidx.compose.ui.unit.dp
 import com.nodelike.sikemux.BuildConfig
 import com.nodelike.sikemux.auth.AccountProfile
 import com.nodelike.sikemux.auth.Registration
+import com.nodelike.sikemux.core.ChatDetailStore
 import com.nodelike.sikemux.design.BrandMark
 import com.nodelike.sikemux.design.InsetActionRow
 import com.nodelike.sikemux.design.InsetCard
@@ -73,6 +74,7 @@ fun AccountSheet(
     onClose: () -> Unit,
     onOpened: () -> Unit = {},
     onPlaybook: (() -> Unit)? = null,
+    chatDetail: ChatDetailStore? = null,
 ) {
     val engine = LocalHaptics.current
     val scope = rememberCoroutineScope()
@@ -127,6 +129,10 @@ fun AccountSheet(
                 }
                 InsetDivider()
                 LockRow(store = lock)
+                if (chatDetail != null) {
+                    InsetDivider()
+                    ChatDetailRow(store = chatDetail)
+                }
                 InsetDivider()
                 InsetSwitchRow(
                     title = "Haptics",

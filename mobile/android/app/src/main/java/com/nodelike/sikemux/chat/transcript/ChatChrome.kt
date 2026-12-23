@@ -25,8 +25,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.nodelike.sikemux.core.AgentFace
 import com.nodelike.sikemux.core.ChatAccounts
+import com.nodelike.sikemux.core.ChatDetail
 import com.nodelike.sikemux.core.TurnPhase
 import com.nodelike.sikemux.core.TurnState
+import com.nodelike.sikemux.core.normalized
 import com.nodelike.sikemux.design.ActionButton
 import com.nodelike.sikemux.design.AgentInlinePill
 import com.nodelike.sikemux.design.BrandMark
@@ -155,6 +157,9 @@ internal fun TranscriptFooterBody(
     onOpenAgent: (String) -> Unit = {},
     face: AgentFace? = null,
     faceMotion: Boolean = false,
+    detail: ChatDetail = ChatDetail.QUIET,
+    liveOpen: Boolean = false,
+    onToggleLiveOpen: (() -> Unit)? = null,
 ) {
     val rows = state.rows
     val activity =
@@ -164,6 +169,8 @@ internal fun TranscriptFooterBody(
             else -> null
         }
     val waiting = rows.head.turn?.takeIf { it.state == TurnPhase.WAITING }?.wait
+    val thoughtPeek = if (activity != null) ChatDetailFolding.liveThoughtPeek(rows) else null
+    val expandable = detail.normalized() == ChatDetail.QUIET && ChatDetailFolding.hasLiveWork(rows)
     Column(modifier = Modifier.fillMaxWidth().padding(bottom = 28.dp)) {
         if (rows.head.queued.isNotEmpty()) QueuedMessagesFooter(rows.head.queued)
         if (activity != null) {
@@ -174,20 +181,17 @@ internal fun TranscriptFooterBody(
                 sinceMs = state.turnSinceMs,
                 face = face,
                 moves = faceMotion,
+                thoughtPeek = thoughtPeek,
+                expandable = expandable,
+                expanded = liveOpen,
+                onToggleExpand = onToggleLiveOpen,
             )
         } else if (waiting != null) {
             WaitingTurnLine(wait = waiting, crew = crew, onOpenAgent = onOpenAgent)
         }
         TroubleSection(
-            rows = rows,
-            provider = provider,
-            hostName = hostName,
-            canAct = canAct,
-            loadAccounts = loadAccounts,
-            onRetryAttach = onRetryAttach,
-            onFailedTurn = onFailedTurn,
-            onMoveAccount = onMoveAccount,
-            onHandOff = onHandOff,
+            rows, provider, hostName, canAct, loadAccounts,
+            onRetryAttach, onFailedTurn, onMoveAccount, onHandOff,
         )
     }
 }

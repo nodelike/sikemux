@@ -581,7 +581,7 @@ struct FiredTrigger: View {
 
     @ViewBuilder
     private var scheduledBody: some View {
-        let shown = context.folds.isOpen("\(id)/fired", false)
+        let shown = context.folds.isOpen("\(id)/fired", context.detail == .full)
         VStack(alignment: .leading, spacing: 0) {
             Button {
                 Haptics.select()
@@ -786,46 +786,16 @@ private struct WebhookEventCard: View {
     }
 }
 
-/// The line under the last row: the agent's mark breathing, a sweep on what it is doing, then what it is on and for
-/// how long.
+/// The line under the last row: Option A living matrix + shimmer activity bar.
 struct ActivityLine: View {
-    @Environment(\.palette) private var palette
-    @Environment(\.accessibilityReduceMotion) private var still
     let provider: String
     let doing: Doing
     let since: Date
     var agentId: String?
     var chief = false
-    @State private var breath = false
 
     var body: some View {
-        HStack(spacing: 8) {
-            OwnMark(agentId: agentId, provider: provider, chief: chief, size: 20)
-                .opacity(breath ? 0.5 : 1)
-                .onAppear {
-                    guard !still else { return }
-                    withAnimation(.easeInOut(duration: 0.75).repeatForever()) { breath = true }
-                }
-            Shimmer(text: doing.verb, font: Theme.ui(13, .medium), color: palette.inkDim).fixedSize()
-            if let what = doing.what {
-                Text(what).font(doing.typed ? Theme.mono(12) : Theme.ui(12.5)).foregroundStyle(palette.secondary)
-                    .lineLimit(1)
-                    .layoutPriority(-1)
-            }
-            TimelineView(.periodic(from: since, by: 1)) { timeline in
-                let seconds = Int(timeline.date.timeIntervalSince(since).rounded())
-                if seconds > 0 {
-                    Text(ChatWords.duration(ms: Double(seconds) * 1000)).font(Theme.mono(10.5)).foregroundStyle(
-                        palette.inkFaint
-                    )
-                    .fixedSize()
-                }
-            }
-        }
-        .padding(.top, 14)
-        .padding(.bottom, 6)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(doing.what.map { "\(doing.verb) \($0)" } ?? doing.verb)
+        LivingActivityLine(doing: doing, since: since)
     }
 }
 

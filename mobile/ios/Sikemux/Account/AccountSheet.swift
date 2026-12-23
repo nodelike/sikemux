@@ -82,6 +82,8 @@ struct AccountSheet: View {
                     }
                 }
                 InsetDivider()
+                ChatDetailRow()
+                InsetDivider()
                 LockRow()
             }
             InsetSectionLabel("Privacy")
@@ -267,9 +269,7 @@ struct AccountSheet: View {
                 leave()
             } end: {
                 if leaving {
-                    ProgressView()
-                        .controlSize(.small)
-                        .tint(mutedRose)
+                    ProgressView().controlSize(.small).tint(mutedRose)
                 }
             }
         }
