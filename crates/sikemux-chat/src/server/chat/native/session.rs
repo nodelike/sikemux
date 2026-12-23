@@ -2154,7 +2154,9 @@ impl<B: Backend> Running<'_, B> {
             let _ = reply.send(Err("Stop the current turn before editing a message".into()));
             return;
         }
-        context.extend(self.chat.feed.for_agent_of(&message_id));
+        if !crate::server::chat::prompt::is_command(&text) {
+            context.extend(self.chat.feed.for_agent_of(&message_id));
+        }
         let moved = match self.backend.rewind(&message_id).await {
             Ok(moved) => moved,
             Err(error) => {

@@ -59,7 +59,8 @@ pub fn tell(core: &Core, agent_id: &str, context: &mut Vec<ChatContext>) {
     let Some(main) = (core.workspaces().agent(agent_id)).and_then(|agent| agent.side_of) else {
         return;
     };
-    let first = (core.chats().running(agent_id)).is_ok_and(|chat| chat.feed.turn_start().is_none());
+    let first =
+        (core.chats().running(agent_id)).is_ok_and(|chat| !chat.feed.has_context_prefix(SIDE_URI));
     if !first || context.iter().any(|item| item.uri.starts_with(SIDE_URI)) {
         return;
     }

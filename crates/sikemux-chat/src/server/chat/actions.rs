@@ -269,7 +269,9 @@ pub fn prompt(
         None => uuid::Uuid::now_v7().to_string(),
     };
     mentions::fill(core, agent_id, &mut context);
-    super::side::tell(core, agent_id, &mut context);
+    if !super::prompt::is_command(&text) {
+        super::side::tell(core, agent_id, &mut context);
+    }
     (core.chat_above().messages_worked)(core, agent_id);
     (core.chat_above().messages_person_wrote)(core, agent_id);
     if whose.person {

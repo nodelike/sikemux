@@ -783,6 +783,19 @@ impl Feed {
         self.inner.locked().replay.for_agent_of(message_id)
     }
 
+    pub fn has_context_prefix(&self, prefix: &str) -> bool {
+        let mut inner = self.inner.locked();
+        inner.replay.reload();
+        self.account(&inner);
+        inner.replay.has_context_prefix(prefix)
+            || inner.queued.iter().any(|queued| {
+                queued
+                    .context
+                    .iter()
+                    .any(|item| item.uri.starts_with(prefix))
+            })
+    }
+
     /// The person took the chat back to before their message `message_id`:
     /// it goes, and everything after it.
     pub fn rewound(&self, message_id: &str) {
