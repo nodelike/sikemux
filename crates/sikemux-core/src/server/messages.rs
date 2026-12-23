@@ -95,9 +95,6 @@ pub(super) const REPORT_DUE_MS: u64 = 10_000;
 pub(super) const REMOTE_UNREAD_MAX_MS: u64 = 10 * 60 * 1000;
 /// How long Sikemux remembers that an agent reported, so the chief's digest does not repeat it.
 pub(super) const REPORTED_MS: u64 = 24 * 60 * 60_000;
-/// Turns in a row an agent may start on messages nobody waits on before the rest wait for the
-/// person, its lead or its chief to write to it.
-pub(super) const MAX_AUTO_TURNS: u32 = 20;
 /// How long after waking an asleep chat failed before it is tried again.
 pub(super) const WAKE_RETRY_MS: u64 = 60_000;
 /// A terminal agent takes the Enter that sends a pasted message only once it
@@ -134,6 +131,7 @@ pub(crate) async fn hand_task(
         }),
         mark: None,
         paths: Vec::new(),
+        after_turn: false,
     };
     if mailbox.has_waiting(agent_id) {
         log(core, agent_id, [&queued], MessageOutcome::Waiting);
@@ -746,6 +744,7 @@ async fn carry(
         }),
         mark: None,
         paths: Vec::new(),
+        after_turn: false,
     };
     let sent = super::hosts::route::deliver(
         core,

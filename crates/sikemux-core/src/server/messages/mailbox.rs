@@ -25,10 +25,6 @@ use crate::server::Core;
 #[serde(rename_all = "camelCase")]
 pub(super) struct MailboxRecord {
     waiting: HashMap<String, Vec<Queued>>,
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    capped: HashMap<String, Vec<Queued>>,
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    auto_turns: HashMap<String, AutoTurns>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,6 +68,9 @@ pub(super) struct Queued {
     pub(super) mark: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) paths: Vec<String>,
+    /// Marked when the person writes so already-waiting background items run after their turn.
+    #[serde(skip)]
+    pub(super) after_turn: bool,
 }
 
 /// Whether every one of `queued` came from the person, so what they say is the person's words.
@@ -91,28 +90,6 @@ pub(super) fn awaited<'a>(queued: impl IntoIterator<Item = &'a Queued>) -> bool 
             origin.awaited || origin.from == person || origin.kind == MessageKind::Answer
         })
     })
-}
-
-/// Whether `queued` counts toward [`MAX_AUTO_TURNS`] and waits once the agent reaches it: nobody
-/// waits on it, and it is neither an urgent worker report, a calm report from one of the agent's
-/// own workers, nor anything from those in charge of it.
-pub(super) fn capped(core: &Core, agent_id: &str, queued: &Queued) -> bool {
-    let urgent_report = queued
-        .origin
-        .as_ref()
-        .is_some_and(|origin| origin.kind == MessageKind::Report && origin.calm.is_none());
-    let own_report = queued.origin.as_ref().is_some_and(|origin| {
-        origin.kind == MessageKind::Report
-            && core
-                .names()
-                .get(&origin.from)
-                .and_then(|named| named.parent)
-                .as_deref()
-                == Some(agent_id)
-    });
-    let from_above =
-        (queued.origin.as_ref()).is_some_and(|origin| in_charge(core, &origin.from, agent_id));
-    !urgent_report && !own_report && !from_above && !awaited([queued])
 }
 
 /// Whether `from` is in charge of `agent_id`: the agent's lead, or its project's chief.
@@ -162,6 +139,11 @@ pub(super) fn settle_ms<'a>(
 impl Queued {
     pub(super) fn is_calm(&self) -> bool {
         (self.origin.as_ref()).is_some_and(|origin| origin.calm.is_some())
+    }
+
+    /// Whether this message may steer an active turn or block a fresh message from handing now.
+    pub(super) fn is_urgent(&self) -> bool {
+        !self.is_calm() && !self.after_turn
     }
 }
 
@@ -229,11 +211,8 @@ pub(super) struct State {
     /// within the pair window.
     pub(super) worked: HashMap<String, u64>,
     pub(super) held: Vec<Held>,
-    /// How many turns each agent started in a row on messages nobody waits on, since the person
-    /// last wrote to it, and when it reached [`MAX_AUTO_TURNS`].
-    pub(super) auto_turns: HashMap<String, AutoTurns>,
-    /// Messages held for each agent stopped at [`MAX_AUTO_TURNS`], until the person writes to it.
-    pub(super) capped: HashMap<String, Vec<Queued>>,
+    /// Brief grace deadline after the person writes so their prompt starts ahead of deferred items.
+    pub(super) prompt_until: HashMap<String, u64>,
     /// When each agent last reported, and to whom.
     pub(super) reported: HashMap<String, (String, u64)>,
     /// The agents whose chats show messages waiting for them.
@@ -254,20 +233,6 @@ pub(super) struct State {
     pub(super) remote_unread: HashMap<String, RemoteReport>,
     /// Active inbound cross-project consult hop depth per agent, cleared on person intervention.
     pub(super) consult_hops: HashMap<String, ConsultHop>,
-}
-
-#[derive(Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct AutoTurns {
-    pub(super) taken: u32,
-    pub(super) stopped_at: Option<u64>,
-}
-
-/// An agent whose messages wait for the person, as it took [`MAX_AUTO_TURNS`] turns on its own.
-pub(crate) struct Stopped {
-    pub agent_id: String,
-    pub turns: u32,
-    pub since: u64,
 }
 
 impl State {
@@ -310,7 +275,7 @@ impl State {
             })
     }
 
-    /// What is kept: a paste not yet taken waits ahead of the rest; capped messages stay capped.
+    /// What is kept: a paste not yet taken waits ahead of the rest.
     pub(super) fn record(&self) -> MailboxRecord {
         let mut waiting = self.waiting.clone();
         for (agent_id, pasted) in &self.pasted {
@@ -319,17 +284,7 @@ impl State {
             texts.append(queued);
             *queued = texts;
         }
-        let auto_turns = self
-            .auto_turns
-            .iter()
-            .filter(|(_, turns)| turns.taken > 0 || turns.stopped_at.is_some())
-            .map(|(agent_id, turns)| (agent_id.clone(), turns.clone()))
-            .collect();
-        MailboxRecord {
-            waiting,
-            capped: self.capped.clone(),
-            auto_turns,
-        }
+        MailboxRecord { waiting }
     }
 }
 
@@ -358,19 +313,9 @@ impl Mailbox {
         let kept = Kept::new(data_dir, FILE);
         let mut record: MailboxRecord = kept.load();
         record.waiting.retain(|agent_id, _| known(agent_id));
-        record.capped.retain(|agent_id, _| known(agent_id));
-        record.auto_turns.retain(|agent_id, _| known(agent_id));
-        for capped in record.capped.values_mut() {
-            if capped.len() > MAX_WAITING {
-                let drop_n = capped.len() - MAX_WAITING;
-                capped.drain(..drop_n);
-            }
-        }
         Self {
             state: Mutex::new(State {
                 waiting: record.waiting,
-                capped: record.capped,
-                auto_turns: record.auto_turns,
                 ..State::default()
             }),
             kept,
@@ -385,7 +330,6 @@ impl Mailbox {
         let mut state = self.state.locked();
         let changed = change(&mut state);
         state.waiting.retain(|_, waiting| !waiting.is_empty());
-        state.capped.retain(|_, capped| !capped.is_empty());
         self.kept.save_soon(&state.record());
         drop(state);
         self.wake.now();
@@ -529,14 +473,6 @@ impl Mailbox {
         loops
     }
 
-    /// Whether the agent took [`MAX_AUTO_TURNS`] turns on its own, so only what someone waits on
-    /// reaches it until the person writes to it.
-    pub(super) fn stopped(&self, agent_id: &str) -> bool {
-        let state = self.state.locked();
-        let turns = state.auto_turns.get(agent_id);
-        turns.is_some_and(|turns| turns.stopped_at.is_some())
-    }
-
     /// How long the agent rests after a turn before what waits for it goes.
     pub(super) fn rest_for(&self, core: &Core, agent_id: &str) -> u64 {
         let waiting = self.state.locked().waiting.get(agent_id).cloned();
@@ -545,31 +481,14 @@ impl Mailbox {
             .map_or(SETTLE_MS, |waiting| settle_ms(core, agent_id, waiting))
     }
 
-    /// Holds `queued` for the agent stopped at [`MAX_AUTO_TURNS`], until the person writes to it.
-    pub(super) fn cap(&self, agent_id: &str, queued: Queued) -> usize {
-        self.change(|state| {
-            let capped = state.capped.entry(agent_id.to_owned()).or_default();
-            while capped.len() >= MAX_WAITING {
-                capped.remove(0);
-            }
-            capped.push(queued);
-            capped.len()
-        })
-    }
-
-    /// The agents stopped after [`MAX_AUTO_TURNS`] turns of their own that have messages held.
-    pub(crate) fn stopped_agents(&self) -> Vec<Stopped> {
-        let state = self.state.locked();
-        (state.auto_turns.iter())
-            .filter(|(agent_id, _)| state.capped.contains_key(*agent_id))
-            .filter_map(|(agent_id, turns)| {
-                Some(Stopped {
-                    agent_id: agent_id.clone(),
-                    turns: turns.taken,
-                    since: turns.stopped_at?,
-                })
-            })
-            .collect()
+    pub(super) fn prompt_until(&self, agent_id: &str) -> Option<u64> {
+        let now = epoch_ms();
+        self.state
+            .locked()
+            .prompt_until
+            .get(agent_id)
+            .copied()
+            .filter(|until| *until > now)
     }
 
     pub(crate) fn has_waiting(&self, agent_id: &str) -> bool {
@@ -718,6 +637,7 @@ impl Mailbox {
                 }),
                 mark: None,
                 paths: Vec::new(),
+                after_turn: false,
             },
         );
     }
@@ -735,10 +655,10 @@ impl Mailbox {
         })
     }
 
-    /// Whether something besides calm reports waits for the agent.
+    /// Whether something besides calm reports or post-turn deferred items waits for the agent.
     pub(super) fn has_urgent_waiting(&self, agent_id: &str) -> bool {
         let state = self.state.locked();
-        (state.waiting.get(agent_id)).is_some_and(|waiting| !waiting.iter().all(Queued::is_calm))
+        (state.waiting.get(agent_id)).is_some_and(|waiting| waiting.iter().any(Queued::is_urgent))
     }
 
     /// Whether a non-calm worker report (such as a failure, crash, or auth error) waits for the
@@ -832,8 +752,9 @@ impl Mailbox {
         })
     }
 
-    /// Takes what waits for the agent besides calm reports, which ride on its next turn, to
-    /// hand to its turn at work. It counts as unread until that turn is over.
+    /// Takes what waits for the agent besides calm reports and post-turn deferred items, which
+    /// wait for the next turn, to hand to its turn at work. It counts as unread until that turn
+    /// is over.
     pub(super) fn take_for_turn(&self, agent_id: &str) -> Vec<Queued> {
         if !self.has_urgent_waiting(agent_id) {
             return Vec::new();
@@ -842,10 +763,10 @@ impl Mailbox {
             let Some(waiting) = state.waiting.get_mut(agent_id) else {
                 return Vec::new();
             };
-            let (calm, urgent): (Vec<Queued>, Vec<Queued>) = std::mem::take(waiting)
+            let (urgent, deferred): (Vec<Queued>, Vec<Queued>) = std::mem::take(waiting)
                 .into_iter()
-                .partition(Queued::is_calm);
-            *waiting = calm;
+                .partition(Queued::is_urgent);
+            *waiting = deferred;
             let offered = state.offered.entry(agent_id.to_owned()).or_default();
             offered.push(urgent.clone());
             urgent
@@ -924,6 +845,7 @@ impl Mailbox {
                     origin: None,
                     mark: None,
                     paths: Vec::new(),
+                    after_turn: false,
                 }]
             });
             put_back(state, agent_id, unread);
@@ -939,6 +861,7 @@ impl Mailbox {
                 origin: None,
                 mark: Some(TASK.to_owned()),
                 paths: Vec::new(),
+                after_turn: false,
             }],
         );
     }
