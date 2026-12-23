@@ -284,7 +284,7 @@ pub enum CliCloseReason {
     AppExit,
 }
 
-pub const PLUGIN_METHODS: &[&str] = &["plugins.tools", "plugins.call"];
+pub const PLUGIN_METHODS: &[&str] = &["plugins.tools", "plugins.call", "plugins.search"];
 /// The tools server waits on this to hear that plugins may offer its agent
 /// different tools, such as after the person signs in to one.
 pub const PLUGINS_CHANGED_METHOD: &str = "plugins.changed";
