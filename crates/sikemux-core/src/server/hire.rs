@@ -1,6 +1,6 @@
-//! Hiring a chat for a standing role, such as @Marketer for reach and growth: it takes the role's
-//! name and a line saying what the role covers, is pinned, and keeps a small session that goes on
-//! across weeks, under the project's @Chief, who sends it the work in its area.
+//! Hiring a chat for standing work ownership across any org domain (e.g. `@Marketer` for reach,
+//! `@Ops` for vendor billing, `@Legal` for contract reviews): it takes a one-word name and a line
+//! describing its standing focus, is pinned, and keeps continuity across weeks under `@Chief`.
 
 use crate::server::changed::{ChangedCore, What};
 use crate::server::chat_state::ChatParts;

@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 use serde_json::{json, Value};
-use sikemux_base::cli::protocol::{RESOURCES_OFFER, SETUP_OFFER};
+use sikemux_base::cli::protocol::{GIT_OFFER, RESOURCES_OFFER, SETUP_OFFER};
 
 pub static TOOLS: &str = include_str!("../../../../tools/tools.json");
 pub static GUIDE: &str = include_str!("../../../../tools/SIKEMUX_GUIDE.md");
@@ -118,16 +118,16 @@ pub fn built_in_tool_names() -> &'static [String] {
 
 pub fn instructions_for(guide: &str, simulator: bool) -> String {
     let mut instructions = format!(
-        "Sikemux runs the project and desk browser. Call `{guide}` for parameters/topics; habits live in editable `sikemux-workflows`.\n\
-         - Processes & waits: use `process` (`start`) for servers, builds, watchers (project-only: never cd or outside paths). For waits >1 min, call `trigger` (`add`) and end turn; never sleep/poll.\n\
-         - Browser, auth & visuals: use `browser` (`navigate`/`drive`) on your desk (WebKit, signed in), never headless Chromium or curl. Check desk profiles and `vault` (`list`/`fill`, passwords/TOTP) first; open CLI auth URLs via `browser` (`navigate`; `desktop_drive` only for external-only sessions). Use `page` (`show` `.md`, `preview` -> `show` `.html`) artifacts + brief summary for plans, specs, proposals, audits, reports, walkthroughs, mockups; link as `[title](sikemux://artifact/<id>)` (never bare id); keep standalone images (`![caption](/abs/path.png)`, never raw paths or `page` `show`) and `mermaid`/`dbml`/`<details>` inline.\n\
-         - Connectors & skills: plugin tools use the person's sign-in (call `sign_in`, never prose, never substitute another MCP/CLI/API). Manage skills only via `skills`.\n\
-         - Agents & Git boundary: reach Sikemux agents via `agent` (`@` prefix), never CLI SendMessage. Commit only via `git_commit`, never raw `git commit` or hand staging. On refusal, follow its error or report to the person; never bypass with raw git/cd.\n\
-         - Human & secret gates (never prose): missing secrets/details -> `vault` (`request`, after `list`; never Settings -> Vault or pasted secrets); CAPTCHA (never bypass), passkey/Touch ID, non-Vault 2FA, payment, unexpected OAuth scope, or human choice -> `ask` (<=80 words, detail in page; lead, else person; end turn). Pass `tabId` on `ask` for live browser takeover after pre-filling known fields/checkboxes (reload stale CAPTCHA forms first); for disruptive local actions, offer a choice to run it yourself."
+        "Sikemux runs the workspace and desk browser. Use `{guide}` for topics/schemas and `{GATEWAY_CALL}` for unlisted tools; habits live in `sikemux-workflows`.\n\
+         - Processes & waits: `process` (`start`) for servers/builds/watchers (workspace-only); `trigger` (`add`) + end turn for waits >1 min (never sleep/poll).\n\
+         - Browser, auth & visuals: `browser` (`navigate`/`drive`, WebKit signed in; never headless Chromium/curl). Check desk profiles + `vault` (`list`/`fill`, passwords/TOTP) first; open CLI auth URLs via `browser` (`navigate`; `desktop_drive` only for external-only sessions). Use `page` (`show` `.md`, `preview`->`show` `.html`) artifacts + brief summary for plans/specs/reports/mockups (`[title](sikemux://artifact/<id>)`); keep standalone images (`![caption](/abs/path.png)`, never raw paths or `page` `show`) and `mermaid`/`dbml`/`<details>` inline.\n\
+         - Connectors & skills: plugin tools use the person's sign-in (`sign_in`, never prose/substitute). Manage skills via `skills`.\n\
+         - Agents & Git: reach agents via `agent` (`@` prefix, never CLI SendMessage). Commit only via `git_commit` (never raw `git commit`/hand staging; on refusal, follow its error or report).\n\
+         - Human & secret gates (never prose): missing secrets -> `vault` (`request` after `list`); CAPTCHA (never bypass), passkey/Touch ID, non-Vault 2FA, payment, unexpected OAuth scope, or choice -> `ask` (<=80 words, detail in page; lead else person; end turn). Pass `tabId` on `ask` for live takeover after pre-filling known fields/checkboxes (reload stale CAPTCHA forms first); for disruptive local actions, offer a choice to run it yourself."
     );
     if simulator {
         instructions.push_str(
-            "\n- Mobile simulator: `sim` (`attach`) attaches iOS/Android live on your desk (never Simulator.app, `simctl`, or `adb install`). Read with `sim` (`state`), act with `sim` (`tap`/`type`/`swipe`), and install with `sim` (`install`/`launch`; never `expo run`, `react-native run-*`, or `flutter run`).",
+            "\n- Mobile simulator: `sim` (`attach`) attaches iOS/Android live on your desk (never Simulator.app/`simctl`/`adb install`); read `state`, act `tap`/`type`/`swipe`, install `install`/`launch` (never `expo`/`react-native`/`flutter run`).",
         );
     }
     instructions
@@ -185,13 +185,24 @@ pub fn is_tool_offered(
     offered: Option<&str>,
     simulator: bool,
     resources: bool,
+    setup: bool,
+) -> bool {
+    is_tool_offered_for(offered, simulator, resources, setup, true)
+}
+
+pub fn is_tool_offered_for(
+    offered: Option<&str>,
+    simulator: bool,
+    resources: bool,
     _setup: bool,
+    git: bool,
 ) -> bool {
     match offered {
         None => true,
         Some("simulator") => simulator,
         Some(flag) if flag == RESOURCES_OFFER => resources,
         Some(flag) if flag == SETUP_OFFER => true,
+        Some(flag) if flag == GIT_OFFER => git,
         Some(_) => false,
     }
 }
@@ -293,6 +304,17 @@ pub fn gateway_tool_list(
     setup: bool,
     plugins: &[Value],
 ) -> String {
+    gateway_tool_list_for(manifest, simulator, resources, setup, true, plugins)
+}
+
+pub fn gateway_tool_list_for(
+    manifest: &Value,
+    simulator: bool,
+    resources: bool,
+    setup: bool,
+    git: bool,
+    plugins: &[Value],
+) -> String {
     let guide = manifest
         .get("guide")
         .and_then(|guide| guide.get("name"))
@@ -316,11 +338,12 @@ pub fn gateway_tool_list(
         .into_iter()
         .flatten()
         .filter(|tool| {
-            is_tool_offered(
+            is_tool_offered_for(
                 tool.get("offered").and_then(Value::as_str),
                 simulator,
                 resources,
                 true,
+                git,
             )
         })
         .collect();
@@ -337,11 +360,12 @@ pub fn gateway_tool_list(
     let offered_built_in: Vec<&Value> = kept_built_in
         .into_iter()
         .filter(|tool| {
-            is_tool_offered(
+            is_tool_offered_for(
                 tool.get("offered").and_then(Value::as_str),
                 simulator,
                 resources,
                 setup,
+                git,
             )
         })
         .collect();
@@ -542,7 +566,7 @@ mod tests {
         }
         assert!(!text.contains('—'), "no em dashes in instructions: {text}");
         assert!(
-            text.split_whitespace().count() <= 265,
+            text.split_whitespace().count() <= 240,
             "static instructions grew past lean budget: {} words",
             text.split_whitespace().count()
         );

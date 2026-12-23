@@ -9,7 +9,7 @@ const MAX_LINE_BYTES = 160;
 const MAX_TOTAL_BYTES = 3600;
 
 function isOffered(offered) {
-  return offered == null || offered === "setup";
+  return offered == null || offered === "setup" || offered === "git";
 }
 
 function familyAction(family, toolName) {

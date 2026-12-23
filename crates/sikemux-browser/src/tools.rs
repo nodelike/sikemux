@@ -1175,12 +1175,54 @@ async fn run(
             .await
         }
         "browser.dialog" => {
+            let has_dialog_input = params.get("text").is_some()
+                || params.get("vaultRef").is_some()
+                || params.get("username").is_some()
+                || params.get("password").is_some();
             let accept = params
                 .get("accept")
                 .and_then(Value::as_bool)
+                .or_else(|| has_dialog_input.then_some(true))
                 .ok_or("accept is required")?;
-            let (tab_id, view) = resolve_tab(manager, agent_id, req_tab)?;
-            let Some(dialog) = manager.dialog(&tab_id) else {
+            let (mut tab_id, mut view) = resolve_tab(manager, agent_id, req_tab)?;
+            // Brief settle wait so a JS alert/confirm/prompt fired by the previous click/nav can arrive.
+            let dialog_wait_until = Instant::now() + Duration::from_millis(1500);
+            let dialog = loop {
+                if let Some(d) = manager.dialog(&tab_id) {
+                    break Some(d);
+                }
+                if req_tab.is_none() {
+                    if let Some(other_id) = tab_ids(manager, agent_id)
+                        .into_iter()
+                        .find(|id| id != &tab_id && manager.dialog(id).is_some())
+                    {
+                        if let Ok((found_id, found_view)) =
+                            resolve_tab(manager, agent_id, Some(&other_id))
+                        {
+                            if let Some(d) = manager.dialog(&found_id) {
+                                tab_id = found_id;
+                                view = found_view;
+                                break Some(d);
+                            }
+                        }
+                    }
+                }
+                if Instant::now() >= dialog_wait_until {
+                    break None;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            };
+            let Some(dialog) = dialog else {
+                if req_tab.is_some() {
+                    if let Some(other_id) = tab_ids(manager, agent_id)
+                        .into_iter()
+                        .find(|id| id != &tab_id && manager.dialog(id).is_some())
+                    {
+                        return Err(format!(
+                            "no dialog is open in tab {tab_id}; an open dialog is waiting in tab {other_id} (pass tabId: \"{other_id}\")"
+                        ));
+                    }
+                }
                 if params.get("vaultRef").is_some()
                     || params.get("username").is_some()
                     || params.get("password").is_some()

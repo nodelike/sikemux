@@ -107,8 +107,31 @@ fn every_served_tool_comes_from_the_manifest() {
     let manifest = Manifest::load();
     let served = manifest.declarations(&[], false);
     let names: Vec<&str> = served.iter().map(|tool| field(tool, "name")).collect();
-    for expected in ["browser", "workspace_inspect", "space", "guide"] {
+    for expected in [
+        "browser",
+        "page",
+        "events_wait",
+        "agent",
+        "ask",
+        "task",
+        "decide",
+        "trigger",
+        "git_commit",
+        GATEWAY_CALL,
+        "guide",
+    ] {
         assert!(names.contains(&expected), "{expected} is not served");
+    }
+    let all_names: Vec<String> = manifest
+        .all_declarations(&[], false)
+        .iter()
+        .map(|tool| field(tool, "name").to_owned())
+        .collect();
+    for gateway_only in ["workspace_inspect", "space"] {
+        assert!(
+            all_names.iter().any(|name| name == gateway_only),
+            "{gateway_only} is missing from full manifest declarations"
+        );
     }
     let mut unique = names.clone();
     unique.sort_unstable();
@@ -163,17 +186,29 @@ fn server_instructions_fit_before_agents_cut_them_off() {
 /// `_meta` tells the agent's program how to list a tool and never reaches the model.
 #[test]
 fn the_tool_list_every_agent_gets_stays_within_its_byte_budget() {
-    let offered = Manifest::load().offering(false);
-    let mut declarations = offered.declarations(&[], false);
-    for declaration in &mut declarations {
-        if let Some(fields) = declaration.as_object_mut() {
-            fields.remove("_meta");
+    let measure = |manifest: Manifest| -> usize {
+        let mut declarations = manifest.declarations(&[], false);
+        for declaration in &mut declarations {
+            if let Some(fields) = declaration.as_object_mut() {
+                fields.remove("_meta");
+            }
         }
-    }
-    let bytes = Value::Array(declarations).to_string().len() + offered.instructions().len();
+        Value::Array(declarations).to_string().len() + manifest.instructions().len()
+    };
+    let with_git = measure(Manifest::load().offering(false).with_git(true));
+    let without_git = measure(Manifest::load().offering(false).with_git(false));
+    let with_sim = measure(Manifest::load().offering(true).with_git(true));
     assert!(
-        bytes <= 34_500,
-        "every agent is sent {bytes} bytes of tools and instructions on each request; cut before adding"
+        with_git <= 17_500,
+        "every agent is sent {with_git} bytes of tools and instructions on each request; cut before adding"
+    );
+    assert!(
+        without_git <= 16_800 && without_git < with_git,
+        "non-git workspace should drop git tool schema ({without_git} vs {with_git})"
+    );
+    assert!(
+        with_sim <= 19_500,
+        "simulator-enabled workspace sent {with_sim} bytes of tools and instructions; cut before adding"
     );
 }
 
@@ -220,7 +255,7 @@ fn the_simulator_tools_are_listed_only_where_they_work_and_stay_within_budget() 
     }
     let bytes = Value::Array(simulator).to_string().len();
     assert!(
-        bytes <= 5600,
+        bytes <= 2200,
         "the simulator tools send {bytes} bytes of schema on every request"
     );
 }
@@ -461,7 +496,7 @@ fn a_guide_topic_is_served_alone_and_an_unknown_one_lists_the_rest() {
 #[test]
 fn length_limits_are_checked_and_only_hard_rejected_prose_caps_are_sent() {
     let manifest = Manifest::load();
-    let declarations = manifest.declarations(&[], false);
+    let declarations = manifest.all_declarations(&[], false);
     let served = serde_json::to_string(&declarations).expect("declarations");
     assert!(!served.contains("minLength"));
 
@@ -1268,14 +1303,11 @@ fn every_manifest_tool_is_reached_through_gateway_call_and_folds_under_its_own_n
 
     assert_eq!(list(&offer, &unreachable_app).len(), 2);
 
-    let initial_decls = Manifest::load().declarations(&[], false);
-    let initial_names: Vec<&str> = initial_decls
-        .iter()
-        .map(|tool| field(tool, "name"))
-        .collect();
+    let all_decls = Manifest::load().all_declarations(&[], false);
+    let all_names: Vec<&str> = all_decls.iter().map(|tool| field(tool, "name")).collect();
     assert!(
-        initial_names.contains(&"setup_check"),
-        "setup_check must be in the initial tools/list to avoid mid-session cache busting"
+        all_names.contains(&"setup_check"),
+        "setup_check must remain reachable through the gateway without mutating tools/list"
     );
 
     let unlocked = call(
@@ -1307,7 +1339,7 @@ fn every_manifest_tool_is_reached_through_gateway_call_and_folds_under_its_own_n
     }
 
     let manifest = Manifest::load().with_resources(true).offering(true);
-    let declarations = manifest.declarations(&[], true);
+    let declarations = manifest.all_declarations(&[], true);
     let servers = vec!["sikemux-tools".to_owned()];
     let mut checked = 0usize;
 
@@ -2183,7 +2215,7 @@ fn gateway_declarations_mark_antigravity_always_load_and_parse_json_string_argum
 
 #[test]
 fn gateway_list_does_not_block_on_core_ipc_and_resolves_simulator_lazily() {
-    let offer = Offer::new(None, false, true, true);
+    let offer = Offer::new(None, false, true, true, true);
     let fail_on_ipc = |method: &str, _params: &Value| -> Result<Value, String> {
         panic!("gateway tools/list must not block on core IPC ({method})");
     };
@@ -2438,34 +2470,147 @@ fn antigravity_top8_native_families_marked_always_load_and_plugins_stay_lazy() {
         .collect();
     assert_eq!(claude_eager, vec!["git_commit".to_owned()]);
 
-    // Plugins and long-tail core tools stay lazy (no antigravity/alwaysLoad).
-    for lazy in [
-        "bitbucket",
-        "memory",
-        "space",
-        "process",
-        "vault",
-        "who_wrote",
-    ] {
-        let decl = decls
-            .iter()
-            .find(|decl| decl.get("name").and_then(Value::as_str) == Some(lazy))
-            .unwrap_or_else(|| panic!("expected lazy tool {lazy} in declarations"));
-        assert_eq!(
-            decl.pointer("/_meta/antigravity~1alwaysLoad"),
-            None,
-            "{lazy} must remain lazy on Antigravity: {decl}"
+    // Plugins stay lazy (no antigravity/alwaysLoad); long-tail core tools stay on-demand via call.
+    let bb_decl = decls
+        .iter()
+        .find(|decl| decl.get("name").and_then(Value::as_str) == Some("bitbucket"))
+        .expect("expected lazy plugin tool bitbucket in declarations");
+    assert_eq!(
+        bb_decl.pointer("/_meta/antigravity~1alwaysLoad"),
+        None,
+        "bitbucket must remain lazy on Antigravity: {bb_decl}"
+    );
+    for gateway_only in ["memory", "space", "process", "vault", "who_wrote"] {
+        assert!(
+            decls
+                .iter()
+                .all(|decl| decl.get("name").and_then(Value::as_str) != Some(gateway_only)),
+            "{gateway_only} should be served on-demand via call instead of upfront tools/list"
         );
     }
 
-    // Eager Top-8 + guide byte budget stays lean (currently ~19.0 KB; plugins stay lazy).
+    // Eager Hybrid Gateway byte budget stays lean (plugins stay lazy).
     let eager_bytes: usize = decls
         .iter()
         .filter(|decl| decl.pointer("/_meta/antigravity~1alwaysLoad") == Some(&json!(true)))
         .map(|decl| serde_json::to_string(decl).expect("json").len())
         .sum();
     assert!(
-        eager_bytes <= 20_000,
-        "Antigravity Top-8 eager schemas grew past budget: {eager_bytes} bytes"
+        eager_bytes <= 16_500,
+        "Antigravity eager schemas grew past budget: {eager_bytes} bytes"
     );
+}
+
+#[test]
+fn git_tools_are_gated_by_repository_presence() {
+    let with_git = Manifest::load().offering(false).with_git(true);
+    let without_git = Manifest::load().offering(false).with_git(false);
+
+    let names = |decls: Vec<Value>| -> Vec<String> {
+        decls
+            .into_iter()
+            .filter_map(|d| d.get("name").and_then(Value::as_str).map(str::to_owned))
+            .collect()
+    };
+
+    assert!(names(with_git.declarations(&[], false)).contains(&"git_commit".to_owned()));
+    assert!(!names(without_git.declarations(&[], false)).contains(&"git_commit".to_owned()));
+    for git_tool in ["git_commit", "who_wrote", "why"] {
+        assert!(
+            names(with_git.all_declarations(&[], false)).contains(&git_tool.to_owned()),
+            "{git_tool} should be available when git=true"
+        );
+        assert!(
+            !names(without_git.all_declarations(&[], false)).contains(&git_tool.to_owned()),
+            "{git_tool} must be omitted when git=false"
+        );
+    }
+}
+
+#[test]
+fn hybrid_gateway_dispatches_on_demand_tools_and_aliases() {
+    let manifest = Manifest::load().offering(false);
+    let offer = Offer::with(Manifest::load().offering(false), Some(Vec::new()));
+    let dispatched: Mutex<Vec<(String, Value)>> = Mutex::new(Vec::new());
+    let record = |method: &str, params: &Value| -> Result<Value, String> {
+        dispatched
+            .locked()
+            .push((method.to_owned(), params.clone()));
+        Ok(json!({ "ok": true }))
+    };
+
+    // On-demand gateway-only tool works through call in default Hybrid Gateway mode.
+    let res = call(
+        &offer,
+        &unreachable_app,
+        &record,
+        GATEWAY_CALL,
+        &json!({ "name": "memory_list", "arguments": { "query": "billing" } }),
+    );
+    assert_eq!(res["isError"], json!(false), "{res}");
+    assert_eq!(dispatched.locked().last().unwrap().0, "memory.list");
+
+    // Guide lookup for a gateway-only tool works in default Hybrid Gateway mode without IPC.
+    let help = call(
+        &offer,
+        &unreachable_app,
+        &unreachable_app,
+        "guide",
+        &json!({ "tool": "vault_fill" }),
+    );
+    assert_eq!(help["isError"], json!(false), "{help}");
+    let help_text = field(&help["content"][0], "text");
+    assert!(
+        help_text.contains("vault") && help_text.contains("fill"),
+        "expected vault fill schema, got: {help_text}"
+    );
+
+    // Merged agent topic aliases still resolve cleanly.
+    for alias in ["agents", "agents-spawn", "agents-team"] {
+        let topic = manifest.guide_text(Some(alias)).expect(alias);
+        assert!(topic.starts_with("## agents: "), "{alias}: {topic}");
+    }
+
+    // agent_spawn capability/focus aliases map onto role.
+    let spawn = call(
+        &offer,
+        &unreachable_app,
+        &record,
+        "agent",
+        &json!({
+            "action": "spawn",
+            "title": "Audit Q3",
+            "capability": "finance",
+            "prompt": "Audit Q3 invoices"
+        }),
+    );
+    assert_eq!(spawn["isError"], json!(false), "{spawn}");
+    assert_eq!(
+        dispatched.locked().last().unwrap().1["role"],
+        json!("finance")
+    );
+
+    // browser dialog accepts dismiss:true and defaults accept:true when text is given.
+    let dismissed = call(
+        &offer,
+        &unreachable_app,
+        &record,
+        "browser",
+        &json!({ "action": "dialog", "dismiss": true }),
+    );
+    assert_eq!(dismissed["isError"], json!(false), "{dismissed}");
+    assert_eq!(
+        dispatched.locked().last().unwrap().1["accept"],
+        json!(false)
+    );
+
+    let prompted = call(
+        &offer,
+        &unreachable_app,
+        &record,
+        "browser",
+        &json!({ "action": "dialog", "text": "confirmed" }),
+    );
+    assert_eq!(prompted["isError"], json!(false), "{prompted}");
+    assert_eq!(dispatched.locked().last().unwrap().1["accept"], json!(true));
 }
