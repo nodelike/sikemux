@@ -903,6 +903,7 @@ fn sample_chat_store() -> ChatStore {
                 calls: 2,
                 took: Some(39_000),
                 thought: false,
+                stretch: None,
             }),
             team: None,
             chips: Vec::new(),

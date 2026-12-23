@@ -202,10 +202,15 @@ pub(super) fn row(
         .as_ref()
         .filter(|_| team.is_none() && detail == ChatDetail::Quiet);
     let folded = fold.is_some_and(|fold| !looks.reading.opened.contains(&fold.id));
+    if user && folded {
+        return div().into_any_element();
+    }
     let opens = fold.filter(|fold| {
-        before.is_none_or(|before| {
-            (before.message.fold.as_ref()).is_none_or(|before| before.id != fold.id)
-        })
+        !user
+            && (message.id == fold.id
+                || before.is_none_or(|before| {
+                    (before.message.fold.as_ref()).is_none_or(|before| before.id != fold.id)
+                }))
     });
     let live_tuck = detail == ChatDetail::Quiet
         && !user
