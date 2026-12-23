@@ -19,10 +19,14 @@ const STATE = {
 };
 const EXPECTED_TOOLS = [
   "browser",
-  "process",
+  "page",
+  "events_wait",
   "agent",
-  "space",
-  "workspace_inspect",
+  "ask",
+  "task",
+  "decide",
+  "trigger",
+  "call",
   "guide",
 ];
 const EXPECTED_BROWSER_ACTIONS = ["navigate", "state", "click", "screenshot"];
@@ -130,6 +134,18 @@ async function exercise(core, environment, received) {
     )
       throw new Error("the core does not carry its guide");
 
+    const processSchema = await mcp.request("tools/call", {
+      name: "guide",
+      arguments: { tool: "process" },
+    });
+    if (
+      processSchema.isError ||
+      !processSchema.content[0].text.includes("process")
+    )
+      throw new Error(
+        `guide did not return process schema: ${JSON.stringify(processSchema.content)}`,
+      );
+
     const navigated = await mcp.request("tools/call", {
       name: "browser",
       arguments: { action: "navigate", url: "https://example.com" },
@@ -143,16 +159,44 @@ async function exercise(core, environment, received) {
         `the core relayed the wrong answer: ${JSON.stringify(navigated.content)}`,
       );
 
-    const call = received.find(
+    const browserCall = received.find(
       (entry) => entry?.request?.method === "browser.navigate",
     );
     if (
-      call?.request?.method !== "browser.navigate" ||
-      call?.request?.agentId !== "agent-smoke" ||
-      call?.token !== TOKEN
+      browserCall?.request?.method !== "browser.navigate" ||
+      browserCall?.request?.agentId !== "agent-smoke" ||
+      browserCall?.token !== TOKEN
     )
       throw new Error(
         `the app did not receive the browser call: ${JSON.stringify(received)}`,
+      );
+
+    const processRead = await mcp.request("tools/call", {
+      name: "call",
+      arguments: {
+        name: "process",
+        arguments: { action: "read", processId: "smoke" },
+      },
+    });
+    if (
+      processRead.isError ||
+      JSON.stringify(JSON.parse(processRead.content[0].text)) !==
+        JSON.stringify(STATE)
+    )
+      throw new Error(
+        `the core relayed the wrong gateway answer: ${JSON.stringify(processRead.content)}`,
+      );
+
+    const processCall = received.find(
+      (entry) => entry?.request?.method === "process.read",
+    );
+    if (
+      processCall?.request?.method !== "process.read" ||
+      processCall?.request?.agentId !== "agent-smoke" ||
+      processCall?.token !== TOKEN
+    )
+      throw new Error(
+        `the app did not receive the gateway process call: ${JSON.stringify(received)}`,
       );
   } finally {
     mcp.child.stdin.end();

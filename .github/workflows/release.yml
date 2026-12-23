@@ -342,8 +342,9 @@ jobs:
     name: Build the helpers
     needs: plan
     if: &planned ${{ !cancelled() && needs.plan.result == 'success' }}
-    # sikemux-sim compiles idb against Xcode 26's Simulator private frameworks.
-    runs-on: macos-26
+    # sikemux-sim needs Xcode 26's Simulator private frameworks and sikemux-voice's FluidAudio
+    # needs the macOS 26 CoreML SDK; macos-15 carries Xcode 26 beside its default Xcode 16.4.
+    runs-on: macos-15
     timeout-minutes: 60
     permissions:
       contents: read
@@ -382,6 +383,15 @@ jobs:
       - name: Install XcodeGen
         # The simulator helper builds FBControlCore with it.
         run: scripts/install-xcodegen.sh
+
+      # sikemux-sim compiles idb against Xcode 26's Simulator private frameworks, and
+      # FluidAudio uses MLMultiArrayDataType.int8 from the macOS 26 CoreML SDK.
+      - name: Select Xcode 26
+        run: |
+          xcode="$(printf '%s\n' /Applications/Xcode_26*.app | grep -vi beta | sort -V | tail -n 1)"
+          [[ -d "$xcode" ]] || { echo "::error::The runner has no Xcode 26"; exit 1; }
+          sudo xcode-select -s "$xcode"
+          xcodebuild -version | sed -n 1p >>"$GITHUB_STEP_SUMMARY"
 
       - name: Build the voice and simulator helpers
         env:
