@@ -28,6 +28,7 @@ pub(super) fn new_card(core: &Core, id: u64, adding: Adding, maker: Option<Strin
         fired_on: adding.fired_on,
         about: adding.about,
         ci: adding.ci.map(|broke| broke.failures).unwrap_or_default(),
+        thought_dump: adding.thought_dump,
         arrivals: Vec::new(),
         recordings: Vec::new(),
         goal: goal::Goal::default(),

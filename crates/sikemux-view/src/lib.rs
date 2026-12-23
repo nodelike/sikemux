@@ -17,6 +17,7 @@ pub mod git;
 pub mod goals;
 pub mod host_stats;
 pub mod inbox;
+pub mod intake;
 pub mod layout;
 pub mod memory;
 pub mod model_providers;

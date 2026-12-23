@@ -59,7 +59,7 @@ fn launch_own(
 }
 
 mod archive;
-mod arrival;
+pub mod arrival;
 pub mod ask_links;
 pub mod asked;
 pub mod audit;
@@ -84,6 +84,7 @@ mod views;
 pub mod work;
 pub mod working_state;
 
+pub use arrival::ThoughtDumpKey;
 pub use ask_links::{
     card_exists, link_ask, on_ask_answered, on_ask_snooze_changed, on_ask_withdrawn,
     working_card_id,
@@ -169,6 +170,9 @@ pub struct Card {
     /// for or took since.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     ci: Vec<failing::Failure>,
+    /// Thought-dump arrival identity for idempotent replay deduplication.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    thought_dump: Option<arrival::ThoughtDumpKey>,
     /// Its ticket, trigger or CI failure arriving again while it was open,
     /// oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

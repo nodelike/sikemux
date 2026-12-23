@@ -175,6 +175,7 @@ impl Board {
             fired_on: None,
             about: None,
             ci: Vec::new(),
+            thought_dump: None,
             arrivals: Vec::new(),
             recordings: Vec::new(),
             goal: super::goal::Goal::default(),
