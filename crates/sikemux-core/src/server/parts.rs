@@ -21,7 +21,7 @@ use super::{
     agent_vault, auto_classifier, batons, bug_reports, chief, device_view, finished, git,
     goal_summary, goals, harness, hooks, host_stats, hosts, inbox, layout, lifecycle, line, mail,
     memory, mods, now, outside, pictures, pins, project_cards, remote_image, session_watch,
-    settling, space, spare, stalls, swarm_safety, tasks, tools, triggers, updates, Core,
+    settling, space, spare, stalls, swarm_safety, tasks, tools, triggers, updates, voice, Core,
 };
 
 pub(crate) struct Fields {
@@ -75,6 +75,7 @@ pub(crate) struct Fields {
     pub(super) project_cards: project_cards::ProjectCards,
     pub(super) swarm_safety: swarm_safety::SwarmSafety,
     pub(super) auto_classifier: auto_classifier::AutoClassifier,
+    pub(super) voice: voice::Voice,
 }
 
 pub(crate) trait Parts {
@@ -122,6 +123,7 @@ pub(crate) trait Parts {
     fn project_cards(&self) -> &project_cards::ProjectCards;
     fn swarm_safety(&self) -> &swarm_safety::SwarmSafety;
     fn auto_classifier(&self) -> &auto_classifier::AutoClassifier;
+    fn voice(&self) -> &voice::Voice;
 }
 
 impl Parts for Core {
@@ -300,11 +302,15 @@ impl Parts for Core {
     fn auto_classifier(&self) -> &auto_classifier::AutoClassifier {
         &self.kept::<Fields>().auto_classifier
     }
+
+    fn voice(&self) -> &voice::Voice {
+        &self.kept::<Fields>().voice
+    }
 }
 
 /// Walking every part of the core.
 pub(crate) trait PartCore {
-    fn parts(&self) -> [&dyn Part; 49];
+    fn parts(&self) -> [&dyn Part; 50];
 
     /// Every feature's tasks, to end when the core stops.
     fn start_parts(self: &Arc<Self>) -> Vec<JoinHandle<()>>;
@@ -316,7 +322,7 @@ pub(crate) trait PartCore {
 }
 
 impl PartCore for Core {
-    fn parts(&self) -> [&dyn Part; 49] {
+    fn parts(&self) -> [&dyn Part; 50] {
         [
             self.harness(),
             self.outside(),
@@ -334,6 +340,7 @@ impl PartCore for Core {
             self.batons(),
             self.project_cards(),
             self.swarm_safety(),
+            self.voice(),
             self.waits(),
             self.inbox(),
             self.collisions(),

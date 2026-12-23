@@ -31,6 +31,21 @@ pub struct OpenFiles {
     state: Mutex<State>,
 }
 
+impl OpenFiles {
+    /// Returns every file path currently open across connected clients, deduplicated and sorted.
+    pub fn open_paths(&self) -> Vec<String> {
+        let state = self.state.locked();
+        let mut paths: Vec<String> = state
+            .by_client
+            .values()
+            .flat_map(|files| files.values().cloned())
+            .collect();
+        paths.sort();
+        paths.dedup();
+        paths
+    }
+}
+
 #[derive(Default)]
 struct State {
     /// Each connection's open files, by the path the disk reports, to the

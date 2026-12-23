@@ -35,7 +35,6 @@ struct Composer: View {
     /// The send button was held to stash the prompt, so the lift that ends the hold sends nothing.
     @State private var heldSend = false
     @State private var snoozeTick = 0
-    @State var dictation = Dictation()
 
     /// How far up an empty composer is pulled before it opens the recent prompts.
     private static let pullUp: CGFloat = 18
@@ -73,7 +72,6 @@ struct Composer: View {
             try? await Task.sleep(for: .milliseconds(waitMs))
             if !Task.isCancelled { snoozeTick += 1 }
         }
-        .dictationLifecycle(dictation, session: session) { finishDictation() }
     }
 
     private var composerShape: RoundedRectangle { RoundedRectangle(cornerRadius: 10, style: .continuous) }
@@ -143,7 +141,7 @@ struct Composer: View {
         }
         if permissionDock == nil && matches.isEmpty && stashQuery == nil && typed == nil { strip }
         let edge = session.permissionMode == .bypass ? palette.accent.opacity(YoloToggle.edge) : nil
-        dictationCard(focused: focused, borderColor: edge, draft: text) {
+        ComposerCard(focused: focused, borderColor: edge) {
             if !attachments.isEmpty || !chips.isEmpty {
                 ComposerAttachments(
                     attachments: attachments, core: core, onRemove: session.removeAttachment, onRetry: send
@@ -153,7 +151,6 @@ struct Composer: View {
                     }
                 }
             }
-        } input: {
             ComposerInput(
                 text: Binding(get: { session.draftText }, set: { session.setDraft($0) }),
                 tokens: draft.tokens, placeholder: placeholder, editable: !uploading, focus: focus,
@@ -229,7 +226,6 @@ struct Composer: View {
                 }
             }
             Spacer(minLength: 4)
-            if !uploading { micButton }
             sendOrStop(sendable: sendable, uploading: uploading)
                 .fixedSize()
         }

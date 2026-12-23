@@ -776,6 +776,13 @@ calls! { core, client, method, params;
     "browserTabs" = BrowserTabs: Owner => super::browser_stream::tabs(&core, params).await?,
     "browserNewTab" = BrowserNewTab: Owner => super::browser_stream::new_tab(&core, params).await?,
     "browserCloseTab" = BrowserCloseTab: Owner => super::browser_stream::close_tab(&core, params).await?,
+    "voiceDictationStart" = VoiceDictationStart: Full => super::voice::dictation_start(&core, params)?,
+    "voiceDictationAudio" = VoiceDictationAudio: Full => super::voice::dictation_audio(&core, params)?,
+    "voiceDictationStop" = VoiceDictationStop: Full => super::voice::dictation_stop(&core, params).await?,
+    "voiceDuetStart" = VoiceDuetStart: Full => super::voice::duet_start(&core, params)?,
+    "voiceDuetStop" = VoiceDuetStop: Full => super::voice::duet_stop(&core, params)?,
+    "voiceConfigGet" = VoiceConfigGet: Watch, any_program => super::voice::config_get(&core),
+    "voiceConfigSet" = VoiceConfigSet: Owner => super::voice::config_set(&core, params)?,
 }
 
 pub(super) fn parse<T: for<'de> Deserialize<'de>>(params: Value) -> CoreResult<T> {

@@ -45,6 +45,7 @@ pub mod teammates;
 pub mod theme;
 pub mod turn;
 pub mod updates;
+pub mod voice;
 pub mod work;
 pub mod workspace;
 pub mod worktree;

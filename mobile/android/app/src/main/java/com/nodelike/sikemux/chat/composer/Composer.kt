@@ -27,8 +27,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.dp
-import com.nodelike.sikemux.chat.voice.DictationBar
-import com.nodelike.sikemux.chat.voice.rememberDictation
 import com.nodelike.sikemux.core.CatalogAgent
 import com.nodelike.sikemux.core.HostFiles
 import com.nodelike.sikemux.core.LIMITS
@@ -163,8 +161,6 @@ private fun Writing(
     var focused by remember { mutableStateOf(false) }
     val sendable by remember(sender) { derivedStateOf { sender.sendable } }
     val empty by remember(draft) { derivedStateOf { draft.text.isEmpty() } }
-    val dictation =
-        rememberDictation(draft, read = { draft.text }, write = draft::write, onProblem = { session.notice = it })
 
     val hasPermissions = PermissionBanner(session, chat)
     if (!hasPermissions) slots.calls?.invoke()
@@ -206,23 +202,18 @@ private fun Writing(
             onPaste = { session.attach(it, focus.caret) },
             placeholder = chat.placeholder,
         )
-        if (dictation.listening) {
-            DictationBar(dictation)
-        } else {
-            ComposerBar(
-                session = session,
-                chat = chat,
-                dictation = dictation,
-                sendable = sendable,
-                onAdd = { adding = true },
-                onConfigure = {
-                    configuring = true
-                    session.readModels()
-                },
-                onSend = sender::send,
-                onStashPrompt = sender::stashPrompt,
-            )
-        }
+        ComposerBar(
+            session = session,
+            chat = chat,
+            sendable = sendable,
+            onAdd = { adding = true },
+            onConfigure = {
+                configuring = true
+                session.readModels()
+            },
+            onSend = sender::send,
+            onStashPrompt = sender::stashPrompt,
+        )
     }
 
     AttachSheet(

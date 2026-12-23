@@ -1,35 +1,49 @@
 package com.nodelike.sikemux.chat.voice
 
-import android.speech.SpeechRecognizer
 import androidx.compose.runtime.Immutable
 
 @Immutable
-sealed interface VoiceInputState {
-    data object Idle : VoiceInputState
+data class VoiceAudioFormat(
+    val sampleRateHz: Int = 16_000,
+    val channels: Int = 1,
+    val encoding: String = "pcm16le",
+)
 
-    // Everything heard this session so far, and how loud the voice is right now from 0 to 1.
+@Immutable
+data class VoiceAudioChunk(
+    val pcmBase64: String,
+    val rmsLevel: Float,
+    val sequence: Long,
+)
+
+@Immutable
+sealed interface VoiceCaptureState {
+    data object Idle : VoiceCaptureState
+
     @Immutable
-    data class Listening(
-        val partialText: String,
+    data class Capturing(
         val rmsLevel: Float,
-    ) : VoiceInputState
+    ) : VoiceCaptureState
 
     @Immutable
     data class Error(
         val message: String,
-    ) : VoiceInputState
+    ) : VoiceCaptureState
 }
 
-// Something that turns the person's voice into words. Calls `onState` on the main thread until it reports Idle or Error.
-interface VoiceInputEngine {
+// Clean microphone capture contract for the upcoming unified voice client (dictation and Live Duet).
+// Android SpeechRecognizer is intentionally absent; the Sikemux core owns STT and Duet.
+interface VoiceAudioCaptureEngine {
     val available: Boolean
+    val format: VoiceAudioFormat
 
-    fun start(onState: (VoiceInputState) -> Unit)
+    fun start(
+        onChunk: (VoiceAudioChunk) -> Unit,
+        onState: (VoiceCaptureState) -> Unit,
+    )
 
-    // Ends the session keeping what was heard.
     fun stop()
 
-    // Ends the session silently, dropping what was heard.
     fun cancel()
 
     fun release()
@@ -51,24 +65,4 @@ object Transcript {
     }
 
     fun level(rmsDb: Float): Float = ((rmsDb - QUIET_DB) / (LOUD_DB - QUIET_DB)).coerceIn(0f, 1f)
-
-    fun problem(code: Int): String =
-        when (code) {
-            SpeechRecognizer.ERROR_NETWORK,
-            SpeechRecognizer.ERROR_NETWORK_TIMEOUT,
-            SpeechRecognizer.ERROR_SERVER,
-            SpeechRecognizer.ERROR_SERVER_DISCONNECTED,
-            -> "Speech recognition needs a connection right now. Try again when online."
-            SpeechRecognizer.ERROR_AUDIO -> "The microphone could not be read."
-            SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Sikemux needs microphone access to listen."
-            SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "Speech recognition is busy in another app."
-            SpeechRecognizer.ERROR_TOO_MANY_REQUESTS -> "Too many dictations in a row. Wait a moment and try again."
-            SpeechRecognizer.ERROR_NO_MATCH,
-            SpeechRecognizer.ERROR_SPEECH_TIMEOUT,
-            -> "Nothing was heard. Tap the mic and speak."
-            SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED,
-            SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE,
-            -> "Speech recognition does not support this phone's language yet."
-            else -> "Dictation stopped unexpectedly. Try again."
-        }
 }
