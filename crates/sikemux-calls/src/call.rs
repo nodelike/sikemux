@@ -435,4 +435,11 @@ crate::calls! {
     "setSwarmSafetyConfig" SetSwarmSafetyConfig (crate::swarm_safety::SwarmSafetyConfigParams) -> sikemux_view::swarm_safety::SwarmSafetyView;
     "forceQueuedSpawn" ForceQueuedSpawn (crate::swarm_safety::QueuedSpawnParams) -> sikemux_view::swarm_safety::SwarmSafetyView;
     "cancelQueuedSpawn" CancelQueuedSpawn (crate::swarm_safety::QueuedSpawnParams) -> sikemux_view::swarm_safety::SwarmSafetyView;
+    "voiceDictationStart" VoiceDictationStart (Option<crate::voice::VoiceDictationStartParams>) -> sikemux_view::voice::VoiceDictationSession;
+    "voiceDictationAudio" VoiceDictationAudio (crate::voice::VoiceDictationAudioParams) -> sikemux_view::voice::VoiceDictationChunkResult;
+    "voiceDictationStop" VoiceDictationStop (crate::voice::VoiceDictationStopParams) -> sikemux_view::voice::VoiceDictationResult;
+    "voiceDuetStart" VoiceDuetStart (Option<crate::voice::VoiceDuetStartParams>) -> sikemux_view::voice::VoiceDuetSession;
+    "voiceDuetStop" VoiceDuetStop (crate::voice::VoiceDuetStopParams) -> sikemux_view::voice::VoiceDuetStopResult;
+    "voiceConfigGet" VoiceConfigGet (crate::params::NoParams) -> sikemux_view::voice::VoiceConfigView;
+    "voiceConfigSet" VoiceConfigSet (crate::voice::VoiceConfigSetParams) -> sikemux_view::voice::VoiceConfigView;
 }

@@ -191,6 +191,7 @@ pub(crate) use sikemux_serve::server::updating;
 mod upgrade;
 pub mod usage;
 pub use sikemux_remote::server::vault;
+pub mod voice;
 mod wait_for;
 mod watched_folder;
 pub(crate) use sikemux_serve::server::waits;
@@ -612,6 +613,7 @@ impl ServerCore for Core {
                     project_cards: project_cards::ProjectCards::new(data_dir),
                     swarm_safety: swarm_safety::SwarmSafety::default(),
                     auto_classifier: auto_classifier::AutoClassifier::default(),
+                    voice: voice::Voice::new(data_dir),
                 }) as sikemux_kernel::Parts,
             ]
         });

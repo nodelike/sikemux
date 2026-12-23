@@ -94,6 +94,7 @@ pub mod turn_state;
 pub mod updates;
 pub mod usage;
 pub mod vault;
+pub mod voice;
 pub mod wallpaper;
 pub mod work;
 pub mod workspace;

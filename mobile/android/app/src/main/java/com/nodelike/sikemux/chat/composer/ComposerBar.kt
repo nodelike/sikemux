@@ -11,8 +11,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.unit.dp
-import com.nodelike.sikemux.chat.voice.Dictation
-import com.nodelike.sikemux.chat.voice.MicButton
 import com.nodelike.sikemux.core.ConfigPicker
 import com.nodelike.sikemux.core.FailureKind
 import com.nodelike.sikemux.design.BrandMark
@@ -26,7 +24,6 @@ import com.nodelike.sikemux.haptics.LocalHaptics
 internal fun ComposerBar(
     session: ComposerSession,
     chat: ComposerChat,
-    dictation: Dictation,
     sendable: Boolean,
     onAdd: () -> Unit,
     onConfigure: () -> Unit,
@@ -79,7 +76,6 @@ internal fun ComposerBar(
                 },
             )
         }
-        MicButton(dictation, onProblem = { session.notice = it }, enabled = !uploading)
         if (session.showsStop(sendable)) {
             StopButton(
                 onClick = {
