@@ -5086,6 +5086,16 @@
             "meta": {
               "from": "m2"
             },
+            "fold": {
+              "id": "m2",
+              "last": "m2",
+              "from": 1,
+              "shown": [
+                1
+              ],
+              "calls": 0,
+              "thought": false
+            },
             "fromEvent": 2
           },
           {
