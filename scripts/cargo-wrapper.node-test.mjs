@@ -1,0 +1,55 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { join } from "node:path";
+import test from "node:test";
+
+const CARGO_WRAPPER = join(import.meta.dirname, "bin/cargo");
+
+test(
+  "scripts/bin/cargo caps jobs and runs on low-RAM hosts and parses Linux pressure",
+  { skip: process.platform === "win32" },
+  () => {
+    const script = `
+import importlib.machinery, importlib.util, sys
+loader = importlib.machinery.SourceFileLoader("cargo_wrapper", sys.argv[1])
+spec = importlib.util.spec_from_loader(loader.name, loader)
+mod = importlib.util.module_from_spec(spec)
+loader.exec_module(mod)
+
+assert not mod.parse_linux_memory_psi("some avg10=0.00 avg60=0.00 avg300=0.00 total=0\\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\\n")
+assert mod.parse_linux_memory_psi("some avg10=25.00 avg60=12.00 avg300=5.00 total=100\\nfull avg10=1.00 avg60=0.50 avg300=0.10 total=10\\n")
+assert mod.parse_linux_memory_psi("some avg10=15.00 avg60=12.00 avg300=5.00 total=100\\nfull avg10=10.50 avg60=4.00 avg300=1.00 total=10\\n")
+assert not mod.parse_linux_memory_psi("")
+
+assert not mod.parse_linux_meminfo_pressure("MemTotal:        8000000 kB\\nMemAvailable:    4000000 kB\\n")
+assert mod.parse_linux_meminfo_pressure("MemTotal:        8000000 kB\\nMemAvailable:    1000000 kB\\n")
+assert mod.parse_linux_meminfo_pressure("MemTotal:        2000000 kB\\nMemAvailable:     400000 kB\\n")
+assert not mod.parse_linux_meminfo_pressure("MemTotal:        0 kB\\n")
+
+gib = 1024 ** 3
+assert mod.compute_runs_allowed(0, int(7.34 * gib), 5 * gib, 8, False, None) == 1
+assert mod.compute_runs_allowed(1, int(7.34 * gib), 5 * gib, 8, False, None) == 1
+assert mod.compute_runs_allowed(0, 8 * gib, 6 * gib, 8, False, None) == 1
+assert mod.compute_runs_allowed(0, 16 * gib, 9 * gib, 8, False, None) == 3
+assert mod.compute_runs_allowed(1, 16 * gib, 9 * gib, 8, True, None) == 1
+assert mod.compute_runs_allowed(0, int(7.34 * gib), 5 * gib, 8, False, 3) == 3
+
+assert mod.default_build_jobs(8, 1, int(7.34 * gib)) == 1
+assert mod.default_build_jobs(8, 1, 8 * gib) == 1
+assert mod.default_build_jobs(8, 2, 16 * gib) == 4
+assert mod.default_build_jobs(16, 2, 16 * gib) == 5
+assert mod.default_build_jobs(12, 2, 32 * gib) == 6
+assert mod.default_build_jobs(4, 1, None) == 4
+
+assert mod.default_sccache_uds("darwin", 501, "/var/folders/x") is None
+assert mod.default_sccache_uds("linux", 1000, "/run/user/1000") == "/run/user/1000/sccache-1000.sock"
+assert mod.default_sccache_uds("linux", 1000, None) == "/tmp/sccache-1000.sock"
+assert mod.default_sccache_uds("linux", 1000, "/" + "a" * 85) == "/tmp/sccache-1000.sock"
+`;
+    const result = spawnSync("python3", ["-c", script, CARGO_WRAPPER], {
+      encoding: "utf8",
+      env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" },
+    });
+    assert.equal(result.status, 0, result.stderr || result.stdout);
+  },
+);

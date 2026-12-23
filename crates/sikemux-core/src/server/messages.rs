@@ -807,17 +807,26 @@ fn resting_target(core: &Core, agent_id: &str) -> Option<Listed> {
         .as_ref()
         .map(|named| named.project.clone())
         .unwrap_or_else(|| core.workspaces().project_of(&launch.cwd));
+    let resumable = launch.resume_id.is_some();
     Some(Listed {
         agent_id: agent_id.to_owned(),
         name: named.as_ref().map(|named| named.name.clone()),
         project,
         cli: launch.provider,
         title: feed.title(),
-        status: sikemux_wire::protocol::AgentStatus::Stopped,
+        status: if resumable {
+            sikemux_wire::protocol::AgentStatus::Asleep
+        } else {
+            sikemux_wire::protocol::AgentStatus::Stopped
+        },
         parent: named.and_then(|named| named.parent).or(origin.started_by),
         active_at: core.seen().active_at(agent_id),
         rank: 0,
-        reach: Reach::Stopped,
+        reach: if resumable {
+            Reach::Asleep
+        } else {
+            Reach::Stopped
+        },
     })
 }
 

@@ -3,8 +3,9 @@
 Cargo wrapper (put scripts/bin first on PATH; Makefile does this automatically):
 - Runs rustup's cargo so rust-toolchain.toml matches CI (Homebrew's Rust ignores it).
 - Shares compiled crates across checkouts via kache or sccache when installed.
-- Paces concurrent builds by free memory (20s admission gap, paused under macOS memory
-  pressure); queued runs start on their own, so never wait with sleep or pgrep.
+- Paces concurrent builds by free memory (20s admission gap, paused under macOS/Linux
+  memory pressure, capped to 1 concurrent run on <=8 GiB hosts); queued runs start on
+  their own, so never wait with sleep or pgrep.
 - Agent runs execute at utility priority (taskpolicy -c utility) to keep the app smooth.
 - Env: SIKEMUX_CARGO_RUNS overrides concurrency; SIKEMUX_CARGO_PRIORITY=final|normal
   controls queue priority (clippy/test/nextest default to final, jumping up to 15m ahead).
@@ -21,6 +22,11 @@ import time
 JOBS_PER_RUN = 6
 BYTES_PER_RUN = 3 << 30
 LOW_RAM_BYTES = 8 << 30
+LINUX_PSI_SOME_WARN = 25.0
+LINUX_PSI_FULL_WARN = 10.0
+LINUX_AVAIL_MIN_PCT = 15
+LINUX_AVAIL_MIN_BYTES = 512 << 20
+SCCACHE_UDS_MAX_BYTES = 90
 LIMIT_VARIABLE = "SIKEMUX_CARGO_RUNS"
 PRIORITY_VARIABLE = "SIKEMUX_CARGO_PRIORITY"
 FINAL_CHECKS = {"clippy", "nextest", "t", "test"}
@@ -126,24 +132,109 @@ def available_memory():
     return None
 
 
-def memory_under_pressure():
-    if sys.platform != "darwin":
+def parse_linux_memory_psi(text):
+    for line in text.splitlines():
+        parts = line.split()
+        if not parts or parts[0] not in ("some", "full"):
+            continue
+        for token in parts[1:]:
+            if not token.startswith("avg10="):
+                continue
+            try:
+                avg10 = float(token.split("=", 1)[1])
+            except ValueError:
+                continue
+            if parts[0] == "some" and avg10 >= LINUX_PSI_SOME_WARN:
+                return True
+            if parts[0] == "full" and avg10 >= LINUX_PSI_FULL_WARN:
+                return True
+    return False
+
+
+def parse_linux_meminfo_pressure(text):
+    total = None
+    available = None
+    for line in text.splitlines():
+        if line.startswith("MemTotal:"):
+            try:
+                total = int(line.split()[1]) * 1024
+            except (IndexError, ValueError):
+                pass
+        elif line.startswith("MemAvailable:"):
+            try:
+                available = int(line.split()[1]) * 1024
+            except (IndexError, ValueError):
+                pass
+    if not total or available is None:
         return False
-    level = subprocess.run(["sysctl", "-n", "kern.memorystatus_vm_pressure_level"], capture_output=True, text=True).stdout
-    return level.strip().isdigit() and int(level) >= 2
+    return available * 100 < total * LINUX_AVAIL_MIN_PCT or available < LINUX_AVAIL_MIN_BYTES
+
+
+def memory_under_pressure():
+    if sys.platform == "darwin":
+        level = subprocess.run(
+            ["sysctl", "-n", "kern.memorystatus_vm_pressure_level"],
+            capture_output=True,
+            text=True,
+        ).stdout
+        return level.strip().isdigit() and int(level) >= 2
+    if sys.platform.startswith("linux"):
+        try:
+            with open("/proc/pressure/memory") as psi:
+                if parse_linux_memory_psi(psi.read()):
+                    return True
+        except OSError:
+            pass
+        try:
+            with open("/proc/meminfo") as meminfo:
+                if parse_linux_meminfo_pressure(meminfo.read()):
+                    return True
+        except OSError:
+            pass
+    return False
+
+
+def compute_runs_allowed(running, total_bytes, available_bytes, cores, under_pressure, override):
+    if override:
+        return override
+    if total_bytes is not None and total_bytes > 0 and total_bytes <= LOW_RAM_BYTES:
+        return 1
+    if under_pressure:
+        return max(1, running)
+    if available_bytes is None:
+        return max(1, round(cores / JOBS_PER_RUN))
+    return max(1, min(cores, running + available_bytes // BYTES_PER_RUN))
 
 
 def runs_allowed(running):
-    override = limit_override()
-    if override:
-        return override
-    cores = os.cpu_count() or 1
-    if memory_under_pressure():
-        return max(1, running)
-    memory = available_memory()
-    if memory is None:
-        return max(1, round(cores / JOBS_PER_RUN))
-    return max(1, min(cores, running + memory // BYTES_PER_RUN))
+    return compute_runs_allowed(
+        running=running,
+        total_bytes=total_memory(),
+        available_bytes=available_memory(),
+        cores=os.cpu_count() or 1,
+        under_pressure=memory_under_pressure(),
+        override=limit_override(),
+    )
+
+
+def default_build_jobs(cores, active, total_bytes):
+    by_cores = max(1, (cores or 1) // max(1, active))
+    if total_bytes is None or total_bytes <= 0:
+        return by_cores
+    if total_bytes <= LOW_RAM_BYTES:
+        return 1
+    by_ram = max(2, total_bytes // BYTES_PER_RUN)
+    return max(1, min(by_cores, by_ram))
+
+
+def default_sccache_uds(platform, uid, xdg_runtime_dir):
+    if not platform.startswith("linux"):
+        return None
+    if xdg_runtime_dir:
+        candidate = os.path.join(xdg_runtime_dir, f"sccache-{uid}.sock")
+        if len(candidate.encode("utf-8")) <= SCCACHE_UDS_MAX_BYTES:
+            return candidate
+    return f"/tmp/sccache-{uid}.sock"
 
 
 def admitted_lately():
@@ -306,6 +397,19 @@ def main():
         # Final binaries and test executables are 450-880 MB each with near-zero reuse across
         # branches, pushing kache past its 20 GiB cap and into 2-hour GC backoff.
         env.setdefault("KACHE_CACHE_EXECUTABLES", "0")
+    elif (
+        sys.platform.startswith("linux")
+        and os.path.basename(env.get("RUSTC_WRAPPER", "")) == "sccache"
+        and "SCCACHE_SERVER_UDS" not in env
+    ):
+        # Agent TMPDIRs on Linux live under ~/.local/share/.../temp/agent-<hex> (~96 bytes),
+        # which exceeds Linux's 108-byte Unix socket sun_path limit when sccache puts its UDS there.
+        xdg_runtime = env.get("XDG_RUNTIME_DIR")
+        if xdg_runtime and not os.path.isdir(xdg_runtime):
+            xdg_runtime = None
+        uds = default_sccache_uds(sys.platform, os.getuid(), xdg_runtime)
+        if uds:
+            env["SCCACHE_SERVER_UDS"] = uds
     policy = shutil.which("taskpolicy") if sys.platform == "darwin" and "SIKEMUX_AGENT_ID" in env else None
     if policy:
         command = [policy, "-c", "utility", *command]
@@ -317,16 +421,12 @@ def main():
     except KeyboardInterrupt:
         return 130
     if "CARGO_BUILD_JOBS" not in env and not has_jobs_flag(args):
-        total = total_memory()
-        if total is not None and total <= LOW_RAM_BYTES:
-            env["CARGO_BUILD_JOBS"] = "1"
-        else:
-            cores = os.cpu_count() or 1
-            env["CARGO_BUILD_JOBS"] = str(max(1, cores // max(1, active)))
+        env["CARGO_BUILD_JOBS"] = str(default_build_jobs(os.cpu_count() or 1, active, total_memory()))
     # Sikemux's own cargo, which this one stands in front of, marks its runs the same way, so
     # the git a build or its tests start is the build's own and not the agent's to guard.
     env["SIKEMUX_BUILD_TURN"] = "1"
     return run(command, env, slot, name in COMPILING_THEN_RUNNING)
 
 
-sys.exit(main())
+if __name__ == "__main__":
+    sys.exit(main())

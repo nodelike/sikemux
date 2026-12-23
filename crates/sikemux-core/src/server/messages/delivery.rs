@@ -198,6 +198,7 @@ async fn handed(
         Reach::Asleep
             if !core.window().is_open()
                 && core.hosts().team.get(&letter.from_id).is_none()
+                && core.hosts().peers.get(&letter.from_id).is_none()
                 && !urgent_report =>
         {
             held = Some("is asleep while Sikemux is closed")

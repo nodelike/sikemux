@@ -411,6 +411,22 @@ fn is_small_ram(status: &HostStatus) -> bool {
     status.memory_total > 0 && status.memory_total <= SMALL_RAM_LIMIT
 }
 
+fn small_ram_busy_reason(
+    status: &HostStatus,
+    active: u32,
+    heavy_build: bool,
+    role: Option<&str>,
+) -> Option<String> {
+    if !is_small_ram(status) {
+        return None;
+    }
+    let needs_exclusive = heavy_build || !role_routing::is_light_role(role);
+    if needs_exclusive && (active >= 1 || status.builds_in_use >= 1) {
+        return Some("<=8 GB RAM concurrency cap (1 active worker/build)".into());
+    }
+    None
+}
+
 pub(crate) enum Target {
     ExplicitRemote {
         link: StoredLink,
@@ -735,6 +751,16 @@ fn select_host(
     for host in hosts {
         let is_remote = host.link.is_some();
         if let Some(why) = host_constraint_reason(&host.status, params.req) {
+            rejected.push(format!("{}: {why}", host.name));
+            continue;
+        }
+        let host_active = host.active_load.saturating_add(host.pending);
+        if let Some(why) = small_ram_busy_reason(
+            &host.status,
+            host_active,
+            params.heavy_build,
+            params.plan.role.as_deref(),
+        ) {
             rejected.push(format!("{}: {why}", host.name));
             continue;
         }

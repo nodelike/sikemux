@@ -600,9 +600,16 @@ impl Chats {
     pub fn close(&self, agent_id: &str) {
         if let Some(chat) = self.take(agent_id) {
             let processes = chat.processes();
+            let leaves: Vec<_> = processes
+                .iter()
+                .filter_map(|&pid| sikemux_process::cgroups::leaf_of(pid))
+                .collect();
             Self::halt(&chat);
             for pid in processes {
                 sikemux_process::terminate_tree(pid, true);
+            }
+            for leaf in leaves {
+                sikemux_process::cgroups::kill_leaf(&leaf);
             }
             self.shelve(&chat);
             // The workspace saves the close soon after, so the history must be findable first.

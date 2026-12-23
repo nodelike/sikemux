@@ -1053,3 +1053,158 @@ fn classify_remote_auth_refusal_handles_new_and_legacy_peer_messages() {
         None
     );
 }
+
+#[test]
+fn small_ram_host_enforces_single_worker_concurrency_cap_for_builds_and_engineering() {
+    let mut temple = host_status("linux", 8, 8, 0, &[("antigravity", 100)], &["cargo"]);
+    temple.memory_total = 7_886_422_016; // 7.34 GiB like temple
+    let throne = host_status("macos", 10, 32, 0, &[("antigravity", 100)], &["cargo"]);
+    let eng_plan = role_plan(
+        "engineering",
+        false,
+        &[("antigravity", Some("gemini-4-neon"), Some("high"))],
+    );
+    let linux_req = Requirements {
+        os: Some("linux"),
+        ..Default::default()
+    };
+
+    // First engineering/heavy build lands on idle 7.34 GiB temple when targeting Linux.
+    let first = select_host(
+        vec![HostInput {
+            key: "temple".to_owned(),
+            name: "temple".to_owned(),
+            link: Some(link("temple", "temple")),
+            status: temple.clone(),
+            warm_repo: true,
+            active_load: 0,
+            pending: 0,
+        }],
+        Vec::new(),
+        &SelectParams {
+            selector_label: "linux",
+            mode: AutoMode::Explicit,
+            plan: &eng_plan,
+            req: &linux_req,
+            inferred_caps: &[],
+            inferred_os: None,
+            heavy_build: true,
+            local_pressure: PressureLevel::None,
+            local_builds: 0,
+            local_os: "macos",
+            local_active_load: 0,
+        },
+    )
+    .expect("idle small-RAM Linux host takes first build");
+    assert_eq!(first.key, "temple");
+
+    // Second concurrent engineering worker / build must be rejected on busy <=8 GiB temple.
+    let second = select_host(
+        vec![HostInput {
+            key: "temple".to_owned(),
+            name: "temple".to_owned(),
+            link: Some(link("temple", "temple")),
+            status: temple.clone(),
+            warm_repo: true,
+            active_load: 1,
+            pending: 0,
+        }],
+        Vec::new(),
+        &SelectParams {
+            selector_label: "linux",
+            mode: AutoMode::Explicit,
+            plan: &eng_plan,
+            req: &linux_req,
+            inferred_caps: &[],
+            inferred_os: None,
+            heavy_build: true,
+            local_pressure: PressureLevel::None,
+            local_builds: 0,
+            local_os: "macos",
+            local_active_load: 0,
+        },
+    );
+    let err = second
+        .err()
+        .expect("busy <=8 GiB host must reject a second concurrent heavy build");
+    assert!(
+        matches!(&err, PlaceError::Other(msg) if msg.contains("<=8 GB RAM concurrency cap")),
+        "expected concurrency cap rejection, got: {err:?}"
+    );
+
+    // With a 32 GiB host available and temple running an active build, engineering work routes to throne.
+    let mut temple_building = temple.clone();
+    temple_building.builds_in_use = 1;
+    let spilled = select_host(
+        vec![
+            HostInput {
+                key: LOCAL_KEY.to_owned(),
+                name: "this".to_owned(),
+                link: None,
+                status: throne,
+                warm_repo: true,
+                active_load: 1,
+                pending: 0,
+            },
+            HostInput {
+                key: "temple".to_owned(),
+                name: "temple".to_owned(),
+                link: Some(link("temple", "temple")),
+                status: temple_building,
+                warm_repo: true,
+                active_load: 0,
+                pending: 0,
+            },
+        ],
+        Vec::new(),
+        &SelectParams {
+            selector_label: "auto",
+            mode: AutoMode::Omitted,
+            plan: &eng_plan,
+            req: &Requirements::default(),
+            inferred_caps: &[],
+            inferred_os: Some("linux"),
+            heavy_build: false,
+            local_pressure: PressureLevel::None,
+            local_builds: 0,
+            local_os: "macos",
+            local_active_load: 1,
+        },
+    )
+    .expect("spills off busy <=8 GiB host onto 32 GiB host");
+    assert_eq!(spilled.key, "this");
+
+    // Light role without heavy build is still allowed on temple when it has a non-build worker.
+    let research_plan = role_plan(
+        "research",
+        false,
+        &[("antigravity", Some("gemini-4-neon"), Some("high"))],
+    );
+    let light = select_host(
+        vec![HostInput {
+            key: "temple".to_owned(),
+            name: "temple".to_owned(),
+            link: Some(link("temple", "temple")),
+            status: temple,
+            warm_repo: true,
+            active_load: 1,
+            pending: 0,
+        }],
+        Vec::new(),
+        &SelectParams {
+            selector_label: "linux",
+            mode: AutoMode::Explicit,
+            plan: &research_plan,
+            req: &linux_req,
+            inferred_caps: &[],
+            inferred_os: None,
+            heavy_build: false,
+            local_pressure: PressureLevel::None,
+            local_builds: 0,
+            local_os: "macos",
+            local_active_load: 0,
+        },
+    )
+    .expect("light role still allowed on <=8 GiB host");
+    assert_eq!(light.key, "temple");
+}

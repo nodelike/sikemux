@@ -660,10 +660,26 @@ pub(crate) async fn start_agent(
 ) -> CoreResult<Arc<chat::Chat>> {
     let _waking = super::worktree::agent::waking(core, agent_id).await?;
     super::worktree::agent::restore(core, agent_id).await?;
-    let kept = core
-        .workspaces()
-        .kept_launch(agent_id)
-        .ok_or_else(|| CoreError::from("that agent is no longer on this host"))?;
+    let Some(kept) = core.workspaces().kept_launch(agent_id) else {
+        // Untracked remote `host-projects` workers rest with their saved launch and session id;
+        // resume them in place without inserting a workspace record.
+        let (launch, origin, _) = core
+            .chats()
+            .resting_snapshot(agent_id)
+            .ok_or_else(|| CoreError::from("that agent is no longer on this host"))?;
+        let starting = chat::Starting {
+            waits_for_person,
+            briefed: true,
+            notice: None,
+        };
+        let started = chat::start(core, launch, origin, None, starting)?;
+        core.changed(What::Event(&Event::ChatBegun {
+            chat: started.info(),
+        }));
+        core.changed(What::View);
+        super::hosts::route::rows_moved(core);
+        return Ok(started);
+    };
     let agent = kept.agent;
     let chosen = Launch {
         agent_id: agent.id.clone(),

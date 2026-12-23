@@ -17,10 +17,11 @@ use crate::server::workspace_state::WorkspaceParts;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use sikemux_process::clock::epoch_ms;
+use sikemux_process::memory_pressure::Pressure;
 use sikemux_process::sync::Locked;
 use tokio::sync::Notify;
 
@@ -33,6 +34,13 @@ use super::{launching, session, Core, CoreResult};
 /// How long a chat stays idle before it sleeps. Over half of all replies come within it, and a
 /// later one loses nothing: the person's first key wakes the chat and its cache holds on resume.
 const IDLE_SLEEP_MS: u64 = 2 * 60_000;
+/// How long an untracked remote worker (`host-projects`) stays warm before sleeping on its
+/// saved session, so quick follow-ups stay instant without lingering for hours.
+const UNTRACKED_IDLE_SLEEP_MS: u64 = 10 * 60_000;
+/// Max time an idle resumable chat stays resident on `<= 8 GiB` hosts or under memory pressure,
+/// even when unread or on screen, as long as nothing is drafted in it.
+const LOW_RAM_IDLE_EVICT_MS: u64 = 10 * 60_000;
+const LOW_RAM_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 /// How many idle chats nobody looks at stay awake, so the ones switched
 /// back to most come back at once.
 const MAX_WARM: usize = 3;
@@ -393,9 +401,70 @@ pub(crate) async fn serve(core: Arc<Core>) {
     }
 }
 
-/// The chats to sleep now: every one idle for [`IDLE_SLEEP_MS`], and the
-/// oldest beyond [`MAX_WARM`] of the rest no client has on screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SleepPolicy {
+    max_warm: usize,
+    idle_ms: u64,
+    untracked_idle_ms: u64,
+    pressure_evict_ms: Option<u64>,
+}
+
+fn sleep_policy(total_ram_bytes: Option<u64>, pressure: Option<Pressure>) -> SleepPolicy {
+    let low_ram = total_ram_bytes.is_some_and(|ram| ram > 0 && ram <= LOW_RAM_BYTES);
+    match pressure {
+        Some(Pressure::Critical) => SleepPolicy {
+            max_warm: 0,
+            idle_ms: IDLE_SLEEP_MS,
+            untracked_idle_ms: IDLE_SLEEP_MS,
+            pressure_evict_ms: Some(IDLE_SLEEP_MS),
+        },
+        Some(Pressure::Warn) => SleepPolicy {
+            max_warm: 1,
+            idle_ms: IDLE_SLEEP_MS,
+            untracked_idle_ms: IDLE_SLEEP_MS,
+            pressure_evict_ms: Some(LOW_RAM_IDLE_EVICT_MS),
+        },
+        _ if low_ram => SleepPolicy {
+            max_warm: 1,
+            idle_ms: IDLE_SLEEP_MS,
+            untracked_idle_ms: UNTRACKED_IDLE_SLEEP_MS,
+            pressure_evict_ms: Some(LOW_RAM_IDLE_EVICT_MS),
+        },
+        _ => SleepPolicy {
+            max_warm: MAX_WARM,
+            idle_ms: IDLE_SLEEP_MS,
+            untracked_idle_ms: UNTRACKED_IDLE_SLEEP_MS,
+            pressure_evict_ms: None,
+        },
+    }
+}
+
+fn should_sleep_idle(
+    policy: SleepPolicy,
+    idle_for_ms: u64,
+    tracked: bool,
+    left_alone: bool,
+    drafted: bool,
+) -> bool {
+    if !tracked {
+        return idle_for_ms >= policy.untracked_idle_ms;
+    }
+    (idle_for_ms >= policy.idle_ms && left_alone)
+        || (policy
+            .pressure_evict_ms
+            .is_some_and(|limit| idle_for_ms >= limit)
+            && !drafted)
+}
+
+fn host_total_ram() -> Option<u64> {
+    static TOTAL_RAM: OnceLock<Option<u64>> = OnceLock::new();
+    *TOTAL_RAM.get_or_init(|| sikemux_process::machine::memory().map(|mem| mem.total))
+}
+
+/// The chats to sleep now: every one idle past its threshold, and the
+/// oldest beyond `policy.max_warm` of the rest no client has on screen.
 fn due(core: &Core, began: u64, now: u64) -> Vec<String> {
+    let policy = sleep_policy(host_total_ram(), core.host_watch().memory_pressure());
     let mut stale = Vec::new();
     let mut off_screen: Vec<(u64, String)> = Vec::new();
     for agent_id in core.chats().ids() {
@@ -407,14 +476,26 @@ fn due(core: &Core, began: u64, now: u64) -> Vec<String> {
             .quiet_since(&agent_id)
             .unwrap_or(began)
             .max(began);
-        if now.saturating_sub(quiet) >= IDLE_SLEEP_MS && left_alone(core, &agent_id) {
+        let idle_for = now.saturating_sub(quiet);
+        let tracked = core.workspaces().agent(&agent_id).is_some();
+        let drafted = core
+            .drafts()
+            .chat_draft(&agent_id)
+            .is_some_and(|draft| !draft.text.trim().is_empty());
+        if should_sleep_idle(
+            policy,
+            idle_for,
+            tracked,
+            left_alone(core, &agent_id),
+            drafted,
+        ) {
             stale.push(agent_id);
         } else if !core.seen().viewed(&agent_id) {
             off_screen.push((quiet, agent_id));
         }
     }
     off_screen.sort();
-    let beyond_warm = off_screen.len().saturating_sub(MAX_WARM);
+    let beyond_warm = off_screen.len().saturating_sub(policy.max_warm);
     stale.extend(
         off_screen
             .into_iter()
@@ -424,14 +505,28 @@ fn due(core: &Core, began: u64, now: u64) -> Vec<String> {
     stale
 }
 
-/// Whether the chat could sleep now: it is in the workspace, the person does
-/// not keep it alive, and it has a conversation to wake on.
+/// Whether the chat has a resumable conversation and is allowed to sleep: workspace agents
+/// respect `keep_alive`, while untracked remote `host-projects` workers sleep once they hold a
+/// valid session id to resume on.
+fn resumable_session(core: &Core, agent_id: &str) -> bool {
+    if let Some(agent) = core.workspaces().agent(agent_id) {
+        return !agent.keep_alive && agent.resume_id.is_some();
+    }
+    core.chats().get(agent_id).is_some_and(|chat| {
+        if chat.current_now().resume_id.is_some() {
+            return true;
+        }
+        let kind = crate::agent_catalog::AgentKind::from_name(chat.provider());
+        chat.feed
+            .start()
+            .is_some_and(|start| crate::sessions::is_session_id(kind, &start.session_id))
+    })
+}
+
+/// Whether the chat could sleep now: the person does not keep it alive, it has a
+/// conversation to wake on, and nothing in it is currently busy.
 fn may_sleep(core: &Core, agent_id: &str) -> bool {
-    let Some(agent) = core.workspaces().agent(agent_id) else {
-        return false;
-    };
-    !agent.keep_alive
-        && agent.resume_id.is_some()
+    resumable_session(core, agent_id)
         && idle(core, agent_id)
         && !super::chat::cap::holds_awake(core, agent_id, epoch_ms())
 }
@@ -452,7 +547,7 @@ fn left_alone(core: &Core, agent_id: &str) -> bool {
 fn kept(core: &Core, agent_id: &str) -> bool {
     core.workspaces()
         .agent(agent_id)
-        .is_some_and(|agent| !agent.keep_alive)
+        .is_none_or(|agent| !agent.keep_alive)
 }
 
 /// A chat waking from sleep reads as idle while it starts, since it keeps the feed it slept with,
@@ -529,5 +624,91 @@ mod tests {
         assert!(!crashed(Some(127), None, false));
         assert!(!crashed(Some(1), Some("Hangup"), true));
         assert!(!crashed(Some(143), None, true));
+    }
+
+    #[test]
+    fn sleep_policy_evicts_idle_chats_and_remote_workers_on_low_ram_or_pressure() {
+        use super::{
+            should_sleep_idle, sleep_policy, IDLE_SLEEP_MS, LOW_RAM_IDLE_EVICT_MS, MAX_WARM,
+            UNTRACKED_IDLE_SLEEP_MS,
+        };
+        use sikemux_process::memory_pressure::Pressure;
+
+        const GIB: u64 = 1 << 30;
+        let temple = sleep_policy(Some(7_886_422_016), Some(Pressure::Normal));
+        assert_eq!(temple.max_warm, 1);
+        assert_eq!(temple.pressure_evict_ms, Some(LOW_RAM_IDLE_EVICT_MS));
+        // Untracked host-projects workers stay warm briefly, then evict at 10 min on temple.
+        assert!(!should_sleep_idle(
+            temple,
+            UNTRACKED_IDLE_SLEEP_MS - 1,
+            false,
+            true,
+            false
+        ));
+        assert!(should_sleep_idle(
+            temple,
+            UNTRACKED_IDLE_SLEEP_MS,
+            false,
+            true,
+            false
+        ));
+        // Unread tracked chats evict after 10 min on <=8 GiB unless a draft is in progress.
+        assert!(!should_sleep_idle(
+            temple,
+            IDLE_SLEEP_MS,
+            true,
+            false,
+            false
+        ));
+        assert!(should_sleep_idle(
+            temple,
+            LOW_RAM_IDLE_EVICT_MS,
+            true,
+            false,
+            false
+        ));
+        assert!(!should_sleep_idle(
+            temple,
+            LOW_RAM_IDLE_EVICT_MS,
+            true,
+            false,
+            true
+        ));
+
+        // Warn pressure evicts untracked remote workers after 2 min even on >8 GiB hosts.
+        let warn = sleep_policy(Some(32 * GIB), Some(Pressure::Warn));
+        assert_eq!(warn.max_warm, 1);
+        assert!(should_sleep_idle(warn, IDLE_SLEEP_MS, false, true, false));
+
+        // Critical pressure keeps zero warm chats and evicts idle ones at 2 min.
+        let critical = sleep_policy(Some(32 * GIB), Some(Pressure::Critical));
+        assert_eq!(critical.max_warm, 0);
+        assert!(should_sleep_idle(
+            critical,
+            IDLE_SLEEP_MS,
+            true,
+            false,
+            false
+        ));
+
+        // Normal >8 GiB hosts keep MAX_WARM and never pressure-evict unread chats.
+        let normal = sleep_policy(Some(32 * GIB), Some(Pressure::Normal));
+        assert_eq!(normal.max_warm, MAX_WARM);
+        assert_eq!(normal.pressure_evict_ms, None);
+        assert!(!should_sleep_idle(
+            normal,
+            LOW_RAM_IDLE_EVICT_MS,
+            true,
+            false,
+            false
+        ));
+        assert!(should_sleep_idle(
+            normal,
+            UNTRACKED_IDLE_SLEEP_MS,
+            false,
+            true,
+            false
+        ));
     }
 }
