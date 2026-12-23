@@ -404,7 +404,10 @@
             "installWindows": "irm https://antigravity.google/cli/install.ps1 | iex",
             "login": ["acp", "--login"],
             "update": ["update"],
-            "latest": null,
+            "latest": {
+                "url": "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/{platform}.json",
+                "field": "version"
+            },
             "modelsSince": [],
             "probe": ["--version"],
             "installPaths": ["~/.local/bin/agy"],

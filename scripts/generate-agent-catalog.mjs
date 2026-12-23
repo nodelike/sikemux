@@ -142,18 +142,25 @@ for (const agent of agents) {
       `${agent.type} modelsSince must list { model, label, since } for each model a release of its CLI first runs`,
     );
   const latest = agent.latest;
+  const latestKeys = latest ? Object.keys(latest).sort().join() : "";
   if (
     latest !== null &&
     !(
-      (Object.keys(latest).join() === "npm" &&
+      (latestKeys === "npm" &&
         /^(@[a-z0-9-]+\/)?[a-z0-9.-]+$/.test(latest.npm)) ||
-      (Object.keys(latest).join() === "command" &&
+      (latestKeys === "command" &&
         Array.isArray(latest.command) &&
-        latest.command.every((arg) => /^[a-z-]+$/.test(arg)))
+        latest.command.every((arg) => /^[a-z-]+$/.test(arg))) ||
+      (latestKeys === "field,url" &&
+        typeof latest.url === "string" &&
+        /^https:\/\/\S+$/.test(latest.url) &&
+        !/[{}]/.test(latest.url.replaceAll(/\{(os|arch|platform)\}/g, "")) &&
+        typeof latest.field === "string" &&
+        /^[A-Za-z0-9_-]+$/.test(latest.field))
     )
   )
     throw new Error(
-      `${agent.type} latest must be null, { npm: package } or { command: args printing JSON with latestVersion }`,
+      `${agent.type} latest must be null, { npm: package }, { command: args printing JSON with latestVersion }, or { url: https://…, field: key }`,
     );
 }
 const isArgs = (value) =>
@@ -451,7 +458,13 @@ ${rustList(8, "efforts", agent.efforts)}
         login: ${rustOption(agent.login, (login) => `&[${login.map(rustString).join(", ")}]`)},
         update: ${rustOption(agent.update, (update) => `&[${update.map(rustString).join(", ")}]`)},
 ${rustModelsSince(agent.modelsSince)}
-        latest: ${rustOption(agent.latest, (latest) => (latest.npm ? `Latest::Npm(${rustString(latest.npm)})` : `Latest::Command(&[${latest.command.map(rustString).join(", ")}])`))},
+        latest: ${rustOption(agent.latest, (latest) =>
+          latest.npm
+            ? `Latest::Npm(${rustString(latest.npm)})`
+            : latest.command
+              ? `Latest::Command(&[${latest.command.map(rustString).join(", ")}])`
+              : `Latest::JsonUrl { url: ${rustString(latest.url)}, field: ${rustString(latest.field)} }`,
+        )},
 ${rustList(8, "probe", agent.probe)}
 ${rustList(8, "install_paths", agent.installPaths)}
 ${rustList(8, "git_shim_args", agent.gitShimArgs)}
@@ -704,6 +717,12 @@ pub enum Latest {
     Npm(&'static str),
     /// Its own arguments that print JSON naming the newest release as \`latestVersion\`.
     Command(&'static [&'static str]),
+    /// A JSON endpoint naming the newest release in \`field\`, with \`{os}\`, \`{arch}\`, and
+    /// \`{platform}\` (\`{os}_{arch}\`) expanded for this host.
+    JsonUrl {
+        url: &'static str,
+        field: &'static str,
+    },
 }
 
 pub enum ProviderUse {
