@@ -1966,3 +1966,181 @@ async fn dedicated_worker_ci_wait_still_surfaces_as_blocked_external() {
     let done_item = view.find(&format!("task:{done_id}")).unwrap();
     assert_eq!(done_item.state, WorkState::Done);
 }
+
+#[tokio::test]
+async fn noop_standing_and_trigger_runs_fold_quietly_without_polluting_work_done() {
+    use crate::server::board::{
+        self, add_for_trigger, cards_done_since, runs, Subject, TriggerCard,
+    };
+    use crate::server::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
+    use sikemux_board::server::board_state::BoardParts;
+    use sikemux_view::work::{RunOutcome, WorkLifecycle};
+
+    let dir = tempfile::tempdir().unwrap();
+    let project_dir = dir.path().join("quiet-ops");
+    std::fs::create_dir_all(&project_dir).unwrap();
+
+    let core = Core::new(Default::default(), None).unwrap();
+    let project = add_project(&core, AddProjectParams::at(project_dir))
+        .await
+        .unwrap();
+    let folder = project.path.to_string_lossy().into_owned();
+
+    // 1. Standing Work run ending with a quiet no-op folds into RunStore without bumping updated_at
+    //    or creating any Done card.
+    let (standing_id, _) = add_card(
+        &core,
+        &folder,
+        &By::Person,
+        Adding {
+            title: "Watch incoming PR queue".to_owned(),
+            lifecycle: WorkLifecycle::Standing,
+            ..Adding::default()
+        },
+        None,
+    )
+    .unwrap();
+    let initial_updated_at = {
+        let state = core.boards().state.locked();
+        state
+            .of(&folder)
+            .unwrap()
+            .card(standing_id)
+            .unwrap()
+            .updated_at()
+    };
+
+    let target = board::standing_trigger_target(&core, &folder, standing_id).unwrap();
+    let run = core.boards().runs.start_run(
+        &target.key,
+        &folder,
+        standing_id,
+        Some(12),
+        Some("Queue check".to_owned()),
+        Some("agent-quiet-1".to_owned()),
+        initial_updated_at + 10_000,
+    );
+    board::record_standing_seat(&core, &folder, standing_id, "agent-quiet-1");
+    change_card(
+        &core,
+        &folder,
+        &By::Agent("agent-quiet-1".to_owned()),
+        standing_id,
+        Changes {
+            result: Some("not picked: draft PR".to_owned()),
+            ..Changes::default()
+        },
+    )
+    .unwrap();
+    runs::on_agent_turn_ended(&core, "agent-quiet-1", None);
+
+    {
+        let state = core.boards().state.locked();
+        let card = state.of(&folder).unwrap().card(standing_id).unwrap();
+        assert_eq!(card.status, CardStatus::Watching);
+        assert_eq!(
+            card.updated_at(),
+            initial_updated_at,
+            "quiet no-op standing run must not bump updated_at"
+        );
+    }
+    let finished_run = core
+        .boards()
+        .runs
+        .get(&target.key, standing_id, &run.run_id)
+        .unwrap();
+    assert_eq!(finished_run.outcome, RunOutcome::AutoHandled);
+    assert_eq!(
+        finished_run.summary.as_deref(),
+        Some("not picked: draft PR")
+    );
+
+    // 2. Standalone trigger card closed with a no-op result is folded quietly out of Work -> Done.
+    let TriggerCard::TakeUp {
+        card: noop_trigger_id,
+        ..
+    } = add_for_trigger(
+        &core,
+        &folder,
+        (71, "host-a"),
+        "Watcher",
+        "{\"action\":\"labeled\"}",
+        Some(Subject {
+            about: "nodelike/sikemux#8820".to_owned(),
+            head: None,
+            keys: vec!["github:pr:nodelike/sikemux#8820".to_owned()],
+            title: Some("PR #8820: Docs tweak".to_owned()),
+        }),
+    )
+    .unwrap()
+    else {
+        panic!("expected TakeUp");
+    };
+    change_card(
+        &core,
+        &folder,
+        &By::Person,
+        noop_trigger_id,
+        Changes {
+            status: Some(CardStatus::Done),
+            result: Some("not picked: already handled".to_owned()),
+            ..Changes::default()
+        },
+    )
+    .unwrap();
+
+    // 3. Legacy persisted Done trigger card with `"not picked: ..."` result (even with `quiet_noop = false`)
+    //    is also suppressed from Work -> Done, while a real Done trigger card stays visible.
+    let TriggerCard::TakeUp {
+        card: real_trigger_id,
+        ..
+    } = add_for_trigger(
+        &core,
+        &folder,
+        (72, "host-a"),
+        "Watcher",
+        "{\"action\":\"opened\"}",
+        Some(Subject {
+            about: "nodelike/sikemux#8821".to_owned(),
+            head: None,
+            keys: vec!["github:pr:nodelike/sikemux#8821".to_owned()],
+            title: Some("PR #8821: Fix crash".to_owned()),
+        }),
+    )
+    .unwrap()
+    else {
+        panic!("expected TakeUp");
+    };
+    change_card(
+        &core,
+        &folder,
+        &By::Person,
+        real_trigger_id,
+        Changes {
+            status: Some(CardStatus::Done),
+            result: Some("Reviewed and approved PR #8821".to_owned()),
+            ..Changes::default()
+        },
+    )
+    .unwrap();
+
+    let view = work::of_folder(&core, &folder);
+    assert!(
+        view.find(&format!("task:{noop_trigger_id}")).is_none(),
+        "quiet no-op trigger card must not pollute Work -> Done"
+    );
+    let real_item = view
+        .find(&format!("task:{real_trigger_id}"))
+        .expect("real done trigger card must remain visible");
+    assert_eq!(real_item.state, WorkState::Done);
+    assert_eq!(real_item.title, "PR #8821: Fix crash");
+    assert_eq!(view.counts.done_today, 1);
+
+    let rows = task_list::of_folder(&core, &folder);
+    assert!(rows.rows.iter().all(|r| r.task_id != Some(noop_trigger_id)));
+    assert!(rows.rows.iter().any(|r| r.task_id == Some(real_trigger_id)));
+
+    let done_since = cards_done_since(&core, 0);
+    assert!(done_since.iter().all(|c| c.id != noop_trigger_id));
+    assert!(done_since.iter().any(|c| c.id == real_trigger_id));
+}

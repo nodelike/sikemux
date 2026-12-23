@@ -145,3 +145,256 @@ fn a_commit_of_a_repository_inside_the_project_folder_is_found() {
     );
     assert_eq!(commit_in(folder.path(), "0000000"), None);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn handed_never_broadcast_stamps_unrelated_in_turn_asks_and_coalesces_steering_burst() {
+    let core = Core::new(Default::default(), None).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let project =
+        crate::server::workspace::add_project(&core, AddProjectParams::at(dir.path().to_owned()))
+            .await
+            .expect("the project");
+    let folder = project.path.to_string_lossy().into_owned();
+    for agent in ["chief", "w1", "w2", "w3"] {
+        open(&core, agent, &project.id, dir.path());
+    }
+
+    // 1. Rapid multi-message steering burst without conflicting subject keys coalesces into 1 ask.
+    let burst_1 = asked(&core, "chief", "Draft partner launch memo", &[], None).unwrap();
+    let burst_2 = asked(&core, "chief", "Include Q4 pricing tier details", &[], None).unwrap();
+    let burst_3 = asked(&core, "chief", "Keep it under two pages", &[], None).unwrap();
+    assert_eq!(burst_1, burst_2);
+    assert_eq!(burst_2, burst_3);
+    assert_eq!(ask(&core, &folder, burst_1).unwrap().said.len(), 3);
+
+    // 2. A message introducing a distinct explicit subject key starts a separate ask card.
+    let invoice_ask = asked(
+        &core,
+        "chief",
+        "Audit stripe:invoice:in_999 before Friday",
+        &[],
+        None,
+    )
+    .unwrap();
+    let linear_ask = asked(
+        &core,
+        "chief",
+        "Triage linear:ENG-42 customer escalation",
+        &[],
+        None,
+    )
+    .unwrap();
+    assert_ne!(invoice_ask, burst_1);
+    assert_ne!(linear_ask, invoice_ask);
+
+    // 3. Explicit `named` task binds ONLY that card, never broadcast-stamping sibling `in_turn` cards.
+    handed(
+        &core,
+        "chief",
+        &["w1".into()],
+        &[invoice_ask],
+        Some("Audit invoice in_999"),
+        true,
+        true,
+    );
+    let a_burst = ask(&core, &folder, burst_1).unwrap();
+    let a_invoice = ask(&core, &folder, invoice_ask).unwrap();
+    let a_linear = ask(&core, &folder, linear_ask).unwrap();
+    assert_eq!(a_invoice.owners.len(), 1);
+    assert_eq!(a_invoice.owners[0].agent, "w1");
+    assert_eq!(a_invoice.name.as_deref(), Some("Audit invoice in_999"));
+    assert!(a_burst.owners.is_empty());
+    assert_eq!(a_burst.name, None);
+    assert!(a_linear.owners.is_empty());
+    assert_eq!(a_linear.name, None);
+
+    // 4. `work: true` without explicit `named` binds ONLY the single latest unbound `in_turn` card
+    //    (`linear_ask`), never broadcast-stamping earlier unbound `in_turn` cards (`burst_1`).
+    handed(
+        &core,
+        "chief",
+        &["w2".into()],
+        &[],
+        Some("Triage ENG-42"),
+        true,
+        true,
+    );
+    let a_linear_after = ask(&core, &folder, linear_ask).unwrap();
+    let a_burst_after = ask(&core, &folder, burst_1).unwrap();
+    assert_eq!(a_linear_after.owners.len(), 1);
+    assert_eq!(a_linear_after.owners[0].agent, "w2");
+    assert_eq!(a_linear_after.name.as_deref(), Some("Triage ENG-42"));
+    assert!(
+        a_burst_after.owners.is_empty(),
+        "earlier unrelated in_turn card must not be broadcast-stamped"
+    );
+    assert_eq!(a_burst_after.name, None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn non_dev_asked_work_completes_without_commit_and_clears_needs_you() {
+    use sikemux_board::server::board::work::{work_stream, WorkFoldContext};
+    use sikemux_board::server::board::{change_card, By, CardStatus, Changes};
+    use sikemux_view::attention::AttentionLane;
+    use sikemux_view::calls::{CallAsker, CallState, PersonCall};
+    use sikemux_view::work::WorkState;
+
+    let core = Core::new(Default::default(), None).unwrap();
+    // Non-git org workspace (no `.git` directory at all — Rule #134).
+    let dir = tempfile::tempdir().unwrap();
+    let project =
+        crate::server::workspace::add_project(&core, AddProjectParams::at(dir.path().to_owned()))
+            .await
+            .expect("the project");
+    let folder = project.path.to_string_lossy().into_owned();
+    for agent in ["chief", "legal-worker"] {
+        open(&core, agent, &project.id, dir.path());
+    }
+
+    let msa_id = asked(&core, "chief", "Review vendor MSA redline", &[], None).unwrap();
+    handed(
+        &core,
+        "chief",
+        &["legal-worker".into()],
+        &[msa_id],
+        Some("Vendor MSA redline"),
+        true,
+        true,
+    );
+    turn_ended(&core, "chief");
+    assert!(person_waits_on(&core, "legal-worker"));
+
+    // Close via `asks::done` with an outcome `result` and NO git `commit`.
+    let req = HarnessRequest {
+        id: "req-done".into(),
+        project: folder.clone(),
+        agent_id: Some("legal-worker".into()),
+        method: "task_update".into(),
+        params: json!({
+            "asked": msa_id,
+            "result": "Redline approved and sent to counterparty"
+        }),
+    };
+    let out = done(&core, &req).expect("outcome-based close must succeed without commit");
+    assert_eq!(out["closed"].as_u64(), Some(msa_id));
+    assert_eq!(
+        out["result"].as_str(),
+        Some("Redline approved and sent to counterparty")
+    );
+
+    let completed = ask(&core, &folder, msa_id).expect("completed ask card stays on board");
+    assert!(completed.is_completed());
+    assert_eq!(completed.commit, None);
+    assert_eq!(completed.in_build_at, None);
+    assert_eq!(completed.status(), CardStatus::Done);
+    assert_eq!(
+        completed.outcome.as_deref(),
+        Some("Redline approved and sent to counterparty")
+    );
+    assert!(!has_open_ask(&core, "legal-worker"));
+    assert!(of_project(&core, &folder, epoch_ms()).is_empty());
+
+    // Even if a stale unlinked open call exists for `legal-worker`, Done card never sticks in NeedsYou.
+    let stale_call = PersonCall {
+        id: "call-stale".into(),
+        project: folder.clone(),
+        title: Some("Old question".into()),
+        asker: CallAsker {
+            agent_id: "legal-worker".into(),
+            name: "Legal".into(),
+            cli: "claude".into(),
+            chief: false,
+        },
+        joined: Vec::new(),
+        about: None,
+        from_person: None,
+        from_note: None,
+        forwarded: None,
+        returned_by: None,
+        page: None,
+        more_pages: Vec::new(),
+        shown_in: Vec::new(),
+        link: None,
+        tab: None,
+        front: None,
+        question: "Confirm clause 4?".into(),
+        headline: "Confirm clause 4?".into(),
+        context: None,
+        assumption: None,
+        options: Vec::new(),
+        pick: None,
+        against: None,
+        evidence: Vec::new(),
+        opened: Vec::new(),
+        action: None,
+        brief: None,
+        place: None,
+        can_hand_back: true,
+        multi: false,
+        raised_at: epoch_ms(),
+        state: CallState::Open,
+        snoozed_until: None,
+        answer: None,
+        outcome: None,
+        proof: None,
+        lane: AttentionLane::Immediate,
+        deck_release_at: None,
+        outbound_hold: false,
+        work: None,
+        task_id: Some(msa_id),
+        work_id: Some(format!("#{msa_id}")),
+    };
+    let view = work_stream(
+        &core,
+        &folder,
+        WorkFoldContext {
+            now_ms: epoch_ms(),
+            calls: vec![stale_call],
+            ..WorkFoldContext::default()
+        },
+    );
+    let item = view
+        .find(&format!("task:{msa_id}"))
+        .expect("done work item");
+    assert_eq!(item.state, WorkState::Done);
+    assert_eq!(
+        item.one_line_summary,
+        "Redline approved and sent to counterparty"
+    );
+
+    // Closing an Asked card directly via `change_card(status: Done)` also completes cleanly without commit.
+    let compliance_id = asked(
+        &core,
+        "chief",
+        "Complete SOC2 vendor questionnaire",
+        &[],
+        None,
+    )
+    .unwrap();
+    handed(
+        &core,
+        "chief",
+        &["legal-worker".into()],
+        &[compliance_id],
+        Some("SOC2 questionnaire"),
+        true,
+        true,
+    );
+    turn_ended(&core, "chief");
+    change_card(
+        &core,
+        &folder,
+        &By::Person,
+        compliance_id,
+        Changes {
+            status: Some(CardStatus::Done),
+            result: Some("Submitted questionnaire PDF".to_owned()),
+            ..Changes::default()
+        },
+    )
+    .unwrap();
+    let compliance = ask(&core, &folder, compliance_id).unwrap();
+    assert!(compliance.is_completed());
+    assert_eq!(compliance.status(), CardStatus::Done);
+    assert_eq!(compliance.commit, None);
+}

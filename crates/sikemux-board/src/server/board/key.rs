@@ -237,6 +237,7 @@ impl Card {
         self.recordings.sort_by_key(|recording| recording.at);
         self.arrivals.sort_by_key(|arrival| arrival.at);
         self.checked = self.checked.take().or(other.checked);
+        self.add_subject_keys(&other.subject_keys);
         self.goal.merge(other.goal);
     }
 }

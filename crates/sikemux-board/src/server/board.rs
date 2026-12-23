@@ -232,6 +232,13 @@ pub struct Card {
     /// Hot rollup summary for Standing Works; full run history lives in `<data_dir>/runs/`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) standing: Option<sikemux_view::work::StandingSummary>,
+    /// Domain-agnostic correlation keys (e.g. `github:pr:owner/repo#42`, `sentry:issue:PROJ-1`,
+    /// `linear:ENG-42`, `mail:thread:abc`, `stripe:invoice:in_123`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subject_keys: Vec<String>,
+    /// Trigger card that finished with a quiet no-op outcome and stays suppressed from Done feeds.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) quiet_noop: bool,
 }
 
 fn is_internal_tier(tier: &sikemux_view::work::WorkTrustTier) -> bool {
@@ -245,6 +252,39 @@ fn is_finite_lifecycle(lifecycle: &sikemux_view::work::WorkLifecycle) -> bool {
 impl Card {
     pub fn is_standing(&self) -> bool {
         self.lifecycle.is_standing()
+    }
+
+    pub fn canonical_subject_keys(&self) -> Vec<String> {
+        arrival::keys_from_card(self)
+    }
+
+    pub fn add_subject_keys(&mut self, keys: &[String]) -> bool {
+        let mut changed = false;
+        for raw in keys {
+            let Some(norm) = arrival::normalize_subject_key(raw) else {
+                continue;
+            };
+            if self.subject_keys.len() >= arrival::MAX_SUBJECT_KEYS {
+                break;
+            }
+            if !self
+                .subject_keys
+                .iter()
+                .any(|existing| arrival::normalize_subject_key(existing).as_deref() == Some(&norm))
+            {
+                self.subject_keys.push(norm);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    pub fn is_quiet_noop(&self) -> bool {
+        self.quiet_noop
+            || (self.trigger.is_some()
+                && self.asked.is_none()
+                && self.status == CardStatus::Done
+                && self.result.as_deref().is_some_and(arrival::is_noop_outcome))
     }
 }
 
@@ -305,6 +345,56 @@ impl Board {
         (self.cards.iter())
             .filter(|card| card.owner_id() == Some(agent) && card.status != CardStatus::Done)
             .max_by_key(|card| card.work_rank())
+    }
+
+    /// Finds the best Finite Work card matching any key in `keys` (open/active first, then
+    /// recently closed within the 7-day reopen window). Never matches `Standing` Work.
+    pub fn find_by_subject(&self, keys: &[String]) -> Option<&Card> {
+        self.find_by_subject_at(keys, epoch_ms())
+    }
+
+    pub fn find_by_subject_at(&self, keys: &[String], now: u64) -> Option<&Card> {
+        let id = self.find_by_subject_id_at(keys, now)?;
+        self.card(id).ok()
+    }
+
+    pub(crate) fn find_by_subject_id_at(&self, keys: &[String], now: u64) -> Option<u64> {
+        let normalized: Vec<String> = keys
+            .iter()
+            .filter_map(|raw| arrival::normalize_subject_key(raw))
+            .collect();
+        if normalized.is_empty() {
+            return None;
+        }
+        let matches_any = |card: &Card| {
+            let card_keys = card.canonical_subject_keys();
+            normalized.iter().any(|wanted| card_keys.contains(wanted))
+        };
+        let active = self
+            .cards
+            .iter()
+            .filter(|card| {
+                !card.is_standing()
+                    && card.dropped.is_none()
+                    && card.status != CardStatus::Done
+                    && matches_any(card)
+            })
+            .max_by_key(|card| (card.updated_at, card.id));
+        if let Some(card) = active {
+            return Some(card.id);
+        }
+        self.cards
+            .iter()
+            .filter(|card| {
+                !card.is_standing()
+                    && card.dropped.is_none()
+                    && card.status == CardStatus::Done
+                    && now.saturating_sub(card.ended_at().max(card.updated_at))
+                        <= arrival::REOPEN_WINDOW_MS
+                    && matches_any(card)
+            })
+            .max_by_key(|card| (card.updated_at, card.id))
+            .map(|card| card.id)
     }
 
     pub fn empty(key: &str, folder: &str) -> Self {

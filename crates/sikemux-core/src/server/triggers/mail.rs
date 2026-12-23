@@ -964,11 +964,12 @@ pub(crate) fn dispatch_inbound_event(
             continue;
         }
 
-        // Board trigger: creates a card carrying the sanitized `<untrusted_mail>` envelope.
+        // Board trigger: correlates by mail thread key and derives human subject title.
         if let Some(project) = trigger.board.clone() {
+            let mail_subject = build_mail_subject(event);
             let core = core.clone();
             tokio::spawn(async move {
-                on_board(core, &trigger, &project, Some(&fired_req), None).await;
+                on_board(core, &trigger, &project, Some(&fired_req), mail_subject).await;
             });
             continue;
         }
@@ -993,6 +994,52 @@ pub(crate) fn dispatch_inbound_event(
     }
 }
 
+pub(super) fn sanitize_mail_subject_title(raw: &str) -> Option<String> {
+    let cleaned = crate::text::one_line(raw);
+    if cleaned.is_empty() {
+        return None;
+    }
+    // Strip tokens containing `@` so no PII email addresses leak into card titles (Rule #15).
+    let filtered = cleaned
+        .split_whitespace()
+        .filter(|tok| !tok.contains('@'))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let title = crate::text::clipped_line(&filtered, 140);
+    (!title.is_empty()).then_some(title)
+}
+
+pub(super) fn build_mail_subject(
+    event: &InboundMailEvent,
+) -> Option<crate::server::board::Subject> {
+    let mut keys = Vec::new();
+    let thread = event.thread_id.trim();
+    if !thread.is_empty() {
+        keys.push(format!("mail:thread:{thread}"));
+    } else if let Some(mid) = event
+        .message_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        keys.push(format!("mail:message:{mid}"));
+    }
+    let title = sanitize_mail_subject_title(&event.subject);
+    if keys.is_empty() && title.is_none() {
+        return None;
+    }
+    Some(crate::server::board::Subject {
+        about: if !thread.is_empty() {
+            format!("mail:thread:{thread}")
+        } else {
+            String::new()
+        },
+        head: None,
+        keys,
+        title,
+    })
+}
+
 fn build_mail_fired_request(
     account_alias: &str,
     event: &InboundMailEvent,
@@ -1014,6 +1061,8 @@ fn build_mail_fired_request(
             value: mid.clone(),
         });
     }
+    let summary = sanitize_mail_subject_title(&event.subject)
+        .unwrap_or_else(|| format!("New email in {account_alias}"));
     FiredRequest {
         method: "MAIL".to_owned(),
         received: when(epoch_ms()),
@@ -1022,7 +1071,7 @@ fn build_mail_fired_request(
         body: envelope,
         body_tree: None,
         sender: None,
-        summary: Some(format!("New email in {account_alias}")),
+        summary: Some(summary),
     }
 }
 

@@ -242,8 +242,8 @@ pub(super) async fn on_board(
     };
     let here = core.remote().core_id().unwrap_or_default();
     let fired = (trigger.id, here.as_str());
-    let title = &trigger.title;
-    match super::super::board::add_for_trigger(&core, project, fired, title, &details, subject) {
+    let title = derive_board_trigger_title(trigger, request, subject.as_ref());
+    match super::super::board::add_for_trigger(&core, project, fired, &title, &details, subject) {
         Ok(went) => {
             super::super::board::hand_off::carry(core.clone(), project.to_owned(), went).await
         }
@@ -252,6 +252,25 @@ pub(super) async fn on_board(
             trigger.id
         ),
     }
+}
+
+pub(super) fn derive_board_trigger_title(
+    trigger: &Trigger,
+    request: Option<&FiredRequest>,
+    subject: Option<&Subject>,
+) -> String {
+    let candidate = subject
+        .and_then(|sub| sub.title.as_deref())
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .or_else(|| {
+            request
+                .and_then(|req| req.summary.as_deref())
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+        })
+        .unwrap_or(&trigger.title);
+    crate::text::clipped_line(candidate, 160)
 }
 
 fn taint_agent_for_trigger(core: &Core, trigger: &Trigger, agent_id: &str, has_request: bool) {
@@ -817,4 +836,123 @@ pub(crate) fn stood_down(
     }
     super::super::board::triggers_changed(core, project_folder);
     core.changed(What::Read(super::super::changed::Topic::Playbook));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::triggers::{github, hooks, mail};
+
+    fn sample_trigger(title: &str) -> Trigger {
+        Trigger {
+            id: 1,
+            agent_id: "chief".to_owned(),
+            board: Some("/project".to_owned()),
+            work_project: None,
+            work_id: None,
+            title: title.to_owned(),
+            prompt: "Handle event".to_owned(),
+            when: TriggerWhen::Webhook {
+                url: "https://hook.test/1".to_owned(),
+            },
+            next_at: None,
+            hook_id: Some("hk_1".to_owned()),
+            paused: None,
+            ci: None,
+            park: None,
+            rundeck: None,
+            check: None,
+            watch: None,
+            mail: None,
+            webhook_filter: None,
+            stopped: None,
+            set: None,
+            held: Vec::new(),
+            dropped: 0,
+            from_github: false,
+        }
+    }
+
+    #[test]
+    fn trigger_cards_derive_human_subject_titles_across_github_sentry_stripe_and_mail() {
+        let trigger = sample_trigger("raw-trigger-name");
+
+        // 1. GitHub PR event derives `PR #455: Harden auth` and canonical key.
+        let gh_headers = vec![("X-GitHub-Event".to_owned(), "pull_request".to_owned())];
+        let gh_body = serde_json::json!({
+            "action": "opened",
+            "number": 455,
+            "pull_request": { "number": 455, "title": "Harden auth", "head": { "sha": "abc" } },
+            "repository": { "full_name": "nodelike/sikemux" },
+            "sender": { "type": "User", "login": "alice" }
+        })
+        .to_string();
+        let github::Read::About(Some(gh_sub)) = github::read(&gh_headers, gh_body.as_bytes())
+        else {
+            panic!("expected github subject");
+        };
+        assert_eq!(gh_sub.keys, vec!["github:pr:nodelike/sikemux#455"]);
+        assert_eq!(
+            derive_board_trigger_title(&trigger, None, Some(&gh_sub)),
+            "PR #455: Harden auth"
+        );
+
+        // 2. Sentry webhook derives shortId + title and canonical key.
+        let sentry_body = serde_json::json!({
+            "data": { "issue": { "shortId": "SIKEMUX-API-M", "title": "Timeout in sync" } }
+        })
+        .to_string();
+        let sentry_sub = hooks::generic_subject(&[], sentry_body.as_bytes()).unwrap();
+        assert_eq!(sentry_sub.keys, vec!["sentry:issue:SIKEMUX-API-M"]);
+        assert_eq!(
+            derive_board_trigger_title(&trigger, None, Some(&sentry_sub)),
+            "SIKEMUX-API-M: Timeout in sync"
+        );
+
+        // 3. Stripe webhook (non-dev finance) derives object title and canonical key.
+        let stripe_body = serde_json::json!({
+            "type": "invoice.payment_failed",
+            "data": { "object": { "object": "invoice", "id": "in_123", "number": "INV-2026-09" } }
+        })
+        .to_string();
+        let stripe_sub = hooks::generic_subject(&[], stripe_body.as_bytes()).unwrap();
+        assert_eq!(stripe_sub.keys, vec!["stripe:invoice:in_123"]);
+        assert_eq!(
+            derive_board_trigger_title(&trigger, None, Some(&stripe_sub)),
+            "Stripe invoice in_123: INV-2026-09"
+        );
+
+        // 4. Mail event derives thread key and strips email addresses from title (Rule #15).
+        let mail_event = mail::InboundMailEvent {
+            thread_id: "thr_77".to_owned(),
+            subject: "Renewal redline from legal@vendor.com for Q4".to_owned(),
+            ..Default::default()
+        };
+        let mail_sub = mail::build_mail_subject(&mail_event).unwrap();
+        assert_eq!(mail_sub.keys, vec!["mail:thread:thr_77"]);
+        assert_eq!(
+            derive_board_trigger_title(&trigger, None, Some(&mail_sub)),
+            "Renewal redline from for Q4"
+        );
+
+        // 5. Fallback to FiredRequest.summary when Subject has no title, then trigger.title.
+        let req = FiredRequest {
+            method: "POST".to_owned(),
+            received: "now".to_owned(),
+            query: String::new(),
+            headers: Vec::new(),
+            body: String::new(),
+            body_tree: None,
+            sender: None,
+            summary: Some("Webhook summary title".to_owned()),
+        };
+        assert_eq!(
+            derive_board_trigger_title(&trigger, Some(&req), None),
+            "Webhook summary title"
+        );
+        assert_eq!(
+            derive_board_trigger_title(&trigger, None, None),
+            "raw-trigger-name"
+        );
+    }
 }

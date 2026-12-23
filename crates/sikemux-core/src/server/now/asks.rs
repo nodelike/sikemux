@@ -25,6 +25,9 @@ const TITLE_CHARS: usize = 160;
 const SHOWN_IN_BUILD_MS: u64 = 24 * 60 * 60 * 1000;
 /// The same words to the same agent within this long are one ask, sent again.
 const SAME_ASK_MS: u64 = 10 * 60 * 1000;
+/// Rapid follow-up steering messages sent to the same agent while its unbound turn is still active
+/// coalesce into that same ask instead of spawning duplicate standalone Work cards.
+const STEERING_BURST_MS: u64 = 15_000;
 /// The most pages, and the most files, an ask keeps of what was opened while it was answered.
 const MOST_OPENED: usize = 24;
 /// The most the person sent under one ask that it keeps, the ask itself and the latest.
@@ -215,8 +218,40 @@ pub(crate) fn asked(
         images: images.clone(),
         call: None,
     };
+    let subject_keys = crate::server::board::arrival::extract_keys_from_text(text);
     let mut id = None;
     change_in(core, &folder, |board, at| {
+        if !subject_keys.is_empty() {
+            if let Some(existing_id) = board.find_by_subject_at(&subject_keys, at).map(|c| c.id) {
+                if let Ok(card) = board.card_mut(existing_id) {
+                    card.add_subject_keys(&subject_keys);
+                    if card.asked().is_some() {
+                        card.change_asked(at, |asked| {
+                            if asked.to == agent && !asked.is_completed() {
+                                asked.in_turn = true;
+                            }
+                            asked.said.push(said);
+                            if asked.said.len() > MOST_SAID {
+                                asked.said.remove(1);
+                            }
+                        });
+                    } else {
+                        let adding = crate::server::board::Adding {
+                            title: title.clone(),
+                            details: said.text,
+                            subject_keys: subject_keys.clone(),
+                            ..crate::server::board::Adding::default()
+                        };
+                        crate::server::board::arrival::keep(card, &adding);
+                        if card.status == crate::server::board::CardStatus::Done {
+                            card.status = crate::server::board::CardStatus::Open;
+                        }
+                    }
+                    id = Some(existing_id);
+                    return true;
+                }
+            }
+        }
         let again = asks(board).find(|(card, asked)| {
             asked.to == agent
                 && card.title() == title
@@ -227,6 +262,36 @@ pub(crate) fn asked(
             id = Some(again.id);
             return false;
         }
+        // Coalesce rapid multi-message steering bursts sent while an unbound ask is still mid-turn,
+        // unless the follow-up introduces a distinct explicit subject key.
+        let burst_target = if subject_keys.is_empty() {
+            asks(board)
+                .filter(|(card, asked)| {
+                    asked.to == agent
+                        && asked.in_turn
+                        && asked.owners.is_empty()
+                        && !asked.is_completed()
+                        && at.saturating_sub(asked.said.last().map(|s| s.at).unwrap_or(card.at()))
+                            < STEERING_BURST_MS
+                })
+                .max_by_key(|(card, _)| (card.at(), card.id))
+                .map(|(card, _)| card.id)
+        } else {
+            None
+        };
+        if let Some(target_id) = burst_target {
+            if let Ok(card) = board.card_mut(target_id) {
+                card.add_subject_keys(&subject_keys);
+                card.change_asked(at, |asked| {
+                    asked.said.push(said);
+                    if asked.said.len() > MOST_SAID {
+                        asked.said.remove(1);
+                    }
+                });
+                id = Some(target_id);
+                return true;
+            }
+        }
         let asked = Asked {
             to: agent.to_owned(),
             images,
@@ -234,7 +299,13 @@ pub(crate) fn asked(
             in_turn: true,
             ..Asked::default()
         };
-        id = Some(board.ask(title, at, asked));
+        let new_id = board.ask(title, at, asked);
+        if !subject_keys.is_empty() {
+            if let Ok(card) = board.card_mut(new_id) {
+                card.add_subject_keys(&subject_keys);
+            }
+        }
+        id = Some(new_id);
         true
     });
     id
@@ -355,10 +426,14 @@ pub(crate) fn desks_moved(
     });
 }
 
-/// `from` started or messaged `to`: the asks of its turn go with it when it hands them on as
-/// `work`, and so do the asks of its project named. When `spawn` is true, asks currently owned by
-/// `from` propagate transitively to its spawned child agents. A start's `task` names those that
-/// have no name yet.
+/// `from` started or messaged `to`:
+/// - When `named` specifies explicit task id(s), binds ONLY those exact card(s) (never broadcasts
+///   to sibling `in_turn` cards).
+/// - When `work` is true without `named`, binds ONLY the single latest unbound `in_turn` card for
+///   `from` (falling back to the single latest active `in_turn` card if none is unbound), never
+///   broadcast-stamping unrelated `in_turn` cards.
+/// - When `spawn` is true (without `named` or matching `in_turn` work), propagates non-completed
+///   asks currently owned by `from` transitively to spawned children.
 pub(crate) fn handed(
     core: &Core,
     from: &str,
@@ -373,13 +448,64 @@ pub(crate) fn handed(
     }
     let holders: Vec<Holder> = to.iter().map(|agent| holder(core, agent)).collect();
     let home = folder_of_agent(core, from);
+
+    // Pick at most ONE target `in_turn` ask when `work` is true and no explicit `named` task was
+    // passed so sibling `in_turn` cards are never broadcast-stamped with the same title/owner.
+    let single_in_turn: Option<(String, u64)> = if named.is_empty() && work {
+        let state = core.boards().state.locked();
+        let candidates: Vec<(String, u64, u64, bool)> = state
+            .boards
+            .values()
+            .filter(|board| home.as_deref().is_none_or(|h| h == board.folder()))
+            .flat_map(|board| {
+                let folder = board.folder().to_owned();
+                asks(board)
+                    .filter(|(_, asked)| asked.to == from && asked.in_turn && !asked.is_completed())
+                    .map(move |(card, asked)| {
+                        (folder.clone(), card.id, card.at(), asked.owners.is_empty())
+                    })
+            })
+            .collect();
+        candidates
+            .iter()
+            .filter(|(_, _, _, unbound)| *unbound)
+            .max_by_key(|(_, id, at, _)| (*at, *id))
+            .or_else(|| candidates.iter().max_by_key(|(_, id, at, _)| (*at, *id)))
+            .map(|(folder, id, _, _)| (folder.clone(), *id))
+    } else {
+        None
+    };
+
+    let propagate_owned = named.is_empty() && spawn && single_in_turn.is_none();
+    let owned_count = if propagate_owned {
+        let state = core.boards().state.locked();
+        state
+            .boards
+            .values()
+            .flat_map(asks)
+            .filter(|(_, asked)| {
+                !asked.is_completed() && asked.owners.iter().any(|owner| owner.agent == from)
+            })
+            .count()
+    } else {
+        0
+    };
+
     let mut marked = Vec::new();
     change(core, |board, at| {
         let names_here = home.as_deref() == Some(board.folder());
+        let folder = board.folder().to_owned();
         each_ask(board, at, |id, asked| {
-            let ours = (work && asked.to == from && asked.in_turn)
-                || (spawn && asked.owners.iter().any(|owner| owner.agent == from));
-            if !ours && !(names_here && named.contains(&id)) {
+            let selected = if !named.is_empty() {
+                names_here && named.contains(&id)
+            } else if let Some((ref target_folder, target_id)) = single_in_turn {
+                folder == *target_folder && id == target_id
+            } else if propagate_owned {
+                !asked.is_completed() && asked.owners.iter().any(|owner| owner.agent == from)
+            } else {
+                false
+            };
+            if !selected {
                 return false;
             }
             let mut changed = false;
@@ -395,9 +521,12 @@ pub(crate) fn handed(
                 asked.last_owners.clear();
                 changed = true;
             }
-            if let Some(task) = task.filter(|_| asked.name.is_none()) {
-                asked.name = Some(clipped_line(task, TITLE_CHARS));
-                changed = true;
+            let may_name = !propagate_owned || owned_count == 1;
+            if may_name {
+                if let Some(task) = task.filter(|_| asked.name.is_none()) {
+                    asked.name = Some(clipped_line(task, TITLE_CHARS));
+                    changed = true;
+                }
             }
             changed
         })
@@ -436,7 +565,7 @@ pub(crate) fn work_read(core: &Core, agent: &str) {
             let Some(held) = asked.owners.iter().find(|holder| holder.agent == agent) else {
                 return false;
             };
-            if asked.in_turn || !moved(now.as_ref(), held) {
+            if asked.in_turn || asked.is_completed() || !moved(now.as_ref(), held) {
                 return false;
             }
             let Some(fix) = fix.as_ref() else {
@@ -460,8 +589,13 @@ fn has_open_ask(core: &Core, agent: &str) -> bool {
     let state = core.boards().state.locked();
     state.boards.values().any(|board| {
         asks(board).any(|(_, asked)| {
+            if asked.completed_at.is_some() && asked.commit.is_none() {
+                return false;
+            }
             asked.owners.iter().any(|holder| holder.agent == agent)
-                || asked.in_build_at.is_none() && asked.landed_by.as_deref() == Some(agent)
+                || (asked.commit.is_some()
+                    && asked.in_build_at.is_none()
+                    && asked.landed_by.as_deref() == Some(agent))
         })
     })
 }
@@ -525,6 +659,12 @@ pub(crate) fn closing(core: &Core, agent: &str) {
         let changed = each_ask(board, at, |id, asked| {
             let mid_turn = asked.to == agent && asked.in_turn;
             let held = asked.owners.iter().find(|holder| holder.agent == agent);
+            if asked.is_completed() {
+                asked.owners.retain(|holder| holder.agent != agent);
+                asked.in_turn &= !mid_turn;
+                done = true;
+                return true;
+            }
             let Some(moved) = held.map(|held| moved(now.as_ref(), held)) else {
                 if mid_turn && asked.owners.is_empty() {
                     asked.in_turn = false;
@@ -536,13 +676,13 @@ pub(crate) fn closing(core: &Core, agent: &str) {
             if let Some(fix) = fix.as_ref().filter(|_| moved) {
                 reached(asked, fix, at);
             }
-            done |= asked.in_build_at.is_some();
+            done |= asked.in_build_at.is_some() || asked.is_completed();
             asked.owners.retain(|holder| holder.agent != agent);
             if !asked.last_owners.iter().any(|prev| prev == agent) {
                 asked.last_owners.push(agent.to_owned());
             }
             asked.in_turn &= !mid_turn;
-            if !asked.owners.is_empty() || asked.commit.is_some() {
+            if !asked.owners.is_empty() || asked.is_completed() {
                 return true;
             }
             if !moved && !mid_turn {
@@ -611,9 +751,10 @@ pub(super) fn of_project(core: &Core, folder: &str, at: u64) -> Vec<NowAsk> {
     };
     let mut shown: Vec<NowAsk> = asks(board)
         .filter(|(_, asked)| {
-            asked
-                .in_build_at
-                .is_none_or(|since| at.saturating_sub(since) < SHOWN_IN_BUILD_MS)
+            !(asked.completed_at.is_some() && asked.commit.is_none())
+                && asked
+                    .in_build_at
+                    .is_none_or(|since| at.saturating_sub(since) < SHOWN_IN_BUILD_MS)
         })
         .map(|(card, asked)| {
             let (stand, since) = match (asked.in_build_at, &asked.commit, asked.nobody_since) {
@@ -674,7 +815,7 @@ pub(crate) fn with_nobody_untold(core: &Core) -> Vec<Untold> {
     let state = core.boards().state.locked();
     (state.boards.values())
         .flat_map(|board| asks(board).map(move |(card, asked)| (board, card, asked)))
-        .filter(|(_, _, asked)| asked.commit.is_none() && asked.in_build_at.is_none())
+        .filter(|(_, _, asked)| !asked.is_completed() && asked.in_build_at.is_none())
         .filter_map(|(board, card, asked)| {
             let since = asked.nobody_since?;
             (asked.told_since != Some(since)).then(|| Untold {
@@ -756,7 +897,32 @@ pub(crate) fn done(core: &Core, request: &HarnessRequest) -> Result<Value, Strin
     let named = (request.params.get("commit").and_then(Value::as_str))
         .map(str::trim)
         .filter(|it| !it.is_empty());
+    let outcome = (request.params.get("result").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|it| !it.is_empty());
     let Some(named) = named else {
+        if let Some(result) = outcome {
+            change_in(core, &folder, |board, at| {
+                let Ok(card) = board.card_mut(id) else {
+                    return false;
+                };
+                card.set_result(Some(result.to_owned()));
+                card.change_asked(at, |asked| {
+                    asked.completed_at = Some(at);
+                    asked.completed_by = Some(agent.to_owned());
+                    asked.outcome = Some(result.to_owned());
+                    asked.landed_by = None;
+                    asked.nobody_since = None;
+                    asked.in_turn = false;
+                    asked.owners.clear();
+                })
+                .is_some()
+            });
+            for who in affected {
+                finish_person_work(core, &who, who == agent);
+            }
+            return Ok(json!({ "closed": id, "result": result }));
+        }
         change_in(core, &folder, |board, _| {
             board.forget_answered(|card| card.id == id)
         });
@@ -772,9 +938,17 @@ pub(crate) fn done(core: &Core, request: &HarnessRequest) -> Result<Value, Strin
         let Ok(card) = board.card_mut(id) else {
             return false;
         };
+        if let Some(result) = outcome {
+            card.set_result(Some(result.to_owned()));
+        }
         card.change_asked(at, |asked| {
             asked.commit = Some(commit.clone());
             asked.landed_at.get_or_insert(at);
+            asked.completed_at.get_or_insert(at);
+            asked.completed_by = Some(agent.to_owned());
+            if let Some(result) = outcome {
+                asked.outcome = Some(result.to_owned());
+            }
             asked.landed_by = None;
             asked.nobody_since = None;
             asked.in_turn = false;

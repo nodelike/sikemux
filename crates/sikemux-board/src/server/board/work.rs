@@ -144,7 +144,7 @@ pub(crate) fn fold_board_and_context(
         for card in board
             .cards
             .iter()
-            .filter(|card| card.listed() && card.dropped.is_none())
+            .filter(|card| card.listed() && card.dropped.is_none() && !card.is_quiet_noop())
         {
             let matched_call = match_call_for_card(card, &open_calls, &consumed_calls);
             if let Some(call) = matched_call {
@@ -201,6 +201,9 @@ fn match_call_for_card<'a>(
     open_calls: &[&'a PersonCall],
     consumed: &HashSet<String>,
 ) -> Option<&'a PersonCall> {
+    if card.status == CardStatus::Done || card.dropped.is_some() {
+        return None;
+    }
     if let Some(linked) = open_calls.iter().copied().find(|call| {
         !consumed.contains(&call.id)
             && (call.task_id == Some(card.id) || card.active_asks.iter().any(|id| id == &call.id))

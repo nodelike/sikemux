@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use serde_json::Value;
 use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;
 use sikemux_view::chat::{FiredRequest, RequestHeader, TriggerWhen};
@@ -378,7 +379,7 @@ pub(crate) fn delivered(core: &Arc<Core>, delivery: HookDelivery) -> Result<(), 
         let subject = match github::read(&delivery.headers, &delivery.body) {
             github::Read::Quiet => return Ok(()),
             github::Read::About(subject) => subject,
-            github::Read::Elsewhere => None,
+            github::Read::Elsewhere => generic_subject(&delivery.headers, &delivery.body),
         };
         let request = fired_request(delivery);
         let core = core.clone();
@@ -399,8 +400,82 @@ pub(crate) fn delivered(core: &Arc<Core>, delivery: HookDelivery) -> Result<(), 
     Ok(())
 }
 
+/// Extracts domain-agnostic correlation keys and human subject title from structured non-GitHub
+/// webhook JSON payloads (e.g. Sentry issues, Linear issues, Stripe objects, or explicit
+/// `subjectKey`/`subject_key` envelopes).
+pub(super) fn generic_subject(
+    _headers: &[(String, String)],
+    body: &[u8],
+) -> Option<crate::server::board::Subject> {
+    let json: Value = serde_json::from_slice(body).ok()?;
+    let text = |path: &str| {
+        json.pointer(path)
+            .and_then(Value::as_str)
+            .map(crate::text::one_line)
+            .filter(|line| !line.is_empty())
+    };
+    // Explicit domain-agnostic `subjectKey` / `subject_key`
+    if let Some(key) = text("/subjectKey").or_else(|| text("/subject_key")) {
+        let title = text("/title").or_else(|| text("/subject"));
+        return Some(crate::server::board::Subject {
+            about: key.clone(),
+            head: None,
+            keys: vec![key],
+            title,
+        });
+    }
+    // Sentry issue alert webhook
+    if let Some(short_id) = text("/data/issue/shortId").or_else(|| text("/data/event/issue_id")) {
+        let issue_title = text("/data/issue/title").or_else(|| text("/data/event/title"));
+        let title = match issue_title {
+            Some(t) => Some(format!("{short_id}: {t}")),
+            None => Some(format!("Sentry issue {short_id}")),
+        };
+        return Some(crate::server::board::Subject {
+            about: short_id.clone(),
+            head: None,
+            keys: vec![format!("sentry:issue:{short_id}")],
+            title,
+        });
+    }
+    // Linear webhook
+    if let Some(identifier) = text("/data/identifier") {
+        let issue_title = text("/data/title");
+        let title = match issue_title {
+            Some(t) => Some(format!("{identifier}: {t}")),
+            None => Some(identifier.clone()),
+        };
+        return Some(crate::server::board::Subject {
+            about: identifier.clone(),
+            head: None,
+            keys: vec![format!("linear:{identifier}")],
+            title,
+        });
+    }
+    // Stripe webhook (`data.object.object` + `data.object.id`)
+    if let (Some(kind), Some(obj_id)) = (text("/data/object/object"), text("/data/object/id")) {
+        let detail = text("/data/object/number")
+            .or_else(|| text("/data/object/description"))
+            .or_else(|| text("/type"));
+        let title = match detail {
+            Some(d) => Some(format!("Stripe {kind} {obj_id}: {d}")),
+            None => Some(format!("Stripe {kind} {obj_id}")),
+        };
+        let key = format!("stripe:{kind}:{obj_id}");
+        return Some(crate::server::board::Subject {
+            about: key.clone(),
+            head: None,
+            keys: vec![key],
+            title,
+        });
+    }
+    None
+}
+
 fn fired_request(delivery: HookDelivery) -> FiredRequest {
-    let (sender, summary) = github::named(&delivery.headers, &delivery.body);
+    let (sender, github_summary) = github::named(&delivery.headers, &delivery.body);
+    let summary = github_summary
+        .or_else(|| generic_subject(&delivery.headers, &delivery.body).and_then(|sub| sub.title));
     let mut body = String::from_utf8_lossy(&delivery.body).into_owned();
     if body.len() > MAX_REQUEST_BYTES {
         let mut cut = MAX_REQUEST_BYTES;
