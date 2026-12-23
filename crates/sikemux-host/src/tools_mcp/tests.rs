@@ -3052,3 +3052,147 @@ fn every_merged_family_property_is_a_superset_of_its_member_actions() {
         check_family_superset(&decl, &members);
     }
 }
+
+#[test]
+fn external_mcp_servers_stay_deferred_from_tools_list_and_discoverable_via_guide_and_call(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let manifest = Manifest::load().with_git(true).offering(false);
+    let baseline = Offer::with(
+        Manifest::load().with_git(true).offering(false),
+        Some(Vec::new()),
+    );
+    let noop = |_method: &str, _params: &Value| -> Result<Value, String> { Ok(json!([])) };
+    let baseline_list = list(&baseline, &noop);
+
+    // Connect 12 external MCP servers (120 tools total), mimicking an org with many third-party MCPs.
+    let mut external_tools = Vec::new();
+    for server_idx in 0..12usize {
+        let (slug, label) = if server_idx == 7 {
+            ("billing", "Stripe Billing")
+        } else {
+            ("connector", "External Connector")
+        };
+        let family_name = if server_idx == 7 {
+            slug.to_owned()
+        } else {
+            format!("{slug}{server_idx}")
+        };
+        let family_desc = format!("{label} {server_idx}: external MCP server");
+        for tool_idx in 0..10usize {
+            let (raw_name, desc, prop) = if server_idx == 7 && tool_idx == 4 {
+                (
+                    "refund_invoice",
+                    "Refund a customer payment invoice in Stripe billing",
+                    "invoiceId",
+                )
+            } else {
+                ("list_records", "List generic external records", "cursor")
+            };
+            let action = if server_idx == 7 && tool_idx == 4 {
+                raw_name.to_owned()
+            } else {
+                format!("{raw_name}_{tool_idx}")
+            };
+            let tool: Tool = serde_json::from_value(json!({
+                "name": format!("{family_name}_{action}"),
+                "method": format!("run:{raw_name}"),
+                "description": desc,
+                "properties": { prop: { "type": "string" } },
+                "required": [prop],
+                "gatewayOnly": true,
+                "family": { "name": family_name, "description": family_desc }
+            }))?;
+            external_tools.push(tool);
+        }
+    }
+    assert_eq!(external_tools.len(), 120);
+
+    let offer = Offer::with(manifest, Some(external_tools));
+    let with_externals_list = list(&offer, &noop);
+
+    // Upfront tools/list overhead stays completely flat even with 12 external MCP servers.
+    assert_eq!(with_externals_list.len(), baseline_list.len());
+    assert_eq!(
+        serde_json::to_vec(&with_externals_list)?.len(),
+        serde_json::to_vec(&baseline_list)?.len()
+    );
+
+    // Deferred tools remain discoverable via guide query (both exact-name boost and description BM25).
+    let exact_reply = call(
+        &offer,
+        &noop,
+        &noop,
+        "guide",
+        &json!({ "query": "billing_refund_invoice" }),
+    );
+    let exact_text = exact_reply
+        .pointer("/content/0/text")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    assert!(
+        exact_text.contains("billing (action: \"refund_invoice\")"),
+        "expected exact match in guide search, got: {exact_text}"
+    );
+
+    let semantic_reply = call(
+        &offer,
+        &noop,
+        &noop,
+        "guide",
+        &json!({ "query": "refund customer payment invoice" }),
+    );
+    let semantic_text = semantic_reply
+        .pointer("/content/0/text")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    assert!(
+        semantic_text.contains("billing (action: \"refund_invoice\")"),
+        "expected BM25 match in guide search, got: {semantic_text}"
+    );
+
+    // Schema inspection works on the deferred tool.
+    let schema_reply = call(
+        &offer,
+        &noop,
+        &noop,
+        "guide",
+        &json!({ "tool": "billing_refund_invoice" }),
+    );
+    let schema_text = schema_reply
+        .pointer("/content/0/text")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    assert!(
+        schema_text.contains("invoiceId"),
+        "expected invoiceId parameter in tool schema, got: {schema_text}"
+    );
+
+    // Invoking the deferred tool through `call` routes cleanly to `plugins.call`.
+    let invoked = Mutex::new(Vec::<(String, Value)>::new());
+    let patient = |method: &str, params: &Value| -> Result<Value, String> {
+        invoked.locked().push((method.to_owned(), params.clone()));
+        Ok(json!({ "refunded": true }))
+    };
+    let run_reply = call(
+        &offer,
+        &noop,
+        &patient,
+        GATEWAY_CALL,
+        &json!({
+            "name": "billing",
+            "arguments": { "action": "refund_invoice", "invoiceId": "inv_42" }
+        }),
+    );
+    assert_eq!(run_reply.get("isError"), Some(&Value::Bool(false)));
+    let calls = invoked.locked();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls.first().map(|(m, _)| m.as_str()), Some("plugins.call"));
+    assert_eq!(
+        calls
+            .first()
+            .and_then(|(_, p)| p.get("tool"))
+            .and_then(Value::as_str),
+        Some("billing_refund_invoice")
+    );
+    Ok(())
+}
