@@ -20,9 +20,12 @@ made for other apps.
 - The project tree stays a tree: spine, tick, bare icons, and the current page
   in the accent, not filled pills.
 - Picker rows stay one line.
-- A selection on a Markdown artifact hugs the picked glyphs (an accent tint, never the
-  full-width block fill) and floats a small "Add to chat" pill beside it that quotes the words
-  into the artifact's own composer.
+- A selection on any artifact floats a small "Add to chat" pill above it (below near the top,
+  never under the composer) that quotes the words inline at the caret of the artifact's own
+  composer, as the same reply chip a chat reply writes. The pill wears the window's popover
+  theme (fill, hairline, ink, accent, font), never the page's, so it reads as app chrome over
+  any page. On Markdown the selection hugs the picked glyphs (an accent tint, never the
+  full-width block fill); an agent's HTML keeps its own selection.
 - The Library's search is a bare line: a hairline under it at rest, the accent
   when focused, no box or fill.
 - A Library card's picture shows the artifact's whole width from its top, in the

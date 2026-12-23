@@ -302,17 +302,6 @@ impl Workbench {
                 });
             }
             None => {
-                let quote = quote_cut(quote);
-                let written: Vec<String> = (draft.read(cx).tokens().iter())
-                    .map(|span| span.token().text().to_string())
-                    .collect();
-                let mut opening = String::new();
-                for longer in reply_openings(&uri, &quote) {
-                    opening = longer;
-                    if !written.contains(&reply_written(&opening)) {
-                        break;
-                    }
-                }
                 let title = if is_media_reply_uri(&uri) {
                     "Inline media"
                 } else {
@@ -321,34 +310,64 @@ impl Workbench {
                         Quoted::Answer | Quoted::Part(_) => "Earlier answer",
                     }
                 };
-                let token =
-                    InlineToken::new(uri.clone(), reply_written(&opening)).with_label(opening);
-                composing.tracked_context.insert(
-                    uri.clone(),
-                    ChatContext {
-                        uri,
-                        title: title.to_owned(),
-                        text: quote,
-                    },
-                );
-                draft.update(cx, |draft, cx| {
-                    let value = draft.value();
-                    let start = draft.selected_range().start;
-                    let spaced = (value.get(..start).unwrap_or_default().chars().next_back())
-                        .is_none_or(char::is_whitespace);
-                    if !spaced {
-                        draft.replace(" ", window, cx);
-                    }
-                    if let Err(error) = draft.replace_with_token(token, window, cx) {
-                        eprintln!("sikemux: a reply's token did not go into the draft: {error}");
-                    }
-                    draft.replace(" ", window, cx);
-                });
+                return self.quote_inline(agent, uri, title, quote, window, cx);
             }
         }
         draft.read(cx).focus_handle(cx).focus(window, cx);
         self.typed_draft(agent, cx);
         self.redraw_composer(agent, cx);
+    }
+
+    /// Writes `quote` into `owner`'s draft at the caret as a reply chip carrying `uri`.
+    pub(crate) fn quote_inline(
+        &mut self,
+        owner: &str,
+        uri: String,
+        title: &str,
+        quote: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(composing) = self.composing_mut(owner) else {
+            return;
+        };
+        let draft = composing.draft.clone();
+        let quote = quote_cut(quote);
+        let written: Vec<String> = (draft.read(cx).tokens().iter())
+            .map(|span| span.token().text().to_string())
+            .collect();
+        let mut opening = String::new();
+        for longer in reply_openings(&uri, &quote) {
+            opening = longer;
+            if !written.contains(&reply_written(&opening)) {
+                break;
+            }
+        }
+        let token = InlineToken::new(uri.clone(), reply_written(&opening)).with_label(opening);
+        composing.tracked_context.insert(
+            uri.clone(),
+            ChatContext {
+                uri,
+                title: title.to_owned(),
+                text: quote,
+            },
+        );
+        draft.update(cx, |draft, cx| {
+            let value = draft.value();
+            let start = draft.selected_range().start;
+            let spaced = (value.get(..start).unwrap_or_default().chars().next_back())
+                .is_none_or(char::is_whitespace);
+            if !spaced {
+                draft.replace(" ", window, cx);
+            }
+            if let Err(error) = draft.replace_with_token(token, window, cx) {
+                eprintln!("sikemux: a reply's token did not go into the draft: {error}");
+            }
+            draft.replace(" ", window, cx);
+        });
+        draft.read(cx).focus_handle(cx).focus(window, cx);
+        self.typed_draft(owner, cx);
+        self.redraw_composer(owner, cx);
     }
 
     /// Keeps `agent`'s draft once the person pauses.

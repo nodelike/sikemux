@@ -954,6 +954,14 @@ impl Director {
                     self.wait(0.1)?;
                 }
             }
+            "js" => {
+                let script = step.text(0)?.to_owned();
+                #[cfg(target_os = "macos")]
+                if let Some(stand_in) = &self.stand_in {
+                    stand_in.run_script(&script);
+                }
+                self.wait(0.1)?;
+            }
             "type" => {
                 let text = step.text(0)?.to_owned();
                 self.type_text(&text, seconds(1).unwrap_or(15.))?;

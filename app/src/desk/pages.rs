@@ -863,9 +863,14 @@ impl Workbench {
         else {
             return;
         };
+        let uri = format!(
+            "{}{id}/{}",
+            sikemux_view::chat::QUOTE_URI,
+            uuid::Uuid::new_v4().simple()
+        );
         let title = self.page_title(agent, id, cx).unwrap_or_default();
-        let quote = quote_context(&title, id, words);
-        self.attach_context(&owner, quote, window, cx);
+        let title = format!("Quoted from the artifact \"{title}\" (page id {id})");
+        self.quote_inline(&owner, uri, &title, words.trim(), window, cx);
     }
 
     pub(crate) fn page_has_draft(&self, page_id: &str, agent: &str, cx: &App) -> bool {
@@ -1303,25 +1308,6 @@ impl Workbench {
 }
 
 /// The quote of `words` from artifact `id`: a short chip for the person, every word for the agent.
-fn quote_context(title: &str, id: &str, words: &str) -> sikemux_wire::protocol::ChatContext {
-    const CHIP: usize = 60;
-    let flat = words.split_whitespace().collect::<Vec<_>>().join(" ");
-    let chip = match flat.char_indices().nth(CHIP) {
-        Some((cut, _)) => format!("“{}…”", flat.get(..cut).unwrap_or(&flat).trim_end()),
-        None => format!("“{flat}”"),
-    };
-    let quoted: String = words.lines().map(|line| format!("> {line}\n")).collect();
-    sikemux_wire::protocol::ChatContext {
-        uri: format!(
-            "{}{id}/{}",
-            sikemux_view::chat::QUOTE_URI,
-            uuid::Uuid::new_v4().simple()
-        ),
-        title: chip,
-        text: format!("Quoted from the artifact \"{title}\" (page id {id}):\n{quoted}"),
-    }
-}
-
 pub(super) fn redacted_url(raw: &str) -> String {
     let trimmed = raw.trim();
     let Some((scheme, rest)) = trimmed.split_once("://") else {

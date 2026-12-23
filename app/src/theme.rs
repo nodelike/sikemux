@@ -736,6 +736,21 @@ pub fn css(color: Hsla) -> String {
     )
 }
 
+/// The window's own popover colours and font, for the pill a page shows over picked words.
+pub fn quote_look(t: &Tokens) -> sikemux_browser::QuoteLook {
+    sikemux_browser::QuoteLook {
+        ground: css(Hsla {
+            a: 1.,
+            ..t.surface_overlay
+        }),
+        hover: css(t.surface_hover),
+        line: css(t.border_strong),
+        ink: css(t.text_primary),
+        accent: css(t.accent),
+        font: format!("\"{}\", system-ui", ui_font()),
+    }
+}
+
 /// The window's colours and fonts as the custom properties pages style against.
 /// `ground` is what the page draws behind itself; with none it lets what is under it show.
 pub fn page_rule(t: &Tokens, ground: Option<Hsla>) -> String {

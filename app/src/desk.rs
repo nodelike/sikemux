@@ -438,6 +438,9 @@ impl Desks {
         if let Some(engine) = &engine {
             let _ = page_files.engine.set(Arc::downgrade(engine));
             engine.set_dark_pages(cx.try_global::<Tokens>().is_some_and(|t| t.dark));
+            if let Some(tokens) = cx.try_global::<Tokens>() {
+                engine.set_quote_look(crate::theme::quote_look(tokens));
+            }
         }
         let theming = cx.observe_global::<Tokens>({
             let page_files = page_files.clone();
@@ -446,6 +449,9 @@ impl Desks {
             move |_, cx| {
                 let tokens = Tokens::get(cx);
                 *page_files.ground.locked() = crate::theme::page_ground_rgb(tokens);
+                if let Some(engine) = engine.as_ref().and_then(Weak::upgrade) {
+                    engine.set_quote_look(crate::theme::quote_look(tokens));
+                }
                 if dark.replace(tokens.dark) != Some(tokens.dark) {
                     if let Some(engine) = engine.as_ref().and_then(Weak::upgrade) {
                         engine.set_dark_pages(tokens.dark);

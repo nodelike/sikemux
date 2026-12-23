@@ -127,7 +127,7 @@ fn mark_of(id: &str, tint: Hsla, named: Option<AgentRow>, cx: &App) -> gpui_kit:
             .text_color(tint)
             .into_any_element();
     }
-    if id.starts_with(REPLY_URI) {
+    if id.starts_with(REPLY_URI) || id.starts_with(QUOTE_URI) {
         return ui::icon(Icon::Reply, 13.)
             .text_color(tint)
             .into_any_element();
