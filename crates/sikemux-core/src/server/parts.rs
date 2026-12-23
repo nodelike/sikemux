@@ -19,7 +19,7 @@ use super::{streams, themes, ServerConfig};
 
 use super::{
     agent_vault, auto_classifier, batons, bug_reports, chief, device_view, egress_proxy, finished,
-    git, goal_summary, goals, harness, hooks, host_mode, host_stats, hosts, inbox, layout,
+    git, goal_summary, goals, harness, hooks, host_mode, host_stats, hosts, inbox, intake, layout,
     lifecycle, line, mail, memory, mods, now, outside, pictures, pins, project_cards, remote_image,
     session_watch, settling, space, spare, stalls, swarm_safety, tasks, tools, triggers, updates,
     voice, Core,
@@ -80,6 +80,7 @@ pub(crate) struct Fields {
     pub(super) voice: voice::Voice,
     pub(super) host_mode: host_mode::HostModeState,
     pub(super) leases: hosts::lease::LeaseStore,
+    pub(super) intake: intake::Intake,
 }
 
 pub(crate) trait Parts {
@@ -131,6 +132,7 @@ pub(crate) trait Parts {
     fn voice(&self) -> &voice::Voice;
     fn host_mode(&self) -> &host_mode::HostModeState;
     fn leases(&self) -> &hosts::lease::LeaseStore;
+    fn intake(&self) -> &intake::Intake;
 }
 
 impl Parts for Core {
@@ -325,11 +327,15 @@ impl Parts for Core {
     fn leases(&self) -> &hosts::lease::LeaseStore {
         &self.kept::<Fields>().leases
     }
+
+    fn intake(&self) -> &intake::Intake {
+        &self.kept::<Fields>().intake
+    }
 }
 
 /// Walking every part of the core.
 pub(crate) trait PartCore {
-    fn parts(&self) -> [&dyn Part; 51];
+    fn parts(&self) -> [&dyn Part; 52];
 
     /// Every feature's tasks, to end when the core stops.
     fn start_parts(self: &Arc<Self>) -> Vec<JoinHandle<()>>;
@@ -341,7 +347,7 @@ pub(crate) trait PartCore {
 }
 
 impl PartCore for Core {
-    fn parts(&self) -> [&dyn Part; 51] {
+    fn parts(&self) -> [&dyn Part; 52] {
         [
             self.harness(),
             self.outside(),
@@ -361,6 +367,7 @@ impl PartCore for Core {
             self.swarm_safety(),
             self.voice(),
             self.leases(),
+            self.intake(),
             self.waits(),
             self.inbox(),
             self.collisions(),

@@ -91,6 +91,7 @@ pub mod host_mode;
 pub mod host_stats;
 pub mod hosts;
 pub mod inbox;
+pub(crate) mod intake;
 pub(crate) use sikemux_remote::server::join;
 pub use sikemux_repo::server::landing;
 pub(crate) use sikemux_serve::server::kept;
@@ -640,6 +641,7 @@ impl ServerCore for Core {
                     voice: voice::Voice::new(data_dir),
                     host_mode,
                     leases,
+                    intake: intake::Intake::new(),
                 }) as sikemux_kernel::Parts,
             ]
         });
