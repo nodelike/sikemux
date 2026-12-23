@@ -327,6 +327,8 @@ pub const SETUP_OFFER: &str = "setup";
 /// What a tool is offered for that acts on things only one agent uses at a time, such as `hold`:
 /// only agents whose project's `sikemux.json` names some.
 pub const RESOURCES_OFFER: &str = "resources";
+/// A tool offered only when the workspace is inside a Git repository.
+pub const GIT_OFFER: &str = "git";
 
 /// The tools server asks this as it starts: whether its agent gets the simulator tools.
 pub const SIM_OFFERED_METHOD: &str = "sim.offered";

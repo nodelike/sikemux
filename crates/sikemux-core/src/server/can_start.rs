@@ -105,7 +105,7 @@ pub(crate) fn for_chief(core: &Core, project: &Path) -> ChiefCatalog {
     let project_key = core.workspaces().project_of(project);
     let roles = Some(crate::sessions::for_agent::sikemux_context(
         "role-routing",
-        "Role routing for agent_spawn",
+        "Capability routing for agent_spawn",
         &super::role_routing::summary_text(core, &project_key),
     ));
     let rooms = catalog

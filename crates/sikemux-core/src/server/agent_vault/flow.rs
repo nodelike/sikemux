@@ -562,10 +562,7 @@ pub(crate) async fn resolve_for_browser(
             params.reference
         )));
     };
-    let field = entry
-        .fields
-        .iter()
-        .find(|f| f.key == field_key)
+    let field = find_entry_field(&entry, &field_key)
         .cloned()
         .ok_or_else(|| {
             let keys: Vec<&str> = entry.fields.iter().map(|f| f.key.as_str()).collect();
@@ -643,6 +640,71 @@ pub(crate) async fn resolve_for_browser(
         sensitive: is_sensitive,
         delivery_mode,
     })
+}
+
+pub(crate) fn find_entry_field<'a>(
+    entry: &'a StoredEntry,
+    requested: &str,
+) -> Option<&'a super::store::StoredField> {
+    let req = requested.trim();
+    if req.is_empty() {
+        return None;
+    }
+    if let Some(field) = entry.fields.iter().find(|f| f.key == req) {
+        return Some(field);
+    }
+    if let Some(field) = entry
+        .fields
+        .iter()
+        .find(|f| f.key.eq_ignore_ascii_case(req))
+    {
+        return Some(field);
+    }
+    let lowered = req.to_ascii_lowercase();
+    let alias = match lowered.as_str() {
+        "pass" | "pwd" | "passcode" | "passwd" => entry
+            .fields
+            .iter()
+            .find(|f| matches!(f.kind, VaultFieldKind::Password))
+            .or_else(|| {
+                entry
+                    .fields
+                    .iter()
+                    .find(|f| f.key.eq_ignore_ascii_case("password"))
+            }),
+        "user" | "login" | "account" | "userid" | "user_name" => entry
+            .fields
+            .iter()
+            .find(|f| f.key.eq_ignore_ascii_case("username"))
+            .or_else(|| {
+                entry
+                    .fields
+                    .iter()
+                    .find(|f| matches!(f.kind, VaultFieldKind::Email))
+            }),
+        "mail" | "e-mail" | "email_address" => entry
+            .fields
+            .iter()
+            .find(|f| matches!(f.kind, VaultFieldKind::Email))
+            .or_else(|| {
+                entry
+                    .fields
+                    .iter()
+                    .find(|f| f.key.eq_ignore_ascii_case("username"))
+            }),
+        "otp" | "2fa" | "mfa" | "code" | "totp" | "authenticator" => entry
+            .fields
+            .iter()
+            .find(|f| matches!(f.kind, VaultFieldKind::Totp)),
+        _ => None,
+    };
+    if alias.is_some() {
+        return alias;
+    }
+    entry
+        .fields
+        .iter()
+        .find(|f| f.label.trim().eq_ignore_ascii_case(req))
 }
 
 async fn resolve_field_raw(

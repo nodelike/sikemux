@@ -52,14 +52,16 @@ pub(crate) fn canonical_role(raw: &str) -> String {
 /// built-in routing tiers. Custom/freeform org roles return `None` and fall back to `"deep"`.
 pub(crate) fn capability_tier(raw: &str) -> Option<&'static str> {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "deep" | "systems-deep" | "engineering" | "code" | "eng" | "build" | "backend"
-        | "frontend" | "research" | "scout" | "audit" | "explore" | "writing" | "write"
-        | "docs" | "copy" | "writeup" | "write-up" => Some("deep"),
-        "visual" | "visual-craft" | "design" | "ui" | "ux" | "mockup" => Some("visual"),
-        "verify" | "independent-grade" | "review" | "reviewer" | "qa" | "grade" | "grader" => {
-            Some("verify")
-        }
-        "fast" | "fast-execution" | "triage" | "light" | "quick" => Some("fast"),
+        "deep" | "systems-deep" | "analysis" | "strategy" | "planning" | "finance" | "legal"
+        | "ops" | "operations" | "sales" | "marketing" | "product" | "research" | "scout"
+        | "explore" | "writing" | "write" | "docs" | "copy" | "writeup" | "write-up"
+        | "engineering" | "code" | "eng" | "build" | "backend" | "frontend" => Some("deep"),
+        "visual" | "visual-craft" | "creative" | "brand" | "slides" | "deck" | "design" | "ui"
+        | "ux" | "mockup" => Some("visual"),
+        "verify" | "independent-grade" | "audit" | "compliance" | "fact-check" | "factcheck"
+        | "check" | "review" | "reviewer" | "qa" | "grade" | "grader" => Some("verify"),
+        "fast" | "fast-execution" | "summarize" | "classify" | "intake" | "support" | "triage"
+        | "light" | "quick" => Some("fast"),
         _ => None,
     }
 }
@@ -73,10 +75,24 @@ pub(crate) fn is_light_role(role: Option<&str>) -> bool {
         raw.trim().to_ascii_lowercase().as_str(),
         "fast"
             | "fast-execution"
+            | "summarize"
+            | "classify"
+            | "intake"
+            | "support"
             | "triage"
             | "light"
             | "quick"
             | "research"
+            | "analysis"
+            | "strategy"
+            | "planning"
+            | "finance"
+            | "legal"
+            | "sales"
+            | "marketing"
+            | "compliance"
+            | "fact-check"
+            | "factcheck"
             | "writing"
             | "write"
             | "docs"
@@ -685,7 +701,9 @@ pub(crate) fn chain_clis_for(
 pub(crate) fn summary_text(core: &Core, project: &str) -> String {
     let routes = routes_for(core, project, None);
     let mut lines = Vec::with_capacity(routes.len() + 1);
-    lines.push("Pass role to agent_spawn (explicit cli/model/effort always override):".to_owned());
+    lines.push(
+        "Pass a capability tier (deep, visual, verify, fast) or org focus to agent_spawn (explicit cli/model/effort always override):".to_owned(),
+    );
     for route in routes {
         let chain = route
             .chain
