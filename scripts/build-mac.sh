@@ -209,3 +209,6 @@ echo "  app: $APP_PATH"
 echo "  version: $APP_VERSION"
 echo "  architectures: $ARCHS"
 echo "  core: $CLI_EXECUTABLE ($CLI_ARCHS)"
+if [[ "${FROM_RELEASE:-0}" != "1" ]]; then
+  echo "  ! note: local ad-hoc build uses $APP_IDENTIFIER (cdhash-pinned); do not grant it macOS TCC permissions (Accessibility/Input Monitoring/Screen Recording) or it will poison /Applications/$APP_NAME.app until reset. Use \`pnpm dev\` (Sikemux Dev) for local runs." >&2
+fi
