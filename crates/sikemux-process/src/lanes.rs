@@ -205,17 +205,24 @@ fn pool(lane: Lane) -> &'static Arc<Pool> {
     slot(lane).get_or_init(|| Pool::start(lane))
 }
 
+fn with_runtime<T>(runtime: Option<tokio::runtime::Handle>, work: impl FnOnce() -> T) -> T {
+    let _enter = runtime.as_ref().map(tokio::runtime::Handle::enter);
+    work()
+}
+
 /// Runs `work` on the isolated OS-thread pool for `lane` and awaits its output.
 pub async fn run<T: Send + 'static>(
     lane: Lane,
     tag: &'static str,
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, LaneError> {
+    let runtime = tokio::runtime::Handle::try_current().ok();
     let (tx, rx) = oneshot::channel();
     pool(lane).enqueue(
         tag,
         Box::new(move || {
-            let result = catch_unwind(AssertUnwindSafe(work)).map_err(|_| LaneError::Panicked);
+            let result = catch_unwind(AssertUnwindSafe(move || with_runtime(runtime, work)))
+                .map_err(|_| LaneError::Panicked);
             let _ = tx.send(result);
         }),
     );
@@ -227,7 +234,13 @@ pub async fn run<T: Send + 'static>(
 
 /// Runs `work` on `lane` without awaiting its completion.
 pub fn spawn(lane: Lane, tag: &'static str, work: impl FnOnce() + Send + 'static) {
-    pool(lane).enqueue(tag, Box::new(work));
+    let runtime = tokio::runtime::Handle::try_current().ok();
+    pool(lane).enqueue(
+        tag,
+        Box::new(move || {
+            with_runtime(runtime, work);
+        }),
+    );
 }
 
 /// Active and queued work across initialized lanes, formatted for stall logs.
@@ -331,5 +344,25 @@ mod tests {
         assert_eq!(panicked, Err(LaneError::Panicked));
         let ok = run_blocking(Lane::Proc, "after_panic", || 7usize);
         assert_eq!(ok, Ok(7));
+    }
+
+    #[tokio::test]
+    async fn run_and_spawn_enter_caller_tokio_runtime() {
+        let from_run = run(Lane::View, "runtime_run", || {
+            tokio::spawn(async { 41usize })
+        })
+        .await
+        .expect("lane run ok")
+        .await
+        .expect("spawned task ok");
+        assert_eq!(from_run, 41);
+
+        let (tx, rx) = oneshot::channel();
+        spawn(Lane::View, "runtime_spawn", move || {
+            tokio::spawn(async move {
+                let _ = tx.send(99usize);
+            });
+        });
+        assert_eq!(rx.await, Ok(99));
     }
 }
