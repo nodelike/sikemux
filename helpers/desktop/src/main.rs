@@ -3,6 +3,7 @@ mod killswitch;
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+mod preflight;
 mod protocol;
 mod state;
 #[cfg(windows)]
@@ -247,7 +248,49 @@ fn dispatch(
                 .map_err(|_| HelperError::new("lock_failed", "desktop action mutex poisoned"))?;
             let _fallback_guard =
                 (!leases.has_active_lease()).then(|| KillSwitchGuard::arm(abort.clone()));
-            backend.act(&req)
+            let mut result = backend.act(&req)?;
+            if let Some(after) = req.after_snapshot.as_ref().filter(|a| a.enabled) {
+                let agent_id = req.agent_id.as_deref();
+                let started_tok = abort.snapshot(agent_id, req.escape_gen);
+                let settle_ms = after.settle_ms.unwrap_or(0).min(2000);
+                if settle_ms > 0 {
+                    let deadline =
+                        std::time::Instant::now() + std::time::Duration::from_millis(settle_ms);
+                    while std::time::Instant::now() < deadline {
+                        abort.check(agent_id, started_tok)?;
+                        let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                        std::thread::sleep(rem.min(std::time::Duration::from_millis(25)));
+                    }
+                }
+                abort.check(agent_id, started_tok)?;
+                let state_req = StateRequest {
+                    window_id: req.window_id,
+                    pid: req.pid,
+                    include_menus: after.include_menus,
+                    max_nodes: after.max_nodes,
+                    max_depth: after.max_depth,
+                    deadline_ms: after.deadline_ms,
+                    session_id: req.session_id.clone(),
+                    agent_id: req.agent_id.clone(),
+                    escape_gen: req.escape_gen,
+                };
+                if let Some(obj) = result.as_object_mut() {
+                    match backend.read_state(&state_req) {
+                        Ok(snap) => {
+                            if let Ok(val) = serde_json::to_value(&snap) {
+                                obj.insert("afterSnapshotRaw".into(), val);
+                            }
+                        }
+                        Err(err) => {
+                            obj.insert(
+                                "afterSnapshotError".into(),
+                                json!(format!("[{}] {}", err.code, err.message)),
+                            );
+                        }
+                    }
+                }
+            }
+            Ok(result)
         }
         "wait" => {
             let req: WaitRequest = parse_params(params)?;

@@ -51,6 +51,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_RBUTTONDOWN, WM_RBUTTONUP,
 };
 
+use crate::preflight::{
+    evaluate_focus_preflight, evaluate_pointer_preflight, FocusOwnerResult, FocusPreflightInput,
+    HitTestResult, LiveWindowState, OcclusionResult, PointerPreflightInput, PreflightProbe,
+    DEFAULT_BOUNDS_TOLERANCE_PX,
+};
 use crate::protocol::{
     truncate_text, ActRequest, AppInfo, AxNode, Capabilities, Delivery, HelperError, HelperResult,
     IsolatedRequest, Permissions, Rect, ScreenshotOutput, ScreenshotRequest, StateRequest,
@@ -497,13 +502,29 @@ impl Backend {
         std::thread::sleep(Duration::from_millis(40));
         self.abort.check(agent_id, started_tok)?;
 
+        let probe = Win32PreflightProbe;
         match req.kind.as_str() {
             "click" | "double_click" | "right_click" => {
                 if let Some(path) = req.node_path.as_deref() {
                     verify_uia_path(hwnd, path, req)?;
                 }
                 let (x, y) = resolve_point(req)?;
-                verify_foreground_point(&window, hwnd, x, y)?;
+                let report = evaluate_pointer_preflight(
+                    &probe,
+                    &PointerPreflightInput {
+                        window: &window,
+                        points: vec![(x, y)],
+                        expected_window_bounds: req.expected_window_bounds,
+                        expected_element_bounds: req.node_bounds,
+                        live_element_bounds: None,
+                        bounds_tolerance_px: req
+                            .bounds_tolerance_px
+                            .unwrap_or(DEFAULT_BOUNDS_TOLERANCE_PX),
+                    },
+                );
+                if !report.ok {
+                    return Err(HelperError::preflight(&report));
+                }
                 let clicks = if req.kind == "double_click" { 2 } else { 1 };
                 let right = req.kind == "right_click";
                 send_input_click(
@@ -516,15 +537,65 @@ impl Backend {
                     agent_id,
                     started_tok,
                 )?;
-                Ok(json!({ "ok": true, "delivery": "foreground", "route": "send_input" }))
+                Ok(json!({
+                    "ok": true,
+                    "delivery": "foreground",
+                    "route": "send_input",
+                    "preflight": report.summary_json(),
+                }))
+            }
+            "move" => {
+                let (x, y) = resolve_point(req)?;
+                let report = evaluate_pointer_preflight(
+                    &probe,
+                    &PointerPreflightInput {
+                        window: &window,
+                        points: vec![(x, y)],
+                        expected_window_bounds: req.expected_window_bounds,
+                        expected_element_bounds: req.node_bounds,
+                        live_element_bounds: None,
+                        bounds_tolerance_px: req
+                            .bounds_tolerance_px
+                            .unwrap_or(DEFAULT_BOUNDS_TOLERANCE_PX),
+                    },
+                );
+                if !report.ok {
+                    return Err(HelperError::preflight(&report));
+                }
+                let (ax, ay) = abs_mouse_coords(x, y);
+                let mv = INPUT {
+                    r#type: INPUT_MOUSE,
+                    Anonymous: INPUT_0 {
+                        mi: MOUSEINPUT {
+                            dx: ax,
+                            dy: ay,
+                            dwFlags: MOUSEEVENTF_MOVE
+                                | MOUSEEVENTF_ABSOLUTE
+                                | MOUSEEVENTF_VIRTUALDESK,
+                            ..Default::default()
+                        },
+                    },
+                };
+                // SAFETY: sending a well-formed absolute mouse move INPUT struct.
+                unsafe { SendInput(&[mv], std::mem::size_of::<INPUT>() as i32) };
+                Ok(json!({
+                    "ok": true,
+                    "delivery": "foreground",
+                    "route": "send_input",
+                    "point": { "x": x, "y": y },
+                    "preflight": report.summary_json(),
+                }))
             }
             "type" | "fill" => {
-                // SAFETY: GetForegroundWindow verifies Windows actually granted focus to hwnd.
-                if unsafe { GetForegroundWindow() } != hwnd {
-                    return Err(HelperError::new(
-                        "target_occluded",
-                        "target window did not gain foreground focus; refusing global SendInput typing",
-                    ));
+                let report = evaluate_focus_preflight(
+                    &probe,
+                    &FocusPreflightInput {
+                        window: &window,
+                        action_kind: &req.kind,
+                    },
+                );
+                if !report.ok {
+                    return Err(HelperError::preflight(&report));
                 }
                 let text = req
                     .text
@@ -534,26 +605,54 @@ impl Backend {
                     self.abort.check(agent_id, started_tok)?;
                     send_unicode_unit(unit);
                 }
-                Ok(json!({ "ok": true, "delivery": "foreground", "route": "send_input_unicode" }))
+                Ok(json!({
+                    "ok": true,
+                    "delivery": "foreground",
+                    "route": "send_input_unicode",
+                    "preflight": report.summary_json(),
+                }))
             }
             "key" => {
-                // SAFETY: GetForegroundWindow verifies Windows actually granted focus to hwnd.
-                if unsafe { GetForegroundWindow() } != hwnd {
-                    return Err(HelperError::new(
-                        "target_occluded",
-                        "target window did not gain foreground focus; refusing global SendInput key",
-                    ));
+                let report = evaluate_focus_preflight(
+                    &probe,
+                    &FocusPreflightInput {
+                        window: &window,
+                        action_kind: "key",
+                    },
+                );
+                if !report.ok {
+                    return Err(HelperError::preflight(&report));
                 }
                 let key = req
                     .key
                     .as_deref()
                     .ok_or_else(|| HelperError::invalid("key action requires key"))?;
                 send_input_key_combo(key, &req.modifiers, &held)?;
-                Ok(json!({ "ok": true, "delivery": "foreground", "route": "send_input_key" }))
+                Ok(json!({
+                    "ok": true,
+                    "delivery": "foreground",
+                    "route": "send_input_key",
+                    "preflight": report.summary_json(),
+                }))
             }
             "scroll" => {
                 let (x, y) = resolve_point(req).unwrap_or_else(|_| window.bounds.center());
-                verify_foreground_point(&window, hwnd, x, y)?;
+                let report = evaluate_pointer_preflight(
+                    &probe,
+                    &PointerPreflightInput {
+                        window: &window,
+                        points: vec![(x, y)],
+                        expected_window_bounds: req.expected_window_bounds,
+                        expected_element_bounds: req.node_bounds,
+                        live_element_bounds: None,
+                        bounds_tolerance_px: req
+                            .bounds_tolerance_px
+                            .unwrap_or(DEFAULT_BOUNDS_TOLERANCE_PX),
+                    },
+                );
+                if !report.ok {
+                    return Err(HelperError::preflight(&report));
+                }
                 let (ax, ay) = abs_mouse_coords(x, y);
                 let dy = req.delta_y.unwrap_or(-120.0).round() as i32;
                 let mv = INPUT {
@@ -581,7 +680,12 @@ impl Backend {
                 };
                 // SAFETY: sending two well-formed INPUT structs (move + wheel) to SendInput.
                 unsafe { SendInput(&[mv, wheel], std::mem::size_of::<INPUT>() as i32) };
-                Ok(json!({ "ok": true, "delivery": "foreground", "route": "send_input_wheel" }))
+                Ok(json!({
+                    "ok": true,
+                    "delivery": "foreground",
+                    "route": "send_input_wheel",
+                    "preflight": report.summary_json(),
+                }))
             }
             other => Err(HelperError::unsupported(format!(
                 "unsupported Windows foreground action '{other}'"
@@ -708,38 +812,90 @@ fn is_process_elevated(pid: u32) -> bool {
     elevated
 }
 
-fn verify_foreground_point(window: &WindowInfo, hwnd: HWND, x: f64, y: f64) -> HelperResult<()> {
-    let b = window.bounds;
-    if x < b.x || x > b.x + b.w || y < b.y || y > b.y + b.h {
-        return Err(HelperError::invalid(format!(
-            "foreground point ({x:.0},{y:.0}) lies outside target window bounds ({:.0},{:.0},{:.0}x{:.0})",
-            b.x, b.y, b.w, b.h
-        )));
+struct Win32PreflightProbe;
+
+impl PreflightProbe for Win32PreflightProbe {
+    fn live_window(&self, window_id: u64, _pid: u32) -> Option<LiveWindowState> {
+        let hwnd = HWND(window_id as usize as *mut std::ffi::c_void);
+        let mut rect = RECT::default();
+        // SAFETY: querying live window bounds for HWND.
+        if unsafe { GetWindowRect(hwnd, &mut rect) }.is_err() {
+            return None;
+        }
+        // SAFETY: querying visibility and minimized state for HWND.
+        let visible = unsafe { IsWindowVisible(hwnd).as_bool() };
+        // SAFETY: IsIconic checks minimized state for HWND.
+        let minimized = unsafe { IsIconic(hwnd).as_bool() };
+        Some(LiveWindowState {
+            exists: true,
+            visible,
+            minimized,
+            on_current_space: true,
+            app_hidden: false,
+            bounds: Rect {
+                x: f64::from(rect.left),
+                y: f64::from(rect.top),
+                w: f64::from(rect.right - rect.left),
+                h: f64::from(rect.bottom - rect.top),
+            },
+        })
     }
-    let pt = POINT {
-        x: x.round() as i32,
-        y: y.round() as i32,
-    };
-    // SAFETY: hit-testing topmost window at screen point before posting global SendInput.
-    let hit = unsafe { WindowFromPoint(pt) };
-    if hit.is_invalid() {
-        return Err(HelperError::new(
-            "target_occluded",
-            format!("no window found at ({x:.0},{y:.0})"),
-        ));
+
+    fn hit_test(&self, _window_id: u64, _pid: u32, _x: f64, _y: f64) -> HitTestResult {
+        HitTestResult::Unavailable
     }
-    // SAFETY: resolving top-level ancestor HWND of hit window.
-    let root = unsafe { GetAncestor(hit, GA_ROOT) };
-    let top = if root.is_invalid() { hit } else { root };
-    if top != hwnd {
-        return Err(HelperError::new(
-            "target_occluded",
-            format!(
-                "point ({x:.0},{y:.0}) is occluded by another window; refusing global SendInput"
-            ),
-        ));
+
+    fn occlusion_at(&self, window_id: u64, x: f64, y: f64) -> OcclusionResult {
+        let target = HWND(window_id as usize as *mut std::ffi::c_void);
+        let pt = POINT {
+            x: x.round() as i32,
+            y: y.round() as i32,
+        };
+        // SAFETY: hit-testing topmost window at screen point.
+        let hit = unsafe { WindowFromPoint(pt) };
+        if hit.is_invalid() {
+            return OcclusionResult::TargetNotVisibleAtPoint;
+        }
+        // SAFETY: resolving top-level ancestor HWND of hit window.
+        let root = unsafe { GetAncestor(hit, GA_ROOT) };
+        let top = if root.is_invalid() { hit } else { root };
+        if top == target {
+            OcclusionResult::Clear
+        } else {
+            let title = read_window_title(top);
+            OcclusionResult::Occluded {
+                window_id: top.0 as usize as u64,
+                owner: if title.is_empty() {
+                    "another window".into()
+                } else {
+                    title
+                },
+                layer: 0,
+                security_surface: false,
+            }
+        }
     }
-    Ok(())
+
+    fn focus_owner(&self) -> FocusOwnerResult {
+        // SAFETY: GetForegroundWindow has no preconditions.
+        let fg = unsafe { GetForegroundWindow() };
+        if fg.is_invalid() {
+            return FocusOwnerResult::Unavailable;
+        }
+        let mut pid = 0u32;
+        // SAFETY: reading owner PID of foreground HWND.
+        unsafe { GetWindowThreadProcessId(fg, Some(&mut pid)) };
+        let app = process_image_path(pid).and_then(|p| {
+            std::path::Path::new(&p)
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+        });
+        FocusOwnerResult::Owner {
+            pid,
+            app,
+            window_id: Some(fg.0 as usize as u64),
+        }
+    }
 }
 
 fn read_window_title(hwnd: HWND) -> String {

@@ -213,6 +213,23 @@ pub struct ScreenshotRequest {
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct AfterSnapshotRequest {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub include_menus: bool,
+    #[serde(default)]
+    pub max_nodes: Option<usize>,
+    #[serde(default)]
+    pub max_depth: Option<usize>,
+    #[serde(default)]
+    pub deadline_ms: Option<u64>,
+    #[serde(default)]
+    pub settle_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ActRequest {
     pub kind: String,
     #[serde(default)]
@@ -225,6 +242,12 @@ pub struct ActRequest {
     pub node_path: Option<Vec<usize>>,
     #[serde(default)]
     pub node_bounds: Option<Rect>,
+    #[serde(default)]
+    pub expected_window_bounds: Option<Rect>,
+    #[serde(default)]
+    pub bounds_tolerance_px: Option<f64>,
+    #[serde(default)]
+    pub after_snapshot: Option<AfterSnapshotRequest>,
     #[serde(default)]
     pub expected_role: Option<String>,
     #[serde(default)]
@@ -317,6 +340,7 @@ pub struct IsolatedRequest {
 pub struct HelperError {
     pub code: &'static str,
     pub message: String,
+    pub details: Option<Value>,
 }
 
 impl HelperError {
@@ -324,7 +348,36 @@ impl HelperError {
         Self {
             code,
             message: message.into(),
+            details: None,
         }
+    }
+
+    pub fn with_details(code: &'static str, message: impl Into<String>, details: Value) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            details: Some(details),
+        }
+    }
+
+    pub fn preflight(report: &crate::preflight::PreflightReport) -> Self {
+        let check = report
+            .failed_check
+            .map_or("UNKNOWN", crate::preflight::PreflightCheck::as_str);
+        let reason = report
+            .reason
+            .as_deref()
+            .unwrap_or("live visual preflight failed");
+        let hint = report
+            .hint
+            .as_deref()
+            .unwrap_or("re-read desktop state and verify window visibility/focus");
+        let details = serde_json::to_value(report).unwrap_or_else(|_| json!({ "ok": false }));
+        Self::with_details(
+            "preflight_failed",
+            format!("[{check}] {reason} Hint: {hint}"),
+            details,
+        )
     }
 
     #[cfg_attr(windows, allow(dead_code))]
@@ -375,12 +428,15 @@ impl HelperError {
     }
 
     pub fn to_json(&self, id: u64) -> Value {
-        json!({
-            "id": id,
-            "type": "error",
-            "code": self.code,
-            "message": self.message,
-        })
+        let mut obj = serde_json::Map::new();
+        obj.insert("id".into(), json!(id));
+        obj.insert("type".into(), json!("error"));
+        obj.insert("code".into(), json!(self.code));
+        obj.insert("message".into(), json!(self.message));
+        if let Some(ref details) = self.details {
+            obj.insert("details".into(), details.clone());
+        }
+        Value::Object(obj)
     }
 }
 

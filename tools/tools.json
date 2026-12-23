@@ -1791,7 +1791,13 @@
       "description": "Drive native desktop apps (QuickJS AX tree, som screenshots, Vault fill).",
       "properties": {
         "script": {"type": "string", "minLength": 1, "maxLength": 40000},
-        "timeoutMs": {"type": "integer", "minimum": 100, "maximum": 60000}
+        "timeoutMs": {"type": "integer", "minimum": 100, "maximum": 60000},
+        "idempotencyKey": {
+          "description": "Optional per-attempt key; reuse to replay settled result safely",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        }
       },
       "required": ["script"],
       "gatewayOnly": true

@@ -6,6 +6,8 @@ use serde_json::{json, Map, Value};
 use sikemux_base::cli::protocol::{HarnessRequest, DESKTOP_CANCEL_METHOD};
 
 use crate::drive;
+use crate::idempotency::{canonical_fingerprint, IdempotencyLookup};
+use crate::preflight::{is_coordinate_action, DEFAULT_BOUNDS_TOLERANCE_PX};
 use crate::safety::{
     app_identity, check_key_chord_allowed, check_target_allowed, check_typed_text_allowed,
     is_vault_ref, CheckWrite, ResolveVault, VaultResolved,
@@ -245,24 +247,7 @@ async fn handle_state(
         .and_then(Value::as_bool)
         .unwrap_or(!want_diff);
 
-    let mut out = if want_diff {
-        if let Some(prev) = previous.as_ref() {
-            let mut diff_obj = diff_snapshots(prev, &current);
-            if let Some(map) = diff_obj.as_object_mut() {
-                map.insert("window".into(), json!(current.snapshot.window));
-                map.insert("truncated".into(), json!(current.snapshot.truncated));
-                map.insert("elapsedMs".into(), json!(current.snapshot.elapsed_ms));
-                if include_nodes {
-                    map.insert("nodes".into(), json!(nodes_to_json(&current)));
-                }
-            }
-            diff_obj
-        } else {
-            build_full_state_json(&current, include_nodes)
-        }
-    } else {
-        build_full_state_json(&current, include_nodes)
-    };
+    let mut out = format_state_response(previous.as_ref(), &current, want_diff, include_nodes);
 
     if let Some(mode) = params.get("screenshot").and_then(Value::as_str) {
         if mode == "window" || mode == "crop" {
@@ -291,6 +276,29 @@ async fn handle_state(
     Ok(out)
 }
 
+fn format_state_response(
+    previous: Option<&StoredSnapshot>,
+    current: &StoredSnapshot,
+    want_diff: bool,
+    include_nodes: bool,
+) -> Value {
+    if want_diff {
+        if let Some(prev) = previous {
+            let mut diff_obj = diff_snapshots(prev, current);
+            if let Some(map) = diff_obj.as_object_mut() {
+                map.insert("window".into(), json!(current.snapshot.window));
+                map.insert("truncated".into(), json!(current.snapshot.truncated));
+                map.insert("elapsedMs".into(), json!(current.snapshot.elapsed_ms));
+                if include_nodes {
+                    map.insert("nodes".into(), json!(nodes_to_json(current)));
+                }
+            }
+            return diff_obj;
+        }
+    }
+    build_full_state_json(current, include_nodes)
+}
+
 fn build_full_state_json(stored: &StoredSnapshot, include_nodes: bool) -> Value {
     let mut obj = Map::new();
     obj.insert("diff".into(), json!(false));
@@ -298,6 +306,7 @@ fn build_full_state_json(stored: &StoredSnapshot, include_nodes: bool) -> Value 
         "generation".into(),
         json!(format!("s{}", stored.generation)),
     );
+    obj.insert("stateId".into(), json!(stored.state_id()));
     obj.insert("window".into(), json!(stored.snapshot.window));
     obj.insert("nodeCount".into(), json!(stored.snapshot.nodes.len()));
     obj.insert("truncated".into(), json!(stored.snapshot.truncated));
@@ -308,6 +317,93 @@ fn build_full_state_json(stored: &StoredSnapshot, include_nodes: bool) -> Value 
     obj.insert("tree".into(), json!(format_tree_text(stored)));
     if include_nodes {
         obj.insert("nodes".into(), json!(nodes_to_json(stored)));
+    }
+    Value::Object(obj)
+}
+
+#[derive(Clone, Debug)]
+struct AfterSnapshotConfig {
+    diff: bool,
+    include_nodes: bool,
+    include_menus: Option<bool>,
+    max_nodes: Option<u64>,
+    max_depth: Option<u64>,
+    deadline_ms: Option<u64>,
+    settle_ms: Option<u64>,
+}
+
+fn parse_after_snapshot(params: &Value) -> Result<Option<AfterSnapshotConfig>, String> {
+    let Some(raw) = params
+        .get("afterSnapshot")
+        .or_else(|| params.get("after_snapshot"))
+    else {
+        return Ok(None);
+    };
+    match raw {
+        Value::Null | Value::Bool(false) => Ok(None),
+        Value::Bool(true) => Ok(Some(AfterSnapshotConfig {
+            diff: false,
+            include_nodes: true,
+            include_menus: None,
+            max_nodes: None,
+            max_depth: None,
+            deadline_ms: None,
+            settle_ms: None,
+        })),
+        Value::Object(map) => {
+            let diff = map.get("diff").and_then(Value::as_bool).unwrap_or(false);
+            let include_nodes = map
+                .get("includeNodes")
+                .or_else(|| map.get("include_nodes"))
+                .and_then(Value::as_bool)
+                .unwrap_or(!diff);
+            Ok(Some(AfterSnapshotConfig {
+                diff,
+                include_nodes,
+                include_menus: map
+                    .get("includeMenus")
+                    .or_else(|| map.get("include_menus"))
+                    .and_then(Value::as_bool),
+                max_nodes: map
+                    .get("maxNodes")
+                    .or_else(|| map.get("max_nodes"))
+                    .and_then(Value::as_u64),
+                max_depth: map
+                    .get("maxDepth")
+                    .or_else(|| map.get("max_depth"))
+                    .and_then(Value::as_u64),
+                deadline_ms: map
+                    .get("deadlineMs")
+                    .or_else(|| map.get("deadline_ms"))
+                    .and_then(Value::as_u64),
+                settle_ms: map
+                    .get("settleMs")
+                    .or_else(|| map.get("settle_ms"))
+                    .and_then(Value::as_u64)
+                    .map(|ms| ms.min(2000)),
+            }))
+        }
+        _ => Err("afterSnapshot must be a boolean or an options object".into()),
+    }
+}
+
+fn after_snapshot_helper_value(cfg: &AfterSnapshotConfig) -> Value {
+    let mut obj = Map::new();
+    obj.insert("enabled".into(), json!(true));
+    if let Some(v) = cfg.include_menus {
+        obj.insert("includeMenus".into(), json!(v));
+    }
+    if let Some(v) = cfg.max_nodes {
+        obj.insert("maxNodes".into(), json!(v));
+    }
+    if let Some(v) = cfg.max_depth {
+        obj.insert("maxDepth".into(), json!(v));
+    }
+    if let Some(v) = cfg.deadline_ms {
+        obj.insert("deadlineMs".into(), json!(v));
+    }
+    if let Some(v) = cfg.settle_ms {
+        obj.insert("settleMs".into(), json!(v));
     }
     Value::Object(obj)
 }
@@ -324,7 +420,7 @@ async fn handle_act(
         .get("kind")
         .or_else(|| params.get("op"))
         .and_then(Value::as_str)
-        .ok_or("desktop act requires 'kind' (click, double_click, right_click, invoke, set_value, select_text, invoke_menu, type, fill, key, scroll, drag, window_frame, activate)")?;
+        .ok_or("desktop act requires 'kind' (click, double_click, right_click, move, invoke, set_value, select_text, invoke_menu, type, fill, key, scroll, drag, window_frame, activate)")?;
 
     let delivery = params
         .get("delivery")
@@ -334,8 +430,68 @@ async fn handle_act(
         return Err("delivery must be 'background' or 'foreground'".into());
     }
 
+    let idempotency_key = params
+        .get("idempotencyKey")
+        .or_else(|| params.get("idempotency_key"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let idempotency_fp = idempotency_key
+        .as_ref()
+        .map(|_| canonical_fingerprint("desktop.act", params));
+
+    // Check idempotency BEFORE state_id validation, approval gates, and dispatch so retries
+    // return the prior settled outcome even after the snapshot generation has advanced.
+    if let (Some(key), Some(fp)) = (&idempotency_key, &idempotency_fp) {
+        match manager.check_idempotency(agent_id, key, fp) {
+            IdempotencyLookup::Hit(cached) => return Ok(cached),
+            IdempotencyLookup::Conflict => {
+                return Err(format!(
+                    "[idempotency_conflict] idempotencyKey '{key}' was already used for a different desktop action in this session"
+                ));
+            }
+            IdempotencyLookup::Miss => {}
+        }
+    }
+
+    let after_snapshot = parse_after_snapshot(params)?;
     let window = resolve_target_window(manager, params).await?;
     let identity = app_identity(&window);
+
+    // Coordinate state_id / generation binding: validate stateId whenever supplied, and require it
+    // on coordinate actions when requireStateId is explicitly set.
+    let state_id_arg = params
+        .get("stateId")
+        .or_else(|| params.get("state_id"))
+        .and_then(Value::as_str);
+    let require_state_id = params
+        .get("requireStateId")
+        .or_else(|| params.get("require_state_id"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let has_raw_coords = params.get("x").is_some() || params.get("y").is_some();
+    let has_token = params.get("token").and_then(Value::as_str).is_some();
+
+    let mut bound_snapshot: Option<StoredSnapshot> = None;
+    if let Some(sid) = state_id_arg {
+        bound_snapshot = Some(manager.validate_state_id(agent_id, window.window_id, sid)?);
+    } else if require_state_id && is_coordinate_action(kind) && has_raw_coords && !has_token {
+        return Err(format!(
+            "[stale_state] coordinate action '{kind}' requires stateId from desktop state when requireStateId is enabled"
+        ));
+    }
+
+    // Resolve and validate AX token generation before prompting or dispatching.
+    let resolved_token = if let Some(token) = params.get("token").and_then(Value::as_str) {
+        let node = manager.resolve_token(agent_id, window.window_id, token)?;
+        if bound_snapshot.is_none() {
+            bound_snapshot = manager.latest_snapshot(agent_id, window.window_id);
+        }
+        Some(node)
+    } else {
+        None
+    };
 
     // Fail-closed person approval gate for foreground activation, focus-stealing,
     // raw keystrokes, and menu invocations.
@@ -352,8 +508,7 @@ async fn handle_act(
     req.insert("delivery".into(), json!(delivery));
     attach_abort_meta(&mut req, agent_id, escape_gen);
 
-    if let Some(token) = params.get("token").and_then(Value::as_str) {
-        let resolved = manager.resolve_token(agent_id, window.window_id, token)?;
+    if let Some(resolved) = resolved_token {
         req.insert("nodePath".into(), json!(resolved.path));
         req.insert("expectedRole".into(), json!(resolved.role));
         if let Some(name) = resolved.name {
@@ -362,6 +517,30 @@ async fn handle_act(
         if let Some(bounds) = resolved.bounds {
             req.insert("nodeBounds".into(), json!(bounds));
         }
+    }
+
+    // Bind expected window bounds for live BOUNDS_TOLERANCE preflight.
+    if let Some(explicit_bounds) = params
+        .get("expectedWindowBounds")
+        .or_else(|| params.get("expected_window_bounds"))
+    {
+        req.insert("expectedWindowBounds".into(), explicit_bounds.clone());
+    } else if let Some(ref snap) = bound_snapshot {
+        req.insert(
+            "expectedWindowBounds".into(),
+            json!(snap.snapshot.window.bounds),
+        );
+    }
+
+    let bounds_tol = params
+        .get("boundsTolerancePx")
+        .or_else(|| params.get("bounds_tolerance_px"))
+        .and_then(Value::as_f64)
+        .unwrap_or(DEFAULT_BOUNDS_TOLERANCE_PX);
+    req.insert("boundsTolerancePx".into(), json!(bounds_tol));
+
+    if let Some(ref cfg) = after_snapshot {
+        req.insert("afterSnapshot".into(), after_snapshot_helper_value(cfg));
     }
 
     for copy_key in [
@@ -445,7 +624,112 @@ async fn handle_act(
             map.insert("vaultFilled".into(), json!(label));
         }
     }
+
+    if let Some(cfg) = after_snapshot {
+        attach_successor_snapshot(
+            manager,
+            agent_id,
+            escape_gen,
+            &window,
+            params,
+            &cfg,
+            &mut result,
+        )
+        .await;
+    }
+
+    // Redact before persisting in the idempotency cache so secrets never enter cache memory.
+    let secrets = manager.blind_secrets(agent_id);
+    if !secrets.is_empty() {
+        redact_value(&mut result, &secrets);
+    }
+
+    if let (Some(key), Some(fp)) = (idempotency_key, idempotency_fp) {
+        manager.record_idempotency(agent_id, key, fp, result.clone());
+    }
+
     Ok(result)
+}
+
+async fn attach_successor_snapshot(
+    manager: &DesktopManager,
+    agent_id: &str,
+    escape_gen: Option<u64>,
+    window: &WindowInfo,
+    params: &Value,
+    cfg: &AfterSnapshotConfig,
+    result: &mut Value,
+) {
+    let inline_raw = result
+        .as_object_mut()
+        .and_then(|map| map.remove("afterSnapshotRaw"));
+    let inline_err = result
+        .as_object()
+        .and_then(|map| map.get("afterSnapshotError"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+
+    let snapshot_res: Result<TreeSnapshot, String> = if let Some(raw) = inline_raw {
+        serde_json::from_value::<TreeSnapshot>(raw)
+            .map_err(|e| format!("invalid successor AX snapshot from desktop helper: {e}"))
+            .and_then(|snap| {
+                check_target_allowed(&snap.window)?;
+                Ok(snap)
+            })
+    } else if let Some(err) = inline_err {
+        Err(err)
+    } else {
+        let mut state_params = Map::new();
+        if let Some(sid) = params.get("sessionId").and_then(Value::as_str) {
+            state_params.insert("sessionId".into(), json!(sid));
+        }
+        if let Some(v) = cfg.include_menus {
+            state_params.insert("includeMenus".into(), json!(v));
+        }
+        if let Some(v) = cfg.max_nodes {
+            state_params.insert("maxNodes".into(), json!(v));
+        }
+        if let Some(v) = cfg.max_depth {
+            state_params.insert("maxDepth".into(), json!(v));
+        }
+        if let Some(v) = cfg.deadline_ms {
+            state_params.insert("deadlineMs".into(), json!(v));
+        }
+        fetch_raw_snapshot(
+            manager,
+            agent_id,
+            escape_gen,
+            window,
+            &Value::Object(state_params),
+        )
+        .await
+    };
+
+    let Some(map) = result.as_object_mut() else {
+        return;
+    };
+
+    match snapshot_res {
+        Ok(mut snapshot) => {
+            let secrets = manager.blind_secrets(agent_id);
+            if !secrets.is_empty() {
+                redact_snapshot(&mut snapshot, &secrets);
+            }
+            let (previous, current) = manager.record_snapshot(agent_id, snapshot);
+            let formatted =
+                format_state_response(previous.as_ref(), &current, cfg.diff, cfg.include_nodes);
+            map.insert("stateId".into(), json!(current.state_id()));
+            map.insert(
+                "generation".into(),
+                json!(format!("s{}", current.generation)),
+            );
+            map.insert("afterSnapshot".into(), formatted);
+        }
+        Err(err) => {
+            map.insert("afterSnapshot".into(), Value::Null);
+            map.insert("afterSnapshotError".into(), json!(err));
+        }
+    }
 }
 
 async fn handle_screenshot(

@@ -19,6 +19,7 @@ use serde_json::{json, Value};
 use sikemux_process::sync::Locked;
 use tokio::sync::{mpsc, oneshot, Notify};
 
+use crate::idempotency::{canonical_fingerprint, IdempotencyLookup};
 use crate::safety::{CheckWrite, ResolveVault};
 use crate::tree::{redact_text, redact_value};
 use crate::DesktopManager;
@@ -126,6 +127,43 @@ const DESKTOP_SDK_JS: &str = r##"
             return { ...(opts || {}) };
         };
 
+        const attachTreeHelpers = (res) => {
+            if (!res || typeof res !== "object") return res;
+            const nodes = Array.isArray(res.nodes) ? res.nodes : [];
+            return {
+                ...res,
+                ...(Array.isArray(res.nodes) ? { nodes } : {}),
+                find(predOrQuery, role) {
+                    if (typeof predOrQuery === "function") return nodes.find(predOrQuery) || null;
+                    const q = String(predOrQuery || "").toLowerCase();
+                    return nodes.find((n) => {
+                        if (role && String(n.role || "").toLowerCase() !== String(role).toLowerCase()) return false;
+                        const nm = String(n.name || "").toLowerCase();
+                        const vl = String(n.value || "").toLowerCase();
+                        return nm.includes(q) || vl.includes(q);
+                    }) || null;
+                },
+                filter(predOrQuery, role) {
+                    if (typeof predOrQuery === "function") return nodes.filter(predOrQuery);
+                    const q = String(predOrQuery || "").toLowerCase();
+                    return nodes.filter((n) => {
+                        if (role && String(n.role || "").toLowerCase() !== String(role).toLowerCase()) return false;
+                        const nm = String(n.name || "").toLowerCase();
+                        const vl = String(n.value || "").toLowerCase();
+                        return nm.includes(q) || vl.includes(q);
+                    });
+                },
+            };
+        };
+
+        const act = async (params) => {
+            const res = await invoke("desktop.act", base(params));
+            if (res && typeof res === "object" && res.afterSnapshot && typeof res.afterSnapshot === "object") {
+                return { ...res, afterSnapshot: attachTreeHelpers(res.afterSnapshot) };
+            }
+            return res;
+        };
+
         const win = {
             get id() { return windowId; },
             get windowId() { return windowId; },
@@ -141,95 +179,74 @@ const DESKTOP_SDK_JS: &str = r##"
                 const defaultNodes = userOpts.diff === true ? false : true;
                 const p = base({ includeNodes: defaultNodes, ...userOpts });
                 const res = await invoke("desktop.state", p);
-                const nodes = Array.isArray(res.nodes) ? res.nodes : [];
-                return {
-                    ...res,
-                    ...(Array.isArray(res.nodes) ? { nodes } : {}),
-                    find(predOrQuery, role) {
-                        if (typeof predOrQuery === "function") return nodes.find(predOrQuery) || null;
-                        const q = String(predOrQuery || "").toLowerCase();
-                        return nodes.find((n) => {
-                            if (role && String(n.role || "").toLowerCase() !== String(role).toLowerCase()) return false;
-                            const nm = String(n.name || "").toLowerCase();
-                            const vl = String(n.value || "").toLowerCase();
-                            return nm.includes(q) || vl.includes(q);
-                        }) || null;
-                    },
-                    filter(predOrQuery, role) {
-                        if (typeof predOrQuery === "function") return nodes.filter(predOrQuery);
-                        const q = String(predOrQuery || "").toLowerCase();
-                        return nodes.filter((n) => {
-                            if (role && String(n.role || "").toLowerCase() !== String(role).toLowerCase()) return false;
-                            const nm = String(n.name || "").toLowerCase();
-                            const vl = String(n.value || "").toLowerCase();
-                            return nm.includes(q) || vl.includes(q);
-                        });
-                    },
-                };
+                return attachTreeHelpers(res);
             },
 
             invoke(target, opts) {
-                return invoke("desktop.act", base({ kind: "invoke", ...targetParams(target, opts) }));
+                return act({ kind: "invoke", ...targetParams(target, opts) });
             },
             click(target, opts) {
-                return invoke("desktop.act", base({ kind: "click", ...targetParams(target, opts) }));
+                return act({ kind: "click", ...targetParams(target, opts) });
             },
             doubleClick(target, opts) {
-                return invoke("desktop.act", base({ kind: "double_click", ...targetParams(target, opts) }));
+                return act({ kind: "double_click", ...targetParams(target, opts) });
             },
             rightClick(target, opts) {
-                return invoke("desktop.act", base({ kind: "right_click", ...targetParams(target, opts) }));
+                return act({ kind: "right_click", ...targetParams(target, opts) });
+            },
+            move(target, opts) {
+                return act({ kind: "move", ...targetParams(target, opts) });
             },
             setValue(target, text, opts) {
                 const value = requireText(text, "win.setValue");
-                return invoke("desktop.act", base({ kind: "set_value", ...targetParams(target, opts), text: value }));
+                return act({ kind: "set_value", ...targetParams(target, opts), text: value });
             },
             fill(target, text, opts) {
                 const value = requireText(text, "win.fill");
-                return invoke("desktop.act", base({ kind: "fill", replace: true, ...targetParams(target, opts), text: value }));
+                return act({ kind: "fill", replace: true, ...targetParams(target, opts), text: value });
             },
             type(text, opts) {
                 const value = requireText(text, "win.type");
-                return invoke("desktop.act", base({ kind: "type", text: value, ...(opts || {}) }));
+                return act({ kind: "type", text: value, ...(opts || {}) });
             },
             key(key, modifiers, opts) {
                 const mods = Array.isArray(modifiers) ? modifiers : [];
                 const extra = Array.isArray(modifiers) ? (opts || {}) : (modifiers || {});
-                return invoke("desktop.act", base({ kind: "key", key: String(key), modifiers: mods, ...extra }));
+                return act({ kind: "key", key: String(key), modifiers: mods, ...extra });
             },
             scroll(opts) {
                 const p = typeof opts === "number" ? { deltaY: opts } : (opts || {});
-                return invoke("desktop.act", base({ kind: "scroll", ...p }));
+                return act({ kind: "scroll", ...p });
             },
             drag(from, to, opts) {
                 const p0 = resolvePointArg(from, "from");
                 const p1 = resolvePointArg(to, "to");
-                return invoke("desktop.act", base({
+                return act({
                     kind: "drag",
                     x: p0.x,
                     y: p0.y,
                     toX: p1.x,
                     toY: p1.y,
                     ...(opts || {}),
-                }));
+                });
             },
             selectText(target, start, length, opts) {
-                return invoke("desktop.act", base({
+                return act({
                     kind: "select_text",
                     ...targetParams(target, opts),
                     selectionStart: start,
                     selectionLength: length,
-                }));
+                });
             },
             invokeMenu(menuPath, opts) {
                 const path = Array.isArray(menuPath) ? menuPath.map(String) : [String(menuPath)];
-                return invoke("desktop.act", base({ kind: "invoke_menu", menuPath: path, ...(opts || {}) }));
+                return act({ kind: "invoke_menu", menuPath: path, ...(opts || {}) });
             },
             setFrame(frame, opts) {
-                return invoke("desktop.act", base({ kind: "window_frame", frame, ...(opts || {}) }));
+                return act({ kind: "window_frame", frame, ...(opts || {}) });
             },
             activate(opts) {
-                return invoke("desktop.act", base({ kind: "activate", delivery: "foreground", ...(opts || {}) }));
+                return act({ kind: "activate", delivery: "foreground", ...(opts || {}) });
             },
             screenshot(opts) {
                 return invoke("desktop.screenshot", base(opts));
@@ -249,7 +266,7 @@ const DESKTOP_SDK_JS: &str = r##"
                     return Reflect.get(target, prop, receiver);
                 }
                 return () => {
-                    throw new TypeError(`win.${prop} is not a method. Valid methods: tree, invoke, click, doubleClick, rightClick, setValue, fill, type, key, scroll, drag, selectText, invokeMenu, setFrame, activate, screenshot, waitForSettle, waitFor`);
+                    throw new TypeError(`win.${prop} is not a method. Valid methods: tree, invoke, click, doubleClick, rightClick, move, setValue, fill, type, key, scroll, drag, selectText, invokeMenu, setFrame, activate, screenshot, waitForSettle, waitFor`);
                 };
             },
         });
@@ -399,6 +416,29 @@ pub(crate) async fn run_tool(
         .unwrap_or(DEFAULT_DRIVE_TIMEOUT_MS)
         .clamp(100, MAX_DRIVE_TIMEOUT_MS);
 
+    let idempotency_key = params
+        .get("idempotencyKey")
+        .or_else(|| params.get("idempotency_key"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let idempotency_fp = idempotency_key
+        .as_ref()
+        .map(|_| canonical_fingerprint("desktop.drive", params));
+
+    if let (Some(key), Some(fp)) = (&idempotency_key, &idempotency_fp) {
+        match manager.check_idempotency(agent_id, key, fp) {
+            IdempotencyLookup::Hit(cached) => return Ok(cached),
+            IdempotencyLookup::Conflict => {
+                return Err(format!(
+                    "[idempotency_conflict] idempotencyKey '{key}' was already used for a different desktop_drive script in this session"
+                ));
+            }
+            IdempotencyLookup::Miss => {}
+        }
+    }
+
     let (cancel_flag, cancel_notify) = manager.begin_agent_run(agent_id);
     let (lease_id, escape_gen) = manager.start_lease().await?;
     let _lease = LeaseGuard { manager, lease_id };
@@ -413,7 +453,7 @@ pub(crate) async fn run_tool(
     let on_abort_agent = agent_id.to_owned();
     let on_abort: Box<dyn Fn() + Send + Sync + '_> =
         Box::new(move || manager.cancel(&on_abort_agent));
-    Ok(run_drive(
+    let mut outcome = run_drive(
         &backend,
         script,
         Duration::from_millis(timeout_ms),
@@ -421,7 +461,20 @@ pub(crate) async fn run_tool(
         cancel_notify,
         Some(on_abort),
     )
-    .await)
+    .await;
+
+    let secrets = manager.blind_secrets(agent_id);
+    if !secrets.is_empty() {
+        redact_value(&mut outcome, &secrets);
+    }
+
+    if outcome.get("ok").and_then(Value::as_bool) == Some(true) {
+        if let (Some(key), Some(fp)) = (idempotency_key, idempotency_fp) {
+            manager.record_idempotency(agent_id, key, fp, outcome.clone());
+        }
+    }
+
+    Ok(outcome)
 }
 
 fn is_abort_error(error: &str) -> bool {
