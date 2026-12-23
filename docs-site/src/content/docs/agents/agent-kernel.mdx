@@ -3,7 +3,7 @@ title: The Agent Kernel
 description: "How sikemux-core separates a deterministic Rust kernel from model-owned work with Shared Space, Spec ledgers, and 26 MCP syscalls."
 ---
 
-Sikemux puts deterministic guarantees — process isolation, cryptographic provenance, storage, and security gates — in a long-lived Rust daemon (`sikemux-core`), leaving planning and judgment to whichever agent harness runs on top.
+Sikemux puts deterministic guarantees (process isolation, cryptographic provenance, storage, and security gates) in a long-lived Rust daemon (`sikemux-core`), leaving planning and judgment to whichever agent harness runs on top.
 
 ## Architecture
 
@@ -36,7 +36,7 @@ The kernel never runs hidden background LLM summarizers or memory "dreamers."
 
 ## Three kernel primitives
 
-1. **Shared Space (`space`):** structured LWW-CRDT state across `personal` (E2E-synced), `project`, and `org` scopes — 256 KB inline entries, SHA-256 `BlobPool` up to 25 MB, monotonic `LeaseStore` fencing tokens (5s–15m TTL, default 60s), and a zero-LLM linter for `.sikemux/space/memory/` (`index.md` ≤200 lines, link checks, secret scan, ≤12 anchored paths for git-diff staleness).
+1. **Shared Space (`space`):** structured LWW-CRDT state across `personal` (E2E-synced), `project`, and `org` scopes: 256 KB inline entries, SHA-256 `BlobPool` up to 25 MB, monotonic `LeaseStore` fencing tokens (5s–15m TTL, default 60s), and a zero-LLM linter for `.sikemux/space/memory/` (`index.md` ≤200 lines, link checks, secret scan, ≤12 anchored paths for git-diff staleness).
 2. **Tamper-evident ledgers:**
    - `SpecLedger`: SHA-256 hash-chained rules/decisions (`LocalPerson`, `OrgAdmin`, `Agent`; up to 1,024 receipts) with stable `prefix_hash` for KV-cache stability and `delta_since` diffs.
    - `VerifierReceipt` & `GoalBudget`: core-executed verification results bound to `tree_hash` + `host_key` (up to 64 receipts and 64 `SteppingStone` failures per goal) with `max_usd`, `max_wall_ms`, and `max_attempts` caps.
@@ -45,6 +45,6 @@ The kernel never runs hidden background LLM summarizers or memory "dreamers."
 
 ## 26 canonical syscalls & editable skills
 
-Every harness talks to `sikemux-host --tools-mcp` through **11 tool families** (`browser`, `sim`, `process`, `agent`, `page`, `task`, `memory`, `trigger`, `vault`, `mod`, `theme`) and **15 standalone tools** (`workspace_inspect`, `setup_check`, `hold`, `ui_open`, `events_wait`, `who_wrote`, `why`, `sign_in`, `ask`, `decide`, `git_commit`, `skills`, `space`, `app_console`, `desktop_drive`) — see [MCP tools](/reference/mcp-tools/).
+Every harness talks to `sikemux-host --tools-mcp` through **11 tool families** (`browser`, `sim`, `process`, `agent`, `page`, `task`, `memory`, `trigger`, `vault`, `mod`, `theme`) and **15 standalone tools** (`workspace_inspect`, `setup_check`, `hold`, `ui_open`, `events_wait`, `who_wrote`, `why`, `sign_in`, `ask`, `decide`, `git_commit`, `skills`, `space`, `app_console`, `desktop_drive`). See [MCP tools](/reference/mcp-tools/).
 
-Orchestration policy lives in editable Markdown skills under `<data_dir>/skills/` (`sikemux-chief/SKILL.md`, `sikemux-workflows/SKILL.md`) refreshed on upgrade only if unmodified — see [System prompts](/reference/system-prompts/).
+Orchestration policy lives in editable Markdown skills under `<data_dir>/skills/` (`sikemux-chief/SKILL.md`, `sikemux-workflows/SKILL.md`) refreshed on upgrade only if unmodified. See [System prompts](/reference/system-prompts/).

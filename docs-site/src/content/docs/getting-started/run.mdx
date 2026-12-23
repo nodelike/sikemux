@@ -17,8 +17,8 @@ Sikemux scans build files at the repo root and one directory down:
 | `pyproject.toml` / `requirements.txt` / `manage.py` | FastAPI, Flask, Django `runserver`, `pytest` via `.venv`, `uv`, or Poetry |
 | `go.mod` | `run` (+ `cmd/*`), `test`, `build` |
 
-- **Custom processes:** add in Project Home **Overview → Add a process** — save **For the team** (`sikemux.json`) or **Only me** (gitignored `.sikemux`, carried into worktrees).
-- **Pre-run checks:** verifies build tools, JDK version (from `.java-version`, `.sdkmanrc`, `.tool-versions`, `pom.xml`, or Gradle across Homebrew, SDKMAN, mise, asdf), Node deps, and free ports before starting — offering **Install and run**, **Fix and run** (next free port), or **Run anyway**.
+- **Custom processes:** add in Project Home **Overview → Add a process**, saving **For the team** (`sikemux.json`) or **Only me** (gitignored `.sikemux`, carried into worktrees).
+- **Pre-run checks:** verifies build tools, JDK version (from `.java-version`, `.sdkmanrc`, `.tool-versions`, `pom.xml`, or Gradle across Homebrew, SDKMAN, mise, asdf), Node deps, and free ports before starting, offering **Install and run**, **Fix and run** (next free port), or **Run anyway**.
 - **Test & build results:** parses Maven, Gradle, Android, Vitest, Jest, pytest, Go, and Cargo runs into a failure card with **Rerun failed**, **Show output**, and **Fix with an agent**. Gradle/Kotlin/Java/Android errors appear inline in the editor and in `workspace_inspect` (`buildErrors`).
 - **Agent processes:** agents use `workspace_inspect` and `process_start` (one terminal per named process, auto-notified on crash or port collision, stopped when the agent closes).
 

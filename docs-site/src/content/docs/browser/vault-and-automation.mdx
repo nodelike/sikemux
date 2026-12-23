@@ -24,13 +24,13 @@ For Remote MCP servers, `sikemux-host` SHA-256 hashes every tool schema (`pinned
 
 ## Scripted automation (`browser_drive` & `sikemux_drive`)
 
-- **`browser_drive`:** sandboxed async JS on the host (≤40K chars; `timeoutMs` default 45s, max 115s) driving parallel WebKit tabs via `browser` (`tabs`, `open`, `tab`, `sleep`) and `Tab` (`goto`, `click`, `hover`, `type`, `fill`, `select`, `press`, `scroll`, `wait`, `state`, `find`, `eval`, `upload`, `dialog`, `download`, `screenshot`, `console`, `network`, `viewport`, `close`) — returning only compact JSON.
+- **`browser_drive`:** sandboxed async JS on the host (≤40K chars; `timeoutMs` default 45s, max 115s) driving parallel WebKit tabs via `browser` (`tabs`, `open`, `tab`, `sleep`) and `Tab` (`goto`, `click`, `hover`, `type`, `fill`, `select`, `press`, `scroll`, `wait`, `state`, `find`, `eval`, `upload`, `dialog`, `download`, `screenshot`, `console`, `network`, `viewport`, `close`), returning only compact JSON.
 - **`sikemux_drive`:** sandboxed JS orchestrating Sikemux's own tools in up to 200 steps.
 - **`desktop_drive`:** native macOS/Windows/Linux accessibility automation with incremental tree diffs, Vault blind-fill, and instant `Escape` abort.
 
 ## Mobile simulator automation (`sim`)
 
-Drives iOS Simulators (`sikemux-sim` on macOS) and Android emulators (`platform: "android"`) directly on the agent's desk — one agent per device (`inUseBy`), 10-min idle yield, 3-min shutdown grace, and `ask(tabId: "simulator")` for human takeover (passkeys/Face ID).
+Drives iOS Simulators (`sikemux-sim` on macOS) and Android emulators (`platform: "android"`) directly on the agent's desk: one agent per device (`inUseBy`), 10-min idle yield, 3-min shutdown grace, and `ask(tabId: "simulator")` for human takeover (passkeys/Face ID).
 
 | Category | `sim` actions |
 | --- | --- |

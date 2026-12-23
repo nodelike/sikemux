@@ -5,7 +5,7 @@ description: "Connect coding agents to GitHub, GitLab, AWS, Cloudflare, Vercel, 
 
 import { CONNECTORS_FAQS } from "@/lib/catalog";
 
-Connectors give agents tools for your services using your sign-in — GitHub, GitLab, Bitbucket, Forgejo/Gitea, Jira, Linear, Slack, AWS, Cloudflare, Vercel, Google Play, SigNoz, Rundeck, and saved databases. Manage them in **Settings → Connectors** (**Connect**, **Configure → Agents can use**, `⋯` → Re-check / Sign in again / Sign out). GitHub also falls back to `gh` CLI or `GH_TOKEN`.
+Connectors give agents tools for your services using your sign-in: GitHub, GitLab, Bitbucket, Forgejo/Gitea, Jira, Linear, Slack, AWS, Cloudflare, Vercel, Google Play, SigNoz, Rundeck, and saved databases. Manage them in **Settings → Connectors** (**Connect**, **Configure → Agents can use**, `⋯` → Re-check / Sign in again / Sign out). GitHub also falls back to `gh` CLI or `GH_TOKEN`.
 
 <ConnectorGrid />
 
@@ -37,7 +37,7 @@ In **YOLO** mode, non-destructive writes and custom-server tools run without per
 
 Signed-in hosts E2E-sync connector sign-ins and saved database logins via an account vault (server never receives the key; local copies stay in Keychain).
 
-- **Recovery key:** shown once on the first host under **Settings → Connectors** — save it offline (**Open the vault** restores access if all hosts are lost).
+- **Recovery key:** shown once on the first host under **Settings → Connectors**. Save it offline (**Open the vault** restores access if all hosts are lost).
 - **Per-host locks:** enable **Keep on this host only** (per connector) or **Keep new sign-ins on this host** (**Connector sync → Manage**) for credentials that should never sync.
 - **Token rotation & audit:** only the originating host refreshes rotating tokens (e.g., Atlassian); removing a host rotates the vault key. Every connector call is audited at [app.sikemux.com](https://app.sikemux.com) → **Connectors**. AWS profiles and CLI agent logins (Claude/Codex) stay local and never enter the vault.
 

@@ -30,7 +30,7 @@ Sensitive entries (`sensitive: true` or detected PII) stay out of repositories, 
 
 ## Retrieval & injection
 
-1. **Frozen Turn-1 brief (KV-cache safe):** New chats and spawned workers receive a deterministic static prefix — personal rules/facts, Space context, active project rules, pinned decisions, pinned knowledge, and active goal rules — pinned per vendor session so prompt caching stays warm.
+1. **Frozen Turn-1 brief (KV-cache safe):** New chats and spawned workers receive a deterministic static prefix (personal rules/facts, Space context, active project rules, pinned decisions, pinned knowledge, and active goal rules), pinned per vendor session so prompt caching stays warm.
 2. **FTS5/BM25 search:** Knowledge and non-pinned decisions are indexed in `memory.sqlite3` with SQLite FTS5/BM25 (prefix matching on 3+ char terms, exact matching on 2-char tokens like `ui`, `ci`, `pr`). Relevant entries are selected automatically at spawn or on demand via `memory_list(query: ...)`.
 3. **Path-scoped JIT sideband:** Entries anchored to repo paths (`about` or extracted file paths) are injected once per agent when it touches matching paths, without mutating the static prefix.
 4. **Post-compaction keep-list & re-injection:** Before compaction, Sikemux hands the session a keep-list of active rules, open asks/work, and your messages. On the first turn after compaction, Sikemux re-injects active rules, pinned decisions/knowledge, and open work automatically (see [System prompts](/reference/system-prompts/#memory-brief--post-compaction-injection)).
