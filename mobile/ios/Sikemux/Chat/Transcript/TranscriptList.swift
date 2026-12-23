@@ -25,6 +25,10 @@ struct RowLook: Equatable {
     var followsOwn = false
     var followedByOwn = false
     var followsTeamLetter = false
+    var detail: ChatDetail = .quiet
+    var extraMessages = 0
+    var hasResumed = false
+    var liveTucked = false
 }
 
 struct RowEntry: Equatable {

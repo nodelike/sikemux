@@ -3,20 +3,60 @@ package com.nodelike.sikemux.chat.transcript
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import com.nodelike.sikemux.core.AgentFace
 import com.nodelike.sikemux.core.ChatInfo
+import com.nodelike.sikemux.core.ChatMessage
 import com.nodelike.sikemux.core.ChatPart
 import com.nodelike.sikemux.core.DeviceAccess
 import com.nodelike.sikemux.core.DeviceView
 import com.nodelike.sikemux.core.FaceStyle
 import com.nodelike.sikemux.core.Hub
 import com.nodelike.sikemux.core.SubagentCard
+import com.nodelike.sikemux.core.TurnState
 import com.nodelike.sikemux.design.BuddyArt
 import kotlinx.coroutines.CoroutineScope
+
+@Immutable
+data class ChatOutboxOverlay(
+    val rows: List<ChatMessage> = emptyList(),
+    val unsent: Map<String, UnsentStatus> = emptyMap(),
+    val onRetryUnsent: (String) -> Unit = {},
+    val sending: Boolean = false,
+)
+
+@Immutable
+data class ChatScreenNavigation(
+    val onBack: () -> Unit = {},
+    val onOpenAgent: (String) -> Unit = {},
+    val onOpenArtifact: (String, String) -> Unit = { _, _ -> },
+    val onOpenUrl: (String) -> Unit = {},
+    val onOpenAway: (() -> Unit)? = null,
+    val onPickRecentPrompt: ((String) -> Unit)? = null,
+    val onSaveImage: ((ImageBitmap, String) -> Unit)? = null,
+    val onShareImage: ((ImageBitmap, String) -> Unit)? = null,
+)
+
+@Immutable
+internal data class ChatScreenHeaderInfo(
+    val hostName: String,
+    val watchOnly: Boolean,
+    val provider: String,
+    val isChief: Boolean,
+    val heading: String?,
+    val handle: String?,
+    val listedPresent: Boolean,
+    val crew: TranscriptCrew,
+    val crumbs: List<NamedAgentInfo>,
+    val face: AgentFace? = null,
+    val faceMotion: Boolean = false,
+    val turn: TurnState? = null,
+)
 
 @Composable
 internal fun rememberHeaderInfo(
@@ -95,6 +135,8 @@ internal fun ChatScreenBody(
     rowContext: TranscriptRowContext,
     rowCallbacks: MessageRowCallbacks,
     scrollToLatestTick: Int = 0,
+    liveOpen: Boolean = false,
+    onToggleLiveOpen: (() -> Unit)? = null,
 ) {
     val placed = state.rows.head.placed
     Box(modifier = Modifier.fillMaxSize()) {
@@ -148,6 +190,9 @@ internal fun ChatScreenBody(
                             onOpenAgent = rowCallbacks.onOpenAgent,
                             face = header.face,
                             faceMotion = header.faceMotion,
+                            detail = rowContext.detail,
+                            liveOpen = liveOpen,
+                            onToggleLiveOpen = onToggleLiveOpen,
                         )
                     },
                 )

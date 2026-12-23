@@ -48,6 +48,7 @@ fun WorkSummaryRow(
     onToggle: () -> Unit,
     modifier: Modifier = Modifier,
     face: AgentFace? = null,
+    extraMessages: Int = 0,
 ) {
     val palette = SikemuxTheme.palette
     val typography = SikemuxTheme.typography
@@ -70,6 +71,14 @@ fun WorkSummaryRow(
             if (calls > 0L) {
                 Text(text = "·", style = typography.ui(12.5f), color = ink)
                 Text(text = ChatWords.calls(calls.toInt()), style = typography.ui(12.5f), color = ink)
+            }
+            if (extraMessages > 0) {
+                Text(text = "·", style = typography.ui(12.5f), color = ink)
+                Text(
+                    text = ChatDetailFolding.extraMessagesLabel(extraMessages),
+                    style = typography.ui(12.5f),
+                    color = ink,
+                )
             }
             BrandMark(
                 vector = PhoneIcons.Chevron,

@@ -1,0 +1,91 @@
+package com.nodelike.sikemux.chat.transcript
+
+import androidx.compose.runtime.Immutable
+import com.nodelike.sikemux.core.AgentLetter
+import com.nodelike.sikemux.core.ChatPart
+import com.nodelike.sikemux.core.DeliverableSet
+import com.nodelike.sikemux.core.LetterKind
+import com.nodelike.sikemux.core.PageRef
+
+@Immutable
+sealed interface PartGroup {
+    val id: String
+
+    @Immutable
+    data class Tools(override val id: String, val parts: List<ChatPart.Tool>) : PartGroup
+
+    @Immutable
+    data class Pages(override val id: String, val pages: List<PageRef>) : PartGroup
+
+    @Immutable
+    data class Deliverables(override val id: String, val set: DeliverableSet) : PartGroup
+
+    @Immutable
+    data class Single(val part: ChatPart) : PartGroup {
+        override val id: String get() = part.partId
+    }
+
+    companion object {
+        fun of(
+            parts: List<ChatPart>,
+            apart: Set<String> = emptySet(),
+        ): List<PartGroup> {
+            val groups = ArrayList<PartGroup>()
+            for (part in parts) appendPart(groups, part, apart)
+            return groups
+        }
+
+        private fun appendPart(
+            groups: MutableList<PartGroup>,
+            part: ChatPart,
+            apart: Set<String>,
+        ) {
+            val last = groups.lastOrNull()
+            when {
+                part is ChatPart.Tool && part.page != null ->
+                    if (last is Pages) {
+                        groups[groups.lastIndex] = last.copy(pages = last.pages + part.page)
+                    } else {
+                        groups.add(Pages(part.id, listOf(part.page)))
+                    }
+                part is ChatPart.Tool && part.deliverables != null && part.deliverables.items.isNotEmpty() ->
+                    groups.add(Deliverables(part.id, part.deliverables))
+                part is ChatPart.Tool && part.gif == null && (part.sent == null || part.id !in apart) ->
+                    if (last is Tools) {
+                        groups[groups.lastIndex] = last.copy(parts = last.parts + part)
+                    } else {
+                        groups.add(Tools(part.id, listOf(part)))
+                    }
+                else -> groups.add(Single(part))
+            }
+        }
+    }
+}
+
+@Immutable
+sealed interface LetterGroup {
+    val at: Int
+
+    @Immutable
+    data class Answers(override val at: Int, val answers: List<AgentLetter>) : LetterGroup
+
+    @Immutable
+    data class Single(override val at: Int, val letter: AgentLetter) : LetterGroup
+
+    companion object {
+        fun of(letters: List<AgentLetter>): List<LetterGroup> {
+            val groups = ArrayList<LetterGroup>()
+            for ((index, letter) in letters.withIndex()) {
+                val last = groups.lastOrNull()
+                if (letter.kind != LetterKind.ANSWER) {
+                    groups.add(Single(index, letter))
+                } else if (last is Answers && last.answers.firstOrNull()?.agentId == letter.agentId) {
+                    groups[groups.lastIndex] = last.copy(answers = last.answers + letter)
+                } else {
+                    groups.add(Answers(index, listOf(letter)))
+                }
+            }
+            return groups
+        }
+    }
+}

@@ -65,11 +65,15 @@ struct TranscriptRow: View {
         VStack(alignment: .leading, spacing: 0) {
             if let line = look.team, let id = look.teamId {
                 TeamFoldLine(
-                    line: line, open: look.teamOpen, all: look.teamAll, onToggle: { context.actions.toggleRun(id) },
+                    line: line, detail: look.detail, open: look.teamOpen, all: look.teamAll,
+                    onToggle: { context.actions.toggleRun(id) },
                     onAll: { context.actions.showRunEarlier(id) })
             }
             if let fold = look.summary {
-                WorkSummary(took: fold.took, calls: fold.calls, thought: fold.thought, open: look.workOpen) {
+                WorkSummary(
+                    took: fold.took, calls: fold.calls, thought: fold.thought, extraMessages: look.extraMessages,
+                    open: look.workOpen
+                ) {
                     context.actions.toggleWork(fold.id)
                 }
             }
@@ -89,7 +93,8 @@ struct TranscriptMessage: View {
     var body: some View {
         if let letters = message.letters, !letters.isEmpty {
             Letters(
-                message: message, letters: letters, strip: look.strip, followsTeamLetter: look.followsTeamLetter
+                message: message, letters: letters, strip: look.strip, followsTeamLetter: look.followsTeamLetter,
+                hasResumed: look.hasResumed
             )
             .environment(\.crew, crew?.naming(message.named ?? []))
             .contentShape(Rectangle())
@@ -314,6 +319,7 @@ private struct Letters: View {
     let letters: [AgentLetter]
     let strip: Strip?
     let followsTeamLetter: Bool
+    let hasResumed: Bool
 
     var body: some View {
         let grouped = Self.annotatedGroups(letters, followsTeamLetter: followsTeamLetter)
@@ -322,7 +328,9 @@ private struct Letters: View {
                 switch item.group.kind {
                 case .answers(let answers):
                     let first = answers[0]
+                    let isLastGroup = item.group.at == grouped.last?.group.at
                     AnsweredQuestions(
+                        id: "\(message.id)/answers/\(item.group.at)",
                         agentId: first.agentId ?? "", cli: first.cli,
                         asker: first.agentId == context.agentId ? nil : first.name,
                         answers: answers.enumerated().map { offset, letter in
@@ -331,7 +339,11 @@ private struct Letters: View {
                                 question: letter.question ?? "", questionTree: letter.questionTree,
                                 answer: letter.text,
                                 files: letter.attachments ?? [])
-                        })
+                        },
+                        at: message.sentAt,
+                        hasResumed: hasResumed && isLastGroup,
+                        resumedHandle: ChatDetailFolding.resumedHandle(chatName: context.chatName, fallback: first.name)
+                    )
                 case .letter(let letter):
                     if let trigger = letter.trigger {
                         FiredTrigger(
@@ -473,8 +485,7 @@ private struct PartView: View {
         case .thought(let thought):
             let words = thought.text.trimmingCharacters(in: .whitespacesAndNewlines)
             if !words.isEmpty {
-                LongText(id: thought.id, text: words, md: thought.md, live: last, style: .thought(palette))
-                    .padding(.vertical, 6)
+                ThoughtBlock(id: thought.id, text: words, md: thought.md, live: last)
             }
         case .subagent(let subagent):
             SubagentRow(subagent: subagent.subagent)
@@ -575,50 +586,6 @@ struct LongText: View {
     }
 }
 
-/// A finished answer's work, folded above the reply it closed with, as on the Mac.
-struct WorkSummary: View {
-    @Environment(\.palette) private var palette
-    @Environment(TranscriptContext.self) private var context
-    let took: Int?
-    let calls: Int
-    let thought: Bool
-    let open: Bool
-    let onToggle: () -> Void
-
-    var body: some View {
-        let ink = palette.ink.mixed(with: palette.inkDim, 0.6)
-        let worked = ChatWords.worked(took, thought: thought)
-        VStack(alignment: .leading, spacing: 0) {
-            Button {
-                Haptics.select()
-                onToggle()
-            } label: {
-                HStack(spacing: 8) {
-                    OwnMark(agentId: context.agentId, provider: context.provider, chief: context.chief, size: 17)
-                    Text(worked)
-                    if calls > 0 {
-                        Text("·").padding(.horizontal, -2)
-                        Text(ChatWords.calls(calls))
-                    }
-                    IconView(icon: Icons.chevron, size: 10).opacity(0.7).rotationEffect(.degrees(open ? 90 : 0))
-                }
-                .font(Theme.ui(12.5))
-                .foregroundStyle(ink)
-                .frame(height: 24)
-                .padding(.horizontal, 6)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(ActiveFill(radius: 6))
-            .padding(.leading, -6)
-            .accessibilityLabel(calls > 0 ? "\(worked), \(ChatWords.calls(calls))" : worked)
-            .accessibilityValue(open ? "expanded" : "collapsed")
-            Rectangle().fill(palette.ink.opacity(0.14)).frame(height: 1).padding(.top, 4)
-        }
-        .padding(.top, 8)
-        .padding(.bottom, 4)
-    }
-}
-
 /// A message an agent sent others at the end of its turn, as on the Mac: one line a tap opens onto what it said.
 private struct SentLine: View {
     @Environment(\.palette) private var palette
@@ -690,6 +657,7 @@ struct TeamFoldLine: View {
     @Environment(\.palette) private var palette
     @Environment(\.crew) private var crew
     let line: TeamLine
+    var detail: ChatDetail = .quiet
     let open: Bool
     let all: Bool
     let onToggle: () -> Void
@@ -727,7 +695,11 @@ struct TeamFoldLine: View {
                             }
                         }
                     }
-                    Text(count).font(Theme.ui(12.5, .semibold)).foregroundStyle(palette.ink).fixedSize()
+                    let quietCollapsed = detail == .quiet && !open
+                    Text(count)
+                        .font(Theme.ui(12.5, quietCollapsed ? .medium : .semibold))
+                        .foregroundStyle(quietCollapsed ? palette.inkDim : palette.ink)
+                        .fixedSize()
                     if let latest, let latestId {
                         let cli = line.agents.first { $0.agentId == latestId }?.cli ?? ""
                         SenderPill(agentId: latestId, provider: cli, name: latest.name, size: 12)

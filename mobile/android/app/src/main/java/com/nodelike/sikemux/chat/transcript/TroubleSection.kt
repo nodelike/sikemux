@@ -1,10 +1,5 @@
 package com.nodelike.sikemux.chat.transcript
 
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -30,11 +25,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.nodelike.sikemux.core.AgentFace
 import com.nodelike.sikemux.core.ChatAccounts
@@ -43,13 +36,11 @@ import com.nodelike.sikemux.core.ChatFailure
 import com.nodelike.sikemux.core.FailureKind
 import com.nodelike.sikemux.core.QueuedMessage
 import com.nodelike.sikemux.design.BrandMark
-import com.nodelike.sikemux.design.BuddyState
-import com.nodelike.sikemux.design.LocalAnimationsActive
 import com.nodelike.sikemux.design.PhoneIcons
-import com.nodelike.sikemux.design.ShimmerText
 import com.nodelike.sikemux.design.SikemuxTheme
 import com.nodelike.sikemux.design.mixedWith
 
+@Suppress("UnusedParameter")
 @Composable
 fun ActivityStatusLine(
     provider: String,
@@ -59,55 +50,20 @@ fun ActivityStatusLine(
     modifier: Modifier = Modifier,
     face: AgentFace? = null,
     moves: Boolean = false,
+    thoughtPeek: String? = null,
+    expandable: Boolean = false,
+    expanded: Boolean = false,
+    onToggleExpand: (() -> Unit)? = null,
 ) {
-    val palette = SikemuxTheme.palette
-    val typography = SikemuxTheme.typography
-    val animate = LocalAnimationsActive.current && !SikemuxTheme.reducedMotion
-    val breathState =
-        if (animate && (chief || face == null)) {
-            val anim = rememberInfiniteTransition(label = "activityBreath")
-            anim.animateFloat(
-                initialValue = 1f,
-                targetValue = 0.5f,
-                animationSpec = infiniteRepeatable(tween(750), RepeatMode.Reverse),
-                label = "breathAlpha",
-            )
-        } else {
-            null
-        }
-
-    Row(
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        modifier = modifier.fillMaxWidth().padding(top = 14.dp, bottom = 6.dp),
-    ) {
-        AgentMarkIcon(
-            provider = provider,
-            chief = chief,
-            sizeDp = 20f,
-            face = face,
-            state = BuddyState.Working,
-            moves = moves,
-            modifier = Modifier.graphicsLayer { alpha = breathState?.value ?: 1f },
-        )
-        ShimmerText(
-            text = doing.verb,
-            style = typography.ui(13f, FontWeight.Medium),
-            baseColor = palette.inkDim,
-            highlightColor = palette.ink,
-        )
-        doing.what?.let { what ->
-            Text(
-                text = what,
-                style = if (doing.typed) typography.mono(12f) else typography.ui(12.5f),
-                color = palette.secondary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f, fill = false),
-            )
-        }
-        LiveElapsedSeconds(sinceMs = sinceMs, color = palette.inkFaint)
-    }
+    LivingActivityRow(
+        doing = doing,
+        sinceMs = sinceMs,
+        modifier = modifier,
+        thoughtPeek = thoughtPeek,
+        expandable = expandable,
+        expanded = expanded,
+        onToggleExpand = onToggleExpand,
+    )
 }
 
 @Composable

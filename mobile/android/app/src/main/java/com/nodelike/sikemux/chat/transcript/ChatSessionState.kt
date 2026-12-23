@@ -87,6 +87,8 @@ fun ChatSession.toggleFold(
     defaultOpen: Boolean,
 ) = setFold(key, !state.value.isFoldOpen(key, defaultOpen))
 
+fun ChatSession.clearFoldOverrides() = updateState { if (it.folds.isEmpty()) it else it.copy(folds = emptyMap()) }
+
 fun ChatSession.markWatched(
     partId: String,
     live: Boolean,

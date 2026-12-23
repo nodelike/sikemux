@@ -144,7 +144,14 @@ struct ToolGroup: View {
             return total + Double(endedAt - startedAt)
         }
         let kindWidth = CGFloat(min(16, max(4, parts.map { ChatWords.toolKind($0.tool).count }.max() ?? 4))) * 6.9 + 1
-        let open = context.folds.isOpen(id, live || current != nil)
+        let hasFailure = parts.contains(where: ChatDetailFolding.isToolFailure)
+        let defaultOpen: Bool =
+            switch context.detail.normalized {
+            case .full: true
+            case .compact: hasFailure
+            case .quiet, .unknown: live || current != nil || hasFailure
+            }
+        let open = context.folds.isOpen(id, defaultOpen)
         let total = parts.reduce(0) { $0 + ($1.tool.row.times ?? 1) }
         let calls = ChatWords.calls(total)
         VStack(alignment: .leading, spacing: 0) {

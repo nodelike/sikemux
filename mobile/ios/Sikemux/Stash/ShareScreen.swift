@@ -46,13 +46,15 @@ private struct Watching: View {
     }
 
     private static func context(_ session: ShareSession, provider: String) -> TranscriptContext {
-        TranscriptContext(
+        let context = TranscriptContext(
             provider: provider, core: nil, agentId: nil, folds: Folds(),
             messages: { [weak session] in session?.rows.messages ?? [] },
             toolDetail: { [weak session] id, _ in
                 guard let session else { throw CancellationError() }
                 return try await session.toolDetail(id)
             })
+        context.detail = ChatDetailStore.shared.detail
+        return context
     }
 
     private var provider: String { session.chat?.provider ?? "agent" }
@@ -146,8 +148,15 @@ private struct Watching: View {
             .padding(.top, 8)
             .padding(.bottom, 6)
         }
-        .onAppear { session.start() }
+        .onAppear {
+            context.detail = ChatDetailStore.shared.detail
+            session.start()
+        }
         .onDisappear { session.stop() }
+        .onChange(of: ChatDetailStore.shared.detail) { _, now in
+            context.detail = now
+            context.folds.clearOverrides()
+        }
         .onChange(of: rows.subagentRows) { _, now in context.subagentRows = now }
         .onChange(of: provider) { _, now in
             context = Self.context(session, provider: now)

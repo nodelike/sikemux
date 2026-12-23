@@ -44,7 +44,10 @@ import com.nodelike.sikemux.chat.transcript.TranscriptList
 import com.nodelike.sikemux.chat.transcript.TranscriptRowContext
 import com.nodelike.sikemux.chat.transcript.ViewerPicture
 import com.nodelike.sikemux.core.AppConfig
+import com.nodelike.sikemux.core.ChatDetail
+import com.nodelike.sikemux.core.ChatDetailStore
 import com.nodelike.sikemux.core.ChatPart
+import com.nodelike.sikemux.core.normalized
 import com.nodelike.sikemux.design.BrandMark
 import com.nodelike.sikemux.design.Hairline
 import com.nodelike.sikemux.design.IconActionButton
@@ -64,6 +67,7 @@ fun ShareChatScreen(
     httpClient: OkHttpClient = remember { OkHttpClient() },
     apiUrl: String = AppConfig.apiUrl,
     modifier: Modifier = Modifier,
+    chatDetail: ChatDetailStore? = null,
 ) {
     val link = remember(shareId, key) { SharedChatLink.parse(shareId, key) }
     if (link == null) {
@@ -80,6 +84,7 @@ fun ShareChatScreen(
         httpClient = httpClient,
         apiUrl = apiUrl,
         modifier = modifier,
+        chatDetail = chatDetail,
     )
 }
 
@@ -118,10 +123,12 @@ private fun WatchingShareScreen(
     httpClient: OkHttpClient,
     apiUrl: String,
     modifier: Modifier = Modifier,
+    chatDetail: ChatDetailStore? = null,
 ) {
     val palette = SikemuxTheme.palette
     val typography = SikemuxTheme.typography
     val scope = rememberCoroutineScope()
+    val detail = (chatDetail?.detail?.collectAsState()?.value ?: ChatDetail.QUIET).normalized()
     val session =
         remember(link.id, link.key) {
             ShareSession(
@@ -144,7 +151,8 @@ private fun WatchingShareScreen(
     val problem = remember(state.status, state.endedBecause) { resolveShareProblem(state) }
     val footerText =
         remember(state.status, state.hostOnline, state.expiresAtMs, problem) { resolveFooter(state, problem) }
-    val entries = remember(state.rows, state.folds) { ShownRows.buildEntries(state.rows, state::isFoldOpen) }
+    val entries =
+        remember(state.rows, state.folds, detail) { ShownRows.buildEntries(state.rows, state::isFoldOpen, detail) }
 
     val rowContext =
         TranscriptRowContext(
@@ -152,6 +160,8 @@ private fun WatchingShareScreen(
             agentId = null,
             provider = state.provider,
             chief = false,
+            agentName = state.title,
+            detail = detail,
             crew = TranscriptCrew.Empty,
             finding = null,
             subagentRows = state.rows.subagentRows,
@@ -171,7 +181,8 @@ private fun WatchingShareScreen(
         )
 
     val callbacks =
-        remember(session, onOpenUrl) {
+        remember(session, onOpenUrl, detail) {
+            val teamDefaultOpen = detail == ChatDetail.FULL
             MessageRowCallbacks(
                 onToggleWork = {
                     val key = FoldKeys.work(it)
@@ -179,7 +190,7 @@ private fun WatchingShareScreen(
                 },
                 onToggleTeam = {
                     val key = FoldKeys.team(it)
-                    session.setFold(key, !session.state.value.isFoldOpen(key, false))
+                    session.setFold(key, !session.state.value.isFoldOpen(key, teamDefaultOpen))
                     session.setFold(FoldKeys.teamAll(it), false)
                 },
                 onShowTeamAll = { session.setFold(FoldKeys.teamAll(it), true) },

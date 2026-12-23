@@ -22,6 +22,7 @@ import com.nodelike.sikemux.chat.composer.DraftStore
 import com.nodelike.sikemux.chat.composer.OutboxStore
 import com.nodelike.sikemux.core.AccountHostDescriptor
 import com.nodelike.sikemux.core.AndroidSecureKeyStore
+import com.nodelike.sikemux.core.ChatDetailStore
 import com.nodelike.sikemux.core.DeviceIdentityStore
 import com.nodelike.sikemux.core.DeviceView
 import com.nodelike.sikemux.core.HostFiles
@@ -105,7 +106,7 @@ internal class AppContainer(
     private val latestViews = ConcurrentHashMap<String, DeviceView>()
     private var limitsRefresher: (() -> Unit)? = null
     private var limitsForgetter: ((String) -> Unit)? = null
-
+    private var chatDetailSyncer: ((ConnectionInterface) -> Unit)? = null
     private val hubHooks =
         object : HubHooks {
             override fun onHostOpened(
@@ -114,6 +115,7 @@ internal class AppContainer(
             ) {
                 notifyHooks.onHostOpened(core, connection)
                 limitsRefresher?.invoke()
+                chatDetailSyncer?.invoke(connection)
             }
 
             override fun onViewReceived(
@@ -134,9 +136,7 @@ internal class AppContainer(
                 limitsForgetter?.invoke(core)
             }
 
-            override fun onDevicesReloaded(devices: List<PairedDevice>) {
-                notifyHooks.onDevicesReloaded(devices)
-            }
+            override fun onDevicesReloaded(devices: List<PairedDevice>) = notifyHooks.onDevicesReloaded(devices)
         }
 
     val hub =
@@ -192,6 +192,7 @@ internal class AppContainer(
 
     val limitsStore = LimitsStore(hub)
     val limitsWidgetStore = LimitsWidgetStore(context)
+    val chatDetailStore = ChatDetailStore(context, hub, appScope)
 
     private var onSignOutCleanup: (suspend () -> Unit)? = null
     private val signedOutCleanup =
@@ -255,6 +256,7 @@ internal class AppContainer(
         limitsStore.onUsagesChanged = { byHost, nowMs -> limitsWidgetStore.sync(byHost, nowMs) }
         limitsRefresher = { appScope.launch(Dispatchers.IO) { limitsStore.refreshIfDue() } }
         limitsForgetter = { core -> limitsStore.forgetHost(core) }
+        chatDetailSyncer = chatDetailStore::syncFrom
         onSignOutCleanup = ::performSignedOutCleanup
     }
 
@@ -357,9 +359,7 @@ internal class AppContainer(
     private fun observeNetworkAndLock() {
         appScope.launch {
             networkMonitor.changes.collect { transition ->
-                if (transition.kind != NetworkChangeKind.Lost) {
-                    accountStore.networkBack()
-                }
+                if (transition.kind != NetworkChangeKind.Lost) accountStore.networkBack()
             }
         }
         appScope.launch {
@@ -388,9 +388,7 @@ internal class AppContainer(
         hostJoins.followAccount(null)
         latestViews.clear()
         AppShortcuts.clear(context)
-        hub.paired.value.devices.forEach { device ->
-            hub.forget(device.core)
-        }
+        hub.paired.value.devices.forEach { hub.forget(it.core) }
         router.resetToHome()
     }
 }

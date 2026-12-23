@@ -6,11 +6,8 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -18,14 +15,11 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -37,7 +31,6 @@ import com.nodelike.sikemux.core.ToolRow
 import com.nodelike.sikemux.design.BrandMark
 import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxTheme
-import com.nodelike.sikemux.design.mixedWith
 import com.nodelike.sikemux.haptics.Haptics
 
 @Composable
@@ -48,13 +41,11 @@ internal fun LettersMessageRow(
     followsTeamLetter: Boolean,
     ctx: TranscriptRowContext,
     callbacks: MessageRowCallbacks,
+    hasResumed: Boolean = false,
 ) {
     val palette = SikemuxTheme.palette
     val typography = SikemuxTheme.typography
     val groups = remember(letters) { LetterGroup.of(letters) }
-    val theirShape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp, bottomStart = 6.dp, bottomEnd = 16.dp)
-    val mineShape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp, bottomStart = 16.dp, bottomEnd = 6.dp)
-    val mineFill = palette.accent.mixedWith(palette.ink, 0.25f).mixedWith(palette.sunken, 0.1f)
     val mdCallbacks =
         remember(callbacks, ctx.core, ctx.fileCache) { callbacks.markdownCallbacks(ctx) }
     val crew = remember(ctx.crew, message.named) { ctx.crew.naming(message.named.orEmpty()) }
@@ -71,54 +62,19 @@ internal fun LettersMessageRow(
                 }
                 .padding(top = if (followsTeamLetter) 6.dp else 10.dp, bottom = 6.dp),
     ) {
-        groups.forEach { group ->
+        groups.forEachIndexed { groupIndex, group ->
             when (group) {
                 is LetterGroup.Answers -> {
                     prevWasMessage = false
-                    val first = group.answers.firstOrNull() ?: return@forEach
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-                        if (first.agentId != ctx.agentId) {
-                            Text(
-                                text = ChatWords.formatHandle(first.name),
-                                style = typography.ui(12f),
-                                color = palette.tertiary,
-                            )
-                        }
-                        group.answers.forEach { ans ->
-                            Box(
-                                modifier =
-                                    Modifier
-                                        .fillMaxWidth(0.86f)
-                                        .clip(theirShape)
-                                        .background(palette.composer)
-                                        .border(1.dp, palette.border.copy(alpha = 0.8f), theirShape)
-                                        .padding(horizontal = 14.dp, vertical = 10.dp),
-                            ) {
-                                MarkdownRenderer(
-                                    blocks = ans.questionTree?.blocks ?: plainBlocks(ans.question.orEmpty()),
-                                    style = ProseStyle(sizeSp = 14f, lineHeightSp = 22f, color = palette.ink),
-                                    crew = crew,
-                                    callbacks = mdCallbacks,
-                                )
-                            }
-                            Row(horizontalArrangement = Arrangement.End, modifier = Modifier.fillMaxWidth()) {
-                                Box(
-                                    modifier =
-                                        Modifier
-                                            .widthIn(max = 310.dp)
-                                            .clip(mineShape)
-                                            .background(mineFill)
-                                            .padding(horizontal = 14.dp, vertical = 10.dp),
-                                ) {
-                                    Text(
-                                        text = ans.text,
-                                        style = typography.ui(14f),
-                                        color = palette.ink,
-                                    )
-                                }
-                            }
-                        }
-                    }
+                    AnsweredAskCard(
+                        foldKey = FoldKeys.answer("${message.id}/${group.at}"),
+                        answers = group.answers,
+                        atMs = message.sentAt,
+                        hasResumed = hasResumed && groupIndex == groups.lastIndex,
+                        crew = crew,
+                        ctx = ctx,
+                        mdCallbacks = mdCallbacks,
+                    )
                 }
                 is LetterGroup.Single -> {
                     val letter = group.letter

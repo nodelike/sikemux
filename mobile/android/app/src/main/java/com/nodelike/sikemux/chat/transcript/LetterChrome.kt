@@ -28,8 +28,10 @@ import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.nodelike.sikemux.core.ChatDetail
 import com.nodelike.sikemux.core.TeamAgent
 import com.nodelike.sikemux.core.TeamLine
+import com.nodelike.sikemux.core.normalized
 import com.nodelike.sikemux.design.AgentInlinePill
 import com.nodelike.sikemux.design.AgentSourceKind
 import com.nodelike.sikemux.design.BrandMark
@@ -128,19 +130,16 @@ fun TeamFoldLineRow(
     modifier: Modifier = Modifier,
     crew: TranscriptCrew = TranscriptCrew.Empty,
     onOpenAgent: ((String) -> Unit)? = null,
+    detail: ChatDetail = ChatDetail.QUIET,
 ) {
     val palette = SikemuxTheme.palette
     val typography = SikemuxTheme.typography
+    val quietClosed = detail.normalized() == ChatDetail.QUIET && !open
     val countLabel = if (line.messages == 1L) "1 message" else "${line.messages} messages"
     val latest = line.latest
     val latestId = latest?.agentId?.takeIf { it.isNotEmpty() }
     val alone = latestId != null && line.agents.size == 1 && line.more == 0L
-    val said =
-        when {
-            latest == null -> ""
-            latestId != null -> latest.text
-            else -> "${ChatWords.formatHandle(latest.name)}: ${latest.text}"
-        }
+    val said = teamFoldSaidText(line, latestId)
     Column(modifier = modifier.fillMaxWidth().padding(top = 6.dp, bottom = 2.dp)) {
         Row(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -163,7 +162,11 @@ fun TeamFoldLineRow(
             if (!alone && (line.agents.isNotEmpty() || line.more > 0L)) {
                 TeamFoldAgentMarks(agents = line.agents, more = line.more, crew = crew)
             }
-            Text(text = countLabel, style = typography.ui(12.5f, FontWeight.SemiBold), color = palette.ink)
+            Text(
+                text = countLabel,
+                style = typography.ui(12.5f, FontWeight.SemiBold),
+                color = if (quietClosed) palette.inkDim else palette.ink,
+            )
             if (latest != null && latestId != null) {
                 val cli = line.agents.firstOrNull { it.agentId == latestId }?.cli.orEmpty()
                 LetterSenderPill(
@@ -293,4 +296,12 @@ internal fun MessageActionStrip(
             )
         }
     }
+}
+
+private fun teamFoldSaidText(
+    line: TeamLine,
+    latestId: String?,
+): String {
+    val latest = line.latest ?: return ""
+    return if (latestId != null) latest.text else "${ChatWords.formatHandle(latest.name)}: ${latest.text}"
 }

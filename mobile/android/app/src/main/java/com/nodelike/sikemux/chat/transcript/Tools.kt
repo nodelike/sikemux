@@ -19,11 +19,13 @@ import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.nodelike.sikemux.core.ChatDetail
 import com.nodelike.sikemux.core.ChatPart
 import com.nodelike.sikemux.core.ToolDetail
 import com.nodelike.sikemux.core.ToolIntent
 import com.nodelike.sikemux.core.ToolRow
 import com.nodelike.sikemux.core.ToolStatus
+import com.nodelike.sikemux.core.normalized
 import com.nodelike.sikemux.design.BrandMark
 import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.ShimmerText
@@ -43,22 +45,18 @@ fun ToolGroupView(
     onOpenAgent: (String) -> Unit,
     onOpenImage: (ImageBitmap, String) -> Unit,
     modifier: Modifier = Modifier,
+    detail: ChatDetail = ChatDetail.QUIET,
 ) {
     val palette = SikemuxTheme.palette
     val typography = SikemuxTheme.typography
     val current = parts.firstOrNull { it.tool.isRunning }
+    val hasFailure = remember(parts) { parts.any(ChatDetailFolding::isToolFailure) }
     val said = current?.tool?.description
-    val spentMs =
-        remember(parts) {
-            parts.sumOf { p ->
-                val s = p.startedAt
-                val e = p.endedAt
-                if (s != null && e != null) (e - s).toDouble() else 0.0
-            }
-        }
+    val spentMs = remember(parts) { totalToolDurationMs(parts) }
     val total = remember(parts) { parts.sumOf { (it.tool.row.times ?: 1L).toInt() } }
     val callsLabel = ChatWords.calls(total)
-    val open = isFoldOpen(id, live || current != null)
+    val defaultOpen = live || current != null || hasFailure || detail.normalized() == ChatDetail.FULL
+    val open = isFoldOpen(id, defaultOpen)
     val kindWidthDp =
         remember(parts) {
             val chars = parts.maxOfOrNull { ChatWords.toolKind(it.tool).length }?.coerceIn(4, 16) ?: 4
@@ -66,49 +64,18 @@ fun ToolGroupView(
         }
 
     Column(modifier = modifier.fillMaxWidth().padding(vertical = 6.dp)) {
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            modifier =
-                Modifier
-                    .defaultMinSize(minHeight = 24.dp)
-                    .clickable {
-                        Haptics.treeFold(!open)
-                        setFold(id, !open)
-                    },
-        ) {
-            if (current != null) {
-                ShimmerText(
-                    text = said ?: callsLabel,
-                    style = typography.ui(12.5f),
-                    baseColor = if (said != null) palette.secondary else palette.inkDim,
-                    highlightColor = palette.ink,
-                    modifier = Modifier.weight(1f, fill = false),
-                )
-            } else {
-                Text(
-                    text = callsLabel,
-                    style = typography.ui(12.5f),
-                    color = palette.inkDim,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            if (said != null && total > 1) {
-                Text(text = ChatWords.callCount(total), style = typography.mono(11f), color = palette.inkDim)
-            }
-            if (current != null) {
-                LiveElapsedSeconds(sinceMs = current.startedAt ?: System.currentTimeMillis(), spentMs = spentMs)
-            } else if (spentMs > 0.0) {
-                Text(text = ChatWords.duration(spentMs), style = typography.mono(11f), color = palette.inkDim)
-            }
-            BrandMark(
-                vector = PhoneIcons.Chevron,
-                size = 11.dp,
-                tint = palette.inkDim.copy(alpha = 0.7f),
-                modifier = Modifier.rotate(if (open) 90f else 0f),
-            )
-        }
+        ToolGroupHeader(
+            current = current,
+            said = said,
+            callsLabel = callsLabel,
+            total = total,
+            spentMs = spentMs,
+            open = open,
+            onToggle = {
+                Haptics.treeFold(!open)
+                setFold(id, !open)
+            },
+        )
         if (open) {
             Column(modifier = Modifier.fillMaxWidth().padding(start = 6.dp)) {
                 parts.forEachIndexed { index, part ->
@@ -155,7 +122,7 @@ private fun ToolRowItem(
         part.diff != null || part.output != null || part.failure != null ||
             (command != null && (running || command != tool.row.target))
     val foldKey = "$group/${part.id}"
-    val open = isFoldOpen(foldKey, false)
+    val open = isFoldOpen(foldKey, canOpen && ChatDetailFolding.isToolFailure(part))
     val elapsed =
         when {
             tool.status == ToolStatus.CANCELLED -> "stopped"
@@ -367,5 +334,63 @@ private fun AgentToolTargets(
                 maxLines = 1,
             )
         }
+    }
+}
+
+private fun totalToolDurationMs(parts: List<ChatPart.Tool>): Double =
+    parts.sumOf { part ->
+        val start = part.startedAt
+        val end = part.endedAt
+        if (start != null && end != null) (end - start).toDouble() else 0.0
+    }
+
+@Composable
+private fun ToolGroupHeader(
+    current: ChatPart.Tool?,
+    said: String?,
+    callsLabel: String,
+    total: Int,
+    spentMs: Double,
+    open: Boolean,
+    onToggle: () -> Unit,
+) {
+    val palette = SikemuxTheme.palette
+    val typography = SikemuxTheme.typography
+    Row(
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier.defaultMinSize(minHeight = 24.dp).clickable(onClick = onToggle),
+    ) {
+        if (current != null) {
+            ShimmerText(
+                text = said ?: callsLabel,
+                style = typography.ui(12.5f),
+                baseColor = if (said != null) palette.secondary else palette.inkDim,
+                highlightColor = palette.ink,
+                modifier = Modifier.weight(1f, fill = false),
+            )
+        } else {
+            Text(
+                text = callsLabel,
+                style = typography.ui(12.5f),
+                color = palette.inkDim,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        if (said != null && total > 1) {
+            Text(text = ChatWords.callCount(total), style = typography.mono(11f), color = palette.inkDim)
+        }
+        if (current != null) {
+            LiveElapsedSeconds(sinceMs = current.startedAt ?: System.currentTimeMillis(), spentMs = spentMs)
+        } else if (spentMs > 0.0) {
+            Text(text = ChatWords.duration(spentMs), style = typography.mono(11f), color = palette.inkDim)
+        }
+        BrandMark(
+            vector = PhoneIcons.Chevron,
+            size = 11.dp,
+            tint = palette.inkDim.copy(alpha = 0.7f),
+            modifier = Modifier.rotate(if (open) 90f else 0f),
+        )
     }
 }

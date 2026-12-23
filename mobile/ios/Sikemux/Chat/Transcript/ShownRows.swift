@@ -54,11 +54,29 @@ enum ShownRows {
         var kept: [Int]?
     }
 
-    static func fold(_ row: ChatMessage, _ open: (String) -> Bool, _ run: TeamRow?) -> Fold {
+    static func fold(
+        _ row: ChatMessage, detail: ChatDetail = .quiet, liveTuck: Bool = false, tuckedByWork: Bool = false,
+        _ open: (String) -> Bool, _ run: TeamRow?
+    ) -> Fold {
+        if tuckedByWork { return Fold(summary: nil, hidden: true, kept: nil) }
         if let run { return Fold(summary: nil, hidden: run.hidden, kept: run.shown) }
-        guard let fold = row.fold else { return Fold(summary: nil, hidden: false, kept: nil) }
-        let summary = row.id == fold.id ? fold : nil
-        if open(fold.id) { return Fold(summary: summary, hidden: false, kept: nil) }
-        return Fold(summary: summary, hidden: fold.shown.isEmpty, kept: fold.shown)
+        if detail == .quiet, let fold = row.fold {
+            let summary = row.id == fold.id ? fold : nil
+            if open(fold.id) { return Fold(summary: summary, hidden: false, kept: nil) }
+            let failed = row.parts.enumerated().compactMap {
+                ChatDetailFolding.isToolFailure($0.element) ? $0.offset : nil
+            }
+            let kept = failed.isEmpty ? fold.shown : Array(Set(fold.shown + failed)).sorted()
+            return Fold(summary: summary, hidden: kept.isEmpty, kept: kept)
+        }
+        if detail == .quiet && liveTuck {
+            let kept = row.parts.enumerated().compactMap {
+                ChatDetailFolding.partTuckedWhileLive($0.element) ? nil : $0.offset
+            }
+            if kept.count < row.parts.count {
+                return Fold(summary: nil, hidden: kept.isEmpty, kept: kept)
+            }
+        }
+        return Fold(summary: nil, hidden: false, kept: nil)
     }
 }
