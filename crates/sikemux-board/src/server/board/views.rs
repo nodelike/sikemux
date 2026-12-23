@@ -392,6 +392,39 @@ pub(super) fn holder<'a>(core: &Core, card: &'a Card) -> Option<&'a str> {
     card.owner_id().filter(|owner| core.agent_now(owner).open())
 }
 
+/// The open agent currently holding a card, including person-asked cards whose
+/// active holders live in `card.asked.owners` instead of `card.owner`.
+pub(super) fn live_holder<'a>(core: &Core, card: &'a Card) -> Option<&'a str> {
+    if let Some(asked) = &card.asked {
+        if let Some(owner) = asked
+            .owners
+            .iter()
+            .rev()
+            .find(|owner| core.agent_now(&owner.agent).open())
+        {
+            return Some(owner.agent.as_str());
+        }
+    }
+    holder(core, card)
+}
+
+pub(super) fn at_name_of(core: &Core, card: &Card, agent_id: &str) -> String {
+    let fallback = card
+        .owner
+        .as_ref()
+        .filter(|owner| owner.id == agent_id)
+        .and_then(|owner| owner.name.as_deref());
+    let name = core
+        .names()
+        .name(agent_id)
+        .or_else(|| fallback.map(str::to_owned))
+        .filter(|name| name != agent_id);
+    match name {
+        Some(name) => crate::server::names::at_name(&name),
+        None => agent_id.to_owned(),
+    }
+}
+
 /// Whether `agent_id` may change a card `holder` answers for: its own, one held by
 /// an agent it started, or one nobody answers for.
 pub(super) fn may_change(core: &Core, agent_id: &str, holder: Option<&str>) -> bool {
@@ -950,7 +983,18 @@ pub fn told_to_teammate(
     if let Some(fields) = facts.as_object_mut().filter(|_| !decisions.is_empty()) {
         fields.insert("decisions".into(), decisions.into());
     }
-    Ok((facts, card.owner_id().map(str::to_owned)))
+    let is_active = card.status != CardStatus::Done && card.dropped.is_none();
+    let live = live_holder(core, card);
+    if let Some(fields) = facts.as_object_mut() {
+        if let Some(agent_id) = live {
+            fields.insert("owner".into(), json!(at_name_of(core, card, agent_id)));
+            fields.insert("ownerId".into(), agent_id.into());
+        } else if is_active {
+            fields.insert("owner".into(), Value::Null);
+            fields.remove("ownerId");
+        }
+    }
+    Ok((facts, live.map(str::to_owned)))
 }
 
 /// The titles of `project`'s tasks `ids`, of those it still holds.

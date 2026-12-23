@@ -717,6 +717,19 @@ pub(crate) fn answer(
     }))
 }
 
+#[cfg(test)]
+pub(crate) fn answer_board_for_test(
+    core: &Core,
+    asker: &Asker,
+    policy: &OrgPolicy,
+    project: &str,
+    child: Option<&ChildRepo>,
+    focus: Option<&str>,
+    question: &str,
+) -> Result<Value, String> {
+    answer_board(core, asker, policy, project, child, focus, question)
+}
+
 fn answer_board(
     core: &Core,
     asker: &Asker,
@@ -752,10 +765,12 @@ fn answer_board(
         "board": board_label,
         "active": active,
     });
+    let repo_name = child.map(|c| c.name.clone());
     let stopped_facts = |line: String| {
         Ok(json!({
             "status": "stopped",
             "owner": owner,
+            "repo": repo_name,
             "facts": facts,
             "note": line,
         }))
@@ -764,6 +779,7 @@ fn answer_board(
         Ok(json!({
             "status": "answered",
             "owner": owner,
+            "repo": repo_name,
             "facts": facts,
             "note": line,
         }))

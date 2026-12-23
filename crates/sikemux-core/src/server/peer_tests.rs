@@ -304,9 +304,9 @@ async fn agent_read_resolves_teammate_first_name_at_prefix_case_and_ambiguity() 
     for variant in ["Alex#42", "@Alex#42", "alex#42", "Alex Rivera#42"] {
         let found = resolve_teammate(&core, &folder, variant);
         match found {
-            TeammateLookup::Task(task) => {
-                assert_eq!(task.person.name, "Alex Rivera", "{variant}");
-                assert_eq!(task.row.of, TaskOf::Task { id: 42 }, "{variant}");
+            TeammateLookup::Task(target) => {
+                assert_eq!(target.task.person.name, "Alex Rivera", "{variant}");
+                assert_eq!(target.task.row.of, TaskOf::Task { id: 42 }, "{variant}");
             }
             _ => panic!("expected task target for {variant}"),
         }
@@ -562,4 +562,696 @@ async fn note_registry_emits_boards_topic_when_a_new_member_joins() {
         "new org member in registry must notify Topic::Boards"
     );
     bg.abort();
+}
+
+async fn setup_swishx_polyrepo_with_vikas(
+    parent_name: &str,
+) -> (
+    Arc<Core>,
+    tempfile::TempDir,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let parent = dir.path().join(parent_name);
+    let sales_dir = parent.join("sales-academy-web");
+    let ai_dir = parent.join("ai-service");
+    let miq_dir = parent.join("marketingiq-web");
+    let data_dir = dir.path().join("data");
+    std::fs::create_dir_all(&sales_dir).unwrap();
+    std::fs::create_dir_all(&ai_dir).unwrap();
+    std::fs::create_dir_all(&miq_dir).unwrap();
+    std::fs::create_dir_all(&data_dir).unwrap();
+    for (repo_dir, slug) in [
+        (&sales_dir, "sales-academy-web"),
+        (&ai_dir, "ai-service"),
+        (&miq_dir, "marketingiq-web"),
+    ] {
+        let init = sikemux_process::user_environment::command("git")
+            .args(["init", "-q"])
+            .current_dir(repo_dir)
+            .status()
+            .unwrap();
+        assert!(init.success());
+        let remote = sikemux_process::user_environment::command("git")
+            .args([
+                "remote",
+                "add",
+                "origin",
+                &format!("https://bitbucket.org/swishx/{slug}.git"),
+            ])
+            .current_dir(repo_dir)
+            .status()
+            .unwrap();
+        assert!(remote.success());
+    }
+
+    let core = Core::new(Default::default(), Some(&data_dir)).unwrap();
+    let org_id = "org-swishx".to_owned();
+    core.account().stand_in(AccountInfo {
+        name: Some("Kishore Gunalan".into()),
+        email: None,
+        picture_hash: None,
+        staff: false,
+        flags: Vec::new(),
+        features: None,
+        last_fold_id: None,
+        pending_approval: false,
+        pending_approval_reason: None,
+        orgs: vec![AccountOrg {
+            id: org_id.clone(),
+            name: "SwishX".into(),
+            role: OrgRole::Owner,
+            active: true,
+            preview: false,
+            hidden: false,
+            logo: None,
+        }],
+    });
+
+    let project =
+        crate::server::workspace::add_project(&core, AddProjectParams::at(parent.clone()))
+            .await
+            .unwrap();
+    let folder = project.path.to_string_lossy().into_owned();
+    let sales_id = "bitbucket.org/swishx/sales-academy-web".to_owned();
+    let ai_id = "bitbucket.org/swishx/ai-service".to_owned();
+    let miq_id = "bitbucket.org/swishx/marketingiq-web".to_owned();
+    let sales_key = shares::key(&sales_id);
+    let ai_key = shares::key(&ai_id);
+    let miq_key = shares::key(&miq_id);
+
+    shares::set_identities(
+        &core,
+        &[(
+            project.path.clone(),
+            Some(ProjectIdentities::Children(vec![
+                ChildRepo {
+                    name: "sales-academy-web".into(),
+                    rel_path: "sales-academy-web".into(),
+                    identity: sales_id,
+                },
+                ChildRepo {
+                    name: "ai-service".into(),
+                    rel_path: "ai-service".into(),
+                    identity: ai_id,
+                },
+                ChildRepo {
+                    name: "marketingiq-web".into(),
+                    rel_path: "marketingiq-web".into(),
+                    identity: miq_id,
+                },
+            ])),
+        )],
+    );
+    board::person_share(&core, folder.clone(), Some(org_id.clone()))
+        .await
+        .unwrap();
+
+    let host = "b9d7cda84ff7710e77b54e15cc286eb171b38a55a57850be2827fb690a89755f".to_owned();
+    core.peer().set_registry_for_test(ShareRegistry {
+        orgs: vec![OrgShareList {
+            org: org_id.clone(),
+            members: vec![
+                ShareMember {
+                    id: "member-kishore".into(),
+                    name: "Kishore Gunalan".into(),
+                    image_url: None,
+                    you: true,
+                    online: None,
+                },
+                ShareMember {
+                    id: "member-vikas".into(),
+                    name: "Vikas".into(),
+                    image_url: None,
+                    you: false,
+                    online: Some(true),
+                },
+            ],
+            shares: vec![
+                SharedProject {
+                    project: sales_key.clone(),
+                    member: "member-vikas".into(),
+                    host: host.clone(),
+                },
+                SharedProject {
+                    project: ai_key.clone(),
+                    member: "member-vikas".into(),
+                    host: host.clone(),
+                },
+                SharedProject {
+                    project: miq_key.clone(),
+                    member: "member-vikas".into(),
+                    host: host.clone(),
+                },
+            ],
+            mine: vec![],
+            allowed_repos: None,
+            pending_repo_requests: None,
+        }],
+    });
+
+    (
+        core, dir, folder, project.id, org_id, sales_key, ai_key, miq_key,
+    )
+}
+
+fn attach_mock_session(
+    core: &Core,
+    org: &str,
+    host: &str,
+    project_key: &str,
+    member: &str,
+    connected: bool,
+    responder: impl Fn(Asking) + Send + 'static,
+) {
+    let (asks, mut asked) = tokio::sync::mpsc::channel::<Asking>(4);
+    let task = tokio::spawn(async move {
+        while let Some(asking) = asked.recv().await {
+            responder(asking);
+        }
+    });
+    core.peer().reading.locked().insert(
+        Reading {
+            org: org.to_owned(),
+            host: host.to_owned(),
+            project: project_key.to_owned(),
+        },
+        Session {
+            task,
+            member: member.to_owned(),
+            connected: Arc::new(AtomicBool::new(connected)),
+            asks,
+        },
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bare_teammate_ask_prefers_matching_workspace_project_over_earlier_unrelated_copy() {
+    let (core, _dir, folder, _pid, org_id, sales_key, ai_key, miq_key) =
+        setup_swishx_polyrepo_with_vikas("marketingiq").await;
+
+    // Even before any cached board arrives, bare "Vikas" from workspace "marketingiq"
+    // must pick "marketingiq-web", not the lexicographically smallest SHA-256 key.
+    match resolve_teammate(&core, &folder, "Vikas") {
+        TeammateLookup::Board(target) => {
+            assert_eq!(target.project_key, miq_key);
+            assert_eq!(target.repo.as_deref(), Some("marketingiq-web"));
+        }
+        _ => panic!("expected board target before copies arrive"),
+    }
+
+    let vikas = Teammate {
+        member: "member-vikas".into(),
+        name: "Vikas".into(),
+        picture: None,
+        you: false,
+    };
+    let now = epoch_ms();
+    // Insert unrelated sales-academy-web FIRST with a newer timestamp so insertion order
+    // and recency alone would pick it if workspace relevance were ignored.
+    core.peer().keep_board_for_test(
+        None,
+        org_id.clone(),
+        vikas.clone(),
+        sales_key.clone(),
+        now + 5_000,
+        SharedBoard {
+            tasks: vec![],
+            decisions: vec![],
+            active: vec![SharedAgentIntent {
+                agent: "Chief".into(),
+                title: Some("Sales Academy work".into()),
+                intent: Some("Sales Academy work".into()),
+                paths: vec![],
+                repo: Some("sales-academy-web".into()),
+            }],
+            batons: vec![],
+        },
+    );
+    core.peer().keep_board_for_test(
+        None,
+        org_id.clone(),
+        vikas.clone(),
+        ai_key.clone(),
+        now,
+        SharedBoard {
+            tasks: vec![],
+            decisions: vec![],
+            active: vec![SharedAgentIntent {
+                agent: "Chief".into(),
+                title: Some("AI service work".into()),
+                intent: Some("AI service work".into()),
+                paths: vec![],
+                repo: Some("ai-service".into()),
+            }],
+            batons: vec![],
+        },
+    );
+    core.peer().keep_board_for_test(
+        None,
+        org_id.clone(),
+        vikas,
+        miq_key.clone(),
+        now,
+        SharedBoard {
+            tasks: vec![],
+            decisions: vec![],
+            active: vec![SharedAgentIntent {
+                agent: "Chief".into(),
+                title: Some("MarketingIQ web work".into()),
+                intent: Some("MarketingIQ web work".into()),
+                paths: vec![],
+                repo: Some("marketingiq-web".into()),
+            }],
+            batons: vec![],
+        },
+    );
+
+    let host = "b9d7cda84ff7710e77b54e15cc286eb171b38a55a57850be2827fb690a89755f";
+    for key in [&sales_key, &ai_key, &miq_key] {
+        attach_mock_session(&core, &org_id, host, key, "member-vikas", true, |_| {});
+    }
+
+    match resolve_teammate(&core, &folder, "Vikas") {
+        TeammateLookup::Board(target) => {
+            assert_eq!(target.project_key, miq_key);
+            assert_eq!(target.repo.as_deref(), Some("marketingiq-web"));
+            assert_eq!(target.active.len(), 1);
+            assert_eq!(target.active[0].repo.as_deref(), Some("marketingiq-web"));
+        }
+        _ => panic!("expected marketingiq-web board target for bare Vikas"),
+    }
+
+    // In a generic parent workspace whose name matches no child repo, prefer an active
+    // project with @Chief over an earlier idle copy.
+    let (core2, _dir2, folder2, _pid2, org2, sales2, ai2, _miq2) =
+        setup_swishx_polyrepo_with_vikas("swishx-all").await;
+    let vikas2 = Teammate {
+        member: "member-vikas".into(),
+        name: "Vikas".into(),
+        picture: None,
+        you: false,
+    };
+    core2.peer().keep_board_for_test(
+        None,
+        org2.clone(),
+        vikas2.clone(),
+        sales2.clone(),
+        now + 5_000,
+        SharedBoard::default(),
+    );
+    core2.peer().keep_board_for_test(
+        None,
+        org2.clone(),
+        vikas2,
+        ai2.clone(),
+        now,
+        SharedBoard {
+            tasks: vec![],
+            decisions: vec![],
+            active: vec![SharedAgentIntent {
+                agent: "Chief".into(),
+                title: Some("AI service work".into()),
+                intent: Some("AI service work".into()),
+                paths: vec![],
+                repo: Some("ai-service".into()),
+            }],
+            batons: vec![],
+        },
+    );
+    attach_mock_session(&core2, &org2, host, &sales2, "member-vikas", true, |_| {});
+    attach_mock_session(&core2, &org2, host, &ai2, "member-vikas", true, |_| {});
+
+    match resolve_teammate(&core2, &folder2, "Vikas") {
+        TeammateLookup::Board(target) => {
+            assert_eq!(target.project_key, ai2);
+            assert_eq!(target.repo.as_deref(), Some("ai-service"));
+        }
+        _ => panic!("expected active ai-service board target over idle sales-academy-web"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn focused_teammate_ask_keeps_target_and_board_aligned_without_cross_project_fallback() {
+    let (core, _dir, folder, _pid, org_id, sales_key, ai_key, miq_key) =
+        setup_swishx_polyrepo_with_vikas("marketingiq").await;
+
+    let vikas = Teammate {
+        member: "member-vikas".into(),
+        name: "Vikas".into(),
+        picture: None,
+        you: false,
+    };
+    let now = epoch_ms();
+    core.peer().keep_board_for_test(
+        None,
+        org_id.clone(),
+        vikas.clone(),
+        sales_key.clone(),
+        now,
+        SharedBoard::default(),
+    );
+    core.peer().keep_board_for_test(
+        None,
+        org_id.clone(),
+        vikas.clone(),
+        ai_key.clone(),
+        now,
+        SharedBoard {
+            tasks: vec![],
+            decisions: vec![],
+            active: vec![SharedAgentIntent {
+                agent: "Shizuru".into(),
+                title: Some("Inference tuning".into()),
+                intent: Some("Inference tuning".into()),
+                paths: vec!["src/infer.py".into()],
+                repo: Some("ai-service".into()),
+            }],
+            batons: vec![],
+        },
+    );
+    core.peer().keep_board_for_test(
+        None,
+        org_id.clone(),
+        vikas,
+        miq_key.clone(),
+        now,
+        SharedBoard::default(),
+    );
+
+    // Part A: @Shizuru is on ai-service, which is disconnected, while sales-academy-web is
+    // connected. ask_board must NOT silently reroute to sales-academy-web.
+    let host = "b9d7cda84ff7710e77b54e15cc286eb171b38a55a57850be2827fb690a89755f";
+    attach_mock_session(
+        &core,
+        &org_id,
+        host,
+        &sales_key,
+        "member-vikas",
+        true,
+        |asking| {
+            let _ = asking.answer.send(Ok(json!({
+                "status": "answered",
+                "repo": "sales-academy-web",
+                "facts": { "board": "Board (sales-academy-web)", "active": [] },
+                "note": "@Shizuru isn't active and askable on this project now."
+            })));
+        },
+    );
+
+    let offline = crate::server::follow::read(
+        &core,
+        &req(
+            &folder,
+            "agent.read",
+            json!({ "agent": "Vikas#Shizuru", "question": "What are you working on?" }),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(offline["status"], "offline");
+    assert_eq!(offline["repo"], "ai-service");
+    assert_eq!(offline["teammateAsk"]["target"], "ai-service");
+    assert!(offline.get("facts").is_none());
+
+    // Part B: On the answering host, answer_board's facts_only response ("isn't active and
+    // askable...") must include `repo` matching `facts.board`, so teammateAsk.target never
+    // falls back to `shared_repos.first()` ("ai-service") while facts.board is sales-academy-web.
+    core.harness()
+        .mailbox
+        .asks
+        .teammates
+        .allow_for_test(&org_id, "member-kishore");
+    let asker = crate::server::teammate_asks::Asker {
+        org: org_id.clone(),
+        member: "member-kishore".into(),
+        name: "Kishore".into(),
+        picture: None,
+        agent: "Chief".into(),
+        agent_cli: Some("claude".into()),
+    };
+    let policy = crate::server::account::OrgPolicy {
+        admins_approve_rules: false,
+        asking: true,
+        daily_questions: 100,
+    };
+    let sales_child = ChildRepo {
+        name: "sales-academy-web".into(),
+        rel_path: "sales-academy-web".into(),
+        identity: "bitbucket.org/swishx/sales-academy-web".into(),
+    };
+    let answered = crate::server::teammate_asks::answer_board_for_test(
+        &core,
+        &asker,
+        &policy,
+        &folder,
+        Some(&sales_child),
+        Some("Shizuru"),
+        "What is Shizuru doing?",
+    )
+    .unwrap();
+    assert_eq!(answered["facts"]["board"], "Board (sales-academy-web)");
+    assert_eq!(answered["repo"], "sales-academy-web");
+    assert!(answered["note"]
+        .as_str()
+        .unwrap()
+        .contains("@Shizuru isn't active and askable"));
+
+    // Verify ask_board preserves the matching target when wrapping that exact response even
+    // though shared_repos starts alphabetically with "ai-service".
+    let sales_target = super::directory::TeammateBoardTarget {
+        person: Teammate {
+            member: "member-vikas".into(),
+            name: "Vikas".into(),
+            picture: None,
+            you: false,
+        },
+        ask_target: "Vikas".into(),
+        project_key: sales_key.clone(),
+        repo: Some("sales-academy-web".into()),
+        focus: Some("Shizuru".into()),
+        heard: Some(now),
+        shared_repos: vec![
+            "ai-service".into(),
+            "marketingiq-web".into(),
+            "sales-academy-web".into(),
+        ],
+        active: vec![],
+    };
+    let answered_clone = answered.clone();
+    attach_mock_session(
+        &core,
+        &org_id,
+        host,
+        &sales_key,
+        "member-vikas",
+        true,
+        move |asking| {
+            let _ = asking.answer.send(Ok(answered_clone.clone()));
+        },
+    );
+    let wrapped = ask_board(
+        &core,
+        &folder,
+        &sales_target,
+        "What is Shizuru doing?".into(),
+        "Chief".into(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(wrapped["facts"]["board"], "Board (sales-academy-web)");
+    assert_eq!(wrapped["teammateAsk"]["target"], "sales-academy-web");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn teammate_task_holder_stays_consistent_between_agent_list_and_agent_read() {
+    use crate::server::board::asked::{Asked, Holder};
+    use crate::server::board_state::BoardParts;
+    use crate::server::workspace_state::WorkspaceParts;
+
+    let (core, _dir, folder, project_id, org_id, sales_key, _ai_key, _miq_key) =
+        setup_swishx_polyrepo_with_vikas("marketingiq").await;
+
+    let shizuru_id = "agent-shizuru";
+    let draft = json!({
+        "id": shizuru_id,
+        "provider": "claude",
+        "project": project_id,
+        "cwd": folder,
+        "title": "Shizuru",
+        "permissionMode": "bypass",
+        "createdAt": 1,
+    })
+    .as_object()
+    .cloned()
+    .unwrap();
+    core.workspaces().put_agent_draft(draft).unwrap();
+    core.names().adopt(
+        crate::server::names::Adopted {
+            agent_id: shizuru_id,
+            name: "Shizuru",
+            project: folder.clone(),
+            parent: None,
+            provider: "claude",
+            reports: true,
+            task: None,
+        },
+        std::collections::HashSet::from([shizuru_id.to_owned()]),
+    );
+
+    // Add (1) a person-asked card (card.owner = None, asked.owners = [Shizuru]) and
+    // (2) a regular Progress card owned by Shizuru.
+    let now = epoch_ms();
+    let asked_task_id = {
+        let mut state = core.boards().state.locked();
+        let board = state.made(&folder);
+        board.ask(
+            "Ship marketingiq pricing banner".into(),
+            now,
+            Asked {
+                to: shizuru_id.into(),
+                owners: vec![Holder {
+                    agent: shizuru_id.into(),
+                    before: None,
+                }],
+                ..Asked::default()
+            },
+        )
+    };
+    let (regular_task_id, _) = board::add_card(
+        &core,
+        &folder,
+        &board::By::Person,
+        board::Adding {
+            title: "Verify AI service latency".into(),
+            ..board::Adding::default()
+        },
+        Some(shizuru_id),
+    )
+    .unwrap();
+
+    core.harness()
+        .mailbox
+        .asks
+        .teammates
+        .allow_for_test(&org_id, "member-kishore");
+    let asker = crate::server::teammate_asks::Asker {
+        org: org_id.clone(),
+        member: "member-kishore".into(),
+        name: "Kishore".into(),
+        picture: None,
+        agent: "Chief".into(),
+        agent_cli: Some("claude".into()),
+    };
+    let policy = crate::server::account::OrgPolicy {
+        admins_approve_rules: false,
+        asking: true,
+        daily_questions: 100,
+    };
+
+    // While @Shizuru is OPEN: SharedBoard (agent_list) and told_to_teammate (agent_read)
+    // must BOTH report @Shizuru as holding both tasks.
+    let shared_open =
+        serve::shared_board_for_test(&core, &org_id, "member-kishore", &sales_key).unwrap();
+    for task_id in [asked_task_id, regular_task_id] {
+        let row = shared_open
+            .tasks
+            .iter()
+            .find(|row| row.of == TaskOf::Task { id: task_id })
+            .unwrap();
+        assert_eq!(row.section, TaskSection::Moving, "task {task_id} open");
+        assert_eq!(
+            row.holder.as_ref().map(|h| h.name.as_str()),
+            Some("Shizuru"),
+            "task {task_id} open"
+        );
+        let (facts, holder) = board::told_to_teammate(&core, &folder, task_id).unwrap();
+        assert_eq!(facts["owner"], "@Shizuru", "task {task_id} open");
+        assert_eq!(holder.as_deref(), Some(shizuru_id), "task {task_id} open");
+    }
+
+    // After @Shizuru CLOSES via workspace::close, regular_task_id still has card.owner =
+    // Some(shizuru_id) on disk. Also test a stale asked card whose asked.owners still points to
+    // the now-closed shizuru_id (e.g. loaded from disk after an unclean exit).
+    // SharedBoard (agent_list) and agent_read must BOTH report no live holder.
+    crate::server::workspace::close(&core, &[shizuru_id.to_owned()]).unwrap();
+    let stale_asked_task_id = {
+        let mut state = core.boards().state.locked();
+        let board = state.made(&folder);
+        board.ask(
+            "Stale asked card from closed agent".into(),
+            now,
+            Asked {
+                to: shizuru_id.into(),
+                owners: vec![Holder {
+                    agent: shizuru_id.into(),
+                    before: None,
+                }],
+                ..Asked::default()
+            },
+        )
+    };
+    let shared_closed =
+        serve::shared_board_for_test(&core, &org_id, "member-kishore", &sales_key).unwrap();
+    core.peer().keep_board_for_test(
+        None,
+        org_id.clone(),
+        Teammate {
+            member: "member-vikas".into(),
+            name: "Vikas".into(),
+            picture: None,
+            you: false,
+        },
+        sales_key,
+        epoch_ms(),
+        shared_closed.clone(),
+    );
+    let listed = roster::list(&core, &req(&folder, "agent.list", json!({ "full": true })))
+        .await
+        .unwrap();
+    let tm_tasks = listed["teammates"][0]["tasks"].as_array().unwrap();
+    for task_id in [stale_asked_task_id, regular_task_id] {
+        let row = shared_closed
+            .tasks
+            .iter()
+            .find(|row| row.of == TaskOf::Task { id: task_id })
+            .unwrap();
+        assert_eq!(row.section, TaskSection::Queued, "task {task_id} closed");
+        assert!(row.holder.is_none(), "task {task_id} closed");
+
+        let expected_ref = format!("Vikas#{task_id}");
+        let listed_task = tm_tasks
+            .iter()
+            .find(|item| item["task"] == expected_ref)
+            .unwrap();
+        assert!(
+            listed_task["holder"].is_null(),
+            "task {task_id} in agent_list"
+        );
+
+        let (facts, holder) = board::told_to_teammate(&core, &folder, task_id).unwrap();
+        assert!(facts["owner"].is_null(), "task {task_id} closed facts");
+        assert!(holder.is_none(), "task {task_id} closed holder");
+
+        let answered = crate::server::teammate_asks::answer(
+            &core,
+            &asker,
+            &policy,
+            &folder,
+            task_id,
+            "Who is working on this?",
+        )
+        .unwrap();
+        assert!(answered["facts"]["owner"].is_null());
+        assert!(answered["note"]
+            .as_str()
+            .unwrap()
+            .contains("Nobody holds this task now."));
+    }
 }

@@ -966,6 +966,7 @@ fn agents_moved(core: &Core) {
     core.harness().questions.wake.now();
     core.boards().wake.now();
     core.updates().chats_changed();
+    super::peer::changed(core);
 }
 
 fn view_moved(core: &Core) {
