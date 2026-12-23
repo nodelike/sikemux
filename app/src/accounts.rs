@@ -178,7 +178,9 @@ const CHECK_ON_RETURN_AT_MOST_EVERY: Duration = Duration::from_secs(30);
 
 /// An account's avatar picture at `size`, as every list of accounts draws it.
 pub fn avatar(picture: Arc<Image>, size: f32) -> impl IntoElement {
-    img(picture).size(px(size)).flex_none()
+    img(crate::picture::sharp_contain(picture, size))
+        .size(px(size))
+        .flex_none()
 }
 
 /// An account's avatar with its agent's mark on its corner, as the limits list draws it. The mark

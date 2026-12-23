@@ -462,24 +462,26 @@ impl Asset for DynamicConnectorIcon {
     ) -> impl Future<Output = Self::Output> + Send + 'static {
         let renderer = cx.svg_renderer();
         async move {
-            let bytes = std::fs::read(&path).unwrap_or_default();
-            let svg = renderer.parse_svg(&bytes)?;
-            let side = DevicePixels(side);
-            Ok(renderer.render_parsed(&svg, SvgSize::ExactSize(size(side, side)))?)
+            let bytes = std::fs::read(&path)
+                .map_err(|error| ImageCacheError::Asset(error.to_string().into()))?;
+            if path.to_ascii_lowercase().ends_with(".svg") {
+                let svg = renderer.parse_svg(&bytes)?;
+                let side = DevicePixels(side);
+                Ok(renderer.render_parsed(&svg, SvgSize::ExactSize(size(side, side)))?)
+            } else {
+                crate::picture::render_raster_at(&bytes, None, side.max(1) as u32, false)
+                    .map_err(|error| ImageCacheError::Asset(error.into()))
+            }
         }
     }
 }
 
-/// Renders a sanitized disk-cached Remote MCP connector icon (SVG or PNG) at crisp HiDPI pixels.
+/// Renders a sanitized disk-cached Remote MCP connector icon (SVG or raster) at crisp device pixels.
 pub fn dynamic_connector_picture(path: String, points: f32) -> ImageSource {
-    if path.to_ascii_lowercase().ends_with(".svg") {
-        ImageSource::Custom(Arc::new(move |window, cx| {
-            let side = (points * window.scale_factor()).ceil() as i32;
-            window.use_asset::<DynamicConnectorIcon>(&(path.clone(), side), cx)
-        }))
-    } else {
-        ImageSource::Resource(Resource::Path(Arc::from(std::path::Path::new(&path))))
-    }
+    ImageSource::Custom(Arc::new(move |window, cx| {
+        let side = (points * window.scale_factor()).ceil().max(1.) as i32;
+        window.use_asset::<DynamicConnectorIcon>(&(path.clone(), side), cx)
+    }))
 }
 
 pub fn agent(provider: &str) -> Icon {
