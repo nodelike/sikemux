@@ -14,6 +14,7 @@ use sikemux_view::calls::{
     CallAnswer, CallClient, CallFront, CallResult, CallTab, CallWhy, PersonCall,
 };
 
+use super::answered::{self, Answered};
 use super::popover::{snooze_control, snoozed_pill, teammate_chip};
 use super::prose;
 use super::{
@@ -1242,8 +1243,6 @@ pub(super) fn strip(
         .into_any_element()
 }
 
-/// What came of a call, in one quiet line where its card stood: what the person said and what
-/// it led to.
 /// How the person answered `call`, as the line left in its place words it; never the words of a
 /// call that keeps them private.
 pub(super) fn answer_words(call: &PersonCall, answer: &CallAnswer) -> String {
@@ -1266,7 +1265,13 @@ pub(super) fn answer_words(call: &PersonCall, answer: &CallAnswer) -> String {
     }
 }
 
-pub(super) fn notice(call: &PersonCall, t: &Tokens) -> Option<AnyElement> {
+/// What came of a call, where its card stood: what the person said and what it led to. `mark`
+/// draws who asked.
+pub(super) fn notice(
+    call: &PersonCall,
+    mark: impl FnOnce() -> AnyElement,
+    t: &Tokens,
+) -> Option<AnyElement> {
     let answered = (call.answer.as_ref()).map(|answer| answer_words(call, answer));
     let outcome = call.outcome.as_ref().and_then(|outcome| {
         Some(match (outcome.result, outcome.healthy) {
@@ -1292,13 +1297,7 @@ pub(super) fn notice(call: &PersonCall, t: &Tokens) -> Option<AnyElement> {
     let lost = matches!(result, Some(CallResult::Failed));
     let withdrawn = matches!(result, Some(CallResult::Withdrawn));
     let headline = crate::calls::plain_line(&call.question);
-    let when = crate::chat::clock(settled_at(call)).map(|clock| {
-        div()
-            .flex_none()
-            .text_size(theme::ui_text(11.))
-            .text_color(t.text_tertiary)
-            .child(clock)
-    });
+    let when = crate::chat::clock(settled_at(call)).map(|when| answered::clock(when, t));
     if lost || withdrawn {
         let accent = if lost { t.danger } else { t.text_tertiary };
         let icon = if lost { Icon::Close } else { Icon::InfoCircle };
@@ -1332,164 +1331,47 @@ pub(super) fn notice(call: &PersonCall, t: &Tokens) -> Option<AnyElement> {
         );
     }
 
-    let picked_labels: Vec<String> = call
-        .answer
-        .as_ref()
-        .map(|answer| {
-            answer
-                .option
-                .iter()
-                .filter_map(|id| {
-                    call.options
-                        .iter()
-                        .find(|option| &option.id == id)
-                        .map(|option| option.label.clone())
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let chips: Vec<AnyElement> = if !picked_labels.is_empty() {
-        picked_labels
-            .into_iter()
-            .map(|label| {
-                div()
-                    .px(px(8.))
-                    .py(px(2.))
-                    .rounded_full()
-                    .bg(t.surface_hover)
-                    .border(crate::theme::border())
-                    .border_color(t.live.opacity(0.3))
-                    .text_size(theme::ui_text(11.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(t.text_primary)
-                    .child(label)
-                    .into_any_element()
-            })
-            .collect()
-    } else if let Some(said) = answered {
-        vec![div()
-            .px(px(8.))
-            .py(px(2.))
-            .rounded_full()
-            .bg(t.surface_hover)
-            .border(crate::theme::border())
-            .border_color(t.live.opacity(0.28))
-            .text_size(theme::ui_text(11.5))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(t.text_primary)
-            .child(said)
-            .into_any_element()]
-    } else {
-        Vec::new()
+    let picked: Vec<&str> = (call.answer.iter())
+        .flat_map(|answer| answer.option.iter())
+        .filter_map(|id| call.options.iter().find(|option| &option.id == id))
+        .map(|option| option.label.as_str())
+        .collect();
+    let words = match picked.is_empty() {
+        true => answered,
+        false => Some(picked.join(", ")),
     };
-
-    let wakes_agent = !call.asker.name.is_empty()
-        && matches!(
-            result,
-            None | Some(CallResult::Heard | CallResult::HandedBack)
-        );
-    let card = div()
-        .w_full()
-        .px(px(12.))
-        .py(px(9.))
-        .rounded(theme::radius_3())
-        .bg(t.surface_raised)
-        .border(crate::theme::border())
-        .border_color(t.border)
-        .flex()
-        .flex_col()
-        .gap(SPACE_1H)
-        .child(
-            div()
-                .w_full()
-                .min_w_0()
-                .flex()
-                .items_center()
-                .gap(SPACE_2)
-                .child(
-                    div()
-                        .size(px(18.))
-                        .flex_none()
-                        .rounded_full()
-                        .bg(t.live.opacity(0.14))
-                        .border(crate::theme::border())
-                        .border_color(t.live.opacity(0.32))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(ui::icon(Icon::Check, 10.).text_color(t.live)),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .text_size(theme::ui_text(12.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(t.live)
-                        .child(t!("Ask answered")),
-                )
-                .when(!headline.is_empty(), |row| {
-                    row.child(div().text_color(t.text_disabled).child("·"))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(theme::ui_text(12.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(t.text_primary)
-                                .child(headline),
-                        )
-                })
-                .children(when),
-        )
-        .child(
-            div()
-                .pl(px(26.))
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(SPACE_1H)
-                .children(chips)
-                .children(outcome.map(|outcome| {
-                    div()
-                        .text_size(theme::ui_text(11.5))
-                        .text_color(t.text_tertiary)
-                        .child(format!("· {outcome}"))
-                })),
-        );
-
-    Some(
+    let came = outcome.map(|outcome| {
         div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .child(card)
-            .when(wakes_agent, |wrap| {
-                wrap.child(
-                    div()
-                        .pl(px(20.))
-                        .flex()
-                        .items_center()
-                        .gap(SPACE_2)
-                        .child(
-                            div()
-                                .w(px(1.5))
-                                .h(px(14.))
-                                .rounded_full()
-                                .bg(t.live.opacity(0.45)),
-                        )
-                        .child(div().size(px(5.)).rounded_full().bg(t.live))
-                        .child(
-                            div()
-                                .text_size(theme::ui_text(11.))
-                                .text_color(t.text_tertiary)
-                                .child(t!(
-                                    "Resumed @{name}",
-                                    name = call.asker.name.trim_start_matches('@')
-                                )),
-                        ),
-                )
-            })
-            .into_any_element(),
+            .text_size(theme::ui_text(11.5))
+            .text_color(t.text_tertiary)
+            .child(outcome)
+    });
+    let said = div()
+        .min_w_0()
+        .flex()
+        .flex_wrap()
+        .items_baseline()
+        .gap_x(SPACE_2)
+        .children(words.map(|words| answered::said(words, t)))
+        .children(came);
+    let asked = div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap(SPACE_2)
+        .child(answered::asked_line(headline, t).flex_1())
+        .children(when);
+    Some(
+        answered::card(
+            vec![Answered {
+                mark: mark(),
+                asked: asked.into_any_element(),
+                said: Some(said.into_any_element()),
+                files: Vec::new(),
+            }],
+            t,
+        )
+        .into_any_element(),
     )
 }

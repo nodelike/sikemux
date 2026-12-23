@@ -55,8 +55,6 @@ pub(super) struct Looks {
     pub(super) scale: Rc<Cell<f32>>,
     pub(super) line: Hsla,
     pub(super) bubble: Hsla,
-    /// The bubble an agent's question to the person sits in.
-    pub(super) asked: Hsla,
     pub(super) quiet: Hsla,
     pub(super) faint: Hsla,
     pub(super) ink: Hsla,
@@ -343,7 +341,6 @@ impl Looks {
                     t.surface,
                 )
             },
-            asked: t.surface_composer,
             quiet: t.text_tertiary,
             faint: t.text_disabled,
             ink: t.text_primary,
