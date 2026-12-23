@@ -621,8 +621,7 @@ struct UnifiedHome: View {
         let main = allItems.filter { !$0.away || leading.contains($0.id) }
         let snoozed = allItems.filter { $0.snoozed && !leading.contains($0.id) }
         let needingAbove = AgentTree.above(
-            leadsOf(main),
-            from: main.filter { $0.agent?.group == .blocked || $0.worker?.group == .blocked }.map(\.id))
+            leadsOf(main), from: main.filter { $0.agent?.group == .blocked || $0.worker?.group == .blocked }.map(\.id))
 
         let mainLead = leadsOf(main)
         let mainIds = Set(main.map(\.id))
