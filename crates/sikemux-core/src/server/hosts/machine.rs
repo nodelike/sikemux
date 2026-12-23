@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use sikemux_calls::agent_accounts::READING_STALE_AFTER_MS;
 use sikemux_process::clock::epoch_ms;
 use sikemux_process::machine;
 use sikemux_process::memory_pressure::Pressure;
@@ -15,7 +16,7 @@ use sikemux_view::changed::Topic;
 use sikemux_view::device::HostKind;
 
 use crate::agent_accounts::status::AgentStatus as AccountStatus;
-use crate::agent_accounts::usage;
+use crate::agent_accounts::{unpaid, usage};
 use crate::server::changed::{ChangedCore, What};
 use crate::server::chat_state::ChatParts;
 use crate::server::connection::blocking;
@@ -784,14 +785,21 @@ fn signed_in_clis_here(core: &Core, now: u64) -> Vec<CliRoom> {
     let mut expired: HashSet<String> = HashSet::new();
     for launcher in core.workspaces().chat_launchers() {
         let cli = launcher.agent.provider.clone();
+        let config_path = launcher.agent.config_path.as_deref();
+        let reading = usage::last_reading(&cli, config_path);
+        if unpaid::is_unpaid(&cli, config_path)
+            || reading
+                .as_ref()
+                .is_some_and(|reading| reading.usage.is_subscription_inactive())
+        {
+            continue;
+        }
         let cli_expired_at = core.hosts().machines.auth_expired_at(LOCAL_KEY, &cli);
         let ready = match &launcher.status {
             Some(AccountStatus::Ready { .. }) => cli_expired_at.is_none(),
-            None | Some(AccountStatus::Unknown) => usage::last_reading(
-                &launcher.agent.provider,
-                launcher.agent.config_path.as_deref(),
-            )
-            .is_some_and(|reading| cli_expired_at.is_none_or(|at| reading.read_at > at)),
+            None | Some(AccountStatus::Unknown) => reading
+                .as_ref()
+                .is_some_and(|reading| cli_expired_at.is_none_or(|at| reading.read_at > at)),
             Some(AccountStatus::SignedOut { .. }) => false,
             Some(AccountStatus::Missing | AccountStatus::Broken { .. }) => false,
         };
@@ -806,13 +814,16 @@ fn signed_in_clis_here(core: &Core, now: u64) -> Vec<CliRoom> {
             }
             continue;
         }
-        let room = usage::last_reading(&cli, launcher.agent.config_path.as_deref())
+        let room = reading
             .and_then(|reading| {
+                let stale = now.saturating_sub(reading.read_at) >= READING_STALE_AFTER_MS;
                 let mut plan = reading
                     .usage
                     .windows
                     .iter()
-                    .filter(|window| window.scope.is_none())
+                    .filter(|window| {
+                        window.scope.is_none() && !(stale && window.is_past_reset(now))
+                    })
                     .map(|window| (100.0 - window.used_at(now)).clamp(0.0, 100.0).round() as u8)
                     .peekable();
                 plan.peek()?;

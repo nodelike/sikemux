@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use sikemux_view::playbook::{RoleCandidate, RoleRoute};
 
 use crate::agent_accounts::status::AgentStatus;
-use crate::agent_accounts::{by_hand, usage, BUILT_IN};
+use crate::agent_accounts::{by_hand, unpaid, usage, BUILT_IN};
 use crate::server::agent_accounts::Placing;
 use crate::server::board_above::AutoWorker;
 use crate::server::workspace::{still_there, Launcher, LauncherId};
@@ -212,7 +212,17 @@ pub(crate) fn format_candidate(candidate: &RoleCandidate) -> String {
     label
 }
 
+fn launcher_unpaid(launcher: &Launcher) -> bool {
+    let config_path = launcher.agent.config_path.as_deref();
+    unpaid::is_unpaid(&launcher.agent.provider, config_path)
+        || usage::last_reading(&launcher.agent.provider, config_path)
+            .is_some_and(|reading| reading.usage.is_subscription_inactive())
+}
+
 fn launcher_signed_in(launcher: &Launcher) -> bool {
+    if launcher_unpaid(launcher) {
+        return false;
+    }
     match &launcher.status {
         Some(AgentStatus::Ready { .. }) => true,
         None | Some(AgentStatus::Unknown) => usage::last_reading(
@@ -288,6 +298,12 @@ fn candidate_unusable_reason(
         .iter()
         .any(|launcher| launcher_signed_in(launcher))
     {
+        if cli_launchers
+            .iter()
+            .any(|launcher| launcher_unpaid(launcher))
+        {
+            return Some("plan unpaid");
+        }
         return Some("signed out");
     }
     if !model_available(core, cli, candidate.model.as_deref()) {

@@ -230,3 +230,101 @@ fn static_catalog_omits_volatile_room_and_quota_ticks_ignore_small_shifts() {
     let near_zero = vec![vec![Some(2)]];
     assert!(quota_changed(Some(&near_zero), &[vec![Some(0)]]));
 }
+
+#[test]
+fn stale_past_reset_reading_does_not_report_100_percent_left() {
+    let now = 1_800_000_000_000_u64;
+    let reading = Reading {
+        read_at: now - 5 * 24 * 3_600_000,
+        usage: Usage {
+            provider: "claude".into(),
+            plan: Some("ultra".into()),
+            tier: Some("Ultra".into()),
+            windows: vec![
+                UsageWindow {
+                    label: "7d".into(),
+                    scope: None,
+                    used_percent: 56.0,
+                    resets_at: Some(UsageResetAt::Unix((now / 1000) - 3 * 86_400)),
+                    window_minutes: Some(10_080),
+                },
+                UsageWindow {
+                    label: "Fable · 7d".into(),
+                    scope: Some("Fable".into()),
+                    used_percent: 90.0,
+                    resets_at: Some(UsageResetAt::Unix((now / 1000) - 3 * 86_400)),
+                    window_minutes: Some(10_080),
+                },
+            ],
+            unavailable_reason: None,
+            resets: None,
+            light: false,
+        },
+    };
+    let formatted = format_reading(Some(&reading), now);
+    assert!(!formatted.contains("100% left"), "{formatted}");
+    assert_eq!(
+        formatted,
+        "Ultra: 7d unverified, Fable · 7d unverified (stale)"
+    );
+    assert_eq!(reading_levels(Some(&reading), now), vec![None, None]);
+}
+
+#[test]
+fn inactive_subscription_reading_omits_tier_and_quota_left() {
+    let now = 1_800_000_000_000_u64;
+    let reading = Reading {
+        read_at: now,
+        usage: Usage {
+            provider: "claude".into(),
+            plan: None,
+            tier: None,
+            windows: Vec::new(),
+            unavailable_reason: Some(usage::SUBSCRIPTION_PAST_DUE.into()),
+            resets: None,
+            light: false,
+        },
+    };
+    let formatted = format_reading(Some(&reading), now);
+    assert!(!formatted.contains("Ultra"), "{formatted}");
+    assert!(!formatted.contains("100% left"), "{formatted}");
+    assert_eq!(formatted, usage::SUBSCRIPTION_PAST_DUE);
+    assert_eq!(reading_levels(Some(&reading), now), vec![None]);
+}
+
+#[test]
+fn unpaid_launcher_is_excluded_from_signed_in_and_billing_room() {
+    let now = 1_800_000_000_000_u64;
+    let unpaid_dir = tempfile::tempdir().expect("unpaid dir");
+    let active_dir = tempfile::tempdir().expect("active dir");
+    let unpaid_path = unpaid_dir.path().to_str().expect("unpaid path").to_owned();
+    let active_path = active_dir.path().to_str().expect("active path").to_owned();
+    unpaid::mark("claude", Some(&unpaid_path));
+
+    let make_launcher = |id: &str, config_path: String| Launcher {
+        id: id.into(),
+        label: id.into(),
+        agent: crate::launch::AgentSpec {
+            provider: "claude".into(),
+            executable_path: None,
+            config_path: Some(config_path),
+            environment_keys: Vec::new(),
+        },
+        permission_mode: Default::default(),
+        program: None,
+        status: Some(AgentStatus::Ready {
+            account: Some("subscription".into()),
+        }),
+    };
+    let unpaid_launcher = make_launcher("claude-unpaid", unpaid_path.clone());
+    let active_launcher = make_launcher("claude-active", active_path);
+
+    assert!(!is_signed_in(&unpaid_launcher));
+    assert!(is_signed_in(&active_launcher));
+
+    let (_, room, levels) = billing_and_room("claude", &[unpaid_launcher, active_launcher], now);
+    assert_eq!(levels.len(), 1);
+    assert_eq!(room.as_deref(), Some("room unread"));
+
+    unpaid::clear("claude", Some(&unpaid_path));
+}

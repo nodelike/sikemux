@@ -923,18 +923,29 @@ fn account_here(core: &Core, cli: &str, model: Option<&str>) -> Result<Option<St
     if core.hosts().machines.is_local_auth_expired(cli) {
         return Err(format!("{cli} auth expired there"));
     }
+    let is_unpaid = |launcher: &crate::server::workspace::Launcher| {
+        let config_path = launcher.agent.config_path.as_deref();
+        crate::agent_accounts::unpaid::is_unpaid(cli, config_path)
+            || usage::last_reading(cli, config_path)
+                .is_some_and(|reading| reading.usage.is_subscription_inactive())
+    };
     let startable: Vec<_> = (of_cli.iter())
-        .filter(|launcher| match &launcher.status {
-            None => true,
-            Some(status) => status.refusal(&launcher.label).is_none(),
+        .filter(|launcher| {
+            !is_unpaid(launcher)
+                && match &launcher.status {
+                    None => true,
+                    Some(status) => status.refusal(&launcher.label).is_none(),
+                }
         })
         .collect();
     if startable.is_empty() {
+        let any_unpaid = of_cli.iter().any(is_unpaid);
         let signed_out = (of_cli.iter())
             .any(|launcher| matches!(launcher.status, Some(AccountStatus::SignedOut { .. })));
-        return Err(match signed_out {
-            true => format!("{cli} is signed out there"),
-            false => format!("{cli} does not start there"),
+        return Err(match (any_unpaid, signed_out) {
+            (true, _) => format!("{cli}'s plan is unpaid there"),
+            (false, true) => format!("{cli} is signed out there"),
+            (false, false) => format!("{cli} does not start there"),
         });
     }
     let book = core.workspaces().accounts().unwrap_or_default();
