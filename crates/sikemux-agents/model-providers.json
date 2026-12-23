@@ -421,6 +421,7 @@
         "kind": "local",
         "signUpUrl": "https://ollama.com/download",
         "openai": "http://localhost:11434/v1",
+        "responses": true,
         "anthropic": { "url": "http://localhost:11434", "auth": "bearer" }
     },
     {
@@ -429,6 +430,7 @@
         "kind": "local",
         "signUpUrl": "https://lmstudio.ai/download",
         "openai": "http://localhost:1234/v1",
+        "responses": true,
         "anthropic": { "url": "http://localhost:1234", "auth": "bearer" }
     }
 ]

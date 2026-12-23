@@ -147,6 +147,28 @@ pub struct ListedModel<'a> {
     pub id: String,
     pub about: Option<&'a Model>,
     pub cost: Option<Cost>,
+    pub discovered: Option<&'a DiscoveredModelFacts>,
+}
+
+/// Model metadata advertised by a local discovery manifest or probe, enriching `/v1/models`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DiscoveredModelFacts {
+    pub display_name: Option<String>,
+    pub fingerprint: Option<String>,
+    pub context_window: Option<u64>,
+    pub max_output_tokens: Option<u64>,
+    pub tools: Option<bool>,
+    pub vision: Option<bool>,
+    pub reasoning: Option<bool>,
+}
+
+/// Snapshot of local runners discovered by `LocalModelWatcher`.
+#[derive(Default)]
+pub struct LocalDiscoveryUpdate {
+    pub providers: Vec<Arc<Provider>>,
+    pub keys: HashMap<String, String>,
+    pub models: BTreeMap<String, Vec<String>>,
+    pub model_facts: BTreeMap<String, BTreeMap<String, DiscoveredModelFacts>>,
 }
 
 /// A connected provider an agent lists beside its own, reached through the model proxy.
@@ -159,7 +181,18 @@ pub struct ListedProvider<'a> {
 
 impl ListedProvider<'_> {
     pub fn input(model: Option<&Model>) -> &'static [&'static str] {
-        if model.and_then(|model| model.images).unwrap_or(true) {
+        Self::input_with_facts(model, None)
+    }
+
+    pub fn input_with_facts(
+        model: Option<&Model>,
+        facts: Option<&DiscoveredModelFacts>,
+    ) -> &'static [&'static str] {
+        let images = facts
+            .and_then(|facts| facts.vision)
+            .or_else(|| model.and_then(|model| model.images))
+            .unwrap_or(true);
+        if images {
             &["text", "image"]
         } else {
             &["text"]
@@ -172,7 +205,13 @@ impl ListedProvider<'_> {
             .models
             .iter()
             .map(|model| {
-                registered_model_json(&model.id, Self::input(model.about), model.about, model.cost)
+                registered_model_json_with_facts(
+                    &model.id,
+                    Self::input_with_facts(model.about, model.discovered),
+                    model.about,
+                    model.cost,
+                    model.discovered,
+                )
             })
             .collect();
         serde_json::json!({
@@ -192,15 +231,37 @@ pub(crate) fn registered_model_json(
     about: Option<&Model>,
     cost: Option<Cost>,
 ) -> serde_json::Value {
+    registered_model_json_with_facts(id, input, about, cost, None)
+}
+
+pub(crate) fn registered_model_json_with_facts(
+    id: &str,
+    input: &[&str],
+    about: Option<&Model>,
+    cost: Option<Cost>,
+    facts: Option<&DiscoveredModelFacts>,
+) -> serde_json::Value {
     let cost = cost.unwrap_or_default();
-    let context_window = about
-        .map(|model| model.limit.context)
+    let context_window = facts
+        .and_then(|facts| facts.context_window)
         .filter(|&context| context > 0)
+        .or_else(|| {
+            about
+                .map(|model| model.limit.context)
+                .filter(|&context| context > 0)
+        })
         .unwrap_or(DEFAULT_LOCAL_CONTEXT_WINDOW);
+    let max_tokens = facts
+        .and_then(|facts| facts.max_output_tokens)
+        .filter(|&max_tokens| max_tokens > 0)
+        .unwrap_or(LISTED_MAX_OUTPUT_TOKENS);
+    let reasoning = facts
+        .and_then(|facts| facts.reasoning)
+        .unwrap_or_else(|| about.is_some_and(|model| model.reasoning));
     let mut entry = serde_json::json!({
         "id": id,
-        "name": id,
-        "reasoning": about.is_some_and(|model| model.reasoning),
+        "name": facts.and_then(|facts| facts.display_name.as_deref()).unwrap_or(id),
+        "reasoning": reasoning,
         "input": input,
         "cost": {
             "input": cost.input.unwrap_or_default(),
@@ -209,7 +270,7 @@ pub(crate) fn registered_model_json(
             "cacheWrite": cost.cache_write.unwrap_or_default(),
         },
         "contextWindow": context_window,
-        "maxTokens": LISTED_MAX_OUTPUT_TOKENS,
+        "maxTokens": max_tokens,
     });
     if let (Some(compat), Some(fields)) = (chat_compat(id), entry.as_object_mut()) {
         fields.insert("compat".to_owned(), compat);
@@ -534,6 +595,7 @@ impl Provider {
                     id: id.clone(),
                     about: Some(model),
                     cost: model.cost,
+                    discovered: None,
                 })
                 .collect(),
         })
@@ -545,6 +607,7 @@ impl Provider {
         &self,
         feed: &'a Snapshot,
         served: &[String],
+        facts: Option<&'a BTreeMap<String, DiscoveredModelFacts>>,
     ) -> Option<ListedProvider<'a>> {
         if self.kind != Kind::Local || served.is_empty() {
             return None;
@@ -556,6 +619,7 @@ impl Provider {
                 id: id.clone(),
                 about: feed.serving(id),
                 cost: None,
+                discovered: facts.and_then(|facts| facts.get(id)),
             })
             .collect();
         Some(ListedProvider {
@@ -577,9 +641,8 @@ impl Provider {
         }
     }
 
-    /// The catalogue's runners on this computer all serve Responses; one the person added says.
     fn speaks_responses(&self) -> bool {
-        self.responses || (self.kind == Kind::Local && !self.custom)
+        self.responses
     }
 
     /// The APIs it serves: `chat` completions, OpenAI's `responses`, `anthropic` messages and
@@ -791,6 +854,12 @@ struct State {
     keys: HashMap<String, String>,
     /// The org keys this host's org vaults hold, by route. Never written to disk.
     org: BTreeMap<String, (Arc<Provider>, String)>,
+    /// Local runners discovered by `LocalModelWatcher` (drop-in manifests + auto-probed servers).
+    discovered_local: Vec<Arc<Provider>>,
+    /// Transient auth tokens resolved from drop-in manifest `auth.envVar` / `auth.tokenFile`.
+    discovered_local_keys: HashMap<String, String>,
+    /// Per-model metadata advertised by drop-in manifests.
+    discovered_local_model_facts: BTreeMap<String, BTreeMap<String, DiscoveredModelFacts>>,
     /// Models last discovered on reachable `Kind::Local` runners, refreshed off hot paths.
     local_models: BTreeMap<String, Vec<String>>,
     local_probed_at: Option<Instant>,
@@ -825,10 +894,52 @@ impl State {
     fn holds_key(&self, id: &str) -> bool {
         self.connected.contains(id)
             || self.org.contains_key(id)
+            || self.discovered_local_keys.contains_key(id)
             || self
                 .custom
                 .iter()
                 .any(|provider| provider.id == id && provider.key.is_some())
+    }
+
+    fn all_deduped(&self) -> Vec<Arc<Provider>> {
+        let custom_ids: BTreeSet<&str> = self
+            .custom
+            .iter()
+            .map(|provider| provider.id.as_str())
+            .collect();
+        let mut out = Vec::with_capacity(
+            catalogue().len() + self.discovered_local.len() + self.custom.len() + self.org.len(),
+        );
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        for provider in catalogue() {
+            let chosen = if provider.kind == Kind::Local {
+                self.discovered_local
+                    .iter()
+                    .find(|discovered| discovered.id == provider.id)
+                    .unwrap_or(provider)
+            } else {
+                provider
+            };
+            if seen.insert(chosen.id.clone()) {
+                out.push(chosen.clone());
+            }
+        }
+        for provider in &self.discovered_local {
+            if !custom_ids.contains(provider.id.as_str()) && seen.insert(provider.id.clone()) {
+                out.push(provider.clone());
+            }
+        }
+        for provider in &self.custom {
+            if seen.insert(provider.id.clone()) {
+                out.push(provider.clone());
+            }
+        }
+        for (provider, _) in self.org.values() {
+            if seen.insert(provider.id.clone()) {
+                out.push(provider.clone());
+            }
+        }
+        out
     }
 }
 
@@ -846,9 +957,21 @@ impl Providers {
 
     pub fn find(&self, id: &str) -> Option<Arc<Provider>> {
         if let Some(provider) = catalogued(id) {
-            return Some(provider.clone());
+            if provider.kind != Kind::Local {
+                return Some(provider.clone());
+            }
         }
         let state = self.fresh();
+        if let Some(provider) = state
+            .discovered_local
+            .iter()
+            .find(|provider| provider.id == id)
+        {
+            return Some(provider.clone());
+        }
+        if let Some(provider) = catalogued(id) {
+            return Some(provider.clone());
+        }
         state
             .custom
             .iter()
@@ -879,16 +1002,74 @@ impl Providers {
         self.find(routed_id(model)?)
     }
 
-    /// The catalogue's providers, then those the person added, then the orgs' keys.
+    /// The catalogue's providers, discovered local runners, those the person added, then the orgs' keys.
     pub fn all(&self) -> Vec<Arc<Provider>> {
-        let state = self.fresh();
-        let org = state.org.values().map(|(provider, _)| provider.clone());
-        catalogue()
+        self.fresh().all_deduped()
+    }
+
+    /// Replaces the discovered local runners, their transient auth keys, models, and model facts.
+    pub fn apply_local_discovery(&self, update: LocalDiscoveryUpdate) {
+        let mut state = self.fresh();
+        let custom_ids: BTreeSet<String> = state
+            .custom
             .iter()
+            .map(|provider| provider.id.clone())
+            .collect();
+        let mut providers = Vec::with_capacity(update.providers.len());
+        let mut seen = BTreeSet::new();
+        for provider in update.providers {
+            let collides_cloud = catalogued(&provider.id).is_some_and(|p| p.kind != Kind::Local);
+            if collides_cloud || custom_ids.contains(&provider.id) || provider.kind != Kind::Local {
+                continue;
+            }
+            if seen.insert(provider.id.clone()) {
+                providers.push(provider);
+            }
+        }
+        state.discovered_local = providers;
+        state.discovered_local_keys = update
+            .keys
+            .into_iter()
+            .filter(|(id, _)| seen.contains(id))
+            .collect();
+        state.discovered_local_model_facts = update
+            .model_facts
+            .into_iter()
+            .filter(|(id, _)| seen.contains(id))
+            .collect();
+        state.local_models = update.models;
+        state.local_probed_at = Some(Instant::now());
+        state.local_probing = false;
+    }
+
+    /// User-added custom providers that run locally (`Kind::Local`).
+    pub fn custom_local_providers(&self) -> Vec<Arc<Provider>> {
+        self.fresh()
+            .custom
+            .iter()
+            .filter(|provider| provider.kind == Kind::Local)
             .cloned()
-            .chain(state.custom.iter().cloned())
-            .chain(org)
             .collect()
+    }
+
+    /// Model metadata advertised for `provider_id` by drop-in manifests, if any.
+    pub fn discovered_model_facts(
+        &self,
+        provider_id: &str,
+    ) -> BTreeMap<String, DiscoveredModelFacts> {
+        self.fresh()
+            .discovered_local_model_facts
+            .get(provider_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Whether the cached local discovery snapshot is missing or older than `LOCAL_PROBE_TTL`.
+    pub fn is_local_probe_stale(&self) -> bool {
+        let state = self.state.locked();
+        state
+            .local_probed_at
+            .is_none_or(|at| at.elapsed() >= LOCAL_PROBE_TTL)
     }
 
     /// Keeps `custom` and its `key`, replacing a provider of the same id.
@@ -1034,9 +1215,14 @@ impl Providers {
                 .iter()
                 .map(|provider| provider.id.clone())
                 .collect();
-            state
-                .local_models
-                .retain(|id, _| catalogued(id).is_some() || custom_ids.contains(id));
+            let discovered_ids: BTreeSet<String> = state
+                .discovered_local
+                .iter()
+                .map(|provider| provider.id.clone())
+                .collect();
+            state.local_models.retain(|id, _| {
+                catalogued(id).is_some() || custom_ids.contains(id) || discovered_ids.contains(id)
+            });
             state.custom_stamp = custom_stamp;
         }
         let stamp = modified(&self.path);
@@ -1121,6 +1307,9 @@ impl Providers {
             if let Some((_, key)) = state.org.get(id) {
                 return Some(key.clone());
             }
+            if let Some(key) = state.discovered_local_keys.get(id) {
+                return Some(key.clone());
+            }
             if let Some(key) = state.keys.get(id) {
                 return Some(key.clone());
             }
@@ -1189,23 +1378,25 @@ impl Providers {
             return Ok(());
         };
         let feed = self.feed();
-        let (connected, custom, local_models) = {
+        let (connected, all_providers, local_models, model_facts) = {
             let state = self.fresh();
             (
                 state.connected.clone(),
-                state.custom.clone(),
+                state.all_deduped(),
                 state.local_models.clone(),
+                state.discovered_local_model_facts.clone(),
             )
         };
         let mut listed: Vec<_> = connected
             .iter()
             .filter_map(|id| catalogued(id)?.listed(&feed))
             .collect();
-        for provider in catalogue().iter().chain(custom.iter()) {
+        for provider in &all_providers {
             let agent_id = provider.agent_id();
             if provider.kind == Kind::Local && !listed.iter().any(|item| item.id == agent_id) {
                 if let Some(served) = local_models.get(&provider.id) {
-                    if let Some(local) = provider.listed_local(&feed, served) {
+                    let facts = model_facts.get(&provider.id);
+                    if let Some(local) = provider.listed_local(&feed, served, facts) {
                         listed.push(local);
                     }
                 }

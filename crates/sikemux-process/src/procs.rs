@@ -744,6 +744,29 @@ pub fn is_zombie(pid: u32) -> bool {
     system::is_zombie(pid)
 }
 
+/// Whether `pid` currently names a live (non-zombie) process.
+pub fn is_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        let Ok(pid_t) = libc::pid_t::try_from(pid) else {
+            return false;
+        };
+        // SAFETY: signal 0 checks process existence/permission without delivering a signal.
+        let rc = unsafe { libc::kill(pid_t, 0) };
+        if rc == 0 {
+            return !is_zombie(pid);
+        }
+        std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+    #[cfg(not(unix))]
+    {
+        started(pid).is_some()
+    }
+}
+
 /// `pid`'s parent, with `pid`'s start time.
 pub fn parent(pid: u32) -> Option<(u32, u64)> {
     system::parent(pid)

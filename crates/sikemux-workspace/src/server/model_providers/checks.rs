@@ -30,6 +30,8 @@ pub(crate) const LOCAL_TTL_MS: u64 = 10 * 60 * 1000;
 const MAX_TOKENS: u32 = 1024;
 const TOOL: &str = "get_weather";
 const ASK: &str = "What is the weather in Paris right now? Use the tool.";
+const X_SIKEMUX_PURPOSE: &str = "x-sikemux-purpose";
+const X_OMLX_CACHE_STORE: &str = "x-omlx-cache-store";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -225,6 +227,24 @@ impl Checks {
     pub fn forget(&self, provider: &str) {
         let mut kept = self.kept.locked();
         if kept.remove(provider).is_some() {
+            self.write(&kept);
+        }
+    }
+
+    /// Drops cached verdicts for a single `model` on `provider` (e.g. when its local weight
+    /// fingerprint changes).
+    pub fn forget_model(&self, provider: &str, model: &str) {
+        let mut kept = self.kept.locked();
+        let removed = if let Some(models) = kept.get_mut(provider) {
+            let removed = models.remove(model).is_some();
+            if models.is_empty() {
+                kept.remove(provider);
+            }
+            removed
+        } else {
+            false
+        };
+        if removed {
             self.write(&kept);
         }
     }
@@ -488,9 +508,32 @@ fn tool_parameters() -> Value {
     json!({ "type": "object", "properties": { "city": { "type": "string" } }, "required": ["city"] })
 }
 
+fn is_local_or_custom(provider: &Provider) -> bool {
+    provider.kind == Kind::Local || provider.custom
+}
+
+fn probe_isolation_headers(provider: &Provider) -> &'static [(&'static str, &'static str)] {
+    if is_local_or_custom(provider) {
+        &[(X_SIKEMUX_PURPOSE, "check"), (X_OMLX_CACHE_STORE, "off")]
+    } else {
+        &[]
+    }
+}
+
+fn apply_probe_isolation_headers(
+    mut request: RequestBuilder,
+    provider: &Provider,
+) -> RequestBuilder {
+    for &(name, value) in probe_isolation_headers(provider) {
+        request = request.header(name, value);
+    }
+    request
+}
+
 async fn openai(provider: &Provider, key: Option<&str>, model: &str) -> Result<Answer, String> {
     let mut request =
         super::client_for(provider.kind)?.post(format!("{}/chat/completions", provider.openai));
+    request = apply_probe_isolation_headers(request, provider);
     if let Some(key) = key {
         request = request.bearer_auth(key);
     }
@@ -523,6 +566,7 @@ async fn anthropic(
     }
     .post(format!("{}/v1/messages", api.url))
     .header("anthropic-version", "2023-06-01");
+    let request = apply_probe_isolation_headers(request, provider);
     let request = match (key, api.auth) {
         (Some(key), AnthropicAuth::Bearer) => request.bearer_auth(key),
         (Some(key), AnthropicAuth::XApiKey) => request.header("x-api-key", key),
@@ -720,5 +764,57 @@ mod tests {
             ),
             "cloud verdict should not expire on local TTL"
         );
+    }
+
+    #[test]
+    fn probe_isolation_headers_apply_only_to_local_and_custom_providers() {
+        let local = local_provider("local-test", 11434, true);
+        assert_eq!(
+            probe_isolation_headers(&local),
+            &[(X_SIKEMUX_PURPOSE, "check"), (X_OMLX_CACHE_STORE, "off")]
+        );
+
+        let mut custom_remote = local_provider("fleet-router", 8080, false);
+        custom_remote.kind = Kind::Api;
+        custom_remote.custom = true;
+        assert_eq!(
+            probe_isolation_headers(&custom_remote),
+            &[(X_SIKEMUX_PURPOSE, "check"), (X_OMLX_CACHE_STORE, "off")]
+        );
+
+        let mut builtin_cloud = local_provider("groq", 443, false);
+        builtin_cloud.kind = Kind::Api;
+        builtin_cloud.custom = false;
+        assert!(probe_isolation_headers(&builtin_cloud).is_empty());
+
+        let checks = Checks::new(None);
+        checks.keep_apis(
+            &local,
+            "qwen3:14b",
+            BTreeMap::from([(
+                CheckApi::OpenAi,
+                Check {
+                    works: true,
+                    at: epoch_ms(),
+                    detail: None,
+                },
+            )]),
+        );
+        checks.keep_apis(
+            &local,
+            "qwen3:32b",
+            BTreeMap::from([(
+                CheckApi::OpenAi,
+                Check {
+                    works: true,
+                    at: epoch_ms(),
+                    detail: None,
+                },
+            )]),
+        );
+        checks.forget_model(&local.id, "qwen3:14b");
+        let remaining = checks.of(&local);
+        assert!(!remaining.contains_key("qwen3:14b"));
+        assert!(remaining.contains_key("qwen3:32b"));
     }
 }

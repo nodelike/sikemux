@@ -708,7 +708,7 @@ impl Workspaces {
     ) -> Result<(), String> {
         match &self.providers {
             Some(providers) => {
-                crate::server::model_providers::trigger_local_refresh(providers);
+                self.local_models.trigger_if_stale();
                 providers.list_connected(agent, env, args)
             }
             None => Ok(()),

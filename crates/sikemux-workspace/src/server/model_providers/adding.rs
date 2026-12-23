@@ -86,7 +86,7 @@ pub async fn add(core: &Arc<Core>, entered: Entered) -> CoreResult<ModelProvider
     if !known {
         core.workspaces().model_checks.forget(&provider.id);
     }
-    Ok(entry(core, provider, true, &feed, Some(served)))
+    Ok(entry(core, provider, true, &feed, Some(served), None))
 }
 
 pub async fn remove(core: &Arc<Core>, params: ProviderParams) -> CoreResult<()> {
