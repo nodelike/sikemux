@@ -767,3 +767,25 @@ async fn subagents_outlive_their_turn_but_not_the_agent() {
     );
     assert_eq!(feed.running_subagents(), 1);
 }
+
+#[test]
+fn persons_words_truncates_instead_of_dropping_oversized_latest_message() {
+    let mut replay = Replay::new(MAX_REPLAY_BYTES, MAX_REPLAY_EVENTS, None);
+    replay.push(
+        ChatEventKind::Prompt,
+        &json!({ "text": "older short message", "person": true }),
+    );
+    let newest = format!(
+        "So when are we getting the next nightly? {}",
+        "x".repeat(600)
+    );
+    replay.push(
+        ChatEventKind::Prompt,
+        &json!({ "text": newest, "person": true }),
+    );
+    let kept = replay.persons_words(120, 1_500);
+    assert_eq!(kept.len(), 1);
+    assert!(kept[0].starts_with("So when are we getting the next nightly?"));
+    assert!(kept[0].ends_with(" [cut]"));
+    assert!(kept[0].chars().count() + 3 <= 120);
+}

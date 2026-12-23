@@ -724,7 +724,7 @@ impl Backend for Acp {
             if !turns.native_compact {
                 return Err("this Antigravity version does not advertise /compact".to_owned());
             }
-            if self.driver.sink.running() || turns.unanswered > 0 || turns.unprompted {
+            if turns.unanswered > 0 || turns.unprompted {
                 return Err("the chat is working".to_owned());
             }
             if turns.compacting {
@@ -908,12 +908,6 @@ impl Backend for Acp {
         let (reading, _) = Reading::start(driver.clone(), lines);
         if adopted.stale_compacting {
             driver.sink.compaction_over();
-        }
-        if let Some((turn, session_id)) = adopted.resume_mid_turn_compact {
-            let resuming = driver.clone();
-            tokio::spawn(async move {
-                resuming.run_mid_turn_compact(turn, session_id).await;
-            });
         }
         if let Some((turn, end)) = adopted.orphaned_turn {
             let ending = driver.clone();

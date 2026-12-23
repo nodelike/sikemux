@@ -1020,7 +1020,10 @@ impl Backend for Claude {
         let uuid = Uuid::new_v4().to_string();
         {
             let mut shared = self.shared.locked();
-            if shared.turn.is_some() || shared.quiet.is_some() {
+            if shared.turn.is_some() {
+                return Err("the chat is working".to_owned());
+            }
+            if shared.quiet.is_some() {
                 return Ok(());
             }
             shared.note_sent(uuid.clone());

@@ -79,18 +79,29 @@ impl Replay {
                 continue;
             };
             let text = text.trim();
+            if text.is_empty() {
+                continue;
+            }
             let mut kept: String = text.chars().take(longest).collect();
             if kept.len() < text.len() {
                 kept.push_str(CUT);
             }
-            if kept.is_empty() || said.last() == Some(&kept) {
+            if said.last() == Some(&kept) {
                 continue;
             }
-            let Some(rest) = left.checked_sub(kept.chars().count() + LINE) else {
+            let needed = kept.chars().count() + LINE;
+            if let Some(rest) = left.checked_sub(needed) {
+                left = rest;
+                said.push(kept);
+            } else if said.is_empty() && left > LINE + CUT.len() {
+                let take = left - LINE - CUT.len();
+                let mut truncated: String = text.chars().take(take).collect();
+                truncated.push_str(CUT);
+                said.push(truncated);
                 break;
-            };
-            left = rest;
-            said.push(kept);
+            } else {
+                break;
+            }
         }
         said.reverse();
         said

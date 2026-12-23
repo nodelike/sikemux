@@ -197,6 +197,14 @@ impl Session {
         self.quiet = !self.running();
     }
 
+    pub fn compacting(&self) -> bool {
+        self.quiet
+    }
+
+    pub fn clear_quiet(&mut self) {
+        self.quiet = false;
+    }
+
     fn holds(&self, session: &str) -> bool {
         session == self.id || self.children.contains_key(session)
     }

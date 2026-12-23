@@ -936,7 +936,9 @@ pub async fn run<B: Backend>(
     let end = loop {
         if !running.chat.prompted() && commands.is_empty() {
             running.ready_rotation(commands).await;
-            running.compact_over_cap().await;
+            if !running.chat.working() {
+                running.compact_over_cap().await;
+            }
         }
         running.rest();
         // What the agent already said is taken in before the next command,
@@ -968,7 +970,7 @@ pub async fn run<B: Backend>(
                 return Ok(running.hand_over(reply).await);
             }
             Woke::Command(Some(ChatCommand::TakeHandoff)) => {
-                if !running.chat.prompted() {
+                if !running.chat.working() {
                     match running.take_note(commands).await {
                         Ok(note) => running.chat.rotation.note_handoff(note),
                         Err(error) => eprintln!("sikemux core: no handoff note was taken: {error}"),
@@ -1992,7 +1994,7 @@ impl<B: Backend> Running<'_, B> {
                 });
             }
             ChatCommand::Compact => {
-                if self.chat.prompted() {
+                if self.chat.working() {
                     self.chat.meter.compaction_over();
                 } else if let Err(error) = self.backend.compact().await {
                     self.chat.meter.compaction_over();

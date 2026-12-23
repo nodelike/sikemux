@@ -40,7 +40,7 @@ use crate::launch::PermissionMode;
 #[cfg(test)]
 use crate::sessions;
 #[cfg(test)]
-use sikemux_wire::protocol::{ChatContext, ChatLaunch};
+use sikemux_wire::protocol::ChatLaunch;
 
 #[cfg(test)]
 use super::super::Respond;
@@ -51,7 +51,7 @@ use super::pending::Purpose;
 #[cfg(test)]
 use super::process::{self, Reads, Writer};
 #[cfg(test)]
-use super::rpc::{Rpc, RpcState};
+use super::rpc::Rpc;
 #[cfg(test)]
 use super::session::{Backend, Prompt, Sink, Steered, Telling, TurnEnd};
 
@@ -60,7 +60,7 @@ use self::helpers::*;
 #[cfg(test)]
 use self::prompt::{Driver, PromptTarget};
 #[cfg(test)]
-use self::turns::{reconcile_adopted_turns, MidTurnCompact, Turns};
+use self::turns::{reconcile_adopted_turns, Turns};
 
 #[cfg(test)]
 mod tests;
