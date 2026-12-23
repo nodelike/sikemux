@@ -210,6 +210,19 @@ enum SharedBoardState {
     Gone,
 }
 
+#[cfg(test)]
+pub(super) fn shared_board_for_test(
+    core: &Core,
+    org: &str,
+    member: &str,
+    project: &str,
+) -> Option<SharedBoard> {
+    match shared_board_state(core, org, member, project) {
+        SharedBoardState::Ready(board) => Some(board),
+        SharedBoardState::Paused | SharedBoardState::Gone => None,
+    }
+}
+
 fn shared_board_state(core: &Core, org: &str, member: &str, project: &str) -> SharedBoardState {
     let Some((folder, child)) = shared_folder(core, org, project) else {
         return SharedBoardState::Gone;
@@ -416,7 +429,12 @@ fn crossing(core: &Core, mut row: TaskRow) -> Option<TaskRow> {
         return None;
     }
     if let Some(holder) = row.holder.as_mut() {
-        holder.cli = core.agent_now(&holder.agent_id).cli();
+        let now = core.agent_now(&holder.agent_id);
+        if now.open() {
+            holder.cli = now.cli();
+        } else {
+            row.holder = None;
+        }
     }
     if let Some(dropped) = row.dropped.as_mut() {
         if may_hold_secret(&dropped.why) {

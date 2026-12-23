@@ -4,7 +4,7 @@ use std::sync::atomic::Ordering;
 use serde_json::{json, Value};
 use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;
-use sikemux_view::task_list::{TaskOf, TeammateTask};
+use sikemux_view::task_list::TaskOf;
 use sikemux_view::teammates::Teammate;
 use tokio::sync::oneshot;
 
@@ -13,7 +13,9 @@ use crate::server::parts::Parts;
 use crate::server::Core;
 
 use super::super::shares;
-use super::directory::{named_tasks, teammates_of, TeammateBoardTarget, TeammateStatus};
+use super::directory::{
+    named_tasks, teammates_of, TeammateBoardTarget, TeammateStatus, TeammateTaskTarget,
+};
 use super::{Asking, ANSWERING};
 
 fn attach_teammate_ask(
@@ -83,26 +85,42 @@ fn attach_teammate_ask(
 pub(crate) async fn ask(
     core: &Core,
     folder: &str,
-    task: &TeammateTask,
+    target: &TeammateTaskTarget,
     question: String,
     agent: String,
     cli: Option<String>,
 ) -> Result<Value, String> {
+    let task = &target.task;
     let TaskOf::Task { id } = task.row.of else {
         return Err("Only a teammate's task can be asked about".into());
     };
-    let keys = shares::share_keys(core, Path::new(folder));
-    let asks = (!keys.is_empty())
-        .then(|| {
-            (core.peer().reading.locked().iter())
+    let asks = {
+        let reading = core.peer().reading.locked();
+        if !target.project_key.is_empty() {
+            reading
+                .iter()
                 .find(|(open, session)| {
-                    keys.contains(&open.project)
+                    open.project == target.project_key
                         && session.member == task.person.member
                         && session.connected.load(Ordering::Acquire)
                 })
                 .map(|(_, session)| session.asks.clone())
-        })
-        .flatten();
+        } else {
+            let keys = shares::share_keys(core, Path::new(folder));
+            (!keys.is_empty())
+                .then(|| {
+                    reading
+                        .iter()
+                        .find(|(open, session)| {
+                            keys.contains(&open.project)
+                                && session.member == task.person.member
+                                && session.connected.load(Ordering::Acquire)
+                        })
+                        .map(|(_, session)| session.asks.clone())
+                })
+                .flatten()
+        }
+    };
     let name = &task.person.name;
     let holder_name = task.row.holder.as_ref().map(|h| h.name.as_str());
     let holder_cli = task.row.holder.as_ref().and_then(|h| h.cli.as_deref());
@@ -159,33 +177,27 @@ pub(crate) async fn ask(
 
 pub(crate) async fn ask_board(
     core: &Core,
-    folder: &str,
+    _folder: &str,
     target: &TeammateBoardTarget,
     question: String,
     agent: String,
     cli: Option<String>,
 ) -> Result<Value, String> {
-    let keys = shares::share_keys(core, Path::new(folder));
-    let asks = {
-        let reading = core.peer().reading.locked();
-        reading
-            .iter()
-            .find(|(open, session)| {
-                open.project == target.project_key
-                    && session.member == target.person.member
-                    && session.connected.load(Ordering::Acquire)
-            })
-            .or_else(|| {
-                reading.iter().find(|(open, session)| {
-                    keys.contains(&open.project)
+    let asks = (!target.project_key.is_empty())
+        .then(|| {
+            let reading = core.peer().reading.locked();
+            reading
+                .iter()
+                .find(|(open, session)| {
+                    open.project == target.project_key
                         && session.member == target.person.member
                         && session.connected.load(Ordering::Acquire)
                 })
-            })
-            .map(|(_, session)| session.asks.clone())
-    };
+                .map(|(_, session)| session.asks.clone())
+        })
+        .flatten();
     let name = &target.person.name;
-    let fallback_repo = target.shared_repos.first().map(String::as_str);
+    let fallback_repo = target.repo.as_deref();
     let fallback_paths: Vec<String> = target
         .focus
         .as_deref()
@@ -223,6 +235,11 @@ pub(crate) async fn ask_board(
             "active": target.active,
             "note": note,
         });
+        if let Some(repo) = &target.repo {
+            if let Some(fields) = out.as_object_mut() {
+                fields.insert("repo".into(), repo.clone().into());
+            }
+        }
         if !target.shared_repos.is_empty() {
             if let Some(fields) = out.as_object_mut() {
                 fields.insert("sharedRepos".into(), json!(target.shared_repos));

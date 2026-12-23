@@ -86,7 +86,11 @@ fn section(core: &Core, card: &Card, proof: Option<&ProofBadge>) -> TaskSection 
         }
     } else if card.is_standing() {
         TaskSection::Standing
-    } else if card.status == CardStatus::Progress || holder(core, card).is_some() {
+    } else if live_holder(core, card).is_some()
+        || (card.status == CardStatus::Progress
+            && card.asked.is_none()
+            && card.owner_id().is_none())
+    {
         TaskSection::Moving
     } else {
         TaskSection::Queued
@@ -193,10 +197,15 @@ fn fact(
 }
 
 fn holder_of(core: &Core, card: &Card) -> Option<TaskHolder> {
-    let agent_id = (card.asked.as_ref())
-        .and_then(|asked| asked.owners.last())
-        .map(|owner| owner.agent.as_str())
-        .or_else(|| card.owner_id())?;
+    let is_active = card.status != CardStatus::Done && card.dropped.is_none();
+    let agent_id = if is_active {
+        live_holder(core, card)?
+    } else {
+        (card.asked.as_ref())
+            .and_then(|asked| asked.owners.last())
+            .map(|owner| owner.agent.as_str())
+            .or_else(|| card.owner_id())?
+    };
     let name = match card.owner_id() == Some(agent_id) {
         true => card.owner_name(core),
         false => core.names().name(agent_id),
