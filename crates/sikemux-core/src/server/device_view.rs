@@ -452,10 +452,10 @@ impl DeviceViewCore for Core {
             alerts: host_stats::alerts(self),
             updates: updates::host_view(self),
             chief_targets,
-            host_kind: super::host::kind(),
+            host_kind: self.host_mode().host_kind(),
             attention,
             swarm_safety: Some(super::swarm_safety::summary(self)),
-            shed: None,
+            shed: self.host_mode().shed_meta(),
         };
         (view, moving)
     }
@@ -745,6 +745,10 @@ fn stand_projects(
         });
         project.calls = open.clone().count() as u32;
         project.shared = super::shares::shared_org(core, &path);
+        project.execution_lease = project
+            .identity
+            .as_deref()
+            .and_then(|identity| core.leases().summary_for(identity, now));
         let asks_you = project.calls > 0;
         let phases = phases
             .get(&project.id)

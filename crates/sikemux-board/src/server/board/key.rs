@@ -51,6 +51,7 @@ pub fn rekey(core: &Core) {
     };
     for (old, new_key) in moved {
         boards.runs.rekey(&old, &new_key);
+        boards.working_state.rekey(&old, &new_key);
         let file = folder.join(kept::file_for(&old));
         if let Err(error) = std::fs::remove_file(&file) {
             eprintln!("sikemux core: {} was not removed: {error}", file.display());
@@ -120,6 +121,7 @@ pub fn rename_project(core: &Core, old_folder: &str, new_folder: &str) {
     if let (Some(folder), Some(old)) = (&boards.folder, removed_file) {
         if let Some(new_key) = save_keys.first() {
             boards.runs.rekey(&old, new_key);
+            boards.working_state.rekey(&old, new_key);
         }
         let file = folder.join(kept::file_for(&old));
         let _ = std::fs::remove_file(&file);

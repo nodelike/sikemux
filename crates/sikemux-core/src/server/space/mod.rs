@@ -249,7 +249,10 @@ fn parse_scope(core: &Core, request: &HarnessRequest, is_write: bool) -> Result<
         .trim()
         .to_ascii_lowercase();
     match raw.as_str() {
-        "personal" => Ok(Scope::Personal),
+        "personal" => {
+            core.host_mode().forbid_personal_scope("space")?;
+            Ok(Scope::Personal)
+        }
         "space" => {
             let project = crate::server::caller::project_of(core, request);
             let caller_space = core.workspaces().space_of_path(Path::new(&project));

@@ -82,6 +82,7 @@ mod tidy;
 pub mod verifier;
 mod views;
 pub mod work;
+pub mod working_state;
 
 pub use ask_links::{
     card_exists, link_ask, on_ask_answered, on_ask_snooze_changed, on_ask_withdrawn,
@@ -603,6 +604,8 @@ pub struct Boards {
     spend_told: Mutex<HashMap<String, u32>>,
     /// Sidecar append-only run ledger for Standing Works.
     pub runs: runs::RunStore,
+    /// Bounded persistent working-state checkpoints per Work.
+    pub working_state: working_state::WorkingStateStore,
 }
 
 /// Writes boards out in the order they are handed over, at once, on a thread
@@ -721,6 +724,7 @@ impl Boards {
             chat_goals: chat_goal::ChatGoals::new(data_dir),
             spend_told: Mutex::default(),
             runs: runs::RunStore::new(data_dir),
+            working_state: working_state::WorkingStateStore::new(data_dir),
         };
         {
             let mut state = boards.state.locked();
@@ -749,6 +753,64 @@ impl Boards {
                 .hand(folder.join(kept::file_for(key)), board.saved());
         }
     }
+}
+
+/// Reconciles orphaned `Running` runs left behind by a prior crashed or killed host process
+/// across all loaded boards and refreshes each affected Standing Work's summary and rest state.
+pub fn reconcile_orphans(core: &Core) -> usize {
+    let now = epoch_ms();
+    let boards = core.boards();
+    let mut state = boards.state.locked();
+    let keys: Vec<(String, String, Vec<u64>)> = state
+        .boards
+        .iter()
+        .map(|(key, board)| {
+            let work_ids = board.cards.iter().map(|card| card.id).collect();
+            (key.clone(), board.folder.clone(), work_ids)
+        })
+        .collect();
+    let mut total = 0usize;
+    let mut dirty_projects = Vec::new();
+    for (key, project, work_ids) in keys {
+        let reconciled = boards
+            .runs
+            .reconcile_orphaned_runs_for_key(&key, &work_ids, now);
+        if reconciled.is_empty() {
+            continue;
+        }
+        total += reconciled.len();
+        if let Some(board) = state.boards.get_mut(&key) {
+            let mut touched_ids = Vec::new();
+            for (work_id, _) in &reconciled {
+                if !touched_ids.contains(work_id) {
+                    touched_ids.push(*work_id);
+                }
+            }
+            for work_id in touched_ids {
+                if let Ok(card) = board.card_mut(work_id) {
+                    card.standing = Some(boards.runs.summary(
+                        &key,
+                        work_id,
+                        now,
+                        card.standing.as_ref(),
+                    ));
+                    if card.is_standing()
+                        && card.status == CardStatus::Progress
+                        && card.active_asks.is_empty()
+                        && !boards.runs.has_active_run(&key, work_id)
+                    {
+                        card.status = CardStatus::Watching;
+                    }
+                    card.updated_at = now;
+                }
+            }
+            dirty_projects.push(project);
+        }
+    }
+    for project in dirty_projects {
+        boards.save(&mut state, &project);
+    }
+    total
 }
 
 /// Moves the cards' tickets and audits on, and sends the window the boards that changed. Runs

@@ -87,6 +87,7 @@ mod team_presence;
 mod teammate_asks;
 pub(crate) mod yolo_policy;
 pub use sikemux_remote::server::host;
+pub mod host_mode;
 pub mod host_stats;
 pub mod hosts;
 pub mod inbox;
@@ -137,6 +138,7 @@ pub use sikemux_workspace::server::project_files;
 pub use sikemux_workspace::server::project_roots;
 pub(crate) mod project_cards;
 pub mod questions;
+pub(crate) mod shed_health;
 pub use sikemux_remote::server::remote;
 pub(crate) use sikemux_remote::server::remote_above;
 pub use sikemux_remote::server::remote_image;
@@ -300,6 +302,12 @@ pub struct ServerConfig {
     /// The process this core stops everything with once it is gone, so a run that starts a
     /// throwaway core and dies leaves nothing behind.
     pub ends_with: Option<u32>,
+    /// Execution mode: Personal host (default) or self-hosted Org Shed.
+    pub host_mode: host_mode::HostMode,
+    /// Optional org ID override when running in `HostMode::OrgShed`.
+    pub shed_org_id: Option<String>,
+    /// Optional HTTP health/readiness bind address (`/healthz`, `/readyz`) for Org Shed mode.
+    pub shed_health_bind: Option<String>,
 }
 
 impl ServerConfig {
@@ -320,6 +328,9 @@ impl ServerConfig {
             update_patience: upgrade::UPDATE_PATIENCE,
             notch: false,
             ends_with: None,
+            host_mode: host_mode::HostMode::Personal,
+            shed_org_id: None,
+            shed_health_bind: None,
         }
     }
 
@@ -349,6 +360,9 @@ impl ServerConfig {
             update_patience: upgrade::UPDATE_PATIENCE,
             notch: true,
             ends_with: None,
+            host_mode: host_mode::HostMode::Personal,
+            shed_org_id: None,
+            shed_health_bind: None,
         }
     }
 }
@@ -496,6 +510,13 @@ impl ServerCore for Core {
         });
         let attention =
             sikemux_repo::server::attention::AttentionKernel::new(data_dir, activity_log.clone());
+        let host_mode = host_mode::HostModeState::new(
+            config.host_mode,
+            config.shed_org_id.clone(),
+            config.shed_health_bind.clone(),
+            data_dir,
+        );
+        let leases = hosts::lease::LeaseStore::new(data_dir);
         let core = Core::build(started, listening, |me| {
             vec![
                 Box::new(serving::ServeFields {
@@ -617,11 +638,14 @@ impl ServerCore for Core {
                     auto_classifier: auto_classifier::AutoClassifier::default(),
                     egress_proxy: egress_proxy::EgressProxy::default(),
                     voice: voice::Voice::new(data_dir),
+                    host_mode,
+                    leases,
                 }) as sikemux_kernel::Parts,
             ]
         });
         from_app::carry(&core, data_dir);
         board::rekey(&core);
+        board::reconcile_orphans(&core);
         let weak_core = Arc::downgrade(&core);
         core.activity_log()
             .set_spend_listener(Arc::new(move |agent_id, project, usd| {
@@ -1027,6 +1051,11 @@ pub(crate) async fn run_core(
         tokio::spawn(network_watch::run(core.clone())),
         tokio::spawn(agent_accounts::follow_custom_agents(core.clone())),
     ]);
+    if core.host_mode().is_org_shed() {
+        if let Some(bind_addr) = core.host_mode().health_bind() {
+            background.push(tokio::spawn(shed_health::serve(core.clone(), bind_addr)));
+        }
+    }
     #[cfg(unix)]
     if let Some(starter) = config.ends_with {
         background.push(tokio::spawn(end_with(core.clone(), starter)));
@@ -1084,6 +1113,13 @@ pub(crate) async fn run_core(
                 }
             }
         }
+    }
+    if core.host_mode().is_org_shed() {
+        let drained = shed_health::begin_shed_drain(&core);
+        eprintln!(
+            "sikemux shed: drained before stop (interrupted_runs={}, released_leases={})",
+            drained.interrupted_runs, drained.released_leases
+        );
     }
     say_stopping(&core).await;
     for task in background {

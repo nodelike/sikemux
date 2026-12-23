@@ -137,6 +137,9 @@ impl AgentVault {
 
 impl Part for AgentVault {
     fn start(&self, core: &Arc<Core>) -> Vec<tokio::task::JoinHandle<()>> {
+        if core.host_mode().is_org_shed() {
+            return Vec::new();
+        }
         vec![tokio::spawn(personal::run(core.clone()))]
     }
 }
@@ -156,6 +159,14 @@ pub(crate) async fn get(core: &Arc<Core>, params: VaultGetParams) -> CoreResult<
         .locked()
         .get(&params.id, params.reveal)
         .map_err(CoreError::from)?;
+    if matches!(
+        detail.summary.scope,
+        sikemux_calls::vault::VaultScope::Personal
+    ) {
+        core.host_mode()
+            .forbid_personal_scope("vault")
+            .map_err(CoreError::from)?;
+    }
     if params.reveal {
         if params.resolve_external {
             for field in &mut detail.fields {
@@ -188,6 +199,11 @@ pub(crate) async fn get(core: &Arc<Core>, params: VaultGetParams) -> CoreResult<
 }
 
 pub(crate) fn upsert(core: &Core, params: VaultUpsertParams) -> CoreResult<VaultEntrySummary> {
+    if matches!(params.scope, sikemux_calls::vault::VaultScope::Personal) {
+        core.host_mode()
+            .forbid_personal_scope("vault")
+            .map_err(CoreError::from)?;
+    }
     let summary = core
         .agent_vault()
         .store
@@ -200,6 +216,18 @@ pub(crate) fn upsert(core: &Core, params: VaultUpsertParams) -> CoreResult<Vault
 }
 
 pub(crate) fn delete(core: &Core, params: VaultDeleteParams) -> CoreResult<()> {
+    if core.host_mode().is_org_shed() {
+        if let Ok(detail) = core.agent_vault().store.locked().get(&params.id, false) {
+            if matches!(
+                detail.summary.scope,
+                sikemux_calls::vault::VaultScope::Personal
+            ) {
+                core.host_mode()
+                    .forbid_personal_scope("vault")
+                    .map_err(CoreError::from)?;
+            }
+        }
+    }
     core.agent_vault()
         .store
         .locked()
@@ -262,7 +290,20 @@ pub(crate) async fn stage_document(
     core: &Arc<Core>,
     params: VaultStageDocumentParams,
 ) -> CoreResult<VaultStagedDocument> {
-    personal::fetch_doc(core, &params.id).await?;
+    if core.host_mode().is_org_shed() {
+        if let Ok(detail) = core.agent_vault().store.locked().get(&params.id, false) {
+            if matches!(
+                detail.summary.scope,
+                sikemux_calls::vault::VaultScope::Personal
+            ) {
+                core.host_mode()
+                    .forbid_personal_scope("vault")
+                    .map_err(CoreError::from)?;
+            }
+        }
+    } else {
+        personal::fetch_doc(core, &params.id).await?;
+    }
     let (path, filename) = core
         .agent_vault()
         .store

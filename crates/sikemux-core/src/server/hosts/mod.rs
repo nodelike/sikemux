@@ -18,6 +18,7 @@ pub(crate) mod code;
 pub(crate) mod copies;
 pub mod install;
 mod join;
+pub mod lease;
 mod link;
 mod listed;
 pub(crate) mod machine;

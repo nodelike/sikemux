@@ -641,9 +641,12 @@ pub(super) async fn run(
                         _ => None,
                     };
                     let host = blocking(move || {
+                        let base = host::info();
                         Ok(serde_json::to_value(sikemux_view::device::HostInfo {
+                            kind: core.host_mode().host_kind(),
                             access,
-                            ..host::info()
+                            shed: core.host_mode().shed_meta(),
+                            ..base
                         })?)
                     })
                     .await;

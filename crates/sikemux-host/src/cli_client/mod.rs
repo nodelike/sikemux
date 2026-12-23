@@ -22,6 +22,7 @@ mod doctor;
 mod endpoint;
 mod open;
 mod safety;
+mod shed;
 mod triage;
 mod work;
 mod worktree;
@@ -76,6 +77,7 @@ fn run_inner() -> Result<i32, String> {
         "doctor" => return doctor(),
         "bug" => return bug::bug(rest),
         "safety" => return safety::safety(rest),
+        "shed" => return shed::shed(rest),
         "triage" => return triage::triage(rest),
         "work" => return work::work(rest),
         "prune-target" => return prune_target(rest),
@@ -130,6 +132,8 @@ Troubleshooting
   triage       Hand Sikemux's logs to your own agent to find what is wrong
   tool         Call one of Sikemux's agent tools
   core         Run the core in the foreground, as the service does
+  shed         Enroll and run a self-hosted Org Shed host
+               [enroll|run|drain|status|doctor]
 
   help [command], -h, --help    Show help
   version, -V, --version        Show the version
@@ -163,6 +167,7 @@ fn command_help(command: &str) -> Option<&'static str> {
         "triage" => "Usage: sikemux triage [--agent claude|codex] [--print]\n\nGathers the end of Sikemux's logs and its latest crash and hang reports, with\ntokens, keys, email addresses and your home folder taken out, into a private\ntemporary folder. Then it starts Claude Code, or Codex, in this terminal with a\nplaybook for finding what went wrong. It asks you what happened, reads the logs\nand Sikemux's source for your version, and asks before it fixes or posts anything.\n\n  --agent NAME  Start claude or codex, rather than the first one on PATH\n  --print       Only gather, then print the folder and the prompt to give an agent\n",
         "tool" => "Usage: sikemux tool METHOD [JSON_PARAMS]\n\nCalls one of the tools Sikemux gives agents by its method, such as\nbrowser.navigate, as the agent in this terminal.\n",
         "core" => "Usage: sikemux core [--socket PATH] [--cli-endpoint PATH] [--data-dir PATH]\n\nRuns the core in the foreground. The service and the app start it this way; to\nmanage it, use `sikemux start`, `stop` and `status` instead.\n",
+        "shed" => "Usage: sikemux shed enroll --org-id ORG_ID [--org-name NAME] [--name NAME] [--api-url URL] [--health-bind ADDR] [--data-dir PATH] [--json]\n       sikemux shed run [--data-dir PATH] [--socket PATH] [--cli-endpoint PATH] [--org-id ORG_ID] [--health-bind ADDR]\n       sikemux shed drain [--data-dir PATH] [--socket PATH] [--json]\n       sikemux shed status [--data-dir PATH] [--socket PATH] [--json]\n       sikemux shed doctor [--data-dir PATH] [--json]\n\nEnrolls, runs, inspects, drains, and verifies a self-hosted Org Shed core in\nyour own VPC or on-prem infrastructure. An Org Shed runs with personal scopes\nhard-disabled and serves /healthz and /readyz probes.\n",
         _ => return None,
     })
 }

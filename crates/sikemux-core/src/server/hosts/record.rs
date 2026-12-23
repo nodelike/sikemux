@@ -4,6 +4,7 @@
 //! and those hosts send their writes to the home rather than keep them, so every host sees one
 //! record. A host out of reach of the home refuses a write, naming the home.
 
+use crate::server::board_state::BoardParts;
 use crate::server::parts::Parts;
 use crate::server::remote_state::RemoteParts;
 use crate::server::workspace_state::WorkspaceParts;
@@ -12,7 +13,9 @@ use std::sync::Arc;
 use crate::cli::protocol::HarnessRequest;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sikemux_process::clock::epoch_ms;
 use sikemux_view::memory::Store;
+use sikemux_view::work::{WorkRun, WorkWorkingState};
 use sikemux_view::workspace::{ChiefHome, ProjectInfo};
 
 use super::super::access::Peer;
@@ -45,14 +48,23 @@ pub(crate) const TOOL_WRITES: [&str; 6] = [
 ];
 
 #[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct RecordCopy {
     identity: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lease_epoch: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     board: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     memory: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     triggers: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    runs: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    working_state: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    trigger_dedupe: Option<Value>,
 }
 
 /// Which parts of a record a copy carries.
@@ -467,18 +479,97 @@ pub(crate) fn triggers_changed(core: &Arc<Core>, keys: Vec<String>) {
 #[serde(rename_all = "camelCase")]
 pub(super) struct HandoffRecords {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub board: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub triggers: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runs: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_state: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_dedupe: Option<Value>,
+}
+
+fn export_runs(core: &Core, identity: &str) -> Option<Value> {
+    let runs = core.boards().runs.export_deltas(identity);
+    (!runs.is_empty())
+        .then(|| serde_json::to_value(runs).ok())
+        .flatten()
+}
+
+fn export_working_state(core: &Core, identity: &str) -> Option<Value> {
+    let states = core.boards().working_state.export_project(identity);
+    (!states.is_empty())
+        .then(|| serde_json::to_value(states).ok())
+        .flatten()
+}
+
+fn export_trigger_dedupe(core: &Core, identity: &str) -> Option<Value> {
+    let entries = core.triggers().dedupe().export_recent(
+        identity,
+        epoch_ms(),
+        super::super::triggers::dedupe::DEDUPE_EXPORT_LIMIT,
+    );
+    (!entries.is_empty())
+        .then(|| serde_json::to_value(entries).ok())
+        .flatten()
+}
+
+fn merge_extended_records(
+    core: &Core,
+    identity: &str,
+    runs: Option<Value>,
+    working_state: Option<Value>,
+    trigger_dedupe: Option<Value>,
+) -> Vec<String> {
+    let mut failed = Vec::new();
+    if let Some(value) = runs {
+        match serde_json::from_value::<Vec<WorkRun>>(value) {
+            Ok(list) => {
+                let _ = core.boards().runs.merge_deltas(identity, list);
+            }
+            Err(error) => failed.push(format!("unreadable runs copy: {error}")),
+        }
+    }
+    if let Some(value) = working_state {
+        match serde_json::from_value::<Vec<WorkWorkingState>>(value) {
+            Ok(list) => {
+                if let Err(error) =
+                    core.boards()
+                        .working_state
+                        .merge_project(identity, list, epoch_ms())
+                {
+                    failed.push(format!("merge working_state failed: {error}"));
+                }
+            }
+            Err(error) => failed.push(format!("unreadable working_state copy: {error}")),
+        }
+    }
+    if let Some(value) = trigger_dedupe {
+        match serde_json::from_value::<Vec<super::super::triggers::dedupe::DedupeEntry>>(value) {
+            Ok(entries) => {
+                core.triggers().dedupe().merge_recent(identity, &entries);
+            }
+            Err(error) => failed.push(format!("unreadable trigger_dedupe copy: {error}")),
+        }
+    }
+    failed
 }
 
 pub(super) fn snapshot_all(core: &Core, identity: &str) -> HandoffRecords {
+    let epoch = core.leases().current_epoch(identity);
     HandoffRecords {
+        lease_epoch: (epoch > 0).then_some(epoch),
         board: board_record::record(core, identity),
         memory: memory::record(core, identity),
         triggers: super::super::triggers::record(core, identity),
+        runs: export_runs(core, identity),
+        working_state: export_working_state(core, identity),
+        trigger_dedupe: export_trigger_dedupe(core, identity),
     }
 }
 
@@ -497,6 +588,15 @@ pub(super) fn apply_handoff(core: &Core, identity: &str, records: HandoffRecords
         if let Err(error) = super::super::triggers::mirror(core, identity, triggers) {
             eprintln!("sikemux core: handoff triggers mirror failed: {error}");
         }
+    }
+    for error in merge_extended_records(
+        core,
+        identity,
+        records.runs,
+        records.working_state,
+        records.trigger_dedupe,
+    ) {
+        eprintln!("sikemux core: handoff extended state merge failed: {error}");
     }
 }
 
@@ -562,14 +662,35 @@ fn send(core: &Arc<Core>, identity: &str, only: Option<&str>, carries: Carries) 
     let triggers = triggers
         .then(|| super::super::triggers::record(core, identity))
         .flatten();
-    if board.is_none() && memory.is_none() && triggers.is_none() {
+    let include_extended = matches!(carries, Carries::Board | Carries::Triggers | Carries::All);
+    let runs = include_extended
+        .then(|| export_runs(core, identity))
+        .flatten();
+    let working_state = include_extended
+        .then(|| export_working_state(core, identity))
+        .flatten();
+    let trigger_dedupe = include_extended
+        .then(|| export_trigger_dedupe(core, identity))
+        .flatten();
+    if board.is_none()
+        && memory.is_none()
+        && triggers.is_none()
+        && runs.is_none()
+        && working_state.is_none()
+        && trigger_dedupe.is_none()
+    {
         return;
     }
+    let epoch = core.leases().current_epoch(identity);
     let params = params_of::<asks::RecordCopy>(&RecordCopy {
         identity: identity.to_owned(),
+        lease_epoch: (epoch > 0).then_some(epoch),
         board,
         memory,
         triggers,
+        runs,
+        working_state,
+        trigger_dedupe,
     });
     for host in holders {
         let (core, params) = (core.clone(), params.clone());
@@ -604,6 +725,19 @@ pub(super) fn heard(core: &Core, host: &str, copy: RecordCopy) -> Answer {
             name_of(core, host)
         ));
     }
+    if let Some(incoming_epoch) = copy.lease_epoch {
+        let host_name = name_of(core, host);
+        core.leases()
+            .accept_remote_epoch(
+                &copy.identity,
+                host,
+                &host_name,
+                false,
+                incoming_epoch,
+                epoch_ms(),
+            )
+            .map_err(|error| error.to_string())?;
+    }
     let was_copy =
         board_record::is_copy(core, &copy.identity) || memory::is_copy(core, &copy.identity);
     let mut replaced = Replaced::default();
@@ -627,6 +761,13 @@ pub(super) fn heard(core: &Core, host: &str, copy: RecordCopy) -> Answer {
             failed.push(error);
         }
     }
+    failed.extend(merge_extended_records(
+        core,
+        &copy.identity,
+        copy.runs,
+        copy.working_state,
+        copy.trigger_dedupe,
+    ));
     if !replaced.is_empty() {
         let identity = copy.identity.clone();
         let kept = TakeIn {

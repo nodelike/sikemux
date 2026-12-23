@@ -409,6 +409,9 @@ pub struct Chat {
     /// A chief's chat, or one hired for a standing role, which hands over to fresh sessions and
     /// compacts more eagerly when idle.
     chief: AtomicBool,
+    /// A persistent seat (standing work or long-lived session) eligible for generalized session
+    /// rotation and warm compaction alongside chiefs.
+    persistent: AtomicBool,
     pub rotation: rotation::State,
     streamed_at: AtomicU64,
     seen_mem_rev: AtomicU64,
@@ -463,6 +466,7 @@ impl Chat {
             given_task: Mutex::new(None),
             meter: Default::default(),
             chief: AtomicBool::new(false),
+            persistent: AtomicBool::new(false),
             rotation: Default::default(),
             streamed_at: AtomicU64::new(0),
             seen_mem_rev: AtomicU64::new(0),
@@ -547,6 +551,17 @@ impl Chat {
     /// The chat was hired for a standing role, so its session is kept small from now on.
     pub fn hired(&self) {
         self.chief.store(true, Ordering::Release);
+    }
+
+    /// Marks this chat as a persistent work seat so rotation and warm compaction apply across
+    /// wakes without requiring chief privileges.
+    pub fn mark_persistent(&self) {
+        self.persistent.store(true, Ordering::Release);
+    }
+
+    /// True for chiefs, standing roles, and persistent work seats eligible for session rotation.
+    pub fn is_persistent(&self) -> bool {
+        self.chief() || self.persistent.load(Ordering::Acquire)
     }
 
     /// What Sikemux keeps for the project, as the chat began.

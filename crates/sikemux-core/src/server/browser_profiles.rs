@@ -21,6 +21,7 @@ use sikemux_view::workspace::{ProjectInfo, SpaceInfo};
 use sikemux_workspace::server::followed_spaces::{resolve_path_uncached, Reaches};
 
 use crate::server::changed::{ChangedCore, What};
+use crate::server::parts::Parts;
 use crate::server::workspace_state::WorkspaceParts;
 use crate::server::{preferences, workspace, Core, CoreError, CoreResult};
 
@@ -211,6 +212,9 @@ pub fn upsert(
     core: &Core,
     params: BrowserProfileUpsertParams,
 ) -> CoreResult<BrowserProfileUpsertAnswer> {
+    core.host_mode()
+        .forbid_personal_scope("browser profiles")
+        .map_err(CoreError::from)?;
     let name: String = params
         .name
         .trim()
@@ -299,6 +303,9 @@ pub fn delete(
     core: &Core,
     params: BrowserProfileDeleteParams,
 ) -> CoreResult<BrowserProfileDeleteAnswer> {
+    core.host_mode()
+        .forbid_personal_scope("browser profiles")
+        .map_err(CoreError::from)?;
     let prefs = core.preferences().get();
     let mut profiles = ensure_profiles(&prefs.browser_profiles);
     let Some(index) = profiles.iter().position(|profile| profile.id == params.id) else {
@@ -359,6 +366,9 @@ pub fn set_global(
     core: &Core,
     params: BrowserProfileSetGlobalParams,
 ) -> CoreResult<BrowserProfilesView> {
+    core.host_mode()
+        .forbid_personal_scope("browser profiles")
+        .map_err(CoreError::from)?;
     let prefs = core.preferences().get();
     let profiles = ensure_profiles(&prefs.browser_profiles);
     if !profiles.iter().any(|profile| profile.id == params.id) {

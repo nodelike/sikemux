@@ -38,6 +38,14 @@ const CACHE_MS: u64 = 60 * 60_000;
 const ANTIGRAVITY_IDLE_COMPACT_MS: u64 = 4 * 60_000;
 const ANTIGRAVITY_SLEEP_COMPACT_MS: u64 = 3 * 60_000;
 const ANTIGRAVITY_CACHE_MS: u64 = 5 * 60_000;
+/// Short-TTL prompt-cached providers (Codex, OpenCode, OMP, Pi): ~5 minute cache window.
+const SHORT_CACHE_MS: u64 = 5 * 60_000;
+const SHORT_IDLE_COMPACT_MS: u64 = 4 * 60_000;
+const SHORT_SLEEP_COMPACT_MS: u64 = 3 * 60_000;
+/// Local KV-cache runtimes (oMLX / local): longer warm window before eviction.
+const LOCAL_CACHE_MS: u64 = 15 * 60_000;
+const LOCAL_IDLE_COMPACT_MS: u64 = 12 * 60_000;
+const LOCAL_SLEEP_COMPACT_MS: u64 = 10 * 60_000;
 
 /// Providers whose calls the core does not see drop an idle cache as early as this.
 const UNSEEN_CACHE_MS: u64 = 5 * 60_000;
@@ -57,26 +65,32 @@ fn cache_ms() -> u64 {
     debug_cache_ms().unwrap_or(CACHE_MS)
 }
 
-fn cache_ms_for(provider: &str) -> Option<u64> {
-    match provider {
+pub(crate) fn cache_ms_for(provider: &str) -> Option<u64> {
+    match provider.to_ascii_lowercase().as_str() {
         "claude" => Some(cache_ms()),
         "antigravity" => Some(debug_cache_ms().unwrap_or(ANTIGRAVITY_CACHE_MS)),
+        "codex" | "opencode" | "omp" | "pi" => Some(debug_cache_ms().unwrap_or(SHORT_CACHE_MS)),
+        "omlx" | "local" => Some(debug_cache_ms().unwrap_or(LOCAL_CACHE_MS)),
         _ => None,
     }
 }
 
-fn idle_compact_ms_for(provider: &str) -> Option<u64> {
-    match provider {
+pub(crate) fn idle_compact_ms_for(provider: &str) -> Option<u64> {
+    match provider.to_ascii_lowercase().as_str() {
         "claude" => Some(IDLE_COMPACT_MS),
         "antigravity" => Some(ANTIGRAVITY_IDLE_COMPACT_MS),
+        "codex" | "opencode" | "omp" | "pi" => Some(SHORT_IDLE_COMPACT_MS),
+        "omlx" | "local" => Some(LOCAL_IDLE_COMPACT_MS),
         _ => None,
     }
 }
 
-fn sleep_compact_ms_for(provider: &str) -> Option<u64> {
-    match provider {
+pub(crate) fn sleep_compact_ms_for(provider: &str) -> Option<u64> {
+    match provider.to_ascii_lowercase().as_str() {
         "claude" => Some(SLEEP_COMPACT_MS),
         "antigravity" => Some(ANTIGRAVITY_SLEEP_COMPACT_MS),
+        "codex" | "opencode" | "omp" | "pi" => Some(SHORT_SLEEP_COMPACT_MS),
+        "omlx" | "local" => Some(LOCAL_SLEEP_COMPACT_MS),
         _ => None,
     }
 }
@@ -573,7 +587,7 @@ fn big_from(chat: &Chat) -> u64 {
         chat.provider(),
         model.as_deref(),
         chat.meter.window(),
-        chat.chief(),
+        chat.is_persistent(),
     )
 }
 
@@ -746,7 +760,7 @@ pub fn compact_before_sleep(core: &Core, agent_id: &str, now: u64) -> bool {
     ) else {
         return false;
     };
-    let due = !chat.chief()
+    let due = !chat.is_persistent()
         && !chat.prompted()
         && chat.state_now() == AgentState::Idle
         && !chat.feed.has_queued()
@@ -764,7 +778,7 @@ pub fn compact_before_sleep(core: &Core, agent_id: &str, now: u64) -> bool {
 fn compact(core: &Core, chat: &Chat, now: u64) {
     chat.meter.compacted.store(true, Ordering::Release);
     chat.meter.compacting_since.store(now, Ordering::Release);
-    let command = if chat.chief() && super::rotation::on(core) {
+    let command = if chat.is_persistent() && super::rotation::on(core) {
         ChatCommand::TakeHandoff
     } else {
         ChatCommand::Compact
@@ -774,12 +788,12 @@ fn compact(core: &Core, chat: &Chat, now: u64) {
     }
 }
 
-/// A chat stays awake while it compacts, and a chief's until its idle stretch has been
+/// A chat stays awake while it compacts, and a persistent seat until its idle stretch has been
 /// compacted, since a sleeping agent cannot compact.
 pub fn holds_awake(core: &Core, agent_id: &str, now: u64) -> bool {
     core.chats().get(agent_id).is_some_and(|chat| {
         chat.meter.compacting()
-            || (chat.chief()
+            || (chat.is_persistent()
                 && cache_ms_for(chat.provider()).is_some_and(|life| {
                     chat.meter
                         .worth_compacting(now, big_from(&chat), life)
@@ -920,5 +934,37 @@ Recent un-asked artifacts (last 72h):
         assert!(rendered.chars().count() <= HOOK_CHARS);
         assert!(rendered.contains("use agent_list, task_list, or page_list for the rest"));
         assert!(!rendered.contains("use memory_list for the rest"));
+    }
+
+    #[test]
+    fn provider_cache_and_compaction_windows_cover_all_supported_harnesses() {
+        assert_eq!(idle_compact_ms_for("Claude"), Some(IDLE_COMPACT_MS));
+        assert_eq!(sleep_compact_ms_for("claude"), Some(SLEEP_COMPACT_MS));
+        assert_eq!(
+            idle_compact_ms_for("antigravity"),
+            Some(ANTIGRAVITY_IDLE_COMPACT_MS)
+        );
+        assert_eq!(
+            sleep_compact_ms_for("Antigravity"),
+            Some(ANTIGRAVITY_SLEEP_COMPACT_MS)
+        );
+        for short in ["codex", "Codex", "opencode", "omp", "pi"] {
+            assert!(
+                cache_ms_for(short).is_some(),
+                "missing cache window for {short}"
+            );
+            assert_eq!(idle_compact_ms_for(short), Some(SHORT_IDLE_COMPACT_MS));
+            assert_eq!(sleep_compact_ms_for(short), Some(SHORT_SLEEP_COMPACT_MS));
+        }
+        for local in ["omlx", "OMLX", "local"] {
+            assert!(
+                cache_ms_for(local).is_some(),
+                "missing cache window for {local}"
+            );
+            assert_eq!(idle_compact_ms_for(local), Some(LOCAL_IDLE_COMPACT_MS));
+            assert_eq!(sleep_compact_ms_for(local), Some(LOCAL_SLEEP_COMPACT_MS));
+        }
+        assert_eq!(cache_ms_for("unknown-harness"), None);
+        assert_eq!(idle_compact_ms_for("unknown-harness"), None);
     }
 }

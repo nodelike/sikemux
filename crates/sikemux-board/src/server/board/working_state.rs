@@ -1,0 +1,555 @@
+//! Bounded persistent working-state sidecar for long-lived Works
+//! (`<data_dir>/working/<project_stem>/<work_id>.json`).
+//!
+//! Stores structured, domain-agnostic watermarks, active beliefs, open commitments,
+//! suppressed keys, and next focus across months of session rotations and host failovers.
+
+use std::collections::HashMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+
+use sikemux_process::sync::Locked;
+use sikemux_view::work::{
+    WorkWorkingState, WorkingStatePatch, MAX_WORKING_STATE_BELIEFS, MAX_WORKING_STATE_BELIEF_CHARS,
+    MAX_WORKING_STATE_BYTES, WORKING_STATE_SCHEMA_VERSION,
+};
+
+use super::kept;
+
+const WORKING_FOLDER: &str = "working";
+const MAX_FOCUS_CHARS: usize = 240;
+const MAX_COMMITMENT_CHARS: usize = 180;
+const MAX_SUPPRESSED_REASON_CHARS: usize = 120;
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Default)]
+pub struct WorkingStateStore {
+    root: Option<PathBuf>,
+    cache: Mutex<HashMap<(String, u64), WorkWorkingState>>,
+}
+
+impl WorkingStateStore {
+    pub fn new(data_dir: Option<&Path>) -> Self {
+        let root = data_dir.map(|dir| dir.join(WORKING_FOLDER));
+        if let Some(Err(error)) = root.as_deref().map(std::fs::create_dir_all) {
+            eprintln!("sikemux core: working state folder was not created: {error}");
+        }
+        Self {
+            root,
+            cache: Mutex::default(),
+        }
+    }
+
+    fn stem(key: &str) -> String {
+        let file = kept::file_for(key);
+        Path::new(&file)
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or(&file)
+            .to_owned()
+    }
+
+    fn dir_for(&self, key: &str) -> Option<PathBuf> {
+        Some(self.root.as_ref()?.join(Self::stem(key)))
+    }
+
+    fn file_for(&self, key: &str, work_id: u64) -> Option<PathBuf> {
+        Some(self.dir_for(key)?.join(format!("{work_id}.json")))
+    }
+
+    fn load_from_disk(&self, key: &str, work_id: u64) -> Option<WorkWorkingState> {
+        let path = self.file_for(key, work_id)?;
+        let bytes = std::fs::read(&path).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    fn write_atomic_fsync(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let file_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("state.json");
+        let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{pid}.{seq}"));
+        let write_result = (|| -> std::io::Result<()> {
+            let mut file = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&tmp_path)?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&tmp_path, path)?;
+            Ok(())
+        })();
+        if write_result.is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+        write_result
+    }
+
+    pub fn get(&self, key: &str, work_id: u64) -> Option<WorkWorkingState> {
+        let mut cache = self.cache.locked();
+        let cache_key = (key.to_owned(), work_id);
+        if let Some(existing) = cache.get(&cache_key) {
+            return Some(existing.clone());
+        }
+        let loaded = self.load_from_disk(key, work_id)?;
+        cache.insert(cache_key, loaded.clone());
+        Some(loaded)
+    }
+
+    pub fn save(
+        &self,
+        key: &str,
+        mut state: WorkWorkingState,
+        now: u64,
+    ) -> Result<WorkWorkingState, String> {
+        state.schema_version = WORKING_STATE_SCHEMA_VERSION;
+        enforce_bounds(&mut state, now);
+        let bytes = serde_json::to_vec(&state).map_err(|error| error.to_string())?;
+        if let Some(path) = self.file_for(key, state.work_id) {
+            Self::write_atomic_fsync(&path, &bytes).map_err(|error| error.to_string())?;
+        }
+        self.cache
+            .locked()
+            .insert((key.to_owned(), state.work_id), state.clone());
+        Ok(state)
+    }
+
+    pub fn apply_patch(
+        &self,
+        key: &str,
+        work_id: u64,
+        lease_epoch: u64,
+        patch: WorkingStatePatch,
+        now: u64,
+    ) -> Result<WorkWorkingState, String> {
+        let mut state = self
+            .get(key, work_id)
+            .unwrap_or_else(|| WorkWorkingState::empty(work_id, lease_epoch, now));
+        state.schema_version = WORKING_STATE_SCHEMA_VERSION;
+        state.work_id = work_id;
+        state.updated_at = now.max(state.updated_at);
+        state.lease_epoch = state.lease_epoch.max(lease_epoch);
+
+        for (k, v) in patch.set_watermarks {
+            if !k.trim().is_empty() {
+                state.watermarks.insert(k.trim().to_owned(), v);
+            }
+        }
+        if !patch.remove_belief_keys.is_empty() {
+            state
+                .active_beliefs
+                .retain(|item| !patch.remove_belief_keys.contains(&item.key));
+        }
+        for mut item in patch.upsert_beliefs {
+            if item.key.trim().is_empty() {
+                continue;
+            }
+            item.key = item.key.trim().to_owned();
+            if item.updated_at == 0 {
+                item.updated_at = now;
+            }
+            if let Some(existing) = state
+                .active_beliefs
+                .iter_mut()
+                .find(|existing| existing.key == item.key)
+            {
+                *existing = item;
+            } else {
+                state.active_beliefs.push(item);
+            }
+        }
+        if !patch.resolve_commitment_ids.is_empty() {
+            state
+                .open_commitments
+                .retain(|item| !patch.resolve_commitment_ids.contains(&item.id));
+        }
+        for mut item in patch.upsert_commitments {
+            if item.id.trim().is_empty() {
+                continue;
+            }
+            item.id = item.id.trim().to_owned();
+            if let Some(existing) = state
+                .open_commitments
+                .iter_mut()
+                .find(|existing| existing.id == item.id)
+            {
+                *existing = item;
+            } else {
+                state.open_commitments.push(item);
+            }
+        }
+        for key_name in patch.unsuppress_keys {
+            state.suppressed_keys.remove(&key_name);
+        }
+        for (key_name, mut entry) in patch.suppress_keys {
+            if key_name.trim().is_empty() {
+                continue;
+            }
+            if entry.updated_at == 0 {
+                entry.updated_at = now;
+            }
+            state
+                .suppressed_keys
+                .insert(key_name.trim().to_owned(), entry);
+        }
+        if let Some(next_focus) = patch.next_focus {
+            state.next_focus = next_focus.filter(|text| !text.trim().is_empty());
+        }
+
+        self.save(key, state, now)
+    }
+
+    /// Renders a compact structured prompt block injected when waking a standing or persistent Work.
+    pub fn render_prompt_context(&self, key: &str, work_id: u64, now: u64) -> Option<String> {
+        let mut state = self.get(key, work_id)?;
+        state
+            .suppressed_keys
+            .retain(|_, entry| entry.until_ms.is_none_or(|until| until > now));
+        let empty = state.watermarks.is_empty()
+            && state.active_beliefs.is_empty()
+            && state.open_commitments.is_empty()
+            && state.suppressed_keys.is_empty()
+            && state.next_focus.is_none();
+        if empty {
+            return None;
+        }
+        let mut lines = Vec::new();
+        lines.push(format!(
+            "[Persisted Working State for Work #{work_id} (epoch {}, updated {})]",
+            state.lease_epoch, state.updated_at
+        ));
+        if let Some(focus) = state.next_focus.as_deref() {
+            lines.push(format!("Next focus: {focus}"));
+        }
+        if !state.watermarks.is_empty() {
+            let pairs: Vec<String> = state
+                .watermarks
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect();
+            lines.push(format!("Watermarks: {}", pairs.join(", ")));
+        }
+        if !state.active_beliefs.is_empty() {
+            lines.push("Active beliefs:".to_owned());
+            for belief in &state.active_beliefs {
+                lines.push(format!("- [{}] {}", belief.key, belief.summary));
+            }
+        }
+        if !state.open_commitments.is_empty() {
+            lines.push("Open commitments:".to_owned());
+            for item in &state.open_commitments {
+                let owner = item
+                    .owner
+                    .as_deref()
+                    .map(|owner| format!(" (owner: {owner})"))
+                    .unwrap_or_default();
+                lines.push(format!("- [{}] {}{owner}", item.id, item.summary));
+            }
+        }
+        if !state.suppressed_keys.is_empty() {
+            lines.push("Suppressed keys:".to_owned());
+            for (k, entry) in &state.suppressed_keys {
+                lines.push(format!("- {k}: {}", entry.reason));
+            }
+        }
+        Some(lines.join("\n"))
+    }
+
+    /// Exports all working states persisted for a project key (disk + cache) for replication.
+    pub fn export_project(&self, key: &str) -> Vec<WorkWorkingState> {
+        let mut by_work: HashMap<u64, WorkWorkingState> = HashMap::new();
+        if let Some(dir) = self.dir_for(key) {
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                        continue;
+                    }
+                    if let Ok(bytes) = std::fs::read(&path) {
+                        if let Ok(state) = serde_json::from_slice::<WorkWorkingState>(&bytes) {
+                            by_work.insert(state.work_id, state);
+                        }
+                    }
+                }
+            }
+        }
+        let cache = self.cache.locked();
+        for ((cached_key, work_id), state) in cache.iter() {
+            if cached_key == key {
+                by_work.insert(*work_id, state.clone());
+            }
+        }
+        let mut out: Vec<WorkWorkingState> = by_work.into_values().collect();
+        out.sort_by_key(|state| state.work_id);
+        out
+    }
+
+    /// CRDT merge of replicated working states for a project key, keeping highest `(lease_epoch, updated_at)`.
+    pub fn merge_project(
+        &self,
+        key: &str,
+        incoming: Vec<WorkWorkingState>,
+        now: u64,
+    ) -> Result<usize, String> {
+        let mut merged = 0usize;
+        for state in incoming {
+            let existing = self.get(key, state.work_id);
+            let dominates = match existing {
+                None => true,
+                Some(ref current) => {
+                    (state.lease_epoch, state.updated_at)
+                        > (current.lease_epoch, current.updated_at)
+                }
+            };
+            if dominates {
+                self.save(key, state, now)?;
+                merged += 1;
+            }
+        }
+        Ok(merged)
+    }
+
+    pub fn rekey(&self, old_key: &str, new_key: &str) {
+        if old_key == new_key {
+            return;
+        }
+        {
+            let mut cache = self.cache.locked();
+            let moving: Vec<((String, u64), WorkWorkingState)> = cache
+                .iter()
+                .filter(|((key, _), _)| key == old_key)
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            for ((_, work_id), state) in moving {
+                cache.remove(&(old_key.to_owned(), work_id));
+                cache.insert((new_key.to_owned(), work_id), state);
+            }
+        }
+        if let (Some(old_dir), Some(new_dir)) = (self.dir_for(old_key), self.dir_for(new_key)) {
+            if old_dir.exists() && old_dir != new_dir {
+                if !new_dir.exists() {
+                    let _ = std::fs::rename(&old_dir, &new_dir);
+                } else if let Ok(entries) = std::fs::read_dir(&old_dir) {
+                    for entry in entries.flatten() {
+                        let dest = new_dir.join(entry.file_name());
+                        if !dest.exists() {
+                            let _ = std::fs::rename(entry.path(), dest);
+                        }
+                    }
+                    let _ = std::fs::remove_dir(&old_dir);
+                }
+            }
+        }
+    }
+}
+
+/// Normalizes and bounds a [`WorkWorkingState`] so serialized JSON never exceeds [`MAX_WORKING_STATE_BYTES`].
+pub fn enforce_bounds(state: &mut WorkWorkingState, now: u64) {
+    state
+        .suppressed_keys
+        .retain(|_, entry| entry.until_ms.is_none_or(|until| until > now));
+
+    for belief in &mut state.active_beliefs {
+        belief.summary = crate::text::clipped(
+            &crate::text::one_line(&belief.summary),
+            MAX_WORKING_STATE_BELIEF_CHARS,
+        );
+    }
+    state.active_beliefs.sort_by(|left, right| {
+        right
+            .updated_at
+            .cmp(&left.updated_at)
+            .then_with(|| left.key.cmp(&right.key))
+    });
+    if state.active_beliefs.len() > MAX_WORKING_STATE_BELIEFS {
+        state.active_beliefs.truncate(MAX_WORKING_STATE_BELIEFS);
+    }
+
+    for item in &mut state.open_commitments {
+        item.summary =
+            crate::text::clipped(&crate::text::one_line(&item.summary), MAX_COMMITMENT_CHARS);
+    }
+    for entry in state.suppressed_keys.values_mut() {
+        entry.reason = crate::text::clipped(
+            &crate::text::one_line(&entry.reason),
+            MAX_SUPPRESSED_REASON_CHARS,
+        );
+    }
+    if let Some(focus) = state.next_focus.as_mut() {
+        *focus = crate::text::clipped(&crate::text::one_line(focus), MAX_FOCUS_CHARS);
+    }
+
+    while serialized_len(state) > MAX_WORKING_STATE_BYTES {
+        if state.active_beliefs.len() > 1 {
+            state.active_beliefs.pop();
+            continue;
+        }
+        if !state.suppressed_keys.is_empty() {
+            if let Some(oldest_key) = state
+                .suppressed_keys
+                .iter()
+                .min_by_key(|(_, entry)| entry.updated_at)
+                .map(|(k, _)| k.clone())
+            {
+                state.suppressed_keys.remove(&oldest_key);
+                continue;
+            }
+        }
+        if !state.open_commitments.is_empty() {
+            state.open_commitments.pop();
+            continue;
+        }
+        if let Some(focus) = state.next_focus.as_mut() {
+            if !focus.is_empty() {
+                *focus = crate::text::clipped(focus, focus.chars().count() / 2);
+                if focus.is_empty() {
+                    state.next_focus = None;
+                }
+                continue;
+            }
+            state.next_focus = None;
+            continue;
+        }
+        if !state.active_beliefs.is_empty() {
+            state.active_beliefs.pop();
+            continue;
+        }
+        if !state.watermarks.is_empty() {
+            if let Some(first_key) = state.watermarks.keys().next().cloned() {
+                state.watermarks.remove(&first_key);
+                continue;
+            }
+        }
+        break;
+    }
+}
+
+fn serialized_len(state: &WorkWorkingState) -> usize {
+    serde_json::to_vec(state).map_or(usize::MAX, |bytes| bytes.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sikemux_view::work::{CommitmentItem, StateItem, SuppressedEntry, WorkingStatePatch};
+    use std::path::PathBuf;
+
+    struct TestDir(PathBuf);
+    impl TestDir {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "sikemux-{label}-{}-{}",
+                std::process::id(),
+                sikemux_process::clock::epoch_ms()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("create test dir");
+            Self(path)
+        }
+    }
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn working_state_persists_bounds_prunes_and_merges_by_epoch() {
+        let dir = TestDir::new("working-state");
+        let store = WorkingStateStore::new(Some(&dir.0));
+        let now = 50_000u64;
+
+        let mut patch = WorkingStatePatch {
+            next_focus: Some(Some("Review quarterly vendor invoices".to_owned())),
+            ..Default::default()
+        };
+        patch
+            .set_watermarks
+            .insert("inbox_cursor".to_owned(), "msg-420".to_owned());
+        for i in 0..16 {
+            patch.upsert_beliefs.push(StateItem {
+                key: format!("belief-{i}"),
+                summary: format!("Belief {i}: {}", "x".repeat(220)),
+                updated_at: now + i as u64,
+            });
+        }
+        patch.upsert_commitments.push(CommitmentItem {
+            id: "c-1".to_owned(),
+            summary: "Send renewal memo to legal".to_owned(),
+            owner: Some("ops-lead".to_owned()),
+            due_at: Some(now + 10_000),
+        });
+        patch.suppress_keys.insert(
+            "expired-key".to_owned(),
+            SuppressedEntry {
+                reason: "already handled".to_owned(),
+                until_ms: Some(now - 1),
+                updated_at: now - 10,
+            },
+        );
+        patch.suppress_keys.insert(
+            "active-key".to_owned(),
+            SuppressedEntry {
+                reason: "snoozed until Monday".to_owned(),
+                until_ms: Some(now + 60_000),
+                updated_at: now,
+            },
+        );
+
+        let saved = store.apply_patch("org/ops", 7, 2, patch, now).unwrap();
+        assert_eq!(saved.lease_epoch, 2);
+        assert!(saved.active_beliefs.len() <= MAX_WORKING_STATE_BELIEFS);
+        assert!(saved
+            .active_beliefs
+            .iter()
+            .all(|b| b.summary.chars().count() <= MAX_WORKING_STATE_BELIEF_CHARS));
+        assert!(!saved.suppressed_keys.contains_key("expired-key"));
+        assert!(saved.suppressed_keys.contains_key("active-key"));
+        assert!(serialized_len(&saved) <= MAX_WORKING_STATE_BYTES);
+
+        // Fresh store reloads persisted sidecar from disk.
+        let reloaded = WorkingStateStore::new(Some(&dir.0));
+        let prompt = reloaded
+            .render_prompt_context("org/ops", 7, now + 100)
+            .expect("rendered prompt context");
+        assert!(prompt.contains("Review quarterly vendor invoices"));
+        assert!(prompt.contains("inbox_cursor=msg-420"));
+        assert!(prompt.contains("Send renewal memo to legal"));
+
+        // CRDT merge ignores stale epoch and adopts higher epoch.
+        let mut stale = WorkWorkingState::empty(7, 1, now + 999_999);
+        stale.next_focus = Some("Stale focus".to_owned());
+        assert_eq!(
+            reloaded
+                .merge_project("org/ops", vec![stale], now + 200)
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            reloaded.get("org/ops", 7).unwrap().next_focus.as_deref(),
+            Some("Review quarterly vendor invoices")
+        );
+
+        let mut newer = WorkWorkingState::empty(7, 3, now + 50);
+        newer.next_focus = Some("New shed epoch focus".to_owned());
+        assert_eq!(
+            reloaded
+                .merge_project("org/ops", vec![newer], now + 200)
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            reloaded.get("org/ops", 7).unwrap().next_focus.as_deref(),
+            Some("New shed epoch focus")
+        );
+    }
+}

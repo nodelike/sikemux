@@ -5,10 +5,15 @@
 //! and external blocker sources stay free-form org-defined strings (Rule #134).
 
 use std::cmp::Reverse;
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
 pub const MS_PER_DAY: u64 = 24 * 60 * 60 * 1000;
+pub const WORKING_STATE_SCHEMA_VERSION: u32 = 1;
+pub const MAX_WORKING_STATE_BYTES: usize = 4096;
+pub const MAX_WORKING_STATE_BELIEFS: usize = 12;
+pub const MAX_WORKING_STATE_BELIEF_CHARS: usize = 160;
 
 /// Whether a Work is finite (aims for Done) or standing (continuous, never Done).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -116,6 +121,115 @@ pub struct WorkRun {
     pub promoted_work_id: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub artifact_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_heartbeat_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interrupted_reason: Option<String>,
+}
+
+/// One concise domain-agnostic belief kept in a Work's persistent working state.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StateItem {
+    pub key: String,
+    pub summary: String,
+    #[serde(default)]
+    pub updated_at: u64,
+}
+
+/// One open commitment tracked across runs or session rotations on a Work.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitmentItem {
+    pub id: String,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub due_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+}
+
+/// A temporarily or permanently suppressed key to prevent repeated noise across runs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SuppressedEntry {
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until_ms: Option<u64>,
+    #[serde(default)]
+    pub updated_at: u64,
+}
+
+/// Bounded structured checkpoint persisted per Work at `working/<project_stem>/<work_id>.json`.
+/// Survives months of session rotations, host failovers, and restarts without prompt bloat.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkWorkingState {
+    #[serde(default = "default_working_state_schema_version")]
+    pub schema_version: u32,
+    pub work_id: u64,
+    #[serde(default)]
+    pub updated_at: u64,
+    #[serde(default)]
+    pub lease_epoch: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub watermarks: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_beliefs: Vec<StateItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open_commitments: Vec<CommitmentItem>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub suppressed_keys: BTreeMap<String, SuppressedEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_focus: Option<String>,
+}
+
+impl WorkWorkingState {
+    pub fn empty(work_id: u64, lease_epoch: u64, now: u64) -> Self {
+        Self {
+            schema_version: WORKING_STATE_SCHEMA_VERSION,
+            work_id,
+            updated_at: now,
+            lease_epoch,
+            watermarks: BTreeMap::new(),
+            active_beliefs: Vec::new(),
+            open_commitments: Vec::new(),
+            suppressed_keys: BTreeMap::new(),
+            next_focus: None,
+        }
+    }
+}
+
+fn default_working_state_schema_version() -> u32 {
+    WORKING_STATE_SCHEMA_VERSION
+}
+
+/// Incremental update merged into a Work's persisted [`WorkWorkingState`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkingStatePatch {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub set_watermarks: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub upsert_beliefs: Vec<StateItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remove_belief_keys: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub upsert_commitments: Vec<CommitmentItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resolve_commitment_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub suppress_keys: BTreeMap<String, SuppressedEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unsuppress_keys: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_focus: Option<Option<String>>,
 }
 
 fn is_zero_u32(count: &u32) -> bool {

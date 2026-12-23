@@ -171,6 +171,30 @@ impl RunStore {
         agent_id: Option<String>,
         now: u64,
     ) -> WorkRun {
+        self.start_run_with_epoch(
+            key,
+            project_folder,
+            work_id,
+            trigger_id,
+            trigger_label,
+            agent_id,
+            None,
+            now,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_run_with_epoch(
+        &self,
+        key: &str,
+        project_folder: &str,
+        work_id: u64,
+        trigger_id: Option<u64>,
+        trigger_label: Option<String>,
+        agent_id: Option<String>,
+        lease_epoch: Option<u64>,
+        now: u64,
+    ) -> WorkRun {
         let seq = RUN_SEQ.fetch_add(1, Ordering::Relaxed);
         let run_id = format!("run-{now}-{seq}");
         let run = WorkRun {
@@ -186,6 +210,11 @@ impl RunStore {
             ask_ids: Vec::new(),
             promoted_work_id: None,
             artifact_ids: Vec::new(),
+            owner_pid: Some(std::process::id()),
+            lease_epoch,
+            last_heartbeat_at: Some(now),
+            updated_at: Some(now),
+            interrupted_reason: None,
         };
         let saved = self.upsert(key, work_id, run);
         if let Some(agent_id) = agent_id {
@@ -202,6 +231,28 @@ impl RunStore {
         saved
     }
 
+    pub fn heartbeat_run(
+        &self,
+        key: &str,
+        work_id: u64,
+        run_id: &str,
+        now: u64,
+    ) -> Option<WorkRun> {
+        let updated = {
+            let mut cache = self.cache.locked();
+            let runs = self.ensure_loaded(&mut cache, key, work_id);
+            let run = runs.iter_mut().find(|run| run.run_id == run_id)?;
+            if run.outcome != RunOutcome::Running {
+                return None;
+            }
+            run.last_heartbeat_at = Some(now);
+            run.updated_at = Some(now.max(run.updated_at.unwrap_or(run.started_at)));
+            run.clone()
+        };
+        self.append_to_disk(key, work_id, &updated);
+        Some(updated)
+    }
+
     pub fn bind_agent(
         &self,
         key: &str,
@@ -210,11 +261,15 @@ impl RunStore {
         run_id: &str,
         agent_id: &str,
     ) -> Option<WorkRun> {
+        let now = epoch_ms();
         let updated = {
             let mut cache = self.cache.locked();
             let runs = self.ensure_loaded(&mut cache, key, work_id);
             let run = runs.iter_mut().find(|run| run.run_id == run_id)?;
             run.agent_id = Some(agent_id.to_owned());
+            run.owner_pid = Some(std::process::id());
+            run.last_heartbeat_at = Some(now);
+            run.updated_at = Some(now.max(run.updated_at.unwrap_or(run.started_at)));
             run.clone()
         };
         self.append_to_disk(key, work_id, &updated);
@@ -250,6 +305,7 @@ impl RunStore {
             if outcome != RunOutcome::Running {
                 run.ended_at = Some(now.max(run.started_at));
             }
+            run.updated_at = Some(now.max(run.updated_at.unwrap_or(run.started_at)));
             if !summary.trim().is_empty() {
                 run.summary = Some(crate::text::clipped(
                     &crate::text::one_line(&summary),
@@ -297,6 +353,7 @@ impl RunStore {
                 .find(|run| run.outcome == RunOutcome::Running)?;
             run.outcome = RunOutcome::Escalated;
             run.ended_at = Some(now.max(run.started_at));
+            run.updated_at = Some(now.max(run.updated_at.unwrap_or(run.started_at)));
             if !run.ask_ids.iter().any(|existing| existing == ask_id) {
                 run.ask_ids.push(ask_id.to_owned());
             }
@@ -338,6 +395,7 @@ impl RunStore {
             if run.ended_at.is_none() {
                 run.ended_at = Some(now.max(run.started_at));
             }
+            run.updated_at = Some(now.max(run.updated_at.unwrap_or(run.started_at)));
             run.promoted_work_id = Some(promoted_work_id);
             run.clone()
         };
@@ -359,6 +417,216 @@ impl RunStore {
 
     pub fn active_run_for_agent(&self, agent_id: &str) -> Option<ActiveRun> {
         self.active_agents.locked().get(agent_id).cloned()
+    }
+
+    pub fn active_run_count_for_key(&self, key: &str) -> usize {
+        self.active_agents
+            .locked()
+            .values()
+            .filter(|entry| entry.key == key)
+            .count()
+    }
+
+    /// Reconciles any runs left in `Running` state for `key` after a crash or restart where
+    /// no live agent in this process holds them, transitioning them to `Failed` with an explicit
+    /// `interrupted_reason`. Returns the reconciled `(work_id, run_id)` pairs.
+    pub fn reconcile_orphaned_runs_for_key(
+        &self,
+        key: &str,
+        work_ids: &[u64],
+        now: u64,
+    ) -> Vec<(u64, String)> {
+        let mut discovered: Vec<u64> = work_ids.to_vec();
+        if let Some(dir) = self.dir_for(key) {
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
+                        continue;
+                    }
+                    if let Some(work_id) = path
+                        .file_stem()
+                        .and_then(|stem| stem.to_str())
+                        .and_then(|stem| stem.parse::<u64>().ok())
+                    {
+                        if !discovered.contains(&work_id) {
+                            discovered.push(work_id);
+                        }
+                    }
+                }
+            }
+        }
+        let active_ids: std::collections::HashSet<String> = self
+            .active_agents
+            .locked()
+            .values()
+            .filter(|entry| entry.key == key)
+            .map(|entry| entry.run_id.clone())
+            .collect();
+        let mut reconciled = Vec::new();
+        let mut to_append = Vec::new();
+        {
+            let mut cache = self.cache.locked();
+            for work_id in discovered {
+                let runs = self.ensure_loaded(&mut cache, key, work_id);
+                for run in runs.iter_mut() {
+                    if run.outcome != RunOutcome::Running {
+                        continue;
+                    }
+                    if active_ids.contains(&run.run_id) {
+                        continue;
+                    }
+                    run.outcome = RunOutcome::Failed;
+                    run.ended_at = Some(now.max(run.started_at));
+                    run.updated_at = Some(now.max(run.updated_at.unwrap_or(run.started_at)));
+                    run.interrupted_reason = Some("process_restarted_or_crashed".to_owned());
+                    if run
+                        .summary
+                        .as_deref()
+                        .is_none_or(|text| text.trim().is_empty())
+                    {
+                        run.summary =
+                            Some("Interrupted: host restarted before run completed".to_owned());
+                    }
+                    reconciled.push((work_id, run.run_id.clone()));
+                    to_append.push((work_id, run.clone()));
+                }
+            }
+        }
+        for (work_id, run) in to_append {
+            self.append_to_disk(key, work_id, &run);
+        }
+        reconciled
+    }
+
+    /// Marks all currently active runs on this host as interrupted for graceful Shed drain.
+    pub fn interrupt_active_for_drain(&self, reason: &str, now: u64) -> usize {
+        let active: Vec<ActiveRun> = self
+            .active_agents
+            .locked()
+            .drain()
+            .map(|(_, entry)| entry)
+            .collect();
+        let mut interrupted = 0usize;
+        for entry in active {
+            let updated = {
+                let mut cache = self.cache.locked();
+                let runs = self.ensure_loaded(&mut cache, &entry.key, entry.work_id);
+                let Some(run) = runs.iter_mut().find(|run| run.run_id == entry.run_id) else {
+                    continue;
+                };
+                if run.outcome != RunOutcome::Running {
+                    continue;
+                }
+                run.outcome = RunOutcome::Failed;
+                run.ended_at = Some(now.max(run.started_at));
+                run.updated_at = Some(now.max(run.updated_at.unwrap_or(run.started_at)));
+                run.interrupted_reason = Some(reason.to_owned());
+                run.summary = Some(format!("Interrupted for host drain: {reason}"));
+                run.clone()
+            };
+            self.append_to_disk(&entry.key, entry.work_id, &updated);
+            interrupted += 1;
+        }
+        interrupted
+    }
+
+    /// Exports all known runs for `key` (disk + cache) for failover/record replication.
+    pub fn export_deltas(&self, key: &str) -> Vec<WorkRun> {
+        let mut work_ids = Vec::new();
+        if let Some(dir) = self.dir_for(key) {
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
+                        continue;
+                    }
+                    if let Some(work_id) = path
+                        .file_stem()
+                        .and_then(|stem| stem.to_str())
+                        .and_then(|stem| stem.parse::<u64>().ok())
+                    {
+                        work_ids.push(work_id);
+                    }
+                }
+            }
+        }
+        let mut cache = self.cache.locked();
+        for (cached_key, work_id) in cache.keys() {
+            if cached_key == key && !work_ids.contains(work_id) {
+                work_ids.push(*work_id);
+            }
+        }
+        work_ids.sort_unstable();
+        let mut out = Vec::new();
+        for work_id in work_ids {
+            let runs = self.ensure_loaded(&mut cache, key, work_id);
+            out.extend(runs.iter().cloned());
+        }
+        out
+    }
+
+    /// CRDT union of replicated runs by `run_id`, preferring higher
+    /// `(lease_epoch, ended_at.is_some(), updated_at)` and merging `ask_ids`/`artifact_ids`.
+    pub fn merge_deltas(&self, key: &str, deltas: Vec<WorkRun>) -> usize {
+        let mut to_append = Vec::new();
+        {
+            let mut cache = self.cache.locked();
+            for incoming in deltas {
+                let work_id = incoming.work_id;
+                let runs = self.ensure_loaded(&mut cache, key, work_id);
+                match runs
+                    .iter_mut()
+                    .find(|existing| existing.run_id == incoming.run_id)
+                {
+                    None => {
+                        runs.push(incoming.clone());
+                        to_append.push((work_id, incoming));
+                    }
+                    Some(existing) => {
+                        let existing_rank = run_rank(existing);
+                        let incoming_rank = run_rank(&incoming);
+                        let mut changed = false;
+                        if incoming_rank > existing_rank {
+                            let mut merged = incoming.clone();
+                            for ask_id in &existing.ask_ids {
+                                if !merged.ask_ids.contains(ask_id) {
+                                    merged.ask_ids.push(ask_id.clone());
+                                }
+                            }
+                            for artifact_id in &existing.artifact_ids {
+                                if !merged.artifact_ids.contains(artifact_id) {
+                                    merged.artifact_ids.push(artifact_id.clone());
+                                }
+                            }
+                            *existing = merged;
+                            changed = true;
+                        } else {
+                            for ask_id in &incoming.ask_ids {
+                                if !existing.ask_ids.contains(ask_id) {
+                                    existing.ask_ids.push(ask_id.clone());
+                                    changed = true;
+                                }
+                            }
+                            for artifact_id in &incoming.artifact_ids {
+                                if !existing.artifact_ids.contains(artifact_id) {
+                                    existing.artifact_ids.push(artifact_id.clone());
+                                    changed = true;
+                                }
+                            }
+                        }
+                        if changed {
+                            to_append.push((work_id, existing.clone()));
+                        }
+                    }
+                }
+            }
+        }
+        let count = to_append.len();
+        for (work_id, run) in to_append {
+            self.append_to_disk(key, work_id, &run);
+        }
+        count
     }
 
     pub fn list(
@@ -451,6 +719,14 @@ impl RunStore {
             }
         }
     }
+}
+
+fn run_rank(run: &WorkRun) -> (u64, bool, u64) {
+    (
+        run.lease_epoch.unwrap_or(0),
+        run.ended_at.is_some(),
+        run.updated_at.unwrap_or(run.started_at),
+    )
 }
 
 fn matches_filter(run: &WorkRun, filter: Option<WorkRunFilter>) -> bool {
@@ -562,4 +838,92 @@ pub fn on_agent_turn_ended(core: &Core, agent_id: &str, failed: Option<&str>) {
     }
     card.updated_at = now;
     boards.save(&mut state, &active.project);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    struct TestDir(PathBuf);
+    impl TestDir {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "sikemux-{label}-{}-{}",
+                std::process::id(),
+                sikemux_process::clock::epoch_ms()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("create test dir");
+            Self(path)
+        }
+    }
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn orphan_reconciliation_drain_and_crdt_merge_behave_deterministically() {
+        let dir = TestDir::new("runs-reconcile");
+        let store = RunStore::new(Some(&dir.0));
+        let run = store.start_run_with_epoch(
+            "org/ops",
+            "/tmp/ops",
+            11,
+            Some(99),
+            Some("Daily check".to_owned()),
+            Some("agent-1".to_owned()),
+            Some(4),
+            1_000,
+        );
+        assert_eq!(run.lease_epoch, Some(4));
+        assert_eq!(run.owner_pid, Some(std::process::id()));
+        assert_eq!(store.active_run_count_for_key("org/ops"), 1);
+
+        // Simulate crash restart with a brand new RunStore reading the same disk directory.
+        let after_crash = RunStore::new(Some(&dir.0));
+        let reconciled = after_crash.reconcile_orphaned_runs_for_key("org/ops", &[11], 5_000);
+        assert_eq!(reconciled.len(), 1);
+        let recovered = after_crash.get("org/ops", 11, &run.run_id).unwrap();
+        assert_eq!(recovered.outcome, RunOutcome::Failed);
+        assert_eq!(
+            recovered.interrupted_reason.as_deref(),
+            Some("process_restarted_or_crashed")
+        );
+
+        // Start a fresh run and interrupt it via graceful shed drain.
+        let run2 = after_crash.start_run_with_epoch(
+            "org/ops",
+            "/tmp/ops",
+            11,
+            None,
+            Some("Manual audit".to_owned()),
+            Some("agent-2".to_owned()),
+            Some(5),
+            6_000,
+        );
+        assert_eq!(
+            after_crash.interrupt_active_for_drain("shed_drain", 7_000),
+            1
+        );
+        let drained = after_crash.get("org/ops", 11, &run2.run_id).unwrap();
+        assert_eq!(drained.outcome, RunOutcome::Failed);
+        assert_eq!(drained.interrupted_reason.as_deref(), Some("shed_drain"));
+
+        // CRDT delta merge ranks by (lease_epoch, ended_at.is_some(), updated_at) and unions ask/artifact ids.
+        let mut higher = drained.clone();
+        higher.lease_epoch = Some(6);
+        higher.outcome = RunOutcome::Escalated;
+        higher.ask_ids = vec!["ask-9".to_owned()];
+        higher.artifact_ids = vec!["art-3".to_owned()];
+        higher.updated_at = Some(8_000);
+        assert_eq!(after_crash.merge_deltas("org/ops", vec![higher]), 1);
+        let merged = after_crash.get("org/ops", 11, &run2.run_id).unwrap();
+        assert_eq!(merged.lease_epoch, Some(6));
+        assert_eq!(merged.outcome, RunOutcome::Escalated);
+        assert_eq!(merged.ask_ids, vec!["ask-9"]);
+        assert_eq!(merged.artifact_ids, vec!["art-3"]);
+    }
 }

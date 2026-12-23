@@ -762,6 +762,7 @@ impl Chats {
             given_task: Mutex::new(None),
             meter: Default::default(),
             chief: AtomicBool::new(capped),
+            persistent: AtomicBool::new(false),
             rotation: Default::default(),
             streamed_at: AtomicU64::new(0),
             seen_mem_rev: AtomicU64::new(0),

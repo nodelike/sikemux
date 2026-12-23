@@ -19,9 +19,10 @@ use super::{streams, themes, ServerConfig};
 
 use super::{
     agent_vault, auto_classifier, batons, bug_reports, chief, device_view, egress_proxy, finished,
-    git, goal_summary, goals, harness, hooks, host_stats, hosts, inbox, layout, lifecycle, line,
-    mail, memory, mods, now, outside, pictures, pins, project_cards, remote_image, session_watch,
-    settling, space, spare, stalls, swarm_safety, tasks, tools, triggers, updates, voice, Core,
+    git, goal_summary, goals, harness, hooks, host_mode, host_stats, hosts, inbox, layout,
+    lifecycle, line, mail, memory, mods, now, outside, pictures, pins, project_cards, remote_image,
+    session_watch, settling, space, spare, stalls, swarm_safety, tasks, tools, triggers, updates,
+    voice, Core,
 };
 
 pub(crate) struct Fields {
@@ -77,6 +78,8 @@ pub(crate) struct Fields {
     pub(super) auto_classifier: auto_classifier::AutoClassifier,
     pub(super) egress_proxy: egress_proxy::EgressProxy,
     pub(super) voice: voice::Voice,
+    pub(super) host_mode: host_mode::HostModeState,
+    pub(super) leases: hosts::lease::LeaseStore,
 }
 
 pub(crate) trait Parts {
@@ -126,6 +129,8 @@ pub(crate) trait Parts {
     fn auto_classifier(&self) -> &auto_classifier::AutoClassifier;
     fn egress_proxy(&self) -> &egress_proxy::EgressProxy;
     fn voice(&self) -> &voice::Voice;
+    fn host_mode(&self) -> &host_mode::HostModeState;
+    fn leases(&self) -> &hosts::lease::LeaseStore;
 }
 
 impl Parts for Core {
@@ -312,11 +317,19 @@ impl Parts for Core {
     fn voice(&self) -> &voice::Voice {
         &self.kept::<Fields>().voice
     }
+
+    fn host_mode(&self) -> &host_mode::HostModeState {
+        &self.kept::<Fields>().host_mode
+    }
+
+    fn leases(&self) -> &hosts::lease::LeaseStore {
+        &self.kept::<Fields>().leases
+    }
 }
 
 /// Walking every part of the core.
 pub(crate) trait PartCore {
-    fn parts(&self) -> [&dyn Part; 50];
+    fn parts(&self) -> [&dyn Part; 51];
 
     /// Every feature's tasks, to end when the core stops.
     fn start_parts(self: &Arc<Self>) -> Vec<JoinHandle<()>>;
@@ -328,7 +341,7 @@ pub(crate) trait PartCore {
 }
 
 impl PartCore for Core {
-    fn parts(&self) -> [&dyn Part; 50] {
+    fn parts(&self) -> [&dyn Part; 51] {
         [
             self.harness(),
             self.outside(),
@@ -347,6 +360,7 @@ impl PartCore for Core {
             self.project_cards(),
             self.swarm_safety(),
             self.voice(),
+            self.leases(),
             self.waits(),
             self.inbox(),
             self.collisions(),

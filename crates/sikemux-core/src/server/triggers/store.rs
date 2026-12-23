@@ -11,8 +11,8 @@ use super::super::workspace::{Held, HeldChat};
 use super::super::Core;
 use super::dispatch::next_after;
 use super::{
-    check, on_mod, park, rundeck, Due, Firing, FiringGuard, Late, ReplicatedTrigger, Saved,
-    Trigger, Triggers, FILE, LATE_GRACE_MS, MIRRORED_FILE, SEEN_REQUESTS,
+    check, dedupe, on_mod, park, rundeck, Due, Firing, FiringGuard, Late, ReplicatedTrigger, Saved,
+    Trigger, Triggers, FILE, LATE_GRACE_MS, MIRRORED_FILE,
 };
 
 impl Triggers {
@@ -113,6 +113,7 @@ impl Triggers {
         let watched = Mutex::new(on_mod::watched(&saved));
         let parked = Mutex::new(park::index(&saved));
         let mail_state = super::mail::MailTriggerStore::new(data_dir);
+        let dedupe = dedupe::DedupeStore::new(data_dir);
         Self {
             kept,
             state: Mutex::new(saved),
@@ -121,7 +122,7 @@ impl Triggers {
             wake: Wake::default(),
             mail_wake: Arc::new(tokio::sync::Notify::new()),
             mail_state,
-            seen: Mutex::default(),
+            dedupe,
             watched,
             gathering: Mutex::default(),
             parked,
@@ -130,16 +131,19 @@ impl Triggers {
         }
     }
 
-    pub(super) fn first_time(&self, delivery_id: &str) -> bool {
-        let mut seen = self.seen.locked();
-        if seen.iter().any(|seen| seen == delivery_id) {
-            return false;
-        }
-        if seen.len() >= SEEN_REQUESTS {
-            seen.pop_front();
-        }
-        seen.push_back(delivery_id.to_owned());
-        true
+    pub(crate) fn dedupe(&self) -> &dedupe::DedupeStore {
+        &self.dedupe
+    }
+
+    pub(super) fn first_time(
+        &self,
+        project_identity: &str,
+        trigger_id: u64,
+        delivery_id: &str,
+        now: u64,
+    ) -> bool {
+        self.dedupe
+            .check_and_record(project_identity, trigger_id, delivery_id, now)
     }
 
     pub(crate) fn shown(&self, agent_id: &str) -> Vec<ChatTrigger> {
