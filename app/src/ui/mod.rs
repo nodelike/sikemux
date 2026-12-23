@@ -56,8 +56,9 @@ use std::f32::consts::TAU;
 
 use gpui_kit::{
     canvas, div, img, point, px, svg, AnyElement, App, Context, Div, ElementId, FontWeight,
-    HighlightStyle, Hsla, InteractiveElement, IntoElement, ObjectFit, ParentElement, PathBuilder,
-    Render, SharedString, Stateful, Styled, StyledImage, StyledText, Svg, Window,
+    HighlightStyle, Hsla, ImageSource, Img, InteractiveElement, IntoElement, ObjectFit,
+    ParentElement, PathBuilder, Render, SharedString, Stateful, Styled, StyledImage, StyledText,
+    Svg, Window,
 };
 
 use sikemux_view::workspace::AgentFace;
@@ -256,6 +257,16 @@ pub fn still_mark(
             .into_any_element(),
         None => mark(provider, size, cx),
     }
+}
+
+/// A person's picture, cropped to a circle. GPUI clips a parent to its rectangle only, so
+/// the picture has to round itself.
+pub fn photo(source: impl Into<ImageSource>, size: f32) -> Img {
+    gpui_kit::img(source)
+        .size(px(size))
+        .flex_none()
+        .rounded_full()
+        .object_fit(ObjectFit::Cover)
 }
 
 /// Someone's initials on a colour of their own, picked by `key` when there is one, else

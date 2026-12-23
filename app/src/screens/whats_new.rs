@@ -14,8 +14,8 @@ use std::sync::Arc;
 
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, img, px, relative, AnyElement, App, AsyncApp, Context, Entity, FocusHandle, FontWeight,
-    Hsla, Image, ImageFormat, InteractiveElement, IntoElement, ParentElement, SharedString,
+    div, px, relative, AnyElement, App, AsyncApp, Context, Entity, FocusHandle, FontWeight, Hsla,
+    Image, ImageFormat, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, WeakEntity, Window,
 };
 use gpui_transcript::{Markdown, Pen, Style};
@@ -530,11 +530,9 @@ fn side(
 fn avatar(news: &WhatsNew, person: &Contributor, size: f32, cx: &App) -> AnyElement {
     let t = Tokens::get(cx);
     match news.avatars.get(&person.avatar) {
-        Some(face) => img(face.clone())
-            .size(px(size))
-            .flex_none()
-            .rounded_full()
-            .into_any_element(),
+        Some(face) => {
+            ui::photo(crate::picture::sharp_cover(face.clone(), size), size).into_any_element()
+        }
         None => div()
             .size(px(size))
             .flex_none()
