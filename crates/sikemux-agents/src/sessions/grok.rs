@@ -159,14 +159,13 @@ fn grok_session_mtime(session_dir: &Path) -> u64 {
 }
 
 pub(super) fn grok_session(session_dir: &Path, cwd: &str) -> Option<AgentSession> {
-    grok_found(session_dir)
-        .filter(|found| Path::new(&found.project) == Path::new(cwd))
-        .map(|found| found.session)
+    grok_session_with_mtime(session_dir, grok_session_mtime(session_dir), cwd)
 }
 
-/// The session in one folder and the project Grok recorded for it.
-fn grok_found(session_dir: &Path) -> Option<Found> {
-    grok_found_with_mtime(session_dir, grok_session_mtime(session_dir))
+fn grok_session_with_mtime(session_dir: &Path, mtime: u64, cwd: &str) -> Option<AgentSession> {
+    grok_found_with_mtime(session_dir, mtime)
+        .filter(|found| Path::new(&found.project) == Path::new(cwd))
+        .map(|found| found.session)
 }
 
 fn grok_found_with_mtime(session_dir: &Path, mtime: u64) -> Option<Found> {
@@ -215,12 +214,28 @@ pub(super) fn grok_sessions(cwd: &str) -> Vec<AgentSession> {
     let Some(root) = AgentKind::Grok.home_root() else {
         return Vec::new();
     };
-    let mut dirs = collect_grok_session_dirs(&root);
-    dirs.sort_unstable_by_key(|path| std::cmp::Reverse(grok_session_mtime(path)));
+    grok_sessions_in(&root, cwd, grok_session_mtime)
+}
+
+fn grok_sessions_in(
+    root: &Path,
+    cwd: &str,
+    mut mtime_of_dir: impl FnMut(&Path) -> u64,
+) -> Vec<AgentSession> {
+    // Snapshot each folder's mtime once before sorting so concurrent writes cannot
+    // mutate keys mid-sort and violate Rust's total-order check.
+    let mut dirs: Vec<(PathBuf, u64)> = collect_grok_session_dirs(root)
+        .into_iter()
+        .map(|path| {
+            let mtime = mtime_of_dir(&path);
+            (path, mtime)
+        })
+        .collect();
+    dirs.sort_unstable_by_key(|(_, mtime)| std::cmp::Reverse(*mtime));
     dirs.truncate(MAX_AGENT_TRANSCRIPTS_INSPECTED);
     let mut out: Vec<_> = dirs
         .par_iter()
-        .filter_map(|path| grok_session(path, cwd))
+        .filter_map(|(path, mtime)| grok_session_with_mtime(path, *mtime, cwd))
         .collect();
     out.sort_by_key(|item| std::cmp::Reverse(item.mtime));
     out
@@ -484,7 +499,54 @@ impl AgentOps for Grok {
 
 #[cfg(test)]
 mod tests {
-    use super::{grok_session, percent_decode, rename_grok_session};
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+
+    use super::{grok_session, grok_sessions_in, percent_decode, rename_grok_session};
+
+    #[test]
+    fn grok_sessions_snapshots_mtime_once_before_sorting() {
+        let root = tempfile::tempdir().unwrap();
+        let group = root.path().join("sessions").join("%2Frepo");
+        for i in 0..32usize {
+            let dir = group.join(format!("session-{i:02}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("summary.json"),
+                format!(
+                    r#"{{"info":{{"id":"session-{i:02}","cwd":"/repo"}},"generated_title":"Session {i:02}"}}"#
+                ),
+            )
+            .unwrap();
+            std::fs::write(dir.join("updates.jsonl"), "{}\n").unwrap();
+        }
+
+        let mut reads = HashMap::<PathBuf, usize>::new();
+        let sessions = grok_sessions_in(root.path(), "/repo", |path| {
+            let count = reads.entry(path.to_path_buf()).or_insert(0);
+            *count += 1;
+            let idx = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| name.strip_prefix("session-"))
+                .and_then(|num| num.parse::<u64>().ok())
+                .unwrap();
+            // Simulate a live mtime that flips on repeated reads (non-total-order if read in sort).
+            if *count == 1 {
+                1_000 + idx
+            } else if (*count).is_multiple_of(2) {
+                u64::MAX - idx
+            } else {
+                0
+            }
+        });
+
+        assert_eq!(sessions.len(), 32);
+        assert!(reads.values().all(|&count| count == 1));
+        assert_eq!(sessions.first().unwrap().id, "session-31");
+        assert_eq!(sessions.last().unwrap().id, "session-00");
+        assert!(sessions.windows(2).all(|w| w[0].mtime >= w[1].mtime));
+    }
 
     #[test]
     fn grok_summary_maps_workspace_title_and_resume_id() {
