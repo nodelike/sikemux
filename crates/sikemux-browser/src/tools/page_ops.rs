@@ -268,36 +268,7 @@ pub(super) fn allowed_local_roots(
     agent_id: Option<&str>,
     include_temp: bool,
 ) -> Vec<PathBuf> {
-    let mut roots = Vec::new();
-    if !project.is_empty() {
-        let project_path = PathBuf::from(project);
-        if let Ok(real) = sikemux_process::files::real_path(&project_path) {
-            if let Some(repo) = sikemux_process::files::repo_root(&real) {
-                if let Ok(real_repo) = sikemux_process::files::real_path(repo) {
-                    let fonts = real_repo.join("helpers/notch/Fonts");
-                    if fonts.is_dir() {
-                        roots.push(fonts);
-                    }
-                    roots.push(real_repo);
-                }
-            }
-            let fonts = real.join("helpers/notch/Fonts");
-            if fonts.is_dir() && !roots.contains(&fonts) {
-                roots.push(fonts);
-            }
-            if !roots.contains(&real) {
-                roots.push(real);
-            }
-        }
-    }
-    if include_temp {
-        for temp in sikemux_process::files::temp_roots_for(agent_id) {
-            if !roots.contains(&temp) {
-                roots.push(temp);
-            }
-        }
-    }
-    roots
+    sikemux_pages::allowed_local_roots(project, agent_id, include_temp)
 }
 
 pub(super) fn allowed_page_roots(
@@ -305,27 +276,16 @@ pub(super) fn allowed_page_roots(
     agent_id: Option<&str>,
     source: &std::path::Path,
 ) -> Vec<PathBuf> {
-    let temp_roots = sikemux_process::files::temp_roots_for(agent_id);
-    allowed_page_roots_with(project, source, &temp_roots)
+    sikemux_pages::allowed_page_roots(project, agent_id, source)
 }
 
+#[cfg(test)]
 pub(super) fn allowed_page_roots_with(
     project: &str,
     source: &std::path::Path,
     temp_roots: &[PathBuf],
 ) -> Vec<PathBuf> {
-    let mut roots = allowed_local_roots(project, None, false);
-    if let Ok(real_source) = sikemux_process::files::real_path(source) {
-        if temp_roots.iter().any(|temp| real_source.starts_with(temp)) {
-            if let Some(parent) = real_source.parent() {
-                let parent = parent.to_path_buf();
-                if !roots.contains(&parent) {
-                    roots.push(parent);
-                }
-            }
-        }
-    }
-    roots
+    sikemux_pages::allowed_page_roots_with(project, source, temp_roots)
 }
 
 /// Runs an agent's script in `view`, an expression or statements ending in
