@@ -487,3 +487,366 @@ async fn an_agent_starts_a_worker_on_a_linked_host_and_gets_its_commits_back() {
         "the worker still runs on studio"
     );
 }
+
+async fn publish_accounts_only(app: &CoreClient) {
+    let accounts = json!({
+        "profiles": [
+            {
+                "id": "fake",
+                "name": "Fake",
+                "provider": "omp",
+                "accent": "#a277ff",
+                "executablePath": FAKE_AGENT,
+            },
+            {
+                "id": "fake-grok",
+                "name": "Fake Grok",
+                "provider": "grok",
+                "accent": "#fcfcfc",
+                "executablePath": FAKE_AGENT,
+            },
+        ],
+    });
+    app.call("setAgentAccounts", accounts)
+        .await
+        .expect("the accounts");
+    app.call("setAgentDefaults", json!({ "permissionMode": "bypass" }))
+        .await
+        .expect("the defaults");
+}
+
+struct RemoveDirOnDrop(Option<PathBuf>);
+
+impl Drop for RemoveDirOnDrop {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_dir_all(path);
+        }
+    }
+}
+
+/// Regression: a remote worker running inside a managed host mirror (not persisted in the
+/// remote host's `workspace.json`) can be switched via `agent_send(..., runOn: ...)` both when
+/// live/`done` and after its process stopped, preserving its worktree and uncommitted edits,
+/// while bad switches and genuinely closed workers are refused without double-wrapping errors.
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_worker_in_host_mirror_switches_model_and_harness_via_run_on() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    init_env(&dir.path().join("home"));
+
+    let origin = format!(
+        "https://example.com/acme/widget-runon-{}.git",
+        uuid::Uuid::new_v4().simple()
+    );
+    let lead_repo = dir.path().join("lead/widget");
+    std::fs::create_dir_all(&lead_repo).expect("lead repo");
+    git(&lead_repo, &["init", "--quiet", "-b", "main"]);
+    git(&lead_repo, &["remote", "add", "origin", &origin]);
+    std::fs::write(lead_repo.join("a.txt"), "one\n").expect("a.txt");
+    git(&lead_repo, &["add", "a.txt"]);
+    git(&lead_repo, &["commit", "--quiet", "-m", "one"]);
+
+    let lead_core = start_core(&dir.path().join("lead/core"));
+    let studio_core = start_core(&dir.path().join("studio/core"));
+    let (lead_app, lead_events) = CoreClient::connect(&lead_core.socket)
+        .await
+        .expect("lead app");
+    let (studio_app, _studio_events) = CoreClient::connect(&studio_core.socket)
+        .await
+        .expect("studio app");
+    publish(&lead_app, &lead_repo).await;
+    // Do NOT register `widget` on studio so the remote worker runs in a managed host mirror.
+    publish_accounts_only(&studio_app).await;
+    let lead_status = listening(&lead_app).await;
+    let studio_status = listening(&studio_app).await;
+
+    let linking = tokio::spawn({
+        let ticket = ticket(&studio_status.core_id, &lead_status.core_id);
+        let addresses = studio_status.addresses.clone();
+        let socket = lead_core.socket.clone();
+        async move {
+            let (app, _events) = CoreClient::connect(&socket).await.expect("lead app");
+            app.call(
+                "linkHost",
+                json!({ "ticket": ticket, "name": "studio", "platform": "macos", "addresses": addresses }),
+            )
+            .await
+        }
+    });
+    linking
+        .await
+        .expect("linking")
+        .expect("the lead's host links");
+
+    let (lead, _) = lead_app
+        .start_chat("omp:fake".into(), "widget".into(), None)
+        .await
+        .expect("the lead starts");
+    let mut said = Chat::new(lead_events, &lead);
+    said.wait = WAIT;
+    said.attached(&lead_app.acp_attach(lead.clone()).await.expect("attach"));
+
+    let spawn = json!({
+        "host": "studio",
+        "cli": "omp",
+        "title": "Mirror runOn",
+        "prompt": "run printf keep-me > uncommitted.txt && echo mirror-cwd=$PWD",
+    });
+    lead_app
+        .ask(ask::AcpPrompt {
+            agent_id: lead.clone(),
+            message_id: None,
+            text: format!("tool agent.spawn {spawn}"),
+            paths: Vec::new(),
+            context: Vec::new(),
+        })
+        .await
+        .expect("prompt the lead");
+    let spawned = said.until_said("tool ").await;
+    assert!(spawned.contains("on studio"), "{spawned}");
+    let seeded = said.until_said("mirror-cwd=").await;
+    let worktree_cwd = seeded
+        .lines()
+        .find_map(|line| line.split_once("mirror-cwd=").map(|(_, path)| path.trim()))
+        .expect("worker reported cwd");
+    assert!(
+        worktree_cwd.contains("host-projects"),
+        "expected managed host mirror worktree, got {worktree_cwd}"
+    );
+    let mut cleanup_worktrees = RemoveDirOnDrop(None);
+    let mut cleanup_mirror = RemoveDirOnDrop(None);
+    if let Some(worktrees_dir) = Path::new(worktree_cwd).parent() {
+        cleanup_worktrees.0 = Some(worktrees_dir.to_path_buf());
+        if let Some(stem) = worktrees_dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_suffix(".worktrees"))
+        {
+            if let Some(parent) = worktrees_dir.parent() {
+                cleanup_mirror.0 = Some(parent.join(stem));
+            }
+        }
+    }
+
+    let studio_ws = studio_app
+        .call("workspace", Value::Null)
+        .await
+        .expect("studio workspace");
+    assert_eq!(
+        studio_ws["agents"],
+        json!([]),
+        "managed host mirror worker must not be persisted into studio workspace.json"
+    );
+    assert_eq!(
+        studio_ws["projects"],
+        json!([]),
+        "managed host mirror must not leak into studio projects"
+    );
+
+    let inbox = lead_app.call("inbox", Value::Null).await.expect("inbox");
+    let worker = inbox["remoteAgents"][0]["agentId"]
+        .as_str()
+        .expect("the worker's row")
+        .to_owned();
+
+    // 1. Live `done` mirror worker: same-harness model switch via `runOn`.
+    let send = json!({
+        "to": worker,
+        "runOn": "slow",
+        "text": "run printf 'after-model=%s' \"$(cat uncommitted.txt)\"",
+    });
+    lead_app
+        .ask(ask::AcpPrompt {
+            agent_id: lead.clone(),
+            message_id: None,
+            text: format!("tool agent.send {send}"),
+            paths: Vec::new(),
+            context: Vec::new(),
+        })
+        .await
+        .expect("prompt the lead");
+    let switched = said.until_said("tool ").await;
+    assert!(
+        switched.contains("omp, slow"),
+        "live mirror worker should switch model in place: {switched}"
+    );
+    assert!(
+        !switched.contains("no longer on this host"),
+        "live mirror worker must not fail as missing: {switched}"
+    );
+    said.until_said("after-model=keep-me").await;
+
+    // 2. Invalid model switch fails cleanly without double-wrapping the error string.
+    let bad = json!({
+        "to": worker,
+        "runOn": "no-such-model",
+        "text": "echo should-not-run",
+    });
+    lead_app
+        .ask(ask::AcpPrompt {
+            agent_id: lead.clone(),
+            message_id: None,
+            text: format!("tool agent.send {bad}"),
+            paths: Vec::new(),
+            context: Vec::new(),
+        })
+        .await
+        .expect("prompt the lead");
+    let refused = said.until_said("tool ").await;
+    assert!(
+        refused.contains("no-such-model"),
+        "expected model refusal, got: {refused}"
+    );
+    assert_eq!(
+        refused.matches("was not switched or sent this:").count(),
+        1,
+        "error must not double-wrap switch prefix: {refused}"
+    );
+
+    // 3. Stopped mirror worker (moved to resting): `runOn` revives it in place.
+    studio_app
+        .ask(ask::AcpStop {
+            agent_id: worker.clone(),
+        })
+        .await
+        .expect("stop mirror worker on studio");
+    let chats = studio_app.ask(ask::AcpList).await.expect("studio chats");
+    assert!(
+        chats.iter().all(|chat| chat.agent_id != worker),
+        "mirror worker should no longer be live after AcpStop"
+    );
+
+    let revive = json!({
+        "to": worker,
+        "runOn": "fast",
+        "text": "run printf 'after-revive=%s' \"$(cat uncommitted.txt)\"",
+    });
+    lead_app
+        .ask(ask::AcpPrompt {
+            agent_id: lead.clone(),
+            message_id: None,
+            text: format!("tool agent.send {revive}"),
+            paths: Vec::new(),
+            context: Vec::new(),
+        })
+        .await
+        .expect("prompt the lead");
+    let revived = said.until_said("tool ").await;
+    assert!(
+        revived.contains("omp, fast"),
+        "stopped mirror worker should revive and switch model in place: {revived}"
+    );
+    said.until_said("after-revive=keep-me").await;
+
+    // 4. Cross-harness switch on mirror worker preserves worktree & uncommitted edits.
+    let cross = json!({
+        "to": worker,
+        "runOn": "grok/slow",
+        "text": "run printf 'after-handoff=%s' \"$(cat uncommitted.txt)\"",
+    });
+    lead_app
+        .ask(ask::AcpPrompt {
+            agent_id: lead.clone(),
+            message_id: None,
+            text: format!("tool agent.send {cross}"),
+            paths: Vec::new(),
+            context: Vec::new(),
+        })
+        .await
+        .expect("prompt the lead");
+    let handed = said.until_said("tool ").await;
+    assert!(
+        handed.contains("grok, slow"),
+        "mirror worker should hand off across harnesses in place: {handed}"
+    );
+    said.until_said("after-handoff=keep-me").await;
+
+    let studio_ws = studio_app
+        .call("workspace", Value::Null)
+        .await
+        .expect("studio workspace");
+    assert_eq!(
+        studio_ws["agents"],
+        json!([]),
+        "switching mirror worker must not leak it into studio workspace.json"
+    );
+
+    // 5. Switch errors from the linked host are wrapped once, not doubled.
+    let bad_run_on = json!({
+        "to": worker,
+        "runOn": "no-such-model-xyz",
+        "text": "echo should-not-run",
+    });
+    lead_app
+        .ask(ask::AcpPrompt {
+            agent_id: lead.clone(),
+            message_id: None,
+            text: format!("tool agent.send {bad_run_on}"),
+            paths: Vec::new(),
+            context: Vec::new(),
+        })
+        .await
+        .expect("prompt the lead");
+    let bad_reply = said.until_said("tool ").await;
+    assert_eq!(
+        bad_reply.matches("was not switched or sent this:").count(),
+        1,
+        "remote runOn error must be wrapped once, not doubled: {bad_reply}"
+    );
+
+    // 6. Genuinely closed worker is refused cleanly.
+    let close_call = json!({ "agents": [worker] });
+    lead_app
+        .ask(ask::AcpPrompt {
+            agent_id: lead.clone(),
+            message_id: None,
+            text: format!("tool agent.close {close_call}"),
+            paths: Vec::new(),
+            context: Vec::new(),
+        })
+        .await
+        .expect("prompt the lead");
+    let _closed = said.until_said("tool ").await;
+    let chats = studio_app.ask(ask::AcpList).await.expect("studio chats");
+    assert!(
+        chats.iter().all(|chat| chat.agent_id != worker),
+        "closed mirror worker should no longer run on studio"
+    );
+
+    let after_close = json!({
+        "to": worker,
+        "runOn": "fast",
+        "text": "echo after-close",
+    });
+    lead_app
+        .ask(ask::AcpPrompt {
+            agent_id: lead.clone(),
+            message_id: None,
+            text: format!("tool agent.send {after_close}"),
+            paths: Vec::new(),
+            context: Vec::new(),
+        })
+        .await
+        .expect("prompt the lead");
+    let closed_reply = said.until_said("tool ").await;
+    assert!(
+        closed_reply.contains("tool failed:")
+            || closed_reply.contains("not on this host")
+            || closed_reply.contains("not found")
+            || closed_reply.contains("no longer")
+            || closed_reply.contains("closed"),
+        "closed worker must be refused: {closed_reply}"
+    );
+    assert!(
+        closed_reply
+            .matches("was not switched or sent this:")
+            .count()
+            <= 1,
+        "closed refusal must not double-wrap switch prefix: {closed_reply}"
+    );
+
+    lead_app
+        .call("closeAgents", json!({ "agentIds": [lead] }))
+        .await
+        .expect("close lead");
+}

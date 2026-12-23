@@ -687,6 +687,14 @@ pub(crate) fn prompt_settled(core: &Core, agent_id: &str, last_output_ms: u64) {
     }
 }
 
+/// Whether `agent_id` is gone from this host (neither saved in the workspace nor still running
+/// as an untracked chat or terminal, such as a remote worker in a managed host mirror).
+fn agent_closed(core: &Core, agent_id: &str) -> bool {
+    core.workspaces().closed(agent_id)
+        && core.chats().get(agent_id).is_none()
+        && core.agent_session(agent_id).is_none()
+}
+
 /// Gives each agent that has rested since its turn ended the messages
 /// waiting for it, wakes an asleep chat that has some, and drops those for
 /// agents that are gone. Runs when an agent's state or its messages change,
@@ -704,7 +712,7 @@ pub(crate) fn settle(core: &Arc<Core>) {
     };
     for agent_id in held
         .into_iter()
-        .filter(|agent_id| core.workspaces().closed(agent_id))
+        .filter(|agent_id| agent_closed(core, agent_id))
     {
         mailbox.state.locked().auto_turns.remove(&agent_id);
         drop_waiting(core, &agent_id);
@@ -748,7 +756,7 @@ pub(crate) fn settle(core: &Arc<Core>) {
         .collect();
     for agent_id in last
         .into_iter()
-        .filter(|agent_id| core.workspaces().closed(agent_id))
+        .filter(|agent_id| agent_closed(core, agent_id))
     {
         mailbox.state.locked().offered_last.remove(&agent_id);
     }
@@ -772,7 +780,7 @@ pub(crate) fn settle(core: &Arc<Core>) {
     }
     let mut next = None;
     for agent_id in due {
-        if core.inbox().stopped_by(&agent_id).is_some() && !core.workspaces().closed(&agent_id) {
+        if core.inbox().stopped_by(&agent_id).is_some() && !agent_closed(core, &agent_id) {
             continue;
         }
         if mailbox.has_calm_waiting_on_worker(&agent_id) {

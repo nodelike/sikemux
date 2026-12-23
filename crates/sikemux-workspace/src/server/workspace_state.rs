@@ -143,6 +143,7 @@ impl WorkspaceCore for Core {
 
     fn open_agents(&self) -> HashSet<String> {
         let mut open = self.running_agents();
+        open.extend((self.workspace_above().open_chat_agents)(self));
         open.extend(self.workspaces().agent_ids());
         open
     }

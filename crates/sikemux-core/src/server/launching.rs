@@ -697,6 +697,85 @@ pub(crate) async fn start_saved(
     chat::until_started(core, started).await.map(drop)
 }
 
+/// Restarts an untracked chat (for example a remote worker in a managed host mirror) in place
+/// on its worktree without creating a workspace record. Validates policy and launcher before
+/// stopping any live chat so a rejected target leaves the worker intact.
+pub(crate) async fn restart_untracked(
+    core: &Arc<Core>,
+    plan: crate::server::chat_above::RestartChat,
+) -> CoreResult<()> {
+    if let Some(reason) =
+        super::yolo_policy::check_cli_provider(core, &plan.cwd, &plan.provider).denied_reason()
+    {
+        return Err(CoreError::from(reason));
+    }
+    let same_kind_launcher = plan
+        .launcher
+        .as_deref()
+        .filter(|id| LauncherId::parse(id).kind == plan.provider)
+        .map(str::to_owned);
+    let launcher_hint = plan
+        .profile_id
+        .as_deref()
+        .map(|profile| LauncherId::on(&plan.provider, profile).to_string())
+        .or(same_kind_launcher);
+    let lead = super::workspace::Lead {
+        provider: String::new(),
+        launch: None,
+        launcher: launcher_hint,
+        permission_mode: Some(plan.permission_mode),
+    };
+    let owner = core.clone();
+    let provider = plan.provider.clone();
+    let cwd = plan.cwd.clone();
+    let model = plan.model.clone();
+    let model_provider = plan.model_provider.clone();
+    let (mut launch, launcher) = blocking(move || {
+        owner
+            .workspaces()
+            .worker_launch(
+                &lead,
+                &provider,
+                &cwd,
+                model,
+                super::workspace::Paid::By(model_provider),
+            )
+            .map_err(CoreError::from)
+    })
+    .await?;
+    launch.agent_id = plan.agent_id.clone();
+    launch.effort = plan.effort;
+    let kind = crate::agent_catalog::AgentKind::from_name(&launch.provider);
+    launch.resume_id = plan
+        .resume_id
+        .filter(|id| crate::sessions::is_session_id(kind, id));
+    let (clamped_mode, _) =
+        super::yolo_policy::enforce_launch(core, &launch.cwd, plan.permission_mode);
+    launch.permission_mode = clamped_mode;
+    core.chats().resets.cancel(&plan.agent_id);
+    core.chats().stop(&plan.agent_id);
+    let origin = chat::Origin {
+        started_by: plan.started_by,
+        launcher,
+    };
+    let starting = chat::Starting {
+        waits_for_person: plan.waits_for_person,
+        briefed: true,
+        notice: None,
+    };
+    let started = chat::start(core, launch, origin, None, starting)?;
+    core.changed(What::Event(&Event::ChatBegun {
+        chat: started.info(),
+    }));
+    core.changed(What::View);
+    super::hosts::route::rows_moved(core);
+    if !started.unstarted() {
+        chat::until_started(core, started).await?;
+    }
+    super::hosts::route::rows_moved(core);
+    Ok(())
+}
+
 /// Answers [`StartParams`]: starts the agent as its record says, anew when it asks to be.
 pub(crate) async fn start_asked(core: &Arc<Core>, params: StartParams) -> CoreResult<()> {
     let waiting = (core.chats().running(&params.agent_id)).is_ok_and(|chat| chat.unstarted());

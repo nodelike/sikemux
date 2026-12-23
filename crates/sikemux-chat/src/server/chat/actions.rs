@@ -651,7 +651,7 @@ pub async fn authenticate(core: &Core, agent_id: &str, method_id: String) -> Cor
 }
 
 pub async fn set_config(
-    core: &Core,
+    core: &Arc<Core>,
     agent_id: &str,
     config_id: String,
     value: String,
@@ -659,6 +659,7 @@ pub async fn set_config(
     bounded_text("config id", &config_id, 256)?;
     bounded_text("config value", &value, 4096)?;
     let Ok(chat) = core.chats().running(agent_id) else {
+        unshelve(core, agent_id, None).await;
         return choose_while_asleep(core, agent_id, &config_id, value);
     };
     if chat.unstarted() {

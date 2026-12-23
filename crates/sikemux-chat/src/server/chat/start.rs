@@ -143,8 +143,7 @@ pub fn launch(
             ending.fail_for_good(serde_json::json!({ "message": error }));
         }
         ending.end(result.err());
-        if owner.chats().remove_if_current(&ending) {
-            owner.chats().rest(&ending);
+        if owner.chats().rest_if_current(&ending) {
             (owner.chat_above().note_agent_gone)(&owner, ending.agent_id());
         }
         ending.cancel_permissions();

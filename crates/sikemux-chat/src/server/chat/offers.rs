@@ -509,44 +509,63 @@ pub fn choose_while_asleep(
     config_id: &str,
     value: String,
 ) -> CoreResult<Value> {
-    let (Some(agent), Some(feed)) = (
-        core.workspaces().agent(agent_id),
-        core.chats().heard(agent_id),
-    ) else {
+    let Some(agent) = core.workspaces().agent(agent_id) else {
         return Err(NOT_RUNNING.into());
     };
+    let feed = core.chats().heard(agent_id);
     let its_own = core.chats().rests_as(agent_id, &agent.provider);
-    let own_options = feed.config_options().filter(|_| its_own);
+    let own_options = feed
+        .as_ref()
+        .and_then(|feed| feed.config_options())
+        .filter(|_| its_own);
     let mut options = match own_options {
         Some(options) if !pickers::options_need_hydration(&options) => options,
         other => sleeping_options(core, &agent, other.as_ref()).unwrap_or(Value::Null),
     };
     let is_model = {
-        let row = (options.as_array_mut().into_iter().flatten())
+        if let Some(row) = (options.as_array_mut().into_iter().flatten())
             .find(|row| {
                 row["id"] == config_id
                     || (sikemux_fold::pickers::is_effort(row) && pickers::is_effort_id(config_id))
             })
             .filter(|row| row["id"] == "model" || sikemux_fold::pickers::is_effort(row))
-            .ok_or_else(|| {
-                CoreError::from(format!("{config_id} is chosen once the chat starts"))
-            })?;
-        let is_model = row["id"] == "model";
-        row["currentValue"] = Value::String(value);
-        is_model
+        {
+            let is_model = row["id"] == "model";
+            row["currentValue"] = Value::String(value);
+            is_model
+        } else if config_id == "model" {
+            let pick = ModelPick {
+                model: Some(value),
+                effort: None,
+            };
+            let kept = core
+                .workspaces()
+                .edit_agent(agent_id, |agent| {
+                    agent.model = pick.model.clone();
+                })
+                .and_then(|_| core.workspaces().keep_model_pick(&agent.provider, pick));
+            if let Err(error) = kept {
+                eprintln!("sikemux core: the agent's model choice was not kept: {error}");
+            }
+            return Ok(serde_json::json!({ "configOptions": options }));
+        } else {
+            return Err(format!("{config_id} is chosen once the chat starts").into());
+        }
     };
     if is_model {
         pickers::fit_effort(&mut options);
     }
     keep_model_choice(core, agent_id, &options);
-    let session = agent.resume_id.unwrap_or_else(|| agent_id.to_owned());
-    feed.emit(
-        ChatEventKind::SessionUpdate,
-        serde_json::json!({
-            "sessionId": session,
-            "update": { "sessionUpdate": UpdateKind::ConfigOptionUpdate, "configOptions": options },
-        }),
-    );
+    if let Some(feed) = feed {
+        let session = agent.resume_id.unwrap_or_else(|| agent_id.to_owned());
+        feed.emit(
+            ChatEventKind::SessionUpdate,
+            serde_json::json!({
+                "sessionId": session,
+                "update": { "sessionUpdate": UpdateKind::ConfigOptionUpdate, "configOptions": options },
+            }),
+        );
+    }
     Ok(serde_json::json!({ "configOptions": options }))
 }
 

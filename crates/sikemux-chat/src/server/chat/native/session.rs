@@ -2308,6 +2308,15 @@ impl<B: Backend> Running<'_, B> {
             }
         }
         if let Ok(options) = &result {
+            if config_id == "model" || self.is_effort(&config_id) {
+                let mut launch = self.chat.current_launch();
+                if config_id == "model" {
+                    launch.model = Some(value.clone());
+                } else {
+                    launch.effort = Some(value.clone());
+                }
+                self.chat.set_current(launch);
+            }
             // Another model starts from a cold cache.
             self.chat.meter.suggests_nothing();
             let mut start = self.state.start();

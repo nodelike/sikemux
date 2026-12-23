@@ -52,6 +52,8 @@ pub struct WorkspaceAbove {
     pub workspace_view: fn(&Core) -> Workspace,
     /// The agents with a chat running.
     pub chat_agents: fn(&Core) -> Vec<String>,
+    /// The agents with a chat running or resting in memory with a launch to wake on.
+    pub open_chat_agents: fn(&Core) -> Vec<String>,
     /// Whether this peer may do what needs this much.
     pub permit: fn(&Core, &Peer, Needs) -> CoreResult<()>,
     /// A client shows these agents, focused or not, and draws their terminals or not.

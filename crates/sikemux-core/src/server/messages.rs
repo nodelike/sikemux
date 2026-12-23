@@ -501,6 +501,7 @@ pub(crate) async fn send(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
     if target.reach == Reach::Remote {
         return carry(core, &target, letter, answers, run_on.map(str::to_owned)).await;
     }
+    let mut target = target;
     let switched = match run_on {
         Some(run_on) => {
             let shown = target
@@ -508,8 +509,13 @@ pub(crate) async fn send(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
                 .as_deref()
                 .map(at_name)
                 .unwrap_or_else(|| target.agent_id.clone());
-            let switched = super::chat::switch::switch(core, &target.agent_id, run_on).await;
-            Some(switched.map_err(|why| format!("{shown} was not switched or sent this: {why}"))?)
+            let switched = super::chat::switch::switch(core, &target.agent_id, run_on)
+                .await
+                .map_err(|why| format!("{shown} was not switched or sent this: {why}"))?;
+            if core.chats().get(&target.agent_id).is_some() {
+                target.reach = Reach::Chat;
+            }
+            Some(switched)
         }
         None => None,
     };
@@ -793,6 +799,27 @@ async fn carry(
     sent
 }
 
+fn resting_target(core: &Core, agent_id: &str) -> Option<Listed> {
+    let (launch, origin, feed) = core.chats().resting_snapshot(agent_id)?;
+    let named = core.names().get(agent_id);
+    let project = named
+        .as_ref()
+        .map(|named| named.project.clone())
+        .unwrap_or_else(|| core.workspaces().project_of(&launch.cwd));
+    Some(Listed {
+        agent_id: agent_id.to_owned(),
+        name: named.as_ref().map(|named| named.name.clone()),
+        project,
+        cli: launch.provider,
+        title: feed.title(),
+        status: sikemux_wire::protocol::AgentStatus::Stopped,
+        parent: named.and_then(|named| named.parent).or(origin.started_by),
+        active_at: core.seen().active_at(agent_id),
+        rank: 0,
+        reach: Reach::Stopped,
+    })
+}
+
 /// A letter a linked host carried here for one of this host's agents, sent
 /// by an agent on `host`, or the person's
 /// answer to a question that went to a lead here first. `landed` names the
@@ -804,12 +831,13 @@ pub(crate) async fn from_host(
     landed: Option<(String, usize)>,
 ) -> Result<Value, String> {
     let to = carried.to.clone();
-    let target = {
+    let mut target = {
         let core = core.clone();
         blocking(move || {
             listed(&core)
                 .into_iter()
                 .find(|agent| agent.agent_id == to && agent.reach != Reach::Remote)
+                .or_else(|| resting_target(&core, &to))
                 .ok_or_else(|| "that agent is not on this host".into())
         })
         .await
@@ -858,9 +886,13 @@ pub(crate) async fn from_host(
     }
     let switched = match carried.run_on.as_deref() {
         Some(run_on) => {
-            let shown = at_name(&name);
-            let switched = super::chat::switch::switch(core, &target.agent_id, run_on).await;
-            Some(switched.map_err(|why| format!("{shown} was not switched or sent this: {why}"))?)
+            let switched = super::chat::switch::switch(core, &target.agent_id, run_on)
+                .await
+                .map_err(|why| why.to_string())?;
+            if core.chats().get(&target.agent_id).is_some() {
+                target.reach = Reach::Chat;
+            }
+            Some(switched)
         }
         None => None,
     };
