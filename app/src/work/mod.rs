@@ -1,5 +1,5 @@
-//! The desk's Work page: one table of every Work grouped by state, and a tab-free one-column
-//! memo for any one Work.
+//! The desk's Work page: one feed of every Work, newest first under what needs the person, and a
+//! tab-free one-column memo for any one Work.
 
 mod list;
 mod memo;
@@ -13,8 +13,8 @@ use std::rc::Rc;
 use chrono::{Local, TimeZone};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, App, AppContext, Context, Entity, FocusHandle, IntoElement, KeyDownEvent, Render,
-    ScrollHandle, Styled, Subscription, WeakEntity, Window,
+    div, App, AppContext, Context, Entity, FocusHandle, IntoElement, KeyDownEvent, ListAlignment,
+    ListState, Render, ScrollHandle, Styled, Subscription, WeakEntity, Window,
 };
 use sikemux_calls::board::BoardUpdateParams;
 use sikemux_calls::call;
@@ -29,8 +29,6 @@ use crate::calls::reply;
 use crate::workbench::Workbench;
 use model::{Lifecycle, Sources, WorkBoard, WorkItem, WorkState};
 
-/// Rows a state shows before Show more.
-const ROWS: usize = 8;
 /// Activity lines shown before the earlier ones fold away.
 const EVENTS: usize = 5;
 /// Files and links shown before View all.
@@ -47,8 +45,6 @@ pub struct Page {
     open: Option<String>,
     /// What the list is narrowed to.
     filter: Option<list::Filter>,
-    /// States showing every row.
-    unfolded: HashSet<WorkState>,
     proof_open: HashSet<String>,
     /// Work whose outside wait is being checked right now.
     checking: HashSet<String>,
@@ -68,7 +64,9 @@ pub struct Page {
     activity_at: usize,
     /// Last measured pane width in logical pixels, for responsive narrow/wide layout.
     pane_width: Rc<Cell<f32>>,
-    list_scroll: ScrollHandle,
+    /// The list's lines as last drawn, and where it is scrolled to.
+    lines: Vec<list::Line>,
+    list: ListState,
     memo_scroll: ScrollHandle,
     focus: FocusHandle,
     _cards: Subscription,
@@ -87,7 +85,6 @@ impl Page {
             agent,
             open: None,
             filter: None,
-            unfolded: HashSet::new(),
             proof_open: HashSet::new(),
             checking: HashSet::new(),
             snoozed_open: false,
@@ -101,7 +98,8 @@ impl Page {
             reading_runs: HashSet::new(),
             activity_at: 0,
             pane_width: Rc::new(Cell::new(0.)),
-            list_scroll: ScrollHandle::new(),
+            lines: Vec::new(),
+            list: ListState::new(0, ListAlignment::Top, gpui_kit::px(800.)),
             memo_scroll: ScrollHandle::new(),
             focus: cx.focus_handle(),
             _cards: cx.observe(&cards, |_, _, cx| cx.notify()),
@@ -488,7 +486,7 @@ impl Render for Page {
             Some(item) => memo::memo(self, &item, window, cx),
             None => {
                 self.open = None;
-                list::list(self, &board, cx)
+                list::list(self, board, cx)
             }
         }
     }

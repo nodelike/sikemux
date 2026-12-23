@@ -35,6 +35,8 @@ made for other apps.
   fills while it is held.
 - Settings pages are one sheet, not stacked cards: each section is a spaced-capital
   label over a hairline, then hairline rows.
+- Work's list is one feed, newest first, under the zone of what needs the person. No state
+  headers and no Show more: the filter chips and each row's state say the rest.
 - Work's STATE column is one plain label. Standing work that is watching or paused stays
   quiet (secondary and tertiary ink, no accent); its Triggers, Playbook and Runs show only
   when they hold something, so finite work wears none of that chrome.
