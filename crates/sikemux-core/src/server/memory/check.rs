@@ -93,6 +93,7 @@ pub(crate) fn settle(core: &Arc<Core>) {
     if let Some(next) = next {
         core.memory().wake.at(next);
     }
+    super::dream::maybe_schedule_idle_dream(core, now);
 }
 
 /// Whether a test an org's member may have written runs here. Who wrote an entry is the member's

@@ -698,6 +698,138 @@ calls! { core, client, method, params;
     "memoryUpdate" = MemoryUpdate: Full => memory::person_update(&core, client.peer.clone(), params).await?,
     "promoteRules" = PromoteRules: Owner => memory::promote_all(&core, client.peer.clone(), params).await?,
     "memoryCheckStale" = MemoryCheckStale: Owner => memory::check_stale(&core, client.peer.clone(), params).await?,
+    "memoryDreamNow": Owner => {
+        let mut req: memory::dream::DreamRequest = parse(params)?;
+        req.manual = true;
+        let backend = memory::dream::ProviderDreamBackend::new(core.clone(), reqwest::Client::new());
+        answer(
+            memory::dream::run_dream_pass(
+                &core,
+                req,
+                &backend,
+                &[],
+                sikemux_process::clock::epoch_ms(),
+            )
+            .await?,
+        )
+    },
+    "memoryDreamRollback": Owner => {
+        let req: DreamRollbackParams = parse(params)?;
+        memory::dream::rollback_dream_run(
+            &core,
+            &req.store_key,
+            req.org_id.as_deref(),
+            &req.dream_run_id,
+            sikemux_process::clock::epoch_ms(),
+        )?;
+        answer(json!({ "ok": true, "dreamRunId": req.dream_run_id }))
+    },
+    "memoryCandidateDismiss": Full => {
+        let req: CandidateDismissParams = parse(params)?;
+        let dismissed = memory::dream::dismiss_candidate(
+            &core,
+            &req.store_key,
+            req.org_id.as_deref(),
+            &req.candidate_id,
+            sikemux_process::clock::epoch_ms(),
+        )?;
+        answer(dismissed)
+    },
+    "memoryCandidateObserve": Full => {
+        let req: CandidateObserveParams = parse(params)?;
+        let now_ms = sikemux_process::clock::epoch_ms();
+        let taint = req.read_untrusted.then(|| super::space::taint::TaintState {
+            read_untrusted: true,
+            untrusted_sources: vec!["rpc_candidate_observe".to_owned()],
+            updated_at: now_ms,
+            ..super::space::taint::TaintState::default()
+        });
+        let input = memory::dream::disambiguate::CandidateSignalInput {
+            store_key: req.store_key,
+            org_id: req.org_id,
+            proposed_text: req.proposed_text,
+            proposed_kind: req.proposed_kind,
+            about: req.about,
+            session_id: req.session_id,
+            work_id: req.work_id,
+            author_id: req.author_id,
+            source_refs: req.source_refs,
+            taint,
+            sensitive: req.sensitive,
+            person_authored: req.person_authored,
+            now_ms,
+        };
+        answer(memory::dream::record_candidate_observation(&core, input)?)
+    },
+    "memoryDreamEdges": Watch => {
+        let req: DreamEdgesParams = parse(params)?;
+        answer(memory::dream::list_edges(
+            &core,
+            &req.store_key,
+            req.org_id.as_deref(),
+        )?)
+    },
+    "auditorRun": Owner => {
+        let trace: super::auditor::stage0::CompletedRunTrace = parse(params)?;
+        let backend = super::auditor::ProviderAuditBackend::new(core.clone(), reqwest::Client::new());
+        answer(
+            super::auditor::audit_completed_run(
+                &core,
+                &trace,
+                &backend,
+                None,
+                sikemux_process::clock::epoch_ms(),
+            )
+            .await?,
+        )
+    },
+    "auditorRuns": Watch => {
+        let req: AuditorRunsParams = parse(params)?;
+        answer(super::auditor::list_audit_runs(
+            &core,
+            &req.project_key,
+            req.org_id.as_deref(),
+            req.limit.unwrap_or(50),
+        )?)
+    },
+    "auditorEvaluate": Full => {
+        let call: super::auditor::detector::LiveToolCall = parse(params)?;
+        answer(super::auditor::evaluate_live_detectors(&core, &call)?)
+    },
+    "detectorList": Watch => {
+        let req: DetectorListParams = parse(params)?;
+        answer(super::auditor::list_detectors(
+            &core,
+            &req.scope_key,
+            req.org_id.as_deref(),
+            req.include_retired,
+        )?)
+    },
+    "detectorFeedback": Full => {
+        let req: DetectorFeedbackParams = parse(params)?;
+        let (rule, transition) = super::auditor::record_detector_feedback(
+            &core,
+            &req.scope_key,
+            req.org_id.as_deref(),
+            &req.detector_id,
+            req.confirmed,
+            sikemux_process::clock::epoch_ms(),
+        )?;
+        answer(json!({ "rule": rule, "transition": transition }))
+    },
+    "detectorSetLifecycle": Owner => {
+        let req: DetectorSetLifecycleParams = parse(params)?;
+        let (rule, transition) = super::auditor::set_detector_lifecycle(
+            &core,
+            &req.scope_key,
+            req.org_id.as_deref(),
+            &req.detector_id,
+            req.lifecycle,
+            true,
+            sikemux_process::clock::epoch_ms(),
+        )?;
+        answer(json!({ "rule": rule, "transition": transition }))
+    },
     "edits": Watch, any_program => answer(edits::read_edits(&core, parse(params)?).await?),
     "changeOwners" = ChangeOwners: Watch, any_program => edits::change_owners(&core, params).await?,
     "commitLines" = CommitLines: Watch, any_program => who_wrote::lines(&core, params).await?,
@@ -783,6 +915,97 @@ calls! { core, client, method, params;
     "voiceDuetStop" = VoiceDuetStop: Full => super::voice::duet_stop(&core, params)?,
     "voiceConfigGet" = VoiceConfigGet: Watch, any_program => super::voice::config_get(&core),
     "voiceConfigSet" = VoiceConfigSet: Owner => super::voice::config_set(&core, params)?,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DreamRollbackParams {
+    store_key: String,
+    #[serde(default)]
+    org_id: Option<String>,
+    dream_run_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CandidateDismissParams {
+    store_key: String,
+    #[serde(default)]
+    org_id: Option<String>,
+    candidate_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CandidateObserveParams {
+    store_key: String,
+    #[serde(default)]
+    org_id: Option<String>,
+    proposed_text: String,
+    proposed_kind: memory::dream::store::ProposedKind,
+    #[serde(default)]
+    about: Vec<String>,
+    session_id: String,
+    #[serde(default)]
+    work_id: Option<String>,
+    #[serde(default)]
+    author_id: Option<String>,
+    #[serde(default)]
+    source_refs: Vec<String>,
+    #[serde(default)]
+    read_untrusted: bool,
+    #[serde(default)]
+    sensitive: bool,
+    #[serde(default)]
+    person_authored: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DreamEdgesParams {
+    store_key: String,
+    #[serde(default)]
+    org_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AuditorRunsParams {
+    project_key: String,
+    #[serde(default)]
+    org_id: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DetectorListParams {
+    scope_key: String,
+    #[serde(default)]
+    org_id: Option<String>,
+    #[serde(default)]
+    include_retired: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DetectorFeedbackParams {
+    scope_key: String,
+    #[serde(default)]
+    org_id: Option<String>,
+    detector_id: String,
+    confirmed: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DetectorSetLifecycleParams {
+    scope_key: String,
+    #[serde(default)]
+    org_id: Option<String>,
+    detector_id: String,
+    lifecycle: super::auditor::store::DetectorLifecycle,
 }
 
 pub(super) fn parse<T: for<'de> Deserialize<'de>>(params: Value) -> CoreResult<T> {
