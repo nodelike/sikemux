@@ -279,7 +279,6 @@ crate::calls! {
     "sendHtmlToTeammate" SendHtmlToTeammate (crate::send_teammate::SendHtmlParams) -> crate::send_teammate::SendDeliveryResult;
     "sendChatToTeammate" SendChatToTeammate (crate::send_teammate::SendChatParams) -> crate::send_teammate::SendDeliveryResult;
     "sendScreenshotToTeammate" SendScreenshotToTeammate (crate::send_teammate::SendScreenshotParams) -> crate::send_teammate::SendDeliveryResult;
-    "sendWorkRequest" SendWorkRequest (crate::send_teammate::SendWorkRequestParams) -> crate::send_teammate::SendDeliveryResult;
     "cancelTeammateSend" CancelTeammateSend (crate::send_teammate::CancelSendParams) -> bool;
     "continueReceivedChat" ContinueReceivedChat (crate::send_teammate::ContinueReceivedChatParams) -> crate::baton::BatonResumed;
     "attentionState" AttentionState (crate::params::NoParams) -> sikemux_view::attention::AttentionStateView;

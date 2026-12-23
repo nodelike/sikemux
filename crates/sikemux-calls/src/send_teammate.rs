@@ -117,19 +117,3 @@ pub struct ContinueReceivedChatParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
 }
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SendWorkRequestParams {
-    pub org: String,
-    pub member: String,
-    pub title: String,
-    #[serde(default)]
-    pub details: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub project: Option<String>,
-    #[serde(default)]
-    pub page_ids: Vec<String>,
-    #[serde(default)]
-    pub files: Vec<String>,
-}

@@ -10,14 +10,13 @@ use sikemux_accounts::peer::{
     WorkStatusPayload,
 };
 use sikemux_calls::chief::{OpenChiefParams, OpenSpaceChiefParams};
-use sikemux_calls::send_teammate::{SendArtifactParams, SendDeliveryResult, SendWorkRequestParams};
+use sikemux_calls::send_teammate::{SendArtifactParams, SendDeliveryResult};
 use sikemux_process::clock::epoch_ms;
 use sikemux_view::calls::{CallPage, CallWork, PersonCall, WorkStage};
 use sikemux_view::teammates::Teammate;
 
 use crate::accounts::protocol::PeerTicket;
 use crate::cli::protocol::HarnessRequest;
-use crate::server::access::Peer as AccessPeer;
 use crate::server::board::{self, Adding, By};
 use crate::server::changed::{ChangedCore, Topic, What};
 use crate::server::chief;
@@ -136,19 +135,19 @@ fn org_space_home_folder(core: &Core, org: &str) -> Option<String> {
         .map(|home| home.path)
 }
 
-// ---------- Client Call RPC ----------
+// ---------- Agent-initiated work request delivery ----------
 
-/// Sends a work request from the Desktop UI / CLI to a connected org teammate over E2EE peer QUIC.
-pub(crate) async fn send_work_request(
-    core: &Arc<Core>,
-    access_peer: &AccessPeer,
-    params: SendWorkRequestParams,
-) -> CoreResult<SendDeliveryResult> {
-    person_calls::check_reclaim_client(access_peer)?;
-    send_work_request_inner(core, params, None).await
+struct SendWorkRequestParams {
+    org: String,
+    member: String,
+    title: String,
+    details: String,
+    project: Option<String>,
+    page_ids: Vec<String>,
+    files: Vec<String>,
 }
 
-pub(crate) async fn send_work_request_inner(
+async fn send_work_request_inner(
     core: &Arc<Core>,
     params: SendWorkRequestParams,
     from_agent: Option<(String, String)>,
