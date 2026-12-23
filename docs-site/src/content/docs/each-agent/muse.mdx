@@ -10,24 +10,22 @@ Muse Code is Meta's coding agent.
 | | |
 |---|---|
 | Command | `muse` |
-| Chat in Sikemux | Yes, and its own TUI |
+| Interface | Structured chat (`muse serve --trust-workspace`) and TUI |
 | Permission modes | Normal and YOLO |
-| Effort levels | minimal, low, medium, high, xhigh, max, ultra |
-| Several accounts | No |
+| Effort levels | `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra` (`none` unsupported) |
+| Multi-account | No |
 
-## Install and sign in
+## Install & sign in
 
-Muse has no public installer Sikemux can run, so it has no **Install** or **Sign in** button. Install and sign in to Muse the way Meta tells you to, and Sikemux finds `muse` on your `PATH`.
+Muse has no public installer, so Sikemux shows no **Install** or **Sign in** button. Install and authenticate via Meta's instructions; Sikemux detects `muse` on `PATH`.
 
 ## How Sikemux runs it
 
-A chat talks to `muse serve --trust-workspace`, Muse's own JSON-RPC session protocol. The folder's own rules and skills load, as they do when you open and trust a folder in Muse.
+Structured chats speak `muse serve --trust-workspace` (JSON-RPC) and load the folder's own rules and skills.
 
 | Mode | Approvals | Sandbox |
 |---|---|---|
-| **Normal** | Muse asks before acting | On, with network access allowed |
-| **YOLO** | Muse acts without asking | Off |
+| **Normal** | Prompts before acting | On (network allowed) |
+| **YOLO** | No prompts | Off |
 
-Meta's provider refuses the effort level "none", so the lowest effort Sikemux offers for Muse is minimal.
-
-See [Muse on sikemux.com](https://sikemux.com/agents/muse) for an overview of running Muse in Sikemux.
+See [Muse on sikemux.com](https://sikemux.com/agents/muse).

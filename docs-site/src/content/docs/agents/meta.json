@@ -4,6 +4,7 @@
   "pages": [
     "supported",
     "chats",
+    "work",
     "memory",
     "playbook",
     "agent-kernel",

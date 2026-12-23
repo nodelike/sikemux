@@ -5,99 +5,49 @@ description: "Connect coding agents to GitHub, GitLab, AWS, Cloudflare, Vercel, 
 
 import { CONNECTORS_FAQS } from "@/lib/catalog";
 
-Connectors give your agents tools for the services you work with: GitHub, GitLab, Bitbucket and Forgejo, Jira and Linear, Slack, AWS, Cloudflare, Vercel, Google Play, SigNoz, Rundeck, and the databases you saved. You don't open these services in Sikemux. You ask an agent, and it uses the connector's tools on your behalf, signed in as you.
+Connectors give agents tools for your services using your sign-in — GitHub, GitLab, Bitbucket, Forgejo/Gitea, Jira, Linear, Slack, AWS, Cloudflare, Vercel, Google Play, SigNoz, Rundeck, and saved databases. Manage them in **Settings → Connectors** (**Connect**, **Configure → Agents can use**, `⋯` → Re-check / Sign in again / Sign out). GitHub also falls back to `gh` CLI or `GH_TOKEN`.
 
 <ConnectorGrid />
 
-## Settings → Connectors
+## Connector specifics
 
-**Settings → Connectors** has a search and filters for **Code**, **Cloud**, **Issues & Chat**, **Observability** and **Data**. **Connected** lists the connectors you're signed in to, with whom as; **Available** lists the rest, each with **Connect**. Connector status is checked only after first-run setup finishes. If you haven't signed in to GitHub separately or signed out, Sikemux checks your `gh` CLI sign-in or `GH_TOKEN` against `api.github.com` (or your GitHub Enterprise host).
-
-- **Connect** opens the connector's sign-in in a box over the window, which Escape closes: **Continue with** the service in your browser where it offers one, or the token form, with **Create a token** to make one on the service's site. After a sign-in in the browser, its page says it worked only once Sikemux is signed in, or why it didn't, with **Back to Sikemux**. Sikemux keeps the sign-in in the macOS Keychain, and in your account's vault when you're signed in.
-- **Configure** opens a connected row's settings in place. **Agents can use** turns a connector off: you stay signed in, agents lose its tools, and it costs nothing until you turn it back on. The row then says **Off for agents**.
-- The row's **⋯** menu has **Re-check sign-in**, **Sign in again** and **Sign out**, which forgets it.
-
-Rundeck and SigNoz sign in with a token or a key, or switch the form to a password: a username and password for Rundeck, an email and password for SigNoz. Signing in to SigNoz with the `signoz` CLI's key leaves the key in the CLI. Rundeck's **Allow plain HTTP on a private network** lets it reach a server without HTTPS, and only while every address that server resolves to is private or loopback.
-
-An agent's SigNoz tools list each service's server errors and its 4xx client errors, count logs and traces per group, take times such as `11:00Z` for today, and say why a search of logs or traces found nothing.
+- **GitHub (Agent identity):** create a private GitHub App in one click under **Configure → Agent identity** (pass an org name for org repos). Agents receive short-lived, per-command read/PR/issue/Actions tokens; `git push` and `gh pr merge` proxy through Sikemux with you as author and the App as committer.
+- **Bitbucket:** OAuth, Atlassian API token + email, or repo/project/workspace access token (needs write scope; Sikemux proxies `git push` and `git_commit(push: true)`).
+- **Forgejo / Gitea:** defaults to Codeberg; set any custom server URL and read/write token for PRs, issues, and Actions logs.
+- **AWS:** SSO profile picker from `~/.aws/config` sets default `AWS_PROFILE` for agents. Route 53 DNS changes require explicit card approval.
+- **Google Play:** imports a service account JSON key into Keychain to manage tracks, upload keystores, signing, and bundle uploads.
+- **Rundeck & SigNoz:** token/key or password sign-in; Rundeck supports private-network HTTP toggle and branch options; SigNoz exposes 4xx/5xx counts, grouped logs, and traces.
+- **Databases:** toggle **Agents may change data** per saved database ([Databases](/agents/databases/)).
 
 ## Remote MCP
 
-**Available** also lists 26 services that run an MCP server of their own: Asana, Atlassian, Canva, Context7, Datadog, Figma, Gmail, Google Calendar, Google Drive, HubSpot, Hugging Face, Intercom, Neon, Netlify, Notion, PayPal, PostHog, Prisma, Railway, Sentry, Slack MCP, Stripe, Supabase, Todoist, Webflow and WorkOS. **Connect** signs in with OAuth in your browser, or with a token where the service uses one. Figma, Asana, HubSpot, Slack MCP and the Google services sign in through Sikemux, so they need no OAuth app of your own. **Add Remote MCP** adds any other server that speaks Streamable HTTP: give it a name, its endpoint (HTTPS, or `http://127.0.0.1` for a local one) and, if its sign-in needs one, an OAuth client ID, then **Add & Connect**. A Microsoft 365 or Google MCP server signs in through Sikemux too, with no client ID; one you give is used instead. These show under **Custom MCP**.
+**Settings → Connectors → Available** includes 26 built-in Remote MCP servers (Asana, Atlassian, Canva, Context7, Datadog, Figma, Gmail, Google Calendar, Google Drive, HubSpot, Hugging Face, Intercom, Neon, Netlify, Notion, PayPal, PostHog, Prisma, Railway, Sentry, Slack MCP, Stripe, Supabase, Todoist, Webflow, WorkOS), plus **Add Remote MCP** for any Streamable HTTP endpoint (`https://` or `http://127.0.0.1`).
 
 <RemoteMcpWall />
 
-Each Remote MCP row has an **Agent trust level**:
+| Trust level | Allowed calls |
+| --- | --- |
+| **Read-Only** | Read-only tools on listed servers only; all others refused |
+| **Confirm Writes** (default) | Reads run automatically; writes, destructive tools, and custom servers prompt |
+| **Trusted** | Reads and writes run automatically; destructive tools still prompt |
 
-| Level | What agents may call |
-|---|---|
-| **Read-Only** | Only tools a listed service marks as read-only; everything else is refused |
-| **Confirm Writes** | Reads run on a listed service; writes, destructive tools and every tool of a server you added yourself ask you first. New rows start here |
-| **Trusted** | Reads and writes run without asking; destructive tools still ask |
-
-Agents running in **YOLO** mode also run non-destructive Remote MCP write and unverified-server tools without per-call approval prompts, while keeping **Read-Only** blocks, tool definition/schema drift prompts, destructive tool prompts, outbound budget holds and external-publish confirmations.
-
-**Refresh tools** reads the server's tools again. If a tool's definition has changed since you connected, the row says **Tool definitions changed** and calls to those tools wait until you **Approve changes**. **Remove server** in the row's **⋯** menu forgets a server you added.
-
-A few connectors keep settings under **Configure** that only you change, never an agent:
-
-- **AWS** has no token form. Pick the profile from `~/.aws/config` to sign in with, and Sikemux opens its single sign-on in your default browser. **Profile agents start on** sets `AWS_PROFILE` for every agent, unless your own shell sets one. Agents can list Route 53 hosted zones and their DNS records; a change to a record asks you first, on a **Route 53 DNS change** card that shows the profile, zone and values, and says when it replaces a record set already there, with **Apply DNS change** and **Cancel**.
-- **Rundeck**: an agent can create a new job (never replacing one already there), edit parts of a job without sending the rest back, or permanently delete a job with `rundeck delete`, and an answer too long to show is saved whole to a file it can read. **Branch options** names the job options that say which branch a run deploys.
-- **Google Play** signs in with a service account's JSON key: type the path to the file you downloaded from Google Cloud, and Sikemux copies the key into the Keychain, so you can delete the file. Invite the service account in Play Console, under **Users and permissions**, with release rights for your apps. Agents can then read an app's tracks, make or keep an upload keystore whose password only Sikemux holds, sign a bundle with it, and upload a bundle to a track.
-- **Forgejo** serves Gitea too, since Forgejo keeps Gitea's API. Its **Server** is Codeberg unless you type another, such as `gitea.com` or your company's own, and each server keeps its own accounts. Make the token in the server's **Settings → Applications** with read and write access to repositories, issues and notifications. Agents get pull requests, issues, comments and Actions runs with their jobs' logs; Actions needs a server recent enough to have them in its API.
-- **GitHub** can give your agents an identity of their own, a GitHub App you make in one click. Under **Agent identity**, **Create GitHub App** opens GitHub with a private App already filled in: it may push, open and merge pull requests, work on issues and rerun Actions, and it can't change a repository's settings, secrets or environments. GitHub suggests a name you can change. Confirm it there, then pick the repositories agents work in. A private App installs only on the account that owns it, so for an organization's repositories, type the organization's name before you press **Create GitHub App**. Only the organization's owners and App managers can make its App, so ask one of them if you are neither. Each App gets a row of its own that says who owns it and how many repositories it is installed on. **Install on more repositories** goes back to GitHub, and **Forget** removes the App from Sikemux on every computer that has it. The App stays on GitHub until you delete it there. In each repository, agents act as the App installed on it, and when two are, as the one its owner owns. Sikemux keeps each App's private key in the Keychain and your vault, and the tokens it makes from it last an hour and reach one repository. An App an organization owns goes into your vault like your own.
-- **Bitbucket** signs in through your browser, or with a token: an Atlassian API token with your account's email, or an access token a repository, project or workspace admin made, with no email. An access token shows on Bitbucket as a bot of that repository's own, so its pushes show under the name its maker gave the token. Give either one write access to repositories so Sikemux can push with it.
-- **Database** lists the databases agents can reach, each with **Agents may change data** and **Remove**. See [Databases](/agents/databases/) for how agents propose new ones.
-
-An agent that needs connectors you aren't signed in to puts a [sign-in card](/agents/chats/#when-the-agent-asks-you-something) in its chat, with **Sign in** for each. It can't sign in for you.
+In **YOLO** mode, non-destructive writes and custom-server tools run without per-call prompts while preserving **Read-Only** blocks, schema-drift prompts (**Refresh tools** / **Approve changes**), destructive prompts, outbound budgets, and external-publish confirmations.
 
 ## Account vault
 
-Once your computer is signed in to your Sikemux account, its connector sign-ins and saved database logins move into the account's vault. Each one is sealed with a key the accounts server is never sent, so the server keeps them for you but can't read them. Your computers trust the server's list of which computers are on your account, though: a server that lied about that list could be handed the key. The computer keeps its own copy in the Keychain, and Sikemux updates that copy whenever a sign-in changes.
+Signed-in hosts E2E-sync connector sign-ins and saved database logins via an account vault (server never receives the key; local copies stay in Keychain).
 
-The first computer on your account makes the vault and shows a recovery key at the top of **Settings → Connectors**. It's shown once. Save it somewhere only you can reach: if every computer that holds the vault is lost, it's the only way back in. **I saved it** hides it. A computer that joins later gets the vault's key from one that already holds it. Until then the page says connector sync is waiting for this host, and **Open the vault** takes the recovery key. Once all is well, the vault is one quiet **Connector sync** line at the foot of the page; **Manage** opens it.
-
-When you sign a computer in, the sign-ins it already has move into the vault once. If two computers are signed in to the same account on the same service, the newer token is kept. Different accounts stay separate sign-ins.
-
-Your account is the trust: a connector you sign in to on one computer is signed in on every computer on your account, for every agent there, with nothing to allow. Each connector shows who it's signed in as and **Sign out**, which signs it out on every computer and removes it from the vault. Every use is logged with the agent, the computer and the time, on the **Connectors** page at [app.sikemux.com](https://app.sikemux.com), which shows each sign-in with its service's logo, its total uses, and the agents and hosts that used it.
-
-### Keeping a sign-in on one computer
-
-Some sign-ins should never leave the computer they were made on, such as a work account on a Mac you also use for your own projects. Sikemux can't tell which those are, so you mark them.
-
-- **Keep on this host only**, under a connector's **Configure** or its **⋯** menu, takes its sign-in out of the vault, and it keeps working on this computer. Every other computer on your account loses its copy, so Sikemux asks first. The row then says **Locked on this host**.
-- Turning it off again puts the sign-in back, and every computer on your account can use it again. Sikemux says it synced only once the vault has it.
-- **Keep new sign-ins on this host**, under **Connector sync**'s **Manage**, keeps each sign-in this computer sees for the first time out of the vault. It's off unless you turn it on, and turning it on or off later doesn't move the sign-ins you already have.
-
-The marks belong to the computer, so they stay when it signs in to another account or the vault is made again.
-
-The inbox tells you when the recovery key hasn't been saved yet.
-
-Some services, such as Atlassian, void a sign-in's old token each time they hand out a new one. Only the computer that made the sign-in, or last signed in to it again, renews it. It shares the fresh token with the others, so they never sign each other out. If that computer leaves your account, another one takes over. Removing a computer from your account also replaces the vault's key, so the removed computer can't open the vault again.
-
-AWS profiles stay in the AWS CLI's own files on each computer, and agent sign-ins such as Claude Code's or Codex's are never put in the vault. A computer that isn't signed in to an account keeps its sign-ins in its own Keychain only.
-
-## How agents use their own GitHub App
-
-In a repository one of your agents' Apps is installed on, each `git` and `gh` an agent runs gets a token from Sikemux for that one command, in place of your keychain, your SSH key and your `GH_TOKEN`. That token reads the code and works on pull requests, issues and Actions. It can't push, and it can't make or edit a release. Your own terminals and the GitHub panes keep your sign-in.
-
-An agent's `git push` still works as git always has, with its checks and hooks. The push goes to Sikemux, which sends the same changes on to GitHub with a token only Sikemux holds, for that one push. `gh pr merge` is merged by Sikemux the same way. Commits made there keep you as author and name the App as committer.
-
-A repository without the App works as before.
-
-## How Sikemux pushes to Bitbucket
-
-Bitbucket has no identity for your agents, so Sikemux pushes with your own sign-in, and only Sikemux holds it. Once Bitbucket says an account you signed in with can push to a repository, an agent's `git push` there goes to Sikemux, which sends the same changes on to Bitbucket. `git_commit` with `push` and the land queue's push go the same way. With several accounts, Sikemux pushes with the first one, your default first, that can.
-
-Nothing else changes for the agent: it fetches with your own git setup, such as your SSH key, its commits show you, and it works on pull requests through the connector's tools, which can also mark one as a draft or publish it. If Bitbucket refuses the sign-in, the push fails and says to sign in to Bitbucket again here.
+- **Recovery key:** shown once on the first host under **Settings → Connectors** — save it offline (**Open the vault** restores access if all hosts are lost).
+- **Per-host locks:** enable **Keep on this host only** (per connector) or **Keep new sign-ins on this host** (**Connector sync → Manage**) for credentials that should never sync.
+- **Token rotation & audit:** only the originating host refreshes rotating tokens (e.g., Atlassian); removing a host rotates the vault key. Every connector call is audited at [app.sikemux.com](https://app.sikemux.com) → **Connectors**. AWS profiles and CLI agent logins (Claude/Codex) stay local and never enter the vault.
 
 <FaqList items={CONNECTORS_FAQS} heading="Frequently asked questions" />
 
 <Cards>
   <Card icon="database" title="Databases" href="/agents/databases">
-    What agents can do with the PostgreSQL, MySQL, and SQLite databases you saved.
+    PostgreSQL, MySQL, and SQLite access and read/write controls for agents.
   </Card>
   <Card icon="onepassword" title="Secrets from 1Password" href="/agents/secrets">
-    Keep keys and tokens in 1Password and give Sikemux only an op:// reference.
+    Reference secrets via op:// without exposing raw values to agents.
   </Card>
 </Cards>

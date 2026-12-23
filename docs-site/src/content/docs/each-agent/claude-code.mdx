@@ -3,57 +3,33 @@ title: Claude Code
 description: "Run Anthropic's Claude Code CLI in Sikemux with parallel git worktrees, multiple accounts, plan usage limits, Auto and YOLO modes, and shared skills."
 ---
 
-Claude Code is Anthropic's coding agent. Sikemux runs the `claude` CLI you install, signed in with your own Claude subscription or Anthropic Console key.
+Claude Code is Anthropic's coding agent, using your own Claude subscription or Anthropic Console key.
 
 ## At a glance
 
 | | |
 |---|---|
 | Command | `claude` |
-| Chat in Sikemux | Yes, and its own TUI |
-| Permission modes | Normal, Auto and YOLO |
-| Effort levels | low, medium, high, xhigh, max |
-| Several accounts | Yes |
-| Plan limits in the rail | Yes |
+| Interface | Structured chat (`stream-json`) and TUI |
+| Permission modes | Normal, Auto, YOLO |
+| Effort levels | `low`, `medium`, `high`, `xhigh`, `max` |
+| Multi-account & limits | Yes (7-day window in the rail) |
 
-## Install
+## Install & sign in
 
-Click **Install** beside Claude on the welcome screen, or run the official installer yourself:
-
-```bash
-curl -fsSL https://claude.ai/install.sh | bash
-```
-
-It installs to `~/.local/bin/claude` and keeps itself up to date. Sikemux also finds Claude in `~/.claude/local/claude`, `~/.claude/bin/claude`, on your `PATH`, and in the pnpm, npm and bun global folders.
-
-## Sign in
-
-Claude signs in through its own flow in your browser:
+Click **Install** on the welcome screen or run:
 
 ```bash
-claude auth login
+curl -fsSL https://claude.ai/install.sh | bash   # ~/.local/bin/claude (self-updating)
+claude auth login                                 # Claude subscription or Anthropic Console
 ```
 
-You can choose your Claude subscription or the Anthropic Console (API billing). Sikemux never stores your Claude credentials. To check whether you're signed in, Sikemux asks `claude auth status`. After first-run setup, Sikemux reads Claude's saved OAuth token only to ask Anthropic's usage endpoint for your plan limits and resets, and keeps it nowhere.
+Sikemux also detects `claude` in `~/.claude/local/claude`, `~/.claude/bin/claude`, `PATH`, and global pnpm/npm/bun directories. Auth is checked via `claude auth status`; Sikemux never stores your credentials (it reads Claude's saved OAuth token only in memory to query Anthropic's usage endpoint for rail limits).
 
 ## How Sikemux runs it
 
-A Claude chat speaks Claude Code's stream-json control protocol, the protocol Anthropic's own Agent SDK uses with the `claude` binary. That's how Sikemux streams Claude's replies, tool calls and thinking into the chat, answers its permission questions, and lets you steer it mid-reply.
+- **Protocol:** Structured chats speak Claude Code's `stream-json` control protocol for streaming, tool folds, permission prompts, and mid-turn steering. Switch to **TUI** for Claude's native terminal UI.
+- **Accounts & limits:** Each account is an isolated `CLAUDE_CONFIG_DIR` folder (**Settings → Agents → Claude → Add**). The rail's **Limits** totals your 7-day window across accounts, with per-account breakdowns on hover.
+- **Skills:** Sikemux passes its skills library as a Claude plugin without touching `~/.claude`. If Claude saves a skill locally, Sikemux offers **Move into Sikemux** (or **Give to every agent** in **Settings → Skills**).
 
-Switch to **TUI** to run `claude` in a terminal instead, with everything Claude's own interface offers.
-
-## Accounts and limits
-
-Each Claude account is its own `CLAUDE_CONFIG_DIR` folder, so you can keep a personal and a work account side by side. Add one in **Settings → Agents**: open Claude's row and choose **Add** under **Accounts**.
-
-The rail's **Limits** shows how much of Claude's 7-day window is left, added up across your accounts, with each account's own line when you hover. If Claude doesn't report limits for a moment, the rail says so and offers a refresh.
-
-## Skills
-
-Claude gets the Sikemux skills library as a Claude plugin, alongside the skills you already have. Sikemux never writes into your own `~/.claude` folder.
-
-When Claude, or any other agent, saves a skill in its own folder, only that agent has it. Sikemux says so and offers **Move into Sikemux**, which puts it in the library for every agent's next session.
-
-**Settings → Skills** lists the library. Click a skill to read its instructions, with when to use it and where it came from; **Write one** or **Install** from a folder or a Git link adds another, and a skill only one agent has offers **Give to every agent**.
-
-See [Claude Code on sikemux.com](https://sikemux.com/agents/claude-code) for an overview of running Claude Code in Sikemux.
+See [Claude Code on sikemux.com](https://sikemux.com/agents/claude-code).

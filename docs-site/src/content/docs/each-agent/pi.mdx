@@ -10,41 +10,24 @@ Pi is a minimal terminal coding agent.
 | | |
 |---|---|
 | Command | `pi` |
-| Chat in Sikemux | Yes, over Pi's RPC mode |
+| Interface | Structured chat (`pi --mode rpc`) and terminal tab |
 | Permission modes | Normal and YOLO |
-| Effort levels | off, minimal, low, medium, high, xhigh, max |
-| Several accounts | No |
+| Effort levels | `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` |
+| Multi-account | No |
 
-## Install
+## Install & sign in
 
 ```bash
-curl -fsSL https://pi.dev/install.sh | sh
+curl -fsSL https://pi.dev/install.sh | sh   # requires Node 22.19+ (installer can install it)
 ```
 
-Pi needs Node 22.19 or later, and its installer can install Node for you.
+Pi signs in inside its own terminal: run `pi`, type `/login`, and pick a subscription or API key provider. Sikemux checks auth state with `pi auth check`.
 
-## Sign in
+## Chat & terminal
 
-Pi signs in from inside its own terminal. Start `pi`, type `/login` and pick a subscription or an API key provider. Sikemux has no **Sign in** button for Pi.
+- **RPC chat:** Shares Pi's terminal session files. Supports streaming, tool folds, mid-turn steering, queuing, stop, and message editing (which forks a new session at that turn). Earlier terminal sessions open directly as chats.
+- **Commands & extensions:** `/compact`, `/name`, `/status`, extension commands, prompt templates, and skills work in the composer (messages queue while compacting). Extension dialogs surface as Asks; status lines/widgets/titles are omitted. If Pi skips untrusted project settings, run `pi` in that folder, run `/trust`, then start a new chat.
+- **Permissions:** **Normal** prompts before commands, edits, and extension tools (reads/searches pass); **YOLO** asks nothing. Pi has no built-in sandbox, so Normal prompts are the guard. Sikemux MCP tools and skills library are passed automatically.
+- **Terminal tab:** Launch via **+ new Pi** (`⌘⇧N`). Crashed tabs relaunch on the same session; sleeping tabs auto-resume on focus, **Wake**, or incoming messages from you or another agent.
 
-Sikemux checks Pi's sign-in with `pi auth check`: ready, not signed in, or credentials that no longer work.
-
-## Chat
-
-A Pi chat is Pi in its RPC mode, on the same session files as Pi's terminal. It streams text and thinking, shows tool calls and edits, and lets you steer a running turn, queue messages and stop. Edit a message to go back to it: Pi forks a new session there. Pi's earlier sessions, including ones you started in its terminal, open as chats with their history.
-
-The model picker lists what Pi can use with the sign-ins it has, and its effort column lists the thinking levels that model takes. `/compact`, `/name` and `/status` work in the composer, along with Pi's extension commands, prompt templates and skills. Your message waits while Pi compacts and goes in once it has finished.
-
-**Normal** asks before commands, file edits and other extension tools; reads and searches go through. **YOLO** asks about nothing, as Pi does on its own. Pi has no sandbox of its own, so a Normal chat's protection is the question. Sikemux's tools are available in the chat.
-
-Extension dialogs show up as questions, and you type your own answer to an `input` or `editor` one. Status lines, widgets and terminal titles from extensions have no place in the chat. If Pi says it skipped a project's settings because the folder is not trusted, run `pi` there, use `/trust`, then start a new chat.
-
-## Terminal
-
-Start one from **+ new Pi** in ⌘⇧N; it runs in its own terminal, where you use it as you would anywhere else. If Pi crashes, Sikemux starts it again on the same session, below its old screen. After it sleeps or Sikemux restarts, it starts again on its session when you next show its tab; one put to sleep while you are looking at it shows **Wake**. A message to a sleeping Pi, from you or from another agent, wakes it in its terminal and types the message in once Pi is ready.
-
-## Skills
-
-Sikemux hands Pi its skills library each time it starts it, alongside the skills Pi already has.
-
-See [Pi on sikemux.com](https://sikemux.com/agents/pi) for an overview of running Pi in Sikemux.
+See [Pi on sikemux.com](https://sikemux.com/agents/pi).

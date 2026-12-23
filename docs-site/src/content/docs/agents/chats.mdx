@@ -3,383 +3,98 @@ title: Chats and terminals
 description: "Run coding agents in structured Sikemux chats or terminal tabs, steer running turns, answer permission asks, snooze tasks, and move chats across hosts."
 ---
 
-Start an agent with `⌘N`. Each agent opens in the chat Sikemux draws for it. A chat you open yourself, with `⌘N`, **New chat** or the agent picker, starts its agent at once, so it is ready by the time you send; one left empty with nothing sent for 5 minutes goes to sleep and starts again as you begin writing. A chat that opens by itself, such as in a project with nothing open, starts its agent only as you begin writing. A chat idle for 2 minutes goes to sleep too, open on screen or not, so it holds no memory while it waits. It stays awake while it works, runs a background task, or has a draft in its composer, and a chat you started stays awake until you have seen its last answer. Agents that cannot load a saved conversation, such as some ACP agents, never sleep this way. A chat that went to sleep shows its chat as it was and wakes as you begin writing to it, or when a trigger or another agent writes to it. It wakes on the same conversation, so its prompt cache still holds and the answer comes back about as fast as from a chat that never slept. On a Mac, a new chat shows a calm field of particles and the Sikemux mark, which stir near the pointer, until the first message.
-
-## GUI and TUI
-
-The **GUI / TUI** switch at the top of an agent swaps between:
-
-- **GUI**: Sikemux's chat, with the transcript, tool calls, questions and the composer.
-- **TUI**: the agent's own terminal interface, running in a Sikemux terminal.
-
-Switch while the agent is idle: while it works, the switch is greyed out until it finishes its reply.
-
-What you typed but did not send comes with you. A draft in the composer waits at the TUI's prompt, unsent, and what is typed in Claude's input box comes back to the composer.
-
-## The composer
-
-- `↑` in an empty box brings back what you sent before, and `↓` goes forward again.
-- `/` at the start of a message lists Sikemux's own commands, then the session's commands and skills, your Sikemux skills library among them. `/side` opens a side chat (see below), `/model` opens the model picker, `/clear` starts a fresh chat with the same agent, account and model, `/fork` goes on in a new chat that takes this one's words along, and `/yolo` turns asking before acting off or on. A session command or skill you pick goes in as a chip, like a mention. A command the session doesn't have isn't sent: it stays in the draft, and the composer says so.
-- `@` names another agent, in this project or any other, or an earlier chat to open again. Agents come in one list, this project's first, each row naming its project, with its coloured folder, after its title, and agents on your linked hosts are listed too, as the tab rail lists them. A closed agent keeps its name, so `@` finds it by that name and opens its chat again.
-- `$` anywhere in a message searches your Sikemux skills library by name and description, and puts the skill in as a chip, for every agent. It works the same in the composer on your phone.
-- `#` hands over a GitHub, GitLab, Bitbucket or Forgejo issue, and `!` a pull request.
-- `+` attaches a file or folder from the project.
-- Every file you attach, drop, paste or pick shows as a pill in the message, where the cursor was, and the agent reads it at that place. Taking off the pill or its tile takes off both, and undo brings both back. Cut or copy text holding pills and paste it in any other message box, and the files come along.
-- Drag an agent or chat from the tab rail onto a composer to hand it over as context. An open agent goes in as an `@` chip at the cursor, and the agent you are writing to learns how to read what it said; a closed chat opens again for the message, as with `@`. A teammate on another host goes in by its name and host; another host's agents outside your team can't be handed over.
-- `&`, or **Stash** beside **+**, opens your [Stash](/getting-started/stash/), what you shared to Sikemux from your phone; the item you pick goes into the message as a chip. `⌘S` stashes the message you are writing for later.
-- A picture you paste, drop or add with the `+` button is numbered, and shows up as **Image 1**, with a small copy of the picture, where the caret was. The agent sees each picture at that spot in your message, just as a terminal agent would. Click a picture above the box to see it at full size. On your phone a picture you add is named the same way, as **[Image #1]** where the caret was; delete the tag and the picture comes off the message.
-- On a Mac, the camera beside the mic takes a **SnapShot**: a picture of the window you were in just before Sikemux, such as a browser or a simulator, put in the draft like any picture; hover it to see which app's window it takes. `⌘⇧2` does the same from any app, sending the window in front to the project's front chat, bringing Sikemux forward and saying which chat it went to; change the keys under Keyboard shortcuts. The agent is also told the app's name and the window's title, and, when Sikemux is allowed **Accessibility** in System Settings > Privacy & Security, the text the window shows and where each piece sits. The first SnapShot asks for **Screen Recording**; allow it, then quit and reopen Sikemux. SnapShots need macOS 14 or later.
-- What you pick stays in your message as a chip. Backspace once selects a chip, and again removes it.
-- On your phone, `@`, `#`, `!` and `+` open the same lists above the composer; tap a kind at the top to switch to it. A backspace into a chip there removes it at once.
-- A sent message keeps its chips, on the Mac and the phones: the ask it answers shows with a bell, and each skill it names with a book.
-- The line under the composer shows **listening for 3** with the marks of the project's timers and webhooks when it has any; hover it to list them, and click it to open Project Home's [Automation](/agents/playbook/#automation).
-- The ring beside the model shows how full the agent's context is. For Claude Code it fills toward where Claude will compact the conversation on its own, near 150K tokens, or near 250K on a Fable model, rather than toward the model's whole window: Sikemux starts every Claude Code chat with that point, whatever your `autoCompactWindow` setting or the model's 1M window, and tells Claude to keep your own messages and what is still open through each compaction. Hover it to see **Until compaction**: the tokens used out of that point, the model's whole window, and what the session has cost. The ring shows from a chat's first turn, and on a chat you open again before it sends anything, and catches up as soon as a compaction ends. Once Claude Code, Codex or Muse has compacted the conversation to make room, the ring holds how many times, and hovering it says when it last did. Many compactions in one chat mean the agent has lost detail, so a fresh chat may serve better.
-- `/compact` summarizes the conversation so far to free up context, in every chat agent, each with its own compaction: Hermes calls it `/compress`, and `/compact` runs that. A Claude Code chat over 150K tokens left idle compacts by itself while its prompt cache is still warm, before it sleeps or before the cache's hour runs out, so coming back to it later does not send the whole conversation again uncached. The chat you see keeps every message either way. When that could not happen, such as while the Mac slept, the context ring under the composer turns purple with the chat's size beside it. Click it: it says "Cache expired 2 h ago · your next message re-reads all 152K tokens", and **Summarise the chat before your next message** is on, so your next message first summarises the chat and then goes. Turn the switch off to keep the full history for that message. The phone shows the same in the chat's settings.
-- The chip under the composer names the chat's model and, after the gauge, its effort, such as **Opus 5.5 ◔ High**. A new chat shows its trust mode, model and effort as soon as it opens, and says so when the agent no longer offers the model or effort it remembered. It opens the model menu: the agents down the left, the agent's models in the middle under a search field, each with its maker's mark in colour, and the effort on the right, each step with its strength bars. The agent's accounts are chips under the search. An agent that isn't installed or signed in shows a 1-click install or sign-in welcome card, on linked remote hosts as well as this host, and model-read errors surface a **Try again** action instead of stalling; the **+** at the foot of the agents adds a provider. `⌘1` to `⌘4` pick the first four models, and `←` `→` step the effort while the search is empty. A model with no effort says so in that column.
-- On your phone the same chip opens a sheet: the agents along the top, a search over the agent's models, then the effort steps and the speed. Typing in the search hides the effort and speed until you clear it. A new chat's chip works the same way before you send its first message.
-- When the chat's model can run faster, the foot of the model menu has a **Standard | Fast** switch. Claude Code offers it on the models it lists as supporting fast mode, Codex on the models it lists a faster service tier for, so it follows each agent's own list. Fast answers sooner and costs more; it applies from the next turn and lasts for that session, and the switch shows once the chat has started.
-- Once a Claude Code or Codex reply ends in a chat you have open, the empty box may show what the agent expects you to send next, with `Tab` after it. `Tab` puts it in the box to change or send; `Esc` hides it until the next reply. It goes when you type, attach something, or the agent asks you something. A turn that was stopped or failed gets none, and neither does one that spends usage credits. A chat you open later gets one only while its agent is awake and its prompt cache is still warm. For Codex it costs one short, low-effort model call after each reply, and older Codex versions offer none.
-- Selections from terminals, problems and logs can be sent to any agent. They land in its draft, or are typed into its CLI when it runs in its terminal.
-
-## While the agent works
-
-| You press | What happens |
-|---|---|
-| `Enter` | Sends it now, steering the agent in the middle of its reply |
-| `⌘Enter` | Your message waits and is sent when the agent finishes its reply |
-| `⌘Enter` in an empty box | Sends the messages that were waiting, now |
-| `Esc` in an empty box | Stops the agent's reply |
-
-To swap the two, set **Settings → Agents → Chats → Pressing ↵ while an agent works** to **Waits for the turn**. An agent that can't be steered always queues. Sending from your phone follows the same setting, and so do the composer of an ask and the one floating over an artifact, where `⌘Enter` does the other. The list of waiting messages above the composer, on the Mac and the phones, also holds what other agents and triggers sent while the agent worked, which reach it with its next turn.
-
-Stopping an agent, with Stop, `Esc` or another agent's `agent_stop`, also cancels a chat's resume set for when its usage limit resets.
-
-The line under the reply says what the agent is on: the step of its plan, or else the command it runs, the agent it waits for, or why it retries, and for how long.
-
-## How a chat stands
-
-The last line of every chat says how its turn stands, in one of six states:
-
-| State | Says | What you can do there |
-|---|---|---|
-| **Working** | the step of its plan it is on, and for how long | |
-| **Waiting** | what it waits on, such as CI, a deploy, a set time, or another agent: a worker it started, or the lead that has a question it stopped for, and how long that has gone against how long it usually takes | |
-| **Needs you** | the question or permission it waits on, and for how long, such as 42m, 21h or 3d | |
-| **Done** | where the work is (no changes, uncommitted, committed, landed, on staging, shipped) and how its checks went | the next step, such as **Commit**, **Push**, **Deploy to staging**, **Ship to production…** or **Roll back** |
-| **Stopped** | what it left open, with nothing set to wake it | **Carry on** |
-| **Failed** | why, such as Claude's usage limit and when it resets, or that the account's plan is unpaid | another account, sign in, retry, or reconnect |
-
-A lead that starts agents of its own, such as the Chief, ends **Done** on where the work of the agents it started for your latest ask stands: the least far along of theirs, such as **uncommitted** while one of them has not committed yet. That line has no button; each of those agents' own lines keeps its. It says **no changes** only when neither the lead nor they changed anything.
-
-On your phone the same line ends the chat, with the same buttons; over an ask docked in the chat it says only **Needs you** and how long the ask has waited. A step's button sends that step to the agent as your message. The purple one is the next step. An agent running in its terminal (TUI) shows the same words after its name at the top of the pane.
-
-## Triggers
-
-An agent can set a trigger on its own chat, to be sent a prompt later: once, such as "check the deploy in 20 minutes", or on a schedule, such as every hour or each weekday at 9:00. Ask it to, in your own words.
-
-At the right of the composer's footer, opposite the chat's folder and branch, a quiet count of the chat's triggers and the project's automations; click it for the list, one line each with when it next fires, and rest the pointer on one for its details. **×** removes one. When a trigger fires, its message arrives in the chat folded to the trigger's name; click it to read the prompt, and an agent that was asleep wakes for it. Your phone folds scheduled triggers the same way. On both the Mac and your phone, a webhook trigger shows as an event card instead of the raw request, with the sender's mark, the trigger's name and time, a summary of what happened, and **Prompt** and **Payload** folds. A time that passes while the host is off fires once the host is back: a one-time trigger always, a repeating one only within 15 minutes of its time.
-
-A trigger can also fire on a [mod's](/getting-started/mods/#agents) data: each time someone other than the agent adds or changes documents in one of the mod's collections, naming them.
-
-An agent that pushed can end its turn on CI instead of watching it: its trigger fires once CI on that commit ends, with how it went. Runs its push didn't start, such as Dependabot's, scheduled ones and ones started by hand, don't count, and a CI that hasn't ended after 12 hours ends the trigger. When the CI ends, you get one notification, but none on a phone that has that chat open.
-
-The same goes for anything else an agent waits on. Rather than checking again and again, each check a turn that costs tokens, it parks on a build or other run it started, ending its turn until the run finishes or prints what it waits for, or on another agent, until that agent finishes or asks you something. Sikemux starts its next turn when that happens, saying what happened, or after a timeout, two hours unless the agent sets another. While it waits, the chat says what on, and its row shows it waiting. If Sikemux restarts while an agent waits on a background task of its own, the agent is woken with a note saying so.
-
-Closing the agent ends what it was waiting on: its triggers on CI, runs and checks, and its repeating polls. Its one-time and daily timers stay. When one comes due on time it takes the chat up again and fires there; one that comes due late, such as while the host was off, is skipped. **Recent** keeps the chat while timers wait, with a clock and their count on its row; rest the pointer on the row to see them, and **×** beside one removes it for good. They still count toward the 20 a chat holds. A webhook trigger keeps its address, and the requests that arrive while the chat is closed wait for it: taken up again, it gets each in turn, the last 10 at most, and is told how many older ones were dropped.
-
-For recurring work that shouldn't depend on one chat, such as triaging new issues every morning, ask the agent to give the trigger to the project rather than its chat. Each time it fires, it adds a task to the project's [Tasks](#tasks) as if you added it, and an agent starts on it. While the task it added last is still open, a firing goes to that task instead of adding another, and the agent working it is told, so the same work never starts twice. These triggers, like every other, are listed under Automation in [Project Home](/agents/playbook/#automation)'s Settings, where you can pause or remove one; they stay after the agent that set them closes.
-
-## Editing a message you sent
-
-In a Claude Code, Codex, OpenCode, Muse or Pi chat, click the pencil under a message you sent, **Edit message**, while the agent is idle. Change it and press `Enter`; `Esc` leaves it as it was. The chat goes back to that message: the replies after it are dropped, and your new text is sent in its place.
-
-## Replying to an answer
-
-Hover over the end of an agent's answer and click the arrow beside the copy button, **Reply**, or hover a paragraph, any bullet (including each nested bullet on its own) or a table and click **Reply to this part**. On a quote or a table in a chat answer, a **Copy** button sits under its reply button (copying a quote as plain text, or a table as Markdown; on your phone, blockquotes show the same **Copy** button). The quoted text appears above your draft; the × takes it off. When you send, the agent gets the quoted words with your message, so it knows which part you mean, and your sent message shows it as a pill; click the pill to go to the passage it quotes.
-
-## Side chats
-
-To ask something aside without derailing a chat, type `/side` in it, or `/side` and your question. A new chat opens beside it with the same agent, account, model and project, and is listed under the main chat. Its first message carries the main chat's latest exchanges and tells the agent how to read more of it; the main chat carries on and isn't told. The side chat's header says **side of @Name**; click it to go back to the main chat. On the phone, send `/side` the same way and the side chat opens.
-
-## Subagents
-
-When an agent hands part of its work to subagents, each one shows in the chat as a card with its name, its task and how it stands: working, done, failed, lost or stopped, with its tool calls and tokens. Each card and its row above the composer show the subagent's model. Antigravity's subagents show the same way, with their own work. Click a card to see what that subagent did. While any are still working, they are also listed above the composer, where **×** stops one of Claude Code's alone and the chat works on without it.
-
-Background tasks the agent started, such as a command it left running or a watch, show above the composer while they run. Once they end, the ones that ended in the same turn fold into one line in the chat: how many there were, a dot for each (green done, grey stopped, red failed) and how they ended, such as **5 done · 2 watches stopped**. Click it to list them; a task that ran the same way more than once is listed once with **×2**. On a phone the line opens a sheet with the list.
-
-## Messages between agents
-
-When agents on a team message a chat, what they say folds to one line, so your prompt and its answer stay close together. The line shows who wrote, as the agent's pill, how many messages there are, the first words of the latest of them and how long it went on. A pill opens that agent in one click, wherever an agent is named, including agents on your linked hosts: on an ask, in a message, in @Chief's away summary or in Git history. Click the line to open it where it is, on the last five messages; **Show N earlier** brings the rest. While find is open in the chat, these lines stay folded until you click them.
-
-Everything in a turn another agent started folds except that turn's last message, and a message that arrives while the agent answers you folds on its own. Whatever stays in view ends the line, so a long job reads as its answers with one line between each.
-
-What wakes an agent without you waits a moment after the agent's last turn ends, so what arrives close together is read in one turn: a worker's report or question, a message from its lead, or work you asked for waits a second and a half; a trigger or Sikemux's own note waits 30 seconds. Your messages and answers to an agent's question go at once. After 20 turns in a row that nobody wrote, the rest wait for you, except reports from the agent's own workers: the agent shows as needing you in the inbox, and anything you write to it lets it go on.
-
-When a lead starts a worker, its chat shows the worker's name, task and model from that moment, such as **start @Rohan Fix the cart total · Opus 5.5**. A lead can name the agent and model, or only the kind of work, such as engineering, design, review, research, writing or triage, and Sikemux picks the agent and model for it; when that one is out of its limits, signed out or not allowed in the project, it moves on to another, from another lab if need be. The worker's reports show there as messages from it, and a report that its work landed says what landed. When an agent answers another and has nothing more to say, its turn folds and shows **Sent to @Name**, which opens.
-
-A worker whose turn ends on something set to wake it, such as a trigger, a run or its commits in line to land, asks nothing and wakes nobody: its row says what it waits on, such as **Waiting to land on main · 2nd in line**, or **Waiting on** and the trigger's title while it watches with a repeating check, also after each turn the check starts that ends with it still waiting. A worker that ends its turn saying it waits, with nothing set to wake it, is sent back once to set something; if it does that again, its lead hears at once. A turn that ends with no answer sends its lead nothing.
-
-Its lead hears at once when it fails, stops, asks something, has its land sent back or ends a turn that changed nothing. When it finishes calmly with its work landed, or a land goes in, the lead hears with its next turn, or after 5 minutes, and that report shows as a line in the lead's chat; a lead with one open worker hears at once. A lead also hears, once, when a worker sits idle for 5 minutes with commits that never landed or changes it never committed, and once when a worker has watched a repeating check for an hour. Once a lead has closed, all of this goes to the project's @Chief. A lead's turn that a worker started may end without a reply when nothing changed for you, and sends no notification.
-
-An agent that has been working for 30 minutes without calling a tool, such as one stuck behind a build waiting in line, is said to be stalled. Sikemux tells its lead once, which wakes the lead even if it is asleep. With no lead open, the project's @Chief is told instead; only in a project with no chief does the agent show in the inbox under **Needs you**, until it calls a tool again or its turn ends.
-
-A lead can stop an agent it started, or one further down its team, with `agent_stop`: that ends the turn and leaves the chat and its checkout as they are. The stopped agent starts again only when the agent that stopped it, a lead above it or you write to it. Other messages and triggers wait until then, and a land or commit already in line goes on.
-
-Once your last message has scrolled off the top of the chat, a strip over the transcript says what you asked. Click it to go back to that message.
-
-## Sharing a chat
-
-The share button at the top of a chat makes a link to it. Pick how long the link works, 1 hour, 24 hours or 7 days, and **Who can read**: **Anyone with the link**, the default, or only people signed in to Sikemux; you can switch it while the chat is shared. Then **Create link**. Sent in a chat app, the link previews as **Shared chat**, with Sikemux's icon. Whoever can read it sees the chat as it happens, from its start. A link anyone can read opens in any browser, with no Sikemux account; one for Sikemux accounts asks the reader to sign in first. They see everything the agent read and ran, including what's in your files, so share with care. While it is shared, the button shows how many people are watching; click it to copy the link again or **Stop sharing**.
-
-People signed in to Sikemux with the link can also write to the agent, while your computer is online, and give a name to sign it with. Sikemux can't check that name, so it always shows marked as a guest's, such as "Alex · guest". Their message doesn't reach it straight away: it waits over your composer under **From guests**, on the Mac and the phone, and they see it waiting too. You get a notification, and the agent shows as needing you until you deal with it. **Send** gives it to the agent as your own message, running with the chat's current permission mode, so read it first; **×** dismisses it. Up to 10 wait at once, of up to 10,000 characters each. They can't answer the agent's questions or attach files. Stopping the share dismisses whatever still waits.
-
-## Code in a reply
-
-When Sikemux leaves sentences out of an answer because they rest on no source, a quiet line under the answer says how many, such as **2 sentences with no source left out**. **Show** puts them back where they stood, faint, and **Hide** takes them out again; this works on your Mac and your phone, and a shared chat's page lists them under the answer.
-
-A code block in a reply shows its language's icon at the top. The wrap button beside it wraps long lines to the chat's width, and the copy button copies the code, showing a tick once it has. A long block scrolls inside itself when a scroll starts over it. Level-three headings (`###`) in a reply show as numbered sentence-case titles with a quiet italic aside when they end in italics.
-
-## Images and artifacts in a reply
-
-Standalone images, screenshots, charts and HTML `<picture>`/`<img>` tags in an agent's reply render inline in the chat (including relative paths, `~/` paths and paths with encoded spaces) and line up with the text: side-by-side pictures share one row, a lone wide picture fills the reading column, and a lone narrow one is centred; click any image to open it in a full-size lightbox. Pictures embedded in markdown also show inline on iPhone and Android, laying consecutive pictures out side by side as a strip (tap one to open it full screen).
-
-For structured multi-part documents such as plans, specs, proposals, audits, reports, walkthroughs, comparisons and mockups, agents default to showing an [artifact](/browser/agents-and-pages/#artifacts) via `page_show` with a short 2 to 3 line summary in chat, while keeping standalone images and quick inline diagrams, small tables, math and `<details>` folds inline. The reply shows a card with the top of the page and its title; click it to open the artifact as a tab on the desk of the chat you're in. A chat keeps one card for an artifact, where it was last shown, and an artifact that can't be opened says why. Pressing the artifact on a message you sent opens it too. An artifact an agent shows while it works on its own, with you elsewhere, waits there, and the ask that needs it links it. When an agent names an HTML file in a reply instead, such as `report.html`, clicking the name opens it as a page in a tab on the agent's desk rather than as source in the editor.
-
-Workspace deliverables an agent hands over with `page_show` (spreadsheets, slide decks, PDFs, documents and pictures, singly or as a grouped set) show as tiles in its reply. Click a tile to open the file on the desk, or use **Share** to copy a permanent public link (or share a whole set under one link) that stays live until you stop sharing.
-
-## MCP apps in a reply
-
-Some MCP servers give a tool a page of its own, an [MCP App](https://github.com/modelcontextprotocol/ext-apps). When a Claude chat calls such a tool, the reply shows the page in place of the call, in a card that names the server and the tool. **Expand** in the card's corner grows the app over the whole chat, still running as it was, and Esc or **Collapse** puts it back; an app can ask to grow itself too. It needs Claude Code 2.1.301 or newer, and works with any MCP server Claude is set up with.
-
-The app runs in a sandbox of its own: it keeps no cookies or storage, can reach only the domains its server declared, and can't open windows or leave its card. It can call its own server's tools, through the chat's agent and under the chat's permissions, read that server's resources, and ask for a link to open on the agent's desk. It can't reach any other server or the agent's conversation. Calls it makes don't go into the conversation either. While the chat's agent isn't running, the app can still show what its call returned, but its own calls are refused until you send a message.
-
-Only the apps you can see run. One you scroll past turns into a picture of itself after a moment and stops running, and at most three run at once however long the chat is. Scroll back and it starts again from its call's result, so anything you'd changed in it that its server doesn't keep starts over.
-
-## Schemas in a reply
-
-When an agent writes a database schema in a ` ```dbml ` code block, the chat draws it as a diagram of its tables and the references between them. A scroll that starts over it pans the diagram, and one that starts elsewhere keeps scrolling the chat; pinch or `⌘`-scroll zooms, and tables drag. While the agent is still writing it, the diagram only grows, so it holds still between tables. **Fit** shows every table again and **Arrange** lays them out afresh. **Source** shows the DBML, the copy button copies it, and **Open on desk** opens it on the agent's desk, as a diagram with room to spread out and its DBML a click away.
-
-## Diagrams in a reply
-
-When an agent writes a ` ```mermaid ` code block, such as a flowchart, a sequence, class, state or ER diagram, a pie chart or a Gantt chart, the chat draws it as a diagram in your theme's colours. It draws it once the agent has finished writing the block, which shows its text until then. A diagram wider than the chat shrinks to fit. **Source** shows the Mermaid text and **Diagram** the drawing again; the copy button copies the text. A block that isn't a diagram Mermaid can draw stays as text, with **Can't draw** above it, and pointing at that says why. On the phone, a Mermaid block shows as its text.
-
-## Math in a reply
-
-When an agent writes LaTeX math, the chat typesets it. A formula on its own between `$$` signs or `\[` and `\]`, or in a ` ```math ` code block, is drawn centred in your theme's ink once the agent has finished writing it; double-click it to see its LaTeX, and point at it for the copy button. A block that isn't math Sikemux can typeset stays as text, with **Can't typeset** above it, and pointing at that says why. Math between single `$` signs or `\(` and `\)` inside a sentence is written in its line, such as `α² ≤ 1/n`, with letters in italic, names such as log upright and a script Unicode has no letters for set smaller, so it wraps with the words around it. On the phone, math shows as its LaTeX.
-
-## GIFs
-
-An agent can send a GIF, which shows where it sent it with **Powered by KLIPY** beneath it. When a turn's work folds away, its GIFs stay in view above the reply. It doesn't show up as a step in the chat, and the agent doesn't mention it.
-
-## Why something is as it is
-
-Ask an agent why something in the project is as it is, such as a file, a few of its lines, a commit, an ask or a rule, and it can look it up in what Sikemux keeps: the commits that made it and the agents that wrote them, what you asked those agents before, the asks you answered, your rules and what was decided. It answers from those, and each claim carries a small chip of what it rests on: **your message**, **the change** (and whether it landed), **your answer**, **your rule** or **decided**, on your Mac, your phone and a shared chat's page alike. On your Mac, click a chip to open it: the chat at that message, the commit in Git, Project Home's rules, or the chat of the agent that asked the ask. On your phone, tapping **your message** opens that agent's chat; the other chips don't open there.
-
-In such an answer, a sentence of plain words that sits beside sourced claims but rests on none of them is left out, and a quiet line under the answer says how many: **2 sentences with no source left out · Show**. **Show** puts them back where they were, in faint text; **Hide** takes them out again. Questions, code, quotes, tables, headings and anything with its own formatting are never left out. If Sikemux restarts while the agent is still answering, that answer gets no chips and nothing is left out of it.
-
-## Long chats
-
-On a wide window, **Settings → Appearance → Text and layout → Chat width** lets a chat's messages and composer grow wider than their reading width: **Comfortable** keeps them to a reading column, **Wide** to half as wide again, and **Full** to the whole pane.
-
-A chat holds only the part of its transcript near what you're reading, so a long one stays quick. Scroll up and earlier turns come back as you reach them, and the find bar searches the whole chat. A chat that is asleep, as resumed tabs are until you select them, shows its history, scrolls and finds without starting its agent.
-
-## @Chief
-
-Every project has a chief, @Chief: one chat that stays with the project, where you say what you want and it starts and steers the agents that do the work. Its row is the first in the project's list in the tab rail, with Sikemux's purple S where other rows have a face, and what it is on beside its name. The row is there from the start; the chat is made the first time you open it or write to it, and spends nothing until then. Closed, it comes back as itself when you open it again.
-
-The chief runs on the agent and model a new chat in the project would use. Its chat is always titled **Chief of staff**, in its header, search, recents, notifications, widgets and the notch. The agents it starts are listed under its row in the tab rail as any team is, and workers in the MacBook notch island hang under their lead with the same tree lines. On the Mac and both phones the row folds and unfolds them: folded, it counts them, as **+4**, and is marked while one of them needs you; agents you start yourself are rows of their own. Opening a worker's chat shows the chain down to it in the header, such as **@Chief › @Rohan › Stripe webhook retries**, and what you type there goes to that worker. The composer says so, **Send to @Rohan · @Chief is told**: the chief hears what you wrote with its next turn.
-
-Sikemux closes an agent by itself once it is finished: its work is on the project's branch on its remote, or it changed nothing; its last answer asks you nothing; no other agent waits on it or reports to it; no trigger or process of its is left; you have not written to it or reopened it in the last hour; and you don't have its tab open on screen, nor does it hold an open browser tab on its desk that it didn't open in the background. That goes for chats you started too, once you have opened their last answer. The chief and agents in a terminal stay open, and work that never landed stays for the chief to land or drop. A worker that changed nothing stays until its lead has read its report. Opening a closed agent again, from **Recent** or `@`, brings back the chat with every message, its place under its lead, its timers and its checkout. Agents close only the ones they started.
-
-A task closes by itself once the project's check passes on its agent's landed work and that agent has closed or waits on you. The chief's chat then shows **Closed by itself** with the task and the commit, and **Undo** puts the task back to being worked.
-
-Open [Tasks](#tasks) with `⌘⌥7` or the counts in the top bar.
-
-The first time you open a project's chief, it writes to you first: who it is, the chats open in the project and how each stands, and what waits on you. Your chats stay where they are, and you can still talk to any of them.
-
-When an agent decides something itself, such as recording a decision on its goal, a quiet line under its reply in its own chat says so: **✓ Decided · "Inbox for shared links" · they land untriaged · Overrule**. Each decision gets its own line, under the reply of the turn that made it. A decision that may hold a password or a key gets no line. After the chat sleeps and wakes, its lines come back at the end of the chat.
-
-**Overrule** sends the decision back to the agent that made it and leaves one line in the chief's chat; in the agent's own chat its decided line becomes that line. When Sikemux kept a rule from it, the line says decisions like that come to you from now on. **Undo** on that line puts the decision back. When the rule it kept can't be removed, such as after you reworded it, the line says decisions like this still come to you, and points to the Playbook to remove the rule.
-
-On Monday mornings, the chief's chat shows a count of last week when anything was decided or answered: **Last week I decided 212 things, and you overruled 3. You answered 12 of 14 asks as I picked.**
-
-Your phone shows all of this in the chief's chat too, and a rule's lines (**Now a check**, **Rule changed**, **Rule removed**, **Rule back**) without Undo. It shows an agent's decided line in that agent's chat, with **Overrule** beside **Decided** and the decision and its reason under them. **Overrule** and **Undo** need a phone with full access, and an undone Overrule says so there too when its rule still stands. In a worker's chat, the composer says **Send to @Name · @Chief is told**, since the chief hears what you write there.
-
-A project has one chief across your hosts. When it is open on more than one, the chief lives on the host where it was made, and the row on your other hosts opens that one; hover the row for the host's name. While that host is out of reach, the row shows the host as away and hovering it says since when, such as **Runs on throne, out of reach since 14:02**. After a couple of minutes out of reach, a question one of its agents on another host asks goes straight to you there, rather than waiting for the chief.
-
-Each project's @Chief automatically receives a compact **Workspace Directory** of sibling projects in its Space, and can consult a sibling chief read-only first via `chief:<project>` before waking it. Personal and organization Spaces stay strictly isolated from one another.
-
-### Standing roles
-
-Any chat can be hired for a standing role, so it looks after one area for weeks under the chief: **Hire…** in an agent's menu, beside **Rename…** and **Pin**, takes the role's name and what it covers, such as **Marketer: reach, distribution and DAU growth**. The agent is renamed to the role, @Marketer, and pinned, so ⌘⇧N lists it first and finds it by `@Marketer`. It is told its role at once, and starts every new session with it ahead of the project's rules. The chief sends work in that area to it instead of starting a new worker, and can hire one itself; a hire the chief makes is a decision you can **Overrule**. Its session is kept small, as the chief's is, so it stays quick and cheap across weeks. Closing a hired chat ends its role.
-
-In **All projects**, each project's @Chief leads that project's agents, with the project's name beside it. The project that most needs you comes first: one with an ask open or an agent that needs you, then one with work under way, then the rest. The island over the notch lists them the same way.
+Press `⌘N` to open a chat. Idle chats sleep after 2 minutes (5 minutes if empty) to save RAM and wake on the same saved conversation and prompt cache as soon as you type, a trigger fires, or another agent messages them. Switch any idle chat between **GUI** (structured transcript) and **TUI** (the CLI's native terminal) from its top bar; unsent drafts carry over.
+
+## Composer & shortcuts
+
+| Trigger | Action |
+| --- | --- |
+| `/` | Sikemux commands (`/side`, `/model`, `/clear`, `/fork`, `/yolo`, `/compact`) and session skills |
+| `@` | Mention any open or closed agent across projects and linked hosts (or drag from the tab rail) |
+| `$` | Search your Sikemux skills library and insert as a chip |
+| `#` / `!` | Attach a GitHub, GitLab, Bitbucket, or Forgejo issue (`#`) or pull request (`!`) |
+| `+` | Attach files/folders (or paste/drop images; pills preserve exact position and copy/paste across composers) |
+| `&` / `⌘S` | Insert from [Stash](/getting-started/stash/) (`&`) or stash your current draft (`⌘S`) |
+| `⌘⇧2` | macOS **SnapShot** (14+, Screen Recording + Accessibility): captures the previous window + visible text into the front chat |
+| `↑` / `↓` | Recall sent prompts in an empty composer |
+| `⌘1`–`⌘4`, `←`/`→` | Inside the model menu: quick-pick top 4 models and step effort (`Standard | Fast` switch when supported) |
+
+- **Context ring & compaction:** shows distance to compaction (~150K tokens on Claude Code, ~250K on Fable), compaction count, and session cost. `/compact` (or `/compress` in Hermes) summarizes context on demand; idle Claude Code chats >150K auto-compact while their prompt cache is still warm. If cache expired, the ring turns purple with an automatic summarize-before-sending toggle.
+- **Next-message suggestion:** Claude Code and Codex may suggest a follow-up in an empty box (`Tab` accepts, `Esc` hides).
+
+## Steering while an agent works
+
+| Key | Behavior (default; flip in **Settings → Agents → Chats**) |
+| --- | --- |
+| `Enter` | Steers the agent immediately mid-turn |
+| `⌘Enter` | Queues the message until the current turn finishes (or sends queued messages now when empty) |
+| `Esc` (empty box) | Stops the active turn (and cancels any auto-resume timer for usage limits) |
+
+### Turn states & replies
+
+Every chat ends with one status line: **Working** (current step/duration), **Waiting** (CI, trigger, or teammate), **Needs you** (waiting ask/age), **Done** (work state + next-step action button), **Stopped** (**Carry on**), or **Failed** (account switch, sign-in, retry).
+
+- **Edit & reply:** click the pencil under a sent message (Claude Code, Codex, OpenCode, Muse, Pi) to rewind and resend. Hover any reply, paragraph, bullet, or table to **Reply to this part** or **Copy** (tables as Markdown, blockquotes as plain text).
+- **Side chats (`/side`):** opens a linked side chat with recent context so you can ask tangents without derailing the main thread.
+- **Rich replies:** renders inline images (click for lightbox), ` ```dbml ` interactive schema graphs, ` ```mermaid ` diagrams, LaTeX math (`$...$`, `$$...$$`), MCP Apps (sandboxed, max 3 live), GIFs, workspace deliverable tiles, and [artifacts](/browser/agents-and-pages/#artifacts) via `page_show`.
+- **Provenance ("why"):** asking why code or a decision exists produces clickable source chips (**your message**, **the change**, **your answer**, **your rule**, **decided**) and folds unsourced filler sentences (**Show/Hide**).
+- **Auto-screenshots:** when a turn edits UI files and a local server is already running for that checkout, Sikemux captures before/after screenshots at phone, tablet, and desktop widths (or offers **Try it** if `sikemux.json` defines a server).
+- **Crash recovery:** if Sikemux, the host, or the CLI crashes mid-turn, Sikemux reopens the saved session automatically and resumes after checking partial work.
+
+## `@Chief`, standing roles & teams
+
+Every project has one `@Chief` (top row in the tab rail, shared across linked hosts with **Take over here** failover). Its workers hang in a foldable tree underneath. Typing directly into a worker's chat shows **Send to @Name · @Chief is told** so `@Chief` stays in sync.
+
+- **Standing roles (`Hire…`):** pin a chat to an ongoing area (e.g., `@Marketer`); it gets its role prompt ahead of project rules, stays compact across weeks, and `@Chief` routes matching work to it.
+- **Inter-agent folding:** teammate messages and background runs fold to single lines with clickable `@name` pills. Wakeups debounce (1.5s for teammates/leads, 30s for triggers; pauses after 20 unattended turns).
+- **Watchdogs & auto-close:** leads are alerted if a worker stalls 30 min without tool calls, idles 5 min with unlanded commits, fails, or stops. Finished non-terminal agents auto-close after 1 hour idle once landed and seen; reopening via **Recent** or `@` restores full history, checkout, and tree placement.
+- **Decisions & weekly digest:** autonomous decisions render inline as **✓ Decided · … · Overrule** (with **Undo**). Monday mornings include a weekly autonomy summary.
+- **Workspace `@Chief`:** sees a compact directory of sibling projects and can query sibling chiefs read-only via `chief:<project>`. See [System prompts](/reference/system-prompts/) for exact prompt layers.
 
 ### Tasks
 
-A message of yours becomes a task when an agent hands it on to be worked, starting or messaging another agent with it; a question or a remark the agent answers itself is not one. **Tasks** on an agent's desk, beside **Asks** in the corner of its tab strip, or `⌘⌥7`, lists the project's tasks one line each, with the agent on it and how long it has been going, in sections: **For you**, **Finished**, **Moving**, **Queued**, **Dropped**, **Verified** and **Opened**, the last two folded shut. Work that landed green with proof, a passing check or CI run and nothing failing, goes to **Verified**, one line saying how many, which opens on a click; the rest of landed work waits under **Finished**. **Opened** holds finished work you have already opened. A row shows its proof as a badge: green for what passed, such as **CI** or **project check**, red for **CI failed**, amber for **unverified**. The counts in the top bar open the list at their section. A dropped task says why and offers **Undo**.
+When an agent hands your message on to work (spawning/messaging a worker), it becomes a tracked task in **Tasks** (`⌘⌥7` or desk tab), grouped into **For you**, **Finished**, **Moving**, **Queued**, **Dropped**, **Verified** (landed + green checks), and **Opened**. Click any task to inspect messages, asks, and proofs; `@Chief` tasks open filtered to that ask (**Ask #N | Whole chat**). Tasks auto-close once checks pass on landed work (**Closed by itself · Undo**), and unassigned tasks ping `@Chief` after 5 minutes. See [Living Work](/agents/work/) for the unified Work model.
 
-Click a task you asked for for a sheet over the list with what you wrote, your follow-ups and your answers to its asks; the arrows step through the list in its order, and **Open chat** goes to the agent. A task of the chief's opens its chat narrowed to that task, with only its turns and its desk tabs, and an **Ask #12 | Whole chat** switch in the pane's header to see the whole chat again. A teammate's task opens its whole chat.
+## Triggers
 
-When a task has had nobody on it for five minutes, the chief is told, and asked to send it to an agent or say why it waits. A project's tasks are the same on every linked host that holds its repository; while the project's home host is out of reach, a change to them is refused, naming that host.
+Ask any agent to schedule a one-shot, recurring, CI, process, teammate, or [mod data](/getting-started/mods/#agents) trigger — or assign it to the project (under [Project Home → Automation](/agents/playbook/#automation)) so recurring work opens or updates a single project task without duplicating. Click the trigger count in the composer footer to inspect or remove triggers. Closing an agent cancels CI/process waits but preserves one-shot/daily timers and up to 10 queued webhook deliveries.
 
-## Agent names
+## Organizing, moving & sharing chats
 
-Each agent gets a one-word name when it starts, an anime character's such as Luffy or Frieren, that no other agent in its project has, open or closed. To name new agents after nature instead, such as Otter or Maple, set **Settings → Agents → Chats → Agent names** to **Nature**. Agents already open keep their names, and so does any agent you renamed.
-
-A chat keeps its agent and its name when you close it and open it again, from **Recent**, **Undo**, a link or `@`. Only when another open agent of the project holds that name by then does it come back under a new one. It comes back with everything it showed, such as its **Kept as a rule** and **Decided** lines, and as it was: under its lead in the tab rail while that lead is open, with its effort, permission mode, labels, the name you gave it and its own checkout on the same branch, even after Sikemux restarts or updates; in a Claude Code chat, turns added to its session elsewhere since, such as in a terminal, follow at its end. Names are reused only once the list runs out, the name of the chat closed longest first, and a name you chose is never reused. Clicking a closed agent's name, such as on a message it sent or a decision in a goal, opens its chat again.
-
-When you name an agent with `@` in a message, or another agent messages it, a band of light passes once over its row in the tab rail and on the island.
-
-The tab rail lists the agents in the order they started, the first at the top, and each keeps its place: working, waiting on you, finishing or being read changes only its mark. Teammates under a lead are listed newest-started first and keep that order while they stream. When an agent that needs you is scrolled out of sight, a **Needs you** chip shows at that edge of the list, with how many when more than one, and clicking it scrolls to the nearest.
-
-Each row ends with one mark for how its turn stands, the same on the island and your phone: the agent's own working mark while it works; a ring that fills as a wait on CI runs, with the minutes left beside it once Sikemux knows how long that usually takes; the pink timer with when a set wait ends; an amber dot with how long it has waited on you; a purple dot when it is done, until you look at its chat, a red one when it failed, and a hollow ring when it stopped with work left and nothing set to wake it. Point at a row for its card, which says it in words, and names the host for an agent on a linked host, such as **needs you 12m** or **CI 4m**, and with the line its chat ends with.
-
-To change a chat's title, double-click it in its header or in the tab rail, type, and press Return; Escape leaves it as it was. **Edit Title…** in its right-click menu does the same.
-
-## Earlier chats
-
-**Recent** in the tab rail lists the project's earlier chats, newest first. Scroll to its foot and older ones load, a page at a time. ⌘⇧N lists them too, beside the agents already open: pinned first, then newest first, and typing narrows the list without reordering it. A chat that ran in a worktree is listed under its project and opens again in that worktree.
-
-The rail's search and ⌘⇧N find a chat, open or saved and however old, by its title or by what you and its agent wrote in it, though not by what its tools printed. Each word you type matches the start of a word, and a message has to hold them all. A chat found by its words shows the line that holds them, the words in full ink: under its title in the rail, beside it in ⌘⇧N. Open it and its find bar opens on those words, at the newest place they come. What it finds comes in one order on the Mac and your phone: chats whose agent's name starts with what you typed, then those whose title holds every word, then those that said them, with title words that start a word ahead of those inside one. Within each, a chat waiting on you comes first, then one working or unread, then one open, then a closed one; open chats keep the rail's order and closed ones go pinned first, then newest. Type `@` first, as in `@calc`, to look only at agents' names. Chats found by what was said arrive a moment later below the rest, and never move a row already shown. On your phone, the magnifier at the top of a host's agents searches its chats the same way, and opens a chat found by its words with **Find in chat** on them. Sikemux keeps an index of what was said in every saved chat on this computer, and reads only what each chat added since it last looked.
-
-Filtering **Recent** in the rail also asks your other linked hosts that hold the project. Their chats join the end of the list as each host answers, marked with its host, and open on that host. A line at the foot says how many hosts are still being asked, then names any that didn't answer, with **Try again**.
-
-## Tags
-
-Right-click a chat and choose **Tags** to tag it: tick a tag already in use, or **New Tag…** to name one. Once any chat has a tag, a tag button sits in the tab rail's head; pick a tag there to list only its chats, with a pill under the head naming it. Click the pill, or the tag again, to see every chat. Tags stay with a chat while it is open.
-
-## Pinned chats
-
-Point at an open chat in the tab rail and click the pin beside its close, or right-click a chat, open or from the earlier chats, and choose **Pin**. It stays in **Pinned**, right under the running chats, whether it is open or closed, and keeps the name you give it. Click a closed one to open it again. The same pin, or **Unpin** in the menu, takes it off. Drag a pinned chat up or down to put it in another place among them.
-
-Click the heading of **Pinned** or **Recent** to fold it away. A folded group shows how many chats it holds, and stays folded after Sikemux restarts.
-
-## Snoozing and settling
-
-To put a chat out of the way for a while, right-click it and choose **Snooze**: in an hour, in three hours, this evening, tomorrow morning or next Monday, or **Pick a Time…** and type one, such as `fri 2pm`, `tomorrow 8` or `in 90m`. It moves under **Snoozed** in the tab rail, with how soon it wakes, and comes back to the main list at that time, or earlier as soon as its agent asks you something, needs a permission or runs into a problem. **Wake Now** in its menu brings it back at once.
-
-When you are done with a chat but want to keep it, choose **Settle** in its menu, with **Undo** after. Sikemux never settles a chat by itself. A settled chat leaves the tab rail, the island and your phone's list, and comes back by itself when you write to it, its agent starts a turn or asks you something. **Settings → Agents → Chats → Archived chats** lists every settled chat by project, with **Restore** on each, and **Restore** in its menu does the same. Sikemux leaves a lead in the list while any agent it started is still there.
-
-## Closing an agent
-
-Closing an agent stops it, however you close it: its tab, its row's close in the tab rail, ⌘W, or **Close** and **Close Others** in a menu. When one is at work, Sikemux asks first. When it started other agents, it asks whether they stop too: **Stop them** closes them with it, and **Keep them** leaves them running on their own.
-
-## Links to a chat
-
-Right-click a chat and choose **Copy Link** for a `sikemux://` link that opens it again, in its project, from anywhere on your Mac. If the link names a folder that isn't one of your open projects, Sikemux asks before opening it, since the agent starts there at once and follows that folder's own settings and hooks.
-
-## Moving a chat to another project
-
-Right-click an agent's tab or its row in the tab rail and choose **Move to Project…**, then pick the project. A chat that hasn't started yet can also move from the project name above its composer.
-
-A Claude Code or Codex chat that has already started moves too, with its history: Sikemux stops it, files its saved conversation under the new project, and resumes it there. Wait for it to finish its reply first. An agent working in its own worktree moves too, and keeps working in that checkout. Other agents can move only before their first message.
+- **Names & search:** agents get unique one-word names (anime by default, or **Nature** in **Settings → Agents → Chats**). Double-click titles to rename; filter by **Tags**, **Pinned** (drag to reorder), **Snoozed** (auto-wakes on asks/errors), or **Settle** (archived in **Settings → Agents → Chats → Archived chats**). `⌘⇧N` and rail search index titles and messages across this host and linked hosts (`@name` restricts to names).
+- **Copy Link:** right-click → **Copy Link** creates a `sikemux://` deep link.
+- **Move project / host:** right-click → **Move to Project…** (Claude Code and Codex preserve full history and worktree). Before the first message, click the host chip under the composer to move to another host (**Sync** clones the repo automatically).
+- **Share chat:** click the share button (1h, 24h, or 7d; **Anyone with the link** or signed-in Sikemux users). Signed-in guests can send messages that queue under **From guests** for your explicit **Send** or dismiss (max 10 queued, 10,000 chars each).
 
 ## Handing a chat to another agent
 
-A chat that has begun can go on with another agent: open the model menu under its composer and pick the agent from the rail down its left, such as Codex for a Claude chat. Stop its turn first. The chat stays one conversation, with its history in view, and the new agent starts a fresh session. Your next message takes the chat's words along: your first request, the latest exchanges word for word, and how the commands it ran went, scaled to 8% of the target model's effective context window (between 16,000 and 64,000 tokens; see [Parallel worktrees and cross-harness handoffs](/agents/worktrees-and-handoffs/)). It is a selection, not a summary; what doesn't fit is left out, and the new agent can read the whole chat with Sikemux's tools. The agent's reasoning, tool results and attachments don't go along.
-
-A chat that is asleep hands over what its agent's saved session holds, without the commands. Until you send, a line above the composer says what will go and about how many tokens, and it is still there after Sikemux restarts; **Leave out** sends your message without it. On the phone the handoff shows first in the chat's live strip and its sheet, with the same **Leave out**. `/fork` does the same into a new chat with the same agent and account, leaving this one as it is.
-
-Where a chat moved to another agent or model and was handed what it said, the transcript shows a **Context handoff** line. A chat resting after a restart can be handed over from its model menu too. A chat whose agent isn't signed in says so and offers **Sign in**, **Reconnect** and **Start new chat**, and its model menu can hand it to another agent.
-
-## Moving a new chat to another host
-
-Before its first message, a chat can also move to another host on your account: click the host name under its composer. **Has** lists the hosts that hold a copy of the project, with each copy's folder and branch; pick one and the chat starts there, in that copy, keeping what you typed, its agent, model and effort. Picking a host that lacks the project (marked **Sync**) syncs the workspace right from the host chip, showing **Syncing workspace…** with no dialog, then moves the chat onto the copy. Hosts out of reach are greyed out. Files attached to the draft stay on this host, so a chat with attachments doesn't move until you take them off; attach them again once it's there. After the first message the host is fixed.
-
-## If something stops it mid-reply
-
-An agent's reply finishes even if Sikemux's background process crashes, your computer restarts, or the agent's own process dies, and nobody has to be watching. Sikemux opens the agent's saved conversation again, says so in the chat, and asks the agent to check what got done before carrying on, since a step cut off mid-way may not have finished. After a few stops in a row the agent is left stopped, with **Retry**.
-
-After a restart this happens when Sikemux's background process starts again: at login when remote access is on, otherwise when you next open Sikemux.
+Stop any active turn, open the model menu under the composer, and pick a different agent harness (e.g., Claude Code → Codex). The transcript stays in one thread while the new agent starts fresh with a verbatim **Context handoff** (your initial request, latest exchanges, and command outcomes — scaled to 8% of the target model's effective context window, 16K–64K tokens; see [Parallel worktrees and cross-harness handoffs](/agents/worktrees-and-handoffs/)). Click **Leave out** above the composer to start without carrying context. `/fork` branches a copy on the same agent.
 
 ## When the agent asks you something
 
-When an agent needs a decision or human step from you and has no lead to ask, it raises a unified ask card. When a worker needs a Vault entry or a connector sign-in from you, its card shows in its lead's chat, and @Chief's, and on the desk's **Asks** page, and the worker and its task stay alive until you answer. When a lead puts its worker's question to you, that is one ask, and your answer reaches both.
+Questions raised with the `ask` tool (and worker Vault/sign-in requests) surface on `@Chief`'s or the lead's **Asks** desk page, the top-bar bell, MacBook notch island, and mobile **Asks** deck (secrets always use `vault_request`, never `ask`; see [The Vault](/browser/agents-and-pages/#the-vault)).
 
-An ask shows on the desk of the project's chief, and in the chat you opened that the asker works for, not in the asker's own chat; there the status line has **Open ask** to go to it. Notifications and the notch open the chat that shows the ask. In that chat an ask is one row at the end: a bell, the asker's pill, the question and how long it has waited. Two or more open asks fold into one **N asks** row with the newest question; click it to list them. Hover an ask's row for **Open in Asks**, and click it to answer the ask. On your phone an ask's text can be selected and copied.
+- **Zero-click review:** one-line headline, lettered options (`A`, `B`, …) with the agent's recommended **pick** preselected, single-click/tap confirmation with a 3-second **Undo**, inline artifact previews, and a live browser/simulator link (**Take over live** / **Open simulator** when `tabId` is set).
+- **Details & notes:** press `Space` for **PICK** and **WHY** evidence. Type in the composer at the foot to add a note (**With pick:** / drop pick to answer in your own words). `Enter` answers and closes the ask; `⌘Enter` sends a note while leaving it open.
+- **Snooze:** `S` or **Snooze** defers to **Next deck**, 1h, 3h, tomorrow 9:00, next week, or custom time.
+- **Connector sign-ins & plan blocks:** sign-in cards and unpaid/signed-out account blocks surface inline with one-click **Sign in** or account-migration picks.
+- **Org teammates:** send chats, artifacts, or work requests via **Send to teammate** (or `agent_teammate` / `ask(to: ...)`). Incoming work requests triage with **Research**, **Build**, or **Discard** in **Asks**.
 
-Asks are answered on the **Asks** page of the agent's desk, behind the bell in the corner of its tab strip. It lists the asks that chat shows; the chief's lists every ask of the project. A worker's desk has no **Asks** or **Tasks**: the asks and tasks of a team live on the desk of the agent at its top. The page opens on **Asks · N waiting on you**, one line per ask, newest first: its title on the left, then the asker's pill and how long it has waited, with a teammate's face on an ask a teammate passed up. Click a line to open the ask as a card of the deck, with a small count such as **2 / 4** and **Snooze** in its header, and arrows on either side of the ask (or the left and right arrow keys) to step between asks; `Esc` goes back to the list. The card shows who asks and the question, then any artifact the ask links, such as a mockup or a report: **Open artifact** opens it as a tab on this desk. Over the artifact only a composer floats: what you type there goes to the asker as a note and leaves the ask open, and the back arrow before the artifact's icon comes back here to answer. An ask without a live takeover `tabId` also shows a quiet clickable row for the browser tab or simulator that the agent (or the agent the ask is about) currently has in front on its desk: clicking it brings that exact tab forward without reloading, or switches the desk to the simulator. Passing a browser `tabId` pins that tab for live takeover directly, and passing `tabId: "simulator"` routes the ask straight to you with **Open simulator**. The question keeps to one line, and each option is one line lettered **A**, **B** and on, with a picture over the words when the options have pictures; keys `1` to `9` choose them. The one the agent would take is chosen from the start, marked **pick**. `Space` opens a drawer with the rest: the ask's full body, each option's details, **PICK**, the case for it, and **WHY**, why the ask came up and the files, pages and changes the agent opened before asking. The button at the bottom says what it sends: **Go with** and the chosen option, **Take over live** on an ask with a browser `tabId`, or **Open simulator** on an ask with `tabId: "simulator"`. **Open chat** goes to the asker. The question, its details and the choices can be selected and copied.
-
-Approval asks, including ones that spend money or grant access, confirm with a single click or tap rather than press-and-hold.
-
-Every answer waits 3 seconds before it goes, with **Undo** on the note that says so. When the last ask is answered, the deck returns to the Asks list.
-
-The question, why it came up, the evidence and the line against show bold, italic, `code`, links and lists as they are written, on the Mac and on your phone.
-
-The composer sits at the foot of every ask. It takes a note that goes with the chosen option, or your answer in your own words. A chip above it says **With pick:** and the option your words go with; drop it there to send **Your words only, no pick**, and **Add pick:** takes the chosen option back. Words alone answer the ask; screenshots you paste or drop and files from `+` go with either. An ask never times out. Once you answer, the next ask opens.
-
-An ask you can't settle yet can be snoozed: **Snooze** on its card, or on its line in the list when you point at it, puts it away for **1 hour**, **3 hours**, until **tomorrow 9:00 AM** or **next week**, with **Undo** on the note that confirms it. On the open ask, **Snooze** offers **Next deck**, the next of the project's [decision decks](#when-asks-reach-you), **In 1 hour**, **Tomorrow** at 9:00 and **Custom**, a time in the next four days; `S`, or **Later**, sends it to the next deck. A snoozed ask leaves the counts, the bell and the notch until its time comes. It waits under **Snoozed (N)** at the foot of the list, folded, with the time it comes back; open it there to answer it anyway, or **Unsnooze** it.
-
-In the composer, `Enter` sends the note and closes the ask; `⌘Enter` (`Ctrl+Enter` on Linux and Windows) sends it to the asking agent and keeps the ask open, and `Shift+Enter` adds a new line, as in a chat. While an ask waits, what you send in the asker's chat goes to the agent as an ordinary message, and the ask stays open. Secrets, passwords, API keys, tokens and personal details never go through `ask`: agents request them through `vault_request` so they stay encrypted in your [Vault](/browser/agents-and-pages/#the-vault).
-
-When an ask is about another agent's work, such as a mockup a worker made, its head says **about** and that agent's name; click it to open that agent's chat. On your phone and the island over the notch, a tap on the name opens that agent; on the phone an ask shows every artifact it links, and its composer takes a note.
-
-When an account is refused, because its plan is unpaid or past due or it was signed out, Sikemux raises one ask for it in each project, naming the chats it stopped. Its pick moves them all to the account with the most room; you can also pick another account (only accounts that are not stopped themselves are offered), retry once you have paid or signed in again, or leave them stopped. Choosing **Leave them stopped** holds so Sikemux does not ask again about those chats until they run again.
-
-What a worker shows stays in the **Artifacts** rail and the worker's own chat; its lead's chat gets no row for it. An ask about a worker's work that names no artifact links the one that worker showed last, if it was within the hour.
-
-When an agent needs you signed in to a connector, it puts a card in its chat, and in its lead's, with a row and **Sign in** for each. A row says **Signed in** once that one is, and the agent carries on when every one is settled. A sign-in card for another host installs the harness there if it is missing, signs it in and retries the turn or reconnects the chat with one click, in the chat and on the desk's **Asks** page. The chat shows as needing you while the card is open; **Dismiss**, or your next message, folds it to one line. The card stays in view after the turn ends, and moves down to the end of the chat when the agent asks again.
-
-### Teammates and work requests
-
-In an organization, you can send a teammate a chat, artifact, screenshot, ask or work request using the **Send to teammate** dialog, opened from the team list in the title bar, an artifact's **Share**, or **Settings → Team** (where each org shows who is online). The dialog has a one-line header and a multi-line note box (`Return` sends, `Shift+Return` adds a line); for a work request, its title and details share one box. **Copy public link** and **Send as work request** sit at the footer's right, and hovering **Copy public link** or **Stop sharing** says who can open a shared artifact. Folderless org spaces (labeled **Org space, no repository needed**) and opted-in non-git workspaces support org AI routes and org teammate discovery without sharing a Git repository.
-
-Incoming teammate work requests arrive in **Asks** with **Research**, **Build** and **Discard** triage and an optional note: **Research** or **Build** creates a tracked task and wakes @Chief, while **Discard** declines the request without creating a task. Accepted, declined and done updates for requests you sent come back over end-to-end encryption as notices in **Asks**. Agents can also send work requests, artifacts or status updates to trusted org teammates via `agent_teammate` and route targeted questions directly with `ask(to: ...)`.
-
-Once you answer, the chat's row gives way to one line saying what you chose and what came of it, such as **You chose “Allow it once” · shipped**. What you wrote shows with its formatting, and an `@name` in it as that agent's pill, in the chat and on your phone.
-
-The bell in the top bar counts the asks waiting in every project and on every host you have linked, as **2 asks**. Click it for the newest ask open with its pick chosen, which you can answer there, and the others a line each under it, each naming its project, and its host when it is another; click one to open it instead, and **Open chat** goes to the agent that asked. Another project with asks waiting shows an amber dot on its row in the project tree.
-
-On a MacBook's notch, the closed island adds an amber **N asks** to its right wing, counting the asks of every project. When an ask arrives, the island drops open on its card for a few seconds; clicking it then opens the list unfolded on that ask. Resting the pointer, a click or a swipe opens the agents. While asks wait, one line leads the list: **N asks**, the newest question, who asks and how long it has waited. Click it to unfold the asks with the newest open as its card, and click another ask's row to open that one; another click folds them, and they fold again when the island closes. It is the same card, with the same rows, field and buttons, and **Go with this** answers it there; **Open chat** opens the asker's chat in Sikemux. Answering moves on to the next ask. The notch takes words on any ask. Drop a file on **Answer** while the island lists the agents to answer the question waiting with it.
-
-On your phone, a host's **Asks** tab, beside **Agents** and **Terminals**, lists the asks open in the project in view, each with its project and how long it has waited, and under **Answered** what came of those settled lately. Tap one to open its asker's chat, where the ask docks above the composer: the same card with taller rows and **Go with this** across it. An ask's context stops at two lines and opens in full when you tap it; on an ask with something that can't be undone, it is shown whole, and the card scrolls to its button. An ask from an agent with no chat on that host, such as one running in a terminal, opens its card right under its row instead. What you send in the composer goes to the agent as a message; only the card answers the ask, and `Return` in its field sends it. An ask reaches the lock screen in its own words. On any ask with options, its options are buttons and **Something else…** opens a field to type an answer: hold the card down on an iPhone, which opens the app to send it; Android shows two of the options and answers from the card itself, without opening the app. Either asks for the phone's lock first; on Android 11 and older the buttons open the app instead. Any other ask opens the app.
-
-The keys answer the ask open on the **Asks** page, unless `⌘`, `Ctrl` or `Option` is held:
-
-| You press | What happens |
-|---|---|
-| `1`–`9` | Chooses that option |
-| `←` `→` | Steps to the previous or next ask, when you aren't typing |
-| `Enter` | Sends the button's answer |
-| `S` | Sends the ask to the next deck, when you aren't typing |
-| `Space` | Opens or closes the **PICK** and **WHY** drawer |
-| `Esc` | Closes the menu or drawer, else goes back to the list |
-
-The keys answer the ask open in the bell's list:
-
-| You press | What happens |
-|---|---|
-| `1`–`9` | Chooses that option |
-| `↑` `↓` | Moves the chosen option |
-| `←` `→` | Moves between the questions, when several wait |
-| `Enter` | **Go with this** |
-| `⌘Enter` | **Go with this**, or sends every question's answer once each has one |
-
-While you type a note or your own answer in the card's field, these keys type there, and `Enter` still answers.
+| Key (Asks deck / bell) | Action |
+| --- | --- |
+| `1`–`9` / `↑` `↓` | Select option |
+| `←` `→` | Previous / next ask |
+| `Space` | Toggle **PICK** / **WHY** drawer |
+| `S` | Snooze to next decision deck |
+| `Enter` / `⌘Enter` | Submit answer (bell: submit all answered) |
+| `Esc` | Close drawer or return to list |
 
 ### When asks reach you
 
-Not every ask interrupts you. Routine asks reach you at once until the day's cap, 12 by default, is used up; asks past it wait for the project's next decision deck, at 10:30 and 17:30. During quiet hours, midnight to 6:00 by default, your phone stays silent and finished turns don't notify. Urgent asks (live browser takeover asks, held outbound sends and failed checks) always ring immediately.
+- **Attention budget:** routine asks notify immediately up to the **Daily cap** (default `12`), then batch into **Decision decks** (`10:30`, `17:30`). **Quiet hours** (`00:00–06:00`) silence routine notifications. Urgent asks (live browser takeovers, over-limit sends, failed checks) always notify immediately.
+- **Outbound limits:** caps external messaging, CRM, calendar, billing, and public posts (defaults: 5 emails/contact/day, 20 Slack/Discord posts/channel/day, 1 stable release/3 days; dev tools uncapped). Over-limit sends pause as an **Outbound budget** ask (**Allow once** / **Refuse**). Configure in [Project Home → Settings](/agents/playbook/#attention-outbound-and-trust).
+- **Rule-resolved offers:** plain yes/no offers in prose stay in chat; if a [project rule](/agents/memory/) covers the offer, Sikemux auto-applies the rule once instead of asking.
 
-Agents' sends outside the project have limits too, on messaging, CRM, calendar, billing and public posts but not on developer tools such as GitHub, Jira or your cloud: by default five emails a day to the same contact, 20 posts a day to a Slack or Discord channel, bundled over half an hour, and one stable release every three days. A send over its limit is held and raised as an ask, **Outbound budget:** and where it goes, with **Allow once** and **Refuse**.
+## Desk
 
-Set both in the **Attention** and **Outbound** groups of [Project Home](/agents/playbook/#attention-outbound-and-trust) → **Settings**.
-
-A question an agent writes in its reply stays in the chat, and you answer it in the composer as you would anything else; only a question it asks with its `ask` tool becomes an ask.
-
-An offer a yes or a no answers, such as "Want me to commit it?" or "Ship it to dev?", is not a question to you. If one of the project's [rules](/agents/memory/) names what it offers, Sikemux sends the agent back once and the rule decides: the agent does the work if the rule says to, and leaves it if the rule says to wait for you. Otherwise, and in that case too, the agent shows how its turn left things, such as **Done, uncommitted** under its chat with the offer beside it, and you take it up in its chat if you want it.
-
-## What a turn showed
-
-When a turn changes a page of the project, such as a `.tsx`, `.vue`, `.html` or `.css` file, and something already serves that agent's copy of the project on this machine, Sikemux opens the page itself and takes it at a phone's, a tablet's and a desktop's width. It does that once the project's check passes on the turn's commit, or when the turn ends if the project has no check or the work isn't committed. The pictures sit under the reply that ended the turn, each width's **Before** and **After** side by side. Before is the last picture of the same page, and there's none the first time. Click one to see it full size. They show the page; they don't prove anything about it.
-
-Sikemux takes them in a view of its own that keeps no cookies or storage, so nothing you're signed in to shows, and only of pages served on this machine. It keeps the latest 60 sets per project, and a closed agent keeps only its latest of each page.
-
-When nothing serves the agent's copy yet, there are no pictures. Done then offers **Try it**, if the project's `sikemux.json` names a process that serves it, for its preview or for running. **Try it** starts that process in the agent's copy, as one of your processes you can see and stop, and opens the page on the agent's desk. Its next turn that changes the page gets pictures.
-
-A shared chat doesn't show the pictures.
-
-## Its desk
-
-Each agent has its own browser tabs on its desk. `⌘J` shows or hides the desk of the agent in front. See [Browser](/browser/desk-tabs/).
+Press `⌘J` to toggle the active agent's browser desk. See [Browser](/browser/desk-tabs/).

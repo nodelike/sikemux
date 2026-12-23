@@ -3,49 +3,34 @@ title: Codex
 description: "Run OpenAI's Codex CLI (codex app-server) in Sikemux with isolated git worktrees, multiple accounts, plan limits, effort levels, and live handoffs."
 ---
 
-Codex is OpenAI's coding agent. Sikemux runs the `codex` CLI, signed in with ChatGPT or an API key.
+Codex is OpenAI's coding agent, signed in with ChatGPT or an API key.
 
 ## At a glance
 
 | | |
 |---|---|
 | Command | `codex` |
-| Chat in Sikemux | Yes, and its own TUI |
-| Permission modes | Normal, Auto and YOLO |
-| Effort levels | minimal, low, medium, high, xhigh, max |
-| Several accounts | Yes |
-| Plan limits in the rail | Yes |
+| Interface | Structured chat (`codex app-server`) and TUI |
+| Permission modes | Normal, Auto, YOLO |
+| Effort levels | `minimal`, `low`, `medium`, `high`, `xhigh`, `max` |
+| Multi-account & limits | Yes (7-day window in the rail) |
 
-## Install
+## Install & sign in
 
-Click **Install** beside Codex on the welcome screen, or run:
-
-```bash
-curl -fsSL https://chatgpt.com/codex/install.sh | sh
-```
-
-It installs to `~/.local/bin/codex`. On a Mac, Sikemux also finds the copy of Codex inside the ChatGPT app.
-
-## Sign in
+Click **Install** on the welcome screen or run:
 
 ```bash
-codex login
+curl -fsSL https://chatgpt.com/codex/install.sh | sh   # ~/.local/bin/codex
+codex login                                             # browser ChatGPT sign-in
 ```
 
-This opens your browser to sign in with ChatGPT. Sikemux checks the sign-in with Codex itself and never stores your credentials.
+On macOS, Sikemux also detects Codex bundled inside the ChatGPT app. Sikemux checks auth through Codex itself and never stores your credentials.
 
 ## How Sikemux runs it
 
-When Codex's `config.toml` doesn't load, Sikemux shows Codex as not working, with Codex's reason, and starts no chat on it.
+- **Protocol:** Structured chats talk to `codex app-server` (JSON-RPC) for live messages, commands, diffs, and plans. Stopping or closing a chat terminates its active command and subagent commands. Switch to **TUI** for Codex's terminal UI.
+- **Config guard:** If Codex's `config.toml` fails to load, Sikemux marks Codex broken with the exact error instead of launching failing chats.
+- **Accounts & limits:** Each account is an isolated `CODEX_HOME` folder (**Settings → Agents → Codex → Add**). Rail **Limits** shows combined 7-day quota with per-account reset times on hover.
+- **Skills:** Run `/skills` in a Codex chat to see available skills, including Sikemux's shared library.
 
-A Codex chat talks to `codex app-server`, Codex's own JSON-RPC server. Every step Codex takes (messages, commands, file changes, plans) shows up in the chat as it happens. Stopping the agent or closing its chat also ends the command it was running and its subagents' commands. Switch to **TUI** for Codex's terminal interface.
-
-## Accounts and limits
-
-Each Codex account is its own `CODEX_HOME` folder. Add one in **Settings → Agents**: open Codex's row and choose **Add** under **Accounts**. The rail's **Limits** shows how much of Codex's 7-day window is left, added up across your accounts, with each account's own line and reset time when you hover.
-
-## Skills
-
-`/skills` in a Codex chat lists the skills Codex can use there, including the Sikemux library.
-
-See [Codex on sikemux.com](https://sikemux.com/agents/codex) for an overview of running Codex in Sikemux.
+See [Codex on sikemux.com](https://sikemux.com/agents/codex).
