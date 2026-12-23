@@ -141,6 +141,8 @@ fn combined(given: &[(&str, &Value)], everyone: bool) -> Value {
     let Some(fields) = merged.as_object_mut() else {
         return merged;
     };
+    let schemas: Vec<&Value> = given.iter().map(|(_, schema)| *schema).collect();
+    widen_bounds(fields, &schemas);
     fields.remove("description");
     let mut choices: Vec<Value> = Vec::new();
     for choice in given
@@ -179,6 +181,59 @@ fn combined(given: &[(&str, &Value)], everyone: bool) -> Value {
         fields.insert("description".into(), json!(parts.join("; ")));
     }
     merged
+}
+
+/// Keeps the widest numeric or length bounds across family actions so one narrower
+/// action (such as `wait`) does not block valid calls on wider siblings (such as `close`).
+fn widen_bounds(fields: &mut Map<String, Value>, schemas: &[&Value]) {
+    for (key, upper) in [
+        ("maxItems", true),
+        ("maxLength", true),
+        ("maximum", true),
+        ("minItems", false),
+        ("minLength", false),
+        ("minimum", false),
+    ] {
+        let mut chosen: Option<&Value> = None;
+        let mut all_have = true;
+        for schema in schemas {
+            let Some(value) = schema.get(key) else {
+                all_have = false;
+                break;
+            };
+            let Some(num) = value.as_f64() else {
+                all_have = false;
+                break;
+            };
+            chosen = match chosen {
+                None => Some(value),
+                Some(prev) => {
+                    let prev_num = prev.as_f64().unwrap_or(num);
+                    if (upper && num > prev_num) || (!upper && num < prev_num) {
+                        Some(value)
+                    } else {
+                        Some(prev)
+                    }
+                }
+            };
+        }
+        if all_have {
+            if let Some(value) = chosen {
+                fields.insert(key.into(), value.clone());
+            }
+        } else {
+            fields.remove(key);
+        }
+    }
+    if let Some(items) = fields.get_mut("items").and_then(Value::as_object_mut) {
+        let item_schemas: Vec<&Value> = schemas
+            .iter()
+            .filter_map(|schema| schema.get("items"))
+            .collect();
+        if item_schemas.len() == schemas.len() {
+            widen_bounds(items, &item_schemas);
+        }
+    }
 }
 
 /// A call of a family's tool, as the member its action names takes it.

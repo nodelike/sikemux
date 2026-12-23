@@ -685,7 +685,7 @@ fn sent_letter(
     let (toggle, toggled) = (team::holding(looks), key.clone());
     let to = tools::agents_reached(&call.row, &row.message.named, TEXT_XS_H, looks, cx)
         .unwrap_or_else(|| {
-            let to = div().flex_none().child(call.row.target.clone());
+            let to = div().min_w_0().truncate().child(call.row.target.clone());
             vec![to.into_any_element()]
         });
     let line = team::line(&key, open, looks)
