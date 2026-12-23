@@ -19,6 +19,8 @@ import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.design.SikemuxTheme
 import com.nodelike.sikemux.haptics.LocalHaptics
+import com.nodelike.sikemux.voice.ComposerVoiceActions
+import com.nodelike.sikemux.voice.LocalVoiceStore
 
 @Composable
 internal fun ComposerBar(
@@ -76,24 +78,71 @@ internal fun ComposerBar(
                 },
             )
         }
-        if (session.showsStop(sendable)) {
-            StopButton(
-                onClick = {
-                    haptics.askDeny()
-                    session.cancel()
-                },
-                enabled = !session.stoppingTurn,
-            )
-        } else {
-            SendCircle(
-                busy = uploading,
-                dim = !sendable,
-                onClick = onSend,
-                onLongClick = if (sendable && !uploading) onStashPrompt else null,
-            )
-        }
+        ComposerTrailingActions(
+            session = session,
+            chat = chat,
+            sendable = sendable,
+            uploading = uploading,
+            onSend = onSend,
+            onStashPrompt = onStashPrompt,
+        )
     }
 }
+
+@Composable
+private fun ComposerTrailingActions(
+    session: ComposerSession,
+    chat: ComposerChat,
+    sendable: Boolean,
+    uploading: Boolean,
+    onSend: () -> Unit,
+    onStashPrompt: () -> Unit,
+) {
+    val haptics = LocalHaptics.current
+    val voice = LocalVoiceStore.current
+    val showStop = session.showsStop(sendable)
+    if (voice != null && !chat.watchOnly) {
+        ComposerVoiceActions(
+            voice = voice,
+            core = session.core,
+            agentId = session.agentId,
+            agentLabel = AgentLooks.label(chat.catalog, chat.provider),
+            hostName = chat.hostName,
+            showLiveCall = !showStop && !sendable && !uploading,
+            enabled = !uploading && !chat.offline,
+            onDictationFinished = { text, sendNow ->
+                session.draft.write(appendDictatedText(session.draft.text, text))
+                if (sendNow) onSend()
+            },
+        )
+    }
+    if (showStop) {
+        StopButton(
+            onClick = {
+                haptics.askDeny()
+                session.cancel()
+            },
+            enabled = !session.stoppingTurn,
+        )
+    } else if (sendable || uploading || voice == null) {
+        SendCircle(
+            busy = uploading,
+            dim = !sendable,
+            onClick = onSend,
+            onLongClick = if (sendable && !uploading) onStashPrompt else null,
+        )
+    }
+}
+
+private fun appendDictatedText(
+    existing: String,
+    text: String,
+): String =
+    when {
+        existing.isBlank() -> text
+        existing.endsWith(" ") || existing.endsWith("\n") -> existing + text
+        else -> "$existing $text"
+    }
 
 private const val DISABLED_ALPHA = 0.4f
 

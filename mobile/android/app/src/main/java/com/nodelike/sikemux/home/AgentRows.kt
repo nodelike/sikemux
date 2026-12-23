@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -34,6 +35,8 @@ import com.nodelike.sikemux.design.SikemuxRadius
 import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.design.SikemuxTheme
 import com.nodelike.sikemux.haptics.LocalHaptics
+import com.nodelike.sikemux.voice.LocalVoiceStore
+import com.nodelike.sikemux.voice.VoiceLiveBadge
 
 @Composable
 fun ChatAgentRow(
@@ -98,6 +101,11 @@ private fun ChatAgentRowEnd(
     if (wakeAt != null) {
         WakeTime(atMs = wakeAt, nowMs = nowMs)
         return
+    }
+    val voice = LocalVoiceStore.current
+    val voiceState = voice?.state?.collectAsState()?.value
+    if (voiceState?.call?.active == true && voiceState.call.agentId == shown.agentId) {
+        VoiceLiveBadge()
     }
     if (shown.subagents > 0L) SubagentCount(count = shown.subagents.toInt())
     if (shown.tasks > 0L) ShellCount(count = shown.tasks.toInt())

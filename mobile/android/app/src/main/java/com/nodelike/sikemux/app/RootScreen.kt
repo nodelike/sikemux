@@ -43,6 +43,9 @@ import com.nodelike.sikemux.stash.StashAddLink
 import com.nodelike.sikemux.stash.StashAddText
 import com.nodelike.sikemux.stash.StashPicker
 import com.nodelike.sikemux.updates.UpdateState
+import com.nodelike.sikemux.voice.LocalVoiceStore
+import com.nodelike.sikemux.voice.VoiceDockedHost
+import com.nodelike.sikemux.voice.VoiceOverlayHost
 import kotlinx.coroutines.launch
 
 @Composable
@@ -59,7 +62,7 @@ internal fun RootScreen(
     val currentRoute = stack.lastOrNull() ?: Route.Home
     val resumed = rememberLifecycleResumed()
 
-    CompositionLocalProvider(LocalAnimationsActive provides resumed) {
+    CompositionLocalProvider(LocalAnimationsActive provides resumed, LocalVoiceStore provides container.voiceStore) {
         when {
             updateRequired != null && !showcaseMode ->
                 UpdateRequiredScreen(updateRequired!!, updateState) {
@@ -122,19 +125,19 @@ private fun AuthenticatedApp(
 
     val anySheetOpen = accountSheetOpen || notifySheetOpen || stashSheetOpen || playbookCore != null
     BackHandler(enabled = anySheetOpen) { container.router.pop() }
-
-    RouteContent(
-        currentRoute = currentRoute,
-        anySheetOpen = anySheetOpen,
-        container = container,
-        activity = activity,
-        signedIn = signedIn,
-        showcaseMode = showcaseMode,
-        activeTab = activeTab,
-        updateState = updateState,
-        onCallSecure = onCallSecure,
-    )
-
+    VoiceDockedHost(container.voiceStore) {
+        RouteContent(
+            currentRoute = currentRoute,
+            anySheetOpen = anySheetOpen,
+            container = container,
+            activity = activity,
+            signedIn = signedIn,
+            showcaseMode = showcaseMode,
+            activeTab = activeTab,
+            updateState = updateState,
+            onCallSecure = onCallSecure,
+        )
+    }
     AppOverlays(
         container = container,
         activity = activity,
@@ -220,6 +223,7 @@ private fun AppOverlays(
             onNotifications = container.router::openNotifySheet,
             onPlaybook = attentionCore?.let { core -> { container.router.openPlaybookSheet(core) } },
             chatDetail = container.chatDetailStore,
+            voice = container.voiceStore,
             onCheckUpdates = container.updateController::checkNow,
             onUpdate = { container.updateController.startDownloadOrInstall(activity) },
             onDelete = {
@@ -274,6 +278,7 @@ private fun AppOverlays(
         )
     }
     removeProblem?.let { RemoveDeviceFailedDialog(problem = it, onDismiss = { removeProblem = null }) }
+    VoiceOverlayHost(voice = container.voiceStore)
 }
 
 @Composable
@@ -374,9 +379,7 @@ private fun HomeRoute(
                         }
                     val projectByCore =
                         if (singleCore == null && project != null) {
-                            project.pathsByCore.mapNotNull { (core, paths) ->
-                                paths.firstOrNull()?.let { core to it }
-                            }.toMap()
+                            project.pathsByCore.mapNotNull { (c, p) -> p.firstOrNull()?.let { c to it } }.toMap()
                         } else {
                             emptyMap()
                         }

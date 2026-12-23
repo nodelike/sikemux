@@ -84,6 +84,8 @@ struct AccountSheet: View {
                 InsetDivider()
                 ChatDetailRow()
                 InsetDivider()
+                VoiceSettingsRow()
+                InsetDivider()
                 LockRow()
             }
             InsetSectionLabel("Privacy")
@@ -399,12 +401,9 @@ struct UpdateRequiredScreen: View {
 
     var body: some View {
         PromptScreen(
-            icon: Icons.download,
-            title: "Update Sikemux",
+            icon: Icons.download, title: "Update Sikemux",
             detail: String(
                 localized: "This version, \(required.current), is too old. Install \(required.minimum) or later.")
-        ) {
-            ActionButton("Get the update", kind: .primary) { UIApplication.shared.open(Config.updateLink) }
-        }
+        ) { ActionButton("Get the update", kind: .primary) { UIApplication.shared.open(Config.updateLink) } }
     }
 }
