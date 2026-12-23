@@ -48,6 +48,7 @@ pub(crate) fn park_in_line(
             check: None,
             watch: None,
             mail: None,
+            webhook_filter: None,
             stopped: None,
             set: Some(learned(core, Some(agent_id))),
             held: Vec::new(),
@@ -94,6 +95,7 @@ pub(crate) fn park_for_thing(
             check: None,
             watch: None,
             mail: None,
+            webhook_filter: None,
             stopped: None,
             set: Some(learned(core, Some(agent_id))),
             held: Vec::new(),
@@ -249,6 +251,7 @@ fn watch_after_push(core: &Arc<Core>, watch: ci::CiWatch) {
                     check: None,
                     watch: None,
                     mail: None,
+                    webhook_filter: None,
                     stopped: None,
                     set: None,
                     held: Vec::new(),
@@ -338,6 +341,13 @@ pub(crate) fn delivered(core: &Arc<Core>, delivery: HookDelivery) -> Result<(), 
             }
         });
         core.changed(What::Read(super::super::changed::Topic::Playbook));
+    }
+    if trigger
+        .webhook_filter
+        .as_ref()
+        .is_some_and(|filter| !filter.matches(&delivery.headers, &delivery.body))
+    {
+        return Ok(());
     }
     if trigger.paused.is_some() && trigger.stopped.is_none() && trigger.work_id.is_none() {
         let request = fired_request(delivery);

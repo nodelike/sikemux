@@ -126,6 +126,7 @@ pub(super) fn workspace_above() -> WorkspaceAbove {
         settled: |core| {
             triggers::resume(core);
             session_watch::follow(core);
+            finished::moved(core);
         },
         foreign_agents: |core| core.hosts().team.ids(),
         chat_draft_changed: |core, agent| {
@@ -699,8 +700,14 @@ pub(super) fn board_above() -> BoardAbove {
         },
         chief_card_closed: chief::card_closed,
         chief_card_reopened: chief::card_reopened,
-        task_closed: super::now::asks::task_closed,
-        card_done: super::peer_work::on_task_done,
+        task_closed: |core, owner, by_self| {
+            super::now::asks::task_closed(core, owner, by_self);
+            finished::moved(core);
+        },
+        card_done: |core, project, id, result| {
+            super::peer_work::on_task_done(core, project, id, result);
+            finished::moved(core);
+        },
         org_moved: |core, cwd, provider, model| {
             org_routes::refused(core, cwd, provider, model)
                 .map(|why| org_routes::moved_notice(&why))

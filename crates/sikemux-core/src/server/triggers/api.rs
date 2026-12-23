@@ -19,8 +19,9 @@ use super::super::chat::reset::when;
 use super::super::Core;
 use super::dispatch::{next_after, next_daily, show};
 use super::{
-    check, ci, mail, on_mod, park, rundeck, FiringGuard, Trigger, MAX_AHEAD_SECONDS, MAX_PER_AGENT,
-    MAX_PER_BOARD, MAX_PROMPT_CHARS, MAX_TITLE_CHARS, MAX_TRIGGERS, MIN_EVERY_SECONDS, WEEKDAYS,
+    check, ci, mail, on_mod, park, rundeck, webhook_filter, FiringGuard, Trigger,
+    MAX_AHEAD_SECONDS, MAX_PER_AGENT, MAX_PER_BOARD, MAX_PROMPT_CHARS, MAX_TITLE_CHARS,
+    MAX_TRIGGERS, MIN_EVERY_SECONDS, WEEKDAYS,
 };
 
 const TIMES: [&str; 4] = ["in", "at", "every", "daily"];
@@ -161,8 +162,9 @@ pub(crate) async fn add(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
             )
         }
     };
-    if watch.is_none() && given(params, "where") {
-        return Err("where goes with mod".into());
+    let is_webhook = matches!(params.get("webhook"), Some(Value::Bool(true)));
+    if watch.is_none() && !is_webhook && given(params, "where") {
+        return Err("where goes with mod or webhook".into());
     }
     let mail_watch = match params.get("mail") {
         None | Some(Value::Null) => None,
@@ -179,6 +181,10 @@ pub(crate) async fn add(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
             }
             Some(mail::MailWatch::from_params(core, spec_val)?)
         }
+    };
+    let webhook_filter = match (is_webhook, params.get("where")) {
+        (true, Some(value)) if !value.is_null() => webhook_filter::WebhookFilter::parse(value)?,
+        _ => None,
     };
     let (rule, next_at, hook_id) = match params.get("webhook") {
         _ if mail_watch.is_some() => {
@@ -279,6 +285,7 @@ pub(crate) async fn add(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
             check,
             watch: watch.clone(),
             mail: mail_watch.clone(),
+            webhook_filter: webhook_filter.clone(),
             stopped: None,
             set: Some(learned(core, Some(&agent_id))),
             held: Vec::new(),
@@ -336,7 +343,11 @@ pub(crate) async fn add(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
         }
         (TriggerWhen::Webhook { url }, _) => {
             answer.insert("url".into(), url.clone().into());
-            answer.insert("note".into(), format!("Each time something posts to url, {what} The request comes with it, marked as untrusted. Anyone with the url can fire it, so give it only to the service that needs it.").into());
+            let filtered = match trigger.webhook_filter.is_some() {
+                true => " that matches where",
+                false => "",
+            };
+            answer.insert("note".into(), format!("Each time something posts to url{filtered}, {what} The request comes with it, marked as untrusted. Anyone with the url can fire it, so give it only to the service that needs it.").into());
         }
         (TriggerWhen::Mail { account, summary }, _) => {
             answer.insert("account".into(), account.clone().into());
@@ -445,6 +456,7 @@ pub(crate) async fn add_own(
             check: None,
             watch: None,
             mail: None,
+            webhook_filter: None,
             stopped: None,
             set: Some(learned(core, None)),
             held: Vec::new(),
@@ -545,6 +557,16 @@ pub(crate) fn list(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, 
             }
             if let (Some(map), Some(stopped)) = (obj.as_object_mut(), trigger.stopped) {
                 map.insert("pausedAt".into(), stopped.into());
+            }
+            if let Some(where_value) = trigger
+                .webhook_filter
+                .as_ref()
+                .map(webhook_filter::WebhookFilter::to_value)
+                .or_else(|| trigger.watch.as_ref().and_then(on_mod::Watch::where_value))
+            {
+                if let Some(map) = obj.as_object_mut() {
+                    map.insert("where".into(), where_value);
+                }
             }
             obj
         })

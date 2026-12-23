@@ -104,3 +104,177 @@ fn trigger_binding_classifies_replicable_vs_host_local_and_preserves_metadata() 
     assert_eq!(paused_local.binding(), TriggerBinding::HostLocal);
     assert!(!paused_local.is_replicable());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn webhook_where_filter_skips_non_matching_deliveries_before_creating_board_card() {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use crate::cli::protocol::HarnessRequest;
+    use crate::server::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
+    use crate::server::ServerCore;
+
+    let core = Arc::new(Core::new(Default::default(), None).unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    let project = add_project(&core, AddProjectParams::at(dir.path().to_owned()))
+        .await
+        .unwrap();
+    let folder = project.path.to_string_lossy().into_owned();
+
+    // `where` on a non-mod, non-webhook trigger is rejected cleanly.
+    let bad = add(
+        &core,
+        &HarnessRequest {
+            id: "req-1".into(),
+            method: "trigger.add".into(),
+            params: json!({
+                "title": "bad",
+                "prompt": "bad",
+                "in": 120,
+                "where": { "action": "labeled" }
+            }),
+            project: folder.clone(),
+            agent_id: Some("agent-chief".into()),
+        },
+    )
+    .await;
+    assert_eq!(bad.unwrap_err(), "where goes with mod or webhook");
+
+    let filter = webhook_filter::WebhookFilter::parse(&json!({
+        "pull_request.state": "open",
+        "pull_request.draft": false,
+        "any": [
+            {
+                "header.x-github-event": "pull_request",
+                "action": "labeled",
+                "label.name": "triage",
+                "sender.login": "nodelike"
+            },
+            {
+                "header.x-github-event": "pull_request_review",
+                "action": "submitted",
+                "review.state": ["approved", "APPROVED"],
+                "review.user.login": "nodelike"
+            }
+        ]
+    }))
+    .unwrap();
+
+    core.triggers().change(|state| {
+        state.next_id = 8820;
+        state.triggers.push(Trigger {
+            id: 8820,
+            agent_id: "agent-chief".into(),
+            board: Some(folder.clone()),
+            work_project: None,
+            work_id: None,
+            title: "pr-fan: GitHub pull request event".into(),
+            prompt: "Run pr-fan".into(),
+            when: TriggerWhen::Webhook {
+                url: "https://hooks.example/pr-fan".into(),
+            },
+            next_at: None,
+            hook_id: Some("hook-pr-fan".into()),
+            paused: None,
+            ci: None,
+            park: None,
+            rundeck: None,
+            check: None,
+            watch: None,
+            mail: None,
+            webhook_filter: filter,
+            stopped: None,
+            set: None,
+            held: Vec::new(),
+            dropped: 0,
+            from_github: false,
+        });
+    });
+
+    // 1. Plain `pull_request.opened` without triage label -> skipped before creating any board card.
+    delivered(
+        &core,
+        HookDelivery {
+            hook_id: "hook-pr-fan".into(),
+            delivery_id: "deliv-opened".into(),
+            received_at: 1_000,
+            method: "POST".into(),
+            headers: vec![("X-GitHub-Event".into(), "pull_request".into())],
+            query: String::new(),
+            body: serde_json::to_vec(&json!({
+                "action": "opened",
+                "sender": { "login": "nodelike" },
+                "repository": { "full_name": "nodelike/sikemux" },
+                "pull_request": {
+                    "number": 429,
+                    "title": "Internal PR",
+                    "state": "open",
+                    "draft": false,
+                    "labels": []
+                }
+            }))
+            .unwrap(),
+        },
+    )
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        crate::server::board::project_view(&core, &folder)
+            .cards
+            .is_empty(),
+        "non-matching pull_request.opened must not create a board card"
+    );
+    assert!(
+        core.triggers()
+            .state
+            .locked()
+            .triggers
+            .iter()
+            .find(|t| t.id == 8820)
+            .unwrap()
+            .from_github,
+        "from_github should still be noted from X-GitHub-Event"
+    );
+
+    // 2. Matching `pull_request.labeled` with `triage` -> creates exactly one board card.
+    delivered(
+        &core,
+        HookDelivery {
+            hook_id: "hook-pr-fan".into(),
+            delivery_id: "deliv-labeled".into(),
+            received_at: 2_000,
+            method: "POST".into(),
+            headers: vec![("X-GitHub-Event".into(), "pull_request".into())],
+            query: String::new(),
+            body: serde_json::to_vec(&json!({
+                "action": "labeled",
+                "sender": { "login": "nodelike" },
+                "label": { "name": "triage" },
+                "repository": { "full_name": "nodelike/sikemux" },
+                "pull_request": {
+                    "number": 430,
+                    "title": "External PR",
+                    "state": "open",
+                    "draft": false,
+                    "labels": [{ "name": "triage" }]
+                }
+            }))
+            .unwrap(),
+        },
+    )
+    .unwrap();
+
+    let mut cards = Vec::new();
+    for _ in 0..40 {
+        cards = crate::server::board::project_view(&core, &folder).cards;
+        if !cards.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        cards.len(),
+        1,
+        "matching delivery must create one board card"
+    );
+}
