@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, AnyElement, App, Div, FontWeight, Hsla, Image, IntoElement, ParentElement, Styled,
+    div, px, AnyElement, App, Div, FontWeight, Hsla, Image, IntoElement, ObjectFit, ParentElement,
+    Styled, StyledImage,
 };
 
 use sikemux_view::chat::TriggerWhen;
@@ -131,7 +132,13 @@ pub(super) fn face(holder: &Holder, size: f32, me: &Me, cx: &App) -> Div {
     let t = Tokens::get(cx);
     match holder {
         Holder::You => match me {
-            Some(picture) => disc(size, t).child(gpui_kit::img(picture.clone()).size_full()),
+            // The disc's clip is square, so the picture rounds itself.
+            Some(picture) => disc(size, t).child(
+                gpui_kit::img(crate::picture::sharp_cover(picture.clone(), size))
+                    .size_full()
+                    .rounded_full()
+                    .object_fit(ObjectFit::Cover),
+            ),
             None => disc(size, t)
                 .bg(t.surface_raised)
                 .border_1()
