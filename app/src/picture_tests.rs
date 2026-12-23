@@ -416,9 +416,9 @@ fn sharp_raster_preserves_thin_vertical_stems_at_1x_and_2x() {
             (bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]) // BGRA
         };
         let half = (side / 2) as usize;
-        let left_peak = (0..half).map(|c| pixel(c)).max_by_key(|p| p.3).unwrap();
+        let left_peak = (0..half).map(&pixel).max_by_key(|p| p.3).unwrap();
         let right_peak = (half..side as usize)
-            .map(|c| pixel(c))
+            .map(pixel)
             .max_by_key(|p| p.3)
             .unwrap();
         for (label, peak) in [("left", left_peak), ("right", right_peak)] {
