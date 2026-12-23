@@ -329,18 +329,17 @@ impl Backend {
         let secure_input = unsafe { IsSecureEventInputEnabled() != 0 };
 
         let mut missing_steps = Vec::new();
-        if !accessibility {
-            missing_steps.push(missing_accessibility_step());
-        }
-        if !screen_recording {
-            missing_steps.push(format!(
-                "Grant Screen & System Audio Recording to `Sikemux` in System Settings -> Privacy & Security -> Screen Recording ({MACOS_SCREEN_RECORDING_SETTINGS_URL})."
-            ));
-        }
-        if !input_monitoring {
-            missing_steps.push(format!(
-                "Optional: grant Input Monitoring to `Sikemux` in System Settings -> Privacy & Security -> Input Monitoring ({MACOS_INPUT_MONITORING_SETTINGS_URL}) to enable the physical Escape kill-switch."
-            ));
+        if !accessibility || !screen_recording || !input_monitoring {
+            let sig = parent_signature_kind();
+            if !accessibility {
+                missing_steps.push(missing_accessibility_step_for(sig));
+            }
+            if !screen_recording {
+                missing_steps.push(missing_screen_recording_step_for(sig));
+            }
+            if !input_monitoring {
+                missing_steps.push(missing_input_monitoring_step_for(sig));
+            }
         }
 
         Ok(Capabilities {
@@ -1450,15 +1449,36 @@ fn parent_signature_kind() -> SignatureKind {
         .unwrap_or(SignatureKind::Unknown)
 }
 
-fn missing_accessibility_step_for(sig: SignatureKind) -> String {
+fn missing_tcc_stale_hint(sig: SignatureKind, label: &str, tcc_service: &str) -> String {
     match sig {
         SignatureKind::AdHocCdHash => format!(
-            "Grant Accessibility to `Sikemux` in System Settings -> Privacy & Security -> Accessibility ({MACOS_ACCESSIBILITY_SETTINGS_URL}). This build is ad-hoc signed (cdhash-pinned), so macOS invalidates its Accessibility grant on every rebuild: remove it with `-` and re-add `/Applications/Sikemux.app` with `+` (or run `tccutil reset Accessibility com.nodelike.sikemux` and grant it again), then retry."
+            "This build is ad-hoc signed (cdhash-pinned), so macOS invalidates its {label} grant on every rebuild: remove it with `-` and re-add `/Applications/Sikemux.app` with `+` (or run `tccutil reset {tcc_service} com.nodelike.sikemux` and grant it again), then retry."
         ),
         SignatureKind::TeamSigned | SignatureKind::Unknown => format!(
-            "Grant Accessibility to `Sikemux` in System Settings -> Privacy & Security -> Accessibility ({MACOS_ACCESSIBILITY_SETTINGS_URL}). If `Sikemux` is already listed or appears enabled after an update, macOS may still hold a stale code-signature entry (cdhash mismatch): remove it with `-` and re-add `/Applications/Sikemux.app` with `+` (or run `tccutil reset Accessibility com.nodelike.sikemux` and grant it again), then retry."
+            "If `Sikemux` is already listed or appears enabled after an update, macOS may still hold a stale code-signature entry (cdhash mismatch): remove it with `-` and re-add `/Applications/Sikemux.app` with `+` (or run `tccutil reset {tcc_service} com.nodelike.sikemux` and grant it again), then retry."
         ),
     }
+}
+
+fn missing_accessibility_step_for(sig: SignatureKind) -> String {
+    format!(
+        "Grant Accessibility to `Sikemux` in System Settings -> Privacy & Security -> Accessibility ({MACOS_ACCESSIBILITY_SETTINGS_URL}). {}",
+        missing_tcc_stale_hint(sig, "Accessibility", "Accessibility")
+    )
+}
+
+fn missing_screen_recording_step_for(sig: SignatureKind) -> String {
+    format!(
+        "Grant Screen & System Audio Recording to `Sikemux` in System Settings -> Privacy & Security -> Screen Recording ({MACOS_SCREEN_RECORDING_SETTINGS_URL}). {}",
+        missing_tcc_stale_hint(sig, "Screen Recording", "ScreenCapture")
+    )
+}
+
+fn missing_input_monitoring_step_for(sig: SignatureKind) -> String {
+    format!(
+        "Optional: grant Input Monitoring to `Sikemux` in System Settings -> Privacy & Security -> Input Monitoring ({MACOS_INPUT_MONITORING_SETTINGS_URL}) to enable the physical Escape kill-switch. {}",
+        missing_tcc_stale_hint(sig, "Input Monitoring", "ListenEvent")
+    )
 }
 
 fn missing_accessibility_step() -> String {
@@ -3008,6 +3028,30 @@ mod tests {
             assert!(step.contains("remove it with `-`"));
             assert!(step.contains("re-add `/Applications/Sikemux.app` with `+`"));
             assert!(step.contains("tccutil reset Accessibility com.nodelike.sikemux"));
+            assert!(!step.contains('\u{2014}'));
+        }
+
+        let sr_team = missing_screen_recording_step_for(SignatureKind::TeamSigned);
+        let sr_adhoc = missing_screen_recording_step_for(SignatureKind::AdHocCdHash);
+        assert!(sr_team.contains("cdhash mismatch"));
+        assert!(sr_adhoc.contains("ad-hoc signed"));
+        for step in [&sr_team, &sr_adhoc] {
+            assert!(step.contains("Privacy_ScreenCapture"));
+            assert!(step.contains("remove it with `-`"));
+            assert!(step.contains("re-add `/Applications/Sikemux.app` with `+`"));
+            assert!(step.contains("tccutil reset ScreenCapture com.nodelike.sikemux"));
+            assert!(!step.contains('\u{2014}'));
+        }
+
+        let im_team = missing_input_monitoring_step_for(SignatureKind::TeamSigned);
+        let im_adhoc = missing_input_monitoring_step_for(SignatureKind::AdHocCdHash);
+        assert!(im_team.contains("cdhash mismatch"));
+        assert!(im_adhoc.contains("ad-hoc signed"));
+        for step in [&im_team, &im_adhoc] {
+            assert!(step.contains("Privacy_ListenEvent"));
+            assert!(step.contains("remove it with `-`"));
+            assert!(step.contains("re-add `/Applications/Sikemux.app` with `+`"));
+            assert!(step.contains("tccutil reset ListenEvent com.nodelike.sikemux"));
             assert!(!step.contains('\u{2014}'));
         }
     }
