@@ -113,7 +113,7 @@ dispatch_and_wait() {
     sleep 3
     local row
     row="$(gh api "repos/$ORCHESTRATOR_REPO/actions/workflows/$WORKFLOW_FILE/runs?event=workflow_dispatch&per_page=20" \
-      --jq --arg cid "($CORRELATION_ID)" --arg prev "$PREV_RUN_ID" '
+      | jq -r --arg cid "($CORRELATION_ID)" --arg prev "$PREV_RUN_ID" '
         [.workflow_runs[] | select((.display_title | contains($cid)) and ((.id | tostring) != $prev))]
         | sort_by(.created_at) | last
         | if . == null then "" else "\(.id)|\(.html_url)" end
