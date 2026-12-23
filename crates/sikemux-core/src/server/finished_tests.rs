@@ -235,3 +235,96 @@ fn a_worker_with_an_open_ask_about_it_stays_open() {
     }));
     assert!(!at_rest(&core, &worker, &turn, &waited));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn finished_board_trigger_agent_auto_closes_when_unread_and_pre_restart() {
+    use crate::server::board::{
+        add_card, change_card, claim_card, Adding, By, CardStatus, Changes,
+    };
+    use crate::server::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
+
+    let core = Core::new(Default::default(), None).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let project = add_project(&core, AddProjectParams::at(dir.path().to_owned()))
+        .await
+        .unwrap();
+    let folder = project.path.to_string_lossy().into_owned();
+    let created_before_start = core.finishing().started.saturating_sub(5_000);
+
+    let put_agent = |id: &str| {
+        let draft: serde_json::Map<String, serde_json::Value> = serde_json::from_value(json!({
+            "id": id,
+            "provider": "claude",
+            "project": project.id,
+            "cwd": project.path,
+            "title": id,
+            "permissionMode": "bypass",
+            "createdAt": created_before_start,
+        }))
+        .unwrap();
+        core.workspaces().put_agent_draft(draft).unwrap();
+    };
+
+    put_agent("agent-gine");
+    put_agent("agent-person-chat");
+
+    let (card_id, _) = add_card(
+        &core,
+        &folder,
+        &By::Person,
+        Adding {
+            title: "pr-fan: GitHub pull request event".to_owned(),
+            trigger: Some(8820),
+            ..Adding::default()
+        },
+        None,
+    )
+    .unwrap();
+    claim_card(&core, &folder, "agent-gine", card_id).unwrap();
+    change_card(
+        &core,
+        &folder,
+        &By::Agent("agent-gine".to_owned()),
+        card_id,
+        Changes {
+            status: Some(CardStatus::Done),
+            ..Changes::default()
+        },
+    )
+    .unwrap();
+
+    // Turning off a leadless agent marks it unread in `seen`; a finished board-trigger agent
+    // must still auto-close immediately without waiting for the person to open it or for 1 h.
+    core.seen().wants_a_look("agent-gine");
+    core.seen().wants_a_look("agent-person-chat");
+
+    let done_turn: TurnState = serde_json::from_value(json!({
+        "state": "done",
+        "since": created_before_start + 1_000,
+        "done": { "changes": "none", "checks": "passed" },
+    }))
+    .unwrap();
+
+    let turns = HashMap::from([
+        ("agent-gine".to_owned(), done_turn.clone()),
+        ("agent-person-chat".to_owned(), done_turn.clone()),
+    ]);
+    let (finished, _next) = read(&core, &turns);
+    assert_eq!(
+        finished
+            .iter()
+            .map(|(agent, left)| (agent.id.as_str(), *left))
+            .collect::<Vec<_>>(),
+        vec![("agent-gine", Left::NothingChanged)],
+        "finished board-trigger agent must auto-close immediately while unread person chat stays open"
+    );
+
+    // Once the person writes to the trigger agent, treat it like a person chat again.
+    core.seen().person_wrote("agent-gine");
+    let (finished_after_write, next) = read(&core, &turns);
+    assert!(finished_after_write.is_empty());
+    assert!(
+        next.is_none(),
+        "unread person-written chat waits at_rest first"
+    );
+}

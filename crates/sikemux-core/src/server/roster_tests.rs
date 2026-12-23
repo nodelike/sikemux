@@ -469,3 +469,283 @@ async fn move_account_refusal_for_accounts_by_hand_guides_lead_not_to_ask_person
         "{reason}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn project_chief_can_close_finished_board_trigger_agent_with_guards() {
+    use crate::server::activity::{Activity, ActivityCore};
+    use crate::server::board::{
+        add_card, change_card, claim_card, Adding, By, CardStatus, Changes,
+    };
+    use crate::server::turn_state::Work;
+    use crate::server::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
+    use sikemux_view::turn::WorkAt;
+
+    let core = Core::new(Default::default(), None).unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let sikemux_dir = root.path().join("sikemux");
+    let other_dir = root.path().join("other");
+    std::fs::create_dir_all(&sikemux_dir).unwrap();
+    std::fs::create_dir_all(&other_dir).unwrap();
+
+    let sikemux = add_project(&core, AddProjectParams::at(sikemux_dir))
+        .await
+        .unwrap();
+    let other = add_project(&core, AddProjectParams::at(other_dir))
+        .await
+        .unwrap();
+    let sikemux_path = sikemux.path.to_string_lossy().into_owned();
+    let other_path = other.path.to_string_lossy().into_owned();
+
+    core.workspaces()
+        .set_chief(&sikemux.id, "agent-chief-sikemux", 1)
+        .unwrap();
+    core.workspaces()
+        .set_chief(&other.id, "agent-chief-other", 1)
+        .unwrap();
+
+    let register =
+        |id: &str, name: &str, project_id: &str, project_path: &str, cwd: &std::path::Path| {
+            let draft: serde_json::Map<String, Value> = serde_json::from_value(json!({
+                "id": id,
+                "provider": "claude",
+                "project": project_id,
+                "cwd": cwd,
+                "title": name,
+                "permissionMode": "bypass",
+            }))
+            .unwrap();
+            core.workspaces().put_agent_draft(draft).unwrap();
+            core.names().adopt(
+                crate::server::names::Adopted {
+                    agent_id: id,
+                    name,
+                    project: project_path.to_owned(),
+                    parent: None,
+                    provider: "claude",
+                    reports: false,
+                    task: None,
+                },
+                [id.to_owned()].into(),
+            );
+        };
+
+    register(
+        "agent-chief-sikemux",
+        "Chief",
+        &sikemux.id,
+        &sikemux_path,
+        &sikemux.path,
+    );
+    register(
+        "agent-chief-other",
+        "Chief",
+        &other.id,
+        &other_path,
+        &other.path,
+    );
+    register(
+        "agent-peer",
+        "Peer",
+        &sikemux.id,
+        &sikemux_path,
+        &sikemux.path,
+    );
+    register(
+        "agent-gine",
+        "Gine",
+        &sikemux.id,
+        &sikemux_path,
+        &sikemux.path,
+    );
+    register(
+        "agent-person",
+        "PersonChat",
+        &sikemux.id,
+        &sikemux_path,
+        &sikemux.path,
+    );
+
+    let (card_id, _) = add_card(
+        &core,
+        &sikemux_path,
+        &By::Person,
+        Adding {
+            title: "pr-fan: GitHub pull request event".to_owned(),
+            trigger: Some(8820),
+            ..Adding::default()
+        },
+        None,
+    )
+    .unwrap();
+    claim_card(&core, &sikemux_path, "agent-gine", card_id).unwrap();
+    change_card(
+        &core,
+        &sikemux_path,
+        &By::Agent("agent-gine".to_owned()),
+        card_id,
+        Changes {
+            status: Some(CardStatus::Done),
+            ..Changes::default()
+        },
+    )
+    .unwrap();
+    core.inbox().ended("agent-gine", None, None);
+    core.inbox().keep_work(
+        "agent-gine",
+        Work {
+            changes: WorkAt::None,
+            head: None,
+            head_at: None,
+            project: sikemux_path.clone(),
+            can_try: false,
+            own: Vec::new(),
+            shared: 0,
+        },
+    );
+
+    let agents = listed(&core);
+    let waited = HashMap::new();
+
+    // Project @Chief can close a finished board-trigger agent in its project.
+    let ok = closable(
+        &core,
+        &agents,
+        &waited,
+        "@Gine",
+        &sikemux_path,
+        "agent-chief-sikemux",
+    )
+    .expect("project @Chief must be allowed to close finished board-trigger agent");
+    assert_eq!(ok.agent_id, "agent-gine");
+
+    // A non-chief peer or another project's chief cannot close @Gine.
+    assert!(
+        closable(
+            &core,
+            &agents,
+            &waited,
+            "@Gine",
+            &sikemux_path,
+            "agent-peer"
+        )
+        .is_err(),
+        "non-chief peer must not close board-trigger agent"
+    );
+    assert!(
+        closable(
+            &core,
+            &agents,
+            &waited,
+            "@Gine",
+            &other_path,
+            "agent-chief-other",
+        )
+        .is_err(),
+        "other project's chief must not close @Gine"
+    );
+
+    // Project @Chief still cannot close a regular non-trigger person chat.
+    assert!(
+        closable(
+            &core,
+            &agents,
+            &waited,
+            "@PersonChat",
+            &sikemux_path,
+            "agent-chief-sikemux",
+        )
+        .is_err(),
+        "non-trigger person chat must stay protected from @Chief close"
+    );
+
+    // Project @Chief cannot close @Gine if it has uncommitted changes.
+    core.inbox().keep_work(
+        "agent-gine",
+        Work {
+            changes: WorkAt::Uncommitted,
+            head: None,
+            head_at: None,
+            project: sikemux_path.clone(),
+            can_try: false,
+            own: Vec::new(),
+            shared: 0,
+        },
+    );
+    let err = closable(
+        &core,
+        &agents,
+        &waited,
+        "@Gine",
+        &sikemux_path,
+        "agent-chief-sikemux",
+    )
+    .err()
+    .expect("uncommitted work must block @Chief close");
+    assert!(err.contains("uncommitted"), "unexpected reason: {err}");
+
+    // Restore clean changes, then reopen the card and clear the ended turn -> refused.
+    core.inbox().keep_work(
+        "agent-gine",
+        Work {
+            changes: WorkAt::None,
+            head: None,
+            head_at: None,
+            project: sikemux_path.clone(),
+            can_try: false,
+            own: Vec::new(),
+            shared: 0,
+        },
+    );
+    change_card(
+        &core,
+        &sikemux_path,
+        &By::Agent("agent-gine".to_owned()),
+        card_id,
+        Changes {
+            status: Some(CardStatus::Open),
+            ..Changes::default()
+        },
+    )
+    .unwrap();
+    core.note_activity("agent-gine", Activity::Started);
+    let err = closable(
+        &core,
+        &agents,
+        &waited,
+        "@Gine",
+        &sikemux_path,
+        "agent-chief-sikemux",
+    )
+    .err()
+    .expect("in-progress board-trigger agent must block @Chief close");
+    assert!(
+        err.contains("working") || err.contains("finished"),
+        "unexpected reason: {err}"
+    );
+
+    // Mark done again, then view @Gine on screen -> refused until person looks away.
+    change_card(
+        &core,
+        &sikemux_path,
+        &By::Agent("agent-gine".to_owned()),
+        card_id,
+        Changes {
+            status: Some(CardStatus::Done),
+            ..Changes::default()
+        },
+    )
+    .unwrap();
+    core.inbox().ended("agent-gine", None, None);
+    core.seen().show(1, ["agent-gine".to_owned()], true);
+    let err = closable(
+        &core,
+        &agents,
+        &waited,
+        "@Gine",
+        &sikemux_path,
+        "agent-chief-sikemux",
+    )
+    .err()
+    .expect("agent currently on screen must block @Chief close");
+    assert!(err.contains("on screen"), "unexpected reason: {err}");
+}

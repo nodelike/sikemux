@@ -32,6 +32,7 @@ mod on_mod;
 mod park;
 mod rundeck;
 mod store;
+mod webhook_filter;
 
 #[cfg(test)]
 pub(crate) use api::take_first_for_firing;
@@ -107,6 +108,8 @@ struct Trigger {
     watch: Option<on_mod::Watch>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mail: Option<mail::MailWatch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    webhook_filter: Option<webhook_filter::WebhookFilter>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     stopped: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -302,6 +305,8 @@ struct ReplicatedTrigger {
     watch: Option<on_mod::Watch>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mail: Option<mail::MailWatch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    webhook_filter: Option<webhook_filter::WebhookFilter>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     stopped: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

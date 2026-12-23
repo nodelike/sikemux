@@ -291,6 +291,7 @@ Use `trigger_add` instead of sleeping or polling. Pass exactly one of: `in`, `at
 
 - One-shot triggers (`ci`, `rundeck`, `process`, `agent`) fire once with outcome; end your turn after setting one (2h default `timeout`). After `git_commit` pushes, Sikemux auto-watches CI (no `ci` trigger needed).
 - Recurring triggers (`every`, `daily`) should include a deterministic `check` shell command so they fire only on output diff (no timestamps/counters).
+- Webhook triggers (`webhook: true`) accept optional `where` to skip non-matching requests before firing or filing a board card (dot-paths on JSON body, `header.<name>`, scalar or list values, `any` OR list, `not` negated sub-filter).
 - Up to 20 triggers per chat (`trigger_list`, `trigger_remove`). `board: true` files a board card on each firing and survives chat close.
 
 ## desktop: Driving native desktop apps

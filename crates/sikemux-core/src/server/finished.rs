@@ -25,7 +25,7 @@ use super::Core;
 use crate::git::Git;
 
 /// How long an agent the person wrote to stays open after they last did.
-const PERSON_KEEPS_MS: u64 = 60 * 60 * 1000;
+pub(super) const PERSON_KEEPS_MS: u64 = 60 * 60 * 1000;
 
 pub(crate) struct Finishing {
     pub(crate) wake: Wake,
@@ -136,17 +136,38 @@ fn read(
             }
             continue;
         }
-        let wrote = core.seen().person_at(&agent.id).unwrap_or_default();
-        let free_at = wrote.max(core.finishing().started) + PERSON_KEEPS_MS;
-        if now < free_at {
-            next = Some(next.map_or(free_at, |next| next.min(free_at)));
-            continue;
+        if let Some(free_at) = person_keep_until(core, &agent) {
+            if now < free_at {
+                next = Some(next.map_or(free_at, |next| next.min(free_at)));
+                continue;
+            }
         }
         if let Some(left) = work_left(core, &agent, &turn) {
             finished.push((agent, left));
         }
     }
     (finished, next)
+}
+
+/// Board-trigger agents spawn without a lead (`lead: None`) and get marked unread on turn end,
+/// so exclude finished, unwritten ones from person-chat unread/startup holds.
+fn is_unwritten_done_trigger_agent(core: &Core, agent: &WorkspaceAgent) -> bool {
+    agent.lead.is_none()
+        && core.seen().person_at(&agent.id).is_none()
+        && !core.workspaces().person_wrote_to(&agent.id)
+        && super::board::agent_card(core, &agent.id)
+            .is_some_and(|card| card.trigger.is_some() && (card.done || card.dropped))
+}
+
+fn person_keep_until(core: &Core, agent: &WorkspaceAgent) -> Option<u64> {
+    if let Some(wrote) = core.seen().person_at(&agent.id) {
+        return Some(wrote + PERSON_KEEPS_MS);
+    }
+    if agent.created_at < core.finishing().started && !is_unwritten_done_trigger_agent(core, agent)
+    {
+        return Some(core.finishing().started + PERSON_KEEPS_MS);
+    }
+    None
 }
 
 /// The open agents some other agent waits on: one an agent's wait names, the lead of an open
@@ -185,10 +206,10 @@ fn at_rest(
     if turn.since < agent.created_at {
         return false;
     }
-    if turn.state != TurnPhase::Done
-        || turn.call.is_some()
-        || agent.lead.is_none() && core.seen().unread(&agent.id)
-    {
+    let waits_for_person_read = agent.lead.is_none()
+        && !is_unwritten_done_trigger_agent(core, agent)
+        && core.seen().unread(&agent.id);
+    if turn.state != TurnPhase::Done || turn.call.is_some() || waits_for_person_read {
         return false;
     }
     if matches!(
@@ -212,13 +233,13 @@ fn at_rest(
 }
 
 /// Whether a process the agent started still runs.
-fn runs(core: &Core, agent_id: &str) -> bool {
+pub(super) fn runs(core: &Core, agent_id: &str) -> bool {
     (core.harness().all_runs().iter())
         .any(|run| run.status.is_active() && run.agent_id.as_deref() == Some(agent_id))
 }
 
 /// How the agent left its work, when nothing of it is off the project's branch on its remote.
-fn work_left(core: &Core, agent: &WorkspaceAgent, turn: &TurnState) -> Option<Left> {
+pub(super) fn work_left(core: &Core, agent: &WorkspaceAgent, turn: &TurnState) -> Option<Left> {
     if super::spawn::held_work(core, &agent.id).is_some() {
         return None;
     }

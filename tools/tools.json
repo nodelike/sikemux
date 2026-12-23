@@ -1521,7 +1521,7 @@
         "process": {"description": "executionId", "type": "string"},
         "agent": {"description": "Target agent", "type": "string"},
         "mod": {"description": "mod/collection", "type": "string"},
-        "where": {"description": "mod field filter", "type": "object"},
+        "where": {"description": "mod/webhook filter", "type": "object"},
         "mail": {"description": "mail watch filter", "type": "object"},
         "until": {"description": "ready/done/needs_you/idle/any", "type": "string"},
         "timeout": {"description": "Max wait (s)", "type": "integer", "minimum": 60, "maximum": 86400},

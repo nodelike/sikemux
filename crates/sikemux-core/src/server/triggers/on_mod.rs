@@ -90,6 +90,10 @@ impl Watch {
         !self.fields.is_empty()
     }
 
+    pub(super) fn where_value(&self) -> Option<Value> {
+        (!self.fields.is_empty()).then(|| Value::Object(self.fields.clone()))
+    }
+
     pub(super) fn waiting(&self) -> bool {
         !self.changed.is_empty()
     }
