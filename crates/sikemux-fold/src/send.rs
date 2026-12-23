@@ -1179,12 +1179,22 @@ pub fn rows_for_find(
 }
 
 /// Where a turn starts: a prompt, or a message the agent began a turn with
-/// by itself.
+/// by itself. Rows absorbed into the same Quiet-mode background stretch stay
+/// together so pagination windows count the stretch as one unit and never
+/// slice off its summary row.
 fn starts_turn(rows: &[Row], at: usize) -> bool {
     let Some(row) = rows.get(at) else {
         return false;
     };
     let before = at.checked_sub(1).and_then(|before| rows.get(before));
+    if let (Some(fold), Some(before_fold)) = (
+        row.msg.fold.as_ref(),
+        before.and_then(|before| before.msg.fold.as_ref()),
+    ) {
+        if fold.id == before_fold.id {
+            return false;
+        }
+    }
     (row.msg.role == ChatRole::User
         && before
             .is_none_or(|before| before.msg.role != ChatRole::User || before.index != row.index))

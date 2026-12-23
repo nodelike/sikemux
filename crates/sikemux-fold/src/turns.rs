@@ -1,9 +1,14 @@
 //! How the chat's turns read: where each answer starts and ends, how long its
 //! turn took and how fast it was written, and which finished turns fold their
-//! work away behind the reply they closed with.
+//! work away behind the reply they closed with — including grouping consecutive
+//! Quiet-mode background wakes into a single [`WorkStretch`].
 
-use sikemux_view::chat::{ChatPart, ChatRole, NoticeSeverity, RowMeta, SubagentState, WorkFold};
+use sikemux_view::chat::{
+    ChatPart, ChatRole, LetterKind, NoticeSeverity, RowMeta, SubagentState, ToolAction, ToolCall,
+    ToolFamily, WakeCause, WakeCauseKind, WakeEntry, WorkFold, WorkStretch, WorkWake,
+};
 
+use super::team::first_words;
 use super::{Fold, Row};
 
 /// Nothing in the session reports how many tokens the agent wrote, so the
@@ -13,6 +18,11 @@ const CHARS_PER_TOKEN: f64 = 4.0;
 /// A burst shorter than this is one network hiccup away from any answer at
 /// all, so it gets no rate rather than a wrong one.
 const MIN_SAMPLE_MS: u64 = 400;
+/// Cap a single quiet stretch so unbounded background runs still bound JSON size
+/// and re-settle cost.
+const MAX_STRETCH_WAKES: usize = 100;
+/// Cap compact thought previews in flat inline wake entries.
+const MAX_THOUGHT_CHARS: usize = 1_200;
 
 fn is_reply(part: &ChatPart) -> bool {
     matches!(part, ChatPart::Text { text, .. } if !super::says_nothing(text))
@@ -174,24 +184,9 @@ struct TurnFold {
 impl TurnFold {
     /// The fold as the row at `index` carries it, saying where the reply starts among its parts.
     fn for_row(&self, index: usize, parts: &[ChatPart]) -> WorkFold {
-        let (row, at) = self.reply;
-        let from = match index.cmp(&row) {
-            std::cmp::Ordering::Less => parts.len(),
-            std::cmp::Ordering::Equal => at,
-            std::cmp::Ordering::Greater => 0,
-        };
-        let shown = parts
-            .iter()
-            .enumerate()
-            .filter(|(at, part)| {
-                outlives(part)
-                    || (*at >= from && is_reply(part))
-                    || (self.sent_shown && is_sent(part))
-            })
-            .map(|(at, _)| at as u64)
-            .collect();
+        let (from, shown) = row_shown(index, parts, self.reply, self.sent_shown);
         WorkFold {
-            from: from as u64,
+            from,
             shown,
             ..self.fold.clone()
         }
@@ -246,10 +241,713 @@ fn work_fold(rows: &[Row], start: usize, end: usize) -> Option<TurnFold> {
             calls,
             took: turn_span(rows, start, end),
             thought: !acted,
+            stretch: None,
         },
         reply,
         sent_shown: !wrote,
     })
+}
+
+fn row_shown(
+    index: usize,
+    parts: &[ChatPart],
+    reply: (usize, usize),
+    sent_shown: bool,
+) -> (u64, Vec<u64>) {
+    let (row, at) = reply;
+    let from = match index.cmp(&row) {
+        std::cmp::Ordering::Less => parts.len(),
+        std::cmp::Ordering::Equal => at,
+        std::cmp::Ordering::Greater => 0,
+    };
+    let shown = parts
+        .iter()
+        .enumerate()
+        .filter(|(at, part)| {
+            outlives(part) || (*at >= from && is_reply(part)) || (sent_shown && is_sent(part))
+        })
+        .map(|(at, _)| at as u64)
+        .collect();
+    (from as u64, shown)
+}
+
+/// Machine/system/team prompts that can initiate a Quiet-mode background wake:
+/// non-webhook triggers and agent/@Sikemux messages. Human messages, Ask answers,
+/// and webhook request cards always break a stretch.
+fn is_wake_prompt(row: &Row) -> bool {
+    row.msg.role == ChatRole::User
+        && !row.msg.letters.is_empty()
+        && row.msg.letters.iter().all(|letter| {
+            letter.kind == LetterKind::Message
+                || (letter.kind == LetterKind::Trigger
+                    && letter
+                        .trigger
+                        .as_ref()
+                        .is_none_or(|trigger| trigger.request.is_none()))
+        })
+}
+
+fn wake_causes(rows: &[Row], prompt_start: usize, prompt_end: usize) -> (Vec<WakeCause>, bool) {
+    let mut causes = Vec::new();
+    let mut has_trigger = false;
+    for row in rows.iter().take(prompt_end).skip(prompt_start) {
+        for letter in &row.msg.letters {
+            if letter.kind == LetterKind::Trigger {
+                has_trigger = true;
+                let title = letter
+                    .trigger
+                    .as_ref()
+                    .map(|trigger| trigger.title.trim())
+                    .filter(|title| !title.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| first_words(&letter.text));
+                causes.push(WakeCause {
+                    kind: WakeCauseKind::Trigger,
+                    title,
+                    name: None,
+                    agent_id: None,
+                    cli: None,
+                    row_id: row.msg.id.clone(),
+                });
+            } else {
+                let is_sikemux = letter.agent_id == "sikemux" || letter.cli == "sikemux";
+                causes.push(WakeCause {
+                    kind: if is_sikemux {
+                        WakeCauseKind::Sikemux
+                    } else {
+                        WakeCauseKind::Mail
+                    },
+                    title: first_words(&letter.text),
+                    name: (!letter.name.is_empty()).then(|| letter.name.clone()),
+                    agent_id: (!letter.agent_id.is_empty()).then(|| letter.agent_id.clone()),
+                    cli: (!letter.cli.is_empty()).then(|| letter.cli.clone()),
+                    row_id: row.msg.id.clone(),
+                });
+            }
+        }
+    }
+    (causes, has_trigger)
+}
+
+fn clean_thought(text: &str) -> Option<(String, bool)> {
+    let words = sikemux_markdown::words(text);
+    let cleaned = words.trim();
+    let raw = if cleaned.is_empty() {
+        text.trim()
+    } else {
+        cleaned
+    };
+    if raw.is_empty() {
+        return None;
+    }
+    match raw.char_indices().nth(MAX_THOUGHT_CHARS) {
+        Some((cut, _)) => Some((
+            format!("{}…", raw.get(..cut).unwrap_or(raw).trim_end()),
+            true,
+        )),
+        None => Some((raw.to_owned(), false)),
+    }
+}
+
+fn tool_category(tool: &ToolCall) -> String {
+    if let Some(plugin) = tool.row.plugin.as_deref().filter(|p| !p.is_empty()) {
+        return plugin.to_owned();
+    }
+    let trimmed = tool.title.trim();
+    let ours = super::tools::sikemux_tool_name(trimmed);
+    let family_prefix = ours.split('_').next().unwrap_or(ours);
+    match family_prefix {
+        "memory" => return "memory".to_owned(),
+        "task" => return "task".to_owned(),
+        "trigger" => return "trigger".to_owned(),
+        "vault" => return "vault".to_owned(),
+        "space" => return "space".to_owned(),
+        "decide" => return "decide".to_owned(),
+        "page" => return "page".to_owned(),
+        "agent" => return "agent".to_owned(),
+        "browser" => return "browser".to_owned(),
+        "sim" => return "sim".to_owned(),
+        _ => {}
+    }
+    match tool.row.family {
+        ToolFamily::Agents => "agent",
+        ToolFamily::Browser => "browser",
+        ToolFamily::Shell => "shell",
+        ToolFamily::Files => "file",
+        ToolFamily::Git => "git",
+        ToolFamily::Waiting => "wait",
+        ToolFamily::Ops => "ops",
+        ToolFamily::Trackers => "tracker",
+        ToolFamily::Simulator => "sim",
+        ToolFamily::Web => "web",
+        ToolFamily::Housekeeping => "tool",
+        ToolFamily::Other => tool
+            .row
+            .server
+            .as_deref()
+            .filter(|server| !server.is_empty())
+            .unwrap_or("tool"),
+    }
+    .to_owned()
+}
+
+fn tool_verb(tool: &ToolCall) -> String {
+    if let Some(verb) = tool.row.verb.as_deref().filter(|verb| !verb.is_empty()) {
+        return verb.to_owned();
+    }
+    match tool.row.action {
+        ToolAction::Read => "read",
+        ToolAction::Edit => "edit",
+        ToolAction::Delete => "delete",
+        ToolAction::Move => "move",
+        ToolAction::Search => "search",
+        ToolAction::Execute => "run",
+        ToolAction::Think => "think",
+        ToolAction::Fetch => "fetch",
+        ToolAction::SwitchMode => "mode",
+        ToolAction::Mcp | ToolAction::Other => "call",
+    }
+    .to_owned()
+}
+
+fn wake_entries(
+    rows: &[Row],
+    start: usize,
+    end: usize,
+    reply: (usize, usize),
+    wrote: bool,
+) -> Vec<WakeEntry> {
+    let mut entries = Vec::new();
+    for (row_idx, row) in rows.iter().enumerate().take(end + 1).skip(start) {
+        let from = match row_idx.cmp(&reply.0) {
+            std::cmp::Ordering::Less => row.msg.parts.len(),
+            std::cmp::Ordering::Equal => reply.1,
+            std::cmp::Ordering::Greater => 0,
+        };
+        for (part_idx, part) in row.msg.parts.iter().enumerate() {
+            if outlives(part) || (part_idx >= from && is_reply(part)) || (!wrote && is_sent(part)) {
+                continue;
+            }
+            match part {
+                ChatPart::Thought { id, text, .. } => {
+                    if let Some((cleaned, truncated)) = clean_thought(text) {
+                        entries.push(WakeEntry::Thought {
+                            row_id: row.msg.id.clone(),
+                            part_id: id.clone(),
+                            text: cleaned,
+                            truncated,
+                        });
+                    }
+                }
+                ChatPart::Tool {
+                    id,
+                    tool,
+                    diff,
+                    output,
+                    sent,
+                    failure,
+                    started_at,
+                    ended_at,
+                    gif: None,
+                    ..
+                } => {
+                    let took = started_at
+                        .zip(*ended_at)
+                        .and_then(|(began, ended)| (ended > began).then_some(ended - began));
+                    let has_detail = diff.is_some()
+                        || output.is_some()
+                        || failure.is_some()
+                        || tool.raw_input.is_some()
+                        || sent.is_some();
+                    entries.push(WakeEntry::Tool {
+                        row_id: row.msg.id.clone(),
+                        part_id: id.clone(),
+                        tool_call_id: tool.tool_call_id.clone(),
+                        category: tool_category(tool),
+                        family: tool.row.family,
+                        verb: tool_verb(tool),
+                        target: tool.row.target.clone(),
+                        detail: tool.row.detail.clone(),
+                        took,
+                        times: tool.row.times,
+                        status: tool.status,
+                        has_detail,
+                    });
+                }
+                ChatPart::Subagent { id, subagent } => {
+                    entries.push(WakeEntry::Subagent {
+                        row_id: row.msg.id.clone(),
+                        part_id: id.clone(),
+                        session_id: subagent.session_id.clone(),
+                        name: subagent.name.clone(),
+                        task: subagent.task.clone(),
+                        state: subagent.state,
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+    entries
+}
+
+struct CandidateWake {
+    prompt_start: usize,
+    prompt_end: usize,
+    asst_start: usize,
+    asst_end: usize,
+    turn: Option<TurnFold>,
+    meta: RowMeta,
+    reply: (usize, usize),
+    sent_shown: bool,
+    has_shown: bool,
+    replied: bool,
+    calls: u64,
+    took: Option<u64>,
+    at: Option<u64>,
+    has_trigger: bool,
+    causes: Vec<WakeCause>,
+    entries: Vec<WakeEntry>,
+}
+
+fn inspect_wake(
+    rows: &[Row],
+    prompt_start: usize,
+    asst_start: usize,
+    asst_end: usize,
+) -> Option<CandidateWake> {
+    let parts = turn_parts(rows, asst_start, asst_end);
+    let wrote = closes_with_writing(&parts);
+    let finished = rows
+        .iter()
+        .take(asst_end + 1)
+        .skip(asst_start)
+        .any(|row| row.finished);
+    if !wrote && !finished {
+        return None;
+    }
+    let is_reply_fn: fn(&ChatPart) -> bool = if wrote { is_reply } else { is_reply_or_sent };
+    let from = reply_from(&parts, is_reply_fn);
+    let reply = parts
+        .get(from)
+        .map_or((asst_end + 1, 0), |(row, at, _)| (*row, *at));
+    let sent_shown = !wrote;
+    let has_shown = parts.iter().enumerate().any(|(idx, (_, _, part))| {
+        outlives(part) || (idx >= from && is_reply(part)) || (sent_shown && is_sent(part))
+    });
+    let replied = wrote || (sent_shown && parts.iter().any(|(_, _, part)| is_sent(part)));
+    let turn = work_fold(rows, asst_start, asst_end);
+    let calls = turn.as_ref().map_or(0, |turn| turn.fold.calls);
+    let took = turn
+        .as_ref()
+        .and_then(|turn| turn.fold.took)
+        .or_else(|| turn_span(rows, asst_start, asst_end));
+    let at = rows
+        .iter()
+        .take(asst_start)
+        .skip(prompt_start)
+        .filter_map(|row| row.msg.sent_at)
+        .min()
+        .or_else(|| {
+            rows.get(asst_start).and_then(|row| {
+                row.msg
+                    .opens_turn
+                    .as_ref()
+                    .and_then(|opens| opens.at)
+                    .or(row.msg.sent_at)
+            })
+        })
+        .or_else(|| rows.get(asst_end).and_then(|row| row.msg.ended_at));
+    let (causes, has_trigger) = wake_causes(rows, prompt_start, asst_start);
+    let entries = wake_entries(rows, asst_start, asst_end, reply, wrote);
+    let meta = answer_meta(rows, asst_start, asst_end);
+    Some(CandidateWake {
+        prompt_start,
+        prompt_end: asst_start,
+        asst_start,
+        asst_end,
+        turn,
+        meta,
+        reply,
+        sent_shown,
+        has_shown,
+        replied,
+        calls,
+        took,
+        at,
+        has_trigger,
+        causes,
+        entries,
+    })
+}
+
+fn should_stretch(wakes: &[CandidateWake]) -> bool {
+    let Some(first) = wakes.first() else {
+        return false;
+    };
+    if !wakes.iter().any(|wake| wake.turn.is_some()) {
+        return false;
+    }
+    let any_calls = wakes.iter().any(|wake| wake.calls > 0);
+    let any_trigger = wakes.iter().any(|wake| wake.has_trigger);
+    let all_unprompted = wakes.iter().all(|wake| wake.causes.is_empty());
+    if wakes.len() >= 2 {
+        any_calls || any_trigger || all_unprompted
+    } else {
+        first.has_trigger || (!first.causes.is_empty() && !first.has_shown && first.calls > 0)
+    }
+}
+
+fn settle_single_run(
+    rows: &mut [Row],
+    start: usize,
+    end: usize,
+    turn: Option<&TurnFold>,
+    meta: Option<RowMeta>,
+    running_v: Option<u64>,
+    touched: &mut Vec<usize>,
+) {
+    let last = end + 1 == rows.len();
+    let read_from = (rows.iter().take(end + 1).skip(start.saturating_sub(1)))
+        .map(|row| row.v)
+        .chain(running_v.filter(|_| last))
+        .max()
+        .unwrap_or_default();
+    for (index, row) in rows.iter_mut().enumerate().take(end + 1).skip(start) {
+        let fold = turn.map(|turn| turn.for_row(index, &row.msg.parts));
+        let mut changed = set_fold(row, fold);
+        changed |= set_meta(row, meta.clone().filter(|_| index == end));
+        if changed {
+            row.v = row.v.max(read_from);
+            touched.push(index);
+        }
+    }
+}
+
+fn clear_folds(rows: &mut [Row], start: usize, end: usize, touched: &mut Vec<usize>) {
+    for (index, row) in rows.iter_mut().enumerate().take(end).skip(start) {
+        if set_fold(row, None) {
+            touched.push(index);
+        }
+    }
+}
+
+fn flush_stretch(
+    rows: &mut [Row],
+    open: &mut Vec<CandidateWake>,
+    running_v: Option<u64>,
+    touched: &mut Vec<usize>,
+) {
+    if open.is_empty() {
+        return;
+    }
+    let wakes = std::mem::take(open);
+    if !should_stretch(&wakes) {
+        for wake in wakes {
+            clear_folds(rows, wake.prompt_start, wake.prompt_end, touched);
+            settle_single_run(
+                rows,
+                wake.asst_start,
+                wake.asst_end,
+                wake.turn.as_ref(),
+                Some(wake.meta),
+                running_v,
+                touched,
+            );
+        }
+        return;
+    }
+    let (Some(first), Some(last)) = (wakes.first(), wakes.last()) else {
+        return;
+    };
+    let stretch_start = first.prompt_start;
+    let first_asst = first.asst_start;
+    let last_asst_end = last.asst_end;
+    let Some(stretch_id) = rows.get(first_asst).map(|row| row.msg.id.clone()) else {
+        return;
+    };
+    let Some(stretch_last) = rows.get(last_asst_end).map(|row| row.msg.id.clone()) else {
+        return;
+    };
+    let at = first.at;
+    let ended_at = rows.get(last_asst_end).and_then(|row| row.msg.ended_at);
+    let calls: u64 = wakes.iter().map(|wake| wake.calls).sum();
+    let mut took_sum = 0u64;
+    let mut any_took = false;
+    for wake in &wakes {
+        if let Some(ms) = wake.took {
+            took_sum = took_sum.saturating_add(ms);
+            any_took = true;
+        }
+    }
+    let took = any_took.then_some(took_sum);
+    let replied = last.replied;
+    let thought = calls == 0
+        && wakes.iter().all(|wake| {
+            wake.entries
+                .iter()
+                .all(|entry| matches!(entry, WakeEntry::Thought { .. }))
+        });
+    let work_wakes: Vec<WorkWake> = wakes
+        .iter()
+        .map(|wake| WorkWake {
+            id: rows
+                .get(wake.asst_start)
+                .map(|row| row.msg.id.clone())
+                .unwrap_or_default(),
+            causes: wake.causes.clone(),
+            at: wake.at,
+            took: wake.took,
+            calls: wake.calls,
+            replied: wake.replied,
+            entries: wake.entries.clone(),
+        })
+        .collect();
+    let stretch = WorkStretch {
+        at,
+        ended_at,
+        took,
+        calls,
+        replied,
+        wakes: work_wakes,
+    };
+    let is_tail = last_asst_end + 1 == rows.len();
+    let read_from = (rows
+        .iter()
+        .take(last_asst_end + 1)
+        .skip(stretch_start.saturating_sub(1)))
+    .map(|row| row.v)
+    .chain(running_v.filter(|_| is_tail))
+    .max()
+    .unwrap_or_default();
+
+    for wake in wakes {
+        for (index, row) in rows
+            .iter_mut()
+            .enumerate()
+            .take(wake.prompt_end)
+            .skip(wake.prompt_start)
+        {
+            let fold = WorkFold {
+                id: stretch_id.clone(),
+                last: stretch_last.clone(),
+                from: row.msg.parts.len() as u64,
+                shown: Vec::new(),
+                calls,
+                took,
+                thought,
+                stretch: None,
+            };
+            if set_fold(row, Some(fold)) {
+                row.v = row.v.max(read_from);
+                touched.push(index);
+            }
+        }
+        for (index, row) in rows
+            .iter_mut()
+            .enumerate()
+            .take(wake.asst_end + 1)
+            .skip(wake.asst_start)
+        {
+            let (from, shown) = row_shown(index, &row.msg.parts, wake.reply, wake.sent_shown);
+            let fold = WorkFold {
+                id: stretch_id.clone(),
+                last: stretch_last.clone(),
+                from,
+                shown,
+                calls,
+                took,
+                thought,
+                stretch: (index == first_asst).then(|| stretch.clone()),
+            };
+            let mut changed = set_fold(row, Some(fold));
+            changed |= set_meta(row, (index == wake.asst_end).then(|| wake.meta.clone()));
+            if changed {
+                row.v = row.v.max(read_from);
+                touched.push(index);
+            }
+        }
+    }
+}
+
+fn can_join_stretch_back(rows: &[Row], run_start: usize, run_end: usize) -> bool {
+    let prompted_by_non_wake = run_start
+        .checked_sub(1)
+        .and_then(|prev| rows.get(prev))
+        .is_some_and(|row| row.msg.role == ChatRole::User && !is_wake_prompt(row));
+    if prompted_by_non_wake {
+        return false;
+    }
+    let parts = turn_parts(rows, run_start, run_end);
+    let wrote = closes_with_writing(&parts);
+    let finished = rows
+        .iter()
+        .take(run_end + 1)
+        .skip(run_start)
+        .any(|row| row.finished);
+    if !finished || wrote {
+        return false;
+    }
+    let from = reply_from(&parts, is_reply_or_sent);
+    !parts.iter().enumerate().any(|(idx, (_, _, part))| {
+        outlives(part) || (idx >= from && is_reply(part)) || is_sent(part)
+    })
+}
+
+fn stretch_settle_start(rows: &[Row], from: usize) -> usize {
+    let mut start = from.min(rows.len().saturating_sub(1));
+    if let Some(fold_id) = rows
+        .get(start)
+        .and_then(|row| row.msg.fold.as_ref())
+        .map(|fold| fold.id.clone())
+    {
+        while start > 0
+            && rows
+                .get(start - 1)
+                .and_then(|row| row.msg.fold.as_ref())
+                .is_some_and(|fold| fold.id == fold_id)
+        {
+            start -= 1;
+        }
+    }
+    if rows
+        .get(start)
+        .is_some_and(|row| row.msg.role == ChatRole::Assistant)
+    {
+        while start > 0 && !opens_run(rows, start) {
+            start -= 1;
+        }
+    }
+    let mut backed_wakes = 0usize;
+    while start > 0 && backed_wakes < MAX_STRETCH_WAKES {
+        let prev_idx = start - 1;
+        let Some(prev) = rows.get(prev_idx) else {
+            break;
+        };
+        if is_wake_prompt(prev) {
+            start = prev_idx;
+            continue;
+        }
+        if prev.msg.role == ChatRole::Assistant {
+            let mut prev_run_start = prev_idx;
+            while prev_run_start > 0 && !opens_run(rows, prev_run_start) {
+                prev_run_start -= 1;
+            }
+            if can_join_stretch_back(rows, prev_run_start, prev_idx) {
+                start = prev_run_start;
+                backed_wakes += 1;
+                continue;
+            }
+        }
+        break;
+    }
+    start
+}
+
+fn settle_slice(
+    rows: &mut [Row],
+    start: usize,
+    running: bool,
+    running_v: Option<u64>,
+) -> Vec<usize> {
+    let mut touched = Vec::new();
+    let mut open: Vec<CandidateWake> = Vec::new();
+    let mut at = start;
+    while at < rows.len() {
+        if rows.get(at).is_some_and(is_wake_prompt) {
+            let prompt_start = at;
+            while rows.get(at).is_some_and(is_wake_prompt) {
+                at += 1;
+            }
+            let prompt_end = at;
+            if rows
+                .get(prompt_end)
+                .is_some_and(|row| row.msg.role == ChatRole::Assistant)
+            {
+                let asst_end = run_end(rows, prompt_end);
+                let live = running && asst_end + 1 == rows.len();
+                if !live {
+                    if let Some(wake) = inspect_wake(rows, prompt_start, prompt_end, asst_end) {
+                        if open.len() >= MAX_STRETCH_WAKES {
+                            flush_stretch(rows, &mut open, running_v, &mut touched);
+                        }
+                        let closes = wake.has_shown;
+                        open.push(wake);
+                        if closes {
+                            flush_stretch(rows, &mut open, running_v, &mut touched);
+                        }
+                        at = asst_end + 1;
+                        continue;
+                    }
+                }
+                flush_stretch(rows, &mut open, running_v, &mut touched);
+                clear_folds(rows, prompt_start, prompt_end, &mut touched);
+                let meta = (!live).then(|| answer_meta(rows, prompt_end, asst_end));
+                settle_single_run(
+                    rows,
+                    prompt_end,
+                    asst_end,
+                    None,
+                    meta,
+                    running_v,
+                    &mut touched,
+                );
+                at = asst_end + 1;
+            } else {
+                flush_stretch(rows, &mut open, running_v, &mut touched);
+                clear_folds(rows, prompt_start, prompt_end, &mut touched);
+            }
+            continue;
+        }
+        if rows
+            .get(at)
+            .is_some_and(|row| row.msg.role != ChatRole::Assistant)
+        {
+            flush_stretch(rows, &mut open, running_v, &mut touched);
+            if let Some(row) = rows.get_mut(at) {
+                if set_fold(row, None) {
+                    touched.push(at);
+                }
+            }
+            at += 1;
+            continue;
+        }
+        let asst_end = run_end(rows, at);
+        let live = running && asst_end + 1 == rows.len();
+        let prompted_by_non_wake = at
+            .checked_sub(1)
+            .and_then(|prev| rows.get(prev))
+            .is_some_and(|row| row.msg.role == ChatRole::User && !is_wake_prompt(row));
+        if !live && !prompted_by_non_wake {
+            if let Some(wake) = inspect_wake(rows, at, at, asst_end) {
+                if open.len() >= MAX_STRETCH_WAKES {
+                    flush_stretch(rows, &mut open, running_v, &mut touched);
+                }
+                let closes = wake.has_shown;
+                open.push(wake);
+                if closes {
+                    flush_stretch(rows, &mut open, running_v, &mut touched);
+                }
+                at = asst_end + 1;
+                continue;
+            }
+        }
+        flush_stretch(rows, &mut open, running_v, &mut touched);
+        let turn = (!live).then(|| work_fold(rows, at, asst_end)).flatten();
+        let meta = (!live).then(|| answer_meta(rows, at, asst_end));
+        settle_single_run(
+            rows,
+            at,
+            asst_end,
+            turn.as_ref(),
+            meta,
+            running_v,
+            &mut touched,
+        );
+        at = asst_end + 1;
+    }
+    flush_stretch(rows, &mut open, running_v, &mut touched);
+    touched
 }
 
 /// The line under an answer's last message. The agent opens a fresh message
@@ -320,74 +1018,25 @@ impl Fold {
         let Some(from) = self.settle_from.take() else {
             return;
         };
-        let rows = &mut self.main.rows;
-        if rows.is_empty() {
+        if self.main.rows.is_empty() {
             return;
         }
-        let mut start = from.min(rows.len() - 1);
-        while start > 0 && !opens_run(rows, start) {
-            start -= 1;
-        }
+        let start = stretch_settle_start(&self.main.rows, from);
         let running = self.head.running;
-        let mut touched = Vec::new();
-        let mut at = start;
-        while let Some(row) = rows.get_mut(at) {
-            if row.msg.role != ChatRole::Assistant {
-                if set_fold(row, None) {
-                    touched.push(at);
-                }
-                at += 1;
-                continue;
-            }
-            let end = run_end(rows, at);
-            // The run still being written has no fold or line until its turn ends.
-            let last = end == rows.len() - 1;
-            let live = running && last;
-            let turn = (!live).then(|| work_fold(rows, at, end)).flatten();
-            let meta = (!live).then(|| answer_meta(rows, at, end));
-            let read_from = (rows.iter().take(end + 1).skip(at.saturating_sub(1)))
-                .map(|row| row.v)
-                .chain(last.then_some(self.running_v))
-                .max()
-                .unwrap_or_default();
-            for (index, row) in rows.iter_mut().enumerate().take(end + 1).skip(at) {
-                let fold = turn
-                    .as_ref()
-                    .map(|turn| turn.for_row(index, &row.msg.parts));
-                let mut changed = set_fold(row, fold);
-                changed |= set_meta(row, meta.clone().filter(|_| index == end));
-                if changed {
-                    row.v = row.v.max(read_from);
-                    touched.push(index);
-                }
-            }
-            at = end + 1;
-        }
+        let running_v = Some(self.running_v);
+        let touched = settle_slice(&mut self.main.rows, start, running, running_v);
         for index in touched {
             self.main.queue(index);
         }
-        self.settle_team(from);
+        self.settle_team(start);
     }
 }
 
 /// The folds and lines of rows folded on their own, such as an earlier page.
 pub(super) fn settle_all(rows: &mut [Row]) {
-    let mut at = 0;
-    while let Some(row) = rows.get(at) {
-        if row.msg.role != ChatRole::Assistant {
-            at += 1;
-            continue;
-        }
-        let end = run_end(rows, at);
-        let turn = work_fold(rows, at, end);
-        let meta = answer_meta(rows, at, end);
-        for (index, row) in rows.iter_mut().enumerate().take(end + 1).skip(at) {
-            row.msg.fold = turn
-                .as_ref()
-                .map(|turn| turn.for_row(index, &row.msg.parts));
-            row.msg.meta = (index == end).then(|| meta.clone());
-        }
-        at = end + 1;
+    if rows.is_empty() {
+        return;
     }
+    settle_slice(rows, 0, false, None);
     super::team::settle_page(rows);
 }

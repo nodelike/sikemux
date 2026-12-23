@@ -2,7 +2,7 @@ use serde_json::json;
 use sikemux_view::chat::{
     ChatActivity, ChatChange, ChatView, DecidedLine, DiffLine, DiffSummary, EndedTask, OutputImage,
     OutputSummary, PageRef, PlanEntry, PlanPriority, PlanStatus, RowMeta, SentChip, SentChipKind,
-    StopReason, ToolCall, ToolOutput, ToolStatus,
+    StopReason, ToolCall, ToolOutput, ToolStatus, WakeCauseKind, WakeEntry,
 };
 
 use super::*;
@@ -5332,4 +5332,547 @@ fn artifacts_checked_downgrades_invalid_links_and_keeps_valid_ones() {
         assistant_texts[1],
         "See Universal Work Detail UX, Missing, and [Valid Spec](sikemux://artifact/3c1411e9eecb4b9899246cd917565466). Code `[x](sikemux://artifact/3c1411e9eecb4b9899246cd917563a89c)` stays literal."
     );
+}
+
+#[test]
+fn quiet_stretch_groups_six_background_wakes_and_absorbs_sikemux_mail() {
+    let mut chat = Chat::new();
+    let t0 = 1_795_488_600_000u64; // 21:30
+
+    let trigger_msg = |title: &str, body: &str| {
+        format!("<agent-message from=\"Trigger\" agent-id=\"trigger\">\n{title}\n\n{body}\n</agent-message>")
+    };
+    let mail_msg = |from: &str, id: &str, cli: &str, body: &str| {
+        format!("<agent-message from=\"{from}\" agent-id=\"{id}\" cli=\"{cli}\">\n{body}\n</agent-message>")
+    };
+    let thought = |msg_id: &str, text: &str| {
+        json!({
+            "sessionUpdate": "agent_thought_chunk",
+            "messageId": msg_id,
+            "content": { "type": "text", "text": text }
+        })
+    };
+    let call_start = |id: &str, title: &str, input: Value| {
+        json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": id,
+            "title": title,
+            "kind": "other",
+            "status": "in_progress",
+            "rawInput": input
+        })
+    };
+    let call_done = |id: &str, output: Value| {
+        json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": id,
+            "status": "completed",
+            "rawOutput": output
+        })
+    };
+
+    // Preceding human turn (must NOT be absorbed into the background stretch).
+    chat.at(t0 - 120_000)
+        .prompt(json!({ "text": "Watch investor replies." }))
+        .turn_started()
+        .at(t0 - 115_000)
+        .update(chunk("Watching Gmail for replies.", "h0"))
+        .turn_completed(Some("end_turn"));
+    chat.flush();
+
+    // Wake 1 (20s): Trigger + thought + agent_spawn, silent `-`
+    chat.at(t0)
+        .prompt(json!({ "text": trigger_msg("Reply watcher (21:30 IST)", "Check Gmail.") }))
+        .turn_started()
+        .at(t0 + 2_000)
+        .update(thought(
+            "w1",
+            "Scheduled trigger requires spawning a lightweight browser worker.",
+        ))
+        .at(t0 + 5_000)
+        .update(call_start(
+            "tc-1",
+            "sikemux-tools__agent_spawn",
+            json!({ "name": "Hantengu", "title": "browser worker" }),
+        ))
+        .at(t0 + 5_354)
+        .update(call_done("tc-1", json!({ "ok": true })))
+        .at(t0 + 20_000)
+        .update(chunk("-", "w1"))
+        .turn_completed(Some("end_turn"));
+    chat.flush();
+
+    // Wake 2 (13s): @Hantengu mail + agent_read, silent `-`
+    let t1 = t0 + 60_000;
+    chat.at(t1)
+        .prompt(json!({ "text": mail_msg("@Hantengu", "agent-hantengu", "claude", "Signed in, reading the investor label") }))
+        .turn_started()
+        .at(t1 + 3_000)
+        .update(call_start(
+            "tc-2",
+            "sikemux-tools__agent_read",
+            json!({ "agent": "@Hantengu" }),
+        ))
+        .at(t1 + 3_900)
+        .update(call_done("tc-2", json!({ "status": "working" })))
+        .at(t1 + 13_000)
+        .update(chunk("-", "w2"))
+        .turn_completed(Some("end_turn"));
+    chat.flush();
+
+    // Wake 3 (20s): bundled @Hantengu mail + Trigger + agent_read, silent `-`
+    let t2 = t0 + 90_000;
+    let bundled = format!(
+        "{}\n\n{}",
+        mail_msg(
+            "@Hantengu",
+            "agent-hantengu",
+            "claude",
+            "3 replies since 16:00"
+        ),
+        trigger_msg("Check on @Hantengu", "Check status.")
+    );
+    chat.at(t2)
+        .prompt(json!({ "text": bundled }))
+        .turn_started()
+        .at(t2 + 4_000)
+        .update(call_start(
+            "tc-3",
+            "sikemux-tools__agent_read",
+            json!({ "agent": "@Hantengu" }),
+        ))
+        .at(t2 + 5_100)
+        .update(call_done("tc-3", json!({ "status": "done" })))
+        .at(t2 + 20_000)
+        .update(chunk("-", "w3"))
+        .turn_completed(Some("end_turn"));
+    chat.flush();
+
+    // Wake 4 (11s): @Sikemux dash-only mail (no tools, no thought) -> absorbed, zero orphan TeamFold!
+    let t3 = t0 + 120_000;
+    chat.at(t3)
+        .prompt(json!({
+            "text": mail_msg(
+                "Sikemux",
+                "sikemux",
+                "sikemux",
+                &format!("{CALM_HEADING}\n- @Hantengu finished its turn")
+            )
+        }))
+        .turn_started()
+        .at(t3 + 11_000)
+        .update(chunk("-", "w4"))
+        .turn_completed(Some("end_turn"));
+    chat.flush();
+
+    // Wake 5 (25s): Trigger + browser_navigate, silent `-`
+    let t4 = t0 + 180_000;
+    chat.at(t4)
+        .prompt(json!({ "text": trigger_msg("Recheck the inbox", "Open Gmail.") }))
+        .turn_started()
+        .at(t4 + 5_000)
+        .update(call_start(
+            "tc-4",
+            "sikemux-tools__browser_navigate",
+            json!({ "url": "https://mail.google.com/mail/u/0/#label/Investors" }),
+        ))
+        .at(t4 + 7_300)
+        .update(call_done("tc-4", json!({ "ok": true })))
+        .at(t4 + 25_000)
+        .update(chunk("-", "w5"))
+        .turn_completed(Some("end_turn"));
+    chat.flush();
+
+    // Wake 6 (35s): Trigger + thought + browser_state + memory_add + closing visible reply
+    let t5 = t0 + 240_000;
+    chat.at(t5)
+        .prompt(json!({ "text": trigger_msg("Recheck the inbox", "Read replies.") }))
+        .turn_started()
+        .at(t5 + 2_000)
+        .update(thought(
+            "w6",
+            "Kae Capital asks for an intro call and two firms passed. Worth telling Kishore now.",
+        ))
+        .at(t5 + 5_000)
+        .update(call_start(
+            "tc-5",
+            "sikemux-tools__browser_state",
+            json!({ "selector": "main" }),
+        ))
+        .at(t5 + 6_800)
+        .update(call_done("tc-5", json!({ "text": "Kae Capital" })))
+        .at(t5 + 10_000)
+        .update(call_start(
+            "tc-6",
+            "sikemux-tools__memory_add",
+            json!({ "kind": "knowledge", "text": "Log 2 passes" }),
+        ))
+        .at(t5 + 10_096)
+        .update(call_done("tc-6", json!({ "note": "Kept as #200." })))
+        .at(t5 + 35_000)
+        .update(chunk(
+            "Kae Capital invited you for an intro call (plus 2 passes logged).",
+            "w6",
+        ))
+        .turn_completed(Some("end_turn"));
+    chat.flush();
+
+    let rows = chat.rows();
+    // Human turn rows [0, 1] are untouched.
+    assert!(rows[0].fold.is_none());
+    assert!(rows[1].fold.is_none());
+
+    let stretch_rows = &rows[2..];
+    let first_asst = stretch_rows
+        .iter()
+        .find(|row| row.role == ChatRole::Assistant)
+        .expect("first assistant row of stretch");
+    let fold_id = first_asst.id.clone();
+
+    // Every row in the 6-wake stretch shares one WorkFold id (A0.id) and has zero TeamFold.
+    let mut stretch_holders = 0usize;
+    for row in stretch_rows {
+        let fold = row
+            .fold
+            .as_ref()
+            .unwrap_or_else(|| panic!("row {} should belong to the stretch", row.id));
+        assert_eq!(fold.id, fold_id);
+        assert!(
+            row.team.is_none(),
+            "row {} should not have an orphan TeamFold inside the stretch",
+            row.id
+        );
+        if row.id == fold_id {
+            assert!(fold.stretch.is_some());
+            stretch_holders += 1;
+        } else {
+            assert!(
+                fold.stretch.is_none(),
+                "stretch payload must only sit on the summary row"
+            );
+        }
+    }
+    assert_eq!(stretch_holders, 1);
+
+    let summary_fold = first_asst.fold.as_ref().unwrap();
+    assert_eq!(summary_fold.calls, 6);
+    assert_eq!(summary_fold.took, Some(124_000));
+    assert!(!summary_fold.thought);
+
+    let stretch = summary_fold.stretch.as_ref().unwrap();
+    assert_eq!(stretch.at, Some(t0));
+    assert_eq!(stretch.ended_at, Some(t5 + 35_000));
+    assert_eq!(stretch.took, Some(124_000));
+    assert_eq!(stretch.calls, 6);
+    assert!(stretch.replied);
+    assert_eq!(stretch.wakes.len(), 6);
+
+    // Verify causes for each wake.
+    assert_eq!(stretch.wakes[0].causes.len(), 1);
+    assert_eq!(stretch.wakes[0].causes[0].kind, WakeCauseKind::Trigger);
+    assert_eq!(
+        stretch.wakes[0].causes[0].title,
+        "Reply watcher (21:30 IST)"
+    );
+
+    assert_eq!(stretch.wakes[1].causes.len(), 1);
+    assert_eq!(stretch.wakes[1].causes[0].kind, WakeCauseKind::Mail);
+    assert_eq!(stretch.wakes[1].causes[0].name.as_deref(), Some("Hantengu"));
+
+    assert_eq!(stretch.wakes[2].causes.len(), 2);
+    assert_eq!(stretch.wakes[2].causes[0].kind, WakeCauseKind::Mail);
+    assert_eq!(stretch.wakes[2].causes[1].kind, WakeCauseKind::Trigger);
+    assert_eq!(stretch.wakes[2].causes[1].title, "Check on @Hantengu");
+
+    assert_eq!(stretch.wakes[3].causes.len(), 1);
+    assert_eq!(stretch.wakes[3].causes[0].kind, WakeCauseKind::Sikemux);
+    assert!(stretch.wakes[3].entries.is_empty());
+    assert_eq!(stretch.wakes[3].took, Some(11_000));
+
+    assert_eq!(stretch.wakes[4].causes[0].kind, WakeCauseKind::Trigger);
+    assert_eq!(stretch.wakes[5].causes[0].kind, WakeCauseKind::Trigger);
+    assert!(stretch.wakes[5].replied);
+
+    // Verify flat inline timeline entries (no nested folds).
+    assert_eq!(stretch.wakes[0].entries.len(), 2);
+    assert!(matches!(
+        &stretch.wakes[0].entries[0],
+        WakeEntry::Thought { text, truncated: false, .. }
+            if text.contains("lightweight browser worker")
+    ));
+    assert!(matches!(
+        &stretch.wakes[0].entries[1],
+        WakeEntry::Tool { category, took: Some(354), has_detail: true, .. }
+            if category == "agent"
+    ));
+
+    assert_eq!(stretch.wakes[5].entries.len(), 3);
+    assert!(matches!(
+        &stretch.wakes[5].entries[0],
+        WakeEntry::Thought { .. }
+    ));
+    assert!(matches!(
+        &stretch.wakes[5].entries[1],
+        WakeEntry::Tool { category, took: Some(1_800), .. } if category == "browser"
+    ));
+    assert!(matches!(
+        &stretch.wakes[5].entries[2],
+        WakeEntry::Tool { category, took: Some(96), .. } if category == "memory"
+    ));
+
+    // Closing assistant row keeps its visible reply in `shown`; silent wakes hide all parts.
+    let last_row = stretch_rows.last().unwrap();
+    assert_eq!(last_row.role, ChatRole::Assistant);
+    assert!(!last_row.fold.as_ref().unwrap().shown.is_empty());
+    for row in &stretch_rows[..stretch_rows.len() - 1] {
+        assert!(row.fold.as_ref().unwrap().shown.is_empty());
+    }
+
+    // Re-settling from scratch (`settle_all`) matches incremental `settle_runs` identically.
+    let live_snapshot: Vec<_> = chat
+        .fold
+        .main
+        .rows
+        .iter()
+        .map(|row| (row.msg.fold.clone(), row.msg.team.clone()))
+        .collect();
+    for row in &mut chat.fold.main.rows {
+        row.msg.fold = None;
+        row.msg.team = None;
+    }
+    turns::settle_all(&mut chat.fold.main.rows);
+    for ((live_fold, live_team), replayed) in live_snapshot.iter().zip(&chat.fold.main.rows) {
+        assert_eq!(live_fold, &replayed.msg.fold);
+        assert_eq!(live_team, &replayed.msg.team);
+    }
+}
+
+#[test]
+fn quiet_stretch_single_trigger_wake_carries_cause_and_flat_entries() {
+    let mut chat = Chat::new();
+    let t0 = 1_795_488_600_000u64;
+    chat.at(t0)
+        .prompt(json!({
+            "text": "<agent-message from=\"Trigger\" agent-id=\"trigger\">\nReply watcher\n\nCheck status.\n</agent-message>"
+        }))
+        .turn_started()
+        .at(t0 + 1_000)
+        .update(json!({
+            "sessionUpdate": "agent_thought_chunk",
+            "messageId": "m1",
+            "content": { "type": "text", "text": "Checking inbox once." }
+        }))
+        .at(t0 + 2_000)
+        .update(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "tc-1",
+            "title": "sikemux-tools__browser_state",
+            "kind": "read",
+            "status": "in_progress",
+            "rawInput": { "selector": "body" }
+        }))
+        .at(t0 + 2_500)
+        .update(json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "tc-1",
+            "status": "completed",
+            "rawOutput": { "ok": true }
+        }))
+        .at(t0 + 20_000)
+        .update(chunk("-", "m1"))
+        .turn_completed(Some("end_turn"));
+    chat.flush();
+
+    let rows = chat.rows();
+    assert_eq!(rows.len(), 2);
+    let fold_id = rows[1].id.clone();
+    assert_eq!(rows[0].fold.as_ref().unwrap().id, fold_id);
+    assert!(rows[0].fold.as_ref().unwrap().stretch.is_none());
+    let stretch = rows[1]
+        .fold
+        .as_ref()
+        .and_then(|fold| fold.stretch.as_ref())
+        .expect("single trigger wake produces a 1-wake stretch");
+    assert_eq!(stretch.wakes.len(), 1);
+    assert_eq!(stretch.calls, 1);
+    assert_eq!(stretch.took, Some(20_000));
+    assert!(!stretch.replied);
+    assert_eq!(stretch.wakes[0].causes[0].kind, WakeCauseKind::Trigger);
+    assert_eq!(stretch.wakes[0].causes[0].title, "Reply watcher");
+    assert_eq!(stretch.wakes[0].entries.len(), 2);
+}
+
+#[test]
+fn quiet_stretch_breaks_on_human_message_ask_answer_and_outliving_failure() {
+    let mut chat = Chat::new();
+    let t0 = 1_795_488_600_000u64;
+    let trigger =
+        "<agent-message from=\"Trigger\" agent-id=\"trigger\">\nWatch\n\nPoll.\n</agent-message>";
+
+    // Wake 1: silent trigger + tool
+    chat.at(t0)
+        .prompt(json!({ "text": trigger }))
+        .turn_started()
+        .at(t0 + 2_000)
+        .update(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "t1",
+            "title": "sikemux-tools__browser_state",
+            "kind": "read",
+            "status": "completed"
+        }))
+        .at(t0 + 5_000)
+        .update(chunk("-", "a1"))
+        .turn_completed(Some("end_turn"));
+    chat.flush();
+
+    // Human message breaks stretch 1.
+    chat.at(t0 + 10_000)
+        .prompt(json!({ "text": "Status?" }))
+        .turn_started()
+        .at(t0 + 12_000)
+        .update(chunk("Still checking.", "a2"))
+        .turn_completed(Some("end_turn"));
+    chat.flush();
+
+    // Wake 2: trigger + failed tool (outlives fold -> closes stretch 2 right after it).
+    chat.at(t0 + 20_000)
+        .prompt(json!({ "text": trigger }))
+        .turn_started()
+        .at(t0 + 21_000)
+        .update(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "t2",
+            "title": "sikemux-tools__browser_navigate",
+            "kind": "fetch",
+            "status": "failed",
+            "rawOutput": { "error": "timeout" }
+        }))
+        .at(t0 + 22_000)
+        .update(json!({
+            "sessionUpdate": "agent_thought_chunk",
+            "messageId": "a3",
+            "content": { "type": "text", "text": "Will retry on next tick." }
+        }))
+        .at(t0 + 25_000)
+        .update(chunk("-", "a3"))
+        .turn_completed(Some("end_turn"));
+    chat.flush();
+
+    // Wake 3: trigger + tool after failure -> MUST start a fresh stretch 3, not merge into stretch 2!
+    chat.at(t0 + 30_000)
+        .prompt(json!({ "text": trigger }))
+        .turn_started()
+        .at(t0 + 32_000)
+        .update(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "t3",
+            "title": "sikemux-tools__browser_state",
+            "kind": "read",
+            "status": "completed"
+        }))
+        .at(t0 + 35_000)
+        .update(chunk("-", "a4"))
+        .turn_completed(Some("end_turn"));
+    chat.flush();
+
+    let rows = chat.rows();
+    let stretches: Vec<(&str, usize)> = rows
+        .iter()
+        .filter_map(|row| {
+            let fold = row.fold.as_ref()?;
+            let stretch = fold.stretch.as_ref()?;
+            Some((fold.id.as_str(), stretch.wakes.len()))
+        })
+        .collect();
+    assert_eq!(
+        stretches.len(),
+        3,
+        "human message and failed tool must split into 3 separate stretches"
+    );
+    assert_eq!(stretches[0].1, 1);
+    assert_eq!(stretches[1].1, 1);
+    assert_eq!(stretches[2].1, 1);
+    assert_ne!(stretches[0].0, stretches[1].0);
+    assert_ne!(stretches[1].0, stretches[2].0);
+}
+
+#[test]
+fn quiet_stretch_keeps_trailing_live_wake_unfolded_until_completed() {
+    let mut chat = Chat::new();
+    let t0 = 1_795_488_600_000u64;
+    let trigger =
+        "<agent-message from=\"Trigger\" agent-id=\"trigger\">\nPoll\n\nCheck.\n</agent-message>";
+
+    // Wake 1 finishes silently.
+    chat.at(t0)
+        .prompt(json!({ "text": trigger }))
+        .turn_started()
+        .at(t0 + 2_000)
+        .update(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "t1",
+            "title": "sikemux-tools__browser_state",
+            "kind": "read",
+            "status": "completed"
+        }))
+        .at(t0 + 10_000)
+        .update(chunk("-", "a1"))
+        .turn_completed(Some("end_turn"));
+    chat.flush();
+
+    // Wake 2 starts and is currently streaming (live).
+    chat.at(t0 + 20_000)
+        .prompt(json!({ "text": trigger }))
+        .turn_started()
+        .at(t0 + 22_000)
+        .update(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "t2",
+            "title": "sikemux-tools__browser_state",
+            "kind": "read",
+            "status": "in_progress"
+        }));
+    chat.flush();
+
+    let live_rows = chat.rows();
+    assert_eq!(
+        live_rows[1]
+            .fold
+            .as_ref()
+            .and_then(|f| f.stretch.as_ref())
+            .map(|s| s.wakes.len()),
+        Some(1)
+    );
+    let live_len = live_rows.len();
+    assert!(
+        live_rows[live_len - 2].fold.is_none(),
+        "live wake prompt stays unfolded"
+    );
+    assert!(
+        live_rows[live_len - 1].fold.is_none(),
+        "live wake assistant stays unfolded"
+    );
+
+    // Once Wake 2 finishes, it merges cleanly into Wake 1's stretch.
+    chat.at(t0 + 25_000)
+        .update(json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "t2",
+            "status": "completed"
+        }))
+        .at(t0 + 30_000)
+        .update(chunk("-", "a2"))
+        .turn_completed(Some("end_turn"));
+    chat.flush();
+
+    let settled = chat.rows();
+    let fold_id = settled[1].id.clone();
+    for row in &settled {
+        assert_eq!(row.fold.as_ref().unwrap().id, fold_id);
+    }
+    let stretch = settled[1].fold.as_ref().unwrap().stretch.as_ref().unwrap();
+    assert_eq!(stretch.wakes.len(), 2);
+    assert_eq!(stretch.calls, 2);
+    assert_eq!(stretch.took, Some(20_000));
 }

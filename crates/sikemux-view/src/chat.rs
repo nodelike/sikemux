@@ -701,6 +701,116 @@ pub struct WorkFold {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub took: Option<u64>,
     pub thought: bool,
+    /// Present only on the stretch's summary row (`row.id == fold.id`) for Quiet-mode
+    /// background wake stretches. Older store builds ignore this field safely.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stretch: Option<WorkStretch>,
+}
+
+/// Consecutive background/silent wakes grouped into one Quiet-mode stretch.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkStretch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub took: Option<u64>,
+    pub calls: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replied: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wakes: Vec<WorkWake>,
+}
+
+/// One background wake inside a [`WorkStretch`], with its cause(s) and flat timeline entries.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkWake {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub causes: Vec<WakeCause>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub took: Option<u64>,
+    pub calls: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replied: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entries: Vec<WakeEntry>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WakeCauseKind {
+    Trigger,
+    Mail,
+    Sikemux,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WakeCause {
+    pub kind: WakeCauseKind,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli: Option<String>,
+    pub row_id: String,
+}
+
+/// A flat inline timeline item inside an expanded [`WorkWake`] (zero nested tool folds).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum WakeEntry {
+    Thought {
+        row_id: String,
+        part_id: String,
+        text: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        truncated: bool,
+    },
+    Tool {
+        row_id: String,
+        part_id: String,
+        tool_call_id: String,
+        category: String,
+        #[serde(default, skip_serializing_if = "is_default")]
+        family: ToolFamily,
+        verb: String,
+        target: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        took: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        times: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<ToolStatus>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        has_detail: bool,
+    },
+    Subagent {
+        row_id: String,
+        part_id: String,
+        session_id: String,
+        name: String,
+        task: String,
+        state: SubagentState,
+    },
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

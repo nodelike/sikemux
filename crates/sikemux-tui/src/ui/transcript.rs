@@ -450,6 +450,13 @@ fn team_block(
     look: &Look<'_>,
     seen: &mut HashSet<String>,
 ) -> Vec<Line<'static>> {
+    if msg
+        .fold
+        .as_ref()
+        .is_some_and(|fold| !look.chat.expanded_folds.contains(&fold.id))
+    {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     if team_head(msg, look, seen, &mut out) {
         return out;
