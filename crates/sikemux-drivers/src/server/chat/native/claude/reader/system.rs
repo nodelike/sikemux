@@ -226,6 +226,18 @@ impl Reader {
         self.sink.session_used(calls, compactions);
     }
 
+    /// The first turn after a start or a switch says which model the picked name runs.
+    fn learn_name(&self, model: Option<&str>) {
+        let picked = self.shared.locked().picked.take();
+        if let (Some(account), Some(picked), Some(model)) =
+            (self.data.account.as_deref(), picked, model)
+        {
+            if !claude_model::names_long_window(&picked) {
+                claude_windows::learn_name(account, &picked, claude_model::api_name(model));
+            }
+        }
+    }
+
     fn learn_windows(&self, usage: &Map<String, Value>) {
         let Some(account) = self.data.account.as_deref() else {
             return;
@@ -266,8 +278,12 @@ impl Reader {
             SystemEvent::SessionStateChanged { state } if state.as_deref() == Some("idle") => {
                 self.idle()
             }
-            SystemEvent::Init { capabilities } => {
+            SystemEvent::Init {
+                capabilities,
+                model,
+            } => {
                 self.apps.started_turn(&capabilities);
+                self.learn_name(model.as_deref());
                 if !self.quiet() {
                     self.sink.work_started();
                 }

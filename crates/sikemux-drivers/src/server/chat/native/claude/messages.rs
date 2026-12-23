@@ -135,6 +135,7 @@ pub(crate) enum SystemEvent {
     Init {
         #[serde(default)]
         capabilities: Vec<String>,
+        model: Option<String>,
     },
     Status {
         status: Option<String>,

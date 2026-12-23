@@ -80,6 +80,9 @@ pub struct Shared {
     pub tool_hook: bool,
     #[serde(default)]
     pub long_picked: bool,
+    /// The model name Claude was started on or switched to, until a turn says what it runs.
+    #[serde(default)]
+    pub picked: Option<String>,
     #[serde(default)]
     pub turns_ended: u64,
     #[serde(default)]
