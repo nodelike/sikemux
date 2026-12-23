@@ -40,6 +40,8 @@ use api::take_for_firing;
 pub(crate) use api::{add, add_own, for_playbook, hold, list, remove, remove_by_agent, seed};
 pub(crate) use ci::{ci_moved, waiting_on_ci};
 use dispatch::fire;
+#[cfg(test)]
+pub(crate) use dispatch::push_for_test;
 pub(crate) use dispatch::{
     check_now, external_waits, kept_here, mirror, next_after, pause, record, resume, settle,
     stood_down,

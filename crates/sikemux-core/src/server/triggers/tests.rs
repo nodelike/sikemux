@@ -278,3 +278,149 @@ async fn webhook_where_filter_skips_non_matching_deliveries_before_creating_boar
         "matching delivery must create one board card"
     );
 }
+
+#[tokio::test]
+async fn external_waits_excludes_standing_webhooks_schedules_board_and_work_triggers_and_after_push(
+) {
+    use std::sync::Arc;
+
+    use crate::server::workspace::{add_project, new_agent, AddProjectParams, AddProjectParamsExt};
+    use crate::server::workspace_state::WorkspaceParts;
+    use crate::server::ServerCore;
+    use sikemux_wire::protocol::PermissionMode;
+
+    let core = Arc::new(Core::new(Default::default(), None).unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    let project = add_project(&core, AddProjectParams::at(dir.path().to_owned()))
+        .await
+        .unwrap();
+    let folder = project.path.to_string_lossy().into_owned();
+
+    core.workspaces()
+        .put_agent(new_agent(
+            "agent-chief".to_owned(),
+            "claude".to_owned(),
+            project.id.clone(),
+            project.path.clone(),
+            PermissionMode::default(),
+        ))
+        .unwrap();
+    core.workspaces()
+        .set_chief(&project.id, "agent-chief", 1)
+        .unwrap();
+    core.workspaces()
+        .put_agent(new_agent(
+            "agent-worker".to_owned(),
+            "claude".to_owned(),
+            project.id.clone(),
+            project.path.clone(),
+            PermissionMode::default(),
+        ))
+        .unwrap();
+
+    let ci_json = json!({
+        "dir": folder,
+        "repo": { "provider": "github", "owner": "o", "name": "r", "account": "a", "host": null },
+        "on": { "commit": "67ec94a19f604fc7882a0f8f1654a49f73337fd8" },
+        "since": 400,
+    });
+    let after_push_ci_json = json!({
+        "dir": folder,
+        "repo": { "provider": "github", "owner": "o", "name": "r", "account": "a", "host": null },
+        "on": { "commit": "1111111111111111111111111111111111111111" },
+        "since": 400,
+        "pushedBy": ["agent-worker"],
+    });
+    let rundeck_json = json!({
+        "executionId": 42,
+        "since": 400,
+        "givesUpAt": 99_999,
+    });
+
+    core.triggers().state.locked().triggers = vec![
+        // Standing webhook on @Chief (e.g. Sentry auto-fix) -> MUST be excluded.
+        trigger(
+            8224,
+            json!({ "kind": "webhook", "url": "https://hooks.internal/sentry" }),
+            json!({ "agentId": "agent-chief", "hookId": "h-sentry" }),
+        ),
+        // Board-fan webhook (e.g. GitHub PR fan) -> MUST be excluded.
+        trigger(
+            8820,
+            json!({ "kind": "webhook", "url": "https://hooks.internal/pr-fan" }),
+            json!({ "agentId": "agent-chief", "board": folder, "hookId": "h-pr" }),
+        ),
+        // Standing-work webhook & check -> MUST be excluded.
+        trigger(
+            8821,
+            json!({ "kind": "webhook", "url": "https://hooks.internal/work" }),
+            json!({ "agentId": "", "workId": 7, "workProject": folder, "hookId": "h-work" }),
+        ),
+        trigger(
+            8822,
+            json!({ "kind": "every", "seconds": 300 }),
+            json!({
+                "agentId": "",
+                "workId": 7,
+                "workProject": folder,
+                "check": { "command": "echo hi", "dir": folder, "said": "hi", "fired": false }
+            }),
+        ),
+        // Plain recurring schedules on @Chief -> MUST be excluded.
+        trigger(
+            8823,
+            json!({ "kind": "daily", "minute": 600, "weekdays": [] }),
+            json!({ "agentId": "agent-chief" }),
+        ),
+        // Already-fired repeating check -> MUST be excluded.
+        trigger(
+            8824,
+            json!({ "kind": "every", "seconds": 300 }),
+            json!({
+                "agentId": "agent-worker",
+                "check": { "command": "echo hi", "dir": folder, "said": "hi", "fired": true }
+            }),
+        ),
+        // Core-owned post-push CI watch -> MUST be excluded.
+        trigger(
+            8825,
+            json!({ "kind": "ci", "on": "111111111" }),
+            json!({ "agentId": "agent-worker", "ci": after_push_ci_json }),
+        ),
+        // Stopped CI trigger -> MUST be excluded.
+        trigger(
+            8826,
+            json!({ "kind": "ci", "on": "67ec94a19" }),
+            json!({ "agentId": "agent-worker", "ci": ci_json, "stopped": 500 }),
+        ),
+        // Active one-shot CI wait -> MUST be included.
+        trigger(
+            9001,
+            json!({ "kind": "ci", "on": "67ec94a19" }),
+            json!({ "agentId": "agent-worker", "ci": ci_json }),
+        ),
+        // Active one-shot Rundeck wait -> MUST be included.
+        trigger(
+            9002,
+            json!({ "kind": "once", "at": 99_999 }),
+            json!({ "agentId": "agent-worker", "rundeck": rundeck_json }),
+        ),
+        // Active unfired chat-scoped check wait -> MUST be included.
+        trigger(
+            9003,
+            json!({ "kind": "every", "seconds": 300 }),
+            json!({
+                "agentId": "agent-worker",
+                "check": { "command": "echo hi", "dir": folder, "said": "hi", "fired": false }
+            }),
+        ),
+    ];
+
+    let waits = external_waits(&core, &folder);
+    let ids: Vec<u64> = waits.iter().map(|w| w.id).collect();
+    assert_eq!(ids, vec![9001, 9002, 9003]);
+    assert!(waits.iter().all(|w| w.card_id.is_none()));
+    assert!(waits
+        .iter()
+        .all(|w| w.agent_id.as_deref() == Some("agent-worker")));
+}

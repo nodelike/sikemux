@@ -513,7 +513,8 @@ pub(crate) async fn check_now(core: &Arc<Core>, id: u64) -> bool {
     true
 }
 
-/// Active triggers waiting on external services/checks for `folder`.
+/// Active one-shot external waits (CI, Rundeck, unfired checks) for `folder`.
+/// Standing listeners (webhooks, schedules, board-fan and standing-work triggers) are excluded.
 pub(crate) fn external_waits(
     core: &Core,
     folder: &str,
@@ -534,9 +535,12 @@ pub(crate) fn external_waits(
     state
         .triggers
         .iter()
-        .filter(|trigger| !trigger.rests())
         .filter(|trigger| {
-            trigger.project_folder() == Some(folder) || project_agents.contains(&trigger.agent_id)
+            !trigger.rests()
+                && !trigger.is_project_scoped()
+                && trigger.work_id.is_none()
+                && !trigger.after_push()
+                && project_agents.contains(&trigger.agent_id)
         })
         .filter_map(|trigger| {
             let (label, can_check_now, source_hint) = if trigger.ci.is_some() {
@@ -553,14 +557,8 @@ pub(crate) fn external_waits(
                     true,
                     Some("rundeck".to_owned()),
                 )
-            } else if trigger.check.is_some() {
+            } else if trigger.check.as_ref().is_some_and(|check| !check.fired()) {
                 (format!("Waiting on check: {}", trigger.title), true, None)
-            } else if matches!(trigger.when, TriggerWhen::Webhook { .. }) {
-                (
-                    format!("Waiting on webhook: {}", trigger.title),
-                    false,
-                    None,
-                )
             } else {
                 return None;
             };
@@ -578,11 +576,17 @@ pub(crate) fn external_waits(
                 next_check_at: trigger.shown_next_at(),
                 can_check_now,
                 source_hint,
-                agent_id: (!trigger.is_project_scoped()).then(|| trigger.agent_id.clone()),
-                card_id: trigger.work_id,
+                agent_id: Some(trigger.agent_id.clone()),
+                card_id: None,
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+pub(crate) fn push_for_test(core: &Core, raw: serde_json::Value) {
+    let trigger: Trigger = serde_json::from_value(raw).expect("valid test trigger JSON");
+    core.triggers().state.locked().triggers.push(trigger);
 }
 
 pub(super) fn show(core: &Core, trigger: &Trigger) {
