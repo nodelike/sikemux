@@ -1483,7 +1483,10 @@ pub(super) fn notice(call: &PersonCall, t: &Tokens) -> Option<AnyElement> {
                             div()
                                 .text_size(theme::ui_text(11.))
                                 .text_color(t.text_tertiary)
-                                .child(t!("Resumed @{name}", name = call.asker.name)),
+                                .child(t!(
+                                    "Resumed @{name}",
+                                    name = call.asker.name.trim_start_matches('@')
+                                )),
                         ),
                 )
             })

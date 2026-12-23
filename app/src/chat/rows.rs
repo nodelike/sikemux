@@ -1266,11 +1266,16 @@ fn answer_thread(
             ))
     });
 
-    let resumed_handle = looks
+    let raw_handle = looks
         .bench
         .upgrade()
         .and_then(|bench| bench.read(cx).agent_handle(&looks.agent))
-        .unwrap_or_else(|| format!("@{}", asker.name));
+        .unwrap_or_else(|| asker.name.clone());
+    let resumed_handle = if raw_handle.starts_with('@') {
+        raw_handle
+    } else {
+        format!("@{raw_handle}")
+    };
 
     let card = div()
         .w_full()
