@@ -5876,3 +5876,89 @@ fn quiet_stretch_keeps_trailing_live_wake_unfolded_until_completed() {
     assert_eq!(stretch.calls, 2);
     assert_eq!(stretch.took, Some(20_000));
 }
+
+/// The agent's rows that show a thought or a tool call outside any fold, by row id.
+fn bare_work(rows: &[ChatMessage]) -> Vec<&str> {
+    rows.iter()
+        .filter(|row| row.role == ChatRole::Assistant)
+        .filter(|row| {
+            (0u64..).zip(&row.parts).any(|(at, part)| {
+                matches!(part, ChatPart::Thought { .. } | ChatPart::Tool { .. })
+                    && row
+                        .fold
+                        .as_ref()
+                        .is_none_or(|fold| fold.shown.contains(&at))
+            })
+        })
+        .map(|row| row.id.as_str())
+        .collect()
+}
+
+fn work_then(chat: &mut Chat, at: u64, opened_by: &str, taken_over_by: &str) {
+    let thought = |text: &str| json!({ "sessionUpdate": "agent_thought_chunk", "content": { "type": "text", "text": text } });
+    let tool = |id: &str| json!({ "sessionUpdate": "tool_call", "toolCallId": id, "title": "cargo check", "kind": "execute", "status": "completed" });
+    chat.at(at)
+        .prompt(json!({ "text": opened_by }))
+        .turn_started()
+        .at(at + 2_000)
+        .update(thought("Reading the fold code first."))
+        .update(tool("call-1"))
+        .at(at + 9_000)
+        .update(thought("The run is cut where the next message lands."))
+        .update(tool("call-2"))
+        .at(at + 30_000)
+        .prompt(json!({ "text": taken_over_by }))
+        .at(at + 31_000)
+        .update(thought("Taking the new message in."));
+    chat.flush();
+}
+
+const MAIL: &str = "<agent-message from=\"@Rickert\" agent-id=\"agent-rickert\" cli=\"claude\">\nPhase 1 is in.\n</agent-message>";
+
+/// 24 Dec, v0.6.8-nightly.151: a steer sent while the agent had only thought and called tools
+/// left that work bare in the transcript for good, with no line to fold it behind.
+#[test]
+fn work_a_steer_cut_off_folds_while_the_turn_runs_on() {
+    let mut chat = Chat::new();
+    work_then(&mut chat, 1_000, "Fix the fold.", "Also drop the heading.");
+    let rows = chat.rows();
+    assert!(chat.head().running);
+    let cut = rows[1].fold.as_ref().expect("the work before the steer");
+    assert_eq!((cut.calls, cut.took), (2, None));
+    assert!(rows[3].fold.is_none(), "the run still at work has no fold");
+    assert_eq!(bare_work(&rows), [rows[3].id.as_str()]);
+
+    chat.at(40_000)
+        .update(chunk("Both are done.", "reply"))
+        .turn_completed(Some("end_turn"));
+    let rows = chat.rows();
+    assert_eq!(bare_work(&rows), [""; 0]);
+    assert_ne!(
+        rows[1].fold.as_ref().map(|fold| &fold.id),
+        rows[3].fold.as_ref().map(|fold| &fold.id),
+        "each side of the steer folds behind its own line"
+    );
+}
+
+/// The same day on @Chief: a teammate's message landed mid-turn and spilled the thoughts and
+/// tool calls before it, though the live row under it stayed folded.
+#[test]
+fn work_a_mid_turn_message_cut_off_folds_while_the_turn_runs_on() {
+    let mut chat = Chat::new();
+    work_then(&mut chat, 1_000, "Fix the fold.", MAIL);
+    let rows = chat.rows();
+    assert!(chat.head().running);
+    assert_eq!(rows[1].fold.as_ref().map(|fold| fold.calls), Some(2));
+    assert_eq!(bare_work(&rows), [rows[3].id.as_str()]);
+}
+
+/// A worker woken by one message and cut off by the next is the same case.
+#[test]
+fn work_a_message_began_and_another_cut_off_folds_while_the_turn_runs_on() {
+    let mut chat = Chat::new();
+    work_then(&mut chat, 1_000, MAIL, MAIL);
+    let rows = chat.rows();
+    assert!(chat.head().running);
+    let last = rows.last().expect("the run still at work");
+    assert_eq!(bare_work(&rows), [last.id.as_str()]);
+}

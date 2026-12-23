@@ -61,7 +61,13 @@ impl RowIndex {
 pub(super) struct Reading {
     pub(super) opened: HashSet<String>,
     pub(super) folds: HashMap<String, bool>,
-    pub(super) live_open: bool,
+    /// The first row of the running turn's work the reader opened, which folds again once
+    /// that work is over or another message takes over from it.
+    pub(super) live_open: Option<String>,
+    /// The line that says what the agent is doing, and whether the rows draw it over the work
+    /// it opened: not while it says how the turn stands instead.
+    pub(super) live_head: Option<AnyView>,
+    pub(super) live_headed: bool,
     pub(super) tools: tools::Opened,
     pub(super) subagents: HashMap<String, Vec<ChatRow>>,
     pub(super) running: Rc<Cell<bool>>,
@@ -143,7 +149,8 @@ impl Reading {
         self.folds.clear();
         self.teams.clear();
         self.tools.clear_runs();
-        self.live_open = false;
+        self.live_open = None;
+        self.live_headed = false;
     }
 }
 
@@ -151,9 +158,10 @@ pub(super) struct Footer {
     bench: WeakEntity<Workbench>,
     agent: String,
     calls: Entity<crate::calls::InChat>,
-    activity: AnyView,
+    activity: Entity<status::Activity>,
     _calls: Subscription,
     _vault: Subscription,
+    _activity: Subscription,
 }
 
 impl Footer {
@@ -161,12 +169,13 @@ impl Footer {
         bench: WeakEntity<Workbench>,
         agent: String,
         calls: Entity<crate::calls::InChat>,
-        activity: AnyView,
+        activity: Entity<status::Activity>,
         vault: &Entity<()>,
         cx: &mut Context<Self>,
     ) -> Self {
         let _calls = cx.observe(&calls, |_, _, cx| cx.notify());
         let _vault = cx.observe(vault, |_, _, cx| cx.notify());
+        let _activity = cx.observe(&activity, |_, _, cx| cx.notify());
         Self {
             bench,
             agent,
@@ -174,6 +183,7 @@ impl Footer {
             activity,
             _calls,
             _vault,
+            _activity,
         }
     }
 }
@@ -209,7 +219,7 @@ impl Render for Footer {
             .flex_col()
             .pb(px(status::END_SPACE))
             .children(settled)
-            .child(self.activity.clone())
+            .children((!self.activity.read(cx).heads_rows()).then(|| self.activity.clone()))
             .children(open)
             .children(vault)
     }
