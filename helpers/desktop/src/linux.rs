@@ -16,8 +16,9 @@ use zbus::blocking::Connection as DbusConnection;
 use zbus::zvariant::OwnedObjectPath;
 
 use crate::preflight::{
-    evaluate_pointer_preflight, FocusOwnerResult, HitTestResult, LiveWindowState, OcclusionResult,
-    PointerPreflightInput, PreflightProbe, DEFAULT_BOUNDS_TOLERANCE_PX,
+    evaluate_focus_preflight, evaluate_pointer_preflight, FocusOwnerResult, FocusPreflightInput,
+    HitTestResult, LiveWindowState, OcclusionResult, PointerPreflightInput, PreflightProbe,
+    DEFAULT_BOUNDS_TOLERANCE_PX,
 };
 use crate::protocol::{
     truncate_text, ActRequest, AppInfo, AxNode, Capabilities, Delivery, HelperError, HelperResult,
@@ -1324,25 +1325,37 @@ impl PreflightProbe for X11PreflightProbe<'_> {
     fn focus_owner(&self) -> FocusOwnerResult {
         let net_active = x11_atom(self.conn, b"_NET_ACTIVE_WINDOW").unwrap_or(0);
         let net_wm_pid = x11_atom(self.conn, b"_NET_WM_PID").unwrap_or(0);
-        if net_active == 0 {
-            return FocusOwnerResult::Unavailable;
+        let active_wid = if net_active != 0 {
+            self.conn
+                .get_property(false, self.root, net_active, AtomEnum::WINDOW, 0, 1)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .and_then(|r| r.value32()?.next())
+                .filter(|&w| w != 0)
+        } else {
+            None
         }
-        let Some(active_wid) = self
-            .conn
-            .get_property(false, self.root, net_active, AtomEnum::WINDOW, 0, 1)
-            .ok()
-            .and_then(|c| c.reply().ok())
-            .and_then(|r| r.value32()?.next())
-        else {
+        .or_else(|| {
+            self.conn
+                .get_input_focus()
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .map(|r| r.focus)
+                .filter(|&w| w > 1)
+        });
+        let Some(active_wid) = active_wid else {
             return FocusOwnerResult::Unavailable;
         };
-        let pid = self
-            .conn
-            .get_property(false, active_wid, net_wm_pid, AtomEnum::CARDINAL, 0, 1)
-            .ok()
-            .and_then(|c| c.reply().ok())
-            .and_then(|r| r.value32()?.next())
-            .unwrap_or(0);
+        let pid = if net_wm_pid != 0 {
+            self.conn
+                .get_property(false, active_wid, net_wm_pid, AtomEnum::CARDINAL, 0, 1)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .and_then(|r| r.value32()?.next())
+                .unwrap_or(0)
+        } else {
+            0
+        };
         FocusOwnerResult::Owner {
             pid,
             app: None,
@@ -1580,6 +1593,27 @@ fn x11_dispatch_input(
                 "route": "xtest_scroll",
                 "preflight": report.summary_json(),
             }))
+        }
+        "key" | "type" | "fill" | "invoke_menu" => {
+            let probe = X11PreflightProbe {
+                conn: &conn,
+                root,
+                isolated: display.is_some(),
+            };
+            let report = evaluate_focus_preflight(
+                &probe,
+                &FocusPreflightInput {
+                    window,
+                    action_kind: &req.kind,
+                },
+            );
+            if !report.ok {
+                return Err(HelperError::preflight(&report));
+            }
+            Err(HelperError::unsupported(format!(
+                "Linux X11 action '{}' requires AT-SPI2 semantic support or foreground XTest",
+                req.kind
+            )))
         }
         other => Err(HelperError::unsupported(format!(
             "Linux X11 action '{other}' requires AT-SPI2 semantic support or foreground XTest"
