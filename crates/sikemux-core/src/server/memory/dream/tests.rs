@@ -215,7 +215,7 @@ fn schema_v2_migration_preserves_v1_data_and_creates_all_v2_tables() {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .expect("user_version");
-        assert_eq!(version, 2);
+        assert_eq!(version, crate::server::memory::db::SCHEMA_VERSION);
         for table in [
             "rule_candidates",
             "memory_edges",

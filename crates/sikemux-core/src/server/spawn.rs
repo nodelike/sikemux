@@ -571,14 +571,24 @@ pub(crate) async fn spawn(core: &Arc<Core>, request: &HarnessRequest) -> Result<
         .get("title")
         .and_then(Value::as_str)
         .unwrap_or("");
-    let mut answer = match (&saved, &request.agent_id) {
+    let (mut answer, dynamic_tail) = match (&saved, &request.agent_id) {
         (None, Some(lead)) => {
             let answer = with_overlap(core, lead, &started.agent_id, &prompt, answer).await;
-            let answer =
-                with_related_context(core, &request.project, spawn_title, &prompt, answer).await;
-            with_team(core, lead, &started.agent_id, answer)
+            let (answer, dynamic_tail) = with_related_context(
+                core,
+                &request.project,
+                &started.agent_id,
+                spawn_title,
+                &prompt,
+                answer,
+            )
+            .await;
+            (
+                with_team(core, lead, &started.agent_id, answer),
+                dynamic_tail,
+            )
         }
-        _ => answer,
+        _ => (answer, None),
     };
     if let Some(fields) = answer.as_object_mut() {
         if let Some(role) = &started.role {
@@ -596,7 +606,7 @@ pub(crate) async fn spawn(core: &Arc<Core>, request: &HarnessRequest) -> Result<
         }
     }
     let core = core.clone();
-    tokio::spawn(async move { hand_task(&core, started, prompt).await });
+    tokio::spawn(async move { hand_task(&core, started, prompt, dynamic_tail).await });
     Ok(woken_by_answers(answer, reports))
 }
 

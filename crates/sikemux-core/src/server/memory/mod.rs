@@ -46,6 +46,7 @@ mod personal_sync;
 mod promote;
 mod record;
 mod removed;
+pub(crate) mod sources;
 pub(crate) mod spec;
 mod waiting;
 mod wide;
@@ -68,6 +69,10 @@ pub(crate) use record::{
 };
 pub(crate) use removed::{
     chat_ready, feed_moved, show_on as rules_missing, take_note as take_removed_note,
+};
+pub(crate) use sources::{
+    delete_source, get_source, ingest_source, list_sources, read_source_window,
+    search_sources_for_project, IngestSourceRequest, SourceReMineHook,
 };
 pub(crate) use waiting::{answered as waiting_answered, pending_org_approvals};
 
@@ -352,6 +357,7 @@ struct State {
     /// The org's own store of each org this account is in and holds the vault key of, by org.
     wide: HashMap<String, org::Shared>,
     jit_delivered: HashMap<String, HashSet<u64>>,
+    jit_delivered_sources: HashMap<String, HashSet<String>>,
     /// Timestamp of the last automatic hygiene compaction sweep.
     last_hygiene_at: u64,
 }
@@ -514,6 +520,73 @@ impl State {
     /// The project's own store.
     fn own(&self, project: &str) -> Option<&Held> {
         self.held.get(&self.key_of(project))
+    }
+
+    /// Org-isolated `(store_key, org_id)` scopes for Layer 1 primary source search:
+    /// Project + Space + Org. Never mixes orgs and never injects personal sources into org projects.
+    pub(super) fn source_scopes_for_project(&self, project: &str) -> Vec<(String, Option<String>)> {
+        let mut scopes: Vec<(String, Option<String>)> = Vec::new();
+        let mut push_unique = |store_key: String, org_id: Option<String>| {
+            if store_key.is_empty() {
+                return;
+            }
+            let pair = (store_key, org_id);
+            if !scopes.contains(&pair) {
+                scopes.push(pair);
+            }
+        };
+
+        let space_id = self.space_id_of(project);
+        let space_org = space_id
+            .and_then(|sid| self.space_orgs.get(sid))
+            .and_then(Option::as_deref)
+            .map(str::to_owned);
+        let shared = self.org_shared(project);
+        let wide = self.wide_shared(project);
+
+        let mut org_ids: Vec<String> = Vec::new();
+        if let Some(org) = space_org.as_ref() {
+            org_ids.push(org.clone());
+        }
+        for entry in shared {
+            if !org_ids.contains(&entry.org) {
+                org_ids.push(entry.org.clone());
+            }
+        }
+        for entry in &wide {
+            if !org_ids.contains(&entry.org) {
+                org_ids.push(entry.org.clone());
+            }
+        }
+
+        if org_ids.is_empty() {
+            if !self.is_space_home(project) {
+                push_unique(self.key_of(project), None);
+            }
+            if let Some(sk) = self.space_key_of(project) {
+                push_unique(sk, None);
+            }
+            push_unique(PERSONAL.to_owned(), None);
+        } else {
+            if !self.is_space_home(project) && org_ids.len() == 1 {
+                if let Some(org) = org_ids.first() {
+                    push_unique(self.key_of(project), Some(org.clone()));
+                }
+            }
+            if let (Some(sk), Some(org)) = (self.space_key_of(project), space_org) {
+                push_unique(sk, Some(org));
+            }
+            if !self.is_space_home(project) {
+                for entry in shared {
+                    push_unique(entry.key(), Some(entry.org.clone()));
+                }
+            }
+            for entry in wide {
+                push_unique(entry.key(), Some(entry.org.clone()));
+            }
+        }
+
+        scopes
     }
 
     /// The number entry `id` has now, when `id` is one a chat line kept before the entry was
@@ -888,7 +961,9 @@ pub(crate) fn revision(core: &Core) -> u64 {
 }
 
 pub(crate) fn agent_closed(core: &Core, agent_id: &str) {
-    core.memory().state.locked().jit_delivered.remove(agent_id);
+    let mut state = core.memory().state.locked();
+    state.jit_delivered.remove(agent_id);
+    state.jit_delivered_sources.remove(agent_id);
 }
 
 /// Returns `(current_rev, delta)` for `project` since `since_rev`, emitting only the lines that
@@ -973,40 +1048,48 @@ pub(crate) fn search_index(
         .search(&applying, kind, query, limit)
 }
 
-pub(crate) fn related_for_spawn(
+/// Splits FTS5 spawn matches across Project + Space + Org (strictly org-isolated) into
+/// `(related_signals, related_decisions)` with `sourceRefs` and `topics` metadata attached.
+pub(crate) fn related_signals_and_decisions_for_spawn(
     core: &Core,
     project: &str,
     query: &str,
     limit: usize,
-) -> Vec<serde_json::Value> {
+) -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
     if query.trim().is_empty() || limit == 0 {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
-    let decision_hits = search_index(
-        core,
-        project,
-        Some(index::EntryKind::Decision),
-        query,
-        limit,
-    );
-    let knowledge_hits = search_index(
-        core,
-        project,
-        Some(index::EntryKind::Knowledge),
-        query,
-        limit,
-    );
-    if decision_hits.is_empty() && knowledge_hits.is_empty() {
-        return Vec::new();
+    let applying: Vec<String> = {
+        let state = core.memory().state.locked();
+        state
+            .applying(project)
+            .map(|held| held.key.clone())
+            .collect()
+    };
+    if applying.is_empty() {
+        return (Vec::new(), Vec::new());
     }
+
+    let (decision_hits, knowledge_hits) = {
+        let db = core.memory().db.locked();
+        (
+            db.search(&applying, Some(index::EntryKind::Decision), query, limit),
+            db.search(
+                &applying,
+                Some(index::EntryKind::Knowledge),
+                query,
+                limit * 2,
+            ),
+        )
+    };
+
     let standing = spec::standing_decisions(core, project);
-    let mut ranked: Vec<(f64, u8, serde_json::Value)> = Vec::new();
+    let mut decisions: Vec<(f64, serde_json::Value)> = Vec::new();
     for hit in decision_hits {
         if let Some(decision) = standing.iter().find(|d| d.id == hit.id) {
             let summary = truncate_one_line(&decision.says(), 160);
-            ranked.push((
+            decisions.push((
                 hit.score,
-                0,
                 serde_json::json!({
                     "kind": "decision",
                     "id": decision.id,
@@ -1015,34 +1098,77 @@ pub(crate) fn related_for_spawn(
             ));
         }
     }
+
+    let knowledge_ids: Vec<u64> = knowledge_hits.iter().map(|h| h.id).collect();
+    let meta_map = {
+        let db = core.memory().db.locked();
+        db.entry_signal_meta_map(&applying, &knowledge_ids)
+    };
+
+    let mut signals: Vec<(f64, serde_json::Value)> = Vec::new();
     if !knowledge_hits.is_empty() {
         let state = core.memory().state.locked();
-        let wanted: std::collections::HashMap<u64, f64> = knowledge_hits
+        let wanted: HashMap<u64, f64> = knowledge_hits
             .into_iter()
             .map(|hit| (hit.id, hit.score))
             .collect();
+        let mut seen = HashSet::new();
         for held in state.applying(project) {
             for known in &held.knowledge {
                 if known.superseded_by.is_some() || known.stale.is_some() {
                     continue;
                 }
-                if let Some(&score) = wanted.get(&known.id) {
-                    let summary = truncate_one_line(&known.text, 160);
-                    ranked.push((
-                        score,
-                        1,
-                        serde_json::json!({
-                            "kind": "knowledge",
-                            "id": known.id,
-                            "summary": summary,
-                        }),
-                    ));
+                let Some(&score) = wanted.get(&known.id) else {
+                    continue;
+                };
+                if !seen.insert(known.id) {
+                    continue;
+                }
+                let meta = meta_map
+                    .get(&(held.key.clone(), known.id))
+                    .cloned()
+                    .unwrap_or_default();
+                let summary = truncate_one_line(&known.text, 160);
+                let is_signal = matches!(
+                    meta.entry_subtype.as_deref(),
+                    Some("signal") | Some("thesis")
+                ) || !meta.source_refs.is_empty();
+                let mut item = serde_json::json!({
+                    "kind": if is_signal { "signal" } else { "knowledge" },
+                    "id": known.id,
+                    "summary": summary,
+                });
+                if let Some(obj) = item.as_object_mut() {
+                    if let Some(sub) = meta.entry_subtype {
+                        obj.insert("subtype".into(), serde_json::Value::String(sub));
+                    }
+                    if !meta.source_refs.is_empty() {
+                        obj.insert("sourceRefs".into(), serde_json::json!(meta.source_refs));
+                    }
+                    let topics = if meta.topics.is_empty() {
+                        &known.about
+                    } else {
+                        &meta.topics
+                    };
+                    if !topics.is_empty() {
+                        obj.insert("topics".into(), serde_json::json!(topics));
+                    }
+                }
+                if is_signal {
+                    signals.push((score, item));
+                } else {
+                    decisions.push((score, item));
                 }
             }
         }
     }
-    ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    ranked.into_iter().take(limit).map(|(_, _, v)| v).collect()
+
+    signals.sort_by(|a, b| b.0.total_cmp(&a.0));
+    decisions.sort_by(|a, b| b.0.total_cmp(&a.0));
+    (
+        signals.into_iter().take(limit).map(|(_, v)| v).collect(),
+        decisions.into_iter().take(limit).map(|(_, v)| v).collect(),
+    )
 }
 
 fn truncate_one_line(text: &str, max_chars: usize) -> String {

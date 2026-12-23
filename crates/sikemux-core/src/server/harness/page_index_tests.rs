@@ -509,13 +509,13 @@ fn v7_to_v8_migration_backfills_starred_versions_and_creates_anchor_tables() {
     assert!(!unpinned.starred && !unpinned.pinned);
     assert_eq!(unpinned.version, 1);
 
-    // Verify user_version bumped to 8 and anchor tables + indices exist.
+    // Verify user_version bumped to latest schema and anchor tables + indices exist.
     {
         let conn = Connection::open(&db_path).unwrap();
         let user_version: i64 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(user_version, ASSET_REF_ANCHORS_VERSION);
+        assert_eq!(user_version, DERIVED_FROM_VERSION);
         let tables: Vec<String> = conn
             .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
             .unwrap()
@@ -870,4 +870,132 @@ fn anchor_threads_and_notes_crud_roundtrip_all_targets() {
     let projected_after_delete = index.get_asset_ref(&asset.id).unwrap().unwrap();
     assert_eq!(projected_after_delete.open_thread_count, 4);
     assert_eq!(projected_after_delete.total_thread_count, 4);
+}
+
+#[test]
+fn v8_to_v9_migration_adds_derived_from_json_and_preserves_provenance_across_revisions() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join(DATABASE);
+    // Create a realistic v8 pages.sqlite3 without derived_from_json.
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE pages (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                project TEXT NOT NULL DEFAULT '',
+                agent TEXT NOT NULL DEFAULT '',
+                name TEXT NOT NULL DEFAULT '',
+                at INTEGER NOT NULL,
+                ask INTEGER,
+                call TEXT,
+                kept INTEGER NOT NULL DEFAULT 0,
+                pinned INTEGER NOT NULL DEFAULT 0,
+                settled INTEGER,
+                seen INTEGER NOT NULL DEFAULT 0,
+                from_teammate TEXT,
+                starred INTEGER NOT NULL DEFAULT 0,
+                work_id INTEGER,
+                version_group TEXT,
+                version INTEGER NOT NULL DEFAULT 1,
+                asset_kind TEXT NOT NULL DEFAULT 'artifact',
+                source_path TEXT,
+                media_meta_json TEXT
+            );
+            CREATE TABLE page_shares (
+                scope TEXT NOT NULL,
+                title TEXT NOT NULL,
+                id TEXT NOT NULL,
+                key TEXT NOT NULL,
+                anyone INTEGER NOT NULL,
+                expires INTEGER NOT NULL,
+                theme TEXT NOT NULL,
+                behind INTEGER NOT NULL DEFAULT 0,
+                problem TEXT,
+                told INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (scope, title)
+            );
+            CREATE TABLE deliverable_shares (
+                target_key TEXT PRIMARY KEY,
+                share_id TEXT NOT NULL UNIQUE,
+                key TEXT NOT NULL,
+                title TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                item_count INTEGER NOT NULL,
+                items_json TEXT NOT NULL,
+                told INTEGER NOT NULL DEFAULT 1,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                problem TEXT
+            );
+            INSERT INTO pages (id, title, project, agent, name, at, seen, version_group, version)
+            VALUES ('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'Market Memo', '/proj/org', 'agent-1', 'Analyst', 1000, 1000, 'project:/proj/org::Market Memo', 1);
+            PRAGMA user_version = 8;",
+        )
+        .unwrap();
+    }
+
+    let index = PageIndex::new(Some(dir.path()));
+
+    // First access opens the index lazily and runs the v8 -> v9 migration;
+    // existing row starts with empty derived_from without error.
+    assert!(index
+        .derived_from("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        .unwrap()
+        .is_empty());
+
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        let user_version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(user_version, DERIVED_FROM_VERSION);
+    }
+
+    // Store provenance references (with deduplication) and verify roundtrip.
+    index
+        .set_derived_from(
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            &[
+                "src:src-1@[00:12:04]".to_owned(),
+                "signal:42".to_owned(),
+                "src:src-1@[00:12:04]".to_owned(),
+            ],
+        )
+        .unwrap();
+    assert_eq!(
+        index
+            .derived_from("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+            .unwrap(),
+        vec!["src:src-1@[00:12:04]", "signal:42"]
+    );
+
+    // Archiving a revision preserves derived_from_json on both archived and active rows.
+    index
+        .archive_and_update(&RevisionUpdate {
+            id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            archived_id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            ask: None,
+            new_title: None,
+            fallback_project: "/proj/org",
+            fallback_agent: "agent-1",
+            fallback_name: "Analyst",
+            fallback_old_title: "Market Memo",
+            asset_kind: Some(AssetKind::Markdown),
+            source_path: None,
+            media_meta_json: None,
+        })
+        .unwrap();
+    assert_eq!(
+        index
+            .derived_from("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+            .unwrap(),
+        vec!["src:src-1@[00:12:04]", "signal:42"]
+    );
+    assert_eq!(
+        index
+            .derived_from("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+            .unwrap(),
+        vec!["src:src-1@[00:12:04]", "signal:42"]
+    );
 }

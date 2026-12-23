@@ -276,7 +276,7 @@ pub(crate) fn start_for_host(core: &Arc<Core>, plan: ForHost) -> Result<Value, S
     };
     let reports = started.reports;
     let core = core.clone();
-    tokio::spawn(async move { hand_task(&core, started, plan.prompt).await });
+    tokio::spawn(async move { hand_task(&core, started, plan.prompt, None).await });
     Ok(woken_by_answers(answer, reports))
 }
 
@@ -651,7 +651,12 @@ fn place_worker(
     *launcher = Some(id);
 }
 
-pub(super) async fn hand_task(core: &Arc<Core>, started: Started, prompt: String) {
+pub(super) async fn hand_task(
+    core: &Arc<Core>,
+    started: Started,
+    prompt: String,
+    dynamic_tail: Option<String>,
+) {
     let Started {
         agent_id,
         name,
@@ -679,8 +684,15 @@ pub(super) async fn hand_task(core: &Arc<Core>, started: Started, prompt: String
     chat.keep_task(&prompt);
     let failed = match chat::until_started(core, chat).await {
         Ok(_) => {
-            let task = messages::task(
-                core, &agent_id, &lead_id, &lead_name, &lead_cli, reports, prompt,
+            let task = messages::task_with_tail(
+                core,
+                &agent_id,
+                &lead_id,
+                &lead_name,
+                &lead_cli,
+                reports,
+                prompt,
+                dynamic_tail,
             );
             match messages::hand_task(core, &agent_id, task).await {
                 Ok(()) => return,
