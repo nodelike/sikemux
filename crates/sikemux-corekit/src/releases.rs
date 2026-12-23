@@ -27,6 +27,7 @@ const COMMITS_PER_PAGE: usize = 100;
 const AVATAR_PIXELS: u32 = 64;
 const MAX_AVATAR_BYTES: usize = 64 * 1024;
 const MAX_AVATARS: usize = 64;
+const MAX_MANIFEST_HOPS: usize = 16;
 /// The notes of the release this was built as, and every change since the last stable
 /// release, both written by `scripts/stamp-nightly.sh` just before the release build.
 const BAKED_NOTES: &str = include_str!("../../../RELEASE_NOTES.md");
@@ -90,6 +91,12 @@ struct ReleaseCommitAuthor {
     name: String,
 }
 
+struct ReleaseManifest {
+    notes: Option<String>,
+    date: Option<String>,
+    credits: Option<ReleaseCredits>,
+}
+
 /// The manifest is not signed, so only links back to this repository and inline images are kept.
 pub fn bundled_credits(manifest: &serde_json::Value) -> Option<ReleaseCredits> {
     let mut credits = ReleaseCredits::deserialize(manifest.get("credits")?).ok()?;
@@ -106,6 +113,92 @@ pub fn bundled_credits(manifest: &serde_json::Value) -> Option<ReleaseCredits> {
                 .any(|kind| data.starts_with(&format!("data:image/{kind};base64,")))
     });
     Some(credits)
+}
+
+fn parse_manifest(raw: &serde_json::Value, version: &str) -> Option<ReleaseManifest> {
+    if raw
+        .get("version")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|listed| listed.trim_start_matches('v') != version)
+    {
+        return None;
+    }
+    let notes = raw
+        .get("notes")
+        .and_then(serde_json::Value::as_str)
+        .filter(|body| !body.trim().is_empty())
+        .map(str::to_owned);
+    let date = raw
+        .get("pub_date")
+        .and_then(serde_json::Value::as_str)
+        .filter(|date| !date.trim().is_empty())
+        .map(str::to_owned);
+    let credits = bundled_credits(raw);
+    Some(ReleaseManifest {
+        notes,
+        date,
+        credits,
+    })
+}
+
+fn compare_bounds(compare: &str) -> Option<(&str, &str)> {
+    compare
+        .strip_prefix(&format!("{REPO_WEB}/compare/"))?
+        .split_once("...")
+}
+
+fn credits_cover(credits: &ReleaseCredits, tag: &str, since: Option<&str>) -> bool {
+    let Some((from, to)) = compare_bounds(&credits.compare) else {
+        return false;
+    };
+    if to != tag {
+        return false;
+    }
+    match since {
+        Some(since) => from == format!("v{since}"),
+        None => !from.is_empty(),
+    }
+}
+
+/// Combines contiguous per-release manifest credits from `from` to `to` into one range.
+fn merge_credits_chain(from: &str, to: &str, hops: &[ReleaseCredits]) -> Option<ReleaseCredits> {
+    if hops.is_empty() {
+        return None;
+    }
+    let mut expected = from;
+    let mut total_commits = 0u32;
+    let mut people: Vec<Contributor> = Vec::new();
+    for hop in hops {
+        let (start, end) = compare_bounds(&hop.compare)?;
+        if start != expected {
+            return None;
+        }
+        expected = end;
+        total_commits = total_commits.saturating_add(hop.commits);
+        for person in &hop.contributors {
+            match people
+                .iter_mut()
+                .find(|existing| existing.login == person.login)
+            {
+                Some(existing) => {
+                    existing.commits = existing.commits.saturating_add(person.commits);
+                    existing.name = person.name.clone();
+                    existing.avatar = person.avatar.clone();
+                }
+                None => people.push(person.clone()),
+            }
+        }
+    }
+    if expected != to {
+        return None;
+    }
+    people.sort_by_key(|person| std::cmp::Reverse(person.commits));
+    Some(ReleaseCredits {
+        commits: total_commits,
+        compare: format!("{REPO_WEB}/compare/{from}...{to}"),
+        contributors: people,
+        avatars: HashMap::new(),
+    })
 }
 
 /// The notes this host holds without asking anyone: those fetched before, else those the
@@ -238,14 +331,35 @@ fn baked_notes(
     })
 }
 
+fn range_commits(changes: &str, tag: &str, since: &str) -> Option<(String, u32)> {
+    let (base, shipped) = shipped_since_stable(changes)?;
+    if shipped.last()?.tag != tag {
+        return None;
+    }
+    let from = format!("v{since}");
+    let later = shipped_after(&from, base, &shipped)?;
+    let commits = later.iter().map(|it| it.commits).sum();
+    Some((format!("{REPO_WEB}/compare/{from}...{tag}"), commits))
+}
+
 /// The notes of one published release, and everyone who committed to it. Given the build
 /// the person last read, the notes list every change since that build instead of the
-/// release's own, if the release publishes a list. The notes are what matter, so a failed
-/// contributor lookup leaves the credits empty rather than failing the whole answer.
+/// release's own, if the release publishes a list. Reads the release's static `latest.json`
+/// manifest first so What's new does not hit GitHub's unauthenticated REST API rate limit.
 pub async fn release_notes(
     version: String,
     since: Option<String>,
     dir: Option<&Path>,
+) -> Result<ReleaseNotes, String> {
+    release_notes_from(version, since, dir, REPO_WEB, REPO_API).await
+}
+
+async fn release_notes_from(
+    version: String,
+    since: Option<String>,
+    dir: Option<&Path>,
+    web: &str,
+    api: &str,
 ) -> Result<ReleaseNotes, String> {
     let (parsed, since) = range(&version, since)?;
     let key = cache_key(&version, &since);
@@ -253,39 +367,141 @@ pub async fn release_notes(
         return Ok(known);
     }
     let tag = format!("v{version}");
-    let release_url = format!("{REPO_API}/releases/tags/{tag}");
-    let (release, credits, listed) = tokio::join!(
-        get_json::<GithubRelease>(&release_url),
-        async {
-            let previous = match &since {
-                Some(since) => format!("v{since}"),
-                None => previous_tag(&parsed).await?,
+    let (manifest, changes) = tokio::join!(fetch_manifest(web, &tag, &version), async {
+        if since.is_some() {
+            changes_of(web, &tag).await.ok()
+        } else {
+            None
+        }
+    });
+    let manifest = manifest.ok();
+    if let Some(credits) = manifest
+        .as_ref()
+        .and_then(|manifest| manifest.credits.as_ref())
+    {
+        remember_avatars(&credits.avatars);
+    }
+    let listed = since
+        .as_deref()
+        .zip(changes.as_deref())
+        .and_then(|(since, changes)| listed_since(changes, &tag, since));
+    let (own_notes, date, credits) = match manifest {
+        Some(manifest) => {
+            let credits = match (manifest.credits, since.as_deref()) {
+                (Some(credits), since) if credits_cover(&credits, &tag, since) => Some(credits),
+                (Some(last), Some(since)) => {
+                    match manifest_chain_credits(web, changes.as_deref(), since, &tag, &last).await
+                    {
+                        Some(merged) => Some(merged),
+                        None => credits_between(api, &format!("v{since}"), &tag).await,
+                    }
+                }
+                (_, Some(since)) => credits_between(api, &format!("v{since}"), &tag).await,
+                (_, None) => match previous_tag(api, &parsed).await {
+                    Some(previous) => credits_between(api, &previous, &tag).await,
+                    None => None,
+                },
             };
-            credits_between(&previous, &tag).await
-        },
-        async {
-            let since = since.as_deref()?;
-            listed_since(&changes_of(&tag).await.ok()?, &tag, since)
-        },
-    );
-    let release = release.map_err(|error| format!("GitHub has no release {tag}: {error}"))?;
-    let own_notes = release.body.filter(|body| !body.trim().is_empty());
+            (manifest.notes, manifest.date, credits)
+        }
+        None => {
+            let release_url = format!("{api}/releases/tags/{tag}");
+            let (release, credits) = tokio::join!(get_json::<GithubRelease>(&release_url), async {
+                let previous = match &since {
+                    Some(since) => format!("v{since}"),
+                    None => previous_tag(api, &parsed).await?,
+                };
+                credits_between(api, &previous, &tag).await
+            });
+            let release =
+                release.map_err(|error| format!("GitHub has no release {tag}: {error}"))?;
+            (
+                release.body.filter(|body| !body.trim().is_empty()),
+                release.published_at,
+                credits,
+            )
+        }
+    };
     let notes = listed.unwrap_or(own_notes);
+    let fallback_range = credits
+        .is_none()
+        .then(|| {
+            since
+                .as_deref()
+                .zip(changes.as_deref())
+                .and_then(|(since, changes)| range_commits(changes, &tag, since))
+        })
+        .flatten();
+    let (commits, compare, contributors, complete) = match credits {
+        Some(credits) => (
+            Some(credits.commits),
+            Some(credits.compare),
+            credits.contributors,
+            true,
+        ),
+        None => match fallback_range {
+            Some((compare, commits)) => (Some(commits), Some(compare), Vec::new(), false),
+            None => (None, None, Vec::new(), false),
+        },
+    };
     let notes = ReleaseNotes {
         version,
         notes,
-        date: release.published_at,
-        commits: credits.as_ref().map(|credits| credits.commits),
-        compare: credits.as_ref().map(|credits| credits.compare.clone()),
-        contributors: credits
-            .map(|credits| credits.contributors)
-            .unwrap_or_default(),
-        complete: true,
+        date,
+        commits,
+        compare,
+        contributors,
+        complete,
     };
-    if let Some(dir) = dir.filter(|_| notes.compare.is_some()) {
+    if let Some(dir) = dir.filter(|_| notes.complete && notes.compare.is_some()) {
         remember_notes(dir, &key, &notes);
     }
     Ok(notes)
+}
+
+async fn fetch_manifest(web: &str, tag: &str, version: &str) -> Result<ReleaseManifest, String> {
+    let url = format!("{web}/releases/download/{tag}/latest.json");
+    let raw: serde_json::Value = get_json(&url).await?;
+    parse_manifest(&raw, version).ok_or_else(|| format!("manifest {tag} did not match v{version}"))
+}
+
+async fn manifest_chain_credits(
+    web: &str,
+    changes: Option<&str>,
+    since: &str,
+    tag: &str,
+    last: &ReleaseCredits,
+) -> Option<ReleaseCredits> {
+    let (base, shipped) = shipped_since_stable(changes?)?;
+    if shipped.last()?.tag != tag {
+        return None;
+    }
+    let from = format!("v{since}");
+    let later = shipped_after(&from, base, &shipped)?;
+    if later.len() < 2 || later.len() > MAX_MANIFEST_HOPS {
+        return None;
+    }
+    let (_, earlier) = later.split_last()?;
+    let earlier_tags: Vec<String> = earlier.iter().map(|entry| entry.tag.to_owned()).collect();
+    let mut fetching = JoinSet::new();
+    for (index, hop_tag) in earlier_tags.into_iter().enumerate() {
+        let web = web.to_owned();
+        fetching.spawn(async move {
+            let version = hop_tag.trim_start_matches('v').to_owned();
+            (index, fetch_manifest(&web, &hop_tag, &version).await.ok())
+        });
+    }
+    let mut fetched = Vec::with_capacity(later.len() - 1);
+    while let Some(joined) = fetching.join_next().await {
+        let (index, manifest) = joined.ok()?;
+        let credits = manifest?.credits?;
+        remember_avatars(&credits.avatars);
+        fetched.push((index, credits));
+    }
+    fetched.sort_by_key(|(index, _)| *index);
+    let mut hops: Vec<ReleaseCredits> = fetched.into_iter().map(|(_, credits)| credits).collect();
+    hops.push(last.clone());
+    merge_credits_chain(&from, tag, &hops)
 }
 
 fn new_since(since: &str, shipped: &[Shipped<'_>]) -> Option<String> {
@@ -301,18 +517,18 @@ fn new_since(since: &str, shipped: &[Shipped<'_>]) -> Option<String> {
 }
 
 /// The list published with a nightly, unless this build is that nightly.
-async fn changes_of(tag: &str) -> Result<String, String> {
+async fn changes_of(web: &str, tag: &str) -> Result<String, String> {
     let baked = shipped_since_stable(BAKED_CHANGES);
     if baked.is_some_and(|(_, shipped)| shipped.last().is_some_and(|last| last.tag == tag)) {
         return Ok(BAKED_CHANGES.to_owned());
     }
-    let url = format!("{REPO_WEB}/releases/download/{tag}/RELEASE_CHANGES.md");
+    let url = format!("{web}/releases/download/{tag}/RELEASE_CHANGES.md");
     let response = get(&url).await?;
     response.text().await.map_err(|error| error.to_string())
 }
 
-async fn previous_tag(version: &Version) -> Option<String> {
-    let refs: Vec<GithubRef> = get_json(&format!("{REPO_API}/git/matching-refs/tags/v"))
+async fn previous_tag(api: &str, version: &Version) -> Option<String> {
+    let refs: Vec<GithubRef> = get_json(&format!("{api}/git/matching-refs/tags/v"))
         .await
         .ok()?;
     let tags = refs
@@ -332,9 +548,9 @@ fn previous_release<'a>(version: &Version, tags: impl Iterator<Item = &'a str>) 
     .map(|(_, tag)| tag.to_owned())
 }
 
-async fn credits_between(previous: &str, tag: &str) -> Option<ReleaseCredits> {
+async fn credits_between(api: &str, previous: &str, tag: &str) -> Option<ReleaseCredits> {
     let page_url = |page: usize| {
-        format!("{REPO_API}/compare/{previous}...{tag}?per_page={COMMITS_PER_PAGE}&page={page}")
+        format!("{api}/compare/{previous}...{tag}?per_page={COMMITS_PER_PAGE}&page={page}")
     };
     let first: Comparison = get_json(&page_url(1)).await.ok()?;
     let total = first.total_commits;
@@ -512,6 +728,18 @@ fn remember_avatar(url: &str, data: String) {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .insert(url.to_owned(), data);
+}
+
+fn remember_avatars(avatars: &HashMap<String, String>) {
+    if avatars.is_empty() {
+        return;
+    }
+    let mut cache = avatar_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    for (url, data) in avatars {
+        cache.insert(url.clone(), data.clone());
+    }
 }
 
 fn sized(url: &str) -> String {
