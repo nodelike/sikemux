@@ -11,8 +11,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    canvas, div, px, App, Global, Hsla, IntoElement, ParentElement, RawShaderProgram, Styled,
-    Window, WindowId,
+    canvas, div, point, px, size, App, Bounds, Global, Hsla, IntoElement, ParentElement, Pixels,
+    RawShaderProgram, Rgba, Styled, Window, WindowId,
 };
 use sikemux_view::voice::VoiceCallPhase;
 
@@ -30,9 +30,17 @@ const CHANGES_FOR: f32 = 0.6;
 /// How long heard words take to swell the orb, and how fast the swell dies away after.
 const HEARD_RISES: f32 = 0.16;
 const HEARD_FADES: f32 = 2.2;
+/// A bar's width and the gap to the next, in points.
+const BAR_WIDE: f32 = 2.5;
+const BAR_GAP: f32 = 2.;
 /// How long a strip's bar stands for, and how long words are taken to go on after some are heard.
 const BAR_SECONDS: f32 = 0.055;
 const SPEECH_GOES_ON: Duration = Duration::from_millis(650);
+/// How many of a strip's bars the graphics card is handed at once: few enough that three
+/// stretches of speech cover their time.
+const RUN: usize = 24;
+/// How long a stretch's bars take to sink once it is over.
+const SINKS_FOR: f32 = 0.2;
 
 /// Formats elapsed milliseconds as `M:SS` (e.g. `0:14`, `2:05`).
 pub fn format_elapsed_ms(elapsed_ms: u64) -> String {
@@ -404,10 +412,10 @@ pub fn alone(side: f32, window: &Window, cx: &App) -> impl IntoElement {
     Orb::default().show(VoiceCallPhase::Speaking, None, side, window, cx)
 }
 
-/// The stretches of time in which words were being heard, the last three, for a strip of bars.
+/// The stretches of time in which words were being heard, the last twelve, for a strip of bars.
 #[derive(Clone, Default, PartialEq)]
 pub struct Speech {
-    stretches: [Option<(Instant, Instant)>; 3],
+    stretches: [Option<(Instant, Instant)>; 12],
 }
 
 impl Speech {
@@ -417,128 +425,120 @@ impl Speech {
         let until = now + SPEECH_GOES_ON;
         match self.stretches.iter_mut().rev().flatten().next() {
             Some((_, ended)) if now <= *ended + Duration::from_millis(200) => *ended = until,
-            _ => {
-                self.stretches.rotate_left(1);
-                self.stretches[2] = Some((now, until));
-            }
+            _ => self.begin((now, until)),
+        }
+    }
+
+    fn begin(&mut self, stretch: (Instant, Instant)) {
+        self.stretches.rotate_left(1);
+        if let Some(newest) = self.stretches.last_mut() {
+            *newest = Some(stretch);
         }
     }
 
     /// When words last came in.
     pub fn last(&self) -> Option<Instant> {
-        self.stretches[2].map(|(_, ended)| ended - SPEECH_GOES_ON)
+        let (_, ended) = self.stretches.last().copied().flatten()?;
+        Some(ended - SPEECH_GOES_ON)
     }
 
-    /// The stretches as a film stages them: words a while ago, and words now.
+    /// Speech as a film stages it: words heard from now on. A film's window keeps no shader
+    /// clock, so its pictures cannot place a pause.
     #[cfg(feature = "drive")]
     pub fn staged() -> Self {
         let now = Instant::now();
-        let ago = |millis| {
-            now.checked_sub(Duration::from_millis(millis))
-                .unwrap_or(now)
-        };
-        Self {
-            stretches: [
-                None,
-                Some((ago(2700), ago(1500))),
-                Some((ago(1000), now + Duration::from_secs(600))),
-            ],
-        }
+        let mut speech = Self::default();
+        speech.begin((now, now + Duration::from_secs(600)));
+        speech
     }
 }
 
-/// Bars drawn by the graphics card in `ink`, each `wide` points with `gap` between, in a row
-/// `tall` points high: `count` of them, or as many of the last as there is room for.
-struct Bars {
+/// Paints `count` bars from the left of `bounds` in `ink`. What moves them is `voice`, as
+/// `voice_bars.wgsl` takes it.
+fn paint_bars(
+    bounds: Bounds<Pixels>,
     count: usize,
-    wide: f32,
-    gap: f32,
-    tall: f32,
-    ink: Hsla,
-}
-
-impl Bars {
-    fn paint(self, voice: impl Fn(f32) -> [f32; 8] + 'static, moves: bool) -> impl IntoElement {
-        let Bars {
-            count,
-            wide,
-            gap,
-            tall,
-            ink,
-        } = self;
-        let ink = ink.to_rgb();
-        canvas(
-            |_, _, _| {},
-            move |bounds, (), window, cx| {
-                let room = ((bounds.size.width / px(1.) + gap) / (wide + gap) + 0.01).floor();
-                let mut params = [0.; gpui::RAW_SHADER_PARAMS];
-                params[..8].copy_from_slice(&[
-                    room.min(count as f32),
-                    wide,
-                    gap,
-                    window.scale_factor(),
-                    ink.r,
-                    ink.g,
-                    ink.b,
-                    ink.a,
-                ]);
-                params[8..].copy_from_slice(&voice(window.shader_time()));
-                let _ = window.paint_raw_shader(bounds, &BARS, params, None);
-                if moves {
-                    keep_moving(Moves::Bars, window, cx);
-                }
-            },
-        )
-        .w(px(count as f32 * (wide + gap) - gap))
-        .h(px(tall))
-    }
+    ink: Rgba,
+    voice: [f32; 8],
+    window: &mut Window,
+) {
+    let mut params = [0.; gpui::RAW_SHADER_PARAMS];
+    params[..8].copy_from_slice(&[
+        count as f32,
+        BAR_WIDE,
+        BAR_GAP,
+        window.scale_factor(),
+        ink.r,
+        ink.g,
+        ink.b,
+        ink.a,
+    ]);
+    params[8..].copy_from_slice(&voice);
+    let _ = window.paint_raw_shader(bounds, &BARS, params, None);
 }
 
 /// The five bars beside a minimized call's name, swinging while the call is `lively`.
 pub fn call_bars(ink: Hsla, lively: bool, cx: &App) -> impl IntoElement {
     let moves = lively && !cx.reduce_motion();
-    Bars {
-        count: 5,
-        wide: 2.5,
-        gap: 2.,
-        tall: 16.,
-        ink,
-    }
-    .paint(
-        move |_| [0., f32::from(moves), 0., 0., 0., 0., 0., 0.],
-        moves,
+    let ink = ink.to_rgb();
+    canvas(
+        |_, _, _| {},
+        move |bounds, (), window, cx| {
+            let voice = [0., f32::from(moves), 0., 0., 0., 0., 0., 0.];
+            paint_bars(bounds, 5, ink, voice, window);
+            if moves {
+                keep_moving(Moves::Bars, window, cx);
+            }
+        },
     )
+    .w(px(5. * (BAR_WIDE + BAR_GAP) - BAR_GAP))
+    .h(px(16.))
 }
 
-/// The strip under dictated words: `count` bars for the last few seconds, tall where `speech`
-/// has words being heard.
-pub fn speech_strip(speech: &Speech, count: usize, ink: Hsla, cx: &App) -> impl IntoElement {
+/// The strip under dictated words, as wide as the room it is given: a bar for each
+/// `BAR_SECONDS` back from now, the newest on the right, tall where `speech` has words heard.
+pub fn speech_strip(speech: &Speech, ink: Hsla, cx: &App) -> impl IntoElement {
     let stretches = speech.stretches;
-    let still = cx.reduce_motion();
-    let moves = !still && stretches.iter().any(Option::is_some);
-    Bars {
-        count,
-        wide: 2.5,
-        gap: 2.,
-        tall: 24.,
-        ink,
-    }
-    .paint(
-        move |shader_now| {
-            let now = Instant::now();
+    let moves = !cx.reduce_motion() && stretches.iter().any(Option::is_some);
+    let ink = ink.to_rgb();
+    let pitch = BAR_WIDE + BAR_GAP;
+    canvas(
+        |_, _, _| {},
+        move |bounds, (), window, cx| {
+            let room = ((bounds.size.width / px(1.) + BAR_GAP) / pitch + 0.01).floor() as usize;
+            let (now, shader_now) = (Instant::now(), window.shader_time());
             let on_clock = |at: Instant| match at.checked_duration_since(now) {
                 Some(ahead) => shader_now + ahead.as_secs_f32(),
                 None => shader_now - now.duration_since(at).as_secs_f32(),
             };
-            let mut voice = [0.; 8];
-            voice[0] = BAR_SECONDS;
-            for (slot, stretch) in voice[2..].chunks_mut(2).zip(stretches) {
-                if let (Some((began, ended)), [from, to]) = (stretch, slot) {
-                    (*from, *to) = (on_clock(began), on_clock(ended));
+            let heard = stretches
+                .map(|stretch| stretch.map(|(began, ended)| (on_clock(began), on_clock(ended))));
+            for first in (0..room).step_by(RUN) {
+                let count = RUN.min(room - first);
+                let newer = room - first - count;
+                let oldest = shader_now - (newer + count) as f32 * BAR_SECONDS;
+                let mut voice = [0.; 8];
+                voice[0] = BAR_SECONDS;
+                voice[1] = newer as f32;
+                let shown =
+                    (heard.iter().flatten()).filter(|(_, ended)| ended + SINKS_FOR > oldest);
+                for (slot, (began, ended)) in voice[2..].chunks_mut(2).zip(shown) {
+                    if let [from, to] = slot {
+                        (*from, *to) = (*began, *ended);
+                    }
                 }
+                let run = Bounds::new(
+                    bounds.origin + point(px(first as f32 * pitch), px(0.)),
+                    size(px(count as f32 * pitch), bounds.size.height),
+                );
+                paint_bars(run, count, ink, voice, window);
             }
-            voice
+            if moves {
+                keep_moving(Moves::Bars, window, cx);
+            }
         },
-        moves,
     )
+    .flex_1()
+    .min_w_0()
+    .h(px(24.))
 }
