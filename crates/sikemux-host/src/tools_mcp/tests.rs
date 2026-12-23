@@ -2685,3 +2685,370 @@ fn agent_family_accepts_large_agent_batches_and_widens_bounds_across_actions() {
     assert_eq!(prop["items"]["minimum"], json!(1));
     assert_eq!(prop["items"]["maximum"], json!(500));
 }
+
+fn load_plugin_family_declaration(plugin_dir: &str) -> Value {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../plugins")
+        .join(plugin_dir)
+        .join("manifest.json");
+    let text = std::fs::read_to_string(&path).expect("plugin manifest");
+    let manifest: Value = serde_json::from_str(&text).expect("plugin JSON");
+    let tools: Vec<Tool> = manifest
+        .get("tools")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|tool| {
+            let mut tool = tool.clone();
+            tool["required"] = tool.get("required").cloned().unwrap_or(json!([]));
+            tool["properties"] = tool.get("properties").cloned().unwrap_or(json!({}));
+            serde_json::from_value(tool).expect("a plugin tool")
+        })
+        .collect();
+    let family: family::Family = serde_json::from_value(
+        manifest
+            .get("family")
+            .cloned()
+            .expect("plugin declares a family"),
+    )
+    .expect("a plugin family");
+    let served = family::declarations(&[family], &tools.iter().collect::<Vec<_>>());
+    served.into_iter().next().expect("merged plugin family")
+}
+
+#[test]
+fn merged_family_schemas_do_not_leak_enums_bounds_types_or_nested_item_fields() {
+    let manifest = Manifest::load().with_resources(true).offering(true);
+    let served = manifest.all_declarations(&[], true);
+    let prop = |tool_name: &str, prop_name: &str| -> Value {
+        served
+            .iter()
+            .find(|decl| field(decl, "name") == tool_name)
+            .unwrap_or_else(|| panic!("missing declared family {tool_name}"))
+            .pointer(&format!("/inputSchema/properties/{prop_name}"))
+            .unwrap_or_else(|| panic!("missing property {tool_name}.{prop_name}"))
+            .clone()
+    };
+
+    // browser.to: scroll has enum ["top", "bottom"], handoff is free-text string.
+    let browser_to = prop("browser", "to");
+    assert!(
+        browser_to.get("enum").is_none(),
+        "browser.to must not inherit scroll's enum: {browser_to}"
+    );
+    assert_eq!(browser_to["type"], json!("string"));
+    assert!(
+        field(&browser_to, "description").contains("top|bottom"),
+        "dropped enum values should stay visible in description: {browser_to}"
+    );
+
+    // browser(action: "handoff", to: "@Chief") validates and dispatches cleanly,
+    // while browser(action: "scroll", to: "@Chief") is still refused by scroll's own schema.
+    let offer = Offer::with(Manifest::load(), Some(Vec::new()));
+    let dispatched = Mutex::new(None::<(String, Value)>);
+    let record = |method: &str, params: &Value| -> Result<Value, String> {
+        *dispatched.locked() = Some((method.to_owned(), params.clone()));
+        Ok(json!({ "ok": true }))
+    };
+    let handoff = call(
+        &offer,
+        &unreachable_app,
+        &record,
+        "browser",
+        &json!({ "action": "handoff", "to": "@Chief", "tabId": "tab-1" }),
+    );
+    assert_eq!(handoff["isError"], json!(false), "{handoff}");
+    assert_eq!(
+        dispatched.locked().as_ref().map(|(m, _)| m.as_str()),
+        Some("browser.handoff")
+    );
+    let bad_scroll = call(
+        &offer,
+        &unreachable_app,
+        &unreachable_app,
+        "browser",
+        &json!({ "action": "scroll", "to": "@Chief" }),
+    );
+    assert_eq!(bad_scroll["isError"], json!(true), "{bad_scroll}");
+
+    // Numeric bounds widen to [min(minimums), max(maximums)].
+    let browser_timeout = prop("browser", "timeoutMs");
+    assert_eq!(browser_timeout["minimum"], json!(0));
+    assert_eq!(browser_timeout["maximum"], json!(180000));
+    let browser_limit = prop("browser", "limit");
+    assert_eq!(browser_limit["minimum"], json!(1));
+    assert_eq!(browser_limit["maximum"], json!(200));
+    let task_parent = prop("task", "parent");
+    assert_eq!(task_parent["minimum"], json!(0));
+
+    // Array length bounds widen; optional minItems is dropped when any action omits it.
+    let agent_agents = prop("agent", "agents");
+    assert_eq!(agent_agents["minItems"], json!(1));
+    assert!(
+        agent_agents["maxItems"].as_u64().is_some_and(|n| n >= 100),
+        "agent.agents maxItems should take the widest sibling bound: {agent_agents}"
+    );
+    let page_paths = prop("page", "paths");
+    assert!(
+        page_paths.get("minItems").is_none(),
+        "page.paths must drop minItems because share omits it: {page_paths}"
+    );
+    assert_eq!(page_paths["maxItems"], json!(64));
+
+    // Type collisions union types; all-enum properties retain union enum.
+    let memory_about = prop("memory", "about");
+    assert_eq!(memory_about["type"], json!(["array", "string"]));
+    let memory_kind = prop("memory", "kind");
+    assert_eq!(
+        memory_kind["enum"],
+        json!(["rule", "knowledge", "rules", "decisions", "goal"])
+    );
+    let memory_scope = prop("memory", "scope");
+    assert_eq!(
+        memory_scope["enum"],
+        json!(["project", "space", "personal", "org", "all"])
+    );
+
+    // Nested object items merge properties and intersect required.
+    let sim_points_items = prop("sim", "points")["items"].clone();
+    assert!(sim_points_items.get("required").is_none());
+    for key in ["x", "y", "x1", "y1", "x2", "y2"] {
+        assert!(
+            sim_points_items
+                .pointer(&format!("/properties/{key}"))
+                .is_some(),
+            "sim.points.items missing merged key {key}: {sim_points_items}"
+        );
+    }
+
+    // Plugin family collisions: cloudflare.type drops zone_create's enum; jira.comments unions boolean|integer.
+    let cloudflare = load_plugin_family_declaration("cloudflare");
+    let cf_type = cloudflare
+        .pointer("/inputSchema/properties/type")
+        .expect("cloudflare.type");
+    assert!(
+        cf_type.get("enum").is_none(),
+        "cloudflare.type must not inherit zone_create's enum: {cf_type}"
+    );
+    assert_eq!(cf_type["type"], json!("string"));
+    assert!(
+        field(cf_type, "description").contains("full|partial|secondary"),
+        "cloudflare.type should preserve zone_create enum choices in description: {cf_type}"
+    );
+
+    let jira = load_plugin_family_declaration("jira");
+    let jira_comments = jira
+        .pointer("/inputSchema/properties/comments")
+        .expect("jira.comments");
+    assert_eq!(jira_comments["type"], json!(["boolean", "integer"]));
+}
+
+#[test]
+fn every_merged_family_property_is_a_superset_of_its_member_actions() {
+    fn check_family_superset(merged_decl: &Value, members: &[(&str, &Tool)]) {
+        let merged_props = merged_decl
+            .pointer("/inputSchema/properties")
+            .and_then(Value::as_object)
+            .expect("merged properties");
+        let family_name = field(merged_decl, "name");
+        for (prop_name, merged_prop) in merged_props {
+            if prop_name == family::ACTION {
+                continue;
+            }
+            let member_props: Vec<(&str, Value)> = members
+                .iter()
+                .filter_map(|(action, tool)| {
+                    let decl = tool.declaration();
+                    Some((
+                        *action,
+                        decl.pointer(&format!("/inputSchema/properties/{prop_name}"))?
+                            .clone(),
+                    ))
+                })
+                .collect();
+            assert!(
+                !member_props.is_empty(),
+                "{family_name}.{prop_name} has no member action"
+            );
+
+            // If any member has no enum/const, merged property must not have enum.
+            let any_free_form = member_props
+                .iter()
+                .any(|(_, s)| s.get("enum").is_none() && s.get("const").is_none());
+            if any_free_form {
+                assert!(
+                    merged_prop.get("enum").is_none(),
+                    "{family_name}.{prop_name} leaked enum onto a free-form action: {merged_prop}"
+                );
+            }
+
+            // Bounds on merged property must be at least as permissive as every member
+            // whose type those bounds apply to.
+            let member_types = |schema: &Value| -> Option<Vec<&'static str>> {
+                match schema.get("type") {
+                    Some(Value::String(kind)) => Some(vec![match kind.as_str() {
+                        "string" => "string",
+                        "integer" => "integer",
+                        "number" => "number",
+                        "boolean" => "boolean",
+                        "array" => "array",
+                        "object" => "object",
+                        "null" => "null",
+                        _ => return None,
+                    }]),
+                    Some(Value::Array(kinds)) => {
+                        let mut out = Vec::new();
+                        for kind in kinds.iter().filter_map(Value::as_str) {
+                            let k = match kind {
+                                "string" => "string",
+                                "integer" => "integer",
+                                "number" => "number",
+                                "boolean" => "boolean",
+                                "array" => "array",
+                                "object" => "object",
+                                "null" => "null",
+                                _ => return None,
+                            };
+                            out.push(k);
+                        }
+                        Some(out)
+                    }
+                    None => schema.get("enum").and_then(Value::as_array).map(|choices| {
+                        choices
+                            .iter()
+                            .map(|v| match v {
+                                Value::String(_) => "string",
+                                Value::Bool(_) => "boolean",
+                                Value::Null => "null",
+                                Value::Number(n) if n.is_i64() || n.is_u64() => "integer",
+                                Value::Number(_) => "number",
+                                Value::Array(_) => "array",
+                                Value::Object(_) => "object",
+                            })
+                            .collect()
+                    }),
+                    _ => None,
+                }
+            };
+            let merged_types = member_types(merged_prop);
+            for (action, member_prop) in &member_props {
+                let a_types = member_types(member_prop);
+                if let Some(m_types) = &merged_types {
+                    let a_types = a_types.as_deref().unwrap_or_else(|| {
+                        panic!(
+                            "{family_name}.{prop_name} narrowed unconstrained {action} to {m_types:?}"
+                        )
+                    });
+                    for kind in a_types {
+                        let ok = m_types.contains(kind)
+                            || (*kind == "integer" && m_types.contains(&"number"));
+                        assert!(
+                            ok,
+                            "{family_name}.{prop_name} type {m_types:?} excludes {action}'s '{kind}'"
+                        );
+                    }
+                }
+                let accepts_numeric = a_types
+                    .as_ref()
+                    .is_none_or(|ts| ts.contains(&"number") || ts.contains(&"integer"));
+                if accepts_numeric {
+                    if let Some(m_min) = merged_prop.get("minimum").and_then(Value::as_f64) {
+                        let a_min = member_prop.get("minimum").and_then(Value::as_f64);
+                        assert!(
+                            a_min.is_some_and(|v| m_min <= v),
+                            "{family_name}.{prop_name} minimum {m_min} tighter than {action} ({a_min:?})"
+                        );
+                    }
+                    if let Some(m_max) = merged_prop.get("maximum").and_then(Value::as_f64) {
+                        let a_max = member_prop.get("maximum").and_then(Value::as_f64);
+                        assert!(
+                            a_max.is_some_and(|v| m_max >= v),
+                            "{family_name}.{prop_name} maximum {m_max} tighter than {action} ({a_max:?})"
+                        );
+                    }
+                }
+                let accepts_array = a_types.as_ref().is_none_or(|ts| ts.contains(&"array"));
+                if accepts_array {
+                    if let Some(m_min) = merged_prop.get("minItems").and_then(Value::as_u64) {
+                        let a_min = member_prop.get("minItems").and_then(Value::as_u64);
+                        assert!(
+                            a_min.is_some_and(|v| m_min <= v),
+                            "{family_name}.{prop_name} minItems {m_min} tighter than {action} ({a_min:?})"
+                        );
+                    }
+                    if let Some(m_max) = merged_prop.get("maxItems").and_then(Value::as_u64) {
+                        let a_max = member_prop.get("maxItems").and_then(Value::as_u64);
+                        assert!(
+                            a_max.is_some_and(|v| m_max >= v),
+                            "{family_name}.{prop_name} maxItems {m_max} tighter than {action} ({a_max:?})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // Check every built-in family.
+    let manifest = Manifest::load().with_resources(true).offering(true);
+    for decl in manifest.all_declarations(&[], true) {
+        let name = field(&decl, "name");
+        if name == manifest.guide_name() || manifest.tool(name).is_some() {
+            continue;
+        }
+        let actions: Vec<String> = decl
+            .pointer("/inputSchema/properties/action/enum")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
+        let members: Vec<(&str, &Tool)> = actions
+            .iter()
+            .map(|action| {
+                let full = format!("{name}_{action}");
+                (
+                    action.as_str(),
+                    manifest
+                        .tool(&full)
+                        .unwrap_or_else(|| panic!("missing tool {full}")),
+                )
+            })
+            .collect();
+        check_family_superset(&decl, &members);
+    }
+
+    // Check every plugin family.
+    let plugins_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins");
+    for entry in std::fs::read_dir(plugins_dir).expect("plugins directory") {
+        let dir = entry.expect("plugin entry").path();
+        let path = dir.join("manifest.json");
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let manifest: Value = serde_json::from_str(&text).expect("plugin manifest JSON");
+        let Some(family_val) = manifest.get("family").cloned() else {
+            continue;
+        };
+        let family: family::Family = serde_json::from_value(family_val).expect("plugin family");
+        let tools: Vec<Tool> = manifest
+            .get("tools")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .map(|tool| {
+                let mut tool = tool.clone();
+                tool["required"] = tool.get("required").cloned().unwrap_or(json!([]));
+                tool["properties"] = tool.get("properties").cloned().unwrap_or(json!({}));
+                serde_json::from_value(tool).expect("a plugin tool")
+            })
+            .collect();
+        let tool_refs: Vec<&Tool> = tools.iter().collect();
+        let decl = family::declarations(std::slice::from_ref(&family), &tool_refs)
+            .into_iter()
+            .next()
+            .expect("merged plugin family");
+        let members = family.members(&tool_refs);
+        check_family_superset(&decl, &members);
+    }
+}
