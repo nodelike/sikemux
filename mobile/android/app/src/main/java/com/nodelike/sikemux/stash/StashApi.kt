@@ -3,6 +3,9 @@ package com.nodelike.sikemux.stash
 import com.nodelike.sikemux.auth.AccountApi
 import com.nodelike.sikemux.auth.AccountProblem
 import com.nodelike.sikemux.auth.await
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonElement
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
@@ -17,6 +20,7 @@ class StashApi(
     private val api: AccountApi,
     private val apiUrl: String,
     private val http: OkHttpClient,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val token: suspend () -> String?,
 ) : StashServer {
     override suspend fun list(cursor: String?): StashList =
@@ -68,13 +72,16 @@ class StashApi(
                     )
                 }
             }
-        val request =
-            authorized("/v1/stash")
-                .post(file.asRequestBody(mime.toMediaTypeOrNull()))
-                .apply { headers.forEach { (key, value) -> header(key, value) } }
-                .build()
-        val (status, text) = exchange(request) { it.code to it.body?.string().orEmpty() }
-        return AccountApi.readAnswer(status, text, StashItem.serializer())
+        val builder = authorized("/v1/stash")
+        return withContext(ioDispatcher) {
+            val request =
+                builder
+                    .post(file.asRequestBody(mime.toMediaTypeOrNull()))
+                    .apply { headers.forEach { (key, value) -> header(key, value) } }
+                    .build()
+            val (status, text) = exchange(request) { it.code to it.body?.string().orEmpty() }
+            AccountApi.readAnswer(status, text, StashItem.serializer())
+        }
     }
 
     /** Brings a stashed file down into `destination`, unless it is already there. */
@@ -82,18 +89,20 @@ class StashApi(
         id: String,
         destination: File,
     ): File {
-        if (destination.exists()) return destination
+        if (withContext(ioDispatcher) { destination.exists() }) return destination
         val request = authorized("/v1/stash/${encoded(id)}/file").get().build()
-        val status =
-            exchange(request) { response ->
-                if (response.isSuccessful) {
-                    destination.parentFile?.mkdirs()
-                    response.body?.byteStream()?.use { source -> destination.outputStream().use(source::copyTo) }
+        return withContext(ioDispatcher) {
+            val status =
+                exchange(request) { response ->
+                    if (response.isSuccessful) {
+                        destination.parentFile?.mkdirs()
+                        response.body?.byteStream()?.use { source -> destination.outputStream().use(source::copyTo) }
+                    }
+                    response.code
                 }
-                response.code
-            }
-        if (!destination.exists()) throw AccountApi.apiProblem(status, "")
-        return destination
+            if (!destination.exists()) throw AccountApi.apiProblem(status, "")
+            destination
+        }
     }
 
     private suspend fun authorized(path: String): Request.Builder {
@@ -106,7 +115,7 @@ class StashApi(
         read: (okhttp3.Response) -> T,
     ): T =
         try {
-            http.newCall(request).await().use(read)
+            http.await(request, ioDispatcher, read)
         } catch (error: IOException) {
             throw AccountProblem.offline(error)
         }
