@@ -1756,6 +1756,11 @@ async fn sigterm_exits_core_within_bounded_shutdown_budget() {
                 !core.socket.exists(),
                 "socket should be removed on clean SIGTERM exit"
             );
+            assert!(
+                !core.log().contains("panicked at"),
+                "core logged a panic during startup/shutdown:\n{}",
+                core.log()
+            );
             break;
         }
         assert!(
