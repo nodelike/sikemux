@@ -955,11 +955,13 @@ impl Director {
                 }
             }
             "js" => {
-                let script = step.text(0)?.to_owned();
+                let script = step.text(0)?;
                 #[cfg(target_os = "macos")]
                 if let Some(stand_in) = &self.stand_in {
-                    stand_in.run_script(&script);
+                    stand_in.run_script(script);
                 }
+                #[cfg(not(target_os = "macos"))]
+                let _ = script;
                 self.wait(0.1)?;
             }
             "type" => {
