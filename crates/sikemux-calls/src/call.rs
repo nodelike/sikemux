@@ -442,4 +442,7 @@ crate::calls! {
     "voiceDuetStop" VoiceDuetStop (crate::voice::VoiceDuetStopParams) -> sikemux_view::voice::VoiceDuetStopResult;
     "voiceConfigGet" VoiceConfigGet (crate::params::NoParams) -> sikemux_view::voice::VoiceConfigView;
     "voiceConfigSet" VoiceConfigSet (crate::voice::VoiceConfigSetParams) -> sikemux_view::voice::VoiceConfigView;
+    "thoughtDump" ThoughtDump (sikemux_view::intake::ThoughtDumpRequest) -> sikemux_view::intake::ThoughtReceiptView;
+    "thoughtReceiptAction" ThoughtReceiptAction (sikemux_view::intake::ThoughtReceiptActionRequest) -> sikemux_view::intake::ThoughtReceiptView;
+    "thoughtList" ThoughtList (Option<sikemux_view::intake::ThoughtListRequest>) -> sikemux_view::intake::ThoughtListView;
 }

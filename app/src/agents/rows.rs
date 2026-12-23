@@ -695,6 +695,7 @@ mod tests {
             swarm_safety: None,
             shed: None,
             voice_call: None,
+            thoughts_need_you: 0,
         }
     }
 

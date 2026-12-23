@@ -962,11 +962,14 @@ calls! { core, client, method, params;
     "voiceDuetStop" = VoiceDuetStop: Full => super::voice::duet_stop(&core, params)?,
     "voiceConfigGet" = VoiceConfigGet: Watch, any_program => super::voice::config_get(&core),
     "voiceConfigSet" = VoiceConfigSet: Owner => super::voice::config_set(&core, params)?,
-    "thoughtDump" ThoughtDump (sikemux_view::intake::ThoughtDumpRequest) -> sikemux_view::intake::ThoughtReceiptView: Full, counted => {
+    "thoughtDump" = ThoughtDump: Full, counted => {
         super::intake::thought_dump(&core, &client.peer, params).await?
     },
-    "thoughtReceiptAction" ThoughtReceiptAction (sikemux_view::intake::ThoughtReceiptActionRequest) -> sikemux_view::intake::ThoughtReceiptView: Full, counted => {
+    "thoughtReceiptAction" = ThoughtReceiptAction: Full, counted => {
         super::intake::thought_receipt_action(&core, &client.peer, params).await?
+    },
+    "thoughtList" = ThoughtList: Watch, any_program => {
+        super::intake::thought_list(&core, params.unwrap_or_default())
     },
 }
 

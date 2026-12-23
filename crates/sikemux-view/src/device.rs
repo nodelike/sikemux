@@ -43,6 +43,8 @@ pub struct DeviceView {
     pub shed: Option<ShedMeta>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voice_call: Option<crate::voice::VoiceCallSnapshot>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub thoughts_need_you: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
