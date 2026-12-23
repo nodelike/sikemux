@@ -77,3 +77,30 @@ fn a_closed_chat_keeps_only_its_timed_triggers() {
         .collect();
     assert_eq!(left, [4]);
 }
+
+#[test]
+fn trigger_binding_classifies_replicable_vs_host_local_and_preserves_metadata() {
+    let org_hook = trigger(
+        10,
+        json!({ "kind": "webhook", "url": "https://hooks.internal/ops/evt" }),
+        json!({ "hookId": "hook-abc", "workId": 7, "workProject": "/org/ops" }),
+    );
+    assert_eq!(org_hook.binding(), TriggerBinding::OrgHook);
+    assert!(org_hook.is_replicable());
+
+    let poll_source = trigger(
+        11,
+        json!({ "kind": "every", "seconds": 300 }),
+        json!({ "workId": 8, "workProject": "/org/ops" }),
+    );
+    assert_eq!(poll_source.binding(), TriggerBinding::PollSource);
+    assert!(poll_source.is_replicable());
+
+    let paused_local = trigger(
+        12,
+        json!({ "kind": "every", "seconds": 60 }),
+        json!({ "paused": chat() }),
+    );
+    assert_eq!(paused_local.binding(), TriggerBinding::HostLocal);
+    assert!(!paused_local.is_replicable());
+}

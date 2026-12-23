@@ -185,6 +185,14 @@ pub async fn take_up_standing(
     standing_seat: Option<String>,
     before_prompt: impl Fn(&Core, &str) + Send,
 ) -> Result<String, String> {
+    let prompt = match core.boards().working_state.render_prompt_context(
+        &key,
+        work_id,
+        sikemux_process::clock::epoch_ms(),
+    ) {
+        Some(context) => format!("{context}\n\n{prompt}"),
+        None => prompt,
+    };
     let note = format!(
         "Sent by a standing work trigger for work #{work_id} (run {run_id}); not typed by the person now."
     );
@@ -200,6 +208,9 @@ pub async fn take_up_standing(
         {
             if reached != seat {
                 before_prompt(&core, &reached);
+            }
+            if let Some(chat) = core.chats().get(&reached) {
+                chat.mark_persistent();
             }
             let _ = core
                 .boards()
@@ -240,6 +251,9 @@ pub async fn take_up_standing(
     )
     .await?;
     before_prompt(&core, &agent);
+    if let Some(chat) = core.chats().get(&agent) {
+        chat.mark_persistent();
+    }
     let _ = core
         .boards()
         .runs

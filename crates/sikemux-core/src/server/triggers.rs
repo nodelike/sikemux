@@ -23,6 +23,7 @@ use super::Core;
 mod api;
 mod check;
 mod ci;
+pub mod dedupe;
 mod dispatch;
 mod github;
 mod hooks;
@@ -60,9 +61,20 @@ const MAX_AHEAD_SECONDS: u64 = 366 * 24 * 60 * 60;
 /// Repeating triggers missed while offline fire once within this grace window, else skip ahead.
 const LATE_GRACE_MS: u64 = 15 * 60 * 1000;
 const MAX_REQUEST_BYTES: usize = 24 * 1024;
-const SEEN_REQUESTS: usize = 512;
 const MAX_HELD_REQUESTS: usize = 10;
 const WEEKDAYS: [&str; 7] = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
+
+/// How a trigger is bound to external or local event sources during host replication.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum TriggerBinding {
+    /// Org-scoped webhook subscription that follows project lease ownership.
+    OrgHook,
+    /// Scheduled or polling source (mail, CI, rundeck, check, mod watch, cron/interval).
+    PollSource,
+    /// Strictly host-local wait (build line, local lock, or closed local chat) — never replicated.
+    HostLocal,
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -186,13 +198,18 @@ impl Trigger {
         }
     }
 
+    fn binding(&self) -> TriggerBinding {
+        if self.park.is_some() || self.paused.is_some() {
+            TriggerBinding::HostLocal
+        } else if self.hook_id.is_some() || matches!(self.when, TriggerWhen::Webhook { .. }) {
+            TriggerBinding::OrgHook
+        } else {
+            TriggerBinding::PollSource
+        }
+    }
+
     fn is_replicable(&self) -> bool {
-        self.ci.is_none()
-            && self.park.is_none()
-            && self.rundeck.is_none()
-            && self.paused.is_none()
-            && self.hook_id.is_none()
-            && self.mail.is_none()
+        self.binding() != TriggerBinding::HostLocal
     }
 
     fn by_person(&self) -> bool {
@@ -267,18 +284,30 @@ struct ReplicatedTrigger {
     for_board: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     work_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    binding: Option<TriggerBinding>,
     title: String,
     prompt: String,
     when: TriggerWhen,
     next_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    hook_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ci: Option<ci::CiWatch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rundeck: Option<rundeck::RundeckRun>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     check: Option<check::Check>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     watch: Option<on_mod::Watch>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    mail: Option<mail::MailWatch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     stopped: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     set: Option<Learned>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    from_github: bool,
 }
 
 pub(crate) struct Triggers {
@@ -289,7 +318,7 @@ pub(crate) struct Triggers {
     pub(crate) wake: Wake,
     pub(crate) mail_wake: Arc<tokio::sync::Notify>,
     pub(crate) mail_state: mail::MailTriggerStore,
-    seen: Mutex<VecDeque<String>>,
+    dedupe: dedupe::DedupeStore,
     watched: Mutex<HashSet<String>>,
     gathering: Mutex<HashSet<u64>>,
     parked: Mutex<park::ParkIndex>,

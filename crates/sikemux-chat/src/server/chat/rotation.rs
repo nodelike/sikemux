@@ -236,7 +236,7 @@ impl Sessions {
 
     /// Keeps where a capped chat's session stands, when that changed.
     pub fn keep(&self, chat: &Chat) {
-        if !chat.chief() {
+        if !chat.is_persistent() {
             return;
         }
         let mut kept = kept(chat);
@@ -387,9 +387,9 @@ fn may_start_fresh(chat: &Chat) -> bool {
         && chat.feed.running_subagents() == 0
 }
 
-/// Whether rotation may touch the chat at all now: a chief's chat with the switch on.
+/// Whether rotation may touch the chat at all now: a persistent seat with the switch on.
 fn may(core: &Core, chat: &Chat) -> bool {
-    chat.chief() && on(core) && may_start_fresh(chat)
+    chat.is_persistent() && on(core) && may_start_fresh(chat)
 }
 
 /// Whether, at rest after a turn, `session` has grown full and its note should be taken now,
@@ -420,7 +420,7 @@ pub fn due(core: &Core, chat: &Chat, now: &Footing) -> Option<RotationReason> {
     if !may_start_fresh(chat) {
         return None;
     }
-    let rotating = chat.chief() && on(core);
+    let rotating = chat.is_persistent() && on(core);
     let inner = chat.rotation.inner.locked();
     if inner.relocated {
         return Some(RotationReason::Unknown);
@@ -452,7 +452,7 @@ pub fn due(core: &Core, chat: &Chat, now: &Footing) -> Option<RotationReason> {
 /// Whether starting fresh from `brief` costs the new account less than its cold cache reading
 /// the whole history. A rotation the person switched on always goes ahead.
 pub fn pays(core: &Core, chat: &Chat, reason: RotationReason, brief: &RotationBrief) -> bool {
-    if reason != RotationReason::Account || (chat.chief() && on(core)) {
+    if reason != RotationReason::Account || (chat.is_persistent() && on(core)) {
         return true;
     }
     let briefed: u64 = (brief.sections.iter())

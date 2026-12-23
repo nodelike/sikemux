@@ -164,7 +164,7 @@ pub(crate) fn settle(core: &Arc<Core>) {
         unhook(core, trigger);
         show(core, trigger);
     }
-    if super::super::swarm_safety::is_frozen(core) {
+    if super::super::swarm_safety::is_frozen(core) || core.host_mode().is_draining_or_standby() {
         return;
     }
     let Due {
@@ -187,6 +187,38 @@ pub(crate) fn settle(core: &Arc<Core>) {
     }
 }
 
+pub(super) fn project_lease_epoch_for_firing(
+    core: &Core,
+    project_folder: &str,
+    now: u64,
+) -> Option<u64> {
+    if core.host_mode().is_draining_or_standby() {
+        return None;
+    }
+    let identity = core
+        .workspaces()
+        .projects()
+        .into_iter()
+        .find(|project| project.path.as_os_str() == project_folder)
+        .and_then(|project| project.identity);
+    let Some(identity) = identity else {
+        return Some(0);
+    };
+    let host_id = core.remote().core_id().unwrap_or_default();
+    match core
+        .leases()
+        .can_fire_or_unmanaged(&identity, &host_id, now)
+    {
+        Ok(epoch) => Some(epoch),
+        Err(denial) => {
+            eprintln!(
+                "sikemux core: skipped trigger firing for {identity} due to execution lease ({denial:?})"
+            );
+            None
+        }
+    }
+}
+
 pub(super) async fn on_board(
     core: Arc<Core>,
     trigger: &Trigger,
@@ -194,6 +226,9 @@ pub(super) async fn on_board(
     request: Option<&FiredRequest>,
     subject: Option<Subject>,
 ) {
+    if project_lease_epoch_for_firing(&core, project, epoch_ms()).is_none() {
+        return;
+    }
     let details = match request {
         Some(request) if trigger.mail.is_some() => {
             format!("{}\n\n{}", trigger.prompt, request.body)
@@ -259,6 +294,10 @@ pub(super) async fn on_work(
     work_id: u64,
     request: Option<&FiredRequest>,
 ) {
+    let now = epoch_ms();
+    let Some(lease_epoch) = project_lease_epoch_for_firing(&core, project, now) else {
+        return;
+    };
     let target = match super::super::board::standing_trigger_target(&core, project, work_id) {
         Ok(target) => target,
         Err(error) => {
@@ -284,14 +323,14 @@ pub(super) async fn on_work(
         None => trigger.prompt.clone(),
     };
     let has_request = request.is_some();
-    let now = epoch_ms();
-    let run = core.boards().runs.start_run(
+    let run = core.boards().runs.start_run_with_epoch(
         &target.key,
         &target.project,
         work_id,
         Some(trigger.id),
         Some(trigger.title.clone()),
         None,
+        (lease_epoch > 0).then_some(lease_epoch),
         now,
     );
     if let Err(error) = super::super::board::hand_off::take_up_standing(
@@ -601,14 +640,20 @@ pub(crate) fn record(core: &Core, identity: &str) -> Option<Value> {
         .map(|trigger| ReplicatedTrigger {
             for_board: trigger.board.is_some(),
             work_id: trigger.work_id,
+            binding: Some(trigger.binding()),
             title: trigger.title.clone(),
             prompt: trigger.prompt.clone(),
             when: trigger.when.clone(),
             next_at: trigger.next_at,
+            hook_id: trigger.hook_id.clone(),
+            ci: trigger.ci.clone(),
+            rundeck: trigger.rundeck.clone(),
             check: trigger.check.clone(),
             watch: trigger.watch.clone(),
+            mail: trigger.mail.clone(),
             stopped: trigger.stopped,
             set: trigger.set.clone(),
+            from_github: trigger.from_github,
         })
         .collect();
     serde_json::to_value(list).ok()
@@ -682,19 +727,19 @@ pub(crate) fn kept_here(core: &Core, identity: &str, project_folder: &str, chief
                 prompt: item.prompt,
                 when: item.when,
                 next_at,
-                hook_id: None,
+                hook_id: item.hook_id,
                 paused: None,
-                ci: None,
+                ci: item.ci,
                 park: None,
-                rundeck: None,
+                rundeck: item.rundeck,
                 check: item.check,
                 watch: item.watch,
-                mail: None,
+                mail: item.mail,
                 stopped: item.stopped,
                 set: item.set,
                 held: Vec::new(),
                 dropped: 0,
-                from_github: false,
+                from_github: item.from_github,
             });
         }
     });
@@ -732,17 +777,26 @@ pub(crate) fn stood_down(
     if let Some(identity) = identity {
         let list: Vec<ReplicatedTrigger> = removed
             .into_iter()
-            .map(|trigger| ReplicatedTrigger {
-                for_board: trigger.board.is_some(),
-                work_id: trigger.work_id,
-                title: trigger.title,
-                prompt: trigger.prompt,
-                when: trigger.when,
-                next_at: trigger.next_at,
-                check: trigger.check,
-                watch: trigger.watch,
-                stopped: trigger.stopped,
-                set: trigger.set,
+            .map(|trigger| {
+                let binding = Some(trigger.binding());
+                ReplicatedTrigger {
+                    for_board: trigger.board.is_some(),
+                    work_id: trigger.work_id,
+                    binding,
+                    title: trigger.title,
+                    prompt: trigger.prompt,
+                    when: trigger.when,
+                    next_at: trigger.next_at,
+                    hook_id: trigger.hook_id,
+                    ci: trigger.ci,
+                    rundeck: trigger.rundeck,
+                    check: trigger.check,
+                    watch: trigger.watch,
+                    mail: trigger.mail,
+                    stopped: trigger.stopped,
+                    set: trigger.set,
+                    from_github: trigger.from_github,
+                }
             })
             .collect();
         let save = {

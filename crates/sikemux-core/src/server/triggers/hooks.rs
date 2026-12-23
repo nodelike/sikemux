@@ -6,6 +6,7 @@ use sikemux_view::chat::{FiredRequest, RequestHeader, TriggerWhen};
 
 use crate::server::changed::{ChangedCore, What};
 use crate::server::parts::Parts;
+use crate::server::workspace_state::WorkspaceParts;
 
 use super::super::board::goal::learned;
 use super::super::chat::reset::when;
@@ -277,7 +278,7 @@ pub(crate) struct HookDelivery {
 
 /// Deduplicates and dispatches an incoming webhook delivery to its trigger or board.
 pub(crate) fn delivered(core: &Arc<Core>, delivery: HookDelivery) -> Result<(), String> {
-    if !core.triggers().first_time(&delivery.delivery_id) {
+    if core.host_mode().is_draining_or_standby() {
         return Ok(());
     }
     let trigger = core
@@ -295,6 +296,39 @@ pub(crate) fn delivered(core: &Arc<Core>, delivery: HookDelivery) -> Result<(), 
         });
         return Ok(());
     };
+    let project_identity = trigger
+        .project_folder()
+        .and_then(|folder| {
+            core.workspaces()
+                .projects()
+                .into_iter()
+                .find(|project| project.path.as_os_str() == folder)
+                .and_then(|project| project.identity)
+        })
+        .unwrap_or_else(|| {
+            trigger
+                .project_folder()
+                .unwrap_or(trigger.agent_id.as_str())
+                .to_owned()
+        });
+    if let Some(folder) = trigger.project_folder() {
+        if super::dispatch::project_lease_epoch_for_firing(core, folder, epoch_ms()).is_none() {
+            return Ok(());
+        }
+    }
+    let seen_at = if delivery.received_at > 0 {
+        delivery.received_at
+    } else {
+        epoch_ms()
+    };
+    if !core.triggers().first_time(
+        &project_identity,
+        trigger.id,
+        &delivery.delivery_id,
+        seen_at,
+    ) {
+        return Ok(());
+    }
     let from_github =
         (delivery.headers.iter()).any(|(name, _)| name.eq_ignore_ascii_case("x-github-event"));
     if from_github && !trigger.from_github {
