@@ -5564,6 +5564,7 @@ fn quiet_stretch_groups_six_background_wakes_and_absorbs_sikemux_mail() {
     assert_eq!(stretch.ended_at, Some(t5 + 35_000));
     assert_eq!(stretch.took, Some(124_000));
     assert_eq!(stretch.calls, 6);
+    assert_eq!(stretch.messages, 3);
     assert!(stretch.replied);
     assert_eq!(stretch.wakes.len(), 6);
 

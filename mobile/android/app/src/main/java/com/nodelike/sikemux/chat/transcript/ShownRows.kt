@@ -49,7 +49,7 @@ data class RowLook(
     val hidden: Boolean = false,
     val summary: WorkFold? = null,
     val workOpen: Boolean = false,
-    val extraMessages: Int = 0,
+    val stretchRows: List<ChatMessage> = emptyList(),
     val hasResumed: Boolean = false,
     val team: TeamLine? = null,
     val teamId: String? = null,
@@ -88,6 +88,12 @@ object FoldKeys {
     fun thought(id: String): String = "thought/$id"
 
     fun answer(id: String): String = "answer/$id"
+
+    fun wake(id: String): String = "wake/$id"
+
+    fun more(partId: String): String = "more/$partId"
+
+    fun call(toolCallId: String): String = "call/$toolCallId"
 }
 
 object ShownRows {
@@ -137,7 +143,9 @@ object ShownRows {
         run: TeamRowState?,
         detail: ChatDetail = ChatDetail.QUIET,
         liveTuck: Boolean = false,
+        stretchIds: Set<String> = emptySet(),
     ): RowFoldState {
+        if (row.fold != null && row.fold.id in stretchIds) return stretchFold(row, row.fold)
         if (run != null) return RowFoldState(summary = null, hidden = run.hidden, kept = run.shown)
         if (liveTuck) {
             val kept =
@@ -162,6 +170,24 @@ object ShownRows {
         return RowFoldState(summary = summary, hidden = kept.isEmpty(), kept = kept)
     }
 
+    private fun stretchFold(
+        row: ChatMessage,
+        work: WorkFold,
+    ): RowFoldState {
+        val kept = if (row.role == ChatRole.ASSISTANT) work.shown.map { it.toInt() } else emptyList()
+        return RowFoldState(summary = work.takeIf { it.id == row.id }, hidden = kept.isEmpty(), kept = kept)
+    }
+
+    private fun stretchRows(
+        messages: List<ChatMessage>,
+        from: Int,
+        id: String,
+    ): List<ChatMessage> {
+        var end = from + 1
+        while (end < messages.size && messages[end].fold?.id == id) end += 1
+        return messages.subList(from, end)
+    }
+
     fun buildEntries(
         rows: ChatRows,
         isOpen: (String, Boolean) -> Boolean,
@@ -180,32 +206,30 @@ object ShownRows {
                     else -> RunOpen.Closed
                 }
             }
-        val tuckedByWork =
-            ChatDetailFolding.tuckedByFollowingWork(messages, clean) { id -> isOpen(FoldKeys.work(id), false) }
+        val stretchIds = rows.stretchIds
         val liveStart = if (clean == ChatDetail.QUIET && !liveOpen) ChatDetailFolding.liveTurnStart(rows) else null
         val liveId = if (rows.running) messages.lastOrNull()?.id else null
         val out = ArrayList<ShownRowEntry>(messages.size)
         for ((index, message) in messages.withIndex()) {
-            if (index !in tuckedByWork) {
-                val run = runs[message.id]
-                val liveTuck = liveStart != null && index >= liveStart
-                val fold = fold(message, { isOpen(FoldKeys.work(it), false) }, run, clean, liveTuck)
-                if (!fold.hidden || fold.summary != null || run?.head != null) {
-                    val baseLook =
-                        entryLook(
-                            messages,
-                            index,
-                            liveId,
-                            run,
-                            fold,
-                            runs,
-                            isOpen,
-                            clean,
-                            rows.running,
-                            liveStart,
-                        )
-                    out.add(ShownRowEntry(message = message, look = decorate(message, baseLook)))
-                }
+            val run = runs[message.id]
+            val liveTuck = liveStart != null && index >= liveStart
+            val fold = fold(message, { isOpen(FoldKeys.work(it), false) }, run, clean, liveTuck, stretchIds)
+            if (!fold.hidden || fold.summary != null || run?.head != null) {
+                val baseLook =
+                    entryLook(
+                        messages,
+                        index,
+                        liveId,
+                        run,
+                        fold,
+                        runs,
+                        isOpen,
+                        clean,
+                        rows.running,
+                        liveStart,
+                        stretchIds,
+                    )
+                out.add(ShownRowEntry(message = message, look = decorate(message, baseLook)))
             }
         }
         return out
@@ -222,27 +246,28 @@ object ShownRows {
         detail: ChatDetail,
         running: Boolean,
         liveStart: Int?,
+        stretchIds: Set<String>,
     ): RowLook {
         val message = messages[index]
         val prev = messages.getOrNull(index - 1)
         val next = messages.getOrNull(index + 1)
         val teamHead = run?.head
         val teamDefaultOpen = detail == ChatDetail.FULL
-        val extraMessages =
-            if (fold.summary != null) ChatDetailFolding.precedingSystemCount(messages, index, detail) else 0
+        val stretch = fold.summary?.takeIf { it.stretch != null }
         return RowLook(
             live = message.id == liveId,
             kept = fold.kept,
             hidden = fold.hidden,
             summary = fold.summary,
             workOpen = fold.summary?.let { isOpen(FoldKeys.work(it.id), false) } == true,
-            extraMessages = extraMessages,
+            stretchRows = stretch?.let { stretchRows(messages, index, it.id) }.orEmpty(),
             hasResumed = index < messages.lastIndex || running,
             team = teamHead,
             teamId = run?.id,
             teamOpen = teamHead != null && isOpen(FoldKeys.team(run.id), teamDefaultOpen),
             teamAll = teamHead != null && isOpen(FoldKeys.teamAll(run.id), teamDefaultOpen),
-            followsTeamLetter = followsPlainTeamLetter(prev, run, fold, runs, isOpen, detail, liveStart, index),
+            followsTeamLetter =
+                followsPlainTeamLetter(prev, run, fold, runs, isOpen, detail, liveStart, index, stretchIds),
             followsOwn = message.plainlySent && prev?.plainlySent == true,
             followedByOwn = message.plainlySent && next?.plainlySent == true,
         )
@@ -257,11 +282,14 @@ object ShownRows {
         detail: ChatDetail,
         liveStart: Int?,
         index: Int,
+        stretchIds: Set<String>,
     ): Boolean {
         if (prev == null || run == null) return false
         if (run.head != null || fold.hidden || !prev.hasPlainLetter()) return false
         val prevLiveTuck = liveStart != null && (index - 1) >= liveStart
-        return !fold(prev, { id -> isOpen(FoldKeys.work(id), false) }, runs[prev.id], detail, prevLiveTuck).hidden
+        val prevFold =
+            fold(prev, { id -> isOpen(FoldKeys.work(id), false) }, runs[prev.id], detail, prevLiveTuck, stretchIds)
+        return !prevFold.hidden
     }
 }
 

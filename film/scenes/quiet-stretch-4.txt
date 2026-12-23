@@ -1,0 +1,4 @@
+<agent-message from="Sikemux" agent-id="sikemux" cli="sikemux">
+How turns of agents you started ended, sent by Sikemux; agent_read has the rest:
+- @Otter finished its turn
+</agent-message>

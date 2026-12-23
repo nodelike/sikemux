@@ -54,11 +54,24 @@ enum ShownRows {
         var kept: [Int]?
     }
 
+    /// The quiet stretches in these rows, by the row that carries each one's line.
+    static func stretches(_ rows: [ChatMessage]) -> Set<String> {
+        var found = Set<String>()
+        for row in rows {
+            if let fold = row.fold, fold.stretch != nil, row.id == fold.id { found.insert(fold.id) }
+        }
+        return found
+    }
+
     static func fold(
-        _ row: ChatMessage, detail: ChatDetail = .quiet, liveTuck: Bool = false, tuckedByWork: Bool = false,
+        _ row: ChatMessage, detail: ChatDetail = .quiet, liveTuck: Bool = false, stretches: Set<String> = [],
         _ open: (String) -> Bool, _ run: TeamRow?
     ) -> Fold {
-        if tuckedByWork { return Fold(summary: nil, hidden: true, kept: nil) }
+        // A stretch's trace stands in for its rows, so each keeps only what the core says stays, opened or not. The
+        // message that woke the agent keeps nothing: the trace names it.
+        if let fold = row.fold, stretches.contains(fold.id) {
+            return Fold(summary: row.id == fold.id ? fold : nil, hidden: fold.shown.isEmpty, kept: fold.shown)
+        }
         if let run { return Fold(summary: nil, hidden: run.hidden, kept: run.shown) }
         if detail == .quiet, let fold = row.fold {
             let summary = row.id == fold.id ? fold : nil

@@ -14,6 +14,7 @@ import com.nodelike.sikemux.core.MdChange
 import com.nodelike.sikemux.core.PermissionMode
 import com.nodelike.sikemux.core.WireJson
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.Transient
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
@@ -31,6 +32,11 @@ data class ChatRows(
     val olderBefore: Long? = null,
 ) {
     val running: Boolean get() = head.running
+
+    // Found as the rows are built, off the main thread, so no row has to look for its stretch.
+    @Transient
+    val stretchIds: Set<String> =
+        messages.mapNotNullTo(HashSet()) { row -> row.fold?.takeIf { it.stretch != null && it.id == row.id }?.id }
 
     val permissionMode: PermissionMode?
         get() = head.permissionMode.takeIf { it != PermissionMode.UNKNOWN }

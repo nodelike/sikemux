@@ -4167,12 +4167,10 @@
   "{work}: {problem}": "{work}：{problem}",
   "~/.ssh/config did not open: {error}": "~/.ssh/config を開けませんでした：{error}",
   "~{thousands}k tokens": "約 {thousands}k トークン",
-  "· 1 tool call": "· ツール呼び出し 1 件",
   "· @{name} carried on": "· @{name} が再開しました",
   "· new issue by sikemux-bot": "· sikemux-bot による新規 Issue",
   "· new issue by sikemux-bot, reported by @{handle}": "· sikemux-bot による新規 Issue（@{handle} が報告）",
   "· shown {ago}": "· {ago} に表示",
-  "· {calls} tool calls": "· ツール呼び出し {calls} 件",
   "“{text}”": "「{text}」",
   "“{title}” will be removed from disk for good and can no longer be resumed.": "「{title}」はディスクから完全に削除され、再開できなくなります。",
   "… More in the chat": "… 続きはチャットで"

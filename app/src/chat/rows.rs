@@ -36,67 +36,6 @@ pub(super) fn thought_preview(text: &str) -> Option<SharedString> {
     Some(SharedString::from(clipped))
 }
 
-/// Routine Core/team/trigger deliveries (never Answered Asks or webhook event cards) that tuck
-/// behind the following turn's `Worked for Ns` line in `Quiet` mode.
-fn is_tuckable_system_row(row: &ChatRow) -> bool {
-    let message = &row.message;
-    if message
-        .team
-        .as_ref()
-        .is_some_and(|team| team.shown.is_empty())
-    {
-        return true;
-    }
-    !message.letters.is_empty()
-        && message.letters.iter().all(|letter| {
-            letter.kind == LetterKind::Trigger
-                && letter
-                    .trigger
-                    .as_ref()
-                    .is_some_and(|trigger| trigger.request.is_none())
-        })
-}
-
-/// If `rows[ix]` is a routine system/team/trigger row immediately preceding (through any run of
-/// such rows) an assistant turn with a `WorkFold`, returns that fold so `Quiet` mode tucks it
-/// under the same single line.
-fn tucked_by_following_work(rows: &[ChatRow], ix: usize) -> Option<&WorkFold> {
-    if !is_tuckable_system_row(rows.get(ix)?) {
-        return None;
-    }
-    let mut next = ix + 1;
-    while let Some(candidate) = rows.get(next) {
-        if is_tuckable_system_row(candidate) {
-            next += 1;
-            continue;
-        }
-        if candidate.message.role == ChatRole::Assistant && candidate.message.team.is_none() {
-            return candidate.message.fold.as_ref();
-        }
-        return None;
-    }
-    None
-}
-
-/// How many routine system/team/trigger messages sit directly before the `WorkFold` opening at `ix`.
-fn preceding_system_count(rows: &[ChatRow], ix: usize) -> u64 {
-    let mut count = 0u64;
-    let mut prev = ix;
-    while prev > 0 {
-        prev -= 1;
-        let Some(candidate) = rows.get(prev) else {
-            break;
-        };
-        if !is_tuckable_system_row(candidate) {
-            break;
-        }
-        if !candidate.message.letters.is_empty() {
-            count += candidate.message.letters.len() as u64;
-        }
-    }
-    count
-}
-
 /// Where the work of the turn still running starts: the agent's rows at the end of the chat
 /// that no fold has taken yet, back to where the agent began them.
 pub(super) fn live_from(rows: &[ChatRow], running: bool) -> Option<usize> {
@@ -166,14 +105,17 @@ pub(super) fn row(
         return div().into_any_element();
     };
     let detail = super::detail::current(cx);
-    if detail == ChatDetail::Quiet
-        && tucked_by_following_work(rows, ix)
-            .is_some_and(|fold| !looks.reading.opened.contains(&fold.id))
-    {
-        return div().into_any_element();
-    }
+    let quiet = detail == ChatDetail::Quiet;
     let message = &row.message;
     let user = message.role == ChatRole::User;
+    // Only a quiet stretch folds what woke the agent, and its trace says it in the row's place.
+    if user && message.fold.is_some() {
+        return div()
+            .children(earlier_lost(ix, looks, cx))
+            .into_any_element();
+    }
+    let stretch = (message.fold.as_ref())
+        .and_then(|fold| looks.reading.row_index.stretch(rows, fold).map(|_| fold));
     let team = message.team.as_ref();
     let team_default_open = detail == ChatDetail::Full;
     let team_open =
@@ -202,17 +144,16 @@ pub(super) fn row(
             .into_any_element();
     }
     // Only Quiet tucks a turn behind an outer `Worked for Ns` curtain; Compact and Full show each
-    // thinking block and tool run individually at its own fold level.
+    // thinking block and tool run individually at its own fold level. A quiet stretch stays
+    // folded in all three, its work said by its trace.
     let fold = message
         .fold
         .as_ref()
-        .filter(|_| team.is_none() && detail == ChatDetail::Quiet);
-    let folded = fold.is_some_and(|fold| !looks.reading.opened.contains(&fold.id));
-    if user && folded {
-        return div().into_any_element();
-    }
+        .filter(|_| team.is_none() && (quiet || stretch.is_some()));
+    let folded = quiet && fold.is_some_and(|fold| !looks.reading.opened.contains(&fold.id));
     let opens = fold.filter(|fold| {
-        !user
+        quiet
+            && !user
             && (message.id == fold.id
                 || before.is_none_or(|before| {
                     (before.message.fold.as_ref()).is_none_or(|before| before.id != fold.id)
@@ -249,7 +190,7 @@ pub(super) fn row(
             Some(team) => !team.shown.contains(&(index as u64)),
             None => fold.is_some_and(|fold| !fold.shown.contains(&(index as u64))),
         };
-        if tucked && work_shown <= 0. {
+        if tucked && (stretch.is_some() || work_shown <= 0.) {
             continue;
         }
         match segments.last_mut() {
@@ -270,10 +211,12 @@ pub(super) fn row(
             cx,
         )
     };
-    let extra_messages = opens.map_or(0, |_| preceding_system_count(rows, ix));
     let summary = opens
         .filter(|_| summed > 0.)
-        .map(|fold| work(fold, !folded, extra_messages, looks, cx))
+        .map(|fold| {
+            let stretch = looks.reading.row_index.stretch(rows, fold);
+            work(fold, stretch, !folded, looks, cx)
+        })
         .map(|line| {
             let key = format!("work-line-slot:{}", message.id);
             tucked(key, summed, false, vec![line], window, cx)
@@ -344,23 +287,35 @@ pub(super) fn row(
         let key = format!("work-parts:{}:{}", message.id, first.unwrap_or_default());
         parts.push(tucked(key, work_shown, folded, drawn, window, cx));
     }
+    let wake = stretch
+        .filter(|_| work_shown > 0.)
+        .and_then(|fold| Some((fold, looks.reading.row_index.wake(rows, fold, &message.id)?)));
+    let said = !parts.is_empty();
+    // The spine runs unbroken from one wake's row into the next, so a row gives up its own
+    // space above and below where a wake takes its place.
+    let leads = wake.is_some() && summary.is_none();
+    let trails = wake.is_some_and(|(_, (_, _, last))| !last) && !said;
+    let trace_alone = leads && !said;
+    if let Some((fold, found)) = wake {
+        let width =
+            (pen.width()).map(|width| width.min(super::column::rows(cx)) - px(2. * ROW_SIDE));
+        let drawn = stretch::wake(rows, ix, fold, found, width, looks, window, cx);
+        let drawn = match trace_alone {
+            true => drawn,
+            false => {
+                let key = format!("work-trace:{}", message.id);
+                let slot = tucked(key, work_shown, folded, vec![drawn], window, cx);
+                div()
+                    .min_w_0()
+                    .when(summary.is_some(), |slot| slot.mt(px(-11.)))
+                    .child(slot)
+                    .into_any_element()
+            }
+        };
+        parts.insert(0, drawn);
+    }
     let carried = !message.attachments.is_empty() || !message.context.is_empty();
-    let lost = (ix == 0 && looks.reading.earlier_lost).then(|| {
-        div()
-            .w_full()
-            .pt(SPACE_3)
-            .pb(SPACE_2)
-            .flex()
-            .justify_center()
-            .child(
-                ui::text(
-                    t!("Earlier messages are no longer kept."),
-                    TEXT_XS,
-                    FontWeight::NORMAL,
-                )
-                .text_color(Tokens::get(cx).text_tertiary),
-            )
-    });
+    let lost = earlier_lost(ix, looks, cx);
     if parts.is_empty()
         && message.letters.is_empty()
         && summary.is_none()
@@ -467,7 +422,11 @@ pub(super) fn row(
                     .children(parts)
                     .children(left_out(row, looks, cx)),
             )
-            .children(meta::line(rows, ix, &group, looks, cx))
+            .children(
+                (stretch.is_none() || said)
+                    .then(|| meta::line(rows, ix, &group, looks, cx))
+                    .flatten(),
+            )
     };
     let user = user && !lettered;
     let ended = shown::ended_at(
@@ -508,7 +467,9 @@ pub(super) fn row(
                             .flex()
                             .justify_end()
                     } else {
-                        row.py(px(5.))
+                        let given_up = 5. * (1. - work_shown);
+                        row.pt(px(if leads { given_up } else { 5. }))
+                            .pb(px(if trails { given_up } else { 5. }))
                     }
                 })
                 .when(ix == 0 && !looks.reading.earlier_lost, |row| {
@@ -517,7 +478,7 @@ pub(super) fn row(
                 .child(content),
         )
         .children(after);
-    if !whole_row_tucked {
+    if !whole_row_tucked && !trace_alone {
         return drawn.into_any_element();
     }
     let key = SharedString::from(format!("work-row:{}", message.id));
@@ -525,6 +486,26 @@ pub(super) fn row(
         true => motion::folding_away(key, work_shown, drawn, window, cx),
         false => motion::folded(key, work_shown, drawn, window, cx),
     }
+}
+
+/// The line over the first row once the chat no longer keeps what came before it.
+fn earlier_lost(ix: usize, looks: &Drawn, cx: &App) -> Option<Div> {
+    (ix == 0 && looks.reading.earlier_lost).then(|| {
+        div()
+            .w_full()
+            .pt(SPACE_3)
+            .pb(SPACE_2)
+            .flex()
+            .justify_center()
+            .child(
+                ui::text(
+                    t!("Earlier messages are no longer kept."),
+                    TEXT_XS,
+                    FontWeight::NORMAL,
+                )
+                .text_color(Tokens::get(cx).text_tertiary),
+            )
+    })
 }
 
 /// A message the person sent themselves, as opposed to letters or a trigger's prompt.
@@ -660,7 +641,7 @@ fn trigger_letter(
 }
 
 /// What a line the reader opens by `key` holds, while any of it shows.
-fn unfolding(
+pub(super) fn unfolding(
     key: &str,
     open: bool,
     window: &mut Window,
@@ -1375,52 +1356,49 @@ fn goal_marker(notice: &AgentNotice, looks: &Drawn, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
-/// The line a finished turn folds behind: who worked, for how long, with how many tool calls
-/// and any routine system/team messages tucked with it in `Quiet` mode.
+/// The line a finished turn folds behind: the agent's mark, how long it worked and with how
+/// many tool calls, over a hairline. A quiet stretch also says how many times it woke, and how
+/// many of those were messages.
 pub(super) fn work(
     fold: &WorkFold,
+    stretch: Option<&WorkStretch>,
     open: bool,
-    extra_messages: u64,
     looks: &Drawn,
     cx: &App,
 ) -> AnyElement {
-    let thought_only = fold.thought && extra_messages == 0;
-    let worked = match (thought_only, fold.took) {
+    let took = stretch.map_or(fold.took, |stretch| stretch.took);
+    let worked = match (fold.thought && stretch.is_none(), took) {
         (true, None) => t!("Thought").to_owned(),
         (false, None) => t!("Worked").to_owned(),
         (true, Some(took)) => t!("Thought for {time}", time = crate::ui::time::took(took)),
         (false, Some(took)) => t!("Worked for {time}", time = crate::ui::time::took(took)),
     };
-    let calls = (fold.calls > 0).then(|| match fold.calls {
-        1 => t!("· 1 tool call").to_owned(),
-        calls => t!("· {calls} tool calls", calls = calls),
-    });
-    let messages = (extra_messages > 0).then(|| match extra_messages {
-        1 => t!("· 1 message").to_owned(),
-        count => t!("· {count} messages", count = count),
-    });
-    let aria = SharedString::from(
-        calls
-            .clone()
-            .or_else(|| messages.clone())
-            .unwrap_or_else(|| worked.clone()),
-    );
-    let toggle = fold_toggle(
-        &fold.id,
-        open,
-        vec![
-            looks.mark_of(&looks.agent, &looks.provider, 17., cx),
-            worked.into_any_element(),
-        ]
-        .into_iter()
-        .chain(calls.map(IntoElement::into_any_element))
-        .chain(messages.map(IntoElement::into_any_element))
-        .collect(),
-        looks,
-    )
-    .role(gpui::Role::Button)
-    .aria_label(aria)
-    .test_support();
+    let calls = match stretch.map_or(fold.calls, |stretch| stretch.calls) {
+        0 => None,
+        1 => Some(t!("1 tool call").to_owned()),
+        calls => Some(t!("{count} tool calls", count = calls)),
+    };
+    let messages = match stretch.map_or(0, |stretch| stretch.messages) {
+        0 => None,
+        1 => Some(t!("1 message").to_owned()),
+        messages => Some(t!("{messages} messages", messages = messages)),
+    };
+    let counted: Vec<String> = (stretch.map(stretch::wakes_said).into_iter())
+        .chain(calls)
+        .chain(messages)
+        .collect();
+    let aria = SharedString::from(counted.first().unwrap_or(&worked).clone());
+    let says = [
+        looks.mark_of(&looks.agent, &looks.provider, 17., cx),
+        worked.into_any_element(),
+    ]
+    .into_iter()
+    .chain((counted.into_iter()).map(|counted| format!("· {counted}").into_any_element()))
+    .collect();
+    let toggle = fold_toggle(&fold.id, open, says, looks)
+        .role(gpui::Role::Button)
+        .aria_label(aria)
+        .test_support();
     div()
         .mt(px(3.))
         .flex()

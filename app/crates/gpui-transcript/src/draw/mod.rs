@@ -146,6 +146,9 @@ pub type FileIcon = Rc<dyn Fn(&str, FileKind, Pixels, &mut Window, &mut App) -> 
 pub type LinkIcon = Rc<dyn Fn(&str, Pixels, &mut App) -> Option<AnyElement>>;
 /// The tooltip that shows a link's title while the pointer rests on it.
 pub type LinkTitle = Rc<dyn Fn(SharedString, &mut Window, &mut App) -> AnyView>;
+/// The chip a file's name is drawn as in place of its words, by the name as written and the
+/// size of the text around it; none to draw the name as text behind its icon.
+pub type FileChip = Rc<dyn Fn(&str, FileKind, Pixels, &mut App) -> Option<Chip>>;
 /// Draws a chip in place of the words it stands for.
 pub type DrawChip = Rc<dyn Fn(&mut Window, &mut App) -> AnyElement>;
 /// The chip a link is drawn as instead of its words, by where it leads; none to draw the link.
@@ -245,6 +248,8 @@ pub struct Style {
     pub on_file: Option<OnFile>,
     /// Draws each file's icon inside the text, just before its name.
     pub file_icon: Option<FileIcon>,
+    /// Draws a name the text wrote bare as one chip, so it wraps whole.
+    pub file_chip: Option<FileChip>,
     /// Draws an icon before the words of each link it knows, such as a service's mark.
     pub link_icon: Option<LinkIcon>,
     pub link_title: Option<LinkTitle>,
@@ -317,6 +322,7 @@ impl Default for Style {
             file_of: None,
             on_file: None,
             file_icon: None,
+            file_chip: None,
             link_icon: None,
             link_title: None,
             fences: None,

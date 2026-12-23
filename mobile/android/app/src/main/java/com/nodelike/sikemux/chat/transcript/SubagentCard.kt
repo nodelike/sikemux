@@ -49,7 +49,7 @@ fun SubagentCard.costLabel(): String? {
     return if (pieces.isEmpty()) null else pieces.joinToString(" · ")
 }
 
-private fun subagentStatusWord(state: SubagentState): String =
+internal fun subagentStatusWord(state: SubagentState): String =
     when (state) {
         SubagentState.RUNNING -> "working"
         SubagentState.COMPLETED -> "done"

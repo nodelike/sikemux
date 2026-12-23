@@ -6,7 +6,7 @@ use gpui_kit::{
     div, px, AnyView, Context, Entity, IntoElement, ParentElement, Render, SharedString, Styled,
     Subscription, WeakEntity, Window,
 };
-use sikemux_view::chat::ChatPart;
+use sikemux_view::chat::{ChatPart, WorkFold, WorkStretch, WorkWake};
 
 use super::{bug_cards, edit, status, tools, vault_cards, ChatRow};
 use crate::workbench::Workbench;
@@ -15,6 +15,9 @@ use crate::workbench::Workbench;
 pub(super) struct RowIndex {
     subagent_cards: HashMap<String, (usize, usize)>,
     prev_ended_at: Vec<u64>,
+    /// Each wake of a quiet stretch by the row it is drawn on: the row holding the stretch, and
+    /// which of its wakes.
+    wakes: HashMap<String, (usize, usize)>,
     pub(super) dirty: bool,
 }
 
@@ -25,6 +28,7 @@ impl RowIndex {
         }
         self.dirty = false;
         self.subagent_cards.clear();
+        self.wakes.clear();
         self.prev_ended_at.clear();
         self.prev_ended_at.reserve(rows.len());
         let mut prev_ended = 0u64;
@@ -32,6 +36,13 @@ impl RowIndex {
             self.prev_ended_at.push(prev_ended);
             if let Some(end) = row.message.ended_at {
                 prev_ended = end;
+            }
+            let stretch = (row.message.fold.as_ref()).and_then(|fold| fold.stretch.as_ref());
+            for (wake_ix, wake) in stretch
+                .iter()
+                .flat_map(|stretch| stretch.wakes.iter().enumerate())
+            {
+                self.wakes.insert(wake.id.clone(), (row_ix, wake_ix));
             }
             for (part_ix, part) in row.message.parts.iter().enumerate() {
                 if let ChatPart::Subagent { subagent, .. } = part {
@@ -54,6 +65,30 @@ impl RowIndex {
 
     pub(super) fn prev_ended_at(&self) -> &[u64] {
         &self.prev_ended_at
+    }
+
+    /// The quiet stretch `fold` is part of, read off the row that holds it.
+    pub(super) fn stretch<'a>(
+        &self,
+        rows: &'a [ChatRow],
+        fold: &WorkFold,
+    ) -> Option<&'a WorkStretch> {
+        let &(row, _) = self.wakes.get(&fold.id)?;
+        let held = rows.get(row)?.message.fold.as_ref()?;
+        held.stretch.as_ref().filter(|_| held.id == fold.id)
+    }
+
+    /// The wake drawn on the row `id`, and whether it is its stretch's first and its last.
+    pub(super) fn wake<'a>(
+        &self,
+        rows: &'a [ChatRow],
+        fold: &WorkFold,
+        id: &str,
+    ) -> Option<(&'a WorkWake, bool, bool)> {
+        let &(_, at) = self.wakes.get(id)?;
+        let stretch = self.stretch(rows, fold)?;
+        let wake = stretch.wakes.get(at).filter(|wake| wake.id == id)?;
+        Some((wake, at == 0, at + 1 == stretch.wakes.len()))
     }
 }
 

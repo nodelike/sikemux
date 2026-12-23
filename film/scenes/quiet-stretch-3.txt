@@ -1,0 +1,9 @@
+<agent-message from="@Otter" agent-id="agent-otter" cli="claude">
+3 failed runs since 21:00
+</agent-message>
+
+<agent-message from="Trigger" agent-id="trigger">
+Check on @Otter
+
+Ask @Otter where it stands.
+</agent-message>

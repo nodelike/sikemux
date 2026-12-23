@@ -43,19 +43,7 @@ fun MessageRow(
                 detail = ctx.detail,
             )
         }
-        if (look.summary != null) {
-            WorkSummaryRow(
-                tookMs = look.summary.took,
-                calls = look.summary.calls,
-                thought = look.summary.thought,
-                open = look.workOpen,
-                provider = ctx.provider,
-                chief = ctx.chief,
-                onToggle = { callbacks.onToggleWork(look.summary.id) },
-                face = ctx.face,
-                extraMessages = look.extraMessages,
-            )
-        }
+        WorkFoldBlock(look = look, ctx = ctx, callbacks = callbacks)
         if (!look.hidden) {
             val message = entry.message
             when {

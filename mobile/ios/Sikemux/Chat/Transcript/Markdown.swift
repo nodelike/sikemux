@@ -19,36 +19,6 @@ struct ProseStyle: Equatable {
     }
 }
 
-/// Links the transcript opens itself rather than handing to the system: files on the host.
-enum TranscriptLink {
-    static let fileScheme = "sikemux-file"
-
-    /// A link to the host's file `raw`, only for a picture, the one kind of file the phone opens.
-    static func file(_ raw: String) -> URL? {
-        guard HostFiles.imagePath(raw) != nil else { return nil }
-        var parts = URLComponents()
-        parts.scheme = fileScheme
-        parts.host = "open"
-        parts.queryItems = [URLQueryItem(name: "path", value: raw)]
-        return parts.url
-    }
-
-    static func filePath(_ url: URL) -> String? {
-        guard url.scheme == fileScheme else { return nil }
-        return URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "path" }?.value
-    }
-
-    /// A link the phone opens: the web links the Mac would open, and mail.
-    static func openable(_ raw: String) -> URL? {
-        guard let url = URL(string: raw), let scheme = url.scheme?.lowercased() else { return nil }
-        if scheme == "mailto" { return url }
-        guard scheme == "http" || scheme == "https", url.user == nil, url.password == nil, url.host != nil else {
-            return nil
-        }
-        return url
-    }
-}
-
 /// Text from a host that sends no tree, as the paragraphs its blank lines make.
 func plainBlocks(_ text: String) -> [MdElement] {
     text.replacingOccurrences(of: "\r\n", with: "\n")
@@ -149,12 +119,19 @@ struct Inline {
             run.foregroundColor = palette.accent
             return run
         case .path(let path):
+            let start = cursor?.at
             let label = path.code == true ? chip(visibleText(path.c)) : inner(false).string(path.c)
             guard paths, HostFiles.namesFile(path.href) else { return label }
-            var run = FileGlyph.mark(size: 12) + AttributedString(" ") + label
-            run.link = TranscriptLink.file(path.href)
-            if path.code != true { run.foregroundColor = palette.accent }
-            return run
+            // A place the find bar found keeps the path as written, so its mark stands on the words it found.
+            if let marks, let start, let end = cursor?.at,
+                marks.ranges.contains(where: { $0.lowerBound < end && $0.upperBound > start })
+            {
+                var run = FileGlyph.mark(size: 12) + AttributedString(" ") + label
+                run.link = TranscriptLink.file(path.href, shown: true)
+                if path.code != true { run.foregroundColor = palette.accent }
+                return run
+            }
+            return PathChip.run(visibleText(path.c), href: path.href, palette: palette)
         case .img(let image):
             if let url = TranscriptLink.openable(image.src) {
                 return linked(plain(image.alt.isEmpty ? image.src : image.alt, counts: false), url)
@@ -1025,6 +1002,9 @@ enum FileGlyph: AttributedStringKey {
         var agent: Crew.Named?
         /// Cache key for a rounded image thumbnail drawn in place of the icon.
         var thumbKey: String?
+        /// Clear room before and after the icon, which a chip's box draws behind.
+        var lead: CGFloat = 0
+        var trail: CGFloat = 0
     }
 
     typealias Value = Glyph
@@ -1036,9 +1016,18 @@ enum FileGlyph: AttributedStringKey {
     }
 
     /// A place for the icon `icon` inside a run of words, drawn in its own colours with `tint` for the rest.
-    static func mark(icon: String, size: CGFloat, tint: Color?) -> AttributedString {
+    static func mark(
+        icon: String, size: CGFloat, tint: Color?, lead: CGFloat = 0, trail: CGFloat = 0
+    ) -> AttributedString {
         var mark = AttributedString("\u{FFFC}")
-        mark[FileGlyph.self] = Glyph(icon: icon, size: size, tint: tint)
+        mark[FileGlyph.self] = Glyph(icon: icon, size: size, tint: tint, lead: lead, trail: trail)
+        return mark
+    }
+
+    /// A place for `width` of clear room inside a run of words, as a chip's box keeps after its name.
+    static func space(_ width: CGFloat) -> AttributedString {
+        var mark = AttributedString("\u{FFFC}")
+        mark[FileGlyph.self] = Glyph(icon: "", size: 1, tint: .clear, lead: width)
         return mark
     }
 
@@ -1064,23 +1053,23 @@ enum FileGlyph: AttributedStringKey {
         guard hasSpecial else { return Text(words) }
         var out = Text("")
         for run in words.runs {
-            let pillId = run[PillSpan.self]
+            let pill = run[PillSpan.self]
             if let glyph = run[FileGlyph.self], let image = image(glyph, scale: scale) {
                 let drawn =
                     glyph.tint == nil
                     ? Text(Image(uiImage: image).renderingMode(.template)).foregroundStyle(ink)
                     : Text(Image(uiImage: image).renderingMode(.original))
                 let shifted = drawn.baselineOffset(glyph.thumbKey != nil || glyph.agent != nil ? -2.5 : -1.5)
-                if #available(iOS 18.0, *), let pillId {
-                    out = Text("\(out)\(shifted.customAttribute(PillAttribute(id: pillId)))")
+                if #available(iOS 18.0, *), let pill {
+                    out = Text("\(out)\(shifted.customAttribute(PillAttribute(pill: pill)))")
                 } else {
                     out = Text("\(out)\(shifted)")
                 }
             } else {
                 var segment = AttributedString(words[run.range])
-                if #available(iOS 18.0, *), let pillId {
+                if #available(iOS 18.0, *), let pill {
                     segment.backgroundColor = nil
-                    out = Text("\(out)\(Text(segment).customAttribute(PillAttribute(id: pillId)))")
+                    out = Text("\(out)\(Text(segment).customAttribute(PillAttribute(pill: pill)))")
                 } else {
                     out = Text("\(out)\(Text(segment))")
                 }
@@ -1114,10 +1103,15 @@ enum FileGlyph: AttributedStringKey {
         } else if let agent = glyph.agent {
             renderer = ImageRenderer(
                 content: AnyView(NamedMark(agent: agent, accent: glyph.tint ?? .black, size: glyph.size)))
-        } else {
-            guard let icon = Icons.named(glyph.icon) else { return nil }
+        } else if let icon = Icons.named(glyph.icon) {
             renderer = ImageRenderer(
-                content: AnyView(IconView(icon: icon, size: glyph.size).foregroundStyle(glyph.tint ?? .black)))
+                content: AnyView(
+                    IconView(icon: icon, size: glyph.size).foregroundStyle(glyph.tint ?? .black)
+                        .padding(.leading, glyph.lead).padding(.trailing, glyph.trail)))
+        } else {
+            guard glyph.lead + glyph.trail > 0 else { return nil }
+            renderer = ImageRenderer(
+                content: AnyView(Color.clear.frame(width: glyph.lead + glyph.trail, height: 1)))
         }
         renderer.scale = scale
         guard let image = renderer.uiImage else { return nil }

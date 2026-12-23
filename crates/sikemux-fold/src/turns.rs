@@ -704,11 +704,15 @@ fn flush_stretch(
             entries: wake.entries.clone(),
         })
         .collect();
+    let messages = (wakes.iter().flat_map(|wake| &wake.causes))
+        .filter(|cause| matches!(cause.kind, WakeCauseKind::Mail | WakeCauseKind::Sikemux))
+        .count() as u64;
     let stretch = WorkStretch {
         at,
         ended_at,
         took,
         calls,
+        messages,
         replied,
         wakes: work_wakes,
     };

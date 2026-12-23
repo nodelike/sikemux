@@ -718,6 +718,9 @@ pub struct WorkStretch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub took: Option<u64>,
     pub calls: u64,
+    /// How many of the wakes' causes were written by an agent or by Sikemux, not set off by a timer.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub messages: u64,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub replied: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

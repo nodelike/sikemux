@@ -26,7 +26,6 @@ struct RowLook: Equatable {
     var followedByOwn = false
     var followsTeamLetter = false
     var detail: ChatDetail = .quiet
-    var extraMessages = 0
     var hasResumed = false
     var liveTucked = false
 }

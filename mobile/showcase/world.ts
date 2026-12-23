@@ -23,6 +23,7 @@ import type {
 import ADAPTER_HUNT from './recorded/adapter-hunt.json' with { type: 'json' };
 import LOGIN_FIX from './recorded/login-fix.json' with { type: 'json' };
 import PAGE_SHOWN from './recorded/page-shown.json' with { type: 'json' };
+import QUIET_STRETCH from './recorded/quiet-stretch.json' with { type: 'json' };
 import SIGNUP_CHECK from './recorded/signup-check.json' with { type: 'json' };
 
 export const CORE = 'showcase0000000000000000000000000000000000000000000000000000core';
@@ -178,6 +179,7 @@ export const RECORDED: DemoChat[] = [
   recorded('chat-signup-check', 'Kuro', 'p-shop', SIGNUP_CHECK),
   recorded('chat-adapter-hunt', 'Ivy', 'p-shop', ADAPTER_HUNT),
   recorded('chat-page-shown', 'Mira', 'p-shop', PAGE_SHOWN),
+  recorded('chat-quiet-stretch', 'Nami', 'p-shop', QUIET_STRETCH),
 ];
 
 export const CHATS: DemoChat[] = [

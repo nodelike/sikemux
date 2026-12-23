@@ -31,6 +31,28 @@ enum ChatWords {
         return thought ? String(localized: "Thought for \(spent)") : String(localized: "Worked for \(spent)")
     }
 
+    /// How many times a quiet stretch woke; `short` is for a line with no room to say they were in the background.
+    static func wakes(_ count: Int, short: Bool = false) -> String {
+        if short { return count == 1 ? String(localized: "1 wake") : String(localized: "\(count) wakes") }
+        return count == 1 ? String(localized: "1 background wake") : String(localized: "\(count) background wakes")
+    }
+
+    static func messages(_ count: Int) -> String {
+        count == 1 ? String(localized: "1 message") : String(localized: "\(count) messages")
+    }
+
+    /// How a subagent stands, in a word.
+    static func subagent(_ state: SubagentState) -> String {
+        switch state {
+        case .running: String(localized: "working")
+        case .completed: String(localized: "done")
+        case .failed: String(localized: "failed")
+        case .cancelled: String(localized: "stopped")
+        case .disconnected: String(localized: "lost")
+        default: ""
+        }
+    }
+
     static func rate(_ rate: Double) -> String {
         rate < 10 ? "~\(String(format: "%.1f", rate)) tok/s" : "~\(Int(rate.rounded())) tok/s"
     }
@@ -63,6 +85,9 @@ enum ChatWords {
     static func clock(_ at: Int, now: Date = Date()) -> String {
         sent(at, now: now, today: { $0 })
     }
+
+    /// The time of day alone, as a wake's line says when it began.
+    static func timeOfDay(_ at: Int) -> String { time.string(from: Format.date(millis: at)) }
 
     private static func sent(_ at: Int, now: Date, today: (String) -> String) -> String {
         let date = Format.date(millis: at)

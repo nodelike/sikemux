@@ -4167,12 +4167,10 @@
   "{work}: {problem}": "{work}：{problem}",
   "~/.ssh/config did not open: {error}": "~/.ssh/config 未能打开：{error}",
   "~{thousands}k tokens": "约 {thousands}k token",
-  "· 1 tool call": "· 1 次工具调用",
   "· @{name} carried on": "· @{name} 已继续",
   "· new issue by sikemux-bot": "· 由 sikemux-bot 创建的新议题",
   "· new issue by sikemux-bot, reported by @{handle}": "· 由 sikemux-bot 创建的新议题，由 @{handle} 报告",
   "· shown {ago}": "· 显示于 {ago}",
-  "· {calls} tool calls": "· {calls} 次工具调用",
   "“{text}”": "“{text}”",
   "“{title}” will be removed from disk for good and can no longer be resumed.": "“{title}”将从磁盘上永久移除，且无法再恢复。",
   "… More in the chat": "… 聊天中查看更多"

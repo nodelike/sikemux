@@ -133,6 +133,13 @@ object ChatWords {
         nowMs: Long = System.currentTimeMillis(),
     ): String = formatRelativeDate(atMs, nowMs) { clock -> clock }
 
+    fun timeOfDay(atMs: Long): String = Instant.ofEpochMilli(atMs).atZone(ZoneId.systemDefault()).format(clockFmt)
+
+    fun counted(
+        count: Int,
+        one: String,
+    ): String = if (count == 1) "1 $one" else "$count ${one}s"
+
     private val clockFmt = DateTimeFormatter.ofPattern("HH:mm", Locale.US)
     private val sameYearFmt = DateTimeFormatter.ofPattern("d MMM")
     private val otherYearFmt = DateTimeFormatter.ofPattern("d MMM yyyy")

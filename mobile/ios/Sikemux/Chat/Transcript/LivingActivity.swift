@@ -116,21 +116,18 @@ struct LivingActivityLine: View {
     }
 }
 
-/// A finished answer's work, folded above the reply it closed with in `Quiet` mode, as on the Mac.
+/// A finished answer's work, folded to one line above what it left in view in `Quiet` mode, as on the Mac: the agent's
+/// mark, how long it worked and with how many tool calls, over a hairline. A quiet stretch also counts its background
+/// wakes and the messages among them. A tap opens it where it is.
 struct WorkSummary: View {
     @Environment(\.palette) private var palette
     @Environment(TranscriptContext.self) private var context
-    let took: Int?
-    let calls: Int
-    let thought: Bool
-    var extraMessages = 0
+    let fold: WorkFold
     let open: Bool
     let onToggle: () -> Void
 
     var body: some View {
-        let ink = palette.ink.mixed(with: palette.inkDim, 0.6)
-        let worked = ChatWords.worked(took, thought: thought && extraMessages == 0)
-        let extras = extraMessages > 0 ? ChatDetailFolding.extraMessagesLabel(extraMessages) : nil
+        let said = said(tight: 0)
         VStack(alignment: .leading, spacing: 0) {
             Button {
                 Haptics.select()
@@ -138,32 +135,58 @@ struct WorkSummary: View {
             } label: {
                 HStack(spacing: 8) {
                     OwnMark(agentId: context.agentId, provider: context.provider, chief: context.chief, size: 17)
-                    Text(worked)
-                    if calls > 0 {
-                        Text("·").padding(.horizontal, -2)
-                        Text(ChatWords.calls(calls))
-                    }
-                    if let extras {
-                        Text("·").padding(.horizontal, -2)
-                        Text(extras)
+                    // A phone too narrow for the whole line says less of it, a step at a time.
+                    ViewThatFits(in: .horizontal) {
+                        line(said)
+                        line(self.said(tight: 1))
+                        line(self.said(tight: 2))
+                        line(self.said(tight: 3))
                     }
                     IconView(icon: Icons.chevron, size: 10).opacity(0.7).rotationEffect(.degrees(open ? 90 : 0))
                 }
                 .font(Theme.ui(12.5))
-                .foregroundStyle(ink)
+                .foregroundStyle(palette.ink.mixed(with: palette.inkDim, 0.6))
                 .frame(height: 24)
                 .padding(.horizontal, 6)
                 .contentShape(Rectangle())
             }
             .buttonStyle(ActiveFill(radius: 6))
             .padding(.leading, -6)
-            .accessibilityLabel(
-                [worked, calls > 0 ? ChatWords.calls(calls) : nil, extras].compactMap { $0 }.joined(separator: ", ")
-            )
+            .accessibilityLabel(said.joined(separator: ", "))
             .accessibilityValue(open ? "expanded" : "collapsed")
             Rectangle().fill(palette.ink.opacity(0.14)).frame(height: 1).padding(.top, 4)
         }
         .padding(.top, 8)
         .padding(.bottom, 4)
+    }
+
+    private func line(_ said: [String]) -> some View {
+        HStack(spacing: 8) {
+            ForEach(Array(said.enumerated()), id: \.offset) { at, word in
+                if at > 0 { Text(verbatim: "·").padding(.horizontal, -2) }
+                // Where nothing fits, the last words give way first.
+                Text(word).layoutPriority(Double(said.count - at))
+            }
+        }
+        .lineLimit(1)
+    }
+
+    /// What the line says. A stretch counts its wakes, its tool calls and the messages among what woke it; each
+    /// step of `tight` says less: `wakes` alone, then `calls` alone, then no messages.
+    private func said(tight: Int) -> [String] {
+        guard let stretch = fold.stretch else {
+            let worked = ChatWords.worked(fold.took, thought: fold.thought)
+            return fold.calls > 0 ? [worked, ChatWords.calls(fold.calls)] : [worked]
+        }
+        let wakes = stretch.wakes?.count ?? 0
+        let messages = stretch.messages ?? 0
+        let calls = tight > 1 ? ChatWords.callCount(stretch.calls) : ChatWords.calls(stretch.calls)
+        return [
+            ChatWords.worked(stretch.took, thought: false),
+            wakes > 0 ? ChatWords.wakes(wakes, short: tight > 0) : nil,
+            stretch.calls > 0 ? calls : nil,
+            messages > 0 && tight < 3 ? ChatWords.messages(messages) : nil,
+        ]
+        .compactMap { $0 }
     }
 }

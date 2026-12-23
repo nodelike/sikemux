@@ -70,11 +70,11 @@ struct TranscriptRow: View {
                     onAll: { context.actions.showRunEarlier(id) })
             }
             if let fold = look.summary {
-                WorkSummary(
-                    took: fold.took, calls: fold.calls, thought: fold.thought, extraMessages: look.extraMessages,
-                    open: look.workOpen
-                ) {
-                    context.actions.toggleWork(fold.id)
+                if look.detail == .quiet {
+                    WorkSummary(fold: fold, open: look.workOpen) { context.actions.toggleWork(fold.id) }
+                }
+                if let stretch = fold.stretch, look.detail != .quiet || look.workOpen {
+                    StretchTrace(stretch: stretch, detail: look.detail)
                 }
             }
             if !look.hidden { TranscriptMessage(message: entry.message, look: look) }

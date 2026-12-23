@@ -1,0 +1,5 @@
+<agent-message from="Trigger" agent-id="trigger">
+Recheck the sync
+
+Read the last three runs.
+</agent-message>

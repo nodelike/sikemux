@@ -47,6 +47,16 @@ import com.nodelike.sikemux.design.mixedWith
 import com.nodelike.sikemux.haptics.Haptics
 import kotlinx.coroutines.delay
 
+internal val ChatPart.Tool.shellCommand: String?
+    get() = if (tool.kind == "execute") tool.title.trim() else null
+
+internal val ChatPart.Tool.hasDetail: Boolean
+    get() {
+        val command = shellCommand
+        return diff != null || output != null || failure != null ||
+            (command != null && (tool.isRunning || command != tool.row.target))
+    }
+
 @Composable
 internal fun ToolDetailSection(
     part: ChatPart.Tool,

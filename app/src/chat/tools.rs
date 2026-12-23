@@ -577,6 +577,45 @@ fn opened_detail(
     })
 }
 
+/// What a click on a call's line does.
+pub(super) type Press = Box<dyn Fn(&gpui_kit::ClickEvent, &mut Window, &mut App)>;
+
+/// A call drawn as one flat line by someone else, as a quiet stretch's trace draws it: its icon
+/// and what it was about as its own row draws them, the colour of what it did, the click that
+/// opens it when it has more to show, and its detail while the reader has it open.
+pub(super) struct Flat {
+    pub(super) icon: AnyElement,
+    pub(super) tint: Hsla,
+    pub(super) target: Option<Div>,
+    pub(super) toggle: Option<Press>,
+    pub(super) detail: Option<AnyElement>,
+}
+
+pub(super) fn flat(
+    message: &str,
+    part: &ChatPart,
+    named: &[NamedAgent],
+    looks: &Drawn,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<Flat> {
+    let call = Call::of(part)?;
+    let id = &call.tool.tool_call_id;
+    let row = &call.tool.row;
+    let tint = tint(&call, looks);
+    let opens = call.opens();
+    let open = opens && looks.reading.tools.calls.contains(id);
+    Some(Flat {
+        icon: ui::picture(icon(&call), 11., tint),
+        tint,
+        target: (!row.target.is_empty()).then(|| target(row, named, call.running(), id, looks, cx)),
+        toggle: opens.then(|| Box::new(toggle_detail(&call, looks)) as Press),
+        detail: opens
+            .then(|| opened_detail(message, &call, open, looks, window, cx))
+            .flatten(),
+    })
+}
+
 /// One call: a tick off the run's spine, its icon and word in the colour of what
 /// it did, what it was about, and how long it took, opening onto its detail.
 #[allow(clippy::too_many_arguments)]
