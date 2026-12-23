@@ -14,6 +14,7 @@ The root `AGENTS.md` applies here too.
   - `brand/linux/`: the icon the Linux packages install, at 32 to 512.
   - `brand/windows/`: `sikemux.ico` (16, 24, 32, 48, 64, 128, 256) plus the Inno Setup wizard BMPs (`wizard-banner.bmp`, `wizard-small.bmp`).
   - `brand/social/avatar-400.png`: profile picture.
-- The source is `packaging/icons/sikemux.icon`. After changing it, run `pnpm brand` to
+- The source is `packaging/icons/sikemux.icon`. After changing it, run `./scripts/icons.sh --update`
+  (on macOS 26+ with Xcode 26+) to refresh `packaging/icons/compiled/`, and `pnpm brand` to
   redraw everything; the Dock icon is taken from the installed `/Applications/Sikemux.app`
   (or `SIKEMUX_APP`), so install the new build first.

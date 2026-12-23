@@ -607,17 +607,6 @@ jobs:
           name: helpers
           path: ${{ runner.temp }}/helpers
 
-      # packaging/icons/sikemux.icon needs Xcode 26's actool; macos-15 carries Xcode 26 beside
-      # its default Xcode 16.4, which keeps GPUI's bundled Metal compiler intact.
-      - name: Compile the app icon with Xcode 26
-        run: |
-          default_xcode="$(xcode-select -p)"
-          xcode="$(printf '%s\n' /Applications/Xcode_26*.app | grep -vi beta | sort -V | tail -n 1)"
-          [[ -d "$xcode" ]] || { echo "::error::The runner has no Xcode 26 for actool"; exit 1; }
-          trap 'sudo xcode-select -s "$default_xcode"' EXIT
-          sudo xcode-select -s "$xcode"
-          ./scripts/icons.sh
-
       - name: Compile the app around the signed helpers
         env:
           VERSION: ${{ needs.plan.outputs.version }}
