@@ -391,35 +391,8 @@ fn serves_its_folder(folder: &Path) -> bool {
 /// Whether `folder` gathers files from anywhere: home or above it, a folder such as Downloads,
 /// or a temporary folder's root.
 fn is_broad(folder: &Path) -> bool {
-    let Some(home) = std::env::var("HOME")
-        .ok()
-        .and_then(|home| sikemux_process::files::real_path(&home).ok())
-    else {
-        return true;
-    };
-    let temporary = sikemux_process::files::temp_roots_for(None);
-    folder.parent().is_none()
-        || home.starts_with(folder)
-        || CATCH_ALL_FOLDERS
-            .iter()
-            .any(|name| home.join(name) == folder)
-        || TEMPORARY_FOLDERS
-            .iter()
-            .any(|path| Path::new(path) == folder)
-        || temporary.iter().any(|temp| temp == folder)
+    sikemux_pages::is_broad_folder(folder)
 }
-
-const CATCH_ALL_FOLDERS: &[&str] = &[
-    "Desktop",
-    "Documents",
-    "Downloads",
-    "Library",
-    "Movies",
-    "Music",
-    "Pictures",
-    "Public",
-];
-const TEMPORARY_FOLDERS: &[&str] = &["/tmp", "/private/tmp", "/private/var/folders"];
 
 #[derive(Clone)]
 struct Folder {

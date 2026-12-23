@@ -304,7 +304,7 @@ async fn dispatch(
         Agent::METHOD => return peers::here(core, read::<Agent>(params)?),
         BrowserCall::METHOD => {
             let params = read::<BrowserCall>(params)?;
-            Box::pin(browser_mesh::call_here(core, host, params))
+            Box::pin(browser_mesh::call_here(core, host, params, body))
         }
         BrowserTunnel::METHOD => {
             let params = read::<BrowserTunnel>(params)?;

@@ -7,10 +7,13 @@
 //! reverse loopback listener on the Browser Home that tunnels TCP back over the same link.
 
 use std::collections::HashMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sikemux_process::clock::epoch_ms;
@@ -23,11 +26,12 @@ use crate::cli::protocol::HarnessRequest;
 use crate::server::parts::Parts;
 use crate::server::remote_state::RemoteParts;
 use crate::server::serving::ServeParts;
+use crate::server::workspace_state::WorkspaceParts;
 use crate::server::Core;
 use sikemux_wire::protocol::WindowCall;
 
 use super::calls::{self as asks, params_of, HostAsk};
-use super::link::{self, Answer, Incoming, Refusal};
+use super::link::{self, Answer, Incoming, Received, Refusal};
 use super::{ask, name_of, ASK_WAIT};
 
 const BROWSER_CALL_WAIT: Duration = Duration::from_secs(75);
@@ -173,7 +177,8 @@ pub(crate) fn remote_home(core: &Core) -> Option<(String, String, String)> {
 }
 
 /// Forwards a `browser.*` tool request from this headless host to the active remote Browser Home,
-/// tunneling any loopback dev-server ports automatically.
+/// tunneling any loopback dev-server ports automatically and transferring local `browser.page`
+/// previews as self-contained HTML over the link body channel.
 pub(crate) async fn forward_browser(
     core: &Arc<Core>,
     mut request: HarnessRequest,
@@ -185,6 +190,13 @@ pub(crate) async fn forward_browser(
         );
     };
 
+    let is_page_preview = request.method == "browser.page";
+    let staged_preview = if is_page_preview {
+        Some(prepare_remote_page_preview(core, &request).await?)
+    } else {
+        None
+    };
+
     rewrite_request_loopback(core, &home_id, &mut request).await?;
 
     let params = params_of::<asks::BrowserCall>(&BrowserCallParams {
@@ -193,16 +205,109 @@ pub(crate) async fn forward_browser(
         agent_id: request.agent_id,
         project: request.project,
     });
-    ask(
+    let mut answer = ask(
         core,
         &home_id,
         asks::BrowserCall::METHOD,
         params,
-        None,
+        staged_preview.as_ref().map(|file| file.path()),
         BROWSER_CALL_WAIT,
     )
     .await
-    .map_err(|error| format!("browser home {home_name}: {error}"))
+    .map_err(|error| format!("browser home {home_name}: {error}"))?;
+    drop(staged_preview);
+    if is_page_preview {
+        localize_remote_preview_saved(&mut answer).await?;
+    }
+    Ok(answer)
+}
+
+async fn prepare_remote_page_preview(
+    core: &Core,
+    request: &HarnessRequest,
+) -> Result<tempfile::NamedTempFile, String> {
+    let raw_path = request
+        .params
+        .get("path")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "path is required".to_owned())?;
+    let source = PathBuf::from(raw_path);
+    if !source.is_absolute() {
+        return Err(format!("{} is not an absolute path", source.display()));
+    }
+    let project = request.project.clone();
+    let agent_id = request.agent_id.clone();
+    let data_dir = core
+        .config()
+        .data_dir
+        .clone()
+        .or_else(sikemux_process::paths::data_dir);
+    let agent_cwd = agent_id
+        .as_deref()
+        .and_then(|id| core.workspaces().agent(id))
+        .map(|agent| agent.cwd.to_string_lossy().into_owned())
+        .filter(|cwd| !cwd.is_empty() && cwd != &project);
+    tokio::task::spawn_blocking(move || {
+        let temp_roots = sikemux_process::files::temp_roots_with(
+            &std::env::temp_dir(),
+            data_dir.as_deref(),
+            agent_id.as_deref(),
+        );
+        let mut roots = sikemux_pages::allowed_page_roots_with(&project, &source, &temp_roots);
+        if let Some(cwd) = agent_cwd.as_deref() {
+            for root in sikemux_pages::allowed_local_roots(cwd, None, false) {
+                if !roots.contains(&root) {
+                    roots.push(root);
+                }
+            }
+        }
+        let root_refs: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
+        let html = sikemux_pages::build_preview(&source, &root_refs)?;
+        let mut staged = tempfile::Builder::new()
+            .prefix("sikemux-page-preview-")
+            .suffix(".html")
+            .tempfile_in(sikemux_process::files::usable_temp_dir())
+            .map_err(|error| format!("could not stage preview for transfer: {error}"))?;
+        staged
+            .write_all(html.as_bytes())
+            .map_err(|error| format!("could not write staged preview: {error}"))?;
+        staged
+            .flush()
+            .map_err(|error| format!("could not flush staged preview: {error}"))?;
+        Ok(staged)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+async fn localize_remote_preview_saved(answer: &mut Value) -> Result<(), String> {
+    let Some(map) = answer.as_object_mut() else {
+        return Ok(());
+    };
+    if !map.get("saved").is_some_and(Value::is_string) {
+        return Ok(());
+    }
+    let Some(encoded) = map.get("data").and_then(Value::as_str).map(str::to_owned) else {
+        map.remove("saved");
+        return Ok(());
+    };
+    let local_saved = tokio::task::spawn_blocking(move || {
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(&encoded)
+            .map_err(|error| format!("could not decode remote preview screenshot: {error}"))?;
+        let path = sikemux_process::files::usable_temp_dir().join(format!(
+            "sikemux-element-{}.jpg",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::write(&path, bytes)
+            .map_err(|error| format!("could not write {}: {error}", path.display()))?;
+        Ok::<PathBuf, String>(path)
+    })
+    .await
+    .map_err(|error| error.to_string())??;
+    map.insert("saved".to_owned(), json!(local_saved));
+    Ok(())
 }
 
 async fn rewrite_request_loopback(
@@ -406,6 +511,7 @@ pub(super) async fn call_here(
     core: &Arc<Core>,
     from_host: &str,
     mut params: BrowserCallParams,
+    body: Option<Received>,
 ) -> Answer {
     if !params.method.starts_with("browser.") {
         return Err("only browser.* calls may route to a browser home".into());
@@ -414,10 +520,31 @@ pub(super) async fn call_here(
         return Err("this host's desk window is closed, so it cannot serve as browser home".into());
     }
     if let Value::Object(map) = &mut params.params {
+        map.remove("_prebuilt");
         if matches!(params.method.as_str(), "browser.drive" | "browser.upload") {
             map.insert("uploadFrom".to_owned(), json!([]));
         }
     }
+    let is_page_preview = params.method == "browser.page";
+    let _staged_preview = if is_page_preview {
+        let Some(received) = body else {
+            return Err("remote page preview requires transferred page content".into());
+        };
+        let (dir, staged_path) = stage_remote_page_preview(received).await?;
+        if !params.params.is_object() {
+            params.params = json!({});
+        }
+        if let Value::Object(map) = &mut params.params {
+            map.insert("path".to_owned(), json!(staged_path));
+            map.insert("_prebuilt".to_owned(), json!(true));
+        }
+        // Restrict Browser Home's allowed_page_roots to only the isolated staged temp folder.
+        params.project = String::new();
+        Some(dir)
+    } else {
+        drop(body);
+        None
+    };
     let host_tag = from_host.get(..12).unwrap_or(from_host);
     let scoped_agent = params
         .agent_id
@@ -442,7 +569,7 @@ pub(super) async fn call_here(
             pinned,
         )
         .map_err(|error| error.to_string())?;
-    match tokio::time::timeout(BROWSER_CALL_WAIT, call.answer).await {
+    let outcome = match tokio::time::timeout(BROWSER_CALL_WAIT, call.answer).await {
         Ok(Ok(result)) => result,
         Ok(Err(_)) => Err("Sikemux's window closed before answering the browser call".into()),
         Err(_) => {
@@ -452,6 +579,72 @@ pub(super) async fn call_here(
                 params.method
             ))
         }
+    };
+    if is_page_preview {
+        if let Ok(ref value) = outcome {
+            cleanup_remote_preview_saved(value);
+        }
+    }
+    outcome
+}
+
+async fn stage_remote_page_preview(
+    received: Received,
+) -> Result<(tempfile::TempDir, PathBuf), String> {
+    tokio::task::spawn_blocking(move || {
+        let size = std::fs::metadata(received.path())
+            .map_err(|_| "transferred preview file is missing".to_owned())?
+            .len();
+        if size > sikemux_pages::MAX_PAGE_BYTES as u64 {
+            return Err(format!(
+                "transferred preview page is {:.1} MiB; the limit is 15 MiB",
+                size as f64 / (1024.0 * 1024.0)
+            ));
+        }
+        let html = std::fs::read_to_string(received.path())
+            .map_err(|_| "transferred preview page is not UTF-8 text".to_owned())?;
+        if html.len() > sikemux_pages::MAX_PAGE_BYTES {
+            return Err(format!(
+                "transferred preview page is {:.1} MiB; the limit is 15 MiB",
+                html.len() as f64 / (1024.0 * 1024.0)
+            ));
+        }
+        drop(received);
+        let dir = tempfile::Builder::new()
+            .prefix("sikemux-remote-preview-")
+            .tempdir_in(sikemux_process::files::usable_temp_dir())
+            .map_err(|error| format!("could not stage remote preview: {error}"))?;
+        let staged_path = dir.path().join("preview.html");
+        std::fs::write(&staged_path, html.as_bytes())
+            .map_err(|error| format!("could not write staged remote preview: {error}"))?;
+        Ok((dir, staged_path))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+fn cleanup_remote_preview_saved(answer: &Value) {
+    let Some(raw) = answer.get("saved").and_then(Value::as_str) else {
+        return;
+    };
+    let path = Path::new(raw);
+    let is_element_shot = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with("sikemux-element-") && name.ends_with(".jpg"));
+    if !is_element_shot {
+        return;
+    }
+    let Ok(temp_root) =
+        sikemux_process::files::real_path(sikemux_process::files::usable_temp_dir())
+    else {
+        return;
+    };
+    let Ok(real_saved) = sikemux_process::files::real_path(path) else {
+        return;
+    };
+    if real_saved.parent() == Some(temp_root.as_path()) && real_saved.is_file() {
+        let _ = std::fs::remove_file(&real_saved);
     }
 }
 
@@ -648,3 +841,7 @@ async fn pump_duplex(
     };
     tokio::join!(to_quic, to_tcp);
 }
+
+#[cfg(test)]
+#[path = "browser_mesh_tests.rs"]
+mod tests;

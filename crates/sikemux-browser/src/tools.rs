@@ -1748,15 +1748,25 @@ async fn run(
             if !source.is_absolute() {
                 return Err(format!("{} is not an absolute path", source.display()));
             }
+            let prebuilt = params.get("_prebuilt").and_then(Value::as_bool) == Some(true);
             let roots = allowed_page_roots(project, Some(agent_id), &source);
             let width = params
                 .get("width")
                 .and_then(Value::as_u64)
                 .unwrap_or(PAGE_PREVIEW_WIDTH);
-            let written_in = source.parent().unwrap_or(&source).to_path_buf();
+            let written_in = (!prebuilt).then(|| source.parent().unwrap_or(&source).to_path_buf());
             let built = tokio::task::spawn_blocking(move || {
                 let root_refs: Vec<&std::path::Path> = roots.iter().map(PathBuf::as_path).collect();
-                sikemux_pages::build_report(&source, None, Some(&root_refs))
+                if prebuilt {
+                    sikemux_pages::read_prebuilt(&source, &root_refs).map(|html| {
+                        sikemux_pages::BuiltPage {
+                            html,
+                            inlined_assets: Vec::new(),
+                        }
+                    })
+                } else {
+                    sikemux_pages::build_report(&source, None, Some(&root_refs))
+                }
             })
             .await
             .map_err(|error| error.to_string())??;
@@ -1764,7 +1774,7 @@ async fn run(
             let preview_page = manager.temporary_page(
                 &format!("preview-{}.html", agent_id.replace(':', "-")),
                 prepared,
-                Some(&written_in),
+                written_in.as_deref(),
             )?;
             let mut preview = crate::preview::Preview::open(
                 manager.host(),

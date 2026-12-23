@@ -1052,6 +1052,9 @@ async fn dispatch(
             ))
         }
         "browser.page" => {
+            if let Value::Object(map) = &mut request.params {
+                map.remove("_prebuilt");
+            }
             let running = core.running_agents();
             let mut roster: Vec<String> = core
                 .names()

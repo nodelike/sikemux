@@ -99,6 +99,12 @@ pub(crate) const STANDALONE_LIMIT: InlineLimit = InlineLimit {
     embedded_error: "cannot be viewed on this device",
 };
 
+pub(crate) const PREVIEW_LIMIT: InlineLimit = InlineLimit {
+    action: "preview",
+    limit: "15 MiB",
+    embedded_error: "cannot be previewed remotely",
+};
+
 fn data_url_for(
     path: &Path,
     label: &str,

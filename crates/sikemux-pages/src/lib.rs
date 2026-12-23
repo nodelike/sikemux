@@ -15,7 +15,7 @@ pub const FOLDER: &str = "pages";
 
 pub(crate) const MIB: u64 = 1024 * 1024;
 /// Under the 16 MiB wire limit so replies can always fetch the page.
-pub(crate) const MAX_PAGE_BYTES: usize = 15 * MIB as usize;
+pub const MAX_PAGE_BYTES: usize = 15 * MIB as usize;
 /// Plaintext HTML budget that fits inside the accounts server's 25 MiB sealed base64url limit.
 pub const MAX_SHARED_HTML_BYTES: usize = 19_600_000;
 /// Self-contained HTML budget for remote device rendering (safe under the 16 MiB wire frame limit).
@@ -32,8 +32,9 @@ pub struct PageRef {
 
 pub use assets::{read_lazy_html, read_page_asset, safe_relative, PageAssetChunk};
 pub use build::{
-    build, build_report, overwrite, overwrite_versioned, publish, refresh, refresh_versioned,
-    BuiltPage, InlinedAsset, OverwriteResult,
+    allowed_local_roots, allowed_page_roots, allowed_page_roots_with, build, build_preview,
+    build_report, is_broad_folder, overwrite, overwrite_versioned, publish, read_prebuilt, refresh,
+    refresh_versioned, BuiltPage, InlinedAsset, OverwriteResult,
 };
 pub use deliverables::{
     classify, extension_of, format_bytes, inspect_file, is_artifact_source, DeliverableKind,
