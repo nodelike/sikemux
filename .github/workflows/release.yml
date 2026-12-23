@@ -342,6 +342,7 @@ jobs:
     name: Build the helpers
     needs: plan
     if: &planned ${{ !cancelled() && needs.plan.result == 'success' }}
+    # sikemux-sim compiles idb against Xcode 26's Simulator private frameworks.
     runs-on: macos-26
     timeout-minutes: 60
     permissions:
@@ -416,7 +417,7 @@ jobs:
     name: Build the Mac core
     needs: plan
     if: *planned
-    runs-on: macos-26
+    runs-on: macos-15
     timeout-minutes: 90
     permissions:
       contents: read
@@ -486,7 +487,7 @@ jobs:
     name: Sign the helpers
     needs: [plan, helpers]
     if: ${{ !cancelled() && needs.helpers.result == 'success' }}
-    runs-on: macos-26
+    runs-on: macos-15
     # A job in an environment counts its wait for a runner against this, and Macs queue.
     timeout-minutes: 60
     environment: release
@@ -551,7 +552,7 @@ jobs:
       # Thin LTO produces a smaller compressed app (both .app.tar.gz and ULMO DMG)
       # than fat LTO while keeping hot crates at opt-level = 3 and halving link time.
       CARGO_PROFILE_RELEASE_LTO: &lto thin
-    runs-on: macos-26
+    runs-on: macos-15
     timeout-minutes: 90
     permissions:
       actions: read
@@ -595,6 +596,17 @@ jobs:
         with:
           name: helpers
           path: ${{ runner.temp }}/helpers
+
+      # packaging/icons/sikemux.icon needs Xcode 26's actool; macos-15 carries Xcode 26 beside
+      # its default Xcode 16.4, which keeps GPUI's bundled Metal compiler intact.
+      - name: Compile the app icon with Xcode 26
+        run: |
+          default_xcode="$(xcode-select -p)"
+          xcode="$(printf '%s\n' /Applications/Xcode_26*.app | grep -vi beta | sort -V | tail -n 1)"
+          [[ -d "$xcode" ]] || { echo "::error::The runner has no Xcode 26 for actool"; exit 1; }
+          trap 'sudo xcode-select -s "$default_xcode"' EXIT
+          sudo xcode-select -s "$xcode"
+          ./scripts/icons.sh
 
       - name: Compile the app around the signed helpers
         env:
@@ -656,7 +668,7 @@ jobs:
     # The app job takes the core as soon as it is kept; this waits for the core's job to end well too.
     needs: [plan, sign-helpers, build, mac-core]
     if: ${{ !cancelled() && needs.build.result == 'success' && needs.mac-core.result == 'success' }}
-    runs-on: macos-26
+    runs-on: macos-15
     timeout-minutes: 60
     environment: release
     permissions:
@@ -719,7 +731,7 @@ jobs:
     name: Verify the signed release
     needs: [plan, sign-helpers, sign]
     if: ${{ !cancelled() && needs.sign.result == 'success' }}
-    runs-on: macos-26
+    runs-on: macos-15
     timeout-minutes: 20
     permissions:
       contents: read

@@ -72,7 +72,7 @@ jobs:
   gpui-window:
     name: GPUI in a real window
     if: github.event_name == 'schedule' || inputs.window
-    runs-on: macos-latest
+    runs-on: macos-15
     timeout-minutes: 120
     steps:
       - name: Checkout
