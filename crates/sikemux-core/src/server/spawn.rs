@@ -11,6 +11,8 @@ mod terminal;
 
 pub(crate) use super::chat::Ending;
 pub(crate) use launch::{checkout_branch, start_for_host, ForHost};
+#[cfg(test)]
+pub(crate) use report::quiet;
 pub(super) use report::report_to_lead;
 pub(crate) use report::terminal_turn_ended;
 

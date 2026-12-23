@@ -221,6 +221,37 @@ impl Triggers {
             .min()
     }
 
+    /// Whether any active trigger is set to wake this agent's chat, including repeating schedules.
+    pub(crate) fn has_wake(&self, agent_id: &str) -> bool {
+        let state = self.state.locked();
+        let active = state
+            .triggers
+            .iter()
+            .filter(|trigger| trigger.prompts(agent_id) && !trigger.rests())
+            .any(|trigger| {
+                if let Some(check) = &trigger.check {
+                    return !check.fired();
+                }
+                if trigger.ci.is_some() || trigger.park.is_some() {
+                    return true;
+                }
+                match trigger.when {
+                    TriggerWhen::Once { .. }
+                    | TriggerWhen::Every { .. }
+                    | TriggerWhen::Daily { .. } => trigger.next_at.is_some(),
+                    TriggerWhen::Ci { .. }
+                    | TriggerWhen::Webhook { .. }
+                    | TriggerWhen::Mod { .. } => true,
+                }
+            });
+        active
+            || state.firing.iter().any(|in_flight| {
+                in_flight.trigger.agent_id == agent_id
+                    && in_flight.trigger.board.is_none()
+                    && !in_flight.trigger.after_push()
+            })
+    }
+
     /// Returns the agent's active self-set wait: CI, park, soonest one-shot timer, or unfired check.
     pub(crate) fn wait_of(
         &self,

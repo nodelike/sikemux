@@ -2199,3 +2199,151 @@ async fn chief_deliverable_artifact_and_casual_prose_offer_bounces_once() {
     );
     assert_eq!(super::escalation::prose_ask_candidate(&core, "chief"), None);
 }
+
+/// A worker that replaces an active `every` trigger before ending a waiting turn has a live wake
+/// and must not be flagged as unwoken or spam its lead while waiting; a board-only trigger or a
+/// finished non-waiting turn still behaves as before.
+#[tokio::test(flavor = "multi_thread")]
+async fn repeating_every_trigger_counts_as_a_wake_for_waiting_worker() {
+    use crate::cli::protocol::HarnessRequest;
+    use crate::server::chat_state::ChatParts;
+    use crate::server::follow::TerminalAnswer;
+    use crate::server::names::Adopted;
+    use crate::server::parts::Parts;
+    use crate::server::spawn::Ending;
+    use crate::server::workspace::{AddProjectParams, AddProjectParamsExt};
+    use crate::server::workspace_state::WorkspaceParts;
+    use crate::server::{Core, ServerCore};
+    use serde_json::{json, Value};
+    use std::collections::HashSet;
+
+    let core = Core::new(Default::default(), None).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let project =
+        crate::server::workspace::add_project(&core, AddProjectParams::at(dir.path().to_owned()))
+            .await
+            .expect("project");
+    let project_path = dir.path().to_string_lossy().into_owned();
+    let live: HashSet<String> = ["chief".to_owned(), "kozume".to_owned()].into();
+    core.names().adopt(
+        Adopted {
+            agent_id: "chief",
+            name: "Chief",
+            project: project.id.clone(),
+            parent: None,
+            provider: "antigravity",
+            reports: false,
+            task: None,
+        },
+        live.clone(),
+    );
+    core.names().adopt(
+        Adopted {
+            agent_id: "kozume",
+            name: "Kozume",
+            project: project.id.clone(),
+            parent: Some("chief"),
+            provider: "claude",
+            reports: true,
+            task: None,
+        },
+        live,
+    );
+    crate::server::chat::idle(&core, "chief", "antigravity", &project_path);
+    crate::server::chat::idle(&core, "kozume", "claude", &project_path);
+    let waiting_reply = "Still waiting for the sync; checking again in 3 minutes.";
+    let chat = core.chats().get("kozume").expect("kozume chat");
+    chat.feed.emit(
+        sikemux_fold::ChatEventKind::SessionUpdate,
+        sikemux_chat::server::chat::feed::replay::testing::text(
+            "agent_message_chunk",
+            Some("answer"),
+            waiting_reply,
+        ),
+    );
+
+    assert_eq!(
+        super::escalation::unwoken(&core, "kozume").as_deref(),
+        Some("chief")
+    );
+    // Simulate a prior turn having sent @Kozume back once already.
+    core.harness()
+        .questions
+        .state
+        .locked()
+        .unwoken
+        .insert("kozume".to_owned(), false);
+
+    let add = |id: &str, params: Value| {
+        let core = core.clone();
+        let project = project_path.clone();
+        let id = id.to_owned();
+        async move {
+            crate::server::triggers::add(
+                &core,
+                &HarnessRequest {
+                    id,
+                    project,
+                    agent_id: Some("kozume".into()),
+                    method: "trigger_add".into(),
+                    params,
+                },
+            )
+            .await
+            .expect("trigger_add")
+        }
+    };
+
+    // Add initial repeating trigger, then replace it in the same turn before ending.
+    let first = add(
+        "t1",
+        json!({ "title": "Poll sync", "prompt": "Check sync status.", "every": 180 }),
+    )
+    .await;
+    let first_id = first["trigger"].as_u64().expect("first trigger id");
+    assert!(crate::server::triggers::remove(&core, first_id));
+    let second = add(
+        "t3",
+        json!({ "title": "Poll sync v2", "prompt": "Check sync status again.", "every": 180 }),
+    )
+    .await;
+    let second_id = second["trigger"].as_u64().expect("second trigger id");
+
+    assert!(core.triggers().has_wake("kozume"));
+    assert!(!crate::server::turn_state::set_a_wake(&core, "kozume"));
+    assert_eq!(super::escalation::unwoken(&core, "kozume"), None);
+
+    super::reply_read(&core, "kozume");
+    assert!(!super::waits_unwoken(&core, "kozume"));
+    assert!(!super::sent_back_unwoken(&core, "kozume"));
+
+    let waiting = TerminalAnswer::Said(waiting_reply.to_owned());
+    assert!(crate::server::spawn::quiet(
+        &core,
+        "kozume",
+        &Ending::Finished,
+        Some(&waiting),
+        false
+    ));
+    let done = TerminalAnswer::Said("Done, pushed the fix.".to_owned());
+    assert!(!crate::server::spawn::quiet(
+        &core,
+        "kozume",
+        &Ending::Finished,
+        Some(&done),
+        false
+    ));
+
+    // Removing the chat wake and leaving only a board trigger must still be caught as unwoken.
+    assert!(crate::server::triggers::remove(&core, second_id));
+    add(
+        "t5",
+        json!({ "title": "Board poll", "prompt": "File card.", "every": 180, "board": true }),
+    )
+    .await;
+    assert!(!core.triggers().has_wake("kozume"));
+    assert_eq!(
+        super::escalation::unwoken(&core, "kozume").as_deref(),
+        Some("chief")
+    );
+}
