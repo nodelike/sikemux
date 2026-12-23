@@ -19,6 +19,11 @@ use objc2_core_graphics::CGImage;
 use objc2_foundation::{NSRect, NSString};
 use serde_json::{json, Value};
 
+use crate::preflight::{
+    evaluate_focus_preflight, evaluate_pointer_preflight, FocusOwnerResult, FocusPreflightInput,
+    HitTestResult, LiveWindowState, OcclusionResult, PointerPreflightInput, PreflightProbe,
+    DEFAULT_BOUNDS_TOLERANCE_PX,
+};
 use crate::protocol::{
     truncate_text, ActRequest, AppInfo, AxNode, Capabilities, Delivery, HelperError, HelperResult,
     IsolatedRequest, Permissions, Rect, ScreenshotOutput, ScreenshotRequest, StateRequest,
@@ -162,6 +167,13 @@ extern "C" {
         attribute: CFStringRef,
         value: *mut CFTypeRef,
     ) -> i32;
+    fn AXUIElementCopyElementAtPosition(
+        application: CFTypeRef,
+        x: f32,
+        y: f32,
+        element: *mut CFTypeRef,
+    ) -> i32;
+    fn AXUIElementGetPid(element: CFTypeRef, pid: *mut i32) -> i32;
     fn AXUIElementCopyMultipleAttributeValues(
         element: CFTypeRef,
         attributes: CFArrayRef,
@@ -776,8 +788,28 @@ impl Backend {
                 if req.menu_path.is_empty() {
                     return Err(HelperError::invalid("invoke_menu requires menuPath"));
                 }
+                let probe = MacPreflightProbe { backend: self };
+                if delivery == Delivery::Foreground {
+                    activate_pid(window.pid)?;
+                    wait_for_focus_owner(&probe, window.pid, Duration::from_millis(150));
+                }
+                let report = evaluate_focus_preflight(
+                    &probe,
+                    &FocusPreflightInput {
+                        window: &window,
+                        action_kind: "invoke_menu",
+                    },
+                );
+                if !report.ok {
+                    return Err(HelperError::preflight(&report));
+                }
                 invoke_menu_path(window.pid, &req.menu_path)?;
-                Ok(json!({ "ok": true, "delivery": "background", "route": "ax_menu" }))
+                Ok(json!({
+                    "ok": true,
+                    "delivery": delivery,
+                    "route": "ax_menu",
+                    "preflight": report.summary_json(),
+                }))
             }
             "window_frame" => {
                 let frame = req
@@ -790,6 +822,7 @@ impl Backend {
                 // Verify live element identity whenever a token/nodePath was supplied, even for
                 // foreground or double/right clicks, before falling back to coordinates.
                 let mut verified_center: Option<(f64, f64)> = None;
+                let mut live_element_bounds: Option<Rect> = None;
                 if let Some(path) = req.node_path.as_deref() {
                     let el = resolve_element_by_path(&window, path)?;
                     verify_element_identity(&el, req)?;
@@ -809,6 +842,12 @@ impl Backend {
                         ax_copy_attr(&el, "AXSize").and_then(|v| read_ax_size(v.as_CFTypeRef()));
                     if let (Some(p), Some(s)) = (pos, sz) {
                         if s.width > 0.0 && s.height > 0.0 {
+                            live_element_bounds = Some(Rect {
+                                x: p.x,
+                                y: p.y,
+                                w: s.width,
+                                h: s.height,
+                            });
                             verified_center = Some((p.x + s.width * 0.5, p.y + s.height * 0.5));
                         }
                     }
@@ -823,10 +862,26 @@ impl Backend {
                 let (cx, cy) = clamp_to_displays(x, y);
                 let clicks = if req.kind == "double_click" { 2 } else { 1 };
                 let right = req.kind == "right_click";
+                let probe = MacPreflightProbe { backend: self };
                 if delivery == Delivery::Foreground {
                     activate_pid(window.pid)?;
-                    std::thread::sleep(Duration::from_millis(40));
-                    verify_foreground_point(&window, cx, cy)?;
+                    wait_for_focus_owner(&probe, window.pid, Duration::from_millis(150));
+                }
+                let report = evaluate_pointer_preflight(
+                    &probe,
+                    &PointerPreflightInput {
+                        window: &window,
+                        points: vec![(cx, cy)],
+                        expected_window_bounds: req.expected_window_bounds,
+                        expected_element_bounds: req.node_bounds,
+                        live_element_bounds,
+                        bounds_tolerance_px: req
+                            .bounds_tolerance_px
+                            .unwrap_or(DEFAULT_BOUNDS_TOLERANCE_PX),
+                    },
+                );
+                if !report.ok {
+                    return Err(HelperError::preflight(&report));
                 }
                 self.abort.check(agent_id, started_tok)?;
                 send_mouse_click(
@@ -845,7 +900,69 @@ impl Backend {
                     "ok": true,
                     "delivery": delivery,
                     "route": if delivery == Delivery::Background { "cgevent_pid" } else { "cgevent_hid" },
-                    "point": { "x": cx, "y": cy }
+                    "point": { "x": cx, "y": cy },
+                    "preflight": report.summary_json(),
+                }))
+            }
+            "move" => {
+                let mut verified_center: Option<(f64, f64)> = None;
+                let mut live_element_bounds: Option<Rect> = None;
+                if let Some(path) = req.node_path.as_deref() {
+                    let el = resolve_element_by_path(&window, path)?;
+                    verify_element_identity(&el, req)?;
+                    let pos = ax_copy_attr(&el, "AXPosition")
+                        .and_then(|v| read_ax_point(v.as_CFTypeRef()));
+                    let sz =
+                        ax_copy_attr(&el, "AXSize").and_then(|v| read_ax_size(v.as_CFTypeRef()));
+                    if let (Some(p), Some(s)) = (pos, sz) {
+                        if s.width > 0.0 && s.height > 0.0 {
+                            live_element_bounds = Some(Rect {
+                                x: p.x,
+                                y: p.y,
+                                w: s.width,
+                                h: s.height,
+                            });
+                            verified_center = Some((p.x + s.width * 0.5, p.y + s.height * 0.5));
+                        }
+                    }
+                }
+                let (x, y) = match (req.x, req.y) {
+                    (Some(x), Some(y)) => (x, y),
+                    _ => match verified_center {
+                        Some(pt) => pt,
+                        None => resolve_action_point(&window, req)?,
+                    },
+                };
+                let (cx, cy) = clamp_to_displays(x, y);
+                let probe = MacPreflightProbe { backend: self };
+                if delivery == Delivery::Foreground {
+                    activate_pid(window.pid)?;
+                    wait_for_focus_owner(&probe, window.pid, Duration::from_millis(150));
+                }
+                let report = evaluate_pointer_preflight(
+                    &probe,
+                    &PointerPreflightInput {
+                        window: &window,
+                        points: vec![(cx, cy)],
+                        expected_window_bounds: req.expected_window_bounds,
+                        expected_element_bounds: req.node_bounds,
+                        live_element_bounds,
+                        bounds_tolerance_px: req
+                            .bounds_tolerance_px
+                            .unwrap_or(DEFAULT_BOUNDS_TOLERANCE_PX),
+                    },
+                );
+                if !report.ok {
+                    return Err(HelperError::preflight(&report));
+                }
+                self.abort.check(agent_id, started_tok)?;
+                send_mouse_move(&window, delivery, cx, cy);
+                Ok(json!({
+                    "ok": true,
+                    "delivery": delivery,
+                    "route": if delivery == Delivery::Background { "cgevent_pid" } else { "cgevent_hid" },
+                    "point": { "x": cx, "y": cy },
+                    "preflight": report.summary_json(),
                 }))
             }
             "scroll" => {
@@ -853,14 +970,36 @@ impl Backend {
                     resolve_action_point(&window, req).unwrap_or_else(|_| window.bounds.center());
                 let dx = req.delta_x.unwrap_or(0.0).round() as i32;
                 let dy = req.delta_y.unwrap_or(-240.0).round() as i32;
+                let probe = MacPreflightProbe { backend: self };
                 if delivery == Delivery::Foreground {
                     activate_pid(window.pid)?;
-                    std::thread::sleep(Duration::from_millis(30));
-                    verify_foreground_point(&window, x, y)?;
+                    wait_for_focus_owner(&probe, window.pid, Duration::from_millis(150));
+                }
+                let report = evaluate_pointer_preflight(
+                    &probe,
+                    &PointerPreflightInput {
+                        window: &window,
+                        points: vec![(x, y)],
+                        expected_window_bounds: req.expected_window_bounds,
+                        expected_element_bounds: req.node_bounds,
+                        live_element_bounds: None,
+                        bounds_tolerance_px: req
+                            .bounds_tolerance_px
+                            .unwrap_or(DEFAULT_BOUNDS_TOLERANCE_PX),
+                    },
+                );
+                if !report.ok {
+                    return Err(HelperError::preflight(&report));
                 }
                 self.abort.check(agent_id, started_tok)?;
                 send_scroll(&window, delivery, x, y, dx, dy)?;
-                Ok(json!({ "ok": true, "delivery": delivery, "deltaX": dx, "deltaY": dy }))
+                Ok(json!({
+                    "ok": true,
+                    "delivery": delivery,
+                    "deltaX": dx,
+                    "deltaY": dy,
+                    "preflight": report.summary_json(),
+                }))
             }
             "drag" => {
                 if delivery == Delivery::Background && is_electron_like(&window) {
@@ -874,11 +1013,26 @@ impl Backend {
                 };
                 let (sx, sy) = clamp_to_displays(x0, y0);
                 let (ex, ey) = clamp_to_displays(x1, y1);
+                let probe = MacPreflightProbe { backend: self };
                 if delivery == Delivery::Foreground {
                     activate_pid(window.pid)?;
-                    std::thread::sleep(Duration::from_millis(40));
-                    verify_foreground_point(&window, sx, sy)?;
-                    verify_foreground_point(&window, ex, ey)?;
+                    wait_for_focus_owner(&probe, window.pid, Duration::from_millis(150));
+                }
+                let report = evaluate_pointer_preflight(
+                    &probe,
+                    &PointerPreflightInput {
+                        window: &window,
+                        points: vec![(sx, sy), (ex, ey)],
+                        expected_window_bounds: req.expected_window_bounds,
+                        expected_element_bounds: req.node_bounds,
+                        live_element_bounds: None,
+                        bounds_tolerance_px: req
+                            .bounds_tolerance_px
+                            .unwrap_or(DEFAULT_BOUNDS_TOLERANCE_PX),
+                    },
+                );
+                if !report.ok {
+                    return Err(HelperError::preflight(&report));
                 }
                 send_drag(
                     &window,
@@ -892,7 +1046,11 @@ impl Backend {
                     agent_id,
                     started_tok,
                 )?;
-                Ok(json!({ "ok": true, "delivery": delivery }))
+                Ok(json!({
+                    "ok": true,
+                    "delivery": delivery,
+                    "preflight": report.summary_json(),
+                }))
             }
             "type" | "fill" => {
                 // SAFETY: IsSecureEventInputEnabled takes no arguments.
@@ -931,11 +1089,22 @@ impl Backend {
                     let _ = set_ax_focused(&el);
                 }
 
+                let probe = MacPreflightProbe { backend: self };
                 if delivery == Delivery::Foreground {
                     activate_pid(window.pid)?;
-                    std::thread::sleep(Duration::from_millis(40));
+                    wait_for_focus_owner(&probe, window.pid, Duration::from_millis(150));
                 } else {
                     post_slps_focus_without_raise(window.pid as i32, window.window_id);
+                }
+                let report = evaluate_focus_preflight(
+                    &probe,
+                    &FocusPreflightInput {
+                        window: &window,
+                        action_kind: &req.kind,
+                    },
+                );
+                if !report.ok {
+                    return Err(HelperError::preflight(&report));
                 }
 
                 if req.replace {
@@ -957,7 +1126,8 @@ impl Backend {
                 Ok(json!({
                     "ok": true,
                     "delivery": delivery,
-                    "route": if delivery == Delivery::Background { "cgevent_pid_unicode" } else { "cgevent_hid_unicode" }
+                    "route": if delivery == Delivery::Background { "cgevent_pid_unicode" } else { "cgevent_hid_unicode" },
+                    "preflight": report.summary_json(),
                 }))
             }
             "key" => {
@@ -969,15 +1139,31 @@ impl Backend {
                     .key
                     .as_deref()
                     .ok_or_else(|| HelperError::invalid("key action requires key"))?;
+                let probe = MacPreflightProbe { backend: self };
                 if delivery == Delivery::Foreground {
                     activate_pid(window.pid)?;
-                    std::thread::sleep(Duration::from_millis(30));
+                    wait_for_focus_owner(&probe, window.pid, Duration::from_millis(150));
                 } else {
                     post_slps_focus_without_raise(window.pid as i32, window.window_id);
                 }
+                let report = evaluate_focus_preflight(
+                    &probe,
+                    &FocusPreflightInput {
+                        window: &window,
+                        action_kind: "key",
+                    },
+                );
+                if !report.ok {
+                    return Err(HelperError::preflight(&report));
+                }
                 self.abort.check(agent_id, started_tok)?;
                 send_key_combo(&window, delivery, key, &req.modifiers, &held)?;
-                Ok(json!({ "ok": true, "delivery": delivery, "key": key }))
+                Ok(json!({
+                    "ok": true,
+                    "delivery": delivery,
+                    "key": key,
+                    "preflight": report.summary_json(),
+                }))
             }
             other => Err(HelperError::invalid(format!(
                 "unsupported desktop action '{other}'"
@@ -1161,102 +1347,245 @@ fn is_session_locked() -> bool {
     on_console == Some(false)
 }
 
-fn verify_foreground_point(window: &WindowInfo, x: f64, y: f64) -> HelperResult<()> {
-    let b = window.bounds;
-    if x < b.x || x > b.x + b.w || y < b.y || y > b.y + b.h {
-        return Err(HelperError::invalid(format!(
-            "foreground point ({x:.0},{y:.0}) lies outside target window bounds ({:.0},{:.0},{:.0}x{:.0})",
-            b.x, b.y, b.w, b.h
-        )));
+struct MacPreflightProbe<'a> {
+    backend: &'a Backend,
+}
+
+impl PreflightProbe for MacPreflightProbe<'_> {
+    fn live_window(&self, window_id: u64, pid: u32) -> Option<LiveWindowState> {
+        let windows = self.backend.list_windows(Some(pid), None).ok()?;
+        let win = windows.into_iter().find(|w| w.window_id == window_id)?;
+        let apps = self.backend.list_apps().ok().unwrap_or_default();
+        let app_hidden = apps.iter().find(|a| a.pid == pid).is_some_and(|a| a.hidden);
+        let minimized = ax_window_minimized(&win).unwrap_or(win.minimized);
+        Some(LiveWindowState {
+            exists: true,
+            visible: win.on_current_space && !app_hidden,
+            minimized,
+            on_current_space: win.on_current_space,
+            app_hidden,
+            bounds: win.bounds,
+        })
     }
-    // SAFETY: CGWindowListCopyWindowInfo returns windows in front-to-back z-order.
-    let list = unsafe { CGWindowListCopyWindowInfo(ON_SCREEN_ONLY | EXCLUDE_DESKTOP, 0) };
-    if list.is_null() {
-        return Err(HelperError::new(
-            "target_occluded",
-            "could not verify topmost window at foreground coordinate",
-        ));
-    }
-    // SAFETY: list is a retained CFArray returned by CGWindowListCopyWindowInfo.
-    let list: CFArray<CFType> = unsafe { CFArray::wrap_under_create_rule(list) };
-    for item in list.iter() {
-        let raw = item.as_CFTypeRef();
-        if raw.is_null() {
-            continue;
-        }
-        // SAFETY: each entry in CGWindowListCopyWindowInfo is a CFDictionary.
-        let info: CFDictionary<CFString, CFType> =
-            unsafe { CFDictionary::wrap_under_get_rule(raw as CFDictionaryRef) };
-        let number = |key: &'static str| {
-            info.find(CFString::from_static_string(key))
-                .and_then(|v| v.downcast::<CFNumber>())
-                .and_then(|n| n.to_f64())
-        };
-        if number("kCGWindowAlpha").unwrap_or(0.0) <= 0.0 {
-            continue;
-        }
-        let layer = number("kCGWindowLayer").unwrap_or(0.0).round() as i64;
-        let owner = info
-            .find(CFString::from_static_string("kCGWindowOwnerName"))
-            .and_then(|v| v.downcast::<CFString>())
-            .map(|s| s.to_string())
-            .unwrap_or_default();
-        let win_name = info
-            .find(CFString::from_static_string("kCGWindowName"))
-            .and_then(|v| v.downcast::<CFString>())
-            .map(|s| s.to_string())
-            .unwrap_or_default();
-        let security_owner = is_security_or_password_owner(&owner);
-        if !security_owner
-            && (layer < 0 || is_clickthrough_system_overlay(&owner, &win_name, layer))
-        {
-            continue;
-        }
-        let Some(bounds_dict) = info
-            .find(CFString::from_static_string("kCGWindowBounds"))
-            .and_then(|v| v.downcast::<CFDictionary>())
-        else {
-            continue;
-        };
-        // SAFETY: kCGWindowBounds is a CFDictionary of CFString -> CFNumber.
-        let bounds_dict: CFDictionary<CFString, CFType> =
-            unsafe { CFDictionary::wrap_under_get_rule(bounds_dict.as_concrete_TypeRef()) };
-        let side = |key: &'static str| {
-            bounds_dict
-                .find(CFString::from_static_string(key))
-                .and_then(|v| v.downcast::<CFNumber>())
-                .and_then(|n| n.to_f64())
-        };
-        let (Some(wx), Some(wy), Some(ww), Some(wh)) =
-            (side("X"), side("Y"), side("Width"), side("Height"))
-        else {
-            continue;
-        };
-        if x >= wx && x <= wx + ww && y >= wy && y <= wy + wh {
-            let top_wid = number("kCGWindowNumber").map(|v| v as u64).unwrap_or(0);
-            if top_wid == window.window_id {
-                return Ok(());
-            }
-            let label = if owner.is_empty() {
-                "another app"
-            } else {
-                owner.as_str()
+
+    fn hit_test(&self, _window_id: u64, pid: u32, x: f64, y: f64) -> HitTestResult {
+        const K_AX_ERROR_NO_VALUE: i32 = -25212;
+        // SAFETY: AXUIElementCreateSystemWide returns a retained AXUIElementRef.
+        let sys_raw = unsafe { AXUIElementCreateSystemWide() };
+        if !sys_raw.is_null() {
+            // SAFETY: wrapping retained AXUIElementRef.
+            let sys = unsafe { CFType::wrap_under_create_rule(sys_raw) };
+            // SAFETY: sets per-IPC timeout on sys handle.
+            unsafe {
+                AXUIElementSetMessagingTimeout(sys.as_CFTypeRef(), AX_MESSAGING_TIMEOUT_SECS)
             };
-            return Err(HelperError::new(
-                "target_occluded",
-                format!(
-                    "point ({x:.0},{y:.0}) is occluded by '{label}' (window {top_wid}, layer {layer}); refusing global HID input"
-                ),
-            ));
+            let mut hit_raw: CFTypeRef = std::ptr::null();
+            // SAFETY: querying topmost AX element at Quartz screen coordinates (x, y).
+            let status = unsafe {
+                AXUIElementCopyElementAtPosition(
+                    sys.as_CFTypeRef(),
+                    x as f32,
+                    y as f32,
+                    &mut hit_raw,
+                )
+            };
+            if status == 0 && !hit_raw.is_null() {
+                // SAFETY: wrapping retained hit element.
+                let hit = unsafe { CFType::wrap_under_create_rule(hit_raw) };
+                let mut hit_pid: i32 = 0;
+                // SAFETY: reading owner PID of hit AXUIElementRef.
+                let pid_ok = unsafe { AXUIElementGetPid(hit.as_CFTypeRef(), &mut hit_pid) == 0 };
+                let role = ax_copy_attr(&hit, "AXRole")
+                    .and_then(|v| v.downcast::<CFString>())
+                    .map(|s| normalize_macos_role(&s.to_string()));
+                if pid_ok && hit_pid > 0 {
+                    let hit_pid_u32 = hit_pid as u32;
+                    if hit_pid_u32 == pid {
+                        return HitTestResult::Matched {
+                            pid: hit_pid_u32,
+                            role,
+                        };
+                    }
+                    let app = self
+                        .backend
+                        .list_apps()
+                        .ok()
+                        .and_then(|apps| apps.into_iter().find(|a| a.pid == hit_pid_u32))
+                        .map(|a| a.name);
+                    return HitTestResult::WrongOwner {
+                        pid: hit_pid_u32,
+                        app,
+                        role,
+                    };
+                }
+            }
+        }
+
+        // Fallback to application-scoped AX hit-test when system-wide query cannot resolve.
+        // SAFETY: AXUIElementCreateApplication returns a retained handle.
+        let app_raw = unsafe { AXUIElementCreateApplication(pid as i32) };
+        if app_raw.is_null() {
+            return HitTestResult::Unavailable;
+        }
+        // SAFETY: wrapping retained application element.
+        let app_el = unsafe { CFType::wrap_under_create_rule(app_raw) };
+        // SAFETY: setting per-IPC timeout.
+        unsafe { AXUIElementSetMessagingTimeout(app_el.as_CFTypeRef(), AX_MESSAGING_TIMEOUT_SECS) };
+        let mut hit_raw: CFTypeRef = std::ptr::null();
+        // SAFETY: querying app-scoped AX element at Quartz screen coordinates (x, y).
+        let status = unsafe {
+            AXUIElementCopyElementAtPosition(
+                app_el.as_CFTypeRef(),
+                x as f32,
+                y as f32,
+                &mut hit_raw,
+            )
+        };
+        if status == 0 && !hit_raw.is_null() {
+            // SAFETY: wrapping retained hit element.
+            let hit = unsafe { CFType::wrap_under_create_rule(hit_raw) };
+            let role = ax_copy_attr(&hit, "AXRole")
+                .and_then(|v| v.downcast::<CFString>())
+                .map(|s| normalize_macos_role(&s.to_string()));
+            HitTestResult::Matched { pid, role }
+        } else if status == K_AX_ERROR_NO_VALUE {
+            HitTestResult::NoElement
+        } else {
+            HitTestResult::Unavailable
         }
     }
-    Err(HelperError::new(
-        "target_occluded",
-        format!(
-            "target window {} was not found at ({x:.0},{y:.0})",
-            window.window_id
-        ),
-    ))
+
+    fn occlusion_at(&self, window_id: u64, x: f64, y: f64) -> OcclusionResult {
+        // SAFETY: CGWindowListCopyWindowInfo returns windows in front-to-back z-order.
+        let list = unsafe { CGWindowListCopyWindowInfo(ON_SCREEN_ONLY | EXCLUDE_DESKTOP, 0) };
+        if list.is_null() {
+            return OcclusionResult::Unavailable;
+        }
+        // SAFETY: list is a retained CFArray returned by CGWindowListCopyWindowInfo.
+        let list: CFArray<CFType> = unsafe { CFArray::wrap_under_create_rule(list) };
+        for item in list.iter() {
+            let raw = item.as_CFTypeRef();
+            if raw.is_null() {
+                continue;
+            }
+            // SAFETY: each entry in CGWindowListCopyWindowInfo is a CFDictionary.
+            let info: CFDictionary<CFString, CFType> =
+                unsafe { CFDictionary::wrap_under_get_rule(raw as CFDictionaryRef) };
+            let number = |key: &'static str| {
+                info.find(CFString::from_static_string(key))
+                    .and_then(|v| v.downcast::<CFNumber>())
+                    .and_then(|n| n.to_f64())
+            };
+            if number("kCGWindowAlpha").unwrap_or(0.0) <= 0.0 {
+                continue;
+            }
+            let layer = number("kCGWindowLayer").unwrap_or(0.0).round() as i64;
+            let owner = info
+                .find(CFString::from_static_string("kCGWindowOwnerName"))
+                .and_then(|v| v.downcast::<CFString>())
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+            let win_name = info
+                .find(CFString::from_static_string("kCGWindowName"))
+                .and_then(|v| v.downcast::<CFString>())
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+            let security_owner = is_security_or_password_owner(&owner);
+            if !security_owner
+                && (layer < 0 || is_clickthrough_system_overlay(&owner, &win_name, layer))
+            {
+                continue;
+            }
+            let Some(bounds_dict) = info
+                .find(CFString::from_static_string("kCGWindowBounds"))
+                .and_then(|v| v.downcast::<CFDictionary>())
+            else {
+                continue;
+            };
+            // SAFETY: kCGWindowBounds is a CFDictionary of CFString -> CFNumber.
+            let bounds_dict: CFDictionary<CFString, CFType> =
+                unsafe { CFDictionary::wrap_under_get_rule(bounds_dict.as_concrete_TypeRef()) };
+            let side = |key: &'static str| {
+                bounds_dict
+                    .find(CFString::from_static_string(key))
+                    .and_then(|v| v.downcast::<CFNumber>())
+                    .and_then(|n| n.to_f64())
+            };
+            let (Some(wx), Some(wy), Some(ww), Some(wh)) =
+                (side("X"), side("Y"), side("Width"), side("Height"))
+            else {
+                continue;
+            };
+            if x >= wx && x <= wx + ww && y >= wy && y <= wy + wh {
+                let top_wid = number("kCGWindowNumber").map(|v| v as u64).unwrap_or(0);
+                if top_wid == window_id {
+                    return OcclusionResult::Clear;
+                }
+                return OcclusionResult::Occluded {
+                    window_id: top_wid,
+                    owner,
+                    layer,
+                    security_surface: security_owner,
+                };
+            }
+        }
+        OcclusionResult::TargetNotVisibleAtPoint
+    }
+
+    fn focus_owner(&self) -> FocusOwnerResult {
+        let mut out = FocusOwnerResult::Unavailable;
+        autoreleasepool(|_| {
+            let Some(ws_cls) = AnyClass::get(c"NSWorkspace") else {
+                return;
+            };
+            // SAFETY: NSWorkspace.sharedWorkspace.frontmostApplication returns an optional NSRunningApplication.
+            unsafe {
+                let ws: Retained<AnyObject> = msg_send![ws_cls, sharedWorkspace];
+                let app: Option<Retained<AnyObject>> = msg_send![&*ws, frontmostApplication];
+                if let Some(app) = app {
+                    let pid: i32 = msg_send![&*app, processIdentifier];
+                    if pid > 0 {
+                        let name: Option<Retained<NSString>> = msg_send![&*app, localizedName];
+                        out = FocusOwnerResult::Owner {
+                            pid: pid as u32,
+                            app: name.map(|s| strip_bidi_controls(&s.to_string())),
+                            window_id: None,
+                        };
+                    }
+                }
+            }
+        });
+        out
+    }
+}
+
+fn wait_for_focus_owner(probe: &MacPreflightProbe<'_>, target_pid: u32, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if matches!(
+            probe.focus_owner(),
+            FocusOwnerResult::Owner { pid, .. } if pid == target_pid
+        ) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+}
+
+fn ax_window_minimized(window: &WindowInfo) -> Option<bool> {
+    // SAFETY: AXUIElementCreateApplication returns a retained handle.
+    let app_raw = unsafe { AXUIElementCreateApplication(window.pid as i32) };
+    if app_raw.is_null() {
+        return None;
+    }
+    // SAFETY: wrapping retained app element.
+    let app_el = unsafe { CFType::wrap_under_create_rule(app_raw) };
+    // SAFETY: setting per-IPC timeout.
+    unsafe { AXUIElementSetMessagingTimeout(app_el.as_CFTypeRef(), AX_MESSAGING_TIMEOUT_SECS) };
+    let win_el = find_ax_window(&app_el, window)?;
+    ax_copy_attr(&win_el, "AXMinimized")
+        .and_then(|v| v.downcast::<CFBoolean>())
+        .map(bool::from)
 }
 
 fn is_security_or_password_owner(owner: &str) -> bool {
@@ -2556,6 +2885,14 @@ fn stamp_and_post(
     }
     // SAFETY: releasing retained CGEventRef.
     unsafe { CFRelease(event) };
+}
+
+fn send_mouse_move(window: &WindowInfo, delivery: Delivery, x: f64, y: f64) {
+    let pt = CGPoint { x, y };
+    // SAFETY: creating standard CGEvent mouse moved.
+    let mv =
+        unsafe { CGEventCreateMouseEvent(std::ptr::null_mut(), K_CG_EVENT_MOUSE_MOVED, pt, 0) };
+    stamp_and_post(mv, window, delivery, Some(pt));
 }
 
 #[allow(clippy::too_many_arguments)]

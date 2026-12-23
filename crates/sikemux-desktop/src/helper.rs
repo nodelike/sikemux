@@ -34,6 +34,7 @@ type Waiting = Arc<Mutex<Pending>>;
 pub struct HelperCallError {
     pub code: String,
     pub message: String,
+    pub details: Option<Value>,
 }
 
 impl HelperCallError {
@@ -41,15 +42,33 @@ impl HelperCallError {
         Self {
             code: code.into(),
             message: message.into(),
+            details: None,
         }
     }
 
     pub fn format_for_agent(&self) -> String {
-        if self.code.is_empty() {
+        let base = if self.code.is_empty() {
             self.message.clone()
+        } else if self.code == "preflight_failed" {
+            if let Some(check) = self
+                .details
+                .as_ref()
+                .and_then(|d| d.get("failedCheck"))
+                .and_then(Value::as_str)
+            {
+                format!("[preflight_failed:{check}] {}", self.message)
+            } else {
+                format!("[{}] {}", self.code, self.message)
+            }
         } else {
             format!("[{}] {}", self.code, self.message)
+        };
+        if self.code == "preflight_failed" {
+            if let Some(details) = &self.details {
+                return format!("{base} | preflight={details}");
+            }
         }
+        base
     }
 }
 
@@ -427,7 +446,15 @@ fn parse_reply(line: &str) -> Option<(u64, Reply)> {
                 .and_then(Value::as_str)
                 .unwrap_or("the desktop helper failed")
                 .to_owned();
-            Some((id, Err(HelperCallError { code, message })))
+            let details = fields.remove("details");
+            Some((
+                id,
+                Err(HelperCallError {
+                    code,
+                    message,
+                    details,
+                }),
+            ))
         }
         _ => None,
     }

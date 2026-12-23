@@ -5,6 +5,8 @@
 
 pub mod drive;
 pub mod helper;
+pub mod idempotency;
+pub mod preflight;
 pub mod safety;
 pub mod screenshot;
 pub mod tools;
@@ -20,6 +22,7 @@ use sikemux_process::sync::Locked;
 use tokio::sync::Notify;
 
 use crate::helper::{executable, response_indicates_missing_accessibility, HelperClient};
+use crate::idempotency::{IdempotencyCache, IdempotencyLookup};
 use crate::screenshot::ScreenshotCache;
 use crate::tree::{AxNode, Rect, StoredSnapshot, TreeSnapshot};
 
@@ -40,6 +43,8 @@ pub trait Host: Send + Sync + 'static {
 pub struct DesktopManager {
     host: Arc<dyn Host>,
     helper: HelperClient,
+    #[cfg(test)]
+    helper_override: Option<crate::helper::Program>,
     next_gen: AtomicU64,
     next_touch: AtomicU64,
     /// Monotonic access tick per agent for bounded cross-agent LRU eviction.
@@ -47,6 +52,7 @@ pub struct DesktopManager {
     /// Per-(agent_id, window_id) last stored AX snapshot for token resolution and incremental diffs.
     snapshots: Mutex<HashMap<(String, u64), StoredSnapshot>>,
     pub(crate) screenshots: Mutex<HashMap<String, ScreenshotCache>>,
+    idempotency: Mutex<HashMap<String, IdempotencyCache>>,
     blind_secrets: Mutex<HashMap<String, Vec<String>>>,
     cancels: Mutex<HashMap<String, CancelHandle>>,
 }
@@ -56,13 +62,27 @@ impl DesktopManager {
         Self {
             host,
             helper: HelperClient::default(),
+            #[cfg(test)]
+            helper_override: None,
             next_gen: AtomicU64::new(0),
             next_touch: AtomicU64::new(0),
             agent_last_used: Mutex::default(),
             snapshots: Mutex::default(),
             screenshots: Mutex::default(),
+            idempotency: Mutex::default(),
             blind_secrets: Mutex::default(),
             cancels: Mutex::default(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_helper_program(
+        host: Arc<dyn Host>,
+        program: crate::helper::Program,
+    ) -> Self {
+        Self {
+            helper_override: Some(program),
+            ..Self::new(host)
         }
     }
 
@@ -75,6 +95,7 @@ impl DesktopManager {
         self.agent_last_used.locked().clear();
         self.snapshots.locked().clear();
         self.screenshots.locked().clear();
+        self.idempotency.locked().clear();
         self.blind_secrets.locked().clear();
         for (flag, notify) in self.cancels.locked().values() {
             flag.store(true, Ordering::Release);
@@ -94,6 +115,7 @@ impl DesktopManager {
         self.agent_last_used.locked().remove(agent_id);
         self.snapshots.locked().retain(|(a, _), _| a != agent_id);
         self.screenshots.locked().remove(agent_id);
+        self.idempotency.locked().remove(agent_id);
         self.blind_secrets.locked().remove(agent_id);
         if let Some((flag, notify)) = self.cancels.locked().remove(agent_id) {
             flag.store(true, Ordering::Release);
@@ -169,8 +191,18 @@ impl DesktopManager {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned();
-        let exe = executable(&*self.host).await?;
-        let reply = self.helper.call(exe, request).await;
+        #[cfg(test)]
+        let reply = if let Some(program) = self.helper_override.clone() {
+            self.helper.call(program, request).await
+        } else {
+            let exe = executable(&*self.host).await?;
+            self.helper.call(exe, request).await
+        };
+        #[cfg(not(test))]
+        let reply = {
+            let exe = executable(&*self.host).await?;
+            self.helper.call(exe, request).await
+        };
         if response_indicates_missing_accessibility(&kind, &reply) {
             self.host.request_accessibility_once();
         }
@@ -235,11 +267,63 @@ impl DesktopManager {
         stored.resolve_token(token).cloned()
     }
 
+    pub(crate) fn validate_state_id(
+        &self,
+        agent_id: &str,
+        window_id: u64,
+        state_id: &str,
+    ) -> DesktopResult<StoredSnapshot> {
+        let guard = self.snapshots.locked();
+        let stored = guard.get(&(agent_id.to_owned(), window_id)).ok_or_else(|| {
+            format!(
+                "[stale_state] no desktop state snapshot cached for window {window_id} to validate stateId '{state_id}'; call desktop state first"
+            )
+        })?;
+        stored.validate_state_id(state_id)?;
+        Ok(stored.clone())
+    }
+
+    pub(crate) fn latest_snapshot(&self, agent_id: &str, window_id: u64) -> Option<StoredSnapshot> {
+        self.snapshots
+            .locked()
+            .get(&(agent_id.to_owned(), window_id))
+            .cloned()
+    }
+
     pub(crate) fn latest_nodes(&self, agent_id: &str, window_id: u64) -> Option<Vec<AxNode>> {
         self.snapshots
             .locked()
             .get(&(agent_id.to_owned(), window_id))
             .map(|s| s.snapshot.nodes.clone())
+    }
+
+    pub(crate) fn check_idempotency(
+        &self,
+        agent_id: &str,
+        key: &str,
+        fingerprint: &str,
+    ) -> IdempotencyLookup {
+        self.touch_agent(agent_id);
+        self.idempotency
+            .locked()
+            .entry(agent_id.to_owned())
+            .or_default()
+            .check(key, fingerprint)
+    }
+
+    pub(crate) fn record_idempotency(
+        &self,
+        agent_id: &str,
+        key: String,
+        fingerprint: String,
+        response: Value,
+    ) {
+        self.touch_agent(agent_id);
+        self.idempotency
+            .locked()
+            .entry(agent_id.to_owned())
+            .or_default()
+            .record(key, fingerprint, response);
     }
 
     pub(crate) fn add_blind_secrets(&self, agent_id: &str, secrets: Vec<String>) {
