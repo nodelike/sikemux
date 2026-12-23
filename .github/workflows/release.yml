@@ -55,13 +55,26 @@ jobs:
       contents: read
     outputs:
       passed: ${{ steps.wait.outputs.passed }}
-      runner_shortage: ${{ steps.shortage.outputs.shortage }}
+      runner_shortage: ${{ steps.resolve.outputs.runner_shortage }}
       promotion_fast: ${{ steps.promotion.outputs.fast }}
+      linux_passed: ${{ steps.resolve.outputs.linux_passed }}
+      macos_passed: ${{ steps.resolve.outputs.macos_passed }}
+      need_gpui: ${{ steps.resolve.outputs.need_gpui }}
+      need_backdrop: ${{ steps.resolve.outputs.need_backdrop }}
+      need_helpers: ${{ steps.resolve.outputs.need_helpers }}
+      need_simulator: ${{ steps.resolve.outputs.need_simulator }}
     steps:
+      - name: Checkout workflow helpers
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
       - name: Wait for the CI run from pushing this commit
         id: wait
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          MAC_ROUTE: ${{ needs.plan.outputs.mac_route }}
         run: |
           runs="repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?event=push&head_sha=$RELEASE_SHA"
           status=""
@@ -70,6 +83,13 @@ jobs:
           run_attempt=""
           workflow_path=""
           head_sha=""
+          starved_early=false
+          linux_passed=false
+          macos_passed=false
+          need_gpui=true
+          need_backdrop=true
+          need_helpers=true
+          need_simulator=true
           while :; do
             row="$(gh api "$runs" --jq '.workflow_runs | sort_by(.created_at) | last | if . == null then "" else "\(.status // "")|\(.conclusion // "")|\(.id // "")|\(.run_attempt // "")|\(.path // "")|\(.head_sha // "")" end')"
             if [[ -z "$row" ]]; then
@@ -81,6 +101,28 @@ jobs:
               "completed success") passed=true; break ;;
               completed*) passed=false; break ;;
             esac
+            if [[ "$MAC_ROUTE" == "orchestrator" && -n "$run_id" && -n "$run_attempt" ]]; then
+              macos_starved=false
+              while IFS='=' read -r key val; do
+                case "$key" in
+                  linux_passed) linux_passed="$val" ;;
+                  macos_passed) macos_passed="$val" ;;
+                  macos_starved) macos_starved="$val" ;;
+                  need_gpui) need_gpui="$val" ;;
+                  need_backdrop) need_backdrop="$val" ;;
+                  need_helpers) need_helpers="$val" ;;
+                  need_simulator) need_simulator="$val" ;;
+                esac
+              done < <(scripts/inspect-ci-run.sh "$run_id" "$run_attempt" 2>/dev/null || true)
+              if [[ "$macos_starved" == "true" ]]; then
+                passed=false
+                starved_early=true
+                msg="Push CI run $run_id passed all Linux checks while GitHub macOS runners are starved; routing remaining macOS checks (gpui=$need_gpui, helpers=$need_helpers, simulator=$need_simulator) to sikemux/sikemux-release"
+                echo "$msg"
+                echo "$msg" >>"$GITHUB_STEP_SUMMARY"
+                break
+              fi
+            fi
             sleep 30
           done
           {
@@ -90,8 +132,15 @@ jobs:
             echo "run_attempt=$run_attempt"
             echo "workflow_path=$workflow_path"
             echo "head_sha=$head_sha"
+            echo "starved_early=$starved_early"
+            echo "linux_passed=$linux_passed"
+            echo "macos_passed=$macos_passed"
+            echo "need_gpui=$need_gpui"
+            echo "need_backdrop=$need_backdrop"
+            echo "need_helpers=$need_helpers"
+            echo "need_simulator=$need_simulator"
           } >>"$GITHUB_OUTPUT"
-          echo "CI from the push passed: $passed${conclusion:+ ($conclusion)}" >>"$GITHUB_STEP_SUMMARY"
+          echo "CI from the push passed: $passed${conclusion:+ ($conclusion)}${starved_early:+ (starved_early=$starved_early)}" >>"$GITHUB_STEP_SUMMARY"
 
       - name: Check whether this tag is a pure promotion of a green main commit
         id: promotion
@@ -141,23 +190,11 @@ jobs:
           fi
           echo "fast=$fast" >>"$GITHUB_OUTPUT"
 
-      - name: Checkout
+      - name: Check whether CI only lost runners and resolve remaining checks
+        id: resolve
         if: >-
-          github.event_name == 'workflow_dispatch' &&
           steps.wait.outputs.passed != 'true' &&
-          (steps.wait.outputs.conclusion == 'failure' || steps.wait.outputs.conclusion == 'cancelled') &&
-          steps.wait.outputs.run_id != ''
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Check whether CI only lost runners
-        id: shortage
-        if: >-
-          github.event_name == 'workflow_dispatch' &&
-          steps.wait.outputs.passed != 'true' &&
-          (steps.wait.outputs.conclusion == 'failure' || steps.wait.outputs.conclusion == 'cancelled') &&
-          steps.wait.outputs.run_id != ''
+          steps.promotion.outputs.fast != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -166,15 +203,58 @@ jobs:
           CI_RUN_ATTEMPT: ${{ steps.wait.outputs.run_attempt }}
           CI_WORKFLOW_PATH: ${{ steps.wait.outputs.workflow_path }}
           CI_HEAD_SHA: ${{ steps.wait.outputs.head_sha }}
+          STARVED_EARLY: ${{ steps.wait.outputs.starved_early }}
+          WAIT_LINUX_PASSED: ${{ steps.wait.outputs.linux_passed }}
+          WAIT_MACOS_PASSED: ${{ steps.wait.outputs.macos_passed }}
+          WAIT_NEED_GPUI: ${{ steps.wait.outputs.need_gpui }}
+          WAIT_NEED_BACKDROP: ${{ steps.wait.outputs.need_backdrop }}
+          WAIT_NEED_HELPERS: ${{ steps.wait.outputs.need_helpers }}
+          WAIT_NEED_SIMULATOR: ${{ steps.wait.outputs.need_simulator }}
         run: |
-          if scripts/is-runner-shortage.sh "$CI_RUN_ID" "$CI_RUN_ATTEMPT" "$CI_WORKFLOW_PATH" "$CI_HEAD_SHA"; then
-            echo "shortage=true" >>"$GITHUB_OUTPUT"
-            msg="CI run $CI_RUN_ID (attempt $CI_RUN_ATTEMPT) ended $CI_CONCLUSION only from unacquired runners; letting Release's Checks job run instead of cancelling"
-            echo "$msg"
-            echo "$msg" >>"$GITHUB_STEP_SUMMARY"
-          else
-            echo "shortage=false" >>"$GITHUB_OUTPUT"
+          runner_shortage=false
+          linux_passed=false
+          macos_passed=false
+          need_gpui=true
+          need_backdrop=true
+          need_helpers=true
+          need_simulator=true
+
+          if [[ "$STARVED_EARLY" == "true" ]]; then
+            runner_shortage=true
+            linux_passed="$WAIT_LINUX_PASSED"
+            macos_passed="$WAIT_MACOS_PASSED"
+            need_gpui="$WAIT_NEED_GPUI"
+            need_backdrop="$WAIT_NEED_BACKDROP"
+            need_helpers="$WAIT_NEED_HELPERS"
+            need_simulator="$WAIT_NEED_SIMULATOR"
+          elif [[ -n "$CI_RUN_ID" && ("$CI_CONCLUSION" == "failure" || "$CI_CONCLUSION" == "cancelled") ]]; then
+            if scripts/is-runner-shortage.sh "$CI_RUN_ID" "$CI_RUN_ATTEMPT" "$CI_WORKFLOW_PATH" "$CI_HEAD_SHA"; then
+              runner_shortage=true
+              while IFS='=' read -r key val; do
+                case "$key" in
+                  linux_passed) linux_passed="$val" ;;
+                  macos_passed) macos_passed="$val" ;;
+                  need_gpui) need_gpui="$val" ;;
+                  need_backdrop) need_backdrop="$val" ;;
+                  need_helpers) need_helpers="$val" ;;
+                  need_simulator) need_simulator="$val" ;;
+                esac
+              done < <(scripts/inspect-ci-run.sh "$CI_RUN_ID" "$CI_RUN_ATTEMPT" 2>/dev/null || true)
+              msg="CI run $CI_RUN_ID (attempt $CI_RUN_ATTEMPT) ended $CI_CONCLUSION only from unacquired runners (linux_passed=$linux_passed, macos_passed=$macos_passed, need_gpui=$need_gpui, need_helpers=$need_helpers, need_simulator=$need_simulator)"
+              echo "$msg"
+              echo "$msg" >>"$GITHUB_STEP_SUMMARY"
+            fi
           fi
+
+          {
+            echo "runner_shortage=$runner_shortage"
+            echo "linux_passed=$linux_passed"
+            echo "macos_passed=$macos_passed"
+            echo "need_gpui=$need_gpui"
+            echo "need_backdrop=$need_backdrop"
+            echo "need_helpers=$need_helpers"
+            echo "need_simulator=$need_simulator"
+          } >>"$GITHUB_OUTPUT"
 
       # A nightly started by hand on a commit that failed CI has nothing to ship, unless CI only
       # lost runners without any real failure.
@@ -182,7 +262,7 @@ jobs:
         if: >-
           github.event_name == 'workflow_dispatch' &&
           steps.wait.outputs.passed != 'true' &&
-          steps.shortage.outputs.shortage != 'true'
+          steps.resolve.outputs.runner_shortage != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -224,11 +304,14 @@ jobs:
     needs: [plan, pushed-checks]
     # Also when the wait above timed out, so a slow CI run costs time, never the release. A nightly
     # from main has only CI's verdict: a red one ends it, unless CI only lost runners, in which
-    # case Release runs Checks itself for that commit.
+    # case Release runs Checks itself for that commit. When mac_route is orchestrator, macOS checks
+    # run in mac-checks via sikemux/sikemux-release and this job runs only Linux checks (or skips
+    # entirely if pushed CI's Linux checks already passed).
     if: >-
       ${{ !cancelled() && (github.event_name == 'push' || needs.pushed-checks.outputs.runner_shortage == 'true') &&
       needs.plan.result == 'success' && needs.pushed-checks.outputs.passed != 'true' &&
-      needs.pushed-checks.outputs.promotion_fast != 'true' }}
+      needs.pushed-checks.outputs.promotion_fast != 'true' &&
+      !(needs.plan.outputs.mac_route == 'orchestrator' && needs.pushed-checks.outputs.linux_passed == 'true') }}
     permissions:
       actions: write
       contents: read
@@ -238,6 +321,59 @@ jobs:
     secrets: inherit
     with:
       ref: ${{ inputs.sha || github.sha }}
+      skip_macos: ${{ needs.plan.outputs.mac_route == 'orchestrator' }}
+
+  # Runs after mac-orchestrate so sikemux-mac-host finishes building without slot contention
+  # and immediately reuses its warm target/ and local sccache for macOS checks.
+  mac-checks:
+    name: macOS checks (sikemux-release)
+    needs: [plan, pushed-checks, mac-orchestrate]
+    if: >-
+      ${{ !cancelled() && needs.plan.result == 'success' &&
+      needs.plan.outputs.mac_route == 'orchestrator' &&
+      needs.mac-orchestrate.result == 'success' &&
+      (github.event_name == 'push' || needs.pushed-checks.outputs.runner_shortage == 'true') &&
+      needs.pushed-checks.outputs.passed != 'true' &&
+      needs.pushed-checks.outputs.promotion_fast != 'true' &&
+      needs.pushed-checks.outputs.macos_passed != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout orchestrator helper
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run macOS checks on sikemux/sikemux-release
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_ORCHESTRATOR_TOKEN }}
+          RELEASE_ORCHESTRATOR_TOKEN: ${{ secrets.RELEASE_ORCHESTRATOR_TOKEN }}
+          MAC_RUNNER_OVERRIDE: ${{ inputs.mac_runner || 'auto' }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          CHANNEL: ${{ needs.plan.outputs.channel }}
+          NEED_GPUI: ${{ needs.pushed-checks.outputs.need_gpui || 'true' }}
+          NEED_BACKDROP: ${{ needs.pushed-checks.outputs.need_backdrop || 'true' }}
+          NEED_HELPERS: ${{ needs.pushed-checks.outputs.need_helpers || 'true' }}
+          NEED_SIMULATOR: ${{ needs.pushed-checks.outputs.need_simulator || 'true' }}
+        run: |
+          probe="$(./scripts/probe-mac-runner.sh)"
+          mode="$(sed -n 's/^mac_build_mode=//p' <<<"$probe")"
+          cloud="$(sed -n 's/^mac_cloud_runner=//p' <<<"$probe")"
+          reason="$(sed -n 's/^mac_probe_reason=//p' <<<"$probe")"
+          echo "macOS checks runner probe: mode=$mode, cloud=$cloud - $reason" | tee -a "$GITHUB_STEP_SUMMARY"
+          ./scripts/dispatch-mac-release.sh \
+            --kind checks \
+            --sha "$RELEASE_SHA" \
+            --version "$VERSION" \
+            --channel "$CHANNEL" \
+            --build-mode "$mode" \
+            --cloud-runner "$cloud" \
+            --run-gpui "$NEED_GPUI" \
+            --run-backdrop "$NEED_BACKDROP" \
+            --run-helpers "$NEED_HELPERS" \
+            --run-simulator "$NEED_SIMULATOR"
 
   plan:
     name: Plan the release
@@ -1254,6 +1390,7 @@ jobs:
         sentry,
         pushed-checks,
         checks,
+        mac-checks,
         promotion-checks,
       ]
     if: >-
@@ -1262,8 +1399,12 @@ jobs:
       needs.build-linux.result == 'success' && needs.build-arch.result == 'success' &&
       needs.sentry.result == 'success' && needs.build-host.result == 'success' &&
       needs.sign-host.result == 'success' && needs.rehearsal.result == 'success' &&
-      (needs.pushed-checks.outputs.passed == 'true' || needs.checks.result == 'success' ||
-      needs.promotion-checks.result == 'success')
+      (needs.pushed-checks.outputs.passed == 'true' ||
+      needs.promotion-checks.result == 'success' ||
+      (needs.plan.outputs.mac_route == 'github' && needs.checks.result == 'success') ||
+      (needs.plan.outputs.mac_route == 'orchestrator' &&
+      (needs.pushed-checks.outputs.linux_passed == 'true' || needs.checks.result == 'success') &&
+      (needs.pushed-checks.outputs.macos_passed == 'true' || needs.mac-checks.result == 'success')))
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:

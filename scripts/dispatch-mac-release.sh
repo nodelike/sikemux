@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Dispatch a macOS or iOS release build to private sikemux/sikemux-release,
-# hand off the planned version/notes via an ephemeral draft release, wait for
-# completion (cancelling and retrying on cloud if the own Mac runner stalls in
-# queue >180s), and download final desktop artifacts when --kind desktop.
+# Dispatch a macOS desktop release, macOS release checks, or iOS release build to
+# private sikemux/sikemux-release, hand off the planned version/notes via an ephemeral
+# draft release when needed, wait for completion (cancelling and retrying on cloud if
+# the own Mac runner stalls in queue >180s), and download final desktop artifacts when
+# --kind desktop.
 set -euo pipefail
 
 ORCHESTRATOR_REPO="${ORCHESTRATOR_REPO:-sikemux/sikemux-release}"
@@ -19,6 +20,10 @@ BUILD_MODE="host"
 CLOUD_RUNNER="blacksmith-6vcpu-macos-26"
 PLAN_TAR=""
 OUT_DIR=""
+RUN_GPUI="true"
+RUN_BACKDROP="true"
+RUN_HELPERS="true"
+RUN_SIMULATOR="false"
 
 while (($# > 0)); do
   case "$1" in
@@ -32,23 +37,43 @@ while (($# > 0)); do
     --cloud-runner) CLOUD_RUNNER="$2"; shift 2 ;;
     --plan-tar) PLAN_TAR="$2"; shift 2 ;;
     --out-dir) OUT_DIR="$2"; shift 2 ;;
+    --run-gpui) RUN_GPUI="$2"; shift 2 ;;
+    --run-backdrop) RUN_BACKDROP="$2"; shift 2 ;;
+    --run-helpers) RUN_HELPERS="$2"; shift 2 ;;
+    --run-simulator) RUN_SIMULATOR="$2"; shift 2 ;;
     *) echo "::error::Unknown option: $1" >&2; exit 2 ;;
   esac
 done
 
 [[ -n "${GH_TOKEN:-}" ]] || { echo "::error::GH_TOKEN (RELEASE_ORCHESTRATOR_TOKEN) is required" >&2; exit 1; }
-[[ "$KIND" == "desktop" || "$KIND" == "ios" ]] || { echo "::error::--kind must be desktop or ios" >&2; exit 2; }
-[[ -n "$SOURCE_SHA" && -n "$VERSION" && -f "$PLAN_TAR" ]] || { echo "::error::--sha, --version, and --plan-tar are required" >&2; exit 2; }
+[[ "$KIND" == "desktop" || "$KIND" == "ios" || "$KIND" == "checks" ]] || { echo "::error::--kind must be desktop, ios, or checks" >&2; exit 2; }
+[[ -n "$SOURCE_SHA" ]] || { echo "::error::--sha is required" >&2; exit 2; }
 
 if [[ "$KIND" == "desktop" ]]; then
+  [[ -n "$VERSION" && -f "$PLAN_TAR" ]] || { echo "::error::--version and --plan-tar are required for desktop" >&2; exit 2; }
   [[ "$CHANNEL" == "nightly" || "$CHANNEL" == "stable" ]] || { echo "::error::--channel must be nightly or stable for desktop" >&2; exit 2; }
   [[ -n "$OUT_DIR" ]] || { echo "::error::--out-dir is required for desktop" >&2; exit 2; }
   WORKFLOW_FILE="release-mac.yml"
   PLAN_ASSET_NAME="release-plan.tar"
-else
+elif [[ "$KIND" == "ios" ]]; then
+  [[ -n "$VERSION" && -f "$PLAN_TAR" ]] || { echo "::error::--version and --plan-tar are required for ios" >&2; exit 2; }
   [[ -n "$BUILD_NUM" && -n "$SHORT_COMMIT" ]] || { echo "::error::--build and --commit are required for ios" >&2; exit 2; }
   WORKFLOW_FILE="release-ios.yml"
   PLAN_ASSET_NAME="phone-plan.tar"
+else
+  [[ "$CHANNEL" == "nightly" || "$CHANNEL" == "stable" ]] || { echo "::error::--channel must be nightly or stable for checks" >&2; exit 2; }
+  if [[ "$CHANNEL" == "stable" && -z "$VERSION" ]]; then
+    echo "::error::--version is required for stable checks" >&2
+    exit 2
+  fi
+  for flag_val in "$RUN_GPUI" "$RUN_BACKDROP" "$RUN_HELPERS" "$RUN_SIMULATOR"; do
+    [[ "$flag_val" == "true" || "$flag_val" == "false" ]] || {
+      echo "::error::check flags must be true or false (got: $flag_val)" >&2
+      exit 2
+    }
+  done
+  WORKFLOW_FILE="checks-macos.yml"
+  PLAN_ASSET_NAME=""
 fi
 
 CORRELATION_ID="${KIND}-${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-1}-$(date -u +%s)-$RANDOM"
@@ -62,27 +87,29 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "Creating ephemeral draft handoff release $HANDOFF_TAG on $ORCHESTRATOR_REPO"
-release_json="$(gh api -X POST "repos/$ORCHESTRATOR_REPO/releases" \
-  -f "tag_name=$HANDOFF_TAG" \
-  -f "target_commitish=main" \
-  -f "name=Handoff $CORRELATION_ID" \
-  -f "body=Ephemeral release plan handoff for $KIND $VERSION ($SOURCE_SHA)" \
-  -F "draft=true" \
-  -F "prerelease=true")"
-HANDOFF_RELEASE_ID="$(jq -r '.id' <<<"$release_json")"
-upload_url="$(jq -r '.upload_url' <<<"$release_json" | sed 's/{?name,label}$//')"
-[[ -n "$HANDOFF_RELEASE_ID" && "$HANDOFF_RELEASE_ID" != "null" ]] || {
-  echo "::error::Failed to create ephemeral handoff release on $ORCHESTRATOR_REPO" >&2
-  exit 1
-}
+if [[ -n "$PLAN_ASSET_NAME" ]]; then
+  echo "Creating ephemeral draft handoff release $HANDOFF_TAG on $ORCHESTRATOR_REPO"
+  release_json="$(gh api -X POST "repos/$ORCHESTRATOR_REPO/releases" \
+    -f "tag_name=$HANDOFF_TAG" \
+    -f "target_commitish=main" \
+    -f "name=Handoff $CORRELATION_ID" \
+    -f "body=Ephemeral release plan handoff for $KIND $VERSION ($SOURCE_SHA)" \
+    -F "draft=true" \
+    -F "prerelease=true")"
+  HANDOFF_RELEASE_ID="$(jq -r '.id' <<<"$release_json")"
+  upload_url="$(jq -r '.upload_url' <<<"$release_json" | sed 's/{?name,label}$//')"
+  [[ -n "$HANDOFF_RELEASE_ID" && "$HANDOFF_RELEASE_ID" != "null" ]] || {
+    echo "::error::Failed to create ephemeral handoff release on $ORCHESTRATOR_REPO" >&2
+    exit 1
+  }
 
-curl -fsS -X POST \
-  -H "Authorization: Bearer $GH_TOKEN" \
-  -H "Accept: application/vnd.github+json" \
-  -H "Content-Type: application/x-tar" \
-  --data-binary "@$PLAN_TAR" \
-  "${upload_url}?name=${PLAN_ASSET_NAME}" >/dev/null
+  curl -fsS -X POST \
+    -H "Authorization: Bearer $GH_TOKEN" \
+    -H "Accept: application/vnd.github+json" \
+    -H "Content-Type: application/x-tar" \
+    --data-binary "@$PLAN_TAR" \
+    "${upload_url}?name=${PLAN_ASSET_NAME}" >/dev/null
+fi
 
 PREV_RUN_ID=""
 
@@ -93,15 +120,25 @@ dispatch_and_wait() {
     -R "$ORCHESTRATOR_REPO"
     --ref main
     -f "source_sha=$SOURCE_SHA"
-    -f "version=$VERSION"
     -f "correlation_id=$CORRELATION_ID"
     -f "build_mode=$mode"
     -f "cloud_runner=$CLOUD_RUNNER"
   )
+  if [[ -n "$VERSION" ]]; then
+    dispatch_args+=(-f "version=$VERSION")
+  fi
   if [[ "$KIND" == "desktop" ]]; then
     dispatch_args+=(-f "channel=$CHANNEL")
-  else
+  elif [[ "$KIND" == "ios" ]]; then
     dispatch_args+=(-f "build=$BUILD_NUM" -f "commit=$SHORT_COMMIT")
+  else
+    dispatch_args+=(
+      -f "channel=$CHANNEL"
+      -f "run_gpui=$RUN_GPUI"
+      -f "run_backdrop=$RUN_BACKDROP"
+      -f "run_helpers=$RUN_HELPERS"
+      -f "run_simulator=$RUN_SIMULATOR"
+    )
   fi
 
   echo "Dispatching $ORCHESTRATOR_REPO/$WORKFLOW_FILE (mode=$mode, cloud_runner=$CLOUD_RUNNER, correlation=$CORRELATION_ID)"
