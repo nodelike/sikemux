@@ -204,7 +204,7 @@ struct VoiceCallSheet: View {
 
     private var phaseColor: Color {
         switch call.phase {
-        case .listening: palette.ink
+        case .listening, .unknown: palette.ink
         case .thinking: palette.warn
         case .speaking: palette.accent
         case .bargeIn: palette.live
