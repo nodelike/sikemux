@@ -20,6 +20,74 @@ const API: &str = "https://api.anthropic.com";
 const PROGRAM: &str = "cedar_ember";
 const SPEND_TIMEOUT: Duration = Duration::from_secs(25);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SubscriptionState {
+    Active,
+    PastDue,
+    Expired,
+    Unknown,
+}
+
+/// Checks Claude's OAuth profile to distinguish an active plan from a past-due or ended one.
+/// Network, auth, or rate-limit failures return `Unknown` so transient errors never flag a
+/// healthy account as unpaid.
+pub(super) async fn subscription_state(
+    program: &Path,
+    config_path: Option<&str>,
+) -> SubscriptionState {
+    let version = version(program).await;
+    let Ok(profile) = ask(program, config_path, |client, token| {
+        signed(
+            client.get(format!("{API}/api/oauth/profile")),
+            token,
+            &version,
+        )
+    })
+    .await
+    else {
+        return SubscriptionState::Unknown;
+    };
+    parse_subscription_state(&profile)
+}
+
+pub(super) fn parse_subscription_state(profile: &Value) -> SubscriptionState {
+    let status = profile
+        .pointer("/organization/subscription_status")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .map(str::to_ascii_lowercase);
+    match status.as_deref() {
+        Some("past_due" | "unpaid") => return SubscriptionState::PastDue,
+        Some("canceled" | "cancelled" | "expired" | "incomplete_expired" | "paused") => {
+            return SubscriptionState::Expired
+        }
+        Some("active" | "trialing") => return SubscriptionState::Active,
+        _ => {}
+    }
+    let org_type = profile
+        .pointer("/organization/organization_type")
+        .and_then(Value::as_str)
+        .map(str::trim);
+    let billing_type = profile
+        .pointer("/organization/billing_type")
+        .and_then(Value::as_str)
+        .map(str::trim);
+    let has_max = profile
+        .pointer("/account/has_claude_max")
+        .and_then(Value::as_bool);
+    let has_pro = profile
+        .pointer("/account/has_claude_pro")
+        .and_then(Value::as_bool);
+    if org_type == Some("claude_free")
+        && billing_type.is_none_or(|kind| kind == "none")
+        && has_max != Some(true)
+        && has_pro != Some(true)
+    {
+        return SubscriptionState::Expired;
+    }
+    SubscriptionState::Unknown
+}
+
 /// The resets the account holds, or none when Claude offers it none or could not be asked.
 pub async fn read(
     program: &Path,
@@ -491,5 +559,69 @@ mod tests {
             [("Weekly reset", 1, false), ("Fable reset", 2, false)]
         );
         assert_eq!(resets.left, 3);
+    }
+
+    #[test]
+    fn profile_subscription_state_detects_past_due_canceled_active_and_unknown() {
+        let past_due = serde_json::json!({
+            "account": { "has_claude_max": true, "has_claude_pro": false },
+            "organization": {
+                "organization_type": "claude_max",
+                "billing_type": "stripe_subscription",
+                "subscription_status": "past_due",
+            }
+        });
+        assert_eq!(
+            parse_subscription_state(&past_due),
+            SubscriptionState::PastDue
+        );
+
+        let canceled = serde_json::json!({
+            "account": { "has_claude_max": false, "has_claude_pro": false },
+            "organization": {
+                "organization_type": "claude_free",
+                "billing_type": "none",
+                "subscription_status": "canceled",
+            }
+        });
+        assert_eq!(
+            parse_subscription_state(&canceled),
+            SubscriptionState::Expired
+        );
+
+        let free_without_status = serde_json::json!({
+            "account": { "has_claude_max": false, "has_claude_pro": false },
+            "organization": {
+                "organization_type": "claude_free",
+                "billing_type": "none",
+                "subscription_status": null,
+            }
+        });
+        assert_eq!(
+            parse_subscription_state(&free_without_status),
+            SubscriptionState::Expired
+        );
+
+        let active = serde_json::json!({
+            "account": { "has_claude_max": true, "has_claude_pro": false },
+            "organization": {
+                "organization_type": "claude_max",
+                "billing_type": "stripe_subscription",
+                "subscription_status": "active",
+            }
+        });
+        assert_eq!(parse_subscription_state(&active), SubscriptionState::Active);
+
+        let enterprise_unknown = serde_json::json!({
+            "account": { "has_claude_max": false, "has_claude_pro": false },
+            "organization": {
+                "organization_type": "claude_enterprise",
+                "billing_type": "invoice",
+            }
+        });
+        assert_eq!(
+            parse_subscription_state(&enterprise_unknown),
+            SubscriptionState::Unknown
+        );
     }
 }

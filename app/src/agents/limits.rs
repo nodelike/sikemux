@@ -21,10 +21,10 @@ use sikemux_calls::agent_accounts::UsedReset;
 use sikemux_calls::agent_accounts::UsingReset;
 use sikemux_calls::call;
 use sikemux_calls::params::NoParams;
-use sikemux_view::agent_accounts::Profile;
-use sikemux_view::agent_accounts::ResetKind;
-use sikemux_view::agent_accounts::ResetOutcome;
-use sikemux_view::agent_accounts::UsageWindow;
+use sikemux_view::agent_accounts::{
+    Profile, ResetKind, ResetOutcome, Usage, UsageWindow, SUBSCRIPTION_EXPIRED,
+    SUBSCRIPTION_PAST_DUE,
+};
 use sikemux_view::workspace::LauncherInfo;
 
 use crate::core::Target;
@@ -161,6 +161,12 @@ impl Shown<'_> {
         self.usage?.usage.as_ref()?.tier.as_deref()
     }
 
+    fn is_subscription_inactive(&self) -> bool {
+        self.usage
+            .and_then(|usage| usage.usage.as_ref())
+            .is_some_and(Usage::is_subscription_inactive)
+    }
+
     fn resets(&self) -> &[ResetKind] {
         (self.usage)
             .and_then(|usage| usage.usage.as_ref()?.resets.as_ref())
@@ -188,10 +194,19 @@ impl Shown<'_> {
         let Some(usage) = self.usage else {
             return t!("Not read yet").into();
         };
-        match (&usage.problem, &usage.usage) {
-            (Some(_), _) => t!("Could not read").into(),
-            (None, Some(_)) => t!("No plan limits").into(),
-            (None, None) => t!("Not read yet").into(),
+        match (
+            &usage.problem,
+            usage
+                .usage
+                .as_ref()
+                .and_then(|usage| usage.unavailable_reason.as_deref()),
+            &usage.usage,
+        ) {
+            (_, Some(SUBSCRIPTION_PAST_DUE), _) => t!("Payment past due").into(),
+            (_, Some(SUBSCRIPTION_EXPIRED), _) => t!("Subscription ended").into(),
+            (Some(_), _, _) => t!("Could not read").into(),
+            (None, _, Some(_)) => t!("No plan limits").into(),
+            (None, _, None) => t!("Not read yet").into(),
         }
     }
 
@@ -710,6 +725,23 @@ fn rest_row(view: &View, agent: &Agent, shown: &Shown, numbers: f32, cx: &App) -
             .child(go(t!("Sign in"), cx))
             .into_any_element();
     }
+    if shown.is_subscription_inactive() {
+        let label = match shown.no_limits_reason().as_deref() {
+            Some(SUBSCRIPTION_EXPIRED) => t!("Ended"),
+            _ => t!("Past due"),
+        };
+        return row
+            .tooltip(ui::tooltip(
+                shown.no_limits_reason().unwrap_or_else(|| shown.nothing()),
+            ))
+            .child(div().flex_1())
+            .child(
+                ui::text(label, TEXT_3XS_H, FontWeight::MEDIUM)
+                    .flex_none()
+                    .text_color(t.warn),
+            )
+            .into_any_element();
+    }
     let Some((_, main)) = limits.first() else {
         return row
             .tooltip(ui::tooltip(
@@ -726,6 +758,10 @@ fn rest_row(view: &View, agent: &Agent, shown: &Shown, numbers: f32, cx: &App) -
             )
             .into_any_element();
     };
+    let stale = shown.stale(view.now);
+    let used_of = |window: &UsageWindow| {
+        (!(stale && window.is_past_reset(view.now))).then(|| window.used_at(view.now))
+    };
     let second = limits.get(1).map(|(_, window)| *window);
     let rulers = div()
         .flex_1()
@@ -733,9 +769,13 @@ fn rest_row(view: &View, agent: &Agent, shown: &Shown, numbers: f32, cx: &App) -
         .flex()
         .flex_col()
         .gap(px(2.))
-        .child(ruler(Some(main.used_at(view.now)), t).h(px(8.)))
-        .children(second.map(|window| ruler(Some(window.used_at(view.now)), t).h(px(3.))));
-    let percent = |window: &UsageWindow| format!("{}%", window.used_at(view.now).round());
+        .child(ruler(used_of(main), t).h(px(8.)))
+        .children(second.map(|window| ruler(used_of(window), t).h(px(3.))));
+    let figure = |window: &UsageWindow, weight: FontWeight, quiet: Hsla| match used_of(window) {
+        Some(used) => ui::text(format!("{}%", used.round()), TEXT_2XS, weight)
+            .text_color(left_ink(used, t, quiet)),
+        None => ui::text("–", TEXT_2XS, weight).text_color(t.text_tertiary),
+    };
     let figures = div()
         .flex_none()
         .w(px(numbers))
@@ -744,20 +784,8 @@ fn rest_row(view: &View, agent: &Agent, shown: &Shown, numbers: f32, cx: &App) -
         .items_baseline()
         .gap(px(4.))
         .font_features(theme::tabular())
-        .child(
-            ui::text(percent(main), TEXT_2XS, FontWeight::MEDIUM).text_color(left_ink(
-                main.used_at(view.now),
-                t,
-                t.text_primary,
-            )),
-        )
-        .children(second.map(|window| {
-            ui::text(percent(window), TEXT_2XS, FontWeight::NORMAL).text_color(left_ink(
-                window.used_at(view.now),
-                t,
-                t.text_tertiary,
-            ))
-        }));
+        .child(figure(main, FontWeight::MEDIUM, t.text_primary))
+        .children(second.map(|window| figure(window, FontWeight::NORMAL, t.text_tertiary)));
     row.child(rulers).child(figures).into_any_element()
 }
 
@@ -781,26 +809,29 @@ fn window_label(label: impl Into<SharedString>, cx: &App) -> Div {
         .text_color(Tokens::get(cx).text_secondary)
 }
 
-fn percent_cell(window: &UsageWindow, now: u64, width: f32, cx: &App) -> Div {
+fn percent_cell(window: &UsageWindow, now: u64, unverified: bool, width: f32, cx: &App) -> Div {
     let t = Tokens::get(cx);
-    let used = window.used_at(now);
-    div()
+    let cell = div()
         .flex_none()
         .w(px(width))
         .flex()
         .justify_end()
-        .overflow_hidden()
-        .child(
-            ui::text(
-                format!("{}%", used.round().min(100.)),
-                TEXT_2XS,
-                FontWeight::NORMAL,
-            )
-            .text_color(match used {
-                used if used < 70. => t.text_primary,
-                used => signal(used, t),
-            }),
+        .overflow_hidden();
+    if unverified {
+        return cell.child(ui::text("–", TEXT_2XS, FontWeight::NORMAL).text_color(t.text_tertiary));
+    }
+    let used = window.used_at(now);
+    cell.child(
+        ui::text(
+            format!("{}%", used.round().min(100.)),
+            TEXT_2XS,
+            FontWeight::NORMAL,
         )
+        .text_color(match used {
+            used if used < 70. => t.text_primary,
+            used => signal(used, t),
+        }),
+    )
 }
 
 /// When the window is back. Past its reset with reads failing it says how old the reading is,
@@ -1034,28 +1065,42 @@ fn account_line(
             .into_any_element();
     }
     let windows = shown.windows();
+    let stale = shown.stale(view.now);
+    let inactive = shown.is_subscription_inactive();
     let age = shown.age(view.now);
     let label_width = scaled(LABEL_WIDTH, cx);
     let percent_width = scaled(PERCENT_WIDTH, cx);
     let when_width = scaled(WHEN_WIDTH, cx);
     let lines = match windows.is_empty() {
+        true if inactive => line(WINDOW_LINE).child(
+            ui::text(shown.nothing(), TEXT_3XS_H, FontWeight::MEDIUM)
+                .flex_none()
+                .text_color(t.warn),
+        ),
         true => line(WINDOW_LINE).child(note(shown.nothing(), cx)),
         false => div()
             .flex()
             .flex_col()
             .font_features(theme::tabular())
             .children(windows.iter().enumerate().map(|(index, (label, window))| {
+                let unverified = stale && window.is_past_reset(view.now);
                 let when_id =
                     SharedString::from(format!("limits-when-{}-{key}-{index}", agent.provider));
                 line(WINDOW_LINE)
                     .child(window_label(label.clone(), cx).w(px(label_width)))
                     .child(
-                        ruler(Some(window.used_at(view.now)), t)
+                        ruler((!unverified).then(|| window.used_at(view.now)), t)
                             .flex_1()
                             .min_w_0()
                             .h(px(8.)),
                     )
-                    .child(percent_cell(window, view.now, percent_width, cx))
+                    .child(percent_cell(
+                        window,
+                        view.now,
+                        unverified,
+                        percent_width,
+                        cx,
+                    ))
                     .child(when_cell(
                         when_id,
                         window,
@@ -1067,7 +1112,10 @@ fn account_line(
             })),
     };
     let smart = view.smart && agent.accounts.len() > 1;
-    let target = shown.profile.filter(|_| !smart && !in_use).cloned();
+    let target = shown
+        .profile
+        .filter(|_| !smart && !in_use && !inactive)
+        .cloned();
     let pickable = target.is_some();
     let names = line(NAME_LINE)
         .mb(px(NAME_GAP))
@@ -1093,6 +1141,11 @@ fn account_line(
         });
     frame()
         .group(group)
+        .when(inactive, |account| {
+            account.tooltip(ui::tooltip(
+                shown.no_limits_reason().unwrap_or_else(|| shown.nothing()),
+            ))
+        })
         .when_some(target, |account, target| {
             account
                 .hover(|account| account.bg(t.surface_hover))

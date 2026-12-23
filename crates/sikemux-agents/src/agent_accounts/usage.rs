@@ -13,7 +13,8 @@ use sikemux_process::command::AsyncCommand;
 use sikemux_process::sync::Locked;
 use sikemux_pty::user_shell::login_shell_environment;
 pub use sikemux_view::agent_accounts::{
-    ResetKind, ResetOutcome, Resets, Usage, UsageResetAt, UsageWindow,
+    ResetKind, ResetOutcome, Resets, Usage, UsageResetAt, UsageWindow, SUBSCRIPTION_EXPIRED,
+    SUBSCRIPTION_PAST_DUE,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -271,7 +272,7 @@ pub fn note_live(provider: &str, config_path: Option<&str>, live: Vec<UsageWindo
                 light: false,
             },
         });
-    let mut changed = false;
+    let mut changed = reading.usage.unavailable_reason.take().is_some();
     for window in live {
         match (reading.usage.windows.iter_mut()).find(|kept| kept.label == window.label) {
             Some(kept) => {
@@ -293,6 +294,7 @@ pub fn note_live(provider: &str, config_path: Option<&str>, live: Vec<UsageWindo
         save(&readings);
     }
     drop(readings);
+    super::unpaid::clear(provider, config_path);
     usage_cache()
         .locked()
         .insert(key, (Instant::now(), USAGE_TTL, Ok(usage)));
@@ -519,22 +521,101 @@ pub(super) async fn renew_claude_sign_in(executable: &Path, config_path: Option<
     let _ = read_claude_usage(executable, config_path, &[]).await;
 }
 
+fn inactive_claude_usage(state: super::claude_resets::SubscriptionState) -> Option<Usage> {
+    let reason = match state {
+        super::claude_resets::SubscriptionState::PastDue => SUBSCRIPTION_PAST_DUE,
+        super::claude_resets::SubscriptionState::Expired => SUBSCRIPTION_EXPIRED,
+        super::claude_resets::SubscriptionState::Active
+        | super::claude_resets::SubscriptionState::Unknown => return None,
+    };
+    Some(Usage {
+        provider: "claude".to_owned(),
+        plan: None,
+        tier: None,
+        windows: Vec::new(),
+        unavailable_reason: Some(reason.to_owned()),
+        resets: None,
+        light: false,
+    })
+}
+
+fn record_inactive_claude(
+    config_path: Option<&str>,
+    state: super::claude_resets::SubscriptionState,
+) -> Option<Usage> {
+    let usage = inactive_claude_usage(state)?;
+    if let Some(reason) = usage.unavailable_reason.as_deref() {
+        super::unpaid::mark_with_reason("claude", config_path, reason);
+    }
+    Some(usage)
+}
+
 pub(crate) async fn claude_usage(
     executable: &Path,
     config_path: Option<&str>,
 ) -> Result<Usage, String> {
+    use super::claude_resets::{subscription_state, SubscriptionState};
+
+    let known_inactive = super::unpaid::is_unpaid("claude", config_path)
+        || last_reading("claude", config_path)
+            .is_some_and(|reading| reading.usage.is_subscription_inactive());
+    if known_inactive {
+        match subscription_state(executable, config_path).await {
+            state @ (SubscriptionState::PastDue | SubscriptionState::Expired) => {
+                if let Some(usage) = record_inactive_claude(config_path, state) {
+                    return Ok(usage);
+                }
+            }
+            SubscriptionState::Active => {
+                super::unpaid::clear("claude", config_path);
+            }
+            SubscriptionState::Unknown => {}
+        }
+    }
+
     let tier = claude_plan_name(config_path);
-    if let Some(mut usage) = super::claude_resets::usage(executable, config_path).await? {
-        usage.plan = tier.as_deref().map(str::to_ascii_lowercase);
-        usage.tier = tier;
-        return Ok(usage);
+    match super::claude_resets::usage(executable, config_path).await {
+        Ok(Some(mut usage)) => {
+            super::unpaid::clear("claude", config_path);
+            usage.plan = tier.as_deref().map(str::to_ascii_lowercase);
+            usage.tier = tier;
+            return Ok(usage);
+        }
+        Err(error) => {
+            let state = subscription_state(executable, config_path).await;
+            if let Some(usage) = record_inactive_claude(config_path, state) {
+                return Ok(usage);
+            }
+            return Err(error);
+        }
+        Ok(None) => {}
     }
-    let mut usage = claude_plan_usage(executable, config_path).await?;
-    if usage.unavailable_reason.is_none() {
-        usage.resets = super::claude_resets::read(executable, config_path, &usage.windows).await;
+
+    match claude_plan_usage(executable, config_path).await {
+        Ok(mut usage) => {
+            if !usage.windows.is_empty() && usage.unavailable_reason.is_none() {
+                super::unpaid::clear("claude", config_path);
+                usage.resets =
+                    super::claude_resets::read(executable, config_path, &usage.windows).await;
+                usage.tier = tier;
+                return Ok(usage);
+            }
+            let state = subscription_state(executable, config_path).await;
+            if let Some(inactive) = record_inactive_claude(config_path, state) {
+                return Ok(inactive);
+            }
+            // Do not keep a stale tier pill (e.g. Ultra) when Claude reported no usable limits.
+            usage.tier = None;
+            Ok(usage)
+        }
+        Err(error) => {
+            let state = subscription_state(executable, config_path).await;
+            if let Some(inactive) = record_inactive_claude(config_path, state) {
+                return Ok(inactive);
+            }
+            Err(error)
+        }
     }
-    usage.tier = tier;
-    Ok(usage)
 }
 
 /// What Claude calls the account's plan to the person, kept in its config by the CLI.

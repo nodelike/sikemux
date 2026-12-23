@@ -8,6 +8,7 @@ use crate::server::parts::Parts;
 use crate::server::serving::ServeParts;
 use crate::server::workspace_state::WorkspaceParts;
 pub use sikemux_calls::agent_accounts::Availability;
+use sikemux_calls::agent_accounts::READING_STALE_AFTER_MS;
 pub use sikemux_calls::agent_accounts::{
     Account, Authenticate, ChatAccounts, ChatAccountsParams, Choosing, Forget, InProject,
     MoveChatParams, MovedChat, NamedAccount, Picked, Removing, Smart, StayedChat, Unpicking,
@@ -426,10 +427,18 @@ fn signed_in(book: &Book, provider: &str) -> Vec<Profile> {
     (book.clone().with_built_ins().profiles.into_iter())
         .filter(|profile| profile.provider == provider)
         .filter(|profile| {
+            let config_path = profile.config_path.as_deref();
             crate::agent_accounts::profile_signed_in(provider, profile)
-                && !unpaid::is_unpaid(provider, profile.config_path.as_deref())
+                && !unpaid::is_unpaid(provider, config_path)
+                && !usage::last_reading(provider, config_path)
+                    .is_some_and(|reading| reading.usage.is_subscription_inactive())
         })
         .collect()
+}
+
+fn is_stale_past_reset(reading: &usage::Reading, now: u64) -> bool {
+    now.saturating_sub(reading.read_at) >= READING_STALE_AFTER_MS
+        && reading.usage.all_deciding_past_reset(now)
 }
 
 /// Whether `id`'s last reading is at 100% for `model`.
@@ -469,25 +478,34 @@ pub(crate) fn with_quota(book: &Book, provider: &str, chat: &Placing) -> Option<
         model: chat.model.as_deref(),
         person: true,
     };
-    let offered = offered(provider, &readings);
+    let offered = offered(provider, &readings, now);
     allocate::place(&offered, placing, now).or_else(|| {
+        let usable = |reading: &Option<usage::Reading>| {
+            !reading.as_ref().is_some_and(|reading| {
+                reading.usage.is_subscription_inactive()
+                    || allocate::full(&reading.usage, placing, now)
+            })
+        };
+        let used = |reading: &Option<usage::Reading>| {
+            reading
+                .as_ref()
+                .and_then(|reading| allocate::nearest_used(&reading.usage, placing.model, now))
+                .unwrap_or(0.0)
+        };
         let open = readings
             .iter()
             .filter(|(_, reading)| {
-                !reading
-                    .as_ref()
-                    .is_some_and(|reading| allocate::full(&reading.usage, placing, now))
-            })
-            .min_by(|(_, a), (_, b)| {
-                let used = |reading: &Option<usage::Reading>| {
-                    reading
+                usable(reading)
+                    && !reading
                         .as_ref()
-                        .and_then(|reading| {
-                            allocate::nearest_used(&reading.usage, placing.model, now)
-                        })
-                        .unwrap_or(0.0)
-                };
-                used(a).total_cmp(&used(b))
+                        .is_some_and(|reading| is_stale_past_reset(reading, now))
+            })
+            .min_by(|(_, a), (_, b)| used(a).total_cmp(&used(b)))
+            .or_else(|| {
+                readings
+                    .iter()
+                    .filter(|(_, reading)| usable(reading))
+                    .min_by(|(_, a), (_, b)| used(a).total_cmp(&used(b)))
             })?;
         Some(Placement {
             id: open.0.id.clone(),
@@ -519,13 +537,7 @@ pub(crate) fn other_agent_with_room(
             (profile, reading)
         })
         .collect();
-        let offered: Vec<Candidate> = (readings.iter())
-            .map(|(profile, reading)| Candidate {
-                id: &profile.id,
-                usage: reading.as_ref().map(|reading| &reading.usage),
-                burn: usage::burn(agent.kind, profile.config_path.as_deref()),
-            })
-            .collect();
+        let offered = offered(agent.kind, &readings, now);
         offered.iter().any(|candidate| candidate.usage.is_none())
             || allocate::place(&offered, allocate::Chat::default(), now).is_some()
     };
@@ -550,12 +562,13 @@ pub(crate) fn placement(
     let candidates: Vec<_> = (candidates(book, provider).into_iter())
         .filter(|(profile, _)| among(profile) && allowed(profile))
         .collect();
-    let offered = offered(provider, &candidates);
+    let now = sikemux_process::clock::epoch_ms();
+    let offered = offered(provider, &candidates, now);
     let placing = allocate::Chat {
         model: chat.model.as_deref(),
         person: chat.person,
     };
-    let placed = allocate::place(&offered, placing, sikemux_process::clock::epoch_ms());
+    let placed = allocate::place(&offered, placing, now);
     let chosen = book.chosen(provider);
     let chosen_allowed = (book.clone().with_built_ins().profile(&chosen)).is_some_and(allowed);
     placed.or_else(|| {
@@ -570,11 +583,17 @@ pub(crate) fn placement(
 fn offered<'a>(
     provider: &str,
     candidates: &'a [(Profile, Option<usage::Reading>)],
+    now: u64,
 ) -> Vec<Candidate<'a>> {
     (candidates.iter())
         .map(|(profile, reading)| Candidate {
             id: &profile.id,
-            usage: reading.as_ref().map(|reading| &reading.usage),
+            usage: reading
+                .as_ref()
+                .filter(|reading| {
+                    !reading.usage.is_subscription_inactive() && !is_stale_past_reset(reading, now)
+                })
+                .map(|reading| &reading.usage),
             burn: usage::burn(provider, profile.config_path.as_deref()),
         })
         .collect()
@@ -808,7 +827,11 @@ pub(super) async fn recheck_auth_expired(core: &Arc<Core>) {
                 usage::forget_lookup(&launcher.agent.provider, config_path);
                 let lookup = usage::usage(&launcher.agent.provider, &program, config_path).await;
                 note_sign_in(core, &launcher.agent.provider, config_path, &lookup);
-                if lookup.is_ok() {
+                if lookup
+                    .as_ref()
+                    .is_ok_and(|usage| !usage.is_subscription_inactive())
+                    && !unpaid::is_unpaid(&launcher.agent.provider, config_path)
+                {
                     super::hosts::machine::broadcast_harness_state(
                         core,
                         &launcher.agent.provider,
@@ -983,8 +1006,8 @@ pub(crate) async fn refill_at_limit(
         .await
         .ok()?;
     let readings = readings();
-    let offered = offered(provider, &readings);
     let now = sikemux_process::clock::epoch_ms();
+    let offered = offered(provider, &readings, now);
     let spend = allocate::reset_to_spend(&offered, launch.model.as_deref(), now)?;
     let launcher = super::workspace::LauncherId::on(provider, &spend.account).to_string();
     let using = UsingReset {
@@ -1057,11 +1080,17 @@ pub(crate) fn turn_ended(
         .and_then(|profile| profile.config_path.clone());
     let config_path = config_path.as_deref();
     match refused {
-        None if unpaid::clear(provider, config_path) => core.changed(What::View),
+        None if unpaid::clear(provider, config_path) => {
+            usage::forget(provider, config_path);
+            core.changed(What::View);
+            core.changed(What::Read(Topic::Usage));
+        }
         Some(FailureKind::SignIn) => signed_out(core, provider, config_path),
         Some(FailureKind::Payment) => {
             unpaid::mark(provider, config_path);
+            usage::forget_lookup(provider, config_path);
             core.changed(What::View);
+            core.changed(What::Read(Topic::Usage));
         }
         _ => {}
     }
@@ -1228,9 +1257,12 @@ async fn usages_read(core: &Arc<Core>, ask: bool) -> Vec<AccountUsage> {
             }
         };
         let reading = usage::last_reading(&account.provider, config_path);
+        let unpaid_reason = unpaid::reason(&account.provider, config_path);
+        let (read_at, usage, problem) =
+            resolved_account_usage(&account.provider, reading, problem, unpaid_reason);
         let only_when_read =
             !crate::agent_catalog::agent(&account.provider).is_some_and(|agent| agent.accounts);
-        let unread = reading.is_none()
+        let unread = usage.is_none()
             || problem.as_deref() == Some(crate::agent_accounts::plan_limits::NO_LIMITS);
         if only_when_read && unread {
             continue;
@@ -1240,8 +1272,8 @@ async fn usages_read(core: &Arc<Core>, ask: bool) -> Vec<AccountUsage> {
             provider: account.provider,
             label: account.label,
             signed_in: account.signed_in,
-            read_at: reading.as_ref().map(|reading| reading.read_at),
-            usage: reading.map(|reading| reading.usage),
+            read_at,
+            usage,
             problem,
             next: false,
             kept: Vec::new(),
@@ -1249,6 +1281,39 @@ async fn usages_read(core: &Arc<Core>, ask: bool) -> Vec<AccountUsage> {
     }
     mark_next(core, &mut found);
     found
+}
+
+/// Prevents a cached paid-plan reading (such as a stale Ultra snapshot) from leaking through
+/// once an account has been flagged unpaid or past due.
+fn resolved_account_usage(
+    provider: &str,
+    reading: Option<usage::Reading>,
+    problem: Option<String>,
+    unpaid_reason: Option<String>,
+) -> (Option<u64>, Option<usage::Usage>, Option<String>) {
+    if let Some(reason) = unpaid_reason {
+        if let Some(reading) = reading.filter(|reading| reading.usage.is_subscription_inactive()) {
+            return (Some(reading.read_at), Some(reading.usage), None);
+        }
+        return (
+            None,
+            Some(usage::Usage {
+                provider: provider.to_owned(),
+                plan: None,
+                tier: None,
+                windows: Vec::new(),
+                unavailable_reason: Some(reason),
+                resets: None,
+                light: false,
+            }),
+            None,
+        );
+    }
+    (
+        reading.as_ref().map(|reading| reading.read_at),
+        reading.map(|reading| reading.usage),
+        problem,
+    )
 }
 
 /// Tells the launchers what a plan lookup showed of the account's sign-in, which nothing else
@@ -1271,7 +1336,9 @@ fn note_sign_in(
                 super::hosts::machine::mark_local_auth_expired(core, provider, config_path);
             }
         }
-        Ok(_) => {
+        Ok(usage)
+            if !usage.is_subscription_inactive() && !unpaid::is_unpaid(provider, config_path) =>
+        {
             core.hosts().machines.note_auth_verified(
                 super::hosts::machine::LOCAL_KEY,
                 provider,
@@ -1310,7 +1377,7 @@ fn mark_next(core: &Core, found: &mut [AccountUsage]) {
                 (profile, reading)
             })
             .collect();
-        let offered = offered(&provider, &readings);
+        let offered = offered(&provider, &readings, now);
         for account in found
             .iter_mut()
             .filter(|account| account.provider == provider)
@@ -1743,5 +1810,110 @@ mod tests {
         status::forget(Some("antigravity"), None);
         usage::forget("antigravity", None);
         usage::forget("antigravity", Some(&acct_2_path));
+    }
+
+    #[test]
+    fn unpaid_account_overrides_stale_ultra_reading_and_recovers_when_cleared() {
+        let now = 1_800_000_000_000_u64;
+        let stale_ultra = usage::Reading {
+            read_at: now - 5 * 24 * 3_600_000,
+            usage: usage::Usage {
+                provider: "claude".into(),
+                plan: Some("ultra".into()),
+                tier: Some("Ultra".into()),
+                windows: vec![usage::UsageWindow {
+                    label: "7d".into(),
+                    scope: None,
+                    used_percent: 56.0,
+                    resets_at: Some(usage::UsageResetAt::Unix((now / 1000) - 3 * 86_400)),
+                    window_minutes: Some(10_080),
+                }],
+                unavailable_reason: None,
+                resets: None,
+                light: false,
+            },
+        };
+
+        let (read_at, resolved, problem) = resolved_account_usage(
+            "claude",
+            Some(stale_ultra.clone()),
+            Some("Claude is rate limiting these requests. Try again soon".into()),
+            Some(usage::SUBSCRIPTION_PAST_DUE.into()),
+        );
+        let resolved = resolved.expect("inactive usage");
+        assert!(read_at.is_none());
+        assert!(problem.is_none());
+        assert!(resolved.is_subscription_inactive());
+        assert!(resolved.tier.is_none());
+        assert!(resolved.plan.is_none());
+        assert!(resolved.windows.is_empty());
+        assert_eq!(
+            resolved.unavailable_reason.as_deref(),
+            Some(usage::SUBSCRIPTION_PAST_DUE)
+        );
+
+        let (recovered_at, recovered, _) =
+            resolved_account_usage("claude", Some(stale_ultra), None, None);
+        assert!(recovered_at.is_some());
+        assert_eq!(recovered.unwrap().tier.as_deref(), Some("Ultra"));
+    }
+
+    #[test]
+    fn offered_drops_stale_past_reset_and_inactive_readings_from_allocation() {
+        let now = 1_800_000_000_000_u64;
+        let profile = |id: &str| Profile {
+            id: id.into(),
+            name: id.into(),
+            provider: "claude".into(),
+            accent: "#d97757".into(),
+            executable_path: None,
+            config_path: None,
+            environment_keys: Vec::new(),
+        };
+        let stale_past_reset = usage::Reading {
+            read_at: now - 5 * 24 * 3_600_000,
+            usage: usage::Usage {
+                provider: "claude".into(),
+                plan: Some("ultra".into()),
+                tier: Some("Ultra".into()),
+                windows: vec![usage::UsageWindow {
+                    label: "7d".into(),
+                    scope: None,
+                    used_percent: 90.0,
+                    resets_at: Some(usage::UsageResetAt::Unix((now / 1000) - 86_400)),
+                    window_minutes: Some(10_080),
+                }],
+                unavailable_reason: None,
+                resets: None,
+                light: false,
+            },
+        };
+        let fresh_active = usage::Reading {
+            read_at: now - 10_000,
+            usage: usage::Usage {
+                provider: "claude".into(),
+                plan: Some("ultra".into()),
+                tier: Some("Ultra".into()),
+                windows: vec![usage::UsageWindow {
+                    label: "7d".into(),
+                    scope: None,
+                    used_percent: 40.0,
+                    resets_at: Some(usage::UsageResetAt::Unix((now / 1000) + 86_400)),
+                    window_minutes: Some(10_080),
+                }],
+                unavailable_reason: None,
+                resets: None,
+                light: false,
+            },
+        };
+        let candidates = vec![
+            (profile("stale"), Some(stale_past_reset)),
+            (profile("fresh"), Some(fresh_active)),
+        ];
+        let offered = offered("claude", &candidates, now);
+        assert!(offered[0].usage.is_none());
+        assert!(offered[1].usage.is_some());
+        let picked = allocate::place(&offered, allocate::Chat::default(), now).expect("placed");
+        assert_eq!(picked.id, "fresh");
     }
 }

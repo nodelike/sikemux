@@ -1,4 +1,8 @@
-use super::{parse_claude_usage, parse_codex_usage_result, run, UsageResetAt};
+use super::{
+    inactive_claude_usage, parse_claude_usage, parse_codex_usage_result, run, UsageResetAt,
+    SUBSCRIPTION_EXPIRED, SUBSCRIPTION_PAST_DUE,
+};
+use crate::agent_accounts::claude_resets::SubscriptionState;
 use std::path::Path;
 
 const ERROR_DETAIL_LIMIT: usize = 240;
@@ -171,4 +175,29 @@ fn codex_usage_prefers_multi_bucket_data_and_preserves_named_limits() {
         usage.windows[1].resets_at,
         Some(UsageResetAt::Unix(1787157619))
     );
+}
+
+#[test]
+fn inactive_claude_usage_clears_tier_and_windows_and_ignores_transient_states() {
+    let past_due = inactive_claude_usage(SubscriptionState::PastDue).expect("past due");
+    assert!(past_due.is_subscription_inactive());
+    assert!(past_due.tier.is_none());
+    assert!(past_due.plan.is_none());
+    assert!(past_due.windows.is_empty());
+    assert_eq!(
+        past_due.unavailable_reason.as_deref(),
+        Some(SUBSCRIPTION_PAST_DUE)
+    );
+
+    let expired = inactive_claude_usage(SubscriptionState::Expired).expect("expired");
+    assert!(expired.is_subscription_inactive());
+    assert!(expired.tier.is_none());
+    assert!(expired.windows.is_empty());
+    assert_eq!(
+        expired.unavailable_reason.as_deref(),
+        Some(SUBSCRIPTION_EXPIRED)
+    );
+
+    assert!(inactive_claude_usage(SubscriptionState::Active).is_none());
+    assert!(inactive_claude_usage(SubscriptionState::Unknown).is_none());
 }
