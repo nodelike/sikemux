@@ -2,6 +2,8 @@
 //! the call each card answers so the card can say what is asked. States, trust, counts, hand-offs
 //! and outside waits are the core's; this only shapes them for drawing.
 
+use std::collections::HashMap;
+
 use sikemux_view::calls::{CallState, PersonCall};
 use sikemux_view::chat::ChatTrigger;
 use sikemux_view::task_list::{ProjectTasks, TaskOf, TaskSection};
@@ -260,12 +262,13 @@ pub(crate) fn project(from: Sources) -> WorkBoard {
         return board;
     };
     let answered = |id: &str| !from.calls.iter().any(|call| call.id == id);
+    let holders = holders(&from);
     for item in &stream.items {
         let call = (item.ask_id.as_deref()).and_then(|id| from.calls.iter().find(|c| c.id == id));
         if item.state == WorkState::NeedsYou && item.ask_id.as_deref().is_some_and(answered) {
             continue;
         }
-        let shown = of_item(item, call.copied(), &from);
+        let shown = of_item(item, call.copied(), &holders);
         match shown.state {
             WorkState::NeedsYou => board.needs_you.push(shown),
             WorkState::Done if !item.is_done_today() => {}
@@ -277,13 +280,33 @@ pub(crate) fn project(from: Sources) -> WorkBoard {
             .cmp(&one.production)
             .then(one.since.cmp(&other.since))
     });
-    board.radar.sort_by_key(|one| std::cmp::Reverse(one.since));
+    board.radar.sort_by(|one, other| {
+        (other.since)
+            .cmp(&one.since)
+            .then_with(|| one.key.cmp(&other.key))
+    });
     board.snoozed = snoozed(&from);
     board.dropped = dropped(&from);
     board
 }
 
-fn of_item(item: &WorkStreamItem, call: Option<&PersonCall>, from: &Sources) -> WorkItem {
+/// The agent holding each task, read once so a long board is not searched for every Work.
+fn holders<'a>(from: &Sources<'a>) -> HashMap<u64, Option<&'a str>> {
+    let mut holders = HashMap::new();
+    for row in from.tasks.iter().flat_map(|tasks| &tasks.rows) {
+        if let TaskOf::Task { id } = row.of {
+            let agent = row.holder.as_ref().map(|holder| holder.agent_id.as_str());
+            holders.entry(id).or_insert(agent);
+        }
+    }
+    holders
+}
+
+fn of_item(
+    item: &WorkStreamItem,
+    call: Option<&PersonCall>,
+    holders: &HashMap<u64, Option<&str>>,
+) -> WorkItem {
     let trail = (item.baton_history.iter())
         .map(|hop| BatonHop {
             who: holder_of(&hop.actor, hop.agent),
@@ -294,14 +317,8 @@ fn of_item(item: &WorkStreamItem, call: Option<&PersonCall>, from: &Sources) -> 
         })
         .collect();
     let row_agent = (item.task_id)
-        .and_then(|id| {
-            from.tasks?
-                .rows
-                .iter()
-                .find(|row| row.of == TaskOf::Task { id })
-        })
-        .and_then(|row| row.holder.as_ref())
-        .map(|holder| holder.agent_id.clone());
+        .and_then(|id| *holders.get(&id)?)
+        .map(str::to_owned);
     let pages = call
         .map(|call| call.pages().collect::<Vec<_>>())
         .unwrap_or_default();

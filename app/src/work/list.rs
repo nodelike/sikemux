@@ -1,17 +1,20 @@
-//! The Work list: every Work in one table grouped by state, each row saying its state, who has
-//! it, and when it last moved. A filter strip narrows it to one state.
+//! The Work list: what needs the person on top, then every other Work in one feed, newest first,
+//! each row saying its state, who has it, and when it last moved. A filter strip, which stays put
+//! over the scroll, narrows it to one state. Only the rows in view are drawn, however many there are.
+
+use std::rc::Rc;
 
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::Hsla;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
     div, px, AnyElement, App, Context, Div, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, Role, SharedString, StatefulInteractiveElement, Styled, WeakEntity,
+    ListOffset, ParentElement, Role, SharedString, StatefulInteractiveElement, Styled, WeakEntity,
 };
 
 use super::model::{Lifecycle, With, WorkBoard, WorkItem, WorkState};
 use super::parts::{self, Me};
-use super::{Page, ROWS};
+use super::Page;
 use crate::icons::Icon;
 use crate::theme::{self, Tokens, SPACE_1, SPACE_1H, SPACE_2, SPACE_3, SPACE_4};
 use crate::ui::{self, Clicks};
@@ -38,62 +41,134 @@ pub(super) enum Filter {
     Standing,
 }
 
-pub(super) fn list(page: &Page, board: &WorkBoard, cx: &mut Context<Page>) -> AnyElement {
-    let this = cx.entity().downgrade();
-    let me = page.me(cx);
+/// One line of the list, named by what it shows so a redraw moves only the lines that changed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Line {
+    AllClear,
+    NeedsYou,
+    Work(String),
+    SnoozedFold,
+    Snoozed(String),
+    DroppedFold,
+    Dropped(String),
+    Teammates,
+}
+
+pub(super) fn list(page: &mut Page, board: WorkBoard, cx: &mut Context<Page>) -> AnyElement {
     let narrow = page.is_narrow();
-    let mut blocks: Vec<AnyElement> =
-        vec![filters(page, board, narrow, &this, cx).into_any_element()];
-    let standing = page.filter == Some(Filter::Standing);
-    let shown = (STATES.iter()).filter(|state| match page.filter {
-        Some(Filter::State(only)) => only == **state,
-        _ => true,
+    let teammates = (page.bench.upgrade()).is_some_and(|bench| {
+        crate::task_list::teammates_block(bench.read(cx), &page.agent, &page.bench, cx).is_some()
     });
-    let mut sections = div().flex().flex_col();
-    for &state in shown {
-        sections = sections.children(section(page, board, state, narrow, &me, &this, cx));
-        if state == WorkState::NeedsYou && !standing {
-            sections = sections.children(snoozed(page, board, narrow, &me, &this, cx));
-        }
-        if state == WorkState::Done && !standing {
-            sections = sections.children(dropped(page, board, narrow, &me, &this, cx));
-        }
-    }
-    let all_clear_shown = matches!(page.filter, None | Some(Filter::State(WorkState::NeedsYou)));
-    if board.needs_you.is_empty() && all_clear_shown {
-        blocks.push(all_clear(narrow, cx).into_any_element());
-    }
-    blocks.push(sections.into_any_element());
-    let teammates = (page.bench.upgrade()).and_then(|bench| {
-        crate::task_list::teammates_block(bench.read(cx), &page.agent, &page.bench, cx)
-    });
-    blocks.extend(teammates.map(|block| {
+    let lines = lines(page, &board, teammates);
+    ui::relist(&page.list, &page.lines, &lines);
+    page.lines = lines;
+    let (view, this, me) = (cx.entity(), cx.entity().downgrade(), page.me(cx));
+    let column = move |block: AnyElement| {
         div()
-            .pt(px(28.))
-            .when(narrow, |it| it.px(SPACE_4))
-            .child(block)
-            .into_any_element()
-    }));
-    let scroll = div()
-        .id(SharedString::from(format!("work-{}", page.agent)))
-        .size_full()
-        .overflow_y_scroll()
-        .track_scroll(&page.list_scroll)
-        .pt(px(14.))
-        .pb(px(40.))
-        .when(!narrow, |it| it.px(px(SIDE_WIDE)))
-        .children(blocks.into_iter().map(|block| {
-            div()
-                .w_full()
-                .when(!narrow, |it| it.max_w(px(COLUMN)).mx_auto())
-                .child(block)
-        }));
+            .w_full()
+            .when(!narrow, |it| it.px(px(SIDE_WIDE)))
+            .child(
+                div()
+                    .w_full()
+                    .when(!narrow, |it| it.max_w(px(COLUMN)).mx_auto())
+                    .child(block),
+            )
+    };
+    let filters = filters(page, &board, narrow, &this, cx).into_any_element();
+    let board = Rc::new(board);
+    let rows = gpui_kit::list(page.list.clone(), move |index, _, cx| {
+        let cx = &*cx;
+        let page = view.read(cx);
+        let block = (page.lines.get(index))
+            .and_then(|line| draw(page, &board, line, narrow, &me, &this, cx));
+        column(block.unwrap_or_else(|| div().into_any_element())).into_any_element()
+    })
+    .size_full()
+    .pb(px(40.));
     div()
         .relative()
         .size_full()
+        .flex()
+        .flex_col()
         .child(super::width_probe(page, cx))
-        .child(scroll)
+        .child(div().flex_none().pt(px(14.)).child(column(filters)))
+        .child(div().flex_1().min_h_0().child(rows))
         .into_any_element()
+}
+
+/// What needs the person, then the feed in the order the board keeps it, then today's drops.
+fn lines(page: &Page, board: &WorkBoard, teammates: bool) -> Vec<Line> {
+    let wanted = |item: &&WorkItem| match page.filter {
+        None => true,
+        Some(Filter::Standing) => item.lifecycle == Lifecycle::Standing,
+        Some(Filter::State(only)) => item.state == only,
+    };
+    let shows = |state| match page.filter {
+        None => true,
+        Some(only) => only == Filter::State(state),
+    };
+    let work = |item: &WorkItem| Line::Work(item.key.clone());
+    let mut lines = Vec::new();
+    if board.needs_you.is_empty() && shows(WorkState::NeedsYou) {
+        lines.push(Line::AllClear);
+    }
+    let needs_you = board.needs_you.iter().filter(wanted);
+    lines.extend(needs_you.clone().take(1).map(|_| Line::NeedsYou));
+    lines.extend(needs_you.map(work));
+    if !board.snoozed.is_empty() && shows(WorkState::NeedsYou) {
+        lines.push(Line::SnoozedFold);
+        let open = board.snoozed.iter().filter(|_| page.snoozed_open);
+        lines.extend(open.map(|item| Line::Snoozed(item.key.clone())));
+    }
+    lines.extend(board.radar.iter().filter(wanted).map(work));
+    if !board.dropped.is_empty() && shows(WorkState::Done) {
+        lines.push(Line::DroppedFold);
+        let open = board.dropped.iter().filter(|_| page.dropped_open);
+        lines.extend(open.map(|item| Line::Dropped(item.key.clone())));
+    }
+    lines.extend(teammates.then_some(Line::Teammates));
+    lines
+}
+
+fn among<'a>(items: &'a [WorkItem], key: &str) -> Option<&'a WorkItem> {
+    items.iter().find(|item| item.key == key)
+}
+
+fn draw(
+    page: &Page,
+    board: &WorkBoard,
+    line: &Line,
+    narrow: bool,
+    me: &Me,
+    this: &WeakEntity<Page>,
+    cx: &App,
+) -> Option<AnyElement> {
+    Some(match line {
+        Line::AllClear => all_clear(narrow, cx).into_any_element(),
+        Line::NeedsYou => {
+            let standing = page.filter == Some(Filter::Standing);
+            let count = shown_in(board, WorkState::NeedsYou, standing).len();
+            band(WorkState::NeedsYou, count, narrow, cx).into_any_element()
+        }
+        Line::Work(key) => {
+            let item = among(&board.needs_you, key).or_else(|| among(&board.radar, key))?;
+            row(item, narrow, me, this, None, cx)
+        }
+        Line::SnoozedFold => snoozed_fold(page, board, narrow, this).into_any_element(),
+        Line::Snoozed(key) => snoozed(among(&board.snoozed, key)?, narrow, me, this, cx),
+        Line::DroppedFold => dropped_fold(page, board, narrow, this).into_any_element(),
+        Line::Dropped(key) => dropped(among(&board.dropped, key)?, narrow, me, this, cx),
+        Line::Teammates => {
+            let bench = page.bench.upgrade()?;
+            let block =
+                crate::task_list::teammates_block(bench.read(cx), &page.agent, &page.bench, cx)?;
+            div()
+                .pt(px(28.))
+                .when(narrow, |it| it.px(SPACE_4))
+                .child(block)
+                .into_any_element()
+        }
+    })
 }
 
 pub(super) fn key_id(key: &str) -> String {
@@ -114,7 +189,7 @@ fn shown_in(board: &WorkBoard, state: WorkState, standing: bool) -> Vec<&WorkIte
 }
 
 /// Filter chips: All, each state that holds anything, then Standing; the picked one lit. One line
-/// at any width: chips scroll sideways rather than wrap.
+/// at any width: chips scroll sideways rather than wrap. Picking one starts the list from its top.
 fn filters(page: &Page, board: &WorkBoard, narrow: bool, this: &WeakEntity<Page>, cx: &App) -> Div {
     let t = Tokens::get(cx);
     let total: usize = (STATES.iter())
@@ -169,6 +244,7 @@ fn filters(page: &Page, board: &WorkBoard, narrow: bool, this: &WeakEntity<Page>
                         true => None,
                         false => only,
                     };
+                    page.list.scroll_to(ListOffset::default());
                     cx.notify();
                 });
             })
@@ -270,64 +346,8 @@ fn all_clear(narrow: bool, cx: &App) -> Div {
         )
 }
 
-/// A state's band and its rows; a state with nothing in it takes no room at all.
-fn section(
-    page: &Page,
-    board: &WorkBoard,
-    state: WorkState,
-    narrow: bool,
-    me: &Me,
-    this: &WeakEntity<Page>,
-    cx: &App,
-) -> Option<Div> {
-    let all = shown_in(board, state, page.filter == Some(Filter::Standing));
-    if all.is_empty() {
-        return None;
-    }
-    let shown = match page.filter.is_some() || page.unfolded.contains(&state) {
-        true => all.len(),
-        false => all.len().min(ROWS),
-    };
-    let more = (all.len() > shown).then(|| {
-        let this = this.clone();
-        div()
-            .px(match narrow {
-                true => SPACE_2,
-                false => px(6.),
-            })
-            .py(SPACE_1)
-            .flex()
-            .child(
-                button(
-                    &format!("work-more-{state:?}"),
-                    t!("Show {count} more", count = all.len() - shown),
-                    ui::Variant::Ghost,
-                )
-                .on_click(move |_, _, cx| {
-                    let _ = this.update(cx, |page, cx| {
-                        page.unfolded.insert(state);
-                        cx.notify();
-                    });
-                }),
-            )
-    });
-    Some(
-        div()
-            .child(band(
-                parts::state_words(state),
-                state,
-                all.len(),
-                narrow,
-                cx,
-            ))
-            .children(
-                (all.into_iter().take(shown)).map(|item| row(item, narrow, me, this, None, cx)),
-            )
-            .children(more),
-    )
-}
-
-fn band(words: &str, state: WorkState, count: usize, narrow: bool, cx: &App) -> Div {
+/// The band over what needs the person, the one zone the feed keeps apart.
+fn band(state: WorkState, count: usize, narrow: bool, cx: &App) -> Div {
     let t = Tokens::get(cx);
     div()
         .h(px(30.))
@@ -357,7 +377,7 @@ fn band(words: &str, state: WorkState, count: usize, narrow: bool, cx: &App) -> 
             div()
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(t.text_secondary)
-                .child(words.to_owned()),
+                .child(parts::state_words(state)),
         )
         .child(
             div()
@@ -612,125 +632,99 @@ fn fold(id: &str, words: String, icon: Icon, open: bool) -> ui::Button {
         .pressed(open)
 }
 
-fn snoozed(
-    page: &Page,
-    board: &WorkBoard,
-    narrow: bool,
-    me: &Me,
-    this: &WeakEntity<Page>,
-    cx: &App,
-) -> Option<Div> {
-    if board.snoozed.is_empty() {
-        return None;
-    }
-    let toggle = {
-        let this = this.clone();
-        fold(
-            "work-snoozed",
-            t!("{count} snoozed", count = board.snoozed.len()),
-            Icon::Clock,
-            page.snoozed_open,
-        )
-        .on_click(move |_, _, cx| {
-            let _ = this.update(cx, |page, cx| {
-                page.snoozed_open = !page.snoozed_open;
-                cx.notify();
-            });
+/// A fold's switch on its own line, above the rows it opens.
+fn fold_line(toggle: ui::Button, narrow: bool) -> Div {
+    div()
+        .px(match narrow {
+            true => px(7.),
+            false => px(3.),
         })
-    };
-    let rows = (board.snoozed.iter())
-        .filter(|_| page.snoozed_open)
-        .map(|item| {
-            let wake = item.call.clone().map(|call| {
-                let this = this.clone();
-                button(
-                    &format!("{}-wake", key_id(&item.key)),
-                    t!("Wake"),
-                    ui::Variant::Ghost,
-                )
-                .icon(Icon::Bell)
-                .on_click(move |_, _, cx| {
-                    cx.stop_propagation();
-                    let _ = this.update(cx, |page, cx| page.wake(&call, cx));
-                })
-                .into_any_element()
-            });
-            row(item, narrow, me, this, wake, cx)
-        });
-    Some(
-        div()
-            .child(
-                div()
-                    .px(match narrow {
-                        true => px(7.),
-                        false => px(3.),
-                    })
-                    .py(SPACE_1)
-                    .flex()
-                    .child(toggle),
-            )
-            .children(rows),
-    )
+        .py(SPACE_1)
+        .flex()
+        .child(toggle)
 }
 
-/// Today's drops, folded under Done until opened, each with its Undo.
-fn dropped(
-    page: &Page,
-    board: &WorkBoard,
+fn snoozed_fold(page: &Page, board: &WorkBoard, narrow: bool, this: &WeakEntity<Page>) -> Div {
+    let this = this.clone();
+    let toggle = fold(
+        "work-snoozed",
+        t!("{count} snoozed", count = board.snoozed.len()),
+        Icon::Clock,
+        page.snoozed_open,
+    )
+    .on_click(move |_, _, cx| {
+        let _ = this.update(cx, |page, cx| {
+            page.snoozed_open = !page.snoozed_open;
+            cx.notify();
+        });
+    });
+    fold_line(toggle, narrow)
+}
+
+/// A snoozed call's row, with the Wake that brings it back early.
+fn snoozed(
+    item: &WorkItem,
     narrow: bool,
     me: &Me,
     this: &WeakEntity<Page>,
     cx: &App,
-) -> Option<Div> {
-    if board.dropped.is_empty() {
-        return None;
-    }
-    let toggle = {
+) -> AnyElement {
+    let wake = item.call.clone().map(|call| {
         let this = this.clone();
-        fold(
-            "work-dropped",
-            t!("{count} dropped", count = board.dropped.len()),
-            Icon::Undo,
-            page.dropped_open,
+        button(
+            &format!("{}-wake", key_id(&item.key)),
+            t!("Wake"),
+            ui::Variant::Ghost,
         )
+        .icon(Icon::Bell)
         .on_click(move |_, _, cx| {
-            let _ = this.update(cx, |page, cx| {
-                page.dropped_open = !page.dropped_open;
-                cx.notify();
-            });
+            cx.stop_propagation();
+            let _ = this.update(cx, |page, cx| page.wake(&call, cx));
         })
-    };
-    let rows = (board.dropped.iter())
-        .filter(|_| page.dropped_open)
-        .map(|item| {
-            let undo = item.task.map(|task| {
-                let this = this.clone();
-                button(
-                    &format!("{}-undrop", key_id(&item.key)),
-                    t!("Undo"),
-                    ui::Variant::Ghost,
-                )
-                .icon(Icon::Undo)
-                .on_click(move |_, _, cx| {
-                    cx.stop_propagation();
-                    let _ = this.update(cx, |page, cx| page.undrop(task, cx));
-                })
-                .into_any_element()
-            });
-            row(item, narrow, me, this, undo, cx)
-        });
-    Some(
-        div()
-            .child(
-                div()
-                    .px(match narrow {
-                        true => px(7.),
-                        false => px(3.),
-                    })
-                    .py(SPACE_1)
-                    .flex()
-                    .child(toggle),
-            )
-            .children(rows),
+        .into_any_element()
+    });
+    row(item, narrow, me, this, wake, cx)
+}
+
+/// Today's drops, folded at the feed's end until opened.
+fn dropped_fold(page: &Page, board: &WorkBoard, narrow: bool, this: &WeakEntity<Page>) -> Div {
+    let this = this.clone();
+    let toggle = fold(
+        "work-dropped",
+        t!("{count} dropped", count = board.dropped.len()),
+        Icon::Undo,
+        page.dropped_open,
     )
+    .on_click(move |_, _, cx| {
+        let _ = this.update(cx, |page, cx| {
+            page.dropped_open = !page.dropped_open;
+            cx.notify();
+        });
+    });
+    fold_line(toggle, narrow)
+}
+
+/// A dropped task's row, with its Undo.
+fn dropped(
+    item: &WorkItem,
+    narrow: bool,
+    me: &Me,
+    this: &WeakEntity<Page>,
+    cx: &App,
+) -> AnyElement {
+    let undo = item.task.map(|task| {
+        let this = this.clone();
+        button(
+            &format!("{}-undrop", key_id(&item.key)),
+            t!("Undo"),
+            ui::Variant::Ghost,
+        )
+        .icon(Icon::Undo)
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            let _ = this.update(cx, |page, cx| page.undrop(task, cx));
+        })
+        .into_any_element()
+    });
+    row(item, narrow, me, this, undo, cx)
 }
