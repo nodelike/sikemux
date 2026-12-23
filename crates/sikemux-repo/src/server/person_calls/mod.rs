@@ -895,7 +895,7 @@ impl PersonCalls {
     }
 
     /// The questions waiting on the call `id`: the one that raised it, then those that joined.
-    pub(super) fn questions_of(&self, id: &str) -> Vec<String> {
+    pub fn questions_of(&self, id: &str) -> Vec<String> {
         let book = self.book.locked();
         let Some(kept) = kept(&book, id) else {
             return Vec::new();
@@ -2123,8 +2123,11 @@ pub async fn answer_from_teammate(
     let (call, source) = core.person_calls().take_answer(&call.id, answer)?;
     core.person_calls().changed(core);
     let reached = Box::pin(delivery::deliver(core, &call, &source, typed, Vec::new())).await;
-    if reached.is_err() {
+    if let Err(ref error) = reached {
         core.person_calls().reopen(&call.id);
+        if error.kind == Some(ErrorKind::NotPending) {
+            core.person_calls().settle(&call.id, CallResult::Withdrawn);
+        }
         core.person_calls().changed(core);
     }
     reached

@@ -2347,3 +2347,197 @@ async fn repeating_every_trigger_counts_as_a_wake_for_waiting_worker() {
         Some("chief")
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn joined_call_answers_remaining_open_questions_when_sibling_already_answered() {
+    use crate::cli::protocol::HarnessRequest;
+    use crate::server::access::Peer;
+    use crate::server::parts::Parts;
+    use crate::server::person_calls;
+    use crate::server::workspace::{AddProjectParams, AddProjectParamsExt};
+    use crate::server::workspace_state::WorkspaceParts;
+    use crate::server::{Core, ServerCore};
+    use sikemux_calls::questions::{AnswerParams, ALREADY_ANSWERED};
+    use sikemux_view::calls::{AnswerCallParams, CallResult, CallState};
+    use sikemux_wire::protocol::ErrorKind;
+
+    let core = Core::new(Default::default(), None).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let project =
+        crate::server::workspace::add_project(&core, AddProjectParams::at(dir.path().to_owned()))
+            .await
+            .expect("the project");
+    let path = project.path.to_string_lossy().into_owned();
+    for agent in ["agent-a", "agent-b"] {
+        let draft: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_value(serde_json::json!({
+                "id": agent,
+                "provider": "claude",
+                "project": project.id,
+                "cwd": dir.path(),
+                "title": agent,
+                "permissionMode": "auto",
+            }))
+            .expect("draft");
+        core.workspaces().put_agent_draft(draft).expect("agent");
+    }
+
+    let ask_joined_pair = |tag: &str, question: &str| {
+        let core = core.clone();
+        let path = path.clone();
+        let tag = tag.to_owned();
+        let question = question.to_owned();
+        async move {
+            let ask = |agent: &str, suffix: &str| {
+                let core = core.clone();
+                let req = HarnessRequest {
+                    id: format!("{tag}-{suffix}"),
+                    project: path.clone(),
+                    agent_id: Some(agent.into()),
+                    method: "agent.ask".into(),
+                    params: serde_json::json!({
+                        "title": tag,
+                        "question": question,
+                        "choices": ["Ship it", "Hold"],
+                    }),
+                };
+                async move {
+                    super::ask(&core, &req)
+                        .await
+                        .expect("ask")
+                        .get("questionId")
+                        .and_then(|v| v.as_str())
+                        .expect("questionId")
+                        .to_owned()
+                }
+            };
+            let primary = ask("agent-a", "a").await;
+            super::settle(&core);
+            let joined = ask("agent-b", "b").await;
+            super::settle(&core);
+            let call = person_calls::shown(&core)
+                .into_iter()
+                .find(|c| c.id == primary)
+                .expect("joined call");
+            assert_eq!(call.state, CallState::Open);
+            assert_eq!(call.joined.len(), 1);
+            assert_eq!(call.joined[0].agent_id, "agent-b");
+            (primary, joined)
+        }
+    };
+
+    // 1. Primary source already answered; joined sibling is still open.
+    let (primary, joined) = ask_joined_pair("pair-1", "Deploy release candidate 1?").await;
+    super::answer(
+        &core,
+        AnswerParams {
+            id: primary.clone(),
+            choice: Some(0),
+            ..AnswerParams::default()
+        },
+    )
+    .await
+    .expect("pre-answer primary");
+    person_calls::answer(
+        &core,
+        &Peer::App,
+        AnswerCallParams {
+            id: primary.clone(),
+            option: Some("1".into()),
+            ..AnswerCallParams::default()
+        },
+    )
+    .await
+    .expect("answering joined call with one already-answered primary must succeed");
+    assert!(
+        !core.harness().questions.is_open(&joined),
+        "remaining open joined sibling must be answered"
+    );
+    assert!(core.harness().mailbox.has_waiting("agent-b"));
+    super::settle(&core);
+    let call = person_calls::shown(&core)
+        .into_iter()
+        .find(|c| c.id == primary)
+        .expect("settled call");
+    assert_eq!(call.state, CallState::Answered);
+    assert_eq!(
+        call.outcome.as_ref().map(|o| o.result),
+        Some(CallResult::Heard)
+    );
+
+    // 2. Joined sibling already answered; primary source is still open.
+    let (primary, joined) = ask_joined_pair("pair-2", "Deploy release candidate 2?").await;
+    super::answer(
+        &core,
+        AnswerParams {
+            id: joined.clone(),
+            choice: Some(0),
+            ..AnswerParams::default()
+        },
+    )
+    .await
+    .expect("pre-answer joined sibling");
+    person_calls::answer(
+        &core,
+        &Peer::App,
+        AnswerCallParams {
+            id: primary.clone(),
+            option: Some("1".into()),
+            ..AnswerCallParams::default()
+        },
+    )
+    .await
+    .expect("answering joined call with one already-answered sibling must succeed");
+    assert!(
+        !core.harness().questions.is_open(&primary),
+        "remaining open primary must be answered"
+    );
+    super::settle(&core);
+    let call = person_calls::shown(&core)
+        .into_iter()
+        .find(|c| c.id == primary)
+        .expect("settled call");
+    assert_eq!(call.state, CallState::Answered);
+    assert_eq!(
+        call.outcome.as_ref().map(|o| o.result),
+        Some(CallResult::Heard)
+    );
+
+    // 3. All joined questions already answered -> returns ALREADY_ANSWERED error and closes call.
+    let (primary, joined) = ask_joined_pair("pair-3", "Deploy release candidate 3?").await;
+    for id in [&primary, &joined] {
+        super::answer(
+            &core,
+            AnswerParams {
+                id: id.clone(),
+                choice: Some(0),
+                ..AnswerParams::default()
+            },
+        )
+        .await
+        .expect("pre-answer both");
+    }
+    let err = person_calls::answer(
+        &core,
+        &Peer::App,
+        AnswerCallParams {
+            id: primary.clone(),
+            option: Some("1".into()),
+            ..AnswerCallParams::default()
+        },
+    )
+    .await
+    .expect_err("answering joined call when all questions already closed must fail");
+    assert_eq!(err.message, ALREADY_ANSWERED);
+    assert_eq!(err.kind, Some(ErrorKind::NotPending));
+    let call = person_calls::shown(&core)
+        .into_iter()
+        .find(|c| c.id == primary)
+        .expect("closed call");
+    assert_eq!(call.state, CallState::Closed);
+    assert!(call.answer.is_none());
+    assert_eq!(
+        call.outcome.as_ref().map(|o| o.result),
+        Some(CallResult::Withdrawn)
+    );
+}
