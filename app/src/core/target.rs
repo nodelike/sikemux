@@ -376,6 +376,6 @@ impl Target {
         &self,
         params: sikemux_view::intake::ThoughtListRequest,
     ) -> impl Future<Output = Result<sikemux_view::intake::ThoughtListView, String>> + use<> {
-        self.request_typed::<call::ThoughtList>(params)
+        self.request_typed::<call::ThoughtList>(Some(params))
     }
 }
