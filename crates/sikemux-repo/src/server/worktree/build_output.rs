@@ -576,33 +576,45 @@ pub fn sweep_set_aside(core: &Core) {
 }
 
 fn sweep(core: &Core, older_than: Duration) {
+    let sweeping = &core.build_outputs().sweeping;
+    if sweeping.swap(true, Ordering::AcqRel) {
+        return;
+    }
     let mut folders: Vec<PathBuf> = (core.workspaces().project_paths().iter())
         .map(|path| worktrees_folder(path))
         .collect();
     folders.sort();
     folders.dedup();
-    let before = epoch_ms().saturating_sub(older_than.as_millis() as u64);
-    let left: Vec<PathBuf> = (folders.iter())
-        .flat_map(|folder| std::fs::read_dir(folder).into_iter().flatten().flatten())
-        .filter(|entry| {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            set_aside_at(&name).is_some_and(|at| at <= before)
-                || is_stale_cloning(entry, &name, older_than)
-        })
-        .map(|entry| entry.path())
-        .collect();
-    let sweeping = &core.build_outputs().sweeping;
-    if left.is_empty() || sweeping.swap(true, Ordering::AcqRel) {
+    if folders.is_empty() {
+        sweeping.store(false, Ordering::Release);
         return;
     }
+    let before = epoch_ms().saturating_sub(older_than.as_millis() as u64);
     let started = in_background(core, move |core| {
-        for folder in left {
-            delete(&folder);
+        struct ClearSweeping<'a>(&'a Core);
+        impl Drop for ClearSweeping<'_> {
+            fn drop(&mut self) {
+                self.0
+                    .build_outputs()
+                    .sweeping
+                    .store(false, Ordering::Release);
+            }
         }
-        core.build_outputs()
-            .sweeping
-            .store(false, Ordering::Release);
+        let _clear = ClearSweeping(core);
+        for folder in folders {
+            let Ok(entries) = std::fs::read_dir(&folder) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if set_aside_at(&name).is_some_and(|at| at <= before)
+                    || is_stale_cloning(&entry, &name, older_than)
+                {
+                    delete(&entry.path());
+                }
+            }
+        }
     });
     if !started {
         sweeping.store(false, Ordering::Release);

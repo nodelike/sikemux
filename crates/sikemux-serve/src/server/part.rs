@@ -3,6 +3,7 @@
 //! starts what keeps no state of its own.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use tokio::task::JoinHandle;
 
@@ -18,6 +19,13 @@ pub trait Part: Send + Sync {
 
     /// Waits until every change so far is on disk, for a core about to stop or hand over.
     fn flush(&self) {}
+
+    /// Like [`Part::flush`], bounded by `deadline`. Returns `false` if flushing was still pending
+    /// when `deadline` expired.
+    fn flush_until(&self, _deadline: Instant) -> bool {
+        self.flush();
+        true
+    }
 
     /// Lets go of what a connection that has gone held.
     fn client_gone(&self, _core: &Arc<Core>, _client: ClientId) {}

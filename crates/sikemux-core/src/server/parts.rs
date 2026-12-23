@@ -343,6 +343,10 @@ pub(crate) trait PartCore {
     /// Waits until everything every feature changed is on disk.
     fn flush_parts(&self);
 
+    /// Like [`PartCore::flush_parts`], bounded by `deadline`. Returns how many parts were still
+    /// pending when `deadline` expired.
+    fn flush_parts_until(&self, deadline: std::time::Instant) -> usize;
+
     fn tell_parts_client_gone(self: &Arc<Self>, client: GoneClient);
 }
 
@@ -415,6 +419,21 @@ impl PartCore for Core {
         for part in self.parts() {
             part.flush();
         }
+    }
+
+    fn flush_parts_until(&self, deadline: std::time::Instant) -> usize {
+        let parts = self.parts();
+        let mut unfinished = 0;
+        for (index, part) in parts.iter().enumerate() {
+            if std::time::Instant::now() >= deadline {
+                unfinished += parts.len() - index;
+                break;
+            }
+            if !part.flush_until(deadline) {
+                unfinished += 1;
+            }
+        }
+        unfinished
     }
 
     fn tell_parts_client_gone(self: &Arc<Self>, client: GoneClient) {

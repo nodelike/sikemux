@@ -741,9 +741,13 @@ impl Line {
         needs: Vec<Need>,
     ) -> Result<(), String> {
         let ports: Vec<u16> = needs.iter().filter_map(|need| need.port).collect();
-        let outside = super::connection::blocking(move || Ok(things::outside_holders(&ports)))
-            .await
-            .unwrap_or_default();
+        let outside = sikemux_process::lanes::run(
+            sikemux_process::lanes::Lane::Proc,
+            "line.outside_holders",
+            move || things::outside_holders(&ports),
+        )
+        .await
+        .unwrap_or_default();
         let id = {
             let mut state = self.state.locked();
             state.outside.extend(outside);
@@ -819,7 +823,12 @@ impl Line {
                 };
                 let measured = {
                     let owner = owner.clone();
-                    super::connection::blocking(move || Ok(measure(&owner))).await
+                    sikemux_process::lanes::run(
+                        sikemux_process::lanes::Lane::Proc,
+                        "line.measure",
+                        move || measure(&owner),
+                    )
+                    .await
                 };
                 if !matches!(measured, Ok(true)) {
                     return;

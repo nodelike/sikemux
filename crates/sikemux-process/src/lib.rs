@@ -17,6 +17,7 @@ pub mod detached;
 use command::{Child, Command, Stdio};
 pub mod files;
 pub mod jobs;
+pub mod lanes;
 pub mod line;
 pub mod machine;
 pub mod memory_pressure;

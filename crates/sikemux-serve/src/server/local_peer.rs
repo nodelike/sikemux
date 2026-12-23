@@ -16,10 +16,12 @@
 //! any process of the same user may write into another's memory, so a program that reaches into
 //! the running app passes as the app; nothing on Windows tells the two apart.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use sikemux_client::local::{Connection, Peer as Credentials};
+use sikemux_process::lanes::{self, Lane};
 
 use super::access::Peer;
 use crate::host_update;
@@ -170,7 +172,7 @@ pub async fn identify_local(stream: &Connection) -> LocalIdentity {
             sikemux_binary: true,
         };
     }
-    tokio::task::spawn_blocking(move || classify(&credentials))
+    lanes::run(Lane::Auth, "local_peer", move || classify(&credentials))
         .await
         .unwrap_or(LocalIdentity {
             peer: Peer::Local,
@@ -182,6 +184,83 @@ pub async fn identify_local(stream: &Connection) -> LocalIdentity {
 /// this host can forge, rather than by where the program lives.
 pub fn app_is_signed() -> bool {
     trust().team_signed
+}
+
+const PEER_CACHE_LIMIT: usize = 128;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PeerKey {
+    pid: u32,
+    started: u64,
+    #[cfg(target_os = "macos")]
+    audit_token: [u32; 8],
+}
+
+struct PeerCache {
+    limit: usize,
+    entries: VecDeque<(PeerKey, Examined)>,
+}
+
+impl PeerCache {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit: limit.max(1),
+            entries: VecDeque::new(),
+        }
+    }
+
+    fn get(&mut self, key: &PeerKey) -> Option<Examined> {
+        let index = self.entries.iter().position(|(stored, _)| stored == key)?;
+        let entry = self.entries.remove(index)?;
+        let examined = entry.1.clone();
+        self.entries.push_back(entry);
+        Some(examined)
+    }
+
+    fn insert(&mut self, key: PeerKey, examined: Examined) {
+        if let Some(index) = self.entries.iter().position(|(stored, _)| stored == &key) {
+            self.entries.remove(index);
+        } else if self.entries.len() >= self.limit {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((key, examined));
+    }
+}
+
+fn peer_cache() -> &'static Mutex<PeerCache> {
+    static CACHE: OnceLock<Mutex<PeerCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(PeerCache::new(PEER_CACHE_LIMIT)))
+}
+
+fn peer_key(credentials: &Credentials) -> Option<PeerKey> {
+    let pid = credentials.pid();
+    let started = sikemux_process::procs::started(pid)?;
+    Some(PeerKey {
+        pid,
+        started,
+        #[cfg(target_os = "macos")]
+        audit_token: *credentials.audit_token(),
+    })
+}
+
+fn examine_cached(credentials: &Credentials) -> Examined {
+    let key = peer_key(credentials);
+    if let Some(key) = key {
+        let mut cache = peer_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(examined) = cache.get(&key) {
+            return examined;
+        }
+    }
+    let examined = platform::examine(credentials);
+    if let Some(key) = key {
+        let mut cache = peer_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache.insert(key, examined.clone());
+    }
+    examined
 }
 
 /// Root may do anything on this host already, so it acts as the app, unless
@@ -198,7 +277,7 @@ fn classify(credentials: &Credentials) -> LocalIdentity {
             sikemux_binary: true,
         };
     }
-    let examined = platform::examine(credentials);
+    let examined = examine_cached(credentials);
     if examined.signed_app {
         return LocalIdentity {
             peer: Peer::App,
@@ -398,6 +477,7 @@ fn own_executable() -> Option<PathBuf> {
     sikemux_process::files::real_path(std::env::current_exe().ok()?).ok()
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Examined {
     /// Signed by Sikemux's team as its app or notch.
     signed_app: bool,
@@ -585,5 +665,44 @@ mod tests {
         assert!(downgraded.sikemux_binary);
         let _ = child.kill();
         let _ = child.wait();
+    }
+
+    #[test]
+    fn peer_cache_hits_invalidates_on_start_time_and_evicts_oldest() {
+        fn key(pid: u32, started: u64) -> PeerKey {
+            PeerKey {
+                pid,
+                started,
+                #[cfg(target_os = "macos")]
+                audit_token: [pid, started as u32, 0, 0, 0, 0, 0, 0],
+            }
+        }
+        fn sample(signed_app: bool, tag: &str) -> Examined {
+            Examined {
+                signed_app,
+                signed_tui: false,
+                signed_team: signed_app,
+                program: Some(PathBuf::from(tag)),
+            }
+        }
+
+        let mut cache = PeerCache::new(2);
+        let k1 = key(100, 10);
+        let k2 = key(200, 20);
+        let k3 = key(300, 30);
+
+        cache.insert(k1, sample(true, "app"));
+        cache.insert(k2, sample(false, "cli"));
+
+        // Touch k1 so k2 becomes least-recently used.
+        assert_eq!(cache.get(&k1), Some(sample(true, "app")));
+        // Reused PID with a different start time misses the cache.
+        assert_eq!(cache.get(&key(100, 11)), None);
+
+        // Inserting k3 evicts k2 (LRU), keeping k1 and k3.
+        cache.insert(k3, sample(false, "other"));
+        assert_eq!(cache.get(&k2), None);
+        assert_eq!(cache.get(&k1), Some(sample(true, "app")));
+        assert_eq!(cache.get(&k3), Some(sample(false, "other")));
     }
 }

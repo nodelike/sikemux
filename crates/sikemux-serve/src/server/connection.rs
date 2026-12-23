@@ -347,7 +347,12 @@ async fn serve_client_with_auth(
     if !client.peer.is_local() {
         let send = core.above().send_device_view;
         let (core, client) = (core.clone(), client.clone());
-        let _ = tokio::task::spawn_blocking(move || send(&core, &client)).await;
+        let _ = sikemux_process::lanes::run(
+            sikemux_process::lanes::Lane::View,
+            "connection.device_view",
+            move || send(&core, &client),
+        )
+        .await;
     }
     let (work, work_queue) = mpsc::unbounded_channel();
     tokio::select! {

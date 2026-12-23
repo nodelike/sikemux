@@ -198,6 +198,7 @@ pub mod usage;
 pub use sikemux_remote::server::vault;
 pub mod voice;
 mod wait_for;
+mod watchdog;
 mod watched_folder;
 pub(crate) use sikemux_serve::server::waits;
 pub(crate) use sikemux_serve::server::wake;
@@ -261,6 +262,9 @@ const IDLE_TRIM: Duration = Duration::from_secs(10 * 60);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 /// How long one step of stopping may take before the core gives up on it and stops anyway.
 const STOP_STEP_LIMIT: Duration = Duration::from_secs(5);
+/// Shutdown caps for `SIGTERM` exit so restart recovery completes cleanly within ~2.2s.
+const FLUSH_STOP_LIMIT: Duration = Duration::from_secs(1);
+const REMOTE_STOP_LIMIT: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
@@ -802,17 +806,48 @@ impl ServerCore for Core {
     }
 }
 
-/// Waits for `step` of stopping the core, or gives up on it after `STOP_STEP_LIMIT`, saying
+/// Waits for `step` of stopping the core, or gives up on it after `limit`, saying
 /// which step it was, so one that hangs cannot keep the core from exiting.
-async fn within_stop_limit<T>(step: &str, stopping: impl std::future::Future<Output = T>) {
-    if tokio::time::timeout(STOP_STEP_LIMIT, stopping)
-        .await
-        .is_err()
-    {
+async fn within_limit<T>(
+    step: &str,
+    limit: Duration,
+    stopping: impl std::future::Future<Output = T>,
+) {
+    if tokio::time::timeout(limit, stopping).await.is_err() {
         eprintln!(
-            "sikemux core: stopping {step} took over {}s; stopping without it",
-            STOP_STEP_LIMIT.as_secs()
+            "sikemux core: stopping {step} took over {}ms; stopping without it",
+            limit.as_millis()
         );
+    }
+}
+
+async fn flush_parts_within(core: &Arc<Core>, limit: Duration) {
+    let core = core.clone();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    let deadline = Instant::now() + limit;
+    let spawned = std::thread::Builder::new()
+        .name("sikemux-flush".into())
+        .spawn(move || {
+            let unfinished = core.flush_parts_until(deadline);
+            let _ = done_tx.send(unfinished);
+        });
+    if spawned.is_err() {
+        return;
+    }
+    match tokio::time::timeout(limit, done_rx).await {
+        Ok(Ok(0)) => {}
+        Ok(Ok(unfinished)) => {
+            eprintln!(
+                "sikemux core: {unfinished} parts were still flushing after {}ms; stopping without waiting",
+                limit.as_millis()
+            );
+        }
+        Ok(Err(_)) | Err(_) => {
+            eprintln!(
+                "sikemux core: flushing state took over {}ms; stopping without waiting",
+                limit.as_millis()
+            );
+        }
     }
 }
 
@@ -1062,6 +1097,10 @@ pub(crate) async fn run_core(
     if let Some(starter) = config.ends_with {
         background.push(tokio::spawn(end_with(core.clone(), starter)));
     }
+    let watchdog = watchdog::start(
+        tokio::runtime::Handle::current(),
+        sikemux_process::paths::logs_dir(),
+    );
     let mut shutdown = core.shutdown().subscribe();
     let mut frozen = core.updating().watch();
     crate::waiting::wake(&config.socket);
@@ -1116,6 +1155,7 @@ pub(crate) async fn run_core(
             }
         }
     }
+    drop(watchdog);
     if core.host_mode().is_org_shed() {
         let drained = shed_health::begin_shed_drain(&core);
         eprintln!(
@@ -1127,9 +1167,9 @@ pub(crate) async fn run_core(
     for task in background {
         task.abort();
     }
-    core.flush_parts();
+    flush_parts_within(&core, FLUSH_STOP_LIMIT).await;
     remote::stop_network(&core);
-    within_stop_limit("remote access", remote::stop(&core)).await;
+    within_limit("remote access", REMOTE_STOP_LIMIT, remote::stop(&core)).await;
     remote::stop_live(&core);
     let tools = core.tools().locked().take();
     if let Some(tools) = tools {

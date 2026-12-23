@@ -487,17 +487,23 @@ async fn run(core: Arc<Core>) {
         }
         if host_due || watched_due {
             let first_look = looker.looked_at.is_none();
+            let shown_due = host_due && now >= next_shown;
             let looking = core.clone();
-            let Ok((back, moved)) = tokio::task::spawn_blocking(move || {
-                let mut moved = Moved::default();
-                if host_due {
-                    moved = looker.look_at_host(&looking);
-                }
-                if watched_due {
-                    moved.shown |= looker.look_at_processes(&looking);
-                }
-                (looker, moved)
-            })
+            let Ok((back, moved, load_now)) = sikemux_process::lanes::run(
+                sikemux_process::lanes::Lane::Proc,
+                "host_stats.sample",
+                move || {
+                    let mut moved = Moved::default();
+                    if host_due {
+                        moved = looker.look_at_host(&looking);
+                    }
+                    if watched_due {
+                        moved.shown |= looker.look_at_processes(&looking);
+                    }
+                    let load_now = (shown_due && looking.shows_load()).then(|| load(&looking));
+                    (looker, moved, load_now)
+                },
+            )
             .await
             else {
                 return;
@@ -511,10 +517,12 @@ async fn run(core: Arc<Core>) {
                 super::worktree::build_output::sweep_set_aside(&core);
                 super::worktree::build_output::sweep_landed(&core);
                 super::swarm_safety::recheck(&core);
-                if now >= next_shown {
+                if shown_due {
                     next_shown = now + LOAD_SHOWN_EVERY;
-                    if core.shows_load() && core.load_moved(&load(&core)) {
-                        core.changed(What::View);
+                    if let Some(load_now) = load_now {
+                        if core.load_moved(&load_now) {
+                            core.changed(What::View);
+                        }
                     }
                 }
             }

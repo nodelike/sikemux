@@ -169,8 +169,16 @@ pub fn start_core(identifier: &str, launch: &CoreLaunch) -> Result<CoreHello, Cl
         return wait_for_core(&launch.socket, SERVICE_START);
     }
     if path(identifier).is_some_and(|path| path.exists()) {
+        let holder = sikemux_corekit::lock::lock_holder(&launch.socket);
         if let Ok(hello) = probe(&launch.socket, SERVICE_PROBE) {
             return Ok(hello);
+        }
+        if let Some(pid) = holder {
+            if sikemux_corekit::lock::lock_holder(&launch.socket) == Some(pid) {
+                return Err(ClientError::Core(format!(
+                    "the Sikemux core (pid {pid}) holds its lock but does not answer"
+                )));
+            }
         }
         start(identifier).map_err(ClientError::Core)?;
         let started = wait_for_core(&launch.socket, SERVICE_START);
@@ -308,6 +316,8 @@ mod launchd {
     <key>SuccessfulExit</key>
     <false/>
   </dict>
+  <key>ThrottleInterval</key>
+  <integer>1</integer>
   <key>LimitLoadToSessionType</key>
   <string>Aqua</string>
   <key>StandardOutPath</key>
@@ -328,12 +338,16 @@ mod launchd {
 
     pub(super) fn forgotten(_label: &str) {}
 
-    pub(super) fn start(_label: &str, path: &std::path::Path) -> Result<(), String> {
+    pub(super) fn start(label: &str, path: &std::path::Path) -> Result<(), String> {
         // SAFETY: getuid takes no arguments, cannot fail and touches no memory.
         let uid = unsafe { libc::getuid() };
         quiet(
             "/bin/launchctl",
             &["bootstrap", &format!("gui/{uid}"), &path.to_string_lossy()],
+        );
+        quiet(
+            "/bin/launchctl",
+            &["kickstart", &format!("gui/{uid}/{label}")],
         );
         Ok(())
     }
@@ -807,6 +821,7 @@ mod tests {
         assert!(plist.contains("Application Support/A&amp;B"));
         assert!(plist.contains("<key>PATH</key>\n    <string>/usr/bin:/bin</string>"));
         assert!(plist.contains("<key>SuccessfulExit</key>\n    <false/>"));
+        assert!(plist.contains("<key>ThrottleInterval</key>\n  <integer>1</integer>"));
     }
 
     #[test]

@@ -720,20 +720,24 @@ async fn read_output(core: Arc<Core>, session: Arc<Session>) {
     // still be read, and so do agents, so one resumed after a crash starts
     // below its last screen.
     let leaves = !session.is_task() && session.agent.is_none() && session.has_subscribers();
-    let _ = tokio::task::spawn_blocking(move || {
-        let status = {
-            let mut child = session.child.locked();
-            let status = child.wait().ok();
-            // Stamped under the child lock, so a concurrent kill or drain
-            // never signals a pid that may already be reused.
-            stamp_exited(&core, &session);
-            status
-        };
-        report_exit(&core, &session, status.as_ref());
-        if leaves {
-            core.remove_session(&session);
-        }
-    })
+    let _ = sikemux_process::lanes::run(
+        sikemux_process::lanes::Lane::Reaper,
+        "session.reap",
+        move || {
+            let status = {
+                let mut child = session.child.locked();
+                let status = child.wait().ok();
+                // Stamped under the child lock, so a concurrent kill or drain
+                // never signals a pid that may already be reused.
+                stamp_exited(&core, &session);
+                status
+            };
+            report_exit(&core, &session, status.as_ref());
+            if leaves {
+                core.remove_session(&session);
+            }
+        },
+    )
     .await;
 }
 
