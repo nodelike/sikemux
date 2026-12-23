@@ -45,6 +45,14 @@ assert mod.default_sccache_uds("darwin", 501, "/var/folders/x") is None
 assert mod.default_sccache_uds("linux", 1000, "/run/user/1000") == "/run/user/1000/sccache-1000.sock"
 assert mod.default_sccache_uds("linux", 1000, None) == "/tmp/sccache-1000.sock"
 assert mod.default_sccache_uds("linux", 1000, "/" + "a" * 85) == "/tmp/sccache-1000.sock"
+
+long_tmpdir = "/home/nodelike/.local/share/com.nodelike.sikemux/temp/agent-1aae33b717124d8983f5603c8ebda2b2"
+assert mod.short_linux_tmpdir("darwin", long_tmpdir, True) is None
+assert mod.short_linux_tmpdir("linux", None, True) is None
+assert mod.short_linux_tmpdir("linux", "/tmp", True) is None
+assert mod.short_linux_tmpdir("linux", "/var/tmp/smx-1000/agent-1aae33b717124d8983f5603c8ebda2b2", True) is None
+assert mod.short_linux_tmpdir("linux", long_tmpdir, True) == "/var/tmp"
+assert mod.short_linux_tmpdir("linux", long_tmpdir, False) == "/tmp"
 `;
     const result = spawnSync("python3", ["-c", script, CARGO_WRAPPER], {
       encoding: "utf8",

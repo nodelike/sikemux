@@ -107,19 +107,37 @@ pub fn overloaded(load: Option<f64>, cores: usize) -> bool {
 /// Whether `/tmp` is held in memory, so what is left there takes memory that builds need.
 pub fn tmp_in_memory() -> bool {
     static IN_MEMORY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *IN_MEMORY.get_or_init(|| {
-        std::fs::read_to_string("/proc/self/mounts").is_ok_and(|mounts| {
-            mounts
-                .lines()
-                .filter_map(|mount| {
-                    let mut fields = mount.split_whitespace().skip(1);
-                    Some((fields.next()?, fields.next()?))
-                })
-                .rev()
-                .find(|(place, _)| *place == "/tmp")
-                .is_some_and(|(_, kind)| kind == "tmpfs")
-        })
-    })
+    *IN_MEMORY.get_or_init(|| path_in_memory("/tmp"))
+}
+
+/// Whether `/var/tmp` exists and is backed by disk rather than an in-memory filesystem.
+pub fn var_tmp_on_disk() -> bool {
+    static ON_DISK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON_DISK.get_or_init(|| Path::new("/var/tmp").is_dir() && !path_in_memory("/var/tmp"))
+}
+
+fn path_in_memory(target: &str) -> bool {
+    std::fs::read_to_string("/proc/self/mounts")
+        .is_ok_and(|mounts| mount_kind_for(&mounts, target) == Some("tmpfs"))
+}
+
+fn mount_kind_for<'a>(mounts: &'a str, target: &str) -> Option<&'a str> {
+    let mut best: Option<(usize, &'a str)> = None;
+    for line in mounts.lines() {
+        let mut fields = line.split_whitespace().skip(1);
+        let (Some(place), Some(kind)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        let matches = place == target
+            || place == "/"
+            || target
+                .strip_prefix(place)
+                .is_some_and(|rest| rest.starts_with('/'));
+        if matches && best.is_none_or(|(len, _)| place.len() >= len) {
+            best = Some((place.len(), kind));
+        }
+    }
+    best.map(|(_, kind)| kind)
 }
 
 /// How full the volume `path` is on.
@@ -821,7 +839,21 @@ mod system {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_linux_laptop, LinuxHostSignals};
+    use super::{is_linux_laptop, mount_kind_for, LinuxHostSignals};
+
+    #[test]
+    fn mount_kind_picks_most_specific_mount_point() {
+        let mounts = "\
+/dev/nvme0n1p2 / btrfs rw,relatime 0 0
+tmpfs /tmp tmpfs rw,nosuid,nodev 0 0
+/dev/nvme0n1p3 /var ext4 rw,relatime 0 0
+tmpfs /var/run tmpfs rw,nosuid,nodev 0 0
+";
+        assert_eq!(mount_kind_for(mounts, "/tmp"), Some("tmpfs"));
+        assert_eq!(mount_kind_for(mounts, "/var/tmp"), Some("ext4"));
+        assert_eq!(mount_kind_for(mounts, "/var/run"), Some("tmpfs"));
+        assert_eq!(mount_kind_for(mounts, "/var2/tmp"), Some("btrfs"));
+    }
 
     #[test]
     fn linux_laptops_classify_as_laptop_even_headless() {
