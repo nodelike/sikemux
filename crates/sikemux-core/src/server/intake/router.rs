@@ -24,6 +24,7 @@ use sikemux_view::intake::{
 
 use super::directory::{normalize_slug, DirectoryAsk, RoutingDirectory};
 use super::receipts::{GRACE_HOLD_MS, RETRACT_WINDOW_MS};
+use crate::server::parts::Parts;
 use crate::server::pii_scrub::scrub_pii;
 use crate::server::space::taint::{TaintRegistry, WriteTarget};
 use crate::server::workspace_state::WorkspaceParts;
@@ -297,12 +298,11 @@ pub(crate) fn select_non_org_provider(
 
 pub(crate) struct NonOrgProviderBackend {
     core: Arc<Core>,
-    http: reqwest::Client,
 }
 
 impl NonOrgProviderBackend {
-    pub(crate) fn new(core: Arc<Core>, http: reqwest::Client) -> Self {
-        Self { core, http }
+    pub(crate) fn new(core: Arc<Core>) -> Self {
+        Self { core }
     }
 
     async fn resolve(&self) -> Result<ResolvedRouterEndpoint, String> {
@@ -327,6 +327,7 @@ impl RouterLlmBackend for NonOrgProviderBackend {
         Box::pin(async move {
             let endpoint = self.resolve().await?;
             let provider_label = endpoint.label();
+            let http = self.core.intake().http();
             let text = match endpoint {
                 ResolvedRouterEndpoint::Anthropic {
                     url,
@@ -336,7 +337,7 @@ impl RouterLlmBackend for NonOrgProviderBackend {
                     ..
                 } => {
                     call_anthropic(
-                        &self.http, &url, use_bearer, &api_key, &model, messages, max_tokens,
+                        http, &url, use_bearer, &api_key, &model, messages, max_tokens,
                     )
                     .await?
                 }
@@ -346,15 +347,8 @@ impl RouterLlmBackend for NonOrgProviderBackend {
                     model,
                     ..
                 } => {
-                    call_openai(
-                        &self.http,
-                        &url,
-                        api_key.as_deref(),
-                        &model,
-                        messages,
-                        max_tokens,
-                    )
-                    .await?
+                    call_openai(http, &url, api_key.as_deref(), &model, messages, max_tokens)
+                        .await?
                 }
             };
             Ok(RouterCompletion {
