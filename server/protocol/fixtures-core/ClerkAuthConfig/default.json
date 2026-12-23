@@ -1,8 +1,10 @@
 {
   "issuer": "https://clerk.sikemux.com",
+  "frontendApi": "https://clerk.sikemux.com",
   "publishableKey": "pk_live_example",
   "signInUrl": "https://app.sikemux.com/sign-in",
   "macClientId": "iL1N3d0yL79X75K6",
   "authorizeUrl": "https://clerk.sikemux.com/oauth/authorize",
+  "macAuthorizeUrl": "https://clerk.sikemux.com/oauth/authorize",
   "scopes": ["openid", "profile", "email"]
 }

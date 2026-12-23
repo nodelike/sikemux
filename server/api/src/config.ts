@@ -43,6 +43,10 @@ export interface Config extends MigrationConfig {
   port: number;
   /** Number of trusted reverse proxies appending to X-Forwarded-For (0 ignores XFF). */
   trustedProxyHops: number;
+  /** Human-readable server name advertised via GET /v1/auth/config (defaults to "Sikemux"). */
+  serverName: string;
+  /** Optional brand icon URL advertised via GET /v1/auth/config. */
+  serverIconUrl: string | null;
   /** The web app's origin, the only page allowed to call the API from a browser. */
   appOrigin: string;
   /** The API's own public origin, which webhook addresses start with. */
@@ -239,6 +243,23 @@ export function loadConfig(
 
   const port = readPort("PORT", String(facts.accounts.dev.apiPort));
 
+  const serverName = text("SERVER_NAME", "Sikemux");
+  if (serverName.length > 120)
+    problems.push("SERVER_NAME is longer than 120 characters");
+
+  const serverIconUrl = optional("SERVER_ICON_URL") ?? null;
+  if (serverIconUrl !== null) {
+    const iconUrl = URL.parse(serverIconUrl);
+    const standInIcon =
+      iconUrl?.protocol === "http:" && iconUrl.hostname === "127.0.0.1";
+    if (!iconUrl || (iconUrl.protocol !== "https:" && !standInIcon))
+      problems.push(
+        "SERVER_ICON_URL is not an https URL like https://api.sikemux.com/brand/icon.png",
+      );
+    else if (standInIcon && release)
+      problems.push("SERVER_ICON_URL on 127.0.0.1 is for development only");
+  }
+
   const appOrigin = text("APP_ORIGIN", "https://app.sikemux.com");
   if (appOrigin && URL.parse(appOrigin)?.origin !== appOrigin)
     problems.push("APP_ORIGIN is not an origin like https://app.sikemux.com");
@@ -280,6 +301,12 @@ export function loadConfig(
       problems.push(
         "CLERK_PUBLISHABLE_KEY is not a publishable key like pk_live_…",
       );
+    if (clerkPublishableKey === null) {
+      if (clerkIssuer === "https://clerk.sikemux.com")
+        clerkPublishableKey = facts.accounts.production.clerkPublishableKey;
+      else if (clerkIssuer === "https://immense-llama-6668.clerk.accounts.dev")
+        clerkPublishableKey = facts.accounts.dev.clerkPublishableKey;
+    }
 
     macClientId = text("CLERK_MAC_CLIENT_ID");
 
@@ -372,6 +399,8 @@ export function loadConfig(
     port,
     trustedProxyHops,
     databaseUrl,
+    serverName,
+    serverIconUrl,
     appOrigin,
     apiOrigin,
     authProvider,

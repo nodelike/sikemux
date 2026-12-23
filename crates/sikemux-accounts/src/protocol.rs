@@ -180,15 +180,36 @@ pub struct ApnsTokenRegistration {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AuthConfig {
+    /// Version of the unified multi-server auth discovery contract.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schema_version: Option<i64>,
+    /// Human-readable name of this Sikemux server.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server_name: Option<String>,
+    /// Optional brand icon URL for this server.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub icon_url: Option<String>,
     pub provider: AuthProviderKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth_mode: Option<AuthProviderKind>,
     /// The API server's public origin.
     pub api_origin: String,
     /// The web app's public origin.
     pub app_origin: String,
+    /// Email domains verified to belong to this server for auto-discovery.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allowed_domains: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub clerk: Option<ClerkAuthConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub oidc: Option<OidcAuthConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub network: Option<Network>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub push: Option<PushConfig>,
+    /// Capabilities enabled on this server.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub features: Option<Vec<String>>,
 }
 
 /// Which authentication provider the API server uses for sign-in.
@@ -494,6 +515,9 @@ pub struct CheckoutRequest {
 pub struct ClerkAuthConfig {
     /// The Clerk instance origin.
     pub issuer: String,
+    /// The Clerk frontend API origin for mobile and desktop clients.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frontend_api: Option<String>,
     /// Optional Clerk publishable key for the web console.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub publishable_key: Option<String>,
@@ -504,6 +528,9 @@ pub struct ClerkAuthConfig {
     pub mac_client_id: String,
     /// The OAuth authorize endpoint opened in the user's browser.
     pub authorize_url: String,
+    /// The OAuth authorize endpoint opened for desktop PKCE sign-in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mac_authorize_url: Option<String>,
     /// OAuth scopes requested during desktop sign-in.
     pub scopes: Vec<String>,
 }
@@ -1281,6 +1308,12 @@ pub struct OidcAuthConfig {
     pub authorize_url: String,
     /// Server endpoint that exchanges a one-time web callback code for an access token.
     pub exchange_url: String,
+    /// Optional server endpoint that exchanges a desktop PKCE code for an access token.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mac_exchange_url: Option<String>,
+    /// Optional server endpoint that exchanges a mobile PKCE code for access and refresh tokens.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mobile_exchange_url: Option<String>,
     /// Server endpoint that rotates the web refresh cookie and issues a fresh access token.
     pub refresh_url: String,
     /// Server endpoint that revokes the active web session and clears its refresh cookie.
@@ -2213,6 +2246,15 @@ pub enum PushApp {
     Unknown,
 }
 
+/// Push notification capability advertised by GET /v1/auth/config.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PushConfig {
+    pub mode: PushMode,
+    /// Whether blind push relay delivery is allowed by this server.
+    pub relay_allowed: bool,
+}
+
 /// alert shows a notification. clear removes one shown before with the same collapseId, and is delivered at a lower priority. activity updates the phone's Live Activity named by activityToken, and activity_end ends it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PushKind {
@@ -2224,6 +2266,20 @@ pub enum PushKind {
     Activity,
     #[serde(rename = "activity_end")]
     ActivityEnd,
+    /// A value added after this build, which it cannot act on.
+    #[serde(other)]
+    Unknown,
+}
+
+/// How mobile push notifications are delivered for this server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PushMode {
+    #[serde(rename = "cloud")]
+    Cloud,
+    #[serde(rename = "none")]
+    None,
+    #[serde(rename = "blind_proxy")]
+    BlindProxy,
     /// A value added after this build, which it cannot act on.
     #[serde(other)]
     Unknown,
@@ -2940,7 +2996,9 @@ pub(crate) fn round_trip(name: &str, json: &str) -> Option<super::RoundTrip> {
         "Platform" => through::<Platform>(json),
         "ProjectKey" => through::<ProjectKey>(json),
         "PushApp" => through::<PushApp>(json),
+        "PushConfig" => through::<PushConfig>(json),
         "PushKind" => through::<PushKind>(json),
+        "PushMode" => through::<PushMode>(json),
         "PushPlatform" => through::<PushPlatform>(json),
         "PushRef" => through::<PushRef>(json),
         "PushResult" => through::<PushResult>(json),

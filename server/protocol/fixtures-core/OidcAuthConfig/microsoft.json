@@ -9,6 +9,8 @@
   "scopes": ["openid", "profile", "email", "offline_access"],
   "authorizeUrl": "https://api.sikemux.internal/v1/auth/oidc/start",
   "exchangeUrl": "https://api.sikemux.internal/v1/auth/oidc/exchange",
+  "macExchangeUrl": "https://api.sikemux.internal/v1/auth/oidc/mac/exchange",
+  "mobileExchangeUrl": "https://api.sikemux.internal/v1/auth/oidc/mobile/exchange",
   "refreshUrl": "https://api.sikemux.internal/v1/auth/oidc/refresh",
   "logoutUrl": "https://api.sikemux.internal/v1/auth/oidc/logout",
   "pkceRequired": true

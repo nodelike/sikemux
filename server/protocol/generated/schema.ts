@@ -227,7 +227,26 @@ export const schema = {
         "Public authentication discovery payload returned by GET /v1/auth/config before sign-in.",
       type: "object",
       properties: {
+        schemaVersion: {
+          description:
+            "Version of the unified multi-server auth discovery contract.",
+          type: "integer",
+          minimum: 1,
+          maximum: 1000,
+        },
+        serverName: {
+          description: "Human-readable name of this Sikemux server.",
+          type: "string",
+          minLength: 1,
+          maxLength: 120,
+        },
+        iconUrl: {
+          description: "Optional brand icon URL for this server.",
+          type: "string",
+          format: "uri",
+        },
         provider: { $ref: "#/$defs/AuthProviderKind" },
+        authMode: { $ref: "#/$defs/AuthProviderKind" },
         apiOrigin: {
           description: "The API server's public origin.",
           type: "string",
@@ -238,8 +257,23 @@ export const schema = {
           type: "string",
           format: "uri",
         },
+        allowedDomains: {
+          description:
+            "Email domains verified to belong to this server for auto-discovery.",
+          type: "array",
+          items: { type: "string", minLength: 1, maxLength: 253 },
+          maxItems: 64,
+        },
         clerk: { $ref: "#/$defs/ClerkAuthConfig" },
         oidc: { $ref: "#/$defs/OidcAuthConfig" },
+        network: { $ref: "#/$defs/Network" },
+        push: { $ref: "#/$defs/PushConfig" },
+        features: {
+          description: "Capabilities enabled on this server.",
+          type: "array",
+          items: { type: "string", minLength: 1, maxLength: 64 },
+          maxItems: 64,
+        },
       },
       required: ["provider", "apiOrigin", "appOrigin"],
       additionalProperties: false,
@@ -577,6 +611,12 @@ export const schema = {
           type: "string",
           format: "uri",
         },
+        frontendApi: {
+          description:
+            "The Clerk frontend API origin for mobile and desktop clients.",
+          type: "string",
+          format: "uri",
+        },
         publishableKey: {
           description: "Optional Clerk publishable key for the web console.",
           type: "string",
@@ -597,6 +637,12 @@ export const schema = {
         authorizeUrl: {
           description:
             "The OAuth authorize endpoint opened in the user's browser.",
+          type: "string",
+          format: "uri",
+        },
+        macAuthorizeUrl: {
+          description:
+            "The OAuth authorize endpoint opened for desktop PKCE sign-in.",
           type: "string",
           format: "uri",
         },
@@ -2289,6 +2335,18 @@ export const schema = {
           type: "string",
           format: "uri",
         },
+        macExchangeUrl: {
+          description:
+            "Optional server endpoint that exchanges a desktop PKCE code for an access token.",
+          type: "string",
+          format: "uri",
+        },
+        mobileExchangeUrl: {
+          description:
+            "Optional server endpoint that exchanges a mobile PKCE code for access and refresh tokens.",
+          type: "string",
+          format: "uri",
+        },
         refreshUrl: {
           description:
             "Server endpoint that rotates the web refresh cookie and issues a fresh access token.",
@@ -3974,11 +4032,32 @@ export const schema = {
       type: "string",
       enum: ["production", "dev"],
     },
+    PushConfig: {
+      description:
+        "Push notification capability advertised by GET /v1/auth/config.",
+      type: "object",
+      properties: {
+        mode: { $ref: "#/$defs/PushMode" },
+        relayAllowed: {
+          description:
+            "Whether blind push relay delivery is allowed by this server.",
+          type: "boolean",
+        },
+      },
+      required: ["mode", "relayAllowed"],
+      additionalProperties: false,
+    },
     PushKind: {
       description:
         "alert shows a notification. clear removes one shown before with the same collapseId, and is delivered at a lower priority. activity updates the phone's Live Activity named by activityToken, and activity_end ends it.",
       type: "string",
       enum: ["alert", "clear", "activity", "activity_end"],
+    },
+    PushMode: {
+      description:
+        "How mobile push notifications are delivered for this server.",
+      type: "string",
+      enum: ["cloud", "none", "blind_proxy"],
     },
     PushPlatform: {
       description:

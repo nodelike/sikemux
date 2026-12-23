@@ -1,13 +1,40 @@
 {
+  "schemaVersion": 1,
+  "serverName": "Sikemux",
   "provider": "clerk",
+  "authMode": "clerk",
   "apiOrigin": "https://api.sikemux.com",
   "appOrigin": "https://app.sikemux.com",
+  "allowedDomains": [],
   "clerk": {
     "issuer": "https://clerk.sikemux.com",
+    "frontendApi": "https://clerk.sikemux.com",
     "publishableKey": "pk_live_example",
     "signInUrl": "https://app.sikemux.com/sign-in",
     "macClientId": "iL1N3d0yL79X75K6",
     "authorizeUrl": "https://clerk.sikemux.com/oauth/authorize",
+    "macAuthorizeUrl": "https://clerk.sikemux.com/oauth/authorize",
     "scopes": ["openid", "profile", "email"]
-  }
+  },
+  "network": {
+    "relays": [
+      {
+        "url": "https://relay.sikemux.com/",
+        "region": "mumbai",
+        "quicPort": 7842
+      }
+    ],
+    "minimumVersions": {
+      "macos": { "nightly": "0.0.0", "stable": "0.0.0" },
+      "linux": { "nightly": "0.0.0", "stable": "0.0.0" },
+      "windows": { "nightly": "0.0.0", "stable": "0.0.0" },
+      "ios": { "nightly": "0.0.0", "stable": "0.0.0" },
+      "android": { "nightly": "0.0.0", "stable": "0.0.0" }
+    }
+  },
+  "push": {
+    "mode": "cloud",
+    "relayAllowed": false
+  },
+  "features": ["orgs", "orgVault", "cloudPush"]
 }
