@@ -77,10 +77,13 @@ impl Workbench {
         match update {
             Update::Connected(version) => {
                 // The app opens on this host, as the Mac's does, whichever host was last in front.
-                if self.connection.connected(version) {
+                let first = self.connection.connected(version);
+                if first {
                     Target::here(&self.asks).call_quietly::<call::ChooseHost>(HostParams {
                         host: "this".to_owned(),
                     });
+                }
+                if first || self.reads.usage.is_empty() {
                     self.usage_wanted = true;
                 }
                 crate::updates::check_stale_window(self, cx);
@@ -97,7 +100,11 @@ impl Workbench {
                 self.files.relist_shown(&self.target());
                 self.pages_moved(&Place::This, None, cx);
                 crate::editor::reconnected(self, cx);
-                if self.agent_setup.found.is_none() && self.agent_setup.load_error.is_some() {
+                crate::accounts::reconnected(self, cx);
+                self.read_usage_at_start();
+                if self.agent_setup.found.is_none()
+                    && (self.agent_setup.load_error.is_some() || self.agent_setup.checking)
+                {
                     crate::agents::setup::read(self, cx);
                 }
                 self.read_voice_config(cx);
@@ -124,6 +131,7 @@ impl Workbench {
                     self.pages_moved(&place, None, cx);
                     self.pages_moved(&Place::This, None, cx);
                     crate::editor::host_reached(self, &place, cx);
+                    crate::accounts::host_reached(self, &place, cx);
                     self.read_approval(Some(host.clone()), cx);
                     self.terminals.clear_missing(&place);
                     if self.agent_setup.found.is_some() {
