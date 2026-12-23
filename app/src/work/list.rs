@@ -1,5 +1,5 @@
-//! The Work list: what needs the person on top, then every other Work in one feed, newest first,
-//! each row saying its state, who has it, and when it last moved. A filter strip, which stays put
+//! The Work list: one unbroken feed, what needs the person first and then every other Work newest
+//! first, each row saying its state, who has it, and when it last moved. A filter strip, which stays put
 //! over the scroll, narrows it to one state. Only the rows in view are drawn, however many there are.
 
 use std::rc::Rc;
@@ -45,7 +45,6 @@ pub(super) enum Filter {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Line {
     AllClear,
-    NeedsYou,
     Work(String),
     SnoozedFold,
     Snoozed(String),
@@ -96,7 +95,8 @@ pub(super) fn list(page: &mut Page, board: WorkBoard, cx: &mut Context<Page>) ->
         .into_any_element()
 }
 
-/// What needs the person, then the feed in the order the board keeps it, then today's drops.
+/// What needs the person, then the feed in the order the board keeps it, then today's drops:
+/// one run of rows with no headers between them.
 fn lines(page: &Page, board: &WorkBoard, teammates: bool) -> Vec<Line> {
     let wanted = |item: &&WorkItem| match page.filter {
         None => true,
@@ -112,10 +112,9 @@ fn lines(page: &Page, board: &WorkBoard, teammates: bool) -> Vec<Line> {
     if board.needs_you.is_empty() && shows(WorkState::NeedsYou) {
         lines.push(Line::AllClear);
     }
-    let needs_you = board.needs_you.iter().filter(wanted);
-    lines.extend(needs_you.clone().take(1).map(|_| Line::NeedsYou));
-    lines.extend(needs_you.map(work));
-    if !board.snoozed.is_empty() && shows(WorkState::NeedsYou) {
+    lines.extend(board.needs_you.iter().filter(wanted).map(work));
+    // Snoozed calls belong to Needs you alone, so nothing breaks the feed under All.
+    if !board.snoozed.is_empty() && page.filter == Some(Filter::State(WorkState::NeedsYou)) {
         lines.push(Line::SnoozedFold);
         let open = board.snoozed.iter().filter(|_| page.snoozed_open);
         lines.extend(open.map(|item| Line::Snoozed(item.key.clone())));
@@ -145,11 +144,6 @@ fn draw(
 ) -> Option<AnyElement> {
     Some(match line {
         Line::AllClear => all_clear(narrow, cx).into_any_element(),
-        Line::NeedsYou => {
-            let standing = page.filter == Some(Filter::Standing);
-            let count = shown_in(board, WorkState::NeedsYou, standing).len();
-            band(WorkState::NeedsYou, count, narrow, cx).into_any_element()
-        }
         Line::Work(key) => {
             let item = among(&board.needs_you, key).or_else(|| among(&board.radar, key))?;
             row(item, narrow, me, this, None, cx)
@@ -343,47 +337,6 @@ fn all_clear(narrow: bool, cx: &App) -> Div {
             div()
                 .text_color(t.text_tertiary)
                 .child(t!("Nothing needs you right now.")),
-        )
-}
-
-/// The band over what needs the person, the one zone the feed keeps apart.
-fn band(state: WorkState, count: usize, narrow: bool, cx: &App) -> Div {
-    let t = Tokens::get(cx);
-    div()
-        .h(px(30.))
-        .px(match narrow {
-            true => SPACE_4,
-            false => SPACE_3,
-        })
-        .flex()
-        .items_center()
-        .gap(match narrow {
-            true => SPACE_2,
-            false => SPACE_3,
-        })
-        .bg(t.surface_sunken)
-        .border_b_1()
-        .border_color(t.line_soft)
-        .text_size(theme::ui_text(theme::TEXT_XS_H))
-        .child(
-            div().w(px(16.)).flex().justify_center().child(
-                div()
-                    .size(px(6.))
-                    .rounded_full()
-                    .bg(parts::state_color(state, t)),
-            ),
-        )
-        .child(
-            div()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(t.text_secondary)
-                .child(parts::state_words(state)),
-        )
-        .child(
-            div()
-                .text_color(t.text_tertiary)
-                .font_features(theme::tabular())
-                .child(count.to_string()),
         )
 }
 
