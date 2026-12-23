@@ -37,7 +37,11 @@ impl Reader {
         let answers = result.user_message_uuid.as_deref();
         let quiet = {
             let mut shared = self.shared.locked();
-            let quiet = answers.is_some() && shared.quiet.as_deref() == answers;
+            let quiet = shared.quiet.is_some()
+                && match answers {
+                    Some(uuid) => shared.quiet.as_deref() == Some(uuid),
+                    None => shared.turn.is_none(),
+                };
             if quiet {
                 shared.quiet = None;
                 if std::mem::take(&mut shared.hushed) {

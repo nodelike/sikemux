@@ -2023,3 +2023,294 @@ async fn compact_command_never_runs_mid_turn_and_runs_cleanly_once_idle() {
 
     handle.abort();
 }
+
+struct AsyncCompactBackend {
+    sink: Sink,
+    events: Arc<std::sync::Mutex<Vec<String>>>,
+    compact_started: Arc<tokio::sync::Notify>,
+    compact_release: Arc<tokio::sync::Notify>,
+    compacting: Arc<AtomicBool>,
+}
+
+type AsyncCompactHarness = (
+    Arc<std::sync::Mutex<Vec<String>>>,
+    Arc<tokio::sync::Notify>,
+    Arc<tokio::sync::Notify>,
+);
+
+static ASYNC_COMPACT_HARNESS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, AsyncCompactHarness>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+impl Backend for AsyncCompactBackend {
+    type Reply = ();
+
+    async fn start(
+        launch: &ChatLaunch,
+        _instructions: Option<&str>,
+        sink: Sink,
+    ) -> Result<(Self, Opened), String> {
+        let (events, compact_started, compact_release) = ASYNC_COMPACT_HARNESS
+            .lock()
+            .unwrap()
+            .get(&launch.agent_id)
+            .cloned()
+            .expect("test harness installed");
+        Ok((
+            Self {
+                sink,
+                events,
+                compact_started,
+                compact_release,
+                compacting: Arc::new(AtomicBool::new(false)),
+            },
+            Opened {
+                session_id: launch
+                    .resume_id
+                    .clone()
+                    .unwrap_or_else(|| "ses-async-compact".to_owned()),
+                capabilities: json!({}),
+                setup: json!({}),
+            },
+        ))
+    }
+
+    async fn prompt(&mut self, turn: u64, prompt: Prompt) -> Result<(), String> {
+        assert!(
+            !self.compacting.load(Ordering::Acquire),
+            "backend.prompt() must wait until in-flight compaction completes"
+        );
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("prompt:{}", prompt.text));
+        self.sink.end_turn(
+            turn,
+            TurnEnd::Completed(json!({ "stopReason": "end_turn" })),
+        );
+        Ok(())
+    }
+
+    async fn compact(&mut self) -> Result<(), String> {
+        self.compacting.store(true, Ordering::Release);
+        self.events.lock().unwrap().push("compact:start".to_owned());
+        self.compact_started.notify_waiters();
+        let sink = self.sink.clone();
+        let events = self.events.clone();
+        let release = self.compact_release.clone();
+        let compacting = self.compacting.clone();
+        tokio::spawn(async move {
+            release.notified().await;
+            compacting.store(false, Ordering::Release);
+            events.lock().unwrap().push("compact:done".to_owned());
+            sink.compacted(25_000);
+            sink.compaction_over();
+        });
+        Ok(())
+    }
+
+    fn steer(
+        &mut self,
+        _prompt: Prompt,
+    ) -> impl std::future::Future<Output = Result<Steered, String>> + Send + 'static {
+        std::future::ready(Ok(Steered::PromptRequired))
+    }
+
+    async fn cancel(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn set_permission_mode(&mut self, _mode: PermissionMode) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn set_config(&mut self, _config_id: &str, _value: &str) -> Result<Value, String> {
+        Ok(Value::Null)
+    }
+
+    async fn stop_task(&mut self, _task_id: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn rewind(&mut self, _message_id: &str) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    async fn closed(&self) -> String {
+        std::future::pending().await
+    }
+
+    fn pid(&self) -> u32 {
+        1
+    }
+
+    async fn release(self) -> Result<(Value, Released), String> {
+        Err("unused".into())
+    }
+
+    fn adopt(
+        _launch: &ChatLaunch,
+        _sink: Sink,
+        _state: Value,
+        _agent: (Process, Writer, Lines),
+    ) -> Result<Self, String> {
+        Err("unused".into())
+    }
+
+    fn responder(&self, _reply: Self::Reply) -> Respond {
+        Box::new(|_| {})
+    }
+}
+
+#[tokio::test]
+async fn prompt_during_background_compaction_waits_for_compaction_and_delivers_message() {
+    let events = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let compact_started = Arc::new(tokio::sync::Notify::new());
+    let compact_release = Arc::new(tokio::sync::Notify::new());
+    let mut launch = antigravity_launch();
+    launch.agent_id = "agent-async-compact-wait".to_owned();
+    ASYNC_COMPACT_HARNESS.lock().unwrap().insert(
+        launch.agent_id.clone(),
+        (
+            events.clone(),
+            compact_started.clone(),
+            compact_release.clone(),
+        ),
+    );
+
+    let (chat, mut rx) = Chat::for_test(launch.clone(), true);
+    let chat_run = chat.clone();
+    let handle = tokio::spawn(async move {
+        run::<AsyncCompactBackend>(
+            chat_run,
+            launch,
+            &mut rx,
+            Begin::Start {
+                rebind: None,
+                notice: None,
+            },
+        )
+        .await
+    });
+
+    // Simulate background idle/over-cap compaction starting while idle.
+    let started = compact_started.notified();
+    tokio::pin!(started);
+    started.as_mut().enable();
+    cap::summarising(&chat);
+    let _ = chat.send(ChatCommand::Compact);
+    tokio::time::timeout(std::time::Duration::from_secs(2), started)
+        .await
+        .expect("background compaction started");
+
+    // User sends a message while compaction is still running.
+    let question = "Status on the passkey work";
+    let _ = chat.send(ChatCommand::Prompt {
+        message_id: Some("m-passkey".to_owned()),
+        text: question.to_owned(),
+        paths: Vec::new(),
+        context: Vec::new(),
+        shown: false,
+        whose: Whose::PERSON,
+    });
+
+    // Prompt must wait until compaction finishes rather than racing with it.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec!["compact:start".to_owned()],
+        "prompt must not be dispatched while compaction is still running"
+    );
+
+    // Finish compaction; the waiting user message must now be delivered cleanly.
+    compact_release.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if events.lock().unwrap().len() == 3 && !chat.working() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("prompt delivered after compaction finished");
+
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![
+            "compact:start".to_owned(),
+            "compact:done".to_owned(),
+            format!("prompt:{question}"),
+        ]
+    );
+    assert!(!chat.meter.compacting());
+    assert!(chat.meter.is_compacted());
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn queued_compact_ahead_of_user_prompt_skips_compaction_and_delivers_prompt() {
+    let events = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let compact_started = Arc::new(tokio::sync::Notify::new());
+    let compact_release = Arc::new(tokio::sync::Notify::new());
+    let mut launch = antigravity_launch();
+    launch.agent_id = "agent-async-compact-skip".to_owned();
+    ASYNC_COMPACT_HARNESS.lock().unwrap().insert(
+        launch.agent_id.clone(),
+        (
+            events.clone(),
+            compact_started.clone(),
+            compact_release.clone(),
+        ),
+    );
+
+    let (chat, mut rx) = Chat::for_test(launch.clone(), true);
+
+    // Queue Compact right ahead of a user Prompt before the loop drains commands.
+    cap::summarising(&chat);
+    let _ = chat.send(ChatCommand::Compact);
+    let question = "Status on the passkey work";
+    let _ = chat.send(ChatCommand::Prompt {
+        message_id: Some("m-passkey-2".to_owned()),
+        text: question.to_owned(),
+        paths: Vec::new(),
+        context: Vec::new(),
+        shown: false,
+        whose: Whose::PERSON,
+    });
+
+    let chat_run = chat.clone();
+    let handle = tokio::spawn(async move {
+        run::<AsyncCompactBackend>(
+            chat_run,
+            launch,
+            &mut rx,
+            Begin::Start {
+                rebind: None,
+                notice: None,
+            },
+        )
+        .await
+    });
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if !events.lock().unwrap().is_empty() && !chat.working() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("user prompt delivered without waiting on skipped compaction");
+
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![format!("prompt:{question}")],
+        "queued Compact ahead of a user Prompt must be skipped"
+    );
+    assert!(!chat.meter.compacting());
+
+    handle.abort();
+}

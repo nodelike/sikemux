@@ -115,10 +115,7 @@ impl Driver {
                     form,
                     input,
                 } => self.put_question(session, form, &input),
-                Effect::Compacted => {
-                    self.sink.compacted(0);
-                    self.sink.compaction_over();
-                }
+                Effect::Compacted => self.sink.compacted(0),
                 Effect::CompactionOver => self.sink.compaction_over(),
                 Effect::Settled(id) => self.sink.withdraw_permission(&id),
                 Effect::Called(context) => self.sink.called(context),
