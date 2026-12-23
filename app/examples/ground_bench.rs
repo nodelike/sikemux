@@ -12,7 +12,9 @@
 //!
 //! `offscreen` opens no window: it draws a window-sized pane of each kind, and of no backdrop,
 //! `frames` times on the headless renderer, waiting for each frame to be read back, and prints
-//! each kind's mean and p95 milliseconds per frame over the empty pane's.
+//! each kind's mean and p95 milliseconds per frame over the empty pane's. Built with
+//! `--features drive` it times a live call's orb too: `orb` drawn afresh each frame, and
+//! `orb-amb` shown again with the clock moved on, which is how the app moves it.
 
 use anyhow::Context as _;
 use std::collections::VecDeque;
@@ -233,6 +235,81 @@ impl Render for WelcomeView {
     }
 }
 
+#[cfg(feature = "drive")]
+struct OrbView;
+
+#[cfg(feature = "drive")]
+impl Render for OrbView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(sikemux_gpui::drive::voice_orb(190., window, cx))
+    }
+}
+
+/// The orb's frames in an otherwise empty window, against `empty` milliseconds for none.
+#[cfg(feature = "drive")]
+fn orb_offscreen(
+    cx: &mut gpui::HeadlessAppContext,
+    frames: usize,
+    empty: f64,
+) -> anyhow::Result<()> {
+    for (label, shown_again) in [("orb-amb", true), ("orb", false)] {
+        let window = cx.update(|cx| {
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: gpui::point(px(0.), px(0.)),
+                        size: size(px(WINDOW_SIZE.0), px(WINDOW_SIZE.1)),
+                    })),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                |_, cx| cx.new(|_| OrbView),
+            )
+        })?;
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx)
+        })?;
+        let mut took = Vec::with_capacity(frames);
+        let mut draw_took = Vec::with_capacity(frames);
+        for frame in 0..frames + 10 {
+            let started = std::time::Instant::now();
+            cx.update_window(window.into(), |_, window, cx| match shown_again {
+                true => window.present_shaders(),
+                false => {
+                    window.refresh();
+                    window.draw(cx).clear(cx)
+                }
+            })?;
+            let draw_ms = started.elapsed().as_secs_f64() * 1000.;
+            cx.capture_screenshot(window.into())?;
+            if frame >= 10 {
+                draw_took.push(draw_ms);
+                took.push(started.elapsed().as_secs_f64() * 1000.);
+            }
+        }
+        took.sort_by(f64::total_cmp);
+        let mean = took.iter().sum::<f64>() / took.len() as f64;
+        let p95 = *took
+            .get(took.len() * 95 / 100)
+            .context("no frames were timed")?;
+        let draw_mean = draw_took.iter().sum::<f64>() / draw_took.len() as f64;
+        println!(
+            "{label:>14}: {mean:.3} ms a frame (p95 {p95:.3}, draw {draw_mean:.3} ms), {:+.3} ms over an empty window",
+            mean - empty
+        );
+        cx.update_window(window.into(), |_, window, _| window.remove_window())?;
+    }
+    Ok(())
+}
+
 /// Each kind's frames drawn offscreen, against frames with no backdrop.
 fn offscreen(frames: usize) -> anyhow::Result<()> {
     use gpui::HeadlessAppContext;
@@ -435,6 +512,8 @@ fn offscreen(frames: usize) -> anyhow::Result<()> {
         cx.update_window(window.into(), |_, window, _| window.remove_window())?;
         cx.update(sikemux_gpui::ui::welcome_dots::clear_all);
     }
+    #[cfg(feature = "drive")]
+    orb_offscreen(&mut cx, frames, empty)?;
     Ok(())
 }
 

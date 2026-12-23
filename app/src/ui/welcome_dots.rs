@@ -12,23 +12,8 @@ use gpui::{
     Styled, Task, Window,
 };
 
+use super::shader_program as program;
 use crate::theme::{self, Tokens};
-
-macro_rules! program {
-    ($name:literal) => {
-        RawShaderProgram {
-            name: $name,
-            #[cfg(target_os = "macos")]
-            wgsl: "",
-            #[cfg(not(target_os = "macos"))]
-            wgsl: include_str!(concat!(env!("OUT_DIR"), "/shaders/", $name, ".wgsl")),
-            #[cfg(target_os = "macos")]
-            msl: include_str!(concat!(env!("OUT_DIR"), "/shaders/", $name, ".metal")),
-            #[cfg(not(target_os = "macos"))]
-            msl: "",
-        }
-    };
-}
 
 static WELCOME_GLOW: RawShaderProgram = program!("welcome_glow");
 static WELCOME_DOT: RawShaderProgram = program!("welcome_dot");
