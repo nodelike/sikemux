@@ -3,26 +3,17 @@ title: Keyboard and screen readers
 description: "Move between the rails and the view in front with F6, walk the rails with the arrow keys, and hear an agent's turn with VoiceOver."
 ---
 
-## Moving between areas
+## Focus & rails
 
-**F6** moves the keys to the next area of the window: the side rail, the view in front (a chat's message box or a terminal), then the tab rail. **Shift+F6** goes back. A closed rail is skipped.
-
-## The rails
-
-While a rail has the keys, **↑** and **↓** move between its rows, and **Home** and **End** go to the first and last. A ring shows the row you are on, and the rail scrolls to keep it in view. **Return** or **Space** opens it, as a click would: a project, a page of its tree, a terminal, an agent or an earlier chat. **Shift+F10** opens its menu, and **Esc** gives the keys back to the view in front.
+- **`F6` / `Shift+F6`:** cycle focus between the side rail, main pane (chat/terminal), and tab rail (skips closed rails).
+- **Inside a rail:** `↑`/`↓`, `Home`/`End` move selection; `Return`/`Space` opens; `Shift+F10` opens the context menu; `Esc` returns focus to the main pane.
 
 ## VoiceOver
 
-Rail rows are named for VoiceOver, which follows the row the keys are on.
+Configure announcements in **Settings → Appearance → Accessibility → VoiceOver reads**:
 
-VoiceOver hears the chat in front as its turn runs. **Settings → Appearance → Accessibility → VoiceOver reads** sets how much:
+- **Status only:** announces turn start, needs you, waiting, done, stopped, or failed.
+- **Status and messages:** also reads intermediate updates while working (final reply announces **Done**).
+- **Everything:** adds spaced-out step updates (e.g., active commands). Agent thinking is never read.
 
-- **Status only** says when a turn starts, when it needs you, when it waits, and when it is done, stopped or failed.
-- **Status and messages** also reads each message the agent finishes and then keeps working after. A very long one is cut short. The reply that ends the turn is not read: you hear **Done** and read it yourself.
-- **Everything** adds the step the agent is on, such as the command it runs. Steps are spaced out, so a quick one can be skipped for the next.
-
-The agent's thinking is never read.
-
-## Contrast and motion
-
-**Settings → Appearance → Accessibility** has **More contrast**, which brings quiet text and icons nearer the text and makes borders firmer, and **Motion**, where **Reduced** keeps only the moves that explain a change and **Off** stops those too. Both stay whatever theme you wear; see [Appearance](/getting-started/appearance/#accessibility).
+For **More contrast** and **Motion** (**As macOS**, **Reduced**, **Off**), see [Appearance](/getting-started/appearance/#accessibility).

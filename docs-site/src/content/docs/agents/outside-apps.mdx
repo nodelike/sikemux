@@ -3,60 +3,24 @@ title: Other apps
 description: "Connect external Claude Code, Codex, Cursor, and MCP clients on your machine to list, start, message, and inspect live Sikemux agent chats."
 ---
 
-Programs Sikemux did not start can use its chats through an MCP server on your computer: Claude Code or Codex in your own terminal, or any app that speaks MCP over HTTP with OAuth. Each signs in once, and you choose what it may do.
-
-## Add Sikemux to an app
-
-**Settings → Developer → Other apps** shows the Sikemux MCP server's address and copies it, and **Connect app** beside the heading shows the command to copy for each app. The address stays the same:
-
-```text
-http://127.0.0.1:47731/mcp
-```
-
-### Claude Code
+Local MCP clients (external Claude Code, Codex, Cursor, etc.) can control Sikemux chats over localhost OAuth MCP at `http://127.0.0.1:47731/mcp` (**Settings → Developer → Other apps → Connect app**).
 
 ```sh
+# Claude Code (then run /mcp → sikemux to sign in)
 claude mcp add --transport http sikemux http://127.0.0.1:47731/mcp
+
+# Codex
+codex mcp add sikemux --url http://127.0.0.1:47731/mcp && codex mcp login sikemux
 ```
 
-Then run `/mcp` in Claude Code and choose **sikemux** to sign in.
+Browser sign-in displays a 4-digit code to confirm in Sikemux with **Full control** or **Watch only** access (30-day expiry; localhost-only; revoke anytime under **Signed-in apps**).
 
-### Codex
+| MCP tool | Purpose |
+| --- | --- |
+| `chat_list` / `chat_read` / `chat_wait` | List projects/chats, read turns after cursor, wait up to 50s for turn end |
+| `chat_start` / `chat_send` / `chat_stop` | Start a chat, send/queue a message, or stop an active turn |
 
-```sh
-codex mcp add sikemux --url http://127.0.0.1:47731/mcp
-codex mcp login sikemux
-```
-
-### Other apps
-
-Add a remote MCP server with OAuth and give it the address. The app finds the sign-in settings itself.
-
-Only apps on this computer can sign in: Sikemux sends a sign-in back only to a `localhost` address. Hosted assistants such as ChatGPT cannot reach it yet.
-
-## Allow a sign-in
-
-When an app signs in, your browser opens a page that names it and shows four digits, and Sikemux asks whether to let it in, with the same digits. Allow it only when the digits match a sign-in you just started, and choose what it may do:
-
-- **Full control** lets it start chats, send them messages and stop their turns.
-- **Watch only** lets it list and read chats.
-
-A chat an app starts runs as if you had started it in Sikemux, with your default agent settings, and shows in the rail beside your own.
-
-## What apps can call
-
-| Tool | Does |
-|---|---|
-| `chat_list` | Lists projects, the agents Sikemux can start, and chats with each one's status |
-| `chat_read` | Reads a chat's latest turns, or what came after a cursor |
-| `chat_wait` | Waits up to 50 seconds for a chat's turn to end |
-| `chat_start` | Starts a chat in a project with a first message |
-| `chat_send` | Sends a chat a message; a busy chat gets it next |
-| `chat_stop` | Stops the turn a chat is running |
-
-## From a terminal
-
-`sikemux chat` does the same from a shell or a script:
+## From a shell (`sikemux chat`)
 
 ```sh
 sikemux chat start . "Find why the tests are slow" --wait
@@ -65,8 +29,4 @@ sikemux chat read @Otter
 sikemux chat list --all
 ```
 
-`.` means the project that holds the current folder. A message of `-` is read from stdin. The first time, outside an agent's terminal, it asks you to allow the terminal in Sikemux the same way. In an agent's own terminal it acts as that agent, and `chat start` there needs `--title` with the task in a few words.
-
-## Remove an app
-
-**Settings → Developer → Other apps** lists under **Signed-in apps** every app you let in, what it may do and when it last called. Change its access or remove it there; a removed app is cut off at once. A sign-in lasts 30 days, after which the app asks again.
+Pass `-` to read a message from stdin. Inside an agent's own terminal, `sikemux chat start` requires `--title`.

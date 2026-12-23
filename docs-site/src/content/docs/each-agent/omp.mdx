@@ -10,31 +10,23 @@ OMP (oh-my-pi) is a terminal coding agent.
 | | |
 |---|---|
 | Command | `omp` |
-| Chat in Sikemux | Yes, and its own TUI |
+| Interface | Structured chat (`omp acp`) and TUI |
 | Permission modes | Normal and YOLO |
-| Effort levels | off, minimal, low, medium, high, xhigh, max |
-| Several accounts | No |
+| Effort levels | `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` |
+| Multi-account | No |
 
-## Install
-
-```bash
-curl -fsSL https://omp.sh/install | sh
-```
-
-It installs to `~/.local/bin/omp`.
-
-## Sign in
+## Install & sign in
 
 ```bash
+curl -fsSL https://omp.sh/install | sh   # ~/.local/bin/omp
 omp login
 ```
 
-OMP has no sign-in check Sikemux can ask, so a chat refused for want of a sign-in is what marks it signed out, and offers **Sign in to OMP**.
+OMP has no auth-status probe, so Sikemux marks it signed out only when a chat is rejected for auth, offering **Sign in to OMP**.
 
 ## How Sikemux runs it
 
-A chat runs `omp acp`. Sikemux passes OMP its skills library on the command line, alongside OMP's own skills.
+- **Protocol & skills:** Runs `omp acp` and passes Sikemux's shared skills library on the command line alongside OMP's own skills.
+- **Model providers:** For connected [model providers](/agents/providers/), Sikemux injects a chat-scoped extension using the provider's chat completions API (`--model sikemux-<provider>/<model>`), proxied through Sikemux so keys stay hidden and `~/.omp` stays untouched.
 
-On a [model provider](/agents/providers/), a chat runs on that provider's chat completions API. Sikemux hands OMP an extension that registers the provider for that chat alone, reached through Sikemux so the key stays out of the agent, and your own `~/.omp` stays untouched. A chat started with `--model sikemux-<provider>/<model>` runs on that provider.
-
-See [OMP on sikemux.com](https://sikemux.com/agents/omp) for an overview of running OMP in Sikemux.
+See [OMP on sikemux.com](https://sikemux.com/agents/omp).

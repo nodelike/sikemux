@@ -10,31 +10,23 @@ Grok is xAI's coding agent.
 | | |
 |---|---|
 | Command | `grok` |
-| Chat in Sikemux | Yes, and its own TUI |
+| Interface | Structured chat (`grok agent --no-leader stdio`) and TUI |
 | Permission modes | Normal and YOLO |
-| Effort levels | none, minimal, low, medium, high, xhigh, max |
-| Several accounts | No |
+| Effort levels | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` |
+| Multi-account | No |
 
-## Install
-
-```bash
-curl -fsSL https://x.ai/cli/install.sh | bash
-```
-
-It installs to `~/.grok/bin/grok` and adds a block to your shell's startup file so `grok` is on your `PATH`. Sikemux finds it in `~/.grok/bin` either way.
-
-## Sign in
+## Install & sign in
 
 ```bash
+curl -fsSL https://x.ai/cli/install.sh | bash   # ~/.grok/bin/grok
 grok login
 ```
 
-Signing in from a Grok terminal in Sikemux signs its chats in too; if you signed in that way before, sign in once more. Grok has no sign-in check Sikemux can ask, so a chat refused for want of a sign-in marks it signed out and offers **Sign in to Grok**.
+Sikemux finds `grok` in `~/.grok/bin` even without shell PATH edits. Signing in from a Grok terminal inside Sikemux signs chats in too. Because Grok has no auth-status probe, Sikemux marks it signed out only when a chat is rejected for auth, offering **Sign in to Grok**.
 
 ## How Sikemux runs it
 
-A chat runs `grok agent --no-leader stdio`. Grok normally shares one background process between its windows. `--no-leader` gives each chat its own, so one chat's approvals never reach another.
+- **Isolated chats:** Runs `grok agent --no-leader stdio` so each chat gets its own process and approvals never cross chats.
+- **Private home:** Runs in a Sikemux-prepared home to inject the shared skills library and a shell-command guard plugin (since Grok's login `PATH` puts system `git` ahead of Sikemux's).
 
-Like Hermes, Grok runs in a private home Sikemux prepares. That's how it gets the skills library and a plugin that checks its shell commands, since Grok's own login PATH puts the system `git` ahead of Sikemux's.
-
-See [Grok on sikemux.com](https://sikemux.com/agents/grok) for an overview of running Grok in Sikemux.
+See [Grok on sikemux.com](https://sikemux.com/agents/grok).

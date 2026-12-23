@@ -134,6 +134,366 @@ await emitPage(
   ),
 );
 
+// Extracts verbatim live system prompts from Rust sources and embedded skills so
+// docs.sikemux.com/reference/system-prompts always matches the running core.
+const decodeRustString = (raw) => {
+  let out = "";
+  for (let i = 0; i < raw.length; i += 1) {
+    if (raw[i] !== "\\") {
+      out += raw[i];
+      continue;
+    }
+    const next = raw[i + 1];
+    if (next === "\n" || next === "\r") {
+      i += 1;
+      if (next === "\r" && raw[i + 1] === "\n") i += 1;
+      while (
+        i + 1 < raw.length &&
+        (raw[i + 1] === " " || raw[i + 1] === "\t")
+      ) {
+        i += 1;
+      }
+      continue;
+    }
+    i += 1;
+    if (next === "n") out += "\n";
+    else if (next === "r") out += "\r";
+    else if (next === "t") out += "\t";
+    else if (next === '"') out += '"';
+    else if (next === "\\") out += "\\";
+    else out += `\\${next ?? ""}`;
+  }
+  return out;
+};
+
+const extractRustString = (source, anchor, label) => {
+  const idx = source.indexOf(anchor);
+  if (idx === -1) throw new Error(`could not find ${label}`);
+  const start = source.indexOf('"', idx + anchor.length);
+  if (start === -1) throw new Error(`could not find string start for ${label}`);
+  let i = start + 1;
+  while (i < source.length) {
+    if (source[i] === "\\") {
+      i += 2;
+      continue;
+    }
+    if (source[i] === '"') {
+      return decodeRustString(source.slice(start + 1, i));
+    }
+    i += 1;
+  }
+  throw new Error(`unterminated Rust string for ${label}`);
+};
+
+const unescapeFormatBraces = (text) =>
+  text.replaceAll("{{", "{").replaceAll("}}", "}");
+
+const fence = (text, lang = "text") => {
+  const ticks = text.includes("```") ? "````" : "```";
+  return `${ticks}${lang}\n${text.trim()}\n${ticks}`;
+};
+
+const stripFrontmatter = (md) => md.replace(/^---[\s\S]*?---\s*/, "").trim();
+
+const [
+  chiefSrc,
+  manifestSrc,
+  gesturesSrc,
+  antigravitySrc,
+  rotationSrc,
+  driverRotationSrc,
+  messagesFormatSrc,
+  memoryBriefSrc,
+  capSrc,
+  chiefSkillMd,
+  workflowsSkillMd,
+] = await Promise.all([
+  readFile(resolve(root, "crates/sikemux-core/src/server/chief.rs"), "utf8"),
+  readFile(resolve(root, "crates/sikemux-corekit/src/cli/manifest.rs"), "utf8"),
+  readFile(
+    resolve(root, "crates/sikemux-drivers/src/server/gestures.rs"),
+    "utf8",
+  ),
+  readFile(
+    resolve(
+      root,
+      "crates/sikemux-drivers/src/server/chat/native/antigravity.rs",
+    ),
+    "utf8",
+  ),
+  readFile(
+    resolve(root, "crates/sikemux-chat/src/server/chat/rotation.rs"),
+    "utf8",
+  ),
+  readFile(
+    resolve(root, "crates/sikemux-drivers/src/server/chat/rotation.rs"),
+    "utf8",
+  ),
+  readFile(
+    resolve(root, "crates/sikemux-core/src/server/messages/format.rs"),
+    "utf8",
+  ),
+  readFile(
+    resolve(root, "crates/sikemux-core/src/server/memory/brief.rs"),
+    "utf8",
+  ),
+  readFile(resolve(root, "crates/sikemux-chat/src/server/chat/cap.rs"), "utf8"),
+  readFile(
+    resolve(root, "crates/sikemux-agents/skills/sikemux-chief/SKILL.md"),
+    "utf8",
+  ),
+  readFile(
+    resolve(root, "crates/sikemux-agents/skills/sikemux-workflows/SKILL.md"),
+    "utf8",
+  ),
+]);
+
+const projectChiefSeat = extractRustString(
+  chiefSrc,
+  "pub(crate) const SEAT: &str =",
+  "chief.rs SEAT",
+);
+const spaceChiefTemplate = extractRustString(
+  chiefSrc,
+  "vec![\n            format!(",
+  "chief.rs space @Chief template",
+).replaceAll("{}", "<space>");
+
+const baseToolInstructions = extractRustString(
+  manifestSrc,
+  "pub fn instructions_for(guide: &str, simulator: bool) -> String {\n    let mut instructions = format!(",
+  "manifest.rs instructions_for",
+)
+  .replaceAll("{guide}", "guide")
+  .replaceAll("{GATEWAY_CALL}", "call");
+const simulatorToolLine = extractRustString(
+  manifestSrc,
+  "if simulator {\n        instructions.push_str(",
+  "manifest.rs simulator line",
+).trimStart();
+const gatewayWrapper = unescapeFormatBraces(
+  extractRustString(
+    manifestSrc,
+    "pub fn gateway_instructions_with_list",
+    "manifest.rs gateway_instructions_with_list",
+  ),
+)
+  .replaceAll("{guide}", "guide")
+  .replaceAll("{GATEWAY_CALL}", "call")
+  .trimStart();
+
+const chatVisuals = extractRustString(
+  gesturesSrc,
+  "pub const CHAT_VISUALS: &str =",
+  "gestures.rs CHAT_VISUALS",
+);
+const personalityPrompt = extractRustString(
+  gesturesSrc,
+  "pub const PERSONALITY: &str =",
+  "gestures.rs PERSONALITY",
+);
+const antigravityCollisions = extractRustString(
+  antigravitySrc,
+  "pub const COLLISIONS: &str =",
+  "antigravity.rs COLLISIONS",
+);
+
+const hiredSeat = extractRustString(
+  rotationSrc,
+  "pub fn hired_seat(core: &Core, agent_id: &str) -> Option<String> {",
+  "rotation.rs hired_seat",
+)
+  .replaceAll("{name}", "<name>")
+  .replaceAll("{role}", "<role>");
+const rotationCarryOn = extractRustString(
+  rotationSrc,
+  "let message = format!(",
+  "rotation.rs carry-on header",
+).replace(/\n\n\{\}$/, "");
+const handoffAsk = extractRustString(
+  driverRotationSrc,
+  "pub const HANDOFF_ASK: &str =",
+  "driver rotation.rs HANDOFF_ASK",
+);
+
+const workerReportTrue = extractRustString(
+  messagesFormatSrc,
+  "let answer = if reports {\n        format!(",
+  "messages/format.rs reports=true",
+).replaceAll("{lead}", "<@Lead>");
+const workerReportFalse = extractRustString(
+  messagesFormatSrc,
+  "} else {\n        format!(",
+  "messages/format.rs reports=false",
+).replaceAll("{lead}", "<@Lead>");
+const workerEnvelopeNote = extractRustString(
+  messagesFormatSrc,
+  "note: Some(format!(",
+  "messages/format.rs worker note",
+)
+  .replaceAll("{lead_shown}", "<@Lead>")
+  .replaceAll("{answer}", "<report-policy>");
+const peerMessageNote = extractRustString(
+  messagesFormatSrc,
+  "let sender = called(&letter.from_name, &letter.from_id);\n            format!(",
+  "messages/format.rs peer note",
+).replaceAll("{sender}", "<@Sender>");
+
+const memoryHeading = extractRustString(
+  memoryBriefSrc,
+  "const HEADING: &str =",
+  "memory/brief.rs HEADING",
+);
+const memoryNote = extractRustString(
+  memoryBriefSrc,
+  "const NOTE: &str =",
+  "memory/brief.rs NOTE",
+);
+const afterCompactHeading = extractRustString(
+  memoryBriefSrc,
+  "const AFTER_COMPACT_HEADING: &str =",
+  "memory/brief.rs AFTER_COMPACT_HEADING",
+);
+const afterCompactNote = extractRustString(
+  memoryBriefSrc,
+  "const AFTER_COMPACT_NOTE: &str =",
+  "memory/brief.rs AFTER_COMPACT_NOTE",
+);
+const compactionKeepList = extractRustString(
+  capSrc,
+  "pub fn keep_list(core: &Core, chat: &Chat) -> String {\n    let mut text =",
+  "cap.rs keep_list",
+);
+
+const promptSections = [
+  `## How prompt layers compose
+
+Every native chat in Sikemux receives a deterministic stack of prompt layers (frozen per vendor session to preserve prompt caching):
+
+1. **Tool contract & formatting** — Base \`sikemux-tools\` instructions (+ optional simulator line + gateway tool list), \`CHAT_VISUALS\`, optional \`PERSONALITY\` (when reaction GIFs are enabled), and harness collision overrides (e.g. Antigravity).
+2. **Seat identity** — Project \`@Chief\` kernel contract, Space \`@Chief\` entourage contract (+ space project list), or Standing Role (\`agent_hire\`) seat line.
+3. **Default playbooks** — Editable skills \`sikemux-chief\` (for \`@Chief\`) and \`sikemux-workflows\` (for all agents).
+4. **Memory brief** — Pinned & active rules, pinned decisions/knowledge, active goal rules, and FTS5/BM25-retrieved knowledge/decisions for the task.
+5. **Turn envelopes & continuity** — Worker task envelope (\`<agent-message>\` with reporting rules), session rotation handoff brief, and post-compaction keep-list / rule re-injection.`,
+
+  `## Project @Chief seat
+
+Source: \`crates/sikemux-core/src/server/chief.rs\` (\`SEAT\`).
+
+${fence(projectChiefSeat)}`,
+
+  `## Space @Chief seat
+
+Source: \`crates/sikemux-core/src/server/chief.rs\` (\`brief\`). Followed by \`Projects in this space: <name (path), ...>.\`
+
+${fence(spaceChiefTemplate)}`,
+
+  `## @Chief default playbook (\`sikemux-chief\`)
+
+Source: \`crates/sikemux-agents/skills/sikemux-chief/SKILL.md\` (editable per project/host). Appended directly after the \`@Chief\` seat contract.
+
+${fence(stripFrontmatter(chiefSkillMd), "markdown")}`,
+
+  `## Standing role seat (\`agent_hire\`)
+
+Source: \`crates/sikemux-chat/src/server/chat/rotation.rs\` (\`hired_seat\`). Prepended to a hired agent's session brief and sent when hired.
+
+${fence(hiredSeat)}`,
+
+  `## Worker task envelope
+
+Source: \`crates/sikemux-core/src/server/messages/format.rs\` (\`task_with_tail\`). Wrapped in \`<agent-message from="<@Lead>" agent-id="<id>" cli="<cli>" note="...">\`.
+
+**Lead note template:**
+
+${fence(workerEnvelopeNote)}
+
+**When \`report: true\` (default):**
+
+${fence(workerReportTrue)}
+
+**When \`report: false\`:**
+
+${fence(workerReportFalse)}
+
+**Peer \`agent_send\` default note:**
+
+${fence(peerMessageNote)}`,
+
+  `## Base Sikemux tool instructions
+
+Source: \`crates/sikemux-corekit/src/cli/manifest.rs\` (\`instructions_for\`, \`gateway_instructions_with_list\`).
+
+${fence(baseToolInstructions)}
+
+**Appended when mobile simulator is offered:**
+
+${fence(simulatorToolLine)}
+
+**Appended for gateway-mode harnesses (\`guide\` + \`call\`):**
+
+${fence(gatewayWrapper)}`,
+
+  `## Default workflow habits (\`sikemux-workflows\`)
+
+Source: \`crates/sikemux-agents/skills/sikemux-workflows/SKILL.md\` (editable per project/host).
+
+${fence(stripFrontmatter(workflowsSkillMd), "markdown")}`,
+
+  `## Chat visuals, gestures, and harness overrides
+
+Source: \`crates/sikemux-drivers/src/server/gestures.rs\` and \`crates/sikemux-drivers/src/server/chat/native/antigravity.rs\`.
+
+**Chat rendering (\`CHAT_VISUALS\`):**
+
+${fence(chatVisuals)}
+
+**Reaction GIFs (\`PERSONALITY\`, only when GIFs are enabled):**
+
+${fence(personalityPrompt)}
+
+**Antigravity built-in overrides (\`COLLISIONS\`):**
+
+${fence(antigravityCollisions)}`,
+
+  `## Session rotation & handoff
+
+Source: \`crates/sikemux-drivers/src/server/chat/rotation.rs\` (\`HANDOFF_ASK\`) and \`crates/sikemux-chat/src/server/chat/rotation.rs\` (\`brief\`).
+
+**Hushed handoff prompt (asked of the outgoing session while its cache is warm):**
+
+${fence(handoffAsk)}
+
+**Fresh session carry-on header (followed by recent decisions, open work, handoff note, and latest exchanges):**
+
+${fence(rotationCarryOn)}`,
+
+  `## Memory brief & post-compaction injection
+
+Source: \`crates/sikemux-core/src/server/memory/brief.rs\` and \`crates/sikemux-chat/src/server/chat/cap.rs\`.
+
+**Turn-1 / worker memory brief header:**
+
+${fence(`**${memoryHeading}.** ${memoryNote}`)}
+
+**Compaction keep-list prompt (injected before compaction):**
+
+${fence(compactionKeepList)}
+
+**Post-compaction rule re-injection header (injected on the first turn after compaction):**
+
+${fence(`**${afterCompactHeading}.** ${afterCompactNote}`)}`,
+].join("\n\n");
+
+await emitPage(
+  "system-prompts.mdx",
+  page(
+    "System prompts",
+    "Exact verbatim system prompts Sikemux injects for @Chief, Space @Chief, standing roles, workers, tools, rotation, and compaction.",
+    promptSections,
+  ),
+);
+
 console.log(
-  `✓ docs reference: ${keybindings.length} actions, ${tools.length} tools`,
+  `✓ docs reference: ${keybindings.length} actions, ${tools.length} tools, system-prompts`,
 );

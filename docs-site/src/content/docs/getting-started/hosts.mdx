@@ -3,66 +3,28 @@ title: Devices
 description: "Manage every Mac, Linux, and Windows host and paired phone on your Sikemux account, check host load and waiting asks, and set Full access or Watch permissions."
 ---
 
-The **Devices** page shows every host on your account that runs Sikemux: this one and the [hosts you've linked](/agents/linked-hosts/). For each one it shows whether your agents can still run there, and what is using up the machine.
+Open **Devices** from the top bar's **Devices** menu, the footer account menu, command palette, or `⌘⇧H` (`Ctrl+Shift+H` on Linux/Windows). Press `Esc` to close detail drawers, clear search, then close the page.
 
-Open it from the **Devices** button at the right of the top bar, which shows the chosen host at a glance and the hosts to switch to, then **Open Devices**. **Devices** in the footer's account menu, **Devices** in the command palette or under **New…**, and ⌘⇧H (Ctrl+Shift+H on Linux and Windows) open it too. Close the page with the cross in its top-right corner or with `Esc`, the way Settings does (`Esc` closes an open host detail first, then clears the search box if typed, then closes the page). To open it on one host, hover or right-click that host's row in the side rail's **Hosts** list and pick **Host details**. Clicking a host row filters the side rail to that host's projects and opens one there; clicking a selected host again, or the **All** chip in the **Hosts** header, returns to every host. Each host wears a laptop or a server icon, by what kind of computer it is, plain SSH hosts included, in the side rail's **Hosts** list, the host pickers, the switcher and on **Devices**; project and agent rows in the rails no longer show a host icon (hover a row to see its host).
+## Hosts
 
-## The hosts
+View all [linked hosts](/agents/linked-hosts/) in **Table** or **Cards** mode, filter by **All** or **Needs you**, search by host/model/agent/device, or click **Add host** (same as **+** in the side rail's **Hosts** header to search or edit `~/.ssh/config`) and **Pair device** (QR code for [Your phone](/getting-started/phone/)). Plain SSH-only hosts stay in the side rail.
 
-The top of the page counts how many hosts are online and how many agents are running across them. Search by a host's name or model, an agent's name, or a device's name. **Add host** finds another host to set up, the same as **+** in the side rail's **Hosts** header (which opens **Find a host** directly, ending with **Edit ~/.ssh/config** and offering **Add “name”** for a host not in your config). **Pair device** shows the code a phone scans to join, as [Your phone](/getting-started/phone/) describes.
-
-**All** shows every host and **Needs you** shows only those with an alert or out of reach. The hosts that need you come first.
-
-**Table**, which the page opens in, shows one row per host. **Cards** shows each as a card, with the same things:
-
-- its maker's logo, its name and its model
-- how it stands: an alert such as **Memory 98%** with how long it has lasted, **Out of reach** with how long since this Mac lost it, **Updating** while its core updates itself, or **Healthy**
-- CPU (cores in use out of all of them), memory and disk (used out of the total), each with a meter that turns amber or red near full. Memory counts as Activity Monitor does and disk as Finder does, so space macOS can free on its own counts as free
-- how many of its agents are running, idle or stopped, and how many the system stopped lately to free memory
-
-A host set up only for SSH, without Sikemux, isn't listed here. It stays in the rail.
+Each row shows status (**Healthy**, **Updating**, **Out of reach**, or active alert), CPU/memory/disk meters (matching Activity Monitor / Finder freeable space), and running/idle/stopped/OOM-killed agent counts.
 
 ## Devices
 
-Under the hosts, **Devices** lists each phone or browser paired with this host: its platform, when it was last seen, and whether it has **Full access** or can only **Watch**. Its **⋯** changes that, renames it on your account, or removes it from this host. **Remote access** beside the heading turns this host's reach from your devices on or off.
+Lists paired phones and browsers with platform, last-seen time, and permission (**Full access** or **Watch**), plus **Remote access** toggle and `⋯` menu (change access, rename, remove). **Let in before** audits previously paired devices and who approved them.
 
-**Let in before** lists the devices this host let in that have since left, and those a linked host let in, with who let each one in and when it joined or left. **Remove** takes one still on your account off it. The Sikemux app you are using isn't listed.
+## Host detail & alerts
 
-## A host's detail
+Click any host for its detail panel (**Terminal**, **+** new chat, `⋯` actions, specs, and live charts).
 
-Click a host to see its detail over the hosts; **✕**, `Esc` or a second click closes it. Its header has **Terminal** for a new terminal there, **+** for a new chat in the project in front there, and **⋯** for the same menu its row has in the side rail. Below come its cores, memory, disk and system.
-
-### Needs you
-
-A host raises an alert when:
-
-- its memory runs short, as its system says, for a minute; it ends once memory has been fine for three minutes, and reads **Memory short** rather than a percentage
-- its disk is at 90% or more
-- its CPU stays at 90% or more for 10 minutes
-- a linked host stays out of reach for 2 minutes
-
-When a linked host is out of reach, its card lists what Sikemux checked on the way to it, in order: remote access here, this computer online, your account, a path to the host (straight there or through a relay), its core answering, and the host letting this computer in. The first step that failed says why, the ones after it say they were not checked, and the card offers the fix it can make, such as **Turn on remote access** or **Start Sikemux** over SSH, with **Copy diagnosis** for the whole list. Once this computer is signed in, its own detail shows the same list when your devices cannot reach it.
-
-When the host out of reach is where a project's @Chief lives, the chief's row in the tab rail says since when and offers **Take over here**, which opens the chief on this host from what its home last sent. While the chief's host is online, the row keeps a quieter **Take over here** that moves the project's home to this host, its triggers too. On a computer that never received the project's board, it names the computer that holds the latest copy instead, so you can take the chief over there. Work done on the old home while it was away is kept when it comes back. A host removed from your account hands its chiefs to another host that holds the project.
-
-When a host's last update failed or was undone, or its set-up over SSH stopped, a card says why, shows the last lines the tool printed, and offers **Try again** and **Copy output**.
-
-Its alerts show here on the **Devices** page (the notch island no longer lists host alerts such as a linked host being out of reach). In the side rail, a host with a serious alert only turns its dot red. When an alert comes from an agent's work, it names the agent using the most. If another host has room, it offers **Move @Name to** that host, which sends the agent's project, with its chats, tabs and uncommitted changes, to the healthy host with the most memory free, in gigabytes, once you confirm. When other agents work in the same project, the button names the project instead, since they all go with it. With no host to move to, the alert only explains.
-
-### Resources
-
-CPU, memory and disk over the last **15m**, **1h** or **24h**, with a dashed line at 90%. Marks on the CPU chart show when an agent started a command. History builds up while the host's core runs, so a host that just started shows only what it has now. When the host is out of reach, or its numbers stop coming, **Resources** and **Top processes** keep the last ones with **as of** and the time they arrived, and its alerts and **Move** wait until it is back. Below the disk chart is what takes the disk, such as build output and worktrees, once it has been measured.
-
-### Agents
-
-Each agent on the host, busiest first, with its project, the command it runs now and for how long, and its share of the CPU and the memory it holds. **Everything else** adds up the rest of the host's processes. Hover over an agent for **⋯**, which moves its project to another host or closes it.
-
-**Top processes** lists the busiest processes when you open it, by CPU or by memory. On a Mac each app counts with its helpers, under its own name and icon, and it covers only your own processes, since macOS hides other users'.
+- **Alerts trigger when:** memory pressure lasts ≥1 min (clears after 3 min), disk ≥90%, CPU ≥90% for 10 min, or a linked host is unreachable for 2 min.
+- **Unreachable diagnosis:** steps through local remote access, internet, account, route/relay, core health, and host trust — offering inline fixes (**Turn on remote access**, **Start Sikemux** over SSH, **Copy diagnosis**).
+- **`@Chief` failover:** if a project's `@Chief` host goes offline (or you want to relocate it), click **Take over here** on the `@Chief` row to move the project's home and triggers to this host; offline work merges back when the old host returns.
+- **Load shedding:** when an agent drives an alert, click **Move @Name to \<host\>** to migrate its project (chats, tabs, uncommitted changes) to the healthiest host with the most free RAM.
+- **Resources & Agents:** 15m / 1h / 24h CPU, memory, and disk charts with command/cleanup markers, disk breakdown (build output & worktrees), busiest agents by CPU/RAM, and **Top processes**. Process sampling runs every 3s only while **Devices** is open (light 15s heartbeat when closed).
 
 ### Activity and about
 
-**Activity** lists what happened on the host lately: alerts starting and ending, commands agents started, and build output removed from agent worktrees with how much disk that freed, which also marks the disk chart. **About** shows its model, system, graphics card and Sikemux version.
-
-## What it costs
-
-A host measures its agents' processes only while this page is in front, every 3 seconds. Leaving the tab stops it. With the page closed, a host keeps only a light reading every 15 seconds.
+**Activity** logs recent alerts, agent commands, and reclaimed worktree build caches (with bytes freed). **About** lists hardware model, OS, GPU, and Sikemux version.

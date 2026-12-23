@@ -1,59 +1,43 @@
 ---
-title: What Sikemux remembers
-description: "Keep rules, project knowledge, and decisions once so every coding agent in Sikemux receives them automatically with git-diff staleness checks."
+title: Memory
+description: "How Sikemux stores and retrieves rules, knowledge, and decisions across personal, space, project, goal, and org scopes."
 ---
 
-Sikemux keeps what you would otherwise repeat in every chat, so you say it once and the agents started in the project are handed it. It keeps three kinds of thing, each at one level:
+Sikemux keeps shared context outside any single agent CLI so every agent, model, and host works from the same source of truth.
 
-| Kind          | Kept for                                  | Example                                | Kept until                                 |
-| ------------- | ----------------------------------------- | -------------------------------------- | ------------------------------------------ |
-| **Rules**     | You, the project, or one goal             | "Shadows, never glows"                 | Someone retires it, or its goal is removed |
-| **Knowledge** | You, or the project                       | "The service is called ai-service now" | It is proven wrong                         |
-| **Decisions** | The project, marked with the goal it was for | "One project is one concept"        | Someone retires it                         |
+## Three entry kinds
 
-Rules and knowledge kept for you are in your own store, which every project reads: how you like to work everywhere, rather than how one project does. Tell an agent how you like to work everywhere, and it keeps that as yours. Every agent is handed yours first, under **About you (all projects)**. The chat line for a kept rule offers a one-tap flip, **All projects** or **Only this project**, and the same move is on Project Home; an address or other personal detail in it is masked. Yours sync, end-to-end encrypted, across your hosts. The project's own store follows its repository, so every checkout of it reads the same one, and it is the same on every computer of yours that holds the project: one added on a linked computer is kept at the project's home.
+| Kind | What it holds | Tool | Lifetime |
+|---|---|---|---|
+| **Rules** | Binding instructions ("Always…", "Never…") | `memory_add`, `memory_update` | Until retired, superseded, or turned into an automated check |
+| **Knowledge** | Facts about how things work, optionally anchored to paths or health checks | `memory_add`, `memory_update` | Until proven wrong, superseded, or retired |
+| **Decisions** | Choices made with rationale (`why`), optionally tied to a Work/goal | `decide` | Until overruled or retired (hash-chained with rules in the project's spec ledger) |
 
-A rule or knowledge can move between yours and the project's from its row on [Project Home](/agents/playbook/#memory). Knowledge tested by a path inside the project stays with the project.
+- **Person rules vs. agent notes:** Rules you state in chat are saved as binding orders with a quiet **Kept as a rule · Undo** line. Notes written by agents appear under a separate **Agent context notes** heading naming the agent so untrusted text cannot masquerade as your order.
+- **Pinning & superseding:** `pinned: true` forces an entry into every agent's Turn-1 brief regardless of task wording. `supersedes: <id>` replaces an older entry while keeping its history; `retire: true` retires it cleanly.
 
-Agents keep rules and knowledge with the `memory_add`, `memory_update` and `memory_list` tools, and decisions with `decide`, when you tell them to remember something or when they find it out. Each one says which agent learned it, in which chat and when, so you can check where it came from. A correction keeps what it said before, and a new note can name the one it replaces. A pinned note is handed to every agent in the project, whatever its task names. `memory_list` finds notes by their words, best match first, and narrows to one kind, level or path, or to pinned ones. The project keeps one list of decisions, each marked with the goal the agent was working toward, or with none when it had no goal; past 512 it drops its oldest retired ones first. A goal keeps its own rules on its card, 64 of them, dropping its oldest retired ones first. A goal is a card with no card above it, and once it has decisions or rules of its own it can't be moved under another card.
+## Scopes
 
-A note only reaches the agents that read it. So when an agent saves a rule or knowledge about code, Sikemux asks it to add a lint or a land check that enforces it, or to say why no check can.
+| Scope | Stored under | Shared across |
+|---|---|---|
+| **Personal** (`scope: "personal"`) | Your personal store | Every project on all your hosts (end-to-end encrypted sync) |
+| **Space** (`scope: "space"`) | The workspace/Space | Every project in that Space (plus optional read-only overlap to another Space) |
+| **Project** (`scope: "project"`, default) | Repository identity (or folder) | Every checkout and linked host for that project |
+| **Goal** (`goal: true`) | Active goal card (up to 64 rules) | Agents working under that goal |
+| **Org** (`scope: "org"`) | Org vault store | Org teammates; agent/member proposals queue until an org owner or admin approves them in [Project Home](/agents/playbook/) |
 
-## What an agent is handed
+Sensitive entries (`sensitive: true` or detected PII) stay out of repositories, are masked in chat lines, and are hidden from non-host clients such as phones.
 
-When another agent starts an agent in a project, its task ends with what Sikemux keeps, in the same message:
+## Retrieval & injection
 
-- every rule of yours and of the project
-- only the knowledge its task names: knowledge that names paths or services goes to agents whose task or card names one of them as a whole word, and knowledge that names none goes to every agent.
-- the project's decisions its task names, or else the newest ones of its goal.
-- once the agent holds a task, the goal the task sits under: the goal's own title and details and its rules. An agent started by another agent works toward its lead's goal, so it gets the goal's part before it claims a task of its own.
+1. **Frozen Turn-1 brief (KV-cache safe):** New chats and spawned workers receive a deterministic static prefix — personal rules/facts, Space context, active project rules, pinned decisions, pinned knowledge, and active goal rules — pinned per vendor session so prompt caching stays warm.
+2. **FTS5/BM25 search:** Knowledge and non-pinned decisions are indexed in `memory.sqlite3` with SQLite FTS5/BM25 (prefix matching on 3+ char terms, exact matching on 2-char tokens like `ui`, `ci`, `pr`). Relevant entries are selected automatically at spawn or on demand via `memory_list(query: ...)`.
+3. **Path-scoped JIT sideband:** Entries anchored to repo paths (`about` or extracted file paths) are injected once per agent when it touches matching paths, without mutating the static prefix.
+4. **Post-compaction keep-list & re-injection:** Before compaction, Sikemux hands the session a keep-list of active rules, open asks/work, and your messages. On the first turn after compaction, Sikemux re-injects active rules, pinned decisions/knowledge, and open work automatically (see [System prompts](/reference/system-prompts/#memory-brief--post-compaction-injection)).
 
-Nobody writes a handoff by hand. A new agent handed a card, by **Resume** or by taking its chat up again from **Recent**, is told, from the owner that lost it, the branch and checkout it worked in, its commits there, what it left uncommitted and the last thing it wrote, so it carries the work on rather than starting again.
+## Staleness, checks, and file-backed notes
 
-A chat you start yourself is handed what Sikemux keeps once, as it starts: every rule of yours and of the project, the knowledge that names nothing in particular, and the project's decisions your first message names. Claude Code and Codex take it among their instructions, after any developer instructions of your own in Codex's config; other agents get it with your first message that isn't a slash command, shown there as context rather than as your words. It holds what Sikemux kept when the chat began; what changes later, and a goal's rules once the agent holds a card, it reads with `memory_list`.
-
-Rules and knowledge an agent wrote come under their own heading, naming the agent and saying they are notes, not your orders, so a rule an agent picked up from a web page can't pass as yours. A goal's decisions name the agent that made them.
-
-What Sikemux keeps stays out of the agent CLIs' own memory, so it is the same for every agent, account and CLI.
-
-## Rules from what you say
-
-When you tell an agent how agents should always or never work in the project, it keeps that as your rule, in your words, without asking. The chat shows one quiet line, **Kept as a rule · Undo**; Undo drops it again. Once you remove it, from that line or Project Home, the line reads **Kept as a rule, then undone**, and the agent hears with its next turn that you removed it. Your rules, and what agents noted apart from them, are listed on the project's [Playbook](/agents/playbook/).
-
-## Sensitive entries
-
-A rule or knowledge marked sensitive, such as a host or an address, never goes into the repository. Agents in the project are still handed it, since that is what it is for, so it shows in their chats. Where Sikemux lists what it keeps, only its own window shows sensitive entries; phones and other programs see how many were left out, not what they say, and the inbox says only that sensitive knowledge no longer holds.
-
-## When knowledge no longer holds
-
-Knowledge can be proven wrong or flagged stale three ways.
-
-- **Someone says so.** You, or an agent that runs into the opposite, either corrects it with what is so instead, or says it no longer holds without knowing what does.
-- **Anchored code changes in Git.** Notes that name files in the repository are anchored to those paths; when those files change in Git, Sikemux marks the note **Stale** deterministically so you or an agent can check or clear it on [Project Home](/agents/playbook/#memory).
-- **Sikemux tests it.** Knowledge can say how to test it: a path exists, or a host answers on a port. Sikemux tests it every six hours, and soon after an agent was handed it on a test more than ten minutes old. An agent never waits for a test; it is handed what the last one found. A host that can't be reached at all, such as an internal one while the VPN is off, proves nothing, so the knowledge stays as it was; only a host that refuses the connection counts against it.
-
-Knowledge that failed its test, or that someone said no longer holds, is left out of what agents are handed and shows in the inbox as something to fix. Correct it or retire it. Knowledge that only failed its test holds again by itself once the test passes.
-
-## File-backed project memory tree
-
-A project can also keep durable Markdown notes inside `.sikemux/space/memory/` with an `index.md` under 200 lines. When that folder exists, Sikemux runs a deterministic linter (flagging a missing or oversized `index.md`, broken relative links, or possible secrets) and points agents to it in their brief and in `memory_list`.
+- **Git-diff anchoring:** Knowledge or decisions naming repo paths are flagged **Stale** automatically when those paths change in Git.
+- **Automated checks:** Knowledge can attach a `check` (path exists or host answers on a port). Sikemux verifies it every 6 hours and excludes failing entries from briefs until fixed or passing again. Repeated corrections can graduate into a repo lint or check (`now a check`).
+- **Idle consolidation (Dreaming):** Periodic low-cost background passes deduplicate overlapping notes and emit cache-safe `memory-delta` updates without touching your pinned rules.
+- **File-backed tree:** Optional Markdown notes in `.sikemux/space/memory/` (with an `index.md` under 200 lines) are linted for broken links, oversize index, or secrets and surfaced to agents in briefs.
