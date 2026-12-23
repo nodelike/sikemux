@@ -67,6 +67,9 @@ struct Transcript<Footer: View>: View {
             folds.isOpen(Folds.teamAll(id), false)
                 ? .all : folds.isOpen(Folds.team(id), teamDefaultOpen) ? .open : .closed
         }
+        let tuckedRows = ChatDetailFolding.tuckedByFollowingWork(messages, detail: detail) { id in
+            folds.isOpen(Folds.work(id), false)
+        }
         let liveStart = ChatDetailFolding.liveTurnStart(messages, running: rows.running)
         let liveId = rows.running ? messages.last?.id : nil
         var order: [String] = []
@@ -76,8 +79,7 @@ struct Transcript<Footer: View>: View {
         var prevWasTeamLetter = false
         for (index, message) in messages.enumerated() {
             let run = runs[message.id]
-            let tuckedWork = detail == .quiet ? ChatDetailFolding.tuckedByFollowingWork(messages, at: index) : nil
-            let tuckedByWork = tuckedWork.map { !folds.isOpen(Folds.work($0.id), false) } ?? false
+            let tuckedByWork = tuckedRows.contains(index)
             let liveTuck = detail == .quiet && !liveOpen && (liveStart.map { index >= $0 } ?? false)
             let fold = ShownRows.fold(
                 message, detail: detail, liveTuck: liveTuck, tuckedByWork: tuckedByWork,

@@ -816,11 +816,17 @@ struct EarlierLine: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Couldn't load earlier messages. Retry")
-            } else {
+            } else if loading {
                 HStack(spacing: 8) {
-                    if loading { Working() } else { Color.clear.frame(width: 13.5, height: 13.5) }
+                    Working()
                     Text("Loading earlier messages…")
                 }
+            } else {
+                Button(action: onRetry) {
+                    Text("Load earlier messages").font(Theme.ui(12.5, .medium))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Load earlier messages")
             }
         }
         .font(Theme.ui(12.5))

@@ -230,7 +230,6 @@ private fun WatchingShareScreen(
                 else ->
                     TranscriptList(
                         entries = entries,
-                        drawn = state.drawn,
                         running = state.rows.running,
                         hasEarlier = state.hasEarlier,
                         earlier = state.earlier,

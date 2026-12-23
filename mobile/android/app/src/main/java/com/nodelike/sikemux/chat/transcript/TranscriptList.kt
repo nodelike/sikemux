@@ -37,6 +37,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.nodelike.sikemux.core.AgentLetter
+import com.nodelike.sikemux.core.ChatPart
 import com.nodelike.sikemux.core.ChatRole
 import com.nodelike.sikemux.design.BrandMark
 import com.nodelike.sikemux.design.PauseBackdropEffect
@@ -55,10 +57,39 @@ private fun transcriptItemType(entry: ShownRowEntry): TranscriptItemType =
         else -> TranscriptItemType.Assistant
     }
 
+private data class TranscriptTailKey(
+    val id: String,
+    val parts: List<ChatPart>,
+    val letters: List<AgentLetter>?,
+    val unsent: UnsentStatus?,
+    val running: Boolean,
+)
+
+internal fun shouldAutoLoadEarlier(
+    autoFollow: Boolean,
+    userScrolledAway: Boolean,
+    isNearTop: Boolean,
+    canScroll: Boolean,
+    hasEarlier: Boolean,
+): Boolean = !autoFollow && userScrolledAway && isNearTop && canScroll && hasEarlier
+
+internal fun transcriptTailFollowKey(
+    entries: List<ShownRowEntry>,
+    running: Boolean,
+): Any? {
+    val last = entries.lastOrNull() ?: return null
+    return TranscriptTailKey(
+        id = last.message.id,
+        parts = last.message.parts,
+        letters = last.message.letters,
+        unsent = last.look.unsent,
+        running = running,
+    )
+}
+
 @Composable
 fun TranscriptList(
     entries: List<ShownRowEntry>,
-    drawn: Int,
     running: Boolean,
     hasEarlier: Boolean,
     earlier: EarlierState,
@@ -75,6 +106,8 @@ fun TranscriptList(
 ) {
     val scope = rememberCoroutineScope()
     var autoFollow by remember { mutableStateOf(true) }
+    var userScrolledAway by remember { mutableStateOf(false) }
+    var programmaticScroll by remember { mutableStateOf(false) }
 
     val isNearBottom by remember {
         derivedStateOf {
@@ -89,51 +122,26 @@ fun TranscriptList(
         }
     }
 
-    val isNearTop by remember {
-        derivedStateOf {
-            listState.firstVisibleItemIndex <= 2
-        }
-    }
-
     PauseBackdropEffect(active = listState.isScrollInProgress || running)
 
-    LaunchedEffect(listState.isScrollInProgress, isNearBottom) {
-        if (listState.isScrollInProgress) {
-            autoFollow = isNearBottom
-        } else if (isNearBottom) {
-            autoFollow = true
-        }
-    }
-
-    LaunchedEffect(isNearTop, hasEarlier, earlier) {
-        if (isNearTop && hasEarlier && earlier == EarlierState.Idle) {
-            onLoadEarlier()
-        }
-    }
-
-    LaunchedEffect(drawn, entries.size) {
-        if (autoFollow && entries.isNotEmpty() && !listState.isScrollInProgress) {
-            val target = entries.size + 1
-            listState.scrollToItem(target)
-        }
-    }
-
-    LaunchedEffect(scrollToLatestTick) {
-        if (scrollToLatestTick > 0 && entries.isNotEmpty()) {
-            autoFollow = true
-            listState.animateScrollToItem(entries.size + 1)
-        }
-    }
-
-    LaunchedEffect(revealRowId, entries) {
-        val targetId = revealRowId ?: return@LaunchedEffect
-        val index = entries.indexOfFirst { it.message.id == targetId }
-        if (index >= 0) {
-            autoFollow = false
-            listState.animateScrollToItem(index + 1)
-            onRevealed()
-        }
-    }
+    TranscriptScrollEffects(
+        listState = listState,
+        entries = entries,
+        running = running,
+        hasEarlier = hasEarlier,
+        earlier = earlier,
+        revealRowId = revealRowId,
+        scrollToLatestTick = scrollToLatestTick,
+        isNearBottom = isNearBottom,
+        autoFollow = autoFollow,
+        userScrolledAway = userScrolledAway,
+        programmaticScroll = programmaticScroll,
+        onAutoFollowChange = { autoFollow = it },
+        onUserScrolledAwayChange = { userScrolledAway = it },
+        onProgrammaticScrollChange = { programmaticScroll = it },
+        onRevealed = onRevealed,
+        onLoadEarlier = onLoadEarlier,
+    )
 
     Box(modifier = modifier.fillMaxSize()) {
         LazyColumn(
@@ -146,7 +154,10 @@ fun TranscriptList(
                     hasEarlier = hasEarlier,
                     earlier = earlier,
                     lost = earlierLost,
-                    onRetry = onLoadEarlier,
+                    onRetry = {
+                        autoFollow = false
+                        onLoadEarlier()
+                    },
                 )
             }
             items(
@@ -166,13 +177,110 @@ fun TranscriptList(
             onClick = {
                 Haptics.jumpToBottom()
                 autoFollow = true
+                userScrolledAway = false
                 scope.launch {
                     val target = (entries.size + 1).coerceAtLeast(0)
-                    listState.animateScrollToItem(target)
+                    programmaticScroll = true
+                    try {
+                        listState.animateScrollToItem(target)
+                    } finally {
+                        programmaticScroll = false
+                    }
                 }
             },
             modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 10.dp),
         )
+    }
+}
+
+@Composable
+private fun TranscriptScrollEffects(
+    listState: LazyListState,
+    entries: List<ShownRowEntry>,
+    running: Boolean,
+    hasEarlier: Boolean,
+    earlier: EarlierState,
+    revealRowId: String?,
+    scrollToLatestTick: Int,
+    isNearBottom: Boolean,
+    autoFollow: Boolean,
+    userScrolledAway: Boolean,
+    programmaticScroll: Boolean,
+    onAutoFollowChange: (Boolean) -> Unit,
+    onUserScrolledAwayChange: (Boolean) -> Unit,
+    onProgrammaticScrollChange: (Boolean) -> Unit,
+    onRevealed: () -> Unit,
+    onLoadEarlier: () -> Unit,
+) {
+    val canScroll by remember {
+        derivedStateOf { listState.canScrollForward || listState.canScrollBackward }
+    }
+    val isNearTop by remember {
+        derivedStateOf { listState.firstVisibleItemIndex <= 2 }
+    }
+
+    LaunchedEffect(listState.isScrollInProgress, isNearBottom, programmaticScroll) {
+        if (listState.isScrollInProgress && !programmaticScroll) {
+            onAutoFollowChange(isNearBottom)
+            if (!isNearBottom) onUserScrolledAwayChange(true)
+        } else if (!listState.isScrollInProgress && isNearBottom) {
+            onAutoFollowChange(true)
+            onUserScrolledAwayChange(false)
+        }
+    }
+
+    val autoLoadReady =
+        shouldAutoLoadEarlier(
+            autoFollow = autoFollow,
+            userScrolledAway = userScrolledAway,
+            isNearTop = isNearTop,
+            canScroll = canScroll,
+            hasEarlier = hasEarlier,
+        )
+    LaunchedEffect(autoLoadReady) {
+        if (autoLoadReady && earlier == EarlierState.Idle) {
+            onLoadEarlier()
+        }
+    }
+
+    val tailFollowKey = transcriptTailFollowKey(entries, running)
+    LaunchedEffect(tailFollowKey) {
+        if (autoFollow && entries.isNotEmpty() && !listState.isScrollInProgress) {
+            onProgrammaticScrollChange(true)
+            try {
+                listState.scrollToItem(entries.size + 1)
+            } finally {
+                onProgrammaticScrollChange(false)
+            }
+        }
+    }
+
+    LaunchedEffect(scrollToLatestTick) {
+        if (scrollToLatestTick > 0 && entries.isNotEmpty()) {
+            onAutoFollowChange(true)
+            onUserScrolledAwayChange(false)
+            onProgrammaticScrollChange(true)
+            try {
+                listState.animateScrollToItem(entries.size + 1)
+            } finally {
+                onProgrammaticScrollChange(false)
+            }
+        }
+    }
+
+    LaunchedEffect(revealRowId, entries) {
+        val targetId = revealRowId ?: return@LaunchedEffect
+        val index = entries.indexOfFirst { it.message.id == targetId }
+        if (index >= 0) {
+            onAutoFollowChange(false)
+            onProgrammaticScrollChange(true)
+            try {
+                listState.animateScrollToItem(index + 1)
+            } finally {
+                onProgrammaticScrollChange(false)
+            }
+            onRevealed()
+        }
     }
 }
 
@@ -202,20 +310,25 @@ private fun EarlierHeader(
                     )
                     Text(text = "Retry", style = typography.ui(12.5f, FontWeight.Medium), color = palette.ink)
                 }
-            hasEarlier ->
+            hasEarlier && earlier == EarlierState.Loading ->
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    if (earlier == EarlierState.Loading) {
-                        CircularProgressIndicator(
-                            color = palette.inkDim,
-                            strokeWidth = 1.5.dp,
-                            modifier = Modifier.size(13.dp),
-                        )
-                    }
+                    CircularProgressIndicator(
+                        color = palette.inkDim,
+                        strokeWidth = 1.5.dp,
+                        modifier = Modifier.size(13.dp),
+                    )
                     Text(text = "Loading earlier messages…", style = typography.ui(12.5f), color = palette.tertiary)
                 }
+            hasEarlier ->
+                Text(
+                    text = "Load earlier messages",
+                    style = typography.ui(12.5f, FontWeight.Medium),
+                    color = palette.tertiary,
+                    modifier = Modifier.clickable(onClick = onRetry).padding(horizontal = 8.dp, vertical = 2.dp),
+                )
             lost ->
                 Text(text = ChatWords.EARLIER_LOST, style = typography.ui(12.5f), color = palette.tertiary)
         }
