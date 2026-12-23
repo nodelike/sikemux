@@ -76,7 +76,13 @@ const dataUrl = (file) =>
   `data:image/png;base64,${readFileSync(file).toString("base64")}`;
 const inks = JSON.parse(readFileSync(join(mac, "inks.json"), "utf8"));
 
-const browser = await chromium.launch({ channel: "chrome" });
+// Allow self-hosted macOS runners to use Playwright's standalone headless shell
+// instead of /Applications/Google Chrome.app (which triggers macOS App Management TCC).
+const browser = await chromium.launch(
+  process.env.SIKEMUX_BACKDROP_BROWSER === "chromium"
+    ? {}
+    : { channel: "chrome" },
+);
 const page = await browser.newPage();
 await page.setContent("<!doctype html><title>backdrop stills</title>");
 await page.addScriptTag({ content: shaders() });
