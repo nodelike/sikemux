@@ -21,8 +21,14 @@ import java.nio.file.Files
 class ServerIdAndInviteTest {
     @Test
     fun canonicalOriginNormalizesValidOriginsAndRejectsUnsafeInputs() {
-        assertEquals("https://sikemux.fernhill.example", ServerId.canonicalOrigin("HTTPS://SIKEMUX.FERNHILL.EXAMPLE:443/"))
-        assertEquals("https://sikemux.fernhill.example:8443", ServerId.canonicalOrigin("https://sikemux.fernhill.example:8443/"))
+        assertEquals(
+            "https://sikemux.fernhill.example",
+            ServerId.canonicalOrigin("HTTPS://SIKEMUX.FERNHILL.EXAMPLE:443/"),
+        )
+        assertEquals(
+            "https://sikemux.fernhill.example:8443",
+            ServerId.canonicalOrigin("https://sikemux.fernhill.example:8443/"),
+        )
         assertEquals("http://localhost:8787", ServerId.canonicalOrigin("http://localhost:8787/"))
         assertEquals("http://127.0.0.1", ServerId.canonicalOrigin("http://127.0.0.1:80"))
 

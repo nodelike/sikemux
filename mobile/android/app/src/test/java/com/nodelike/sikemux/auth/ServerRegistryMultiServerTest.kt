@@ -118,7 +118,8 @@ class ServerRegistryMultiServerTest {
                             val req = chain.request()
                             val (code, body) =
                                 when {
-                                    req.url.host == "sikemux.fernhill.example" && req.url.encodedPath == "/v1/auth/config" ->
+                                    req.url.host == "sikemux.fernhill.example" &&
+                                        req.url.encodedPath == "/v1/auth/config" ->
                                         200 to fernhillConfig
                                     else -> 200 to """{"devices":[]}"""
                                 }
@@ -203,7 +204,11 @@ class ServerRegistryMultiServerTest {
                                               "accessToken": "oidc-jwt-1",
                                               "expiresAt": 4102444800,
                                               "refreshToken": "ref-1",
-                                              "user": {"id": "usr_fernhill", "name": "Alex", "email": "alex@fernhill.example"}
+                                              "user": {
+                                                "id": "usr_fernhill",
+                                                "name": "Alex",
+                                                "email": "alex@fernhill.example"
+                                              }
                                             }
                                             """.trimIndent()
                                     req.url.encodedPath == "/v1/devices/challenge" ->
@@ -237,7 +242,8 @@ class ServerRegistryMultiServerTest {
                                         providerKind = OidcProviderKind.Microsoft,
                                         label = "Microsoft Entra ID",
                                         authorizeUrl = "https://sikemux.fernhill.example/v1/auth/oidc/start",
-                                        mobileExchangeUrl = "https://sikemux.fernhill.example/v1/auth/oidc/mobile/exchange",
+                                        mobileExchangeUrl =
+                                            "https://sikemux.fernhill.example/v1/auth/oidc/mobile/exchange",
                                     ),
                                 network = WireNetwork(relays = listOf(fernhillRelay)),
                                 push = PushConfig(mode = PushMode.None, relayAllowed = false),
