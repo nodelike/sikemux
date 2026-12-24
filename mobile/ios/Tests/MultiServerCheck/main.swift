@@ -22,7 +22,8 @@ struct MultiServerCheck {
             "canonicalOrigin normalizes uppercase, default port, and trailing slash"
         )
         expect(
-            ServerId.canonicalOrigin("https://sikemux.fernhill.example:8443/") == "https://sikemux.fernhill.example:8443",
+            ServerId.canonicalOrigin("https://sikemux.fernhill.example:8443/")
+                == "https://sikemux.fernhill.example:8443",
             "canonicalOrigin keeps custom port"
         )
         expect(
@@ -39,7 +40,9 @@ struct MultiServerCheck {
         let fernhill = ServerId.fromOrigin("https://sikemux.fernhill.example")
         expect(fernhill != nil && !fernhill!.isCloud, "self-hosted origin is non-cloud")
         expect(
-            fernhill!.rawValue.hasPrefix("srv_") && fernhill!.rawValue.count == 20, "self-hosted ServerId is srv_<16hex>")
+            fernhill!.rawValue.hasPrefix("srv_") && fernhill!.rawValue.count == 20,
+            "self-hosted ServerId is srv_<16hex>"
+        )
         expect(fernhill == ServerId.fromOrigin("HTTPS://SIKEMUX.FERNHILL.EXAMPLE/"), "ServerId is deterministic")
 
         let invite = ServerInviteLink.parse(
@@ -50,7 +53,8 @@ struct MultiServerCheck {
         expect(invite?.serverId == fernhill, "invite derives matching ServerId")
         expect(ServerInviteLink.parse("sikemux://server?url=javascript%3Aalert(1)") == nil, "invite rejects js")
         expect(
-            ServerInviteLink.parse("sikemux://server?url=http%3A%2F%2Fsikemux.fernhill.example") == nil, "invite rejects http"
+            ServerInviteLink.parse("sikemux://server?url=http%3A%2F%2Fsikemux.fernhill.example") == nil,
+            "invite rejects http"
         )
 
         let shareURL = URL(string: "sikemux://share/abc?server=https%3A%2F%2Fsikemux.fernhill.example%2F")!
@@ -126,7 +130,10 @@ struct MultiServerCheck {
                 == "https://sikemux.fernhill.example/v1/auth/oidc/mobile/exchange",
             "resolves relative mobileExchangeUrl"
         )
-        expect(AuthConfigDiscovery.extractEmailDomain("alex@Fernhill.example") == "fernhill.example", "extracts email domain")
+        expect(
+            AuthConfigDiscovery.extractEmailDomain("alex@Fernhill.example") == "fernhill.example",
+            "extracts email domain"
+        )
     }
 
     private static func checkOidcPkceAndSessionDecoder() throws {
