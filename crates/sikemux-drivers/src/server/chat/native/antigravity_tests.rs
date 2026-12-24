@@ -240,3 +240,48 @@ fn turn_failure_classifies_usage_limit_and_auth_required() {
     assert_eq!(auth.kind, FailureKind::SignIn);
     assert_eq!(auth.title, "Authentication required");
 }
+
+#[test]
+fn launch_env_sets_140k_auto_compact_override() {
+    let env = launch_env(&std::collections::BTreeMap::new(), Some("gemini-4-neon"));
+    assert!(
+        env.iter().any(|(k, v)| {
+            k == crate::server::chat::cap::ANTIGRAVITY_COMPACT_ENV_KEY && v == "140K"
+        }),
+        "expected 140K auto-compact override in launch_env, got {env:?}"
+    );
+}
+
+#[test]
+fn six_harness_supports_instructions_matrix() {
+    use crate::server::chat::native::{
+        acp::Acp, claude::Claude, codex::Codex, muse::Muse, opencode::Opencode, pi::Pi,
+        session::Backend,
+    };
+
+    let launch_for = |provider: &str| sikemux_wire::protocol::ChatLaunch {
+        agent_id: format!("agent-{provider}"),
+        provider: provider.to_owned(),
+        program: PathBuf::from(provider),
+        args: Vec::new(),
+        env: std::collections::BTreeMap::new(),
+        cwd: PathBuf::from("/tmp"),
+        permission_mode: crate::launch::PermissionMode::Bypass,
+        model: None,
+        model_provider: None,
+        effort: None,
+        resume_id: None,
+        mcp_servers: Vec::new(),
+        account: None,
+        fallbacks: Vec::new(),
+    };
+
+    assert!(Claude::supports_instructions(&launch_for("claude")));
+    assert!(Codex::supports_instructions(&launch_for("codex")));
+    assert!(Acp::supports_instructions(&launch_for("antigravity")));
+    assert!(!Opencode::supports_instructions(&launch_for("opencode")));
+    assert!(!Acp::supports_instructions(&launch_for("grok")));
+    assert!(!Acp::supports_instructions(&launch_for("empryo")));
+    assert!(!Pi::supports_instructions(&launch_for("pi")));
+    assert!(!Muse::supports_instructions(&launch_for("muse")));
+}

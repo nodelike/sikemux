@@ -1,7 +1,7 @@
 use serde_json::{json, Value};
 
 pub const CLAUDE_WINDOW: u64 = 183_000;
-pub const ANTIGRAVITY_AUTO_COMPACT: u64 = 150_000;
+pub const ANTIGRAVITY_AUTO_COMPACT: u64 = 140_000;
 pub const ANTIGRAVITY_COMPACT_FOCUS_CHARS: usize = 4_000;
 pub const ANTIGRAVITY_COMPACT_ENV_KEY: &str = "AGY_CLI_AUTO_COMPACT_OVERRIDE";
 const FABLE_WINDOW: u64 = 283_000;
@@ -100,4 +100,18 @@ pub fn claude_hooks(rotates: bool) -> Value {
         }
     }
     hooks
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn antigravity_compact_fallback_cap_is_140k() {
+        assert_eq!(ANTIGRAVITY_AUTO_COMPACT, 140_000);
+        assert_eq!(antigravity_compact_at(0), 140_000);
+        assert_eq!(antigravity_compact_at(200_000), 140_000);
+        assert_eq!(antigravity_compact_at(1_000_000), 140_000);
+        assert_eq!(antigravity_compact_at(100_000), 75_000);
+    }
 }

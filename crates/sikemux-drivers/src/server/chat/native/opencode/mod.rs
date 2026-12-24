@@ -561,6 +561,10 @@ async fn ready(process: &Process, lines: &mut Lines) -> Result<String, String> {
 impl Backend for Opencode {
     type Reply = Asked;
 
+    fn supports_compact(&self) -> bool {
+        true
+    }
+
     async fn start(
         launch: &ChatLaunch,
         _brief: Option<&str>,

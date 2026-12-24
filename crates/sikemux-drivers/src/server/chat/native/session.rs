@@ -263,9 +263,19 @@ pub trait Backend: Sized + Send {
         task_id: &str,
     ) -> impl std::future::Future<Output = Result<(), String>> + Send;
 
+    /// Whether this running session can write a quiet handoff note between turns.
+    fn supports_handoff(&self) -> bool {
+        false
+    }
+
+    /// Whether this running session can compact itself quietly between turns.
+    fn supports_compact(&self) -> bool {
+        false
+    }
+
     /// Compacts the session between turns, with no turn in the chat to show for it.
     fn compact(&mut self) -> impl std::future::Future<Output = Result<(), String>> + Send {
-        async { Ok(()) }
+        async { Err("this agent cannot compact quietly".to_owned()) }
     }
 
     /// Asks the agent, between turns and outside the conversation, what the person sends next,

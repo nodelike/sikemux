@@ -94,6 +94,35 @@ pub(crate) fn sleep_compact_ms_for(provider: &str) -> Option<u64> {
         _ => None,
     }
 }
+
+/// Whether `provider` can write a quiet between-turns handoff note (Claude only, when its tool
+/// hook is installed on the running session).
+pub(crate) fn provider_supports_handoff(provider: &str) -> bool {
+    provider.eq_ignore_ascii_case("claude")
+}
+
+/// Whether `provider` supports quiet between-turns compaction.
+pub(crate) fn provider_supports_compact(provider: &str) -> bool {
+    matches!(
+        provider.to_ascii_lowercase().as_str(),
+        "claude" | "antigravity" | "opencode"
+    )
+}
+
+/// Which idle command (if any) the core should send before a chat's prompt cache expires.
+pub(crate) fn idle_command_for(
+    provider: &str,
+    persistent: bool,
+    rotation_on: bool,
+) -> Option<ChatCommand> {
+    if persistent && rotation_on && provider_supports_handoff(provider) {
+        Some(ChatCommand::TakeHandoff)
+    } else if provider_supports_compact(provider) {
+        Some(ChatCommand::Compact)
+    } else {
+        None
+    }
+}
 /// Window-relative token threshold above which an idle chat is worth compacting before its
 /// prompt cache dies.
 fn idle_compact_tokens(
@@ -274,6 +303,13 @@ impl Meter {
     pub fn compaction_over(&self) {
         self.compacting_since.store(0, Ordering::Release);
         self.compaction_done.notify_waiters();
+    }
+
+    /// A core-initiated compaction or handoff note was skipped or failed before compacting the
+    /// session, so clear both `compacted` and the wake lock.
+    pub fn compaction_failed(&self) {
+        self.compacted.store(false, Ordering::Release);
+        self.compaction_over();
     }
 
     pub fn compaction_notified(&self) -> tokio::sync::futures::Notified<'_> {
@@ -657,7 +693,7 @@ fn expired_from(
     expired.then_some(ExpiredCache {
         tokens: meter.context,
         at: meter.last_call_ms + life,
-        summarise: !meter.keeps_history,
+        summarise: provider_supports_compact(provider) && !meter.keeps_history,
     })
 }
 
@@ -738,8 +774,12 @@ fn waiting_on_process(core: &Core, chat: &Chat) -> bool {
 }
 
 /// Compacts an idle Antigravity chat whose context crossed its window cap right after its turn
-/// finishes, while its prompt cache is still hot.
+/// finishes, while its prompt cache is still hot. Suppressed when session rotation handles the
+/// seat so `RotationReason::Full` cleanly preempts vendor `/compact`.
 pub fn compact_over_cap(core: &Core, chat: &Chat, now: u64) -> bool {
+    if super::rotation::may(core, chat) || chat.rotation.has_full_session() {
+        return false;
+    }
     compact_over_cap_when(chat, waiting_on_process(core, chat), now)
 }
 
@@ -769,10 +809,14 @@ fn compact_over_cap_when(chat: &Chat, waiting: bool, now: u64) -> bool {
 
 /// Asks each big chat that has sat idle long enough to compact before its cache dies.
 pub fn compact_idle(core: &Core, now: u64) {
+    let rotation_on = super::rotation::on(core);
     for agent_id in core.chats().ids() {
         let Some(chat) = core.chats().get(&agent_id) else {
             continue;
         };
+        if idle_command_for(chat.provider(), chat.is_persistent(), rotation_on).is_none() {
+            continue;
+        }
         let (Some(cache_life), Some(idle_after)) = (
             cache_ms_for(chat.provider()),
             idle_compact_ms_for(chat.provider()),
@@ -801,6 +845,9 @@ pub fn compact_before_sleep(core: &Core, agent_id: &str, now: u64) -> bool {
     let Some(chat) = core.chats().get(agent_id) else {
         return false;
     };
+    if !provider_supports_compact(chat.provider()) {
+        return false;
+    }
     let (Some(cache_life), Some(min_idle)) = (
         cache_ms_for(chat.provider()),
         sleep_compact_ms_for(chat.provider()),
@@ -823,25 +870,29 @@ pub fn compact_before_sleep(core: &Core, agent_id: &str, now: u64) -> bool {
 }
 
 fn compact(core: &Core, chat: &Chat, now: u64) {
+    let Some(command) = idle_command_for(
+        chat.provider(),
+        chat.is_persistent(),
+        super::rotation::on(core),
+    ) else {
+        return;
+    };
     chat.meter.summarise_stopped.store(false, Ordering::Release);
     chat.meter.compacted.store(true, Ordering::Release);
     chat.meter.compacting_since.store(now, Ordering::Release);
-    let command = if chat.is_persistent() && super::rotation::on(core) {
-        ChatCommand::TakeHandoff
-    } else {
-        ChatCommand::Compact
-    };
     if chat.send(command).is_err() {
-        chat.meter.compaction_over();
+        chat.meter.compaction_failed();
     }
 }
 
 /// A chat stays awake while it compacts, and a persistent seat until its idle stretch has been
-/// compacted, since a sleeping agent cannot compact.
+/// compacted or handed off, since a sleeping agent cannot run either.
 pub fn holds_awake(core: &Core, agent_id: &str, now: u64) -> bool {
+    let rotation_on = super::rotation::on(core);
     core.chats().get(agent_id).is_some_and(|chat| {
         chat.meter.compacting()
             || (chat.is_persistent()
+                && idle_command_for(chat.provider(), true, rotation_on).is_some()
                 && cache_ms_for(chat.provider()).is_some_and(|life| {
                     chat.meter
                         .worth_compacting(now, big_from(&chat), life)
@@ -1084,5 +1135,57 @@ Recent un-asked artifacts (last 72h):
         chat.finish_turn(serde_json::json!({ "stopReason": "end_turn" }));
         assert!(compact_over_cap_when(&chat, false, epoch_ms()));
         assert!(chat.meter.compacting());
+    }
+
+    #[test]
+    fn six_harness_idle_dispatch_and_cache_matrix() {
+        let is_handoff = |cmd: Option<ChatCommand>| matches!(cmd, Some(ChatCommand::TakeHandoff));
+        let is_compact = |cmd: Option<ChatCommand>| matches!(cmd, Some(ChatCommand::Compact));
+
+        // Persistent seats with rotation ON: only Claude takes a handoff note; Antigravity and
+        // OpenCode fall back to Compact; Codex/Grok/Empryo defer to cache-expired rotation.
+        assert!(is_handoff(idle_command_for("claude", true, true)));
+        assert!(is_compact(idle_command_for("antigravity", true, true)));
+        assert!(is_compact(idle_command_for("opencode", true, true)));
+        assert!(idle_command_for("codex", true, true).is_none());
+        assert!(idle_command_for("grok", true, true).is_none());
+        assert!(idle_command_for("empryo", true, true).is_none());
+
+        // Rotation OFF: compactable harnesses compact, non-compactable never dispatch.
+        assert!(is_compact(idle_command_for("claude", true, false)));
+        assert!(is_compact(idle_command_for("antigravity", true, false)));
+        assert!(is_compact(idle_command_for("opencode", true, false)));
+        assert!(idle_command_for("codex", true, false).is_none());
+        assert!(idle_command_for("grok", true, false).is_none());
+        assert!(idle_command_for("empryo", true, false).is_none());
+
+        // Non-compactable providers (Codex) never advertise summarise=true on cache expiry.
+        let meter = KeptMeter {
+            last_call_ms: 1_000,
+            context: 220_000,
+            first_context: 50_000,
+            window: 400_000,
+            compacted: false,
+            keeps_history: false,
+            forgot_at: 0,
+            needs_after_compaction: false,
+        };
+        let codex_expired = expired_from("codex", None, meter, 1_000 + 6 * 60_000).unwrap();
+        assert!(!codex_expired.summarise);
+        let agy_expired = expired_from("antigravity", None, meter, 1_000 + 6 * 60_000).unwrap();
+        assert!(agy_expired.summarise);
+    }
+
+    #[test]
+    fn compaction_failed_clears_compacted_flag_and_wake_lock() {
+        let meter = Meter::default();
+        meter.compacted.store(true, Ordering::Release);
+        meter.compacting_since.store(epoch_ms(), Ordering::Release);
+        assert!(meter.is_compacted());
+        assert!(meter.compacting());
+
+        meter.compaction_failed();
+        assert!(!meter.is_compacted());
+        assert!(!meter.compacting());
     }
 }

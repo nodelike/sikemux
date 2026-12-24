@@ -24,12 +24,28 @@ use sikemux_wire::protocol::{ChatContext, FOR_AGENT_URI};
 use super::{cap, Chat};
 use crate::server::{Core, CoreResult};
 
-/// Away this long, the prompt cache is gone and a fresh session costs less than the old one.
-const AWAY_MS: u64 = 60 * 60_000;
+/// Fallback idle threshold when a provider has no explicit cache TTL in `cap.rs`
+/// (e.g. Grok, Empryo, or unknown ACP harnesses).
+const FALLBACK_AWAY_MS: u64 = 15 * 60_000;
+/// Minimum context tokens before an idle pause triggers `RotationReason::Away`, so short
+/// pauses on light or medium interactive chats never rotate prematurely.
+pub(crate) const AWAY_MIN_TOKENS: u64 = 55_000;
 /// A rotation that failed is not tried again for this long.
 const RETRY_MS: u64 = 10 * 60_000;
 /// A handoff note older than this no longer says where the chat stands.
-const NOTE_KEPT_MS: u64 = 2 * AWAY_MS;
+const NOTE_KEPT_MS: u64 = 2 * 60 * 60_000;
+
+/// Idle duration past which a heavy persistent seat's prompt cache is cold and rotating fresh
+/// costs less than reloading the old session.
+pub(crate) fn away_ms_for(provider: &str) -> u64 {
+    cap::cache_ms_for(provider).unwrap_or(FALLBACK_AWAY_MS)
+}
+
+pub(crate) fn away_due(provider: &str, last_call_ms: u64, context: u64, now_ms: u64) -> bool {
+    last_call_ms > 0
+        && context >= AWAY_MIN_TOKENS
+        && now_ms.saturating_sub(last_call_ms) >= away_ms_for(provider)
+}
 const EXCHANGES: usize = 20;
 const DECISION_DAYS: u64 = 14;
 const MOST_DECISIONS: usize = 40;
@@ -164,6 +180,10 @@ impl State {
     /// The fresh session did not start. Its note waits for the next try.
     pub fn failed(&self) {
         self.inner.locked().failed_at = epoch_ms();
+    }
+
+    pub(crate) fn has_full_session(&self) -> bool {
+        self.inner.locked().full_session.is_some()
     }
 }
 
@@ -388,7 +408,7 @@ fn may_start_fresh(chat: &Chat) -> bool {
 }
 
 /// Whether rotation may touch the chat at all now: a persistent seat with the switch on.
-fn may(core: &Core, chat: &Chat) -> bool {
+pub(crate) fn may(core: &Core, chat: &Chat) -> bool {
     chat.is_persistent() && on(core) && may_start_fresh(chat)
 }
 
@@ -443,10 +463,8 @@ pub fn due(core: &Core, chat: &Chat, now: &Footing) -> Option<RotationReason> {
     if was.account != now.account {
         return Some(RotationReason::Account);
     }
-    let away = epoch_ms().saturating_sub(last_call) >= AWAY_MS;
-    let goes_on_away = !core.workspaces().is_chief(chat.agent_id())
-        && core.names().role(chat.agent_id()).is_some();
-    (rotating && away && !goes_on_away).then_some(RotationReason::Away)
+    let away = away_due(chat.provider(), last_call, chat.meter.context(), epoch_ms());
+    (rotating && away).then_some(RotationReason::Away)
 }
 
 /// Whether starting fresh from `brief` costs the new account less than its cold cache reading
@@ -557,6 +575,10 @@ pub fn with_hired_seat(core: &Core, agent_id: &str, brief: Option<String>) -> Op
 }
 
 pub fn brief(core: &Core, chat: &Chat) -> Brief {
+    brief_for(core, chat, true)
+}
+
+pub fn brief_for(core: &Core, chat: &Chat, supports_instructions: bool) -> Brief {
     let budget = BriefBudget::for_chat(chat);
     let mut sections = Vec::new();
     let agent_id = chat.agent_id();
@@ -691,22 +713,7 @@ pub fn brief(core: &Core, chat: &Chat) -> Brief {
         ));
     }
 
-    let headed: Vec<String> = (sections.iter())
-        .filter(|section| section.kind != BriefSectionKind::Seat)
-        .map(|section| {
-            format!(
-                "## {}\n\n{}",
-                heading(section.kind, any_person),
-                section.text
-            )
-        })
-        .collect();
-    let message = format!(
-        "Sikemux carries this chat on in a fresh session. The person sees one conversation; what \
-         earlier sessions did is in Sikemux's record, which agent_read and agent_sessions search. \
-         Below is what you need to go on.\n\n{}",
-        headed.join("\n\n")
-    );
+    let message = format_brief_message(&sections, any_person, supports_instructions);
     let whole = RotationBrief {
         tokens: sections.iter().map(|section| section.tokens).sum(),
         sections,
@@ -722,8 +729,35 @@ pub fn brief(core: &Core, chat: &Chat) -> Brief {
     }
 }
 
+pub(crate) fn format_brief_message(
+    sections: &[BriefSection],
+    any_person: bool,
+    supports_instructions: bool,
+) -> String {
+    let headed: Vec<String> = (sections.iter())
+        .filter(|section| {
+            section.kind != BriefSectionKind::Seat
+                || (!supports_instructions && !section.text.trim().is_empty())
+        })
+        .map(|section| {
+            format!(
+                "## {}\n\n{}",
+                heading(section.kind, any_person),
+                section.text
+            )
+        })
+        .collect();
+    format!(
+        "Sikemux carries this chat on in a fresh session. The person sees one conversation; what \
+         earlier sessions did is in Sikemux's record, which agent_read and agent_sessions search. \
+         Below is what you need to go on.\n\n{}",
+        headed.join("\n\n")
+    )
+}
+
 fn heading(kind: BriefSectionKind, any_person: bool) -> &'static str {
     match kind {
+        BriefSectionKind::Seat => "Your role, project rules, and memory",
         BriefSectionKind::Decisions => "Decided in the last two weeks",
         BriefSectionKind::Work => "Work in hand",
         BriefSectionKind::Handoff => "Your previous session's handoff note",
@@ -731,7 +765,7 @@ fn heading(kind: BriefSectionKind, any_person: bool) -> &'static str {
             "Your latest exchanges with the person, word for word"
         }
         BriefSectionKind::Exchanges => "Your latest exchanges, word for word",
-        BriefSectionKind::Seat | BriefSectionKind::Unknown => "",
+        BriefSectionKind::Unknown => "",
     }
 }
 
@@ -925,5 +959,97 @@ mod tests {
         assert_eq!(state.inner.locked().failed_at, 0);
         state.failed();
         assert!(state.inner.locked().failed_at > 0);
+    }
+
+    #[test]
+    fn non_instruction_harnesses_prepend_seat_into_turn_one_brief_message() {
+        let sections = vec![
+            section(
+                BriefSectionKind::Seat,
+                BriefCounts {
+                    rules: Some(1),
+                    ..BriefCounts::default()
+                },
+                "You are @Chief.\nRules:\n- #1 Always verify live code.".to_owned(),
+            ),
+            section(
+                BriefSectionKind::Decisions,
+                BriefCounts {
+                    decisions: Some(1),
+                    ..BriefCounts::default()
+                },
+                "- Keep chief_rotation off in PR 1.1.".to_owned(),
+            ),
+            section(
+                BriefSectionKind::Exchanges,
+                BriefCounts {
+                    exchanges: Some(1),
+                    ..BriefCounts::default()
+                },
+                "The person: Status?\n\nYou: On track.".to_owned(),
+            ),
+        ];
+
+        // Harnesses without system instructions (opencode, grok, empryo) must receive Seat
+        // prepended ahead of Decisions/Exchanges in Turn-1 message.
+        let without_instructions = format_brief_message(&sections, true, false);
+        let seat_pos = without_instructions
+            .find("You are @Chief.\nRules:\n- #1 Always verify live code.")
+            .expect("seat section must be embedded in Turn-1 message");
+        let decisions_pos = without_instructions
+            .find("Keep chief_rotation off in PR 1.1.")
+            .expect("decisions section present");
+        let exchanges_pos = without_instructions
+            .find("The person: Status?")
+            .expect("exchanges section present");
+        assert!(seat_pos < decisions_pos && decisions_pos < exchanges_pos);
+
+        // Harnesses with system instructions (claude, codex, antigravity) keep Seat out of message.
+        let with_instructions = format_brief_message(&sections, true, true);
+        assert!(!with_instructions.contains("You are @Chief."));
+        assert!(with_instructions.contains("Keep chief_rotation off in PR 1.1."));
+    }
+
+    #[test]
+    fn away_threshold_aligns_with_provider_cache_and_gates_on_heavy_context() {
+        let now = 10_000_000u64;
+        assert_eq!(away_ms_for("claude"), 60 * 60_000);
+        assert_eq!(away_ms_for("antigravity"), 5 * 60_000);
+        assert_eq!(away_ms_for("codex"), 5 * 60_000);
+        assert_eq!(away_ms_for("opencode"), 5 * 60_000);
+        assert_eq!(away_ms_for("grok"), 15 * 60_000);
+        assert_eq!(away_ms_for("empryo"), 15 * 60_000);
+
+        // Light/medium context (< 55K) never rotates on short pauses.
+        assert!(!away_due(
+            "antigravity",
+            now - 10 * 60_000,
+            AWAY_MIN_TOKENS - 1,
+            now
+        ));
+        assert!(!away_due("codex", now - 10 * 60_000, 30_000, now));
+
+        // Heavy context (>= 55K) rotates once the provider's cache TTL expires.
+        assert!(!away_due(
+            "antigravity",
+            now - 4 * 60_000,
+            AWAY_MIN_TOKENS,
+            now
+        ));
+        assert!(away_due(
+            "antigravity",
+            now - 5 * 60_000,
+            AWAY_MIN_TOKENS,
+            now
+        ));
+        assert!(away_due("codex", now - 5 * 60_000, 80_000, now));
+        assert!(away_due("opencode", now - 5 * 60_000, 80_000, now));
+
+        assert!(!away_due("claude", now - 59 * 60_000, 120_000, now));
+        assert!(away_due("claude", now - 60 * 60_000, 120_000, now));
+
+        assert!(!away_due("grok", now - 14 * 60_000, 90_000, now));
+        assert!(away_due("grok", now - 15 * 60_000, 90_000, now));
+        assert!(away_due("empryo", now - 15 * 60_000, 90_000, now));
     }
 }

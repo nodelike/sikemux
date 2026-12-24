@@ -265,3 +265,145 @@ async fn workspace_directory_dedups_caps_at_1200_chars_and_isolates_org_spaces()
         capped.text
     );
 }
+
+#[tokio::test]
+async fn rotation_and_cap_invariants_across_standing_hire_and_antigravity() {
+    use crate::server::chat::cap::{self, KeptMeter};
+    use crate::server::chat::rotation::{self, Footing};
+    use crate::server::chat::Origin;
+    use crate::server::chat_state::ChatParts;
+    use crate::server::workspace_state::WorkspaceParts;
+    use crate::server::ServerCore;
+    use sikemux_process::clock::epoch_ms;
+    use sikemux_view::chat::RotationReason;
+    use sikemux_view::prefs::PreferenceChange;
+    use sikemux_wire::protocol::{ChatLaunch, ChatStart, PermissionMode};
+
+    let core = super::Core::new(Default::default(), None).unwrap();
+    assert!(
+        !core.preferences().get().chief_rotation,
+        "PR 1.1 must keep chief_rotation default false"
+    );
+
+    let root = tempfile::tempdir().unwrap();
+    let launch_for = |agent_id: &str, provider: &str| ChatLaunch {
+        agent_id: agent_id.to_owned(),
+        provider: provider.to_owned(),
+        program: std::path::PathBuf::from("/nonexistent/agent"),
+        args: Vec::new(),
+        env: std::collections::BTreeMap::new(),
+        cwd: root.path().to_path_buf(),
+        permission_mode: PermissionMode::Bypass,
+        model: None,
+        model_provider: None,
+        effort: None,
+        resume_id: None,
+        mcp_servers: Vec::new(),
+        account: None,
+        fallbacks: Vec::new(),
+    };
+
+    // 1. Non-chief persistent Antigravity seat: with chief_rotation=false (default), fallback
+    // compact_over_cap fires at 140K; with chief_rotation=true, rotation preempts it cleanly.
+    let agy_inserted = core
+        .chats()
+        .insert(
+            &core,
+            launch_for("agent-agy-seat", "antigravity"),
+            Origin::default(),
+            None,
+        )
+        .unwrap();
+    let agy = agy_inserted.chat;
+    agy.mark_persistent();
+    agy.mark_ready(ChatStart {
+        session_id: "ses-agy-seat".to_owned(),
+        capabilities: serde_json::json!({}),
+        setup: serde_json::json!({}),
+    });
+    assert!(agy.is_persistent());
+    assert!(!agy.chief());
+
+    let kept_meter = |last_call_ms: u64, context: u64, window: u64| -> KeptMeter {
+        serde_json::from_value(serde_json::json!({
+            "lastCallMs": last_call_ms,
+            "context": context,
+            "firstContext": 10_000,
+            "window": window,
+            "compacted": false,
+        }))
+        .unwrap()
+    };
+
+    let now = epoch_ms();
+    agy.meter
+        .take_up(kept_meter(now.saturating_sub(10_000), 140_000, 200_000));
+    assert!(
+        cap::compact_over_cap(&core, &agy, now),
+        "Antigravity fallback cap must trigger at 140K when rotation is off"
+    );
+
+    agy.meter.compaction_failed();
+    core.preferences()
+        .change(PreferenceChange::ChiefRotation(true));
+    assert!(
+        !cap::compact_over_cap(&core, &agy, now),
+        "rotation::may must preempt Antigravity compact_over_cap when rotation is on"
+    );
+
+    // 2. Standing hire (role set) rotates on Away past provider cache_ms ONLY when
+    // context >= 55K (never deadlocking on standing-hire exclusion, never rotating light chats).
+    let standing_inserted = core
+        .chats()
+        .insert(
+            &core,
+            launch_for("agent-standing-codex", "codex"),
+            Origin::default(),
+            None,
+        )
+        .unwrap();
+    let standing = standing_inserted.chat;
+    standing.hired();
+    core.names().give(
+        sikemux_workspace::server::names::Starting {
+            agent_id: "agent-standing-codex",
+            project: root.path().display().to_string(),
+            provider: Some("codex"),
+            resume_id: None,
+        },
+        std::collections::HashSet::new(),
+    );
+    core.names()
+        .hire_for_role(
+            "agent-standing-codex",
+            "Captain",
+            "Release captain",
+            std::collections::HashSet::new(),
+        )
+        .unwrap();
+    let footing = Footing {
+        session: "ses-standing-1".to_owned(),
+        model: None,
+        account: None,
+    };
+    rotation::runs_on(&standing, footing.clone());
+
+    let old_call = now.saturating_sub(10 * 60_000);
+    standing
+        .meter
+        .take_up(kept_meter(old_call, 40_000, 400_000));
+    assert_eq!(
+        rotation::due(&core, &standing, &footing),
+        None,
+        "light standing hire below 55K must not trigger Away rotation"
+    );
+
+    standing
+        .meter
+        .take_up(kept_meter(old_call, 60_000, 400_000));
+    assert_eq!(
+        rotation::due(&core, &standing, &footing),
+        Some(RotationReason::Away),
+        "heavy standing hire past provider cache TTL must rotate on Away"
+    );
+}

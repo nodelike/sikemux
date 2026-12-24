@@ -958,5 +958,6 @@ impl super::part::Part for Boards {
     fn flush(&self) {
         self.writer.flush();
         self.chat_goals.flush();
+        self.working_state.flush();
     }
 }

@@ -1874,6 +1874,10 @@ impl Backend for CompactGuardedBackend {
         Ok(())
     }
 
+    fn supports_compact(&self) -> bool {
+        true
+    }
+
     async fn compact(&mut self) -> Result<(), String> {
         assert!(
             !self.turn_active.load(Ordering::Acquire),
@@ -2089,6 +2093,10 @@ impl Backend for AsyncCompactBackend {
             TurnEnd::Completed(json!({ "stopReason": "end_turn" })),
         );
         Ok(())
+    }
+
+    fn supports_compact(&self) -> bool {
+        true
     }
 
     async fn compact(&mut self) -> Result<(), String> {
@@ -2311,6 +2319,399 @@ async fn queued_compact_ahead_of_user_prompt_skips_compaction_and_delivers_promp
         "queued Compact ahead of a user Prompt must be skipped"
     );
     assert!(!chat.meter.compacting());
+    assert!(!chat.meter.is_compacted());
+
+    handle.abort();
+}
+
+struct NoCompactNoHandoffBackend;
+
+impl Backend for NoCompactNoHandoffBackend {
+    type Reply = ();
+
+    async fn start(
+        launch: &ChatLaunch,
+        _brief: Option<&str>,
+        _sink: Sink,
+    ) -> Result<(Self, Opened), String> {
+        Ok((
+            Self,
+            Opened {
+                session_id: launch
+                    .resume_id
+                    .clone()
+                    .unwrap_or_else(|| "ses-codex".to_owned()),
+                capabilities: json!({}),
+                setup: json!({}),
+            },
+        ))
+    }
+
+    async fn prompt(&mut self, _turn: u64, _prompt: Prompt) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn steer(
+        &mut self,
+        _prompt: Prompt,
+    ) -> impl std::future::Future<Output = Result<Steered, String>> + Send + 'static {
+        std::future::ready(Ok(Steered::PromptRequired))
+    }
+
+    async fn cancel(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn set_permission_mode(&mut self, _mode: PermissionMode) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn set_config(&mut self, _config_id: &str, _value: &str) -> Result<Value, String> {
+        Ok(Value::Null)
+    }
+
+    async fn stop_task(&mut self, _task_id: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn rewind(&mut self, _message_id: &str) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    async fn closed(&self) -> String {
+        std::future::pending().await
+    }
+
+    fn pid(&self) -> u32 {
+        1
+    }
+
+    async fn release(self) -> Result<(Value, Released), String> {
+        Err("unused".into())
+    }
+
+    fn adopt(
+        _launch: &ChatLaunch,
+        _sink: Sink,
+        _state: Value,
+        _agent: (Process, Writer, Lines),
+    ) -> Result<Self, String> {
+        Err("unused".into())
+    }
+
+    fn responder(&self, _reply: Self::Reply) -> Respond {
+        Box::new(|_| {})
+    }
+}
+
+#[tokio::test]
+async fn take_handoff_and_default_compact_on_non_compacting_backend_never_trap_compacted() {
+    let mut launch = antigravity_launch();
+    launch.provider = "codex".to_owned();
+    launch.agent_id = "agent-codex-trap".to_owned();
+    let (chat, mut rx) = Chat::for_test(launch.clone(), true);
+    let chat_run = chat.clone();
+    let handle = tokio::spawn(async move {
+        run::<NoCompactNoHandoffBackend>(
+            chat_run,
+            launch,
+            &mut rx,
+            Begin::Start {
+                rebind: None,
+                notice: None,
+            },
+        )
+        .await
+    });
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while !chat.is_ready() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("session ready");
+
+    // TakeHandoff on a backend supporting neither handoff nor compact clears compacted=false.
+    cap::summarising(&chat);
+    assert!(chat.meter.is_compacted());
+    assert!(chat.meter.compacting());
+    let _ = chat.send(ChatCommand::TakeHandoff);
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while chat.meter.compacting() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("TakeHandoff finished immediately");
+    assert!(
+        !chat.meter.is_compacted(),
+        "failed/unsupported TakeHandoff must never leave meter.compacted trapped true"
+    );
+
+    // Default Backend::compact() returns Err (not silent Ok(())) and clears compacted=false.
+    cap::summarising(&chat);
+    let _ = chat.send(ChatCommand::Compact);
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while chat.meter.compacting() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("default Backend::compact() must not hang compacting");
+    assert!(!chat.meter.is_compacted());
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn take_handoff_on_compactable_non_handoff_backend_falls_back_to_compact() {
+    let launch = antigravity_launch();
+    let (chat, mut rx) = Chat::for_test(launch.clone(), true);
+    let chat_run = chat.clone();
+    let handle = tokio::spawn(async move {
+        run::<CompactGuardedBackend>(
+            chat_run,
+            launch,
+            &mut rx,
+            Begin::Start {
+                rebind: None,
+                notice: None,
+            },
+        )
+        .await
+    });
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while !chat.is_ready() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("session ready");
+
+    chat.meter.called(130_000);
+    cap::summarising(&chat);
+    let _ = chat.send(ChatCommand::TakeHandoff);
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if !chat.meter.compacting() && chat.meter.context() == 25_000 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("TakeHandoff fell back cleanly to Compact on compactable backend");
+    assert!(chat.meter.is_compacted());
+
+    handle.abort();
+}
+
+struct SlowHandoffBackend {
+    sink: Sink,
+    events: Arc<std::sync::Mutex<Vec<String>>>,
+    handoff_started: Arc<tokio::sync::Notify>,
+}
+
+type SlowHandoffHarness = (Arc<std::sync::Mutex<Vec<String>>>, Arc<tokio::sync::Notify>);
+
+static SLOW_HANDOFF_HARNESS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, SlowHandoffHarness>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+impl Backend for SlowHandoffBackend {
+    type Reply = ();
+
+    fn supports_handoff(&self) -> bool {
+        true
+    }
+
+    async fn start(
+        launch: &ChatLaunch,
+        _brief: Option<&str>,
+        sink: Sink,
+    ) -> Result<(Self, Opened), String> {
+        let (events, handoff_started) = SLOW_HANDOFF_HARNESS
+            .lock()
+            .unwrap()
+            .get(&launch.agent_id)
+            .cloned()
+            .expect("slow handoff harness installed");
+        Ok((
+            Self {
+                sink,
+                events,
+                handoff_started,
+            },
+            Opened {
+                session_id: "ses-claude-handoff".to_owned(),
+                capabilities: json!({}),
+                setup: json!({}),
+            },
+        ))
+    }
+
+    async fn prompt(&mut self, turn: u64, prompt: Prompt) -> Result<(), String> {
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("prompt:{}", prompt.text));
+        self.sink.end_turn(
+            turn,
+            TurnEnd::Completed(json!({ "stopReason": "end_turn" })),
+        );
+        Ok(())
+    }
+
+    async fn handoff(&mut self) -> Result<String, String> {
+        self.events.lock().unwrap().push("handoff:start".to_owned());
+        self.handoff_started.notify_waiters();
+        std::future::pending::<Result<String, String>>().await
+    }
+
+    async fn end_handoff(&mut self) {
+        self.events
+            .lock()
+            .unwrap()
+            .push("handoff:aborted".to_owned());
+    }
+
+    fn steer(
+        &mut self,
+        _prompt: Prompt,
+    ) -> impl std::future::Future<Output = Result<Steered, String>> + Send + 'static {
+        std::future::ready(Ok(Steered::PromptRequired))
+    }
+
+    async fn cancel(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn set_permission_mode(&mut self, _mode: PermissionMode) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn set_config(&mut self, _config_id: &str, _value: &str) -> Result<Value, String> {
+        Ok(Value::Null)
+    }
+
+    async fn stop_task(&mut self, _task_id: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn rewind(&mut self, _message_id: &str) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    async fn closed(&self) -> String {
+        std::future::pending().await
+    }
+
+    fn pid(&self) -> u32 {
+        1
+    }
+
+    async fn release(self) -> Result<(Value, Released), String> {
+        Err("unused".into())
+    }
+
+    fn adopt(
+        _launch: &ChatLaunch,
+        _sink: Sink,
+        _state: Value,
+        _agent: (Process, Writer, Lines),
+    ) -> Result<Self, String> {
+        Err("unused".into())
+    }
+
+    fn responder(&self, _reply: Self::Reply) -> Respond {
+        Box::new(|_| {})
+    }
+}
+
+#[tokio::test]
+async fn urgent_non_person_letter_interrupts_handoff_and_clears_compacted() {
+    let events = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let handoff_started = Arc::new(tokio::sync::Notify::new());
+    let mut launch = antigravity_launch();
+    launch.provider = "claude".to_owned();
+    launch.agent_id = "agent-urgent-handoff-wake".to_owned();
+    SLOW_HANDOFF_HARNESS.lock().unwrap().insert(
+        launch.agent_id.clone(),
+        (events.clone(), handoff_started.clone()),
+    );
+
+    let (chat, mut rx) = Chat::for_test(launch.clone(), true);
+    let chat_run = chat.clone();
+    let handle = tokio::spawn(async move {
+        run::<SlowHandoffBackend>(
+            chat_run,
+            launch,
+            &mut rx,
+            Begin::Start {
+                rebind: None,
+                notice: None,
+            },
+        )
+        .await
+    });
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while !chat.is_ready() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("session ready");
+
+    let started = handoff_started.notified();
+    cap::summarising(&chat);
+    let _ = chat.send(ChatCommand::TakeHandoff);
+    tokio::time::timeout(std::time::Duration::from_secs(2), started)
+        .await
+        .expect("handoff started");
+
+    // Urgent worker crash / ask mailbox letter (!person) must wake TakeHandoff immediately.
+    let urgent_text = "Worker @Builder crashed on CI build";
+    let (reply_tx, _reply_rx) = tokio::sync::oneshot::channel();
+    let _ = chat.send(ChatCommand::Letter {
+        text: urgent_text.to_owned(),
+        paths: Vec::new(),
+        person: false,
+        reply: reply_tx,
+    });
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| e == &format!("prompt:{urgent_text}"))
+                && !chat.working()
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("urgent non-person letter interrupted handoff without 120s stall");
+
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![
+            "handoff:start".to_owned(),
+            "handoff:aborted".to_owned(),
+            format!("prompt:{urgent_text}"),
+        ]
+    );
+    assert!(!chat.meter.compacting());
+    assert!(
+        !chat.meter.is_compacted(),
+        "interrupted handoff must not leave meter.compacted trapped true"
+    );
 
     handle.abort();
 }
