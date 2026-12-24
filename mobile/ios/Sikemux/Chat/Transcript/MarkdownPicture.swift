@@ -194,7 +194,7 @@ struct PictureStrip: View {
     }
 }
 
-private struct SingleFailedPicture: View {
+struct SingleFailedPicture: View {
     @Environment(\.openURL) private var openURL
     @Environment(TranscriptContext.self) private var context: TranscriptContext?
     let item: StripPicture
@@ -221,7 +221,7 @@ private struct SingleFailedPicture: View {
 }
 
 /// One tile inside a `PictureStrip`, filling the exact frame the strip layout gives it.
-private struct StripPictureTile: View {
+struct StripPictureTile: View {
     @Environment(\.palette) private var palette
     @Environment(\.openURL) private var openURL
     @Environment(TranscriptContext.self) private var context: TranscriptContext?
@@ -419,7 +419,7 @@ private enum PictureCache {
 
 /// Natural logical sizes kept after decoded bitmaps leave `PictureCache`, so scrolling back does not jump rows.
 @MainActor
-private enum PictureSizeCache {
+enum PictureSizeCache {
     private static var sizes: [PictureSource: CGSize] = [:]
 
     static func size(for source: PictureSource) -> CGSize? { sizes[source] }

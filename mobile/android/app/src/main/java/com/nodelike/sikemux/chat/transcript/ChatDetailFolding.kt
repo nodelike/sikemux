@@ -1,7 +1,6 @@
 package com.nodelike.sikemux.chat.transcript
 
 import androidx.compose.runtime.Immutable
-import com.nodelike.sikemux.core.AgentLetter
 import com.nodelike.sikemux.core.ChatDetail
 import com.nodelike.sikemux.core.ChatPart
 import com.nodelike.sikemux.core.ChatRole
@@ -110,25 +109,5 @@ internal object ChatDetailFolding {
                 .trim()
         if (cleaned.isEmpty()) return null
         return if (cleaned.length <= maxChars) cleaned else cleaned.take(maxChars - 1).trimEnd() + "…"
-    }
-
-    fun questionHeadline(
-        answers: List<AgentLetter>,
-        maxChars: Int = 72,
-    ): String? {
-        val raw = answers.firstOrNull { !it.question.isNullOrBlank() }?.question ?: return null
-        return thoughtPreview(raw, maxChars = maxChars)
-    }
-
-    fun attachmentCountLabel(count: Int): String = if (count == 1) "1 attachment" else "$count attachments"
-
-    fun resumedHandle(
-        agentName: String?,
-        provider: String,
-        chief: Boolean,
-    ): String {
-        if (chief) return "@Chief"
-        val clean = agentName?.trim().orEmpty()
-        return if (clean.isNotEmpty()) ChatWords.formatHandle(clean) else ChatWords.formatHandle(provider)
     }
 }

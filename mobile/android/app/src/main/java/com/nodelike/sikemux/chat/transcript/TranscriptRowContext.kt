@@ -53,7 +53,6 @@ data class TranscriptRowContext(
     val agentId: String?,
     val provider: String,
     val chief: Boolean,
-    val agentName: String? = null,
     val detail: ChatDetail = ChatDetail.QUIET,
     val face: AgentFace? = null,
     val crew: TranscriptCrew,

@@ -119,7 +119,6 @@ struct Transcript<Footer: View>: View {
             if detail == .quiet, fold.kept == nil {
                 look.beside = ShownRows.beside(message, live: liveStart.map { index >= $0 } ?? false)
             }
-            look.hasResumed = rows.running || index + 1 < messages.count
             if showTeamHead, let run, let head = run.head {
                 look.team = head
                 look.teamId = run.id

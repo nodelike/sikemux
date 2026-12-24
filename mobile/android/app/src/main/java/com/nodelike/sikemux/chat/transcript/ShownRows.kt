@@ -53,7 +53,6 @@ data class RowLook(
     val liveLine: LiveLine? = null,
     val underLine: Boolean = false,
     val verbChars: Int = VERB_CHARS_MIN,
-    val hasResumed: Boolean = false,
     val team: TeamLine? = null,
     val teamId: String? = null,
     val teamOpen: Boolean = false,
@@ -228,7 +227,6 @@ object ShownRows {
                         runs,
                         isOpen,
                         clean,
-                        rows.running,
                         liveStart,
                         stretchIds,
                     )
@@ -261,7 +259,6 @@ object ShownRows {
         runs: Map<String, TeamRowState>,
         isOpen: (String, Boolean) -> Boolean,
         detail: ChatDetail,
-        running: Boolean,
         liveStart: Int?,
         stretchIds: Set<String>,
     ): RowLook {
@@ -278,7 +275,6 @@ object ShownRows {
             summary = fold.summary,
             workOpen = fold.summary?.let { isOpen(FoldKeys.work(it.id), false) } == true,
             stretchRows = stretch?.let { stretchRows(messages, index, it.id) }.orEmpty(),
-            hasResumed = index < messages.lastIndex || running,
             team = teamHead,
             teamId = run?.id,
             teamOpen = teamHead != null && isOpen(FoldKeys.team(run.id), teamDefaultOpen),

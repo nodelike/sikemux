@@ -53,7 +53,6 @@ fun MessageRow(
                         followsTeamLetter = look.followsTeamLetter,
                         ctx = ctx,
                         callbacks = callbacks,
-                        hasResumed = look.hasResumed,
                     )
                 message.role == ChatRole.USER ->
                     UserMessageRow(message = message, look = look, ctx = ctx, callbacks = callbacks)

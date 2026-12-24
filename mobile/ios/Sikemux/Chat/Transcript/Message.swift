@@ -96,8 +96,7 @@ struct TranscriptMessage: View {
     var body: some View {
         if let letters = message.letters, !letters.isEmpty {
             Letters(
-                message: message, letters: letters, strip: look.strip, followsTeamLetter: look.followsTeamLetter,
-                hasResumed: look.hasResumed
+                message: message, letters: letters, strip: look.strip, followsTeamLetter: look.followsTeamLetter
             )
             .environment(\.crew, crew?.naming(message.named ?? []))
             .contentShape(Rectangle())
@@ -317,12 +316,10 @@ private struct StripView: View {
 /// A message made of messages from other agents and answers.
 private struct Letters: View {
     @Environment(\.palette) private var palette
-    @Environment(TranscriptContext.self) private var context
     let message: ChatMessage
     let letters: [AgentLetter]
     let strip: Strip?
     let followsTeamLetter: Bool
-    let hasResumed: Bool
 
     var body: some View {
         let grouped = Self.annotatedGroups(letters, followsTeamLetter: followsTeamLetter)
@@ -331,11 +328,10 @@ private struct Letters: View {
                 switch item.group.kind {
                 case .answers(let answers):
                     let first = answers[0]
-                    let isLastGroup = item.group.at == grouped.last?.group.at
                     AnsweredQuestions(
                         id: "\(message.id)/answers/\(item.group.at)",
                         agentId: first.agentId ?? "", cli: first.cli,
-                        asker: first.agentId == context.agentId ? nil : first.name,
+                        asker: first.name,
                         answers: answers.enumerated().map { offset, letter in
                             Answered(
                                 id: "\(message.id)/letter/\(item.group.at + offset)/question",
@@ -343,10 +339,7 @@ private struct Letters: View {
                                 answer: letter.text,
                                 files: letter.attachments ?? [])
                         },
-                        at: message.sentAt,
-                        hasResumed: hasResumed && isLastGroup,
-                        resumedHandle: ChatDetailFolding.resumedHandle(chatName: context.chatName, fallback: first.name)
-                    )
+                        at: message.sentAt)
                 case .letter(let letter):
                     if let trigger = letter.trigger {
                         FiredTrigger(

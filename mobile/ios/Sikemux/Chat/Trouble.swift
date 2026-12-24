@@ -166,7 +166,8 @@ struct FlowRow: Layout {
             var x = bounds.minX
             for index in row.items {
                 let size = subviews[index].sizeThatFits(.unspecified)
-                subviews[index].place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(size))
+                subviews[index].place(
+                    at: CGPoint(x: x, y: y + row.height - size.height), proposal: ProposedViewSize(size))
                 x += size.width + spacing
             }
             y += row.height + spacing
