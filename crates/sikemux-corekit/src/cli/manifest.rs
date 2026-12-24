@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 use serde_json::{json, Value};
-use sikemux_base::cli::protocol::{GIT_OFFER, RESOURCES_OFFER, SETUP_OFFER};
+use sikemux_base::cli::protocol::{ADVISOR_OFFER, GIT_OFFER, RESOURCES_OFFER, SETUP_OFFER};
 
 pub static TOOLS: &str = include_str!("../../../../tools/tools.json");
 pub static GUIDE: &str = include_str!("../../../../tools/SIKEMUX_GUIDE.md");
@@ -195,8 +195,19 @@ pub fn is_tool_offered_for(
     offered: Option<&str>,
     simulator: bool,
     resources: bool,
+    setup: bool,
+    git: bool,
+) -> bool {
+    is_tool_offered_with_advisor(offered, simulator, resources, setup, git, false)
+}
+
+pub fn is_tool_offered_with_advisor(
+    offered: Option<&str>,
+    simulator: bool,
+    resources: bool,
     _setup: bool,
     git: bool,
+    advisor: bool,
 ) -> bool {
     match offered {
         None => true,
@@ -204,6 +215,7 @@ pub fn is_tool_offered_for(
         Some(flag) if flag == RESOURCES_OFFER => resources,
         Some(flag) if flag == SETUP_OFFER => true,
         Some(flag) if flag == GIT_OFFER => git,
+        Some(flag) if flag == ADVISOR_OFFER => advisor,
         Some(_) => false,
     }
 }

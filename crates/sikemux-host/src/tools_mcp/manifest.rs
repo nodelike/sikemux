@@ -10,7 +10,7 @@ use sikemux_core::cli::manifest::{
     compact_family_action_signature, compact_tool_signature, format_tool_line_with_signature,
     gateway_instructions_with_list, is_tool_offered, GATEWAY_CALL, GUIDE, TOOLS,
 };
-use sikemux_core::cli::protocol::{GIT_OFFER, RESOURCES_OFFER};
+use sikemux_core::cli::protocol::{ADVISOR_OFFER, GIT_OFFER, RESOURCES_OFFER};
 
 use super::family::{self, Chosen, Family};
 
@@ -162,6 +162,20 @@ impl Manifest {
                 true
             }
             Some(GIT_OFFER) => false,
+            _ => true,
+        });
+        self
+    }
+
+    /// Offers the mid-turn frontier advisor (`consult`) only for eligible fast-tier executors or
+    /// standing work; frontier executors never pay for the tool schema unless explicitly opted in.
+    pub fn with_advisor(mut self, advisor: bool) -> Self {
+        self.tools.retain_mut(|tool| match tool.offered.as_deref() {
+            Some(ADVISOR_OFFER) if advisor => {
+                tool.offered = None;
+                true
+            }
+            Some(ADVISOR_OFFER) => false,
             _ => true,
         });
         self

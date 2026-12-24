@@ -2,8 +2,8 @@
 //! Running it is `dispatch`.
 
 use crate::cli::protocol::{
-    COMMIT_FOOTER_METHOD, COMMIT_MADE_METHOD, DESKTOP_CANCEL_METHOD, GIT_GUARD_METHOD,
-    OUTSIDE_CALL_METHOD, OUTSIDE_SIGN_IN_METHOD, OUTSIDE_SIGN_IN_WAIT_METHOD,
+    ADVISOR_OFFERED_METHOD, COMMIT_FOOTER_METHOD, COMMIT_MADE_METHOD, DESKTOP_CANCEL_METHOD,
+    GIT_GUARD_METHOD, OUTSIDE_CALL_METHOD, OUTSIDE_SIGN_IN_METHOD, OUTSIDE_SIGN_IN_WAIT_METHOD,
     PLUGINS_CHANGED_METHOD, SIM_CANCEL_METHOD, SIM_OFFERED_METHOD, TOOLS_MANIFEST_METHOD,
 };
 
@@ -59,6 +59,8 @@ const fn plumbing_for_anyone(name: &'static str) -> Method {
 const SIMULATOR: &str = "drive the iOS Simulator";
 
 const METHODS: &[Method] = &[
+    plumbing(acting(ADVISOR_OFFERED_METHOD)),
+    acting("advisor."),
     acting("agent."),
     acting("board."),
     acting("mail."),

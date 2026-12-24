@@ -293,6 +293,8 @@ fn fold_card(
         .unwrap_or_else(|| card.title.clone());
 
     let proof_badge = verifier::badge_for_card(board, card);
+    let latest_grade = super::grader::latest_grade_for_card(board, card);
+    let grade = latest_grade.map(sikemux_view::proof::GradeReceipt::summary);
     let proof_summary = proof_badge
         .as_ref()
         .map(format_proof_summary)
@@ -301,6 +303,7 @@ fn fold_card(
                 .and_then(|call| call.proof.as_ref())
                 .map(format_proof_summary)
         })
+        .or_else(|| grade.as_ref().map(|g| g.format_summary()))
         .or_else(|| {
             card.checked
                 .as_ref()
@@ -414,6 +417,7 @@ fn fold_card(
         ask_id,
         quick_actions,
         proof_summary,
+        grade,
         artifact_ids,
         external_blocker,
         baton_history,
@@ -820,6 +824,7 @@ fn fold_standalone_call(call: &PersonCall) -> WorkStreamItem {
         ask_id: Some(call.id.clone()),
         quick_actions,
         proof_summary: call.proof.as_ref().map(format_proof_summary),
+        grade: None,
         artifact_ids,
         external_blocker: None,
         baton_history: normalize_hops(hops),
@@ -935,6 +940,7 @@ fn fold_teammate_task(task: &TeammateTask, now_ms: u64) -> WorkStreamItem {
         ask_id: None,
         quick_actions: Vec::new(),
         proof_summary,
+        grade: None,
         artifact_ids: Vec::new(),
         external_blocker: None,
         baton_history,

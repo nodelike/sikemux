@@ -238,6 +238,7 @@ Every agent has a lifetime `@Name` and `agentId`. Always prefix names with `@` s
 - `agent_send` (`to`: name, `@Name on host`, `agentId`, `team`, or comma list; `text` <= 64 KB) reports `delivery` (`steered`, `newTurn`, `waiting`, `reopened`, `repeat`, `held`). `runOn` switches model/agent before sending (`gpt-5.5`, `codex`, `codex/gpt-5.5`; refused mid-turn for cross-CLI).
 - `agent_read` returns recent turns (page via `cursor`; pass `question` <= 1,000 chars for a quick read-only summary without waking the agent). For org teammates, `agent_read(agent: "Name" | "Name#42", question: "...")` queries read-only; `agent_teammate` sends E2EE `work_request`, `artifact`, or `status` updates.
 - `agent_wait` blocks up to 30s on <= 100 agents (`idle`, `done`, `needs_you`, `any`); for longer waits use `trigger_add(agent, until)` and end your turn.
+- `consult` (offered only to fast-tier executors and standing work): single-turn, zero-tools frontier advisor for strategic guidance (`question` <= 800 chars, optional `evidencePaths` <= 4, `mode`: `unblock`|`plan_check`|`second_opinion`; max 3 uses/task).
 
 ### Spawning, capability routing, hosts, and lifecycle
 - Finish small/sequential work inline or in a subagent; reuse warm idle workers via `agent_send` first. Use `agent_spawn` for independent, parallel, specialized, isolated, or multi-minute work with full context and clear done criteria (do not recurse).

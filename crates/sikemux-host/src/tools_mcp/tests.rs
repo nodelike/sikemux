@@ -2215,7 +2215,7 @@ fn gateway_declarations_mark_antigravity_always_load_and_parse_json_string_argum
 
 #[test]
 fn gateway_list_does_not_block_on_core_ipc_and_resolves_simulator_lazily() {
-    let offer = Offer::new(None, false, true, true, true);
+    let offer = Offer::new(None, None, false, true, true, true);
     let fail_on_ipc = |method: &str, _params: &Value| -> Result<Value, String> {
         panic!("gateway tools/list must not block on core IPC ({method})");
     };
@@ -3195,4 +3195,38 @@ fn external_mcp_servers_stay_deferred_from_tools_list_and_discoverable_via_guide
         Some("billing_refund_invoice")
     );
     Ok(())
+}
+
+#[test]
+fn the_advisor_tool_is_listed_only_when_offered_and_stays_compact() {
+    let default_decl = Manifest::load()
+        .with_git(true)
+        .with_advisor(false)
+        .offering(false)
+        .declarations(&[], false);
+    assert!(
+        !default_decl.iter().any(|t| field(t, "name") == "consult"),
+        "consult must be omitted by default for frontier executors"
+    );
+
+    let offered_decl = Manifest::load()
+        .with_git(true)
+        .with_advisor(true)
+        .offering(false)
+        .declarations(&[], false);
+    let consult = offered_decl
+        .iter()
+        .find(|t| field(t, "name") == "consult")
+        .expect("consult should be declared when advisor is offered");
+    let desc = field(consult, "description");
+    assert!(
+        desc.len() <= 160,
+        "consult description should stay compact (<=160 chars), got {}",
+        desc.len()
+    );
+    let schema_bytes = serde_json::to_vec(consult).unwrap_or_default().len();
+    assert!(
+        schema_bytes <= 700,
+        "consult schema should stay compact (<=700 bytes), got {schema_bytes}"
+    );
 }
