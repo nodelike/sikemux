@@ -489,3 +489,59 @@ async fn emit_with_gifs_strips_tags_without_emitting_when_disabled() {
         .count();
     assert_eq!(gif_events, 1);
 }
+
+#[tokio::test]
+async fn feed_handover_preserves_queued_messages_and_restore_queued_keeps_order() {
+    use super::super::queue::Queued;
+    use super::super::Whose;
+
+    let feed = Feed::new("worker-1".into(), PermissionMode::WorkspaceWrite, None);
+    let q1 = Queued::new(
+        Some("q1".into()),
+        "first typed message".into(),
+        vec!["/tmp/a.txt".into()],
+        Vec::new(),
+        Whose::PERSON,
+    );
+    let q2 = Queued::new(
+        Some("q2".into()),
+        "second typed message".into(),
+        Vec::new(),
+        Vec::new(),
+        Whose::PERSON,
+    );
+    assert!(feed.enqueue(q1));
+    assert!(feed.enqueue(q2));
+    assert!(feed.has_queued());
+
+    let (state, _) = feed.release().expect("release feed");
+    let round_tripped: FeedState =
+        serde_json::from_value(serde_json::to_value(&state).expect("serialize FeedState"))
+            .expect("deserialize FeedState");
+    let restored = Feed::restored("worker-1".into(), round_tripped);
+    assert!(restored.has_queued());
+
+    let taken = restored.take_queued(None);
+    assert_eq!(taken.len(), 2);
+    assert_eq!(taken[0].id, "q1");
+    assert_eq!(taken[0].text, "first typed message");
+    assert_eq!(taken[0].paths, ["/tmp/a.txt"]);
+    assert!(taken[0].whose.person);
+    assert_eq!(taken[1].id, "q2");
+    assert_eq!(taken[1].text, "second typed message");
+    assert!(taken[1].whose.person);
+    assert!(!restored.has_queued());
+
+    // Restoring failed-to-send queued messages puts them back ahead of any newer queued message.
+    assert!(restored.enqueue(Queued::new(
+        Some("q3".into()),
+        "third typed message".into(),
+        Vec::new(),
+        Vec::new(),
+        Whose::PERSON,
+    )));
+    restored.restore_queued(taken);
+    let ordered = restored.take_queued(None);
+    let ids: Vec<&str> = ordered.iter().map(|item| item.id.as_str()).collect();
+    assert_eq!(ids, ["q1", "q2", "q3"]);
+}

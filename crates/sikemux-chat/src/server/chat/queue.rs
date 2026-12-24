@@ -10,7 +10,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use sikemux_wire::protocol::ChatContext;
 
@@ -23,14 +23,14 @@ pub const MAX_QUEUED: usize = 20;
 /// cut it short, which holds them until it goes again.
 const SETTLE: Duration = Duration::from_millis(150);
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Queued {
     pub id: String,
     pub text: String,
     pub paths: Vec<String>,
     pub context: Vec<ChatContext>,
-    #[serde(skip)]
+    #[serde(default)]
     pub whose: Whose,
 }
 
@@ -120,24 +120,24 @@ impl Chat {
                 return;
             }
             let batch = chat.feed.take_queued(None);
-            if !batch.is_empty() {
-                send(&chat, batch, false);
+            if !batch.is_empty() && send(&chat, batch.clone(), false).is_err() {
+                chat.feed.restore_queued(batch);
             }
         });
     }
 }
 
-fn send(chat: &Chat, batch: Vec<Queued>, shown: bool) {
+fn send(chat: &Chat, batch: Vec<Queued>, shown: bool) -> CoreResult<()> {
     let message_id = batch.first().map(|message| message.id.clone());
     let (text, paths, context, whose) = combine(batch);
-    let _ = chat.send(ChatCommand::Prompt {
+    chat.send(ChatCommand::Prompt {
         message_id,
         text,
         paths,
         context,
         shown,
         whose,
-    });
+    })
 }
 
 /// Puts the waiting messages `ids`, and then `message`, into the running turn
@@ -148,6 +148,22 @@ pub async fn steer(
     ids: Vec<String>,
     message: Option<QueuedMessageParams>,
 ) -> CoreResult<()> {
+    if core.chats().get(agent_id).is_none() && super::stopped(core, agent_id) {
+        if let Some(message) = message {
+            return Box::pin(super::calls::prompt_chat(
+                core,
+                super::calls::PromptChatParams {
+                    agent_id: agent_id.to_owned(),
+                    message_id: None,
+                    text: message.text,
+                    paths: message.paths,
+                    context: message.context,
+                    steer: false,
+                },
+            ))
+            .await;
+        }
+    }
     let chat = core.chats().running(agent_id)?;
     core.workspaces().person_said(agent_id);
     (core.chat_above().chief_person_wrote)(core, agent_id);
@@ -158,7 +174,8 @@ pub async fn steer(
         }
         None => None,
     };
-    let mut taken = chat.feed.take_queued(Some(&ids));
+    let queued_taken = chat.feed.take_queued(Some(&ids));
+    let mut taken = queued_taken.clone();
     taken.extend(message.map(|mut message| {
         super::mentions::fill(core, agent_id, &mut message.context);
         Queued::new(
@@ -172,15 +189,32 @@ pub async fn steer(
     if taken.is_empty() {
         return Ok(());
     }
-    let (text, paths, context, whose) = combine(taken.clone());
-    let shown = chat.is_ready() && chat.can_steer();
-    if shown {
-        chat.record_prompt(None, &text, &paths, &context, whose);
+    if !chat.prompted() {
+        if taken.first().is_some_and(|message| message.whose.person) {
+            (core.chat_above().messages_person_wrote)(core, agent_id);
+        }
+        if !chat.is_ready() {
+            chat.note_message_waiting();
+        }
+        if let Err(error) = send(&chat, taken, false) {
+            chat.feed.restore_queued(queued_taken);
+            return Err(error);
+        }
+        return Ok(());
     }
-    if super::steer(core, agent_id, text, paths, context, whose, shown).await?
-        == super::Steered::PromptRequired
-    {
-        send(&chat, taken, shown);
+    let (text, paths, context, whose) = combine(taken.clone());
+    let steered = match super::steer(core, agent_id, text, paths, context, whose, false).await {
+        Ok(steered) => steered,
+        Err(error) => {
+            chat.feed.restore_queued(queued_taken);
+            return Err(error);
+        }
+    };
+    if steered == super::Steered::PromptRequired {
+        if let Err(error) = send(&chat, taken, false) {
+            chat.feed.restore_queued(queued_taken);
+            return Err(error);
+        }
     }
     Ok(())
 }
@@ -232,5 +266,25 @@ mod tests {
         assert_eq!(paths, ["/x", "/y", "/z"]);
         let uris: Vec<_> = context.iter().map(|item| item.uri.as_str()).collect();
         assert_eq!(uris, ["u1", "u2"]);
+    }
+
+    #[test]
+    fn queued_serde_round_trip_preserves_whose_and_defaults_missing_whose() {
+        let original = queued("hello worker", &["/a"], &[]);
+        let json = serde_json::to_value(&original).expect("serialize queued");
+        let restored: Queued = serde_json::from_value(json).expect("deserialize queued");
+        assert_eq!(restored.id, original.id);
+        assert_eq!(restored.text, "hello worker");
+        assert!(restored.whose.person);
+
+        let legacy: Queued = serde_json::from_value(serde_json::json!({
+            "id": "q-legacy",
+            "text": "from older state",
+            "paths": [],
+            "context": [],
+        }))
+        .expect("deserialize legacy queued");
+        assert_eq!(legacy.id, "q-legacy");
+        assert!(!legacy.whose.person);
     }
 }

@@ -3,7 +3,7 @@ use std::sync::Arc;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::Value;
-use sikemux_calls::chat::{ChatLeftOutParams, ChatPageParams, ToolDetailParams};
+use sikemux_calls::chat::{ChatLeftOutParams, ChatPageParams, QueuedParams, ToolDetailParams};
 use sikemux_calls::launching::StartParams;
 use sikemux_calls::params::AgentParams;
 use sikemux_calls::workspace::UpdateAgentParams;
@@ -147,7 +147,8 @@ pub(super) async fn chat(
         ChatAsk::Attach { agent, since } => match attach(client, &agent, since).await {
             Ok(attachment) => (agent, ChatNews::Attached(attachment)),
             Err(error) => {
-                return eprintln!("sikemux: the core refused to attach chat {agent}: {error}")
+                eprintln!("sikemux: the core refused to attach chat {agent}: {error}");
+                (agent, ChatNews::AttachFailed)
             }
         },
         ChatAsk::History {
@@ -247,6 +248,37 @@ pub(super) async fn chat(
                 },
             ),
         },
+        ChatAsk::Steer {
+            agent,
+            ids,
+            message,
+            attach: attaching,
+        } => {
+            let text = message
+                .as_ref()
+                .map(|message| message.text.clone())
+                .unwrap_or_default();
+            match called::<call::SteerQueued>(
+                client,
+                QueuedParams {
+                    agent_id: agent.clone(),
+                    ids,
+                    message,
+                },
+            )
+            .await
+            {
+                Ok(()) if !attaching => (agent, ChatNews::Taken(None)),
+                Ok(()) => match attach(client, &agent, None).await {
+                    Ok(attachment) => (agent, ChatNews::Taken(Some(attachment))),
+                    Err(error) => {
+                        eprintln!("sikemux: the core refused to attach chat {agent}: {error}");
+                        (agent, ChatNews::Taken(None))
+                    }
+                },
+                Err(error) => (agent, ChatNews::Refused { error, text }),
+            }
+        }
         ChatAsk::Keep {
             agent,
             name,
@@ -380,6 +412,32 @@ pub(super) async fn chat(
         }
     };
     let _ = updates.send(Update::Chat(agent, news));
+}
+
+pub(super) fn refuse_chat_ask(
+    ask: ChatAsk,
+    error: String,
+    updates: &mpsc::UnboundedSender<Update>,
+) {
+    match ask {
+        ChatAsk::Prompt { agent, text, .. } | ChatAsk::Edit { agent, text, .. } => {
+            let _ = updates.send(Update::Chat(agent, ChatNews::Refused { error, text }));
+        }
+        ChatAsk::Steer { agent, message, .. } => {
+            let text = message.map(|message| message.text).unwrap_or_default();
+            let _ = updates.send(Update::Chat(agent, ChatNews::Refused { error, text }));
+        }
+        ChatAsk::Attach { agent, .. } => {
+            let _ = updates.send(Update::Chat(agent, ChatNews::AttachFailed));
+        }
+        ChatAsk::Move { agent, .. } | ChatAsk::Restart { agent, held: true } => {
+            let _ = updates.send(Update::Chat(agent, ChatNews::MoveFailed { error }));
+        }
+        ChatAsk::Keep { kept, .. } => {
+            let _ = kept.send(Err(error));
+        }
+        _ => {}
+    }
 }
 
 fn page_of(page: Value) -> Option<ChatPage> {

@@ -692,5 +692,8 @@ pub fn adopt(
             asked: live.asked,
         })),
     );
+    if !chat.turn_running() && chat.feed.has_queued() {
+        chat.send_queued_later();
+    }
     Ok(())
 }

@@ -25,11 +25,21 @@ impl Chat {
         cx: &mut App,
     ) -> Option<ChatAsk> {
         if let ChatAttachment::Missing = attachment {
-            let feed = self.mark.as_ref().filter(|_| self.detached)?.feed.clone();
-            return Some(ChatAsk::Latest {
-                agent: agent.to_owned(),
-                feed,
-            });
+            if self.detached {
+                let feed = self.mark.as_ref()?.feed.clone();
+                return Some(ChatAsk::Latest {
+                    agent: agent.to_owned(),
+                    feed,
+                });
+            }
+            self.mark = None;
+            if let Some(head) = self.state.as_mut() {
+                if head.running {
+                    head.running = false;
+                    self.head_moved = true;
+                }
+            }
+            return None;
         }
         (self.detached, self.newer_after, self.asked_later) = (false, None, false);
         match attachment {
@@ -159,6 +169,15 @@ impl Chat {
                     ask(self, next);
                 }
             }
+            ChatNews::AttachFailed => {
+                self.mark = None;
+                if let Some(head) = self.state.as_mut() {
+                    if head.running {
+                        head.running = false;
+                        self.head_moved = true;
+                    }
+                }
+            }
             ChatNews::Taken(attachment) => {
                 if let Some(composing) = self.composer.as_mut() {
                     if matches!(composing.stage, ComposeStage::Sent(_)) {
@@ -235,12 +254,16 @@ impl Chat {
                         }
                         _ => None,
                     };
-                    composing.stage = ComposeStage::Returned(held.unwrap_or_else(|| Sent {
-                        content: text.into(),
-                        attachments: Vec::new(),
-                        context: Vec::new(),
-                        tracked_context: HashMap::new(),
-                    }));
+                    if let Some(held) = held {
+                        composing.stage = ComposeStage::Returned(held);
+                    } else if !text.is_empty() {
+                        composing.stage = ComposeStage::Returned(Sent {
+                            content: text.into(),
+                            attachments: Vec::new(),
+                            context: Vec::new(),
+                            tracked_context: HashMap::new(),
+                        });
+                    }
                 }
                 self.head_moved = true;
             }
@@ -530,4 +553,264 @@ fn rows_by_session(
         .into_iter()
         .map(|(session, rows)| (session, rows.into_iter().map(ChatRow::new).collect()))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::{px, size, AppContext, Entity, VisualTestContext};
+    use serde_json::json;
+    use sikemux_view::chat::{ChatCapabilities, ChatConnection, ChatHead};
+    use sikemux_view::device::DeviceView;
+    use sikemux_view::layout::{Layout, Pane, PaneKind, ProjectLayout, Tab};
+    use sikemux_wire::protocol::{ChatAttachment, ChatMark};
+    use tokio::sync::mpsc;
+
+    use crate::core::{Ask, ChatAsk, ChatNews, Link, Update};
+    use crate::hosts::Place;
+    use crate::workbench::Workbench;
+
+    #[gpui::test]
+    fn steer_refusal_restores_draft_and_attach_failure_clears_stale_running(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::install(cx);
+            crate::chat::install(cx);
+        });
+        let (updates, from_core) = mpsc::unbounded_channel();
+        let (asks, mut asked) = mpsc::unbounded_channel();
+        let link = Link {
+            updates: from_core,
+            asks,
+        };
+        let mut made = None;
+        let (_, window) = cx.add_window_view(|window, cx| {
+            let bench = cx.new(|cx| Workbench::new(link, window, cx));
+            made = Some(bench.clone());
+            gpui_kit::base::Root::new(bench, window, cx)
+        });
+        let bench: Entity<Workbench> = made.expect("workbench");
+        window.update(|window, _| window.activate_window());
+        window.simulate_resize(size(px(1200.), px(800.)));
+
+        let mut workspace = sikemux_view::workspace::Workspace::default();
+        workspace.projects.push(
+            serde_json::from_value(json!({
+                "id": "p1",
+                "name": "sikemux",
+                "path": "/tmp/sikemux",
+                "createdAt": 1,
+            }))
+            .expect("project"),
+        );
+        workspace.agents.push(
+            serde_json::from_value(json!({
+                "id": "worker-1",
+                "project": "p1",
+                "provider": "claude",
+                "title": "Worker",
+                "cwd": "/tmp/sikemux",
+                "permissionMode": "auto",
+                "createdAt": 1,
+            }))
+            .expect("agent"),
+        );
+        let mut layout = Layout {
+            active_project: Some("p1".into()),
+            ..Layout::default()
+        };
+        layout.projects.insert(
+            "p1".into(),
+            ProjectLayout {
+                active: Some("t1".into()),
+                tabs: vec![Tab {
+                    id: "t1".into(),
+                    title: None,
+                    pane: Pane::View {
+                        id: "v1".into(),
+                        kind: PaneKind::Agent,
+                        target: "worker-1".into(),
+                    },
+                    preview: false,
+                }],
+            },
+        );
+        let mut inbox = sikemux_view::inbox::Inbox::default();
+        inbox.agents.push(
+            serde_json::from_value(json!({
+                "agentId": "worker-1",
+                "cli": "claude",
+                "title": "Worker",
+                "status": "idle",
+                "group": "idle",
+                "label": "Idle",
+                "unread": false,
+                "subagents": 0,
+                "tasks": 0,
+                "busy": false,
+                "failed": false,
+                "background": false,
+                "activeAt": null,
+                "face": null,
+                "project": "p1",
+            }))
+            .expect("inbox agent"),
+        );
+        let view = DeviceView {
+            workspace,
+            sessions: Vec::new(),
+            chats: Vec::new(),
+            attentions: Vec::new(),
+            recent: Vec::new(),
+            inbox,
+            calls: Vec::new(),
+            now: Vec::new(),
+            pins: Vec::new(),
+            layout: Box::new(layout),
+            account: None,
+            face_style: Default::default(),
+            load: None,
+            alerts: Vec::new(),
+            updates: None,
+            chief_targets: Vec::new(),
+            host_kind: Default::default(),
+            attention: None,
+            swarm_safety: None,
+            shed: None,
+            voice_call: None,
+            thoughts_need_you: 0,
+        };
+        updates
+            .send(Update::View(Place::This, Box::new(view)))
+            .expect("send view");
+
+        let settle = |window: &mut VisualTestContext| {
+            for _ in 0..4 {
+                window.update(|window, _| window.refresh());
+                window.run_until_parked();
+            }
+        };
+        settle(window);
+
+        let head = ChatHead {
+            connection: ChatConnection::Ready,
+            running: true,
+            capabilities: ChatCapabilities {
+                steering: true,
+                ..ChatCapabilities::default()
+            },
+            ..ChatHead::default()
+        };
+        let chat_view = json!({
+            "head": head,
+            "rows": [],
+            "subagents": {},
+            "olderBefore": null,
+        });
+        updates
+            .send(Update::Connected("test".into()))
+            .expect("connected");
+        updates
+            .send(Update::Chat(
+                "worker-1".into(),
+                ChatNews::Attached(ChatAttachment::Live {
+                    view: chat_view,
+                    mark: ChatMark {
+                        feed: "f1".into(),
+                        seq: 1,
+                    },
+                }),
+            ))
+            .expect("attached");
+        settle(window);
+        while asked.try_recv().is_ok() {}
+
+        // 1. Typing and sending while steering is active emits ChatAsk::Steer (tracked, not fire-and-forget).
+        window.update(|window, cx| {
+            bench.update(cx, |bench, cx| {
+                let draft = bench.composing("worker-1").expect("composer").draft.clone();
+                draft.update(cx, |draft, cx| draft.set_value("ping worker", window, cx));
+                bench.send("worker-1", false, window, cx);
+            });
+        });
+        settle(window);
+
+        let mut saw_steer = false;
+        while let Ok(ask) = asked.try_recv() {
+            if let Ask::Chat(ChatAsk::Steer {
+                agent,
+                message: Some(message),
+                ..
+            }) = ask
+            {
+                assert_eq!(agent, "worker-1");
+                assert_eq!(message.text, "ping worker");
+                saw_steer = true;
+            }
+        }
+        assert!(saw_steer, "expected tracked Ask::Chat(ChatAsk::Steer)");
+
+        // 2. When core refuses the steer, the refusal is surfaced and the draft is restored.
+        updates
+            .send(Update::Chat(
+                "worker-1".into(),
+                ChatNews::Refused {
+                    error: "The chat is not running".into(),
+                    text: "ping worker".into(),
+                },
+            ))
+            .expect("send refused");
+        settle(window);
+
+        window.update(|_, cx| {
+            let bench = bench.read(cx);
+            let composing = bench.composing("worker-1").expect("composer");
+            assert_eq!(
+                composing.refusal.as_deref(),
+                Some("The chat is not running")
+            );
+            assert_eq!(composing.draft.read(cx).value().as_ref(), "ping worker");
+        });
+
+        // 3. AttachFailed clears stale mark and stale head.running so the next send prompts with attach: true.
+        updates
+            .send(Update::Chat("worker-1".into(), ChatNews::AttachFailed))
+            .expect("send attach failed");
+        settle(window);
+        while asked.try_recv().is_ok() {}
+
+        window.update(|_, cx| {
+            let chat = bench.read(cx).chats.open.get("worker-1").expect("chat");
+            assert!(chat.mark.is_none());
+            assert!(!chat.running());
+        });
+
+        window.update(|window, cx| {
+            bench.update(cx, |bench, cx| {
+                bench.send("worker-1", false, window, cx);
+            });
+        });
+        settle(window);
+
+        let mut saw_prompt_attach = false;
+        while let Ok(ask) = asked.try_recv() {
+            if let Ask::Chat(ChatAsk::Prompt {
+                agent,
+                text,
+                attach,
+                ..
+            }) = ask
+            {
+                assert_eq!(agent, "worker-1");
+                assert_eq!(text, "ping worker");
+                assert!(attach);
+                saw_prompt_attach = true;
+            }
+        }
+        assert!(
+            saw_prompt_attach,
+            "expected ChatAsk::Prompt with attach: true after AttachFailed"
+        );
+    }
 }

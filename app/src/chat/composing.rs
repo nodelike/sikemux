@@ -15,7 +15,6 @@ use gpui_kit::{
 };
 use sikemux_calls::call;
 use sikemux_calls::chat::QueuedMessageParams as QueuedMessage;
-use sikemux_calls::chat::QueuedParams;
 use sikemux_view::chat::{ChatFailure, FailureKind};
 use sikemux_view::prefs::MidTurnSend;
 use sikemux_wire::protocol::PermissionMode;
@@ -1366,10 +1365,11 @@ impl Chat {
         let ids = self.state.as_ref().map_or(Vec::new(), |head| {
             head.queued.iter().map(|queued| queued.id.clone()).collect()
         });
-        crate::core::typed_call::<call::SteerQueued>(QueuedParams {
-            agent_id: agent.to_owned(),
+        Ask::Chat(ChatAsk::Steer {
+            agent: agent.to_owned(),
             ids,
             message,
+            attach: self.mark.is_none(),
         })
     }
 }
@@ -1825,10 +1825,20 @@ impl Workbench {
         self.answer(
             agent,
             |chat, open| {
+                let answering = chat.sent(agent, text, outgoing, queue, open);
                 if let Some(composing) = chat.composer.as_mut() {
-                    composing.stage = ComposeStage::Sent(sent);
+                    if matches!(
+                        answering,
+                        Some(Answering::Ask(Ask::Chat(
+                            ChatAsk::Prompt { .. } | ChatAsk::Steer { .. }
+                        )))
+                    ) {
+                        composing.stage = ComposeStage::Sent(sent);
+                    } else if matches!(composing.stage, ComposeStage::Sent(_)) {
+                        composing.stage = ComposeStage::Writing;
+                    }
                 }
-                chat.sent(agent, text, outgoing, queue, open)
+                answering
             },
             cx,
         );
