@@ -407,3 +407,530 @@ async fn rotation_and_cap_invariants_across_standing_hire_and_antigravity() {
         "heavy standing hire past provider cache TTL must rotate on Away"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lean_carryover_composes_working_state_open_work_assets_and_verbatim_exchanges_within_24k()
+{
+    use crate::cli::protocol::HarnessRequest;
+    use crate::server::board::{add_card, Adding, By};
+    use crate::server::chat::rotation;
+    use crate::server::chat::{Origin, Whose};
+    use crate::server::harness::page_index::{GeneratedAssetInput, Shown};
+    use crate::server::parts::Parts;
+    use crate::server::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
+    use crate::server::workspace_state::WorkspaceParts;
+    use crate::server::ServerCore;
+    use sikemux_board::server::board_state::BoardParts;
+    use sikemux_chat::server::chat_state::ChatParts;
+    use sikemux_fold::ChatEventKind;
+    use sikemux_process::clock::epoch_ms;
+    use sikemux_process::sync::Locked;
+    use sikemux_view::assets::AssetKind;
+    use sikemux_view::work::{CommitmentItem, StateItem, WorkingStatePatch};
+    use sikemux_wire::protocol::{ChatLaunch, ChatStart, PermissionMode};
+
+    let dir = tempfile::tempdir().unwrap();
+    let core = super::Core::new(Default::default(), Some(dir.path())).unwrap();
+    assert!(
+        !core.preferences().get().chief_rotation,
+        "PR 1.2 must keep chief_rotation default false"
+    );
+
+    let proj_dir = dir.path().join("proj-carryover");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let added = add_project(&core, AddProjectParams::at(proj_dir.clone()))
+        .await
+        .unwrap();
+    let project = added.path.to_string_lossy().into_owned();
+
+    let chief_id = "chief-carryover";
+    let worker_id = "worker-carryover";
+    let register = |id: &str, title: &str, lead: Option<&str>| {
+        let draft: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_value(serde_json::json!({
+                "id": id,
+                "provider": "claude",
+                "project": added.id,
+                "cwd": proj_dir,
+                "title": title,
+                "lead": lead,
+                "asleep": true,
+                "permissionMode": "auto",
+            }))
+            .unwrap();
+        core.workspaces().put_agent_draft(draft).unwrap();
+    };
+    register(chief_id, "Chief", None);
+    core.workspaces().set_chief(&added.id, chief_id, 1).unwrap();
+    core.names().name_chief(chief_id, &project);
+    register(worker_id, "Implement PR 1.2 carryover", Some(chief_id));
+
+    let launch = ChatLaunch {
+        agent_id: chief_id.to_owned(),
+        provider: "claude".to_owned(),
+        program: std::path::PathBuf::from("/nonexistent/agent"),
+        args: Vec::new(),
+        env: std::collections::BTreeMap::new(),
+        cwd: proj_dir.clone(),
+        permission_mode: PermissionMode::Bypass,
+        model: Some("opus".to_owned()),
+        model_provider: None,
+        effort: None,
+        resume_id: None,
+        mcp_servers: Vec::new(),
+        account: None,
+        fallbacks: Vec::new(),
+    };
+    let chat = core
+        .chats()
+        .insert(&core, launch, Origin::default(), None)
+        .unwrap()
+        .chat;
+    chat.feed.seat_chief();
+    chat.mark_ready(ChatStart {
+        session_id: "ses-carryover-1".to_owned(),
+        capabilities: serde_json::json!({}),
+        setup: serde_json::json!({}),
+    });
+
+    // 1. Persisted WorkingStateStore snapshot for active work.
+    let (card_id, _) = add_card(
+        &core,
+        &project,
+        &By::Person,
+        Adding {
+            title: "Ship Phase 1 carryover".to_owned(),
+            ..Adding::default()
+        },
+        None,
+    )
+    .unwrap();
+    let now = epoch_ms();
+    let board_key = core.boards().state.locked().key(&project);
+    core.boards()
+        .working_state
+        .apply_patch(
+            &board_key,
+            card_id,
+            2,
+            WorkingStatePatch {
+                set_watermarks: std::iter::once(("pr_sha".to_owned(), "06c994e7c5".to_owned()))
+                    .collect(),
+                upsert_beliefs: vec![StateItem {
+                    key: "cap".to_owned(),
+                    summary: "EOQ warm cap stays 85K/100K".to_owned(),
+                    updated_at: now,
+                }],
+                upsert_commitments: vec![CommitmentItem {
+                    id: "c1".to_owned(),
+                    summary: "Keep chief_rotation false until PR 1.3".to_owned(),
+                    owner: Some("@Chief".to_owned()),
+                    due_at: None,
+                }],
+                next_focus: Some(Some("Verify lean carryover char budget".to_owned())),
+                ..Default::default()
+            },
+            now,
+        )
+        .unwrap();
+
+    // 2. Open call + indexed AssetRef (must stay a compact pointer, never inlining body).
+    let _ = crate::server::questions::ask(
+        &core,
+        &HarnessRequest {
+            id: "req-carryover-ask".into(),
+            project: project.clone(),
+            agent_id: Some(chief_id.into()),
+            method: "ask".into(),
+            params: serde_json::json!({
+                "title": "Confirm rollout",
+                "question": "Ready to proceed with Phase 1?",
+                "choices": ["Proceed", "Hold"],
+            }),
+        },
+    )
+    .await
+    .unwrap();
+    crate::server::questions::settle(&core);
+
+    let secret_body = "NEVER_INLINE_ARTIFACT_BODY_".repeat(250);
+    let body_path = dir.path().join("huge-report.md");
+    std::fs::write(&body_path, &secret_body).unwrap();
+    core.harness()
+        .page_index
+        .index_generated_asset(&GeneratedAssetInput {
+            id: Some("asset-ptr-01".to_owned()),
+            title: "Topology Review Synthesis".to_owned(),
+            project: project.clone(),
+            agent: worker_id.to_owned(),
+            agent_name: "Neon".to_owned(),
+            ask: None,
+            work_id: Some(card_id as i64),
+            asset_kind: AssetKind::Markdown,
+            source_path: Some(body_path.to_string_lossy().into_owned()),
+            media_meta_json: None,
+            version_group: Some("topology-synth".to_owned()),
+            starred: true,
+        })
+        .unwrap();
+    core.harness()
+        .page_index
+        .add(&Shown {
+            id: "art-unasked-02".to_owned(),
+            title: "Unasked Architecture Note".to_owned(),
+            project: project.clone(),
+            agent: worker_id.to_owned(),
+            name: "Neon".to_owned(),
+            ask: None,
+        })
+        .unwrap();
+
+    // 3. Record 10 large person exchanges; only the last 4-6 verbatim exchanges should carry over.
+    for i in 1..=10u32 {
+        let asked = format!(
+            "Person exchange #{i}: keep exact wording marker_{i} {}",
+            "context ".repeat(90)
+        );
+        let answered = format!(
+            "Chief reply #{i}: acknowledged reply_{i} {}",
+            "details ".repeat(90)
+        );
+        chat.record_prompt(None, &asked, &[], &[], Whose::PERSON);
+        chat.begin_turn();
+        chat.feed.emit(
+            ChatEventKind::SessionUpdate,
+            serde_json::json!({
+                "sessionId": "ses-carryover-1",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "messageId": format!("msg-{i}"),
+                    "content": { "type": "text", "text": answered }
+                }
+            }),
+        );
+        chat.finish_turn(serde_json::json!({}));
+    }
+    chat.rotation
+        .note_handoff("Handoff: PR 1.2 carryover & digest suppression ready.".to_owned());
+
+    // Build brief for instruction-capable harness (claude/codex/antigravity).
+    let brief_with_sys = rotation::brief_for(&core, &chat, true);
+    let msg = &brief_with_sys.message.text;
+    let start = msg
+        .find("<sikemux-carryover>")
+        .expect("<sikemux-carryover> open tag present");
+    let end = msg
+        .find("</sikemux-carryover>")
+        .expect("<sikemux-carryover> close tag present")
+        + "</sikemux-carryover>".len();
+    let carryover = msg
+        .get(start..end)
+        .expect("carryover slice on UTF-8 boundary");
+    assert!(
+        carryover.chars().count() <= 24_000,
+        "carryover must be <= 24_000 chars (<= 6K tokens), got {}",
+        carryover.chars().count()
+    );
+    assert!(
+        !msg.contains("You are @Chief"),
+        "supports_instructions harnesses must keep Seat in system instructions, not message"
+    );
+
+    // WorkingStateStore snapshot present.
+    assert!(carryover.contains("Verify lean carryover char budget"));
+    assert!(carryover.contains("EOQ warm cap stays 85K/100K"));
+    assert!(carryover.contains("Keep chief_rotation false until PR 1.3"));
+    assert!(carryover.contains("pr_sha=06c994e7c5"));
+
+    // Open work + chief_compaction_continuity present.
+    assert!(carryover.contains("Ready to proceed with Phase 1?"));
+    assert!(carryover.contains("Implement PR 1.2 carryover"));
+    assert!(carryover.contains("Open person requests:"));
+    assert!(carryover.contains("Ship Phase 1 carryover"));
+
+    // Compact AssetRef pointer present, full body NEVER inlined.
+    assert!(carryover.contains("asset-ptr-01"));
+    assert!(carryover.contains("Topology Review Synthesis"));
+    assert!(!carryover.contains("NEVER_INLINE_ARTIFACT_BODY_"));
+
+    // Last 4-6 verbatim person exchanges kept; oldest exchanges dropped.
+    assert!(carryover.contains("marker_10"));
+    assert!(carryover.contains("marker_9"));
+    assert!(carryover.contains("marker_8"));
+    assert!(carryover.contains("marker_7"));
+    assert!(!carryover.contains("marker_1 "));
+    assert!(!carryover.contains("marker_2 "));
+    let kept_exchanges = (1..=10u32)
+        .filter(|i| carryover.contains(&format!("marker_{i} ")))
+        .count();
+    assert!(
+        (4..=6).contains(&kept_exchanges),
+        "expected 4-6 verbatim exchanges, got {kept_exchanges}"
+    );
+
+    // Non-instruction harness (opencode, grok, empryo) must preserve Seat ahead of `<sikemux-carryover>`.
+    let brief_no_sys = rotation::brief_for(&core, &chat, false);
+    let no_sys_msg = &brief_no_sys.message.text;
+    let seat_pos = no_sys_msg
+        .find("You are @Chief")
+        .expect("Seat must be prepended for !supports_instructions harnesses");
+    let carryover_pos = no_sys_msg
+        .find("<sikemux-carryover>")
+        .expect("<sikemux-carryover> must follow Seat");
+    assert!(seat_pos < carryover_pos);
+    let no_sys_end = no_sys_msg
+        .find("</sikemux-carryover>")
+        .expect("carryover close tag")
+        + "</sikemux-carryover>".len();
+    assert!(
+        no_sys_msg
+            .get(carryover_pos..no_sys_end)
+            .expect("embedded carryover slice on UTF-8 boundary")
+            .chars()
+            .count()
+            <= 24_000,
+        "embedded carryover block for !supports_instructions must remain <= 24_000 chars"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn turn_one_carryover_suppresses_chief_digest_double_injection_and_preserves_turn_two() {
+    use crate::server::chat::Origin;
+    use crate::server::parts::Parts;
+    use crate::server::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
+    use crate::server::workspace_state::WorkspaceParts;
+    use crate::server::ServerCore;
+    use sikemux_chat::server::chat_state::ChatParts;
+    use sikemux_process::clock::epoch_ms;
+    use sikemux_process::sync::Locked;
+    use sikemux_wire::protocol::{ChatLaunch, ChatStart, PermissionMode};
+
+    let dir = tempfile::tempdir().unwrap();
+    let core = super::Core::new(Default::default(), Some(dir.path())).unwrap();
+    let proj_dir = dir.path().join("proj-digest-suppress");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let added = add_project(&core, AddProjectParams::at(proj_dir.clone()))
+        .await
+        .unwrap();
+    let project = added.path.to_string_lossy().into_owned();
+
+    let chief_id = "chief-digest-suppress";
+    core.workspaces().set_chief(&added.id, chief_id, 1).unwrap();
+    core.names().name_chief(chief_id, &project);
+
+    let chat = core
+        .chats()
+        .insert(
+            &core,
+            ChatLaunch {
+                agent_id: chief_id.to_owned(),
+                provider: "claude".to_owned(),
+                program: std::path::PathBuf::from("/nonexistent/agent"),
+                args: Vec::new(),
+                env: std::collections::BTreeMap::new(),
+                cwd: proj_dir.clone(),
+                permission_mode: PermissionMode::Bypass,
+                model: None,
+                model_provider: None,
+                effort: None,
+                resume_id: None,
+                mcp_servers: Vec::new(),
+                account: None,
+                fallbacks: Vec::new(),
+            },
+            Origin::default(),
+            None,
+        )
+        .unwrap()
+        .chat;
+    chat.feed.seat_chief();
+    chat.mark_ready(ChatStart {
+        session_id: "ses-rotated-1".to_owned(),
+        capabilities: serde_json::json!({}),
+        setup: serde_json::json!({}),
+    });
+
+    // Simulate rotation: started_fresh() updates forgot_at, and a pre-rotation note is queued.
+    chat.meter.started_fresh();
+    super::ensure_seat(&core, chief_id, &added.id);
+    core.chiefs().seat(chief_id, |seat| {
+        seat.notes.push((
+            epoch_ms().saturating_sub(1_000),
+            "Pre-rotation event already covered by carryover".to_owned(),
+        ));
+    });
+
+    // Turn 1 carrying `<sikemux-carryover>`: chief/digest.rs must inject NOTHING.
+    let turn1 = super::digest(&core, chief_id, true).await;
+    assert!(
+        turn1.is_empty(),
+        "Turn 1 with <sikemux-carryover> must suppress chief/digest.rs double-injection, got {} contexts",
+        turn1.len()
+    );
+
+    // If Turn 1 fails before delivery, rollback restores the pre-rotation note cleanly.
+    super::digest_delivered(&core, chief_id, false);
+    assert!(
+        core.chiefs()
+            .state
+            .locked()
+            .seats
+            .get(chief_id)
+            .is_some_and(|seat| seat.notes.len() == 1),
+        "failed Turn 1 must roll back checkpointed digest state"
+    );
+
+    // Re-send Turn 1 with `<sikemux-carryover>` and mark it delivered cleanly.
+    let turn1_retry = super::digest(&core, chief_id, true).await;
+    assert!(turn1_retry.is_empty());
+    super::digest_delivered(&core, chief_id, true);
+
+    // Now record a post-Turn-1 event and verify Turn 2 receives incremental digest cleanly.
+    core.chiefs().seat(chief_id, |seat| {
+        seat.notes.push((
+            epoch_ms() + 10,
+            "Post-Turn-1 incremental update from worker".to_owned(),
+        ));
+    });
+    let turn2 = super::digest(&core, chief_id, false).await;
+    let digest_ctx = turn2
+        .iter()
+        .find(|ctx| ctx.uri.ends_with("/digest"))
+        .expect("Turn 2 must receive incremental digest context");
+    assert!(digest_ctx
+        .text
+        .contains("Post-Turn-1 incremental update from worker"));
+    assert!(
+        !digest_ctx
+            .text
+            .contains("Pre-rotation event already covered by carryover"),
+        "Turn 2 must not re-inject pre-rotation events already covered by Turn 1 carryover"
+    );
+    super::digest_delivered(&core, chief_id, true);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn eoq_warm_caps_trigger_full_at_85k_standard_and_100k_million_with_55k_away_gate() {
+    use crate::server::chat::cap::KeptMeter;
+    use crate::server::chat::rotation::{self, Footing};
+    use crate::server::chat::Origin;
+    use crate::server::workspace_state::WorkspaceParts;
+    use crate::server::ServerCore;
+    use sikemux_chat::server::chat_state::ChatParts;
+    use sikemux_process::clock::epoch_ms;
+    use sikemux_view::chat::RotationReason;
+    use sikemux_view::prefs::PreferenceChange;
+    use sikemux_wire::protocol::{ChatLaunch, ChatStart, PermissionMode};
+
+    let core = super::Core::new(Default::default(), None).unwrap();
+    core.preferences()
+        .change(PreferenceChange::ChiefRotation(true));
+
+    let root = tempfile::tempdir().unwrap();
+    let launch_for = |agent_id: &str, provider: &str, model: Option<&str>| ChatLaunch {
+        agent_id: agent_id.to_owned(),
+        provider: provider.to_owned(),
+        program: std::path::PathBuf::from("/nonexistent/agent"),
+        args: Vec::new(),
+        env: std::collections::BTreeMap::new(),
+        cwd: root.path().to_path_buf(),
+        permission_mode: PermissionMode::Bypass,
+        model: model.map(str::to_owned),
+        model_provider: None,
+        effort: None,
+        resume_id: None,
+        mcp_servers: Vec::new(),
+        account: None,
+        fallbacks: Vec::new(),
+    };
+    let kept_meter = |last_call_ms: u64, context: u64, window: u64| -> KeptMeter {
+        serde_json::from_value(serde_json::json!({
+            "lastCallMs": last_call_ms,
+            "context": context,
+            "firstContext": 10_000,
+            "window": window,
+            "compacted": false,
+        }))
+        .unwrap()
+    };
+
+    let now = epoch_ms();
+
+    // 1. 200K-class standard model rotates warm at 85K (not at 84,999).
+    let std_chat = core
+        .chats()
+        .insert(
+            &core,
+            launch_for("seat-std-200k", "claude", Some("opus")),
+            Origin::default(),
+            None,
+        )
+        .unwrap()
+        .chat;
+    std_chat.mark_persistent();
+    std_chat.mark_ready(ChatStart {
+        session_id: "ses-std-1".to_owned(),
+        capabilities: serde_json::json!({}),
+        setup: serde_json::json!({}),
+    });
+    let std_footing = Footing {
+        session: "ses-std-1".to_owned(),
+        model: Some("opus".to_owned()),
+        account: None,
+    };
+    rotation::runs_on(&std_chat, std_footing.clone());
+
+    std_chat
+        .meter
+        .take_up(kept_meter(now.saturating_sub(5_000), 84_999, 200_000));
+    assert!(!rotation::full_at_rest(&core, &std_chat, "ses-std-1"));
+
+    std_chat
+        .meter
+        .take_up(kept_meter(now.saturating_sub(5_000), 85_000, 200_000));
+    assert!(rotation::full_at_rest(&core, &std_chat, "ses-std-1"));
+    rotation::readied(&std_chat, "ses-std-1", None);
+    assert_eq!(
+        rotation::due(&core, &std_chat, &std_footing),
+        Some(RotationReason::Full)
+    );
+
+    // 2. 1M-class model rotates warm at 100K (not at 99,999), staying well below 140K fallback.
+    let million_chat = core
+        .chats()
+        .insert(
+            &core,
+            launch_for("seat-agy-1m", "antigravity", Some("gemini-4-neon")),
+            Origin::default(),
+            None,
+        )
+        .unwrap()
+        .chat;
+    million_chat.mark_persistent();
+    million_chat.mark_ready(ChatStart {
+        session_id: "ses-1m-1".to_owned(),
+        capabilities: serde_json::json!({}),
+        setup: serde_json::json!({}),
+    });
+    let million_footing = Footing {
+        session: "ses-1m-1".to_owned(),
+        model: Some("gemini-4-neon".to_owned()),
+        account: None,
+    };
+    rotation::runs_on(&million_chat, million_footing.clone());
+
+    million_chat
+        .meter
+        .take_up(kept_meter(now.saturating_sub(5_000), 99_999, 1_000_000));
+    assert!(!rotation::full_at_rest(&core, &million_chat, "ses-1m-1"));
+
+    million_chat
+        .meter
+        .take_up(kept_meter(now.saturating_sub(5_000), 100_000, 1_000_000));
+    assert!(rotation::full_at_rest(&core, &million_chat, "ses-1m-1"));
+    rotation::readied(&million_chat, "ses-1m-1", None);
+    assert_eq!(
+        rotation::due(&core, &million_chat, &million_footing),
+        Some(RotationReason::Full)
+    );
+}

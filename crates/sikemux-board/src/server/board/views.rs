@@ -1229,3 +1229,66 @@ pub fn open_person_requests(core: &Core, project: &str, limit: usize) -> Vec<Ope
         })
         .collect()
 }
+
+/// Renders compact `WorkingStateStore` prompt snapshots for active work items in `project`.
+/// For `@Chief`, returns up to `max_works` newest active works with persisted working state;
+/// for other agents, restricts to active works owned or standing-seated by `agent_id`.
+pub fn working_state_snapshot(
+    core: &Core,
+    project: &str,
+    agent_id: &str,
+    is_chief: bool,
+    max_works: usize,
+    now: u64,
+) -> Option<String> {
+    if max_works == 0 || project.is_empty() {
+        return None;
+    }
+    let (key, closed_ids, agent_work_ids) = {
+        let state = core.boards().state.locked();
+        let key = state.key(project);
+        let mut closed_ids = std::collections::HashSet::new();
+        let mut agent_work_ids = std::collections::HashSet::new();
+        if let Some(board) = state.of(project) {
+            for card in &board.cards {
+                if card.is_closed() {
+                    closed_ids.insert(card.id);
+                } else {
+                    let owned = card
+                        .owner
+                        .as_ref()
+                        .is_some_and(|owner| owner.id == agent_id);
+                    let seated = card
+                        .standing
+                        .as_ref()
+                        .and_then(|standing| standing.standing_seat.as_deref())
+                        == Some(agent_id);
+                    if owned || seated {
+                        agent_work_ids.insert(card.id);
+                    }
+                }
+            }
+        }
+        (key, closed_ids, agent_work_ids)
+    };
+    let mut states = core.boards().working_state.export_project(&key);
+    states.retain(|state| {
+        !closed_ids.contains(&state.work_id)
+            && (is_chief || agent_work_ids.contains(&state.work_id))
+    });
+    states.sort_by_key(|state| std::cmp::Reverse((state.updated_at, state.work_id)));
+    let mut blocks = Vec::new();
+    for state in states {
+        if blocks.len() >= max_works {
+            break;
+        }
+        if let Some(rendered) =
+            core.boards()
+                .working_state
+                .render_prompt_context(&key, state.work_id, now)
+        {
+            blocks.push(rendered);
+        }
+    }
+    (!blocks.is_empty()).then(|| blocks.join("\n\n"))
+}

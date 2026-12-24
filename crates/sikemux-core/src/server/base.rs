@@ -331,6 +331,8 @@ pub(super) fn chat_above() -> ChatAbove {
         mention_elsewhere,
         find_elsewhere: |core, agent_id| Box::pin(super::hosts::peers::find(core, agent_id)),
         open_work: team_told::open_work,
+        carryover_working_state: team_told::carryover_working_state,
+        carryover_assets: team_told::carryover_assets,
         handoff_files: inbox::handoff_files,
         start_saved: |core, agent_id, waits| {
             Box::pin(launching::start_saved(core, agent_id, waits))
@@ -350,9 +352,9 @@ pub(super) fn chat_above() -> ChatAbove {
         tool_instructions: |core, provider, agent_id, cwd| {
             Box::pin(launching::tool_instructions(core, provider, agent_id, cwd))
         },
-        turn_digest: |core, agent| {
+        turn_digest: |core, agent, carries_carryover| {
             Box::pin(async move {
-                let mut context = chief::digest(core, agent).await;
+                let mut context = chief::digest(core, agent, carries_carryover).await;
                 context.extend(messages::calm_reports(core, agent));
                 context.extend(super::tool_wal::reconciliation_context(core, agent));
                 context

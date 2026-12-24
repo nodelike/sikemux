@@ -100,8 +100,8 @@ pub use runs::on_agent_turn_ended;
 pub use views::{
     agent_card, asked_for_name, attach_recording, card_line, cards_done_since, goal_of,
     goals_to_name, open_person_requests, ticket_of_agent, titles, told_to_teammate, unnamed_goals,
-    wants_name, Adding, AddingExt, BoardTicketParamsExt, Changes, Dropping, GoalRef,
-    OpenPersonRequest, Summary,
+    wants_name, working_state_snapshot, Adding, AddingExt, BoardTicketParamsExt, Changes, Dropping,
+    GoalRef, OpenPersonRequest, Summary,
 };
 
 use mutations::*;
