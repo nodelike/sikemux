@@ -1396,9 +1396,11 @@ impl<B: Backend> Running<'_, B> {
                             &jit,
                         ));
                 }
-                replay
-                    .context
-                    .extend((core.chat_above().turn_digest)(&core, self.chat.agent_id()).await);
+                let carries_carryover = replay.context.iter().any(rotation::is_brief);
+                replay.context.extend(
+                    (core.chat_above().turn_digest)(&core, self.chat.agent_id(), carries_carryover)
+                        .await,
+                );
             }
         }
         // A slash command takes what follows it as its arguments, so the brief waits for

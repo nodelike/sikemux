@@ -46,13 +46,22 @@ pub(crate) fn away_due(provider: &str, last_call_ms: u64, context: u64, now_ms: 
         && context >= AWAY_MIN_TOKENS
         && now_ms.saturating_sub(last_call_ms) >= away_ms_for(provider)
 }
-const EXCHANGES: usize = 20;
+const EXCHANGES: usize = 6;
 const DECISION_DAYS: u64 = 14;
-const MOST_DECISIONS: usize = 40;
+const MOST_DECISIONS: usize = 20;
+/// Hard char ceiling for `<sikemux-carryover>` (<= 6K tokens at ~4 chars/token).
+pub(crate) const MAX_CARRYOVER_CHARS: usize = 24_000;
+const DECISIONS_CHARS: usize = 2_400;
+const OPEN_WORK_CHARS: usize = 2_600;
+const CONTINUITY_CHARS: usize = 1_600;
+const WORKING_STATE_CHARS: usize = 2_100;
+const ASSETS_CHARS: usize = 1_200;
 /// Minimum handoff note cap kept when recording the session's handoff note.
 const NOTE_CHARS: usize = 2_000;
+const EXCHANGES_CHARS: usize = 10_500;
+const LONGEST_SAID: usize = 1_100;
 /// One decision or line of work past this is cut, so it cannot take its part's whole room.
-const LONGEST_LINE: usize = 600;
+const LONGEST_LINE: usize = 360;
 /// The newest briefs kept to read again, per chat.
 const BRIEFS_KEPT: usize = 20;
 /// Fallback fresh-start baseline when a session's first-turn context was not measured yet.
@@ -62,8 +71,29 @@ const FRESH_START_TOKENS: u64 = 50_000;
 /// the brief leaves out.
 const HISTORY_PER_BRIEF: u64 = 3;
 const LEAST_HISTORY: u64 = 30_000;
+/// EOQ warm rotation cap for 200K-class (and 400K 0.10x-cache-read) windows.
+pub(crate) const FULL_TOKENS_STANDARD: u64 = 85_000;
+/// EOQ warm rotation cap for 1M-class windows.
+pub(crate) const FULL_TOKENS_MILLION: u64 = 100_000;
+const MILLION_CLASS_WINDOW: u64 = 1_000_000;
 
-/// Window-relative context threshold past which a turn's end readies a fresh session (65% of window).
+/// EOQ warm context cap past which a turn's end readies a fresh session (85K for standard
+/// 200K/400K windows, 100K for 1M-class windows; always cleanly below the 140K Antigravity
+/// auto-compact fallback).
+pub(crate) fn full_tokens_for(window: u64) -> u64 {
+    let cap = if window >= MILLION_CLASS_WINDOW {
+        FULL_TOKENS_MILLION
+    } else {
+        FULL_TOKENS_STANDARD
+    };
+    if window > 0 {
+        let pct = window.saturating_mul(65) / 100;
+        cap.min(pct.max(1))
+    } else {
+        cap
+    }
+}
+
 fn full_tokens(chat: &Chat) -> u64 {
     let model = chat.current_launch().model;
     let window = sikemux_drivers::server::chat::cap::effective_window_with(
@@ -71,37 +101,7 @@ fn full_tokens(chat: &Chat) -> u64 {
         model.as_deref(),
         chat.meter.window(),
     );
-    sikemux_drivers::server::chat::cap::window_pct(window, 65, 120_000, 200_000)
-}
-
-struct BriefBudget {
-    decisions_chars: usize,
-    work_chars: usize,
-    exchanges_chars: usize,
-    longest_said: usize,
-}
-
-impl BriefBudget {
-    fn for_chat(chat: &Chat) -> Self {
-        let model = chat.current_launch().model;
-        let window = sikemux_drivers::server::chat::cap::effective_window_with(
-            chat.provider(),
-            model.as_deref(),
-            chat.meter.window(),
-        );
-        Self {
-            decisions_chars: sikemux_drivers::server::chat::cap::window_chars(
-                window, 110, 8_000, 24_000,
-            ),
-            work_chars: sikemux_drivers::server::chat::cap::window_chars(window, 80, 6_000, 18_000),
-            exchanges_chars: sikemux_drivers::server::chat::cap::window_chars(
-                window, 550, 40_000, 120_000,
-            ),
-            longest_said: sikemux_drivers::server::chat::cap::window_chars(
-                window, 30, 2_000, 6_000,
-            ),
-        }
-    }
+    full_tokens_for(window)
 }
 
 /// What the chat's session started on, to tell when it moved to another model or account.
@@ -574,12 +574,35 @@ pub fn with_hired_seat(core: &Core, agent_id: &str, brief: Option<String>) -> Op
     }
 }
 
+fn clip_chars(text: &str, most: usize) -> String {
+    const SUFFIX: &str = "\n... [cut]";
+    if text.chars().count() <= most {
+        return text.to_owned();
+    }
+    let keep = most.saturating_sub(SUFFIX.chars().count());
+    let mut clipped: String = text.chars().take(keep).collect();
+    if let Some(last_nl) = clipped.rfind('\n') {
+        if last_nl > keep / 2 {
+            clipped.truncate(last_nl);
+        }
+    }
+    clipped.push_str(SUFFIX);
+    clipped
+}
+
+fn asset_line_id(line: &str) -> Option<&str> {
+    line.trim_start()
+        .strip_prefix("- ")?
+        .split_whitespace()
+        .next()
+        .filter(|id| !id.is_empty())
+}
+
 pub fn brief(core: &Core, chat: &Chat) -> Brief {
     brief_for(core, chat, true)
 }
 
 pub fn brief_for(core: &Core, chat: &Chat, supports_instructions: bool) -> Brief {
-    let budget = BriefBudget::for_chat(chat);
     let mut sections = Vec::new();
     let agent_id = chat.agent_id();
     let chief = core.workspaces().is_chief(agent_id);
@@ -618,7 +641,7 @@ pub fn brief_for(core: &Core, chat: &Chat, supports_instructions: bool) -> Brief
             Some(why) => format!("- {} ({why})", decision.text),
             None => format!("- {}", decision.text),
         }),
-        budget.decisions_chars,
+        DECISIONS_CHARS,
     );
     if !decisions.is_empty() {
         sections.push(section(
@@ -633,14 +656,43 @@ pub fn brief_for(core: &Core, chat: &Chat, supports_instructions: bool) -> Brief
     }
 
     let open = (core.chat_above().open_work)(core, agent_id);
-    let work = within(open.iter().cloned(), budget.work_chars);
-    if !work.is_empty() {
+    let open_text = within(open.iter().cloned(), OPEN_WORK_CHARS);
+    let continuity = (core.chat_above().chief_compaction_continuity)(core, agent_id)
+        .map(|text| clip_chars(&text, CONTINUITY_CHARS));
+    let working_state = (core.chat_above().carryover_working_state)(core, agent_id, &project)
+        .map(|text| clip_chars(&text, WORKING_STATE_CHARS));
+    let raw_assets = (core.chat_above().carryover_assets)(core, agent_id, &project);
+    let filtered_assets =
+        raw_assets
+            .into_iter()
+            .filter(|line| match (continuity.as_deref(), asset_line_id(line)) {
+                (Some(cont), Some(id)) => !cont.contains(id),
+                _ => true,
+            });
+    let asset_lines = within(filtered_assets, ASSETS_CHARS.saturating_sub(16));
+    let assets_block = (!asset_lines.is_empty()).then(|| format!("Asset pointers:\n{asset_lines}"));
+
+    let mut work_parts = Vec::new();
+    if !open_text.is_empty() {
+        work_parts.push(open_text.clone());
+    }
+    if let Some(cont) = continuity.filter(|text| !text.trim().is_empty()) {
+        work_parts.push(cont);
+    }
+    if let Some(ws) = working_state.filter(|text| !text.trim().is_empty()) {
+        work_parts.push(ws);
+    }
+    if let Some(assets) = assets_block {
+        work_parts.push(assets);
+    }
+    if !work_parts.is_empty() {
         let count = |opening: &str| {
-            work.lines()
+            open_text
+                .lines()
                 .filter(|line| line.starts_with(opening))
                 .count()
         };
-        let waiting = (work.lines())
+        let waiting = (open_text.lines())
             .filter(|line| line.starts_with("- Your worker") && line.contains(". Waiting on "))
             .count();
         sections.push(section(
@@ -651,7 +703,7 @@ pub fn brief_for(core: &Core, chat: &Chat, supports_instructions: bool) -> Brief
                 calls: Some(count("- A call") as u32),
                 ..BriefCounts::default()
             },
-            work,
+            work_parts.join("\n\n"),
         ));
     }
 
@@ -666,9 +718,9 @@ pub fn brief_for(core: &Core, chat: &Chat, supports_instructions: bool) -> Brief
     }
 
     let raw_exchanges = if chief {
-        let person = chat.feed.exchanges(EXCHANGES, budget.longest_said);
+        let person = chat.feed.exchanges(EXCHANGES, LONGEST_SAID);
         if person.is_empty() {
-            chat.feed.all_exchanges(EXCHANGES, budget.longest_said)
+            chat.feed.all_exchanges(EXCHANGES, LONGEST_SAID)
         } else {
             person
                 .into_iter()
@@ -680,10 +732,10 @@ pub fn brief_for(core: &Core, chat: &Chat, supports_instructions: bool) -> Brief
                 .collect()
         }
     } else {
-        chat.feed.all_exchanges(EXCHANGES, budget.longest_said)
+        chat.feed.all_exchanges(EXCHANGES, LONGEST_SAID)
     };
     let mut exchanges: Vec<String> = Vec::new();
-    let mut room = budget.exchanges_chars;
+    let mut room = EXCHANGES_CHARS;
     for exchange in raw_exchanges.iter().rev() {
         let speaker = if exchange.person {
             "The person"
@@ -725,16 +777,11 @@ pub fn brief_for(core: &Core, chat: &Chat, supports_instructions: bool) -> Brief
     }
 }
 
-pub(crate) fn format_brief_context(
-    sections: &[BriefSection],
-    any_person: bool,
-    supports_instructions: bool,
-) -> ChatContext {
+pub(crate) fn render_carryover_block(sections: &[BriefSection], any_person: bool) -> String {
+    const OPEN: &str = "<sikemux-carryover>\n";
+    const CLOSE: &str = "\n</sikemux-carryover>";
     let headed: Vec<String> = (sections.iter())
-        .filter(|section| {
-            section.kind != BriefSectionKind::Seat
-                || (!supports_instructions && !section.text.trim().is_empty())
-        })
+        .filter(|section| section.kind != BriefSectionKind::Seat && !section.text.trim().is_empty())
         .map(|section| {
             format!(
                 "## {}\n\n{}",
@@ -743,11 +790,46 @@ pub(crate) fn format_brief_context(
             )
         })
         .collect();
+    if headed.is_empty() {
+        return String::new();
+    }
+    let inner_cap = MAX_CARRYOVER_CHARS.saturating_sub(OPEN.len() + CLOSE.len());
+    let inner = clip_chars(&headed.join("\n\n"), inner_cap);
+    format!("{OPEN}{inner}{CLOSE}")
+}
+
+pub(crate) fn format_brief_context(
+    sections: &[BriefSection],
+    any_person: bool,
+    supports_instructions: bool,
+) -> ChatContext {
+    let seat_prefix = (!supports_instructions)
+        .then(|| {
+            sections
+                .iter()
+                .find(|section| {
+                    section.kind == BriefSectionKind::Seat && !section.text.trim().is_empty()
+                })
+                .map(|section| {
+                    format!(
+                        "## {}\n\n{}",
+                        heading(section.kind, any_person),
+                        section.text
+                    )
+                })
+        })
+        .flatten();
+    let carryover = render_carryover_block(sections, any_person);
+    let body = match (seat_prefix, carryover.is_empty()) {
+        (Some(seat), false) => format!("{seat}\n\n{carryover}"),
+        (Some(seat), true) => seat,
+        (None, _) => carryover,
+    };
     let message = format!(
         "Sikemux carries this chat on in a fresh session. The person sees one conversation; what \
          earlier sessions did is in Sikemux's record, which agent_read and agent_sessions search. \
          Below is what you need to go on.\n\n{}",
-        headed.join("\n\n")
+        body
     );
     crate::sessions::for_agent::sikemux_context(BRIEF_CONTEXT, "Where this chat stands", &message)
 }
@@ -769,14 +851,15 @@ fn heading(kind: BriefSectionKind, any_person: bool) -> &'static str {
 /// Stages a relocation handoff brief for a non-relocatable chat whose folder moved on disk,
 /// preserving its Sikemux feed transcript while starting a fresh vendor session in `new_cwd`.
 pub fn stage_relocation_handoff(core: &Core, agent_id: &str, old_cwd: &Path, new_cwd: &Path) {
-    let mut parts = vec![format!(
+    let intro = format!(
         "The project folder moved on disk from {} to {}. Sikemux carries this chat on in a \
          fresh session in the new folder. The person sees one conversation; earlier messages \
          remain in Sikemux's history.",
         old_cwd.display(),
         new_cwd.display()
-    )];
+    );
 
+    let mut sections = Vec::new();
     let since = epoch_ms().saturating_sub(DECISION_DAYS * 24 * 60 * 60_000);
     let project = core.workspaces().project_of(new_cwd);
     let decided = (core.chat_above().board_standing_since)(core, &project, since, MOST_DECISIONS);
@@ -785,22 +868,41 @@ pub fn stage_relocation_handoff(core: &Core, agent_id: &str, old_cwd: &Path, new
             Some(why) => format!("- {} ({why})", decision.text),
             None => format!("- {}", decision.text),
         }),
-        8_000,
+        DECISIONS_CHARS,
     );
     if !decisions.is_empty() {
-        parts.push(format!("## Decided in the last two weeks\n\n{decisions}"));
+        sections.push(section(
+            BriefSectionKind::Decisions,
+            BriefCounts::default(),
+            decisions,
+        ));
     }
 
     let open = (core.chat_above().open_work)(core, agent_id);
-    let work = within(open.iter().cloned(), 6_000);
-    if !work.is_empty() {
-        parts.push(format!("## Work in hand\n\n{work}"));
+    let open_text = within(open.iter().cloned(), OPEN_WORK_CHARS);
+    let working_state = (core.chat_above().carryover_working_state)(core, agent_id, &project)
+        .map(|text| clip_chars(&text, WORKING_STATE_CHARS));
+    let mut work_parts = Vec::new();
+    if !open_text.is_empty() {
+        work_parts.push(open_text);
+    }
+    if let Some(ws) = working_state.filter(|text| !text.trim().is_empty()) {
+        work_parts.push(ws);
+    }
+    if !work_parts.is_empty() {
+        sections.push(section(
+            BriefSectionKind::Work,
+            BriefCounts::default(),
+            work_parts.join("\n\n"),
+        ));
     }
 
+    let mut any_person = false;
     if let Some(feed) = core.chats().heard(agent_id) {
-        let raw_exchanges = feed.all_exchanges(EXCHANGES, 2_000);
+        let raw_exchanges = feed.all_exchanges(EXCHANGES, LONGEST_SAID);
+        any_person = raw_exchanges.iter().any(|exchange| exchange.person);
         let mut exchanges: Vec<String> = Vec::new();
-        let mut room = 40_000usize;
+        let mut room = EXCHANGES_CHARS;
         for exchange in raw_exchanges.iter().rev() {
             let speaker = if exchange.person {
                 "The person"
@@ -819,14 +921,20 @@ pub fn stage_relocation_handoff(core: &Core, agent_id: &str, old_cwd: &Path, new
         }
         exchanges.reverse();
         if !exchanges.is_empty() {
-            parts.push(format!(
-                "## Your latest exchanges, word for word\n\n{}",
-                exchanges.join("\n\n---\n\n")
+            sections.push(section(
+                BriefSectionKind::Exchanges,
+                BriefCounts::default(),
+                exchanges.join("\n\n---\n\n"),
             ));
         }
     }
 
-    let message = parts.join("\n\n");
+    let carryover = render_carryover_block(&sections, any_person);
+    let message = if carryover.is_empty() {
+        intro
+    } else {
+        format!("{intro}\n\n{carryover}")
+    };
     let context = crate::sessions::for_agent::sikemux_context(
         BRIEF_CONTEXT,
         "Project folder renamed",
@@ -988,23 +1096,120 @@ mod tests {
         ];
 
         // Harnesses without system instructions (opencode, grok, empryo) must receive Seat
-        // prepended ahead of Decisions/Exchanges in Turn-1 message.
+        // prepended ahead of `<sikemux-carryover>` in Turn-1 message.
         let without_instructions = format_brief_context(&sections, true, false).text;
         let seat_pos = without_instructions
             .find("You are @Chief.\nRules:\n- #1 Always verify live code.")
             .expect("seat section must be embedded in Turn-1 message");
+        let carryover_open = without_instructions
+            .find("<sikemux-carryover>")
+            .expect("carryover open tag present");
         let decisions_pos = without_instructions
             .find("Keep chief_rotation off in PR 1.1.")
             .expect("decisions section present");
         let exchanges_pos = without_instructions
             .find("The person: Status?")
             .expect("exchanges section present");
-        assert!(seat_pos < decisions_pos && decisions_pos < exchanges_pos);
+        let carryover_close = without_instructions
+            .find("</sikemux-carryover>")
+            .expect("carryover close tag present");
+        assert!(seat_pos < carryover_open);
+        assert!(carryover_open < decisions_pos && decisions_pos < exchanges_pos);
+        assert!(exchanges_pos < carryover_close);
 
         // Harnesses with system instructions (claude, codex, antigravity) keep Seat out of message.
         let with_instructions = format_brief_context(&sections, true, true).text;
         assert!(!with_instructions.contains("You are @Chief."));
+        assert!(with_instructions.contains("<sikemux-carryover>"));
+        assert!(with_instructions.contains("</sikemux-carryover>"));
         assert!(with_instructions.contains("Keep chief_rotation off in PR 1.1."));
+    }
+
+    #[test]
+    fn carryover_block_is_deterministically_capped_at_24k_chars_even_with_huge_inputs() {
+        let huge_decisions = "- Decision line with rationale.\n".repeat(1_200);
+        let huge_work = "- Working state and open worker line.\n".repeat(1_200);
+        let huge_handoff = "Handoff context sentence. ".repeat(400);
+        let huge_exchanges =
+            "The person: Huge log dump.\n\nYou: Detailed answer.\n\n---\n\n".repeat(1_500);
+        let seat = "You are @Chief.\n- #1 Rule.".to_owned();
+        let sections = vec![
+            section(BriefSectionKind::Seat, BriefCounts::default(), seat.clone()),
+            section(
+                BriefSectionKind::Decisions,
+                BriefCounts::default(),
+                huge_decisions,
+            ),
+            section(BriefSectionKind::Work, BriefCounts::default(), huge_work),
+            section(
+                BriefSectionKind::Handoff,
+                BriefCounts::default(),
+                huge_handoff,
+            ),
+            section(
+                BriefSectionKind::Exchanges,
+                BriefCounts::default(),
+                huge_exchanges,
+            ),
+        ];
+
+        let carryover = render_carryover_block(&sections, true);
+        assert!(carryover.starts_with("<sikemux-carryover>\n"));
+        assert!(carryover.ends_with("\n</sikemux-carryover>"));
+        assert!(
+            carryover.chars().count() <= MAX_CARRYOVER_CHARS,
+            "carryover exceeded 24K chars: {}",
+            carryover.chars().count()
+        );
+
+        let without_instructions = format_brief_context(&sections, true, false).text;
+        let seat_pos = without_instructions
+            .find(&seat)
+            .expect("seat preserved for non-instruction harnesses");
+        let start = without_instructions
+            .find("<sikemux-carryover>")
+            .expect("carryover block starts");
+        let end = without_instructions
+            .find("</sikemux-carryover>")
+            .expect("carryover block ends")
+            + "</sikemux-carryover>".len();
+        assert!(seat_pos < start);
+        let embedded_len = without_instructions
+            .get(start..end)
+            .expect("carryover slice on UTF-8 boundary")
+            .chars()
+            .count();
+        assert!(
+            embedded_len <= MAX_CARRYOVER_CHARS,
+            "embedded carryover exceeded 24K chars: {embedded_len}"
+        );
+    }
+
+    #[test]
+    fn eoq_warm_caps_are_85k_standard_and_100k_million_below_antigravity_fallback() {
+        use sikemux_drivers::server::chat::cap::{
+            antigravity_compact_at, ANTIGRAVITY_AUTO_COMPACT,
+        };
+
+        assert_eq!(full_tokens_for(0), 85_000);
+        assert_eq!(full_tokens_for(183_000), 85_000);
+        assert_eq!(full_tokens_for(200_000), 85_000);
+        assert_eq!(full_tokens_for(283_000), 85_000);
+        assert_eq!(full_tokens_for(400_000), 85_000);
+        assert_eq!(full_tokens_for(1_000_000), 100_000);
+        assert_eq!(full_tokens_for(100_000), 65_000);
+
+        for window in [100_000, 183_000, 200_000, 283_000, 400_000, 1_000_000] {
+            let warm_cap = full_tokens_for(window);
+            assert!(
+                warm_cap < ANTIGRAVITY_AUTO_COMPACT,
+                "warm cap {warm_cap} for window {window} must stay below 140K fallback"
+            );
+            assert!(
+                warm_cap < antigravity_compact_at(window),
+                "warm cap {warm_cap} for window {window} must stay below antigravity_compact_at"
+            );
+        }
     }
 
     #[test]
