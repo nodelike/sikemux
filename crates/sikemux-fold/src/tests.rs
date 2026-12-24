@@ -3590,7 +3590,10 @@ fn a_turn_that_ends_on_a_message_to_another_agent_folds_around_it() {
     assert_eq!(fold.map(|fold| (fold.calls, fold.thought)), Some((0, true)));
 
     assert_eq!(view(&turn(&[], "end_turn")), Vec::<String>::new());
-    assert_eq!(view(&turn(&[], "cancelled")), ["thought"]);
+    let stopped = turn(&[], "cancelled");
+    assert_eq!(view(&stopped), Vec::<String>::new());
+    let fold = stopped[0].fold.as_ref();
+    assert_eq!(fold.map(|fold| fold.stopped), Some(true));
 }
 
 #[test]
