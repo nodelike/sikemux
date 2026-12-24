@@ -741,14 +741,12 @@ fn all_landed(tree: &AgentWorktree) -> bool {
 }
 
 /// Whether the checkout at `tree` has nothing uncommitted, untracked files included, and `base`
-/// holds a commit with the same change as each of its own, as landing rebases them.
-fn on_base(tree: &Path, base: &str) -> bool {
+/// (or its remote tracking ref) holds every commit, directly or rebased with the same patch.
+pub(super) fn on_base(tree: &Path, base: &str) -> bool {
     Git::quick(tree)
         .trimmed(&["status", "--porcelain"])
         .is_ok_and(|status| status.is_empty())
-        && Git::quick(tree)
-            .trimmed(&["cherry", base, "HEAD"])
-            .is_ok_and(|missing| !missing.lines().any(|line| line.starts_with('+')))
+        && super::removal::all_commits_landed(tree, base, "HEAD")
 }
 
 fn worktrees_folders(projects: &[PathBuf]) -> Vec<PathBuf> {

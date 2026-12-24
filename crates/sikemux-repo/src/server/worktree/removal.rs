@@ -17,6 +17,7 @@ use super::build_output::LEFT_UNTOUCHED_FOR;
 use super::{branch_exists, left, own, published, take_folder, AgentWorktree};
 use crate::git::Git;
 use crate::server::connection::blocking;
+use crate::server::landing;
 use crate::server::ports;
 use crate::server::{Core, CoreError, CoreResult};
 use sikemux_process::clock::epoch_ms;
@@ -65,6 +66,101 @@ fn gone(worktree: &AgentWorktree) -> bool {
     !worktree.path.exists() && !branch_exists(&worktree.repo, &worktree.branch)
 }
 
+fn is_ancestor(repo: &Path, earlier: &str, later: &str) -> bool {
+    Git::quick(repo)
+        .output(&["merge-base", "--is-ancestor", earlier, later])
+        .is_ok_and(|output| output.status.success())
+}
+
+fn resolve_commit(repo: &Path, name: &str) -> Option<String> {
+    Git::quick(repo)
+        .trimmed(&[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{name}^{{commit}}"),
+        ])
+        .ok()
+}
+
+/// Resolves local and remote tracking tips for `base`, dropping whichever is already an ancestor
+/// of the other so patch-equivalence checks run against the newest tip without network calls.
+fn base_targets(repo: &Path, base: Option<&str>, start_sha: &str) -> Vec<String> {
+    if let Some(base) = base.filter(|base| !base.is_empty()) {
+        let local = resolve_commit(repo, &format!("refs/heads/{base}"))
+            .or_else(|| resolve_commit(repo, base));
+        let remote = landing::remote_of(repo, base).and_then(|name| resolve_commit(repo, &name));
+        match (local, remote) {
+            (Some(local), Some(remote)) => {
+                if local == remote || is_ancestor(repo, &local, &remote) {
+                    return vec![remote];
+                }
+                if is_ancestor(repo, &remote, &local) {
+                    return vec![local];
+                }
+                return vec![remote, local];
+            }
+            (Some(tip), None) | (None, Some(tip)) => return vec![tip],
+            (None, None) => {}
+        }
+    }
+    if !start_sha.is_empty() {
+        if let Some(tip) = resolve_commit(repo, start_sha) {
+            return vec![tip];
+        }
+    }
+    Vec::new()
+}
+
+fn unmerged_against(repo: &Path, onto: &str, head: &str) -> Option<usize> {
+    if is_ancestor(repo, head, onto) {
+        return Some(0);
+    }
+    let merges: usize = Git::quick(repo)
+        .trimmed(&[
+            "rev-list",
+            "--merges",
+            "--count",
+            &format!("{onto}..{head}"),
+        ])
+        .ok()?
+        .parse()
+        .ok()?;
+    let cherry = Git::quick(repo).text(&["cherry", onto, head]).ok()?;
+    Some(merges + cherry.lines().filter(|line| line.starts_with('+')).count())
+}
+
+/// Commits on `head` that neither `base` nor its remote tracking ref holds directly or as a
+/// patch-equivalent rebase/cherry-pick. Falls back to `1` if the refs cannot be checked.
+pub(super) fn unmerged_commits(
+    repo: &Path,
+    base: Option<&str>,
+    start_sha: &str,
+    head: &str,
+) -> usize {
+    let targets = base_targets(repo, base, start_sha);
+    if targets.is_empty() {
+        return 1;
+    }
+    if targets.iter().any(|onto| is_ancestor(repo, head, onto)) {
+        return 0;
+    }
+    let mut best: Option<usize> = None;
+    for onto in &targets {
+        if let Some(missing) = unmerged_against(repo, onto, head) {
+            if missing == 0 {
+                return 0;
+            }
+            best = Some(best.map_or(missing, |prev| prev.min(missing)));
+        }
+    }
+    best.unwrap_or(1)
+}
+
+pub(super) fn all_commits_landed(repo: &Path, base: &str, head: &str) -> bool {
+    unmerged_commits(repo, Some(base), "", head) == 0
+}
+
 fn costs(worktree: &AgentWorktree) -> (usize, usize) {
     if gone(worktree) {
         return (0, 0);
@@ -73,16 +169,12 @@ fn costs(worktree: &AgentWorktree) -> (usize, usize) {
         return (super::snapshot::changed_count(&worktree.path), 0);
     }
     let dirty = count(Git::at(&worktree.path).text(&["status", "--porcelain"]));
-    let base = worktree.base.as_deref().unwrap_or(&worktree.start_sha);
-    let unmerged = Git::at(&worktree.repo)
-        .text(&[
-            "rev-list",
-            "--count",
-            &format!("{base}..{}", worktree.branch),
-        ])
-        .ok()
-        .and_then(|text| text.trim().parse().ok())
-        .unwrap_or(1);
+    let unmerged = unmerged_commits(
+        &worktree.repo,
+        worktree.base.as_deref(),
+        &worktree.start_sha,
+        &worktree.branch,
+    );
     (dirty, unmerged)
 }
 
@@ -483,5 +575,188 @@ impl Drop for Reopening {
         if let Some(at) = reopening.iter().position(|cwd| *cwd == self.cwd) {
             reopening.swap_remove(at);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::worktree::build_output::on_base;
+    use crate::server::worktree::cut;
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        Git::quick(dir).trimmed(args).unwrap()
+    }
+
+    fn commit_file(dir: &Path, rel: &str, contents: &str, message: &str) -> String {
+        let path = dir.join(rel);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&path, contents).unwrap();
+        git(dir, &["add", rel]);
+        git(
+            dir,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "-m",
+                message,
+            ],
+        );
+        git(dir, &["rev-parse", "HEAD"])
+    }
+
+    fn init_repo(dir: &Path) -> String {
+        std::fs::create_dir_all(dir).unwrap();
+        git(dir, &["init", "-q", "-b", "main"]);
+        commit_file(dir, "base.txt", "base\n", "base")
+    }
+
+    fn worktree_record(repo: &Path, path: &Path, branch: &str, start_sha: &str) -> AgentWorktree {
+        AgentWorktree {
+            repo: repo.to_path_buf(),
+            path: path.to_path_buf(),
+            branch: branch.to_owned(),
+            base: Some("main".to_owned()),
+            start_sha: start_sha.to_owned(),
+            name: String::new(),
+            first_port: None,
+        }
+    }
+
+    #[test]
+    fn rebase_merged_branch_is_landed_while_unmerged_and_dirty_worktrees_stay_protected() {
+        let parent = tempfile::tempdir().unwrap();
+        let main = parent.path().join("app");
+        let start = init_repo(&main);
+
+        let (rebased_branch, rebased_tree) = cut(&main, "feat/rebased", "HEAD").unwrap();
+        let rebased_sha = commit_file(&rebased_tree, "feature.txt", "hello\n", "add feature");
+
+        let (unique_branch, unique_tree) = cut(&main, "feat/unique", "HEAD").unwrap();
+        commit_file(&unique_tree, "unique.txt", "keep me\n", "unique work");
+
+        // Advance main and replay feat/rebased with a new commit SHA (simulating rebase-merge).
+        commit_file(&main, "other.txt", "other\n", "other change on main");
+        git(
+            &main,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "cherry-pick",
+                &rebased_sha,
+            ],
+        );
+
+        assert!(
+            !is_ancestor(&main, &rebased_branch, "main"),
+            "rebased commit must have a different SHA than main"
+        );
+
+        let rebased = worktree_record(&main, &rebased_tree, &rebased_branch, &start);
+        let unique = worktree_record(&main, &unique_tree, &unique_branch, &start);
+
+        assert_eq!(costs(&rebased), (0, 0));
+        assert!(on_base(&rebased_tree, "main"));
+
+        assert_eq!(costs(&unique), (0, 1));
+        assert!(!on_base(&unique_tree, "main"));
+
+        // Untracked and dirty tracked files must still keep the rebase-merged worktree safe.
+        std::fs::write(rebased_tree.join("scratch.txt"), "untracked\n").unwrap();
+        assert_eq!(costs(&rebased), (1, 0));
+        assert!(!on_base(&rebased_tree, "main"));
+        std::fs::remove_file(rebased_tree.join("scratch.txt")).unwrap();
+
+        std::fs::write(rebased_tree.join("feature.txt"), "edited\n").unwrap();
+        assert_eq!(costs(&rebased), (1, 0));
+        assert!(!on_base(&rebased_tree, "main"));
+        git(&rebased_tree, &["checkout", "--", "feature.txt"]);
+
+        // Clean rebase-merged worktree can now be removed along with its branch.
+        assert!(on_base(&rebased_tree, "main"));
+        take_folder(&main, &rebased_tree, false).unwrap();
+        git(&main, &["branch", "-D", &rebased_branch]);
+        assert!(!rebased_tree.exists());
+        assert!(!branch_exists(&main, &rebased_branch));
+        assert!(unique_tree.exists());
+        assert!(branch_exists(&main, &unique_branch));
+    }
+
+    #[test]
+    fn rebase_merged_on_origin_main_with_stale_local_main_is_landed_while_partial_branch_stays() {
+        let parent = tempfile::tempdir().unwrap();
+        let origin = parent.path().join("origin.git");
+        let main = parent.path().join("app");
+        let merger = parent.path().join("merger");
+
+        std::fs::create_dir_all(&origin).unwrap();
+        git(&origin, &["init", "--bare", "-q", "-b", "main"]);
+        let start = init_repo(&main);
+        git(
+            &main,
+            &["remote", "add", "origin", origin.to_str().unwrap()],
+        );
+        git(&main, &["push", "-q", "-u", "origin", "main"]);
+
+        let (merged_branch, merged_tree) = cut(&main, "feat/pr-rebased", "HEAD").unwrap();
+        let merged_sha = commit_file(&merged_tree, "pr.txt", "pr change\n", "pr change");
+
+        let (partial_branch, partial_tree) = cut(&main, "feat/pr-partial", "HEAD").unwrap();
+        let shared_sha = commit_file(&partial_tree, "part1.txt", "part1\n", "part 1");
+        commit_file(&partial_tree, "part2.txt", "part2\n", "part 2 unmerged");
+
+        // Push both branches to origin, then rebase-merge onto origin/main from a separate clone
+        // while leaving local `main` stale (the exact GitHub `gh pr merge --rebase` scenario).
+        git(&main, &["push", "-q", "origin", &merged_branch]);
+        git(&main, &["push", "-q", "origin", &partial_branch]);
+        git(
+            parent.path(),
+            &[
+                "clone",
+                "-q",
+                origin.to_str().unwrap(),
+                merger.to_str().unwrap(),
+            ],
+        );
+        commit_file(&merger, "upstream.txt", "upstream\n", "upstream commit");
+        git(
+            &merger,
+            &["fetch", "-q", "origin", &merged_branch, &partial_branch],
+        );
+        git(
+            &merger,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "cherry-pick",
+                &merged_sha,
+                &shared_sha,
+            ],
+        );
+        git(&merger, &["push", "-q", "origin", "main"]);
+        git(&main, &["fetch", "-q", "origin", "main"]);
+
+        assert_eq!(git(&main, &["rev-parse", "main"]), start);
+        assert_ne!(git(&main, &["rev-parse", "origin/main"]), start);
+        assert!(!is_ancestor(&main, &merged_branch, "origin/main"));
+
+        let merged = worktree_record(&main, &merged_tree, &merged_branch, &start);
+        let partial = worktree_record(&main, &partial_tree, &partial_branch, &start);
+
+        assert_eq!(costs(&merged), (0, 0));
+        assert!(on_base(&merged_tree, "main"));
+
+        assert_eq!(costs(&partial), (0, 1));
+        assert!(!on_base(&partial_tree, "main"));
     }
 }
