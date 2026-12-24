@@ -10,6 +10,13 @@ extension ChatSession {
         draft.write(text)
     }
 
+    /// Calls the agent of this chat.
+    func startCall() {
+        let chat = Hub.shared.live(core).view?.chats.first { $0.agentId == agentId }
+        VoiceStore.shared.startCall(
+            core: core, agentId: agentId, agentName: chat?.name ?? rows.head.title ?? "@Chief", project: nil)
+    }
+
     func removeAttachment(_ id: String) {
         _ = draft.removeAttachment(id)
     }

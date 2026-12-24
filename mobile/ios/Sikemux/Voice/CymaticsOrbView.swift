@@ -1,155 +1,105 @@
 import SwiftUI
 
-/// Audio-reactive Cymatics (Chladni nodal) particle field orb matching the approved Aura Noir mockup and Mac GPUI orb.
-/// Uses `TimelineView(.animation(paused:))` so it runs at 0 Hz when muted, idle, or under Reduce Motion.
+/// A call's orb: fine grains of light gathering on the still lines of a sounding plate.
 struct CymaticsOrbView: View {
+    @Environment(\.self) private var environment
     @Environment(\.palette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     let phase: VoiceCallPhase
     let rmsLevel: Float
-    let diameter: CGFloat
+    var diameter: CGFloat = 310
 
-    private var paused: Bool {
-        reduceMotion || phase == .muted
-    }
+    @State private var sand: OrbSand?
+    @State private var rested = false
+
+    private static let grain: CGFloat = 1.5
+    private static let alphas = [0.6, 0.78, 0.62, 0.51]
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: paused)) { timeline in
-            let t = paused ? 0.0 : timeline.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 3600)
+        let inks = inks
+        TimelineView(.animation(minimumInterval: 1 / 60, paused: reduceMotion || rested)) { timeline in
             Canvas { context, size in
-                drawField(context: &context, size: size, timeSecs: Float(t))
+                guard let sand else { return }
+                if reduceMotion {
+                    sand.settle(phase: phase, heard: rmsLevel, inks: inks)
+                } else {
+                    sand.run(to: timeline.date, phase: phase, heard: rmsLevel, inks: inks)
+                }
+                draw(sand, in: context, size: size)
             }
         }
         .frame(width: diameter, height: diameter)
+        .onAppear { if sand == nil { sand = OrbSand(phase: phase) } }
+        .task(id: phase) {
+            // Muted sand comes to rest and then costs nothing.
+            rested = false
+            guard phase == .muted else { return }
+            try? await Task.sleep(for: .seconds(OrbSand.restsAfter))
+            if !Task.isCancelled { rested = true }
+        }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(phase.label)
     }
 
-    private func drawField(context: inout GraphicsContext, size: CGSize, timeSecs: Float) {
-        let style = orbStyle()
-        let cx = Float(size.width) * 0.5
-        let cy = Float(size.height) * 0.5
-        let maxR = max(8, min(Float(size.width), Float(size.height)) * 0.46)
-        let energy = min(1.15, style.energy + (phase == .muted ? 0 : rmsLevel * 0.35))
-        let isLarge = diameter >= 100
-
-        // Soft ambient halo behind nodal field.
-        let haloR = maxR * (1.02 + 0.04 * energy * sin(timeSecs * 1.9))
-        let haloRect = CGRect(
-            x: CGFloat(cx - haloR), y: CGFloat(cy - haloR), width: CGFloat(haloR * 2), height: CGFloat(haloR * 2))
-        context.fill(Path(ellipseIn: haloRect), with: .color(style.primary.opacity(phase == .muted ? 0.05 : 0.13)))
-
-        let innerR = maxR * (0.56 + 0.05 * energy * cos(timeSecs * 2.5 + 1.1))
-        let innerRect = CGRect(
-            x: CGFloat(cx - innerR), y: CGFloat(cy - innerR), width: CGFloat(innerR * 2), height: CGFloat(innerR * 2))
-        context.fill(Path(ellipseIn: innerRect), with: .color(style.secondary.opacity(phase == .muted ? 0.04 : 0.15)))
-
-        // Thin circular horizon ring.
-        let ringDots = isLarge ? 48 : 24
-        let ringDotSize: Float = isLarge ? 1.5 : 1.1
-        let ringColor = style.primary.opacity(phase == .muted ? 0.14 : 0.24)
-        for i in 0..<ringDots {
-            let theta = (Float(i) / Float(ringDots)) * (.pi * 2) + timeSecs * style.spin * 0.25
-            let rx = cx + cos(theta) * maxR
-            let ry = cy + sin(theta) * maxR
-            let rect = CGRect(
-                x: CGFloat(rx - ringDotSize * 0.5), y: CGFloat(ry - ringDotSize * 0.5),
-                width: CGFloat(ringDotSize), height: CGFloat(ringDotSize)
-            )
-            context.fill(Path(ellipseIn: rect), with: .color(ringColor))
+    private func draw(_ sand: OrbSand, in context: GraphicsContext, size: CGSize) {
+        let center = CGPoint(x: size.width / 2, y: size.height / 2)
+        let reach = min(size.width, size.height)
+        let radius = reach * 0.4 * CGFloat(1 + sand.level * 0.07)
+        let lit = (palette.isLight ? 0.05 : 0.1) + 0.14 * Double(sand.level)
+        context.fill(
+            Path(ellipseIn: CGRect(origin: .zero, size: size)),
+            with: .radialGradient(
+                Gradient(colors: [palette.accent.opacity(lit * Double(sand.lit)), palette.accent.opacity(0)]),
+                center: center, startRadius: 0, endRadius: reach / 2))
+        if sand.phase == .bargeIn, sand.since < 1 {
+            let ring = radius * CGFloat(0.35 + sand.since * 1.05)
+            context.stroke(
+                Path(ellipseIn: CGRect(x: center.x - ring, y: center.y - ring, width: ring * 2, height: ring * 2)),
+                with: .color(palette.warn.opacity(Double(1 - sand.since) * 0.5)), lineWidth: 1.5)
         }
-
-        // Chladni nodal particles across concentric polar rings.
-        let rings = isLarge ? 9 : 5
-        let drift = timeSecs * style.spin
-        let breathe = 1.0 + 0.06 * energy * sin(timeSecs * 2.7)
-
-        for ring in 1...rings {
-            let frac = Float(ring) / (Float(rings) + 0.35)
-            let count = max(6, ring * 7)
-            for k in 0..<count {
-                let baseTheta = (Float(k) / Float(count)) * (.pi * 2) + Float(ring) * 0.41 + drift * 0.35
-                let u = frac * cos(baseTheta) * .pi
-                let v = frac * sin(baseTheta) * .pi
-                let chladni =
-                    cos(style.nMode * u + drift) * cos(style.mMode * v - drift * 0.6)
-                    - cos(style.mMode * u - drift * 0.5) * cos(style.nMode * v + drift)
-                let nodal = pow(1.0 - min(abs(chladni) * 0.82, 1.0), 1.8)
-                guard nodal >= 0.14 else { continue }
-                let radialNudge = 1.0 + 0.08 * energy * chladni * sin(timeSecs * 3.1)
-                let r = maxR * frac * breathe * radialNudge
-                let x = cx + cos(baseTheta) * r
-                let y = cy + sin(baseTheta) * r
-                let mix = min(1, max(0, frac * 0.65 + (sin(baseTheta) * 0.5 + 0.5) * 0.35))
-                let baseColor = mix > 0.58 ? style.secondary : style.primary
-                let alpha = Double(min(0.96, max(0.08, 0.16 + 0.78 * nodal * (0.45 + 0.55 * energy))))
-                let dotR: Float = isLarge ? (1.15 + nodal * 1.95) : (0.9 + nodal * 1.1)
-                let rect = CGRect(
-                    x: CGFloat(x - dotR), y: CGFloat(y - dotR),
-                    width: CGFloat(dotR * 2), height: CGFloat(dotR * 2)
-                )
-                context.fill(Path(ellipseIn: rect), with: .color(baseColor.opacity(alpha)))
+        var plate = context
+        plate.translateBy(x: center.x, y: center.y)
+        plate.rotate(by: .radians(Double(sand.turn)))
+        // Grains add up to light on a dark screen, and lie on a light one as ink does.
+        if !palette.isLight { plate.blendMode = .plusLighter }
+        for (ink, tint) in sand.inks.enumerated() {
+            var grains = Path()
+            sand.eachGrain(of: ink) { x, y in
+                grains.addEllipse(
+                    in: CGRect(
+                        x: CGFloat(x) * radius - Self.grain / 2, y: CGFloat(y) * radius - Self.grain / 2,
+                        width: Self.grain, height: Self.grain))
             }
+            let color = Color(.sRGB, red: Double(tint.x), green: Double(tint.y), blue: Double(tint.z))
+            plate.fill(grains, with: .color(color.opacity(Self.alphas[ink])))
         }
     }
 
-    private func orbStyle() -> (
-        primary: Color, secondary: Color, nMode: Float, mMode: Float, energy: Float, spin: Float
-    ) {
+    /// The deep, tint, other and bright inks of a state's sand.
+    private var inks: [SIMD3<Float>] {
+        func parts(_ color: Color) -> SIMD3<Float> {
+            let made = color.resolve(in: environment)
+            return SIMD3(made.red, made.green, made.blue)
+        }
+        func mix(_ from: SIMD3<Float>, _ to: SIMD3<Float>, _ share: Float) -> SIMD3<Float> {
+            from + (to - from) * share
+        }
+        let accent = parts(palette.accent)
+        let sunken = parts(palette.sunken)
+        let deep = mix(accent, sunken, palette.isLight ? 0.4 : 0.5)
+        let bright = palette.isLight ? mix(accent, parts(palette.ink), 0.5) : mix(accent, SIMD3(1, 1, 1), 0.8)
         switch phase {
-        case .listening, .unknown: (palette.accent, palette.live, 2, 3, 0.72, 0.42)
-        case .thinking: (palette.warn, palette.accent, 3, 4, 0.80, 0.75)
-        case .speaking: (palette.accent, palette.live, 3, 5, 1.00, 0.62)
-        case .bargeIn: (palette.live, palette.accent, 2, 5, 0.95, 0.95)
-        case .muted: (palette.tertiary, palette.inkFaint, 2, 2, 0.22, 0.0)
+        case .muted:
+            let tertiary = parts(palette.tertiary)
+            return [parts(palette.rest), tertiary, tertiary, parts(palette.secondary)]
+        case .thinking:
+            return [
+                deep, mix(accent, sunken, 0.25), mix(accent, parts(palette.secondary), 0.3), mix(bright, accent, 0.3),
+            ]
+        case .speaking: return [deep, accent, parts(palette.cmd), bright]
+        case .bargeIn: return [deep, accent, parts(palette.warn), bright]
+        case .listening, .unknown: return [deep, accent, accent, bright]
         }
-    }
-}
-
-/// Compact vertical waveform bars used in the composer Live Call button, dictation bar, minimized bar, and Live badge.
-struct VoiceWaveformBars: View {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    let heights: [CGFloat]
-    var barWidth: CGFloat = 2
-    var gap: CGFloat = 2
-    let color: Color
-    var active: Bool = false
-    var rmsLevel: Float = 0
-
-    var body: some View {
-        let animate = active && !reduceMotion
-        TimelineView(.animation(minimumInterval: 1.0 / 24.0, paused: !animate)) { timeline in
-            let t = animate ? timeline.date.timeIntervalSinceReferenceDate : 0
-            HStack(spacing: gap) {
-                ForEach(Array(heights.enumerated()), id: \.offset) { idx, base in
-                    let wave = sin(t * 5.2 + Double(idx) * 1.15) * 0.5 + 0.5
-                    let amp = 0.55 + Double(rmsLevel) * 0.35
-                    let h: CGFloat = animate ? max(3, base * CGFloat(0.45 + amp * wave)) : base
-                    Capsule()
-                        .fill(color)
-                        .frame(width: barWidth, height: h)
-                }
-            }
-        }
-    }
-}
-
-/// Subtle `Live` badge displayed on the active agent row while a Live Voice Call is running.
-struct VoiceLiveBadge: View {
-    @Environment(\.palette) private var palette
-
-    var body: some View {
-        HStack(spacing: 4) {
-            VoiceWaveformBars(heights: [4, 8, 5], barWidth: 1.6, gap: 1.5, color: palette.live, active: true)
-            Text("Live")
-                .font(Theme.ui(10.5, .semibold))
-                .foregroundStyle(palette.live)
-        }
-        .padding(.horizontal, 6)
-        .padding(.vertical, 2)
-        .background(Capsule().fill(palette.live.opacity(0.14)))
-        .overlay(Capsule().strokeBorder(palette.live.opacity(0.3), lineWidth: 1))
     }
 }

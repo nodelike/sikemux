@@ -146,20 +146,24 @@ struct Composer: View {
             ComposerVoiceBanner(message: msg, opensSettings: opens, onDismiss: voice.dismissDictationError)
         }
         if permissionDock == nil && matches.isEmpty && stashQuery == nil && typed == nil { strip }
-        let edge = session.permissionMode == .bypass ? palette.accent.opacity(YoloToggle.edge) : nil
+        if dictatingHere, voice.config.polishEnabled {
+            DictationPromise(polishing: voice.dictation.phase == .polishing)
+        }
+        let yolo = session.permissionMode == .bypass ? palette.accent.opacity(YoloToggle.edge) : nil
+        let edge = dictatingHere ? palette.borderStrong : yolo
         ComposerCard(focused: focused || dictatingHere, borderColor: edge) {
+            if !attachments.isEmpty || !chips.isEmpty {
+                ComposerAttachments(
+                    attachments: attachments, core: core, onRemove: session.removeAttachment, onRetry: send
+                ) {
+                    ForEach(chips, id: \.uri) { chip in
+                        StashChip(chip: chip) { session.draft.removeChip(chip.uri) }
+                    }
+                }
+            }
             if dictatingHere {
                 ComposerDictationHost(session: session, onSend: send)
             } else {
-                if !attachments.isEmpty || !chips.isEmpty {
-                    ComposerAttachments(
-                        attachments: attachments, core: core, onRemove: session.removeAttachment, onRetry: send
-                    ) {
-                        ForEach(chips, id: \.uri) { chip in
-                            StashChip(chip: chip) { session.draft.removeChip(chip.uri) }
-                        }
-                    }
-                }
                 ComposerInput(
                     text: Binding(get: { session.draftText }, set: { session.setDraft($0) }),
                     tokens: draft.tokens, placeholder: placeholder, editable: !uploading, focus: focus,
@@ -236,33 +240,29 @@ struct Composer: View {
                 }
             }
             Spacer(minLength: 4)
-            ComposerVoiceActions(
-                core: core, agentId: session.agentId,
-                agentName: session.rows.head.title ?? Catalog.label(provider, core: core),
-                project: nil, sendable: sendable, running: running, uploading: uploading,
-                onDictate: { VoiceStore.shared.startDictation(core: core, agentId: session.agentId, project: nil) },
-                onStartCall: {
-                    let chat = Hub.shared.live(core).view?.chats.first { $0.agentId == session.agentId }
-                    let label = chat?.name ?? session.rows.head.title ?? "@Chief"
-                    VoiceStore.shared.startCall(core: core, agentId: session.agentId, agentName: label, project: nil)
-                }
-            ).fixedSize()
-            if sendable || running { sendOrStop(sendable: sendable, uploading: uploading).fixedSize() }
+            DictateButton {
+                VoiceStore.shared.startDictation(core: core, agentId: session.agentId, project: nil)
+            }
+            .disabled(uploading)
+            .opacity(uploading ? 0.4 : 1)
+            .fixedSize()
+            sendOrStop(sendable: sendable, uploading: uploading).fixedSize()
         }
         .padding(.top, 4)
     }
 
     @ViewBuilder
     private func sendOrStop(sendable: Bool, uploading: Bool) -> some View {
+        let live = VoiceStore.shared.isLive(core: core, agentId: session.agentId)
         if sendable || !running {
             Button {
                 if heldSend {
                     heldSend = false
                     return
                 }
-                send()
+                if sendable { send() } else { session.startCall() }
             } label: {
-                SendCircle(busy: uploading, dim: !sendable)
+                SendCircle(busy: uploading, dim: false, calls: !sendable, live: live)
             }
             .buttonStyle(PressFade())
             .disabled(uploading)
@@ -276,25 +276,21 @@ struct Composer: View {
             .accessibilityLabel(
                 uploading
                     ? String(localized: "Sending files")
-                    : offline
-                        ? String(localized: "Send, waiting for \(hostName)")
-                        : running
-                            ? (steers
-                                ? String(localized: "Send to steer this turn")
-                                : String(localized: "Send after this turn"))
-                            : String(localized: "Send")
+                    : !sendable
+                        ? (live
+                            ? String(localized: "Return to live voice call")
+                            : String(localized: "Start live voice call"))
+                        : offline
+                            ? String(localized: "Send, waiting for \(hostName)")
+                            : running
+                                ? (steers
+                                    ? String(localized: "Send to steer this turn")
+                                    : String(localized: "Send after this turn"))
+                                : String(localized: "Send")
             )
             .accessibilityHint(sendable ? "Hold to stash this prompt" : "")
         } else {
-            Button(action: session.cancel) {
-                RoundedRectangle(cornerRadius: 2, style: .continuous)
-                    .fill(palette.ground)
-                    .frame(width: 10, height: 10)
-                    .frame(width: 34, height: 34)
-                    .background(Circle().fill(palette.ink))
-            }
-            .buttonStyle(PressFade())
-            .accessibilityLabel("Stop")
+            StopButton(action: session.cancel)
         }
     }
 
