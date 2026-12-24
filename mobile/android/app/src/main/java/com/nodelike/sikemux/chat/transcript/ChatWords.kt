@@ -165,7 +165,7 @@ object ChatWords {
                 if (count > 1L) {
                     DoingLine.of("Waiting for $count subagents")
                 } else {
-                    DoingLine.of("Waiting for", formatHandle(activity.name))
+                    DoingLine.of("Waiting for", activity.name)
                 }
             }
             ChatActivity.Thinking -> DoingLine.of("Thinking")

@@ -118,7 +118,7 @@ private fun SubagentHeader(
         }
         SubagentMark(provider = provider)
         Text(
-            text = card?.name?.let { ChatWords.formatHandle(it) } ?: "Subagent",
+            text = card?.name ?: "Subagent",
             style = typography.ui(16f, FontWeight.SemiBold),
             color = palette.ink,
             maxLines = 1,
