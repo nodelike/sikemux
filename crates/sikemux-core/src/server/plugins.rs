@@ -950,6 +950,8 @@ fn reserved_remote_families(core: &Core) -> HashSet<String> {
         "app_console",
         "desktop_drive",
         "sikemux_drive",
+        "blob",
+        "blob_read",
         "workspace",
         "workspace_inspect",
         "setup",

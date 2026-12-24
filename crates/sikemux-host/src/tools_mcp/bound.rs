@@ -2,21 +2,16 @@
 //! texts and lists first. Each cut is marked where it was made, and `omitted` names what
 //! went, how to ask for less, and the file that holds the whole answer.
 
-use std::collections::VecDeque;
 use std::fmt;
-use std::fs;
 use std::io;
-use std::path::PathBuf;
-use std::sync::{LazyLock, Mutex};
-use std::time::Duration;
+use std::sync::OnceLock;
 
 use serde_json::{json, Value};
 use sikemux_core::cut::MARK;
-use sikemux_process::files::write_atomic_unsynced;
-use sikemux_process::sync::Locked;
+use sikemux_core::spill::{self, SpillReceipt, SpillStore};
 
 /// About 2.5k tokens: keeps MCP tool answers near 10k characters, with the whole
-/// JSON saved to a file the agent can read.
+/// JSON saved to a session-scoped spill file the agent can inspect cleanly.
 pub(super) const BUDGET: usize = 10 * 1024;
 
 /// What is kept of a text, at least, however far over the budget an answer is.
@@ -24,11 +19,24 @@ const LEAST_TEXT: usize = 400;
 const MOST_CUTS: usize = 24;
 /// Room kept for the `omitted` notes themselves.
 const NOTES: usize = 768;
-/// Whole answers kept for the agent to read; the oldest goes when there is one more.
-const MOST_KEPT: usize = 20;
-const KEPT_FOLDER: &str = "sikemux-answers-";
-/// How old another run's folder is before it is taken for one left behind.
-const LEFT_BEHIND: Duration = Duration::from_secs(24 * 60 * 60);
+
+static SESSION_ID: OnceLock<String> = OnceLock::new();
+
+pub(super) fn init_session(agent_id: &str) {
+    let _ = SESSION_ID.set(agent_id.to_owned());
+    spill::pin_session(agent_id);
+}
+
+pub(super) fn close_session(agent_id: &str) {
+    spill::close_session(agent_id);
+}
+
+fn current_session_id() -> String {
+    SESSION_ID
+        .get()
+        .cloned()
+        .unwrap_or_else(|| format!("mcp-{}", std::process::id()))
+}
 
 /// Arguments that ask for less, in the order the hint names them.
 const NARROWING: [&str; 21] = [
@@ -39,12 +47,22 @@ const NARROWING: [&str; 21] = [
 
 /// `value` cut to fit the budget, with `omitted` saying what was left out. `takes`
 /// says whether the tool takes an argument, for the hint on how to ask for less.
-pub(super) fn bounded(mut value: Value, takes: impl Fn(&str) -> bool) -> Value {
+pub(super) fn bounded(value: Value, takes: impl Fn(&str) -> bool) -> Value {
+    let session_id = current_session_id();
+    bounded_in_store(value, takes, spill::default_store(), &session_id)
+}
+
+fn bounded_in_store(
+    mut value: Value,
+    takes: impl Fn(&str) -> bool,
+    store: &SpillStore,
+    session_id: &str,
+) -> Value {
     let mut tree = SizeTree::measure(&value);
     if tree.bytes() <= BUDGET {
         return value;
     }
-    let whole = keep(&value);
+    let whole = keep_in_store(store, session_id, &value);
     let mut omitted = Vec::new();
     for _ in 0..MOST_CUTS {
         let over = (tree.bytes() + NOTES).saturating_sub(BUDGET);
@@ -58,9 +76,12 @@ pub(super) fn bounded(mut value: Value, takes: impl Fn(&str) -> bool) -> Value {
     }
     let mut tail_notes = Vec::new();
     tail_notes.push(match whole {
-        Ok(path) => format!(
-            "the whole answer, as JSON, is in {}; read it there before sending any of it back changed",
-            path.display()
+        Ok(receipt) => format!(
+            "the whole answer, as JSON, is in {}; {} bytes, {} lines, blob \"{}\" — inspect with blob_read or sikemux_drive blob.{{slice,grep,jq}} (or read_file) before sending any of it back changed",
+            receipt.path.display(),
+            receipt.bytes,
+            receipt.lines,
+            receipt.handle,
         ),
         Err(error) => format!(
             "the whole answer could not be saved to a file ({error}), so send none of it back changed"
@@ -124,46 +145,9 @@ pub(super) fn bounded_text(text: &str) -> String {
     )
 }
 
-static KEPT: LazyLock<Kept> = LazyLock::new(|| Kept {
-    folder: std::env::temp_dir().join(format!("{KEPT_FOLDER}{}", uuid::Uuid::new_v4().simple())),
-    files: Mutex::default(),
-});
-
-struct Kept {
-    folder: PathBuf,
-    files: Mutex<VecDeque<PathBuf>>,
-}
-
-/// Saves a whole answer to a file only this user can read.
-fn keep(value: &Value) -> io::Result<PathBuf> {
-    let mut files = KEPT.files.locked();
-    if files.is_empty() {
-        clear_left_behind();
-    }
-    let name = format!("{}.json", uuid::Uuid::new_v4().simple());
-    let path = KEPT.folder.join(name);
-    write_atomic_unsynced(&path, &serde_json::to_vec_pretty(value)?, true)?;
-    files.push_back(path.clone());
-    if files.len() > MOST_KEPT {
-        if let Some(oldest) = files.pop_front() {
-            let _ = fs::remove_file(oldest);
-        }
-    }
-    Ok(path)
-}
-
-fn clear_left_behind() {
-    let Ok(entries) = fs::read_dir(std::env::temp_dir()) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let old = || entry.metadata().ok()?.modified().ok()?.elapsed().ok();
-        if entry.file_name().to_string_lossy().starts_with(KEPT_FOLDER)
-            && old().is_some_and(|age| age > LEFT_BEHIND)
-        {
-            let _ = fs::remove_dir_all(entry.path());
-        }
-    }
+/// Saves a whole answer to a session-scoped file only this user can read.
+fn keep_in_store(store: &SpillStore, session_id: &str, value: &Value) -> io::Result<SpillReceipt> {
+    store.spill_json(session_id, value)
 }
 
 struct ByteCount(usize);
@@ -464,4 +448,56 @@ fn name<'a>(path: &'a str, fallback: &'a str) -> &'a str {
 /// The start of `text`, at most `bytes` long, ending on a whole character.
 fn cut_text(text: &str, bytes: usize) -> &str {
     text.get(..text.floor_char_boundary(bytes)).unwrap_or(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn bounded_spills_are_session_scoped_and_expose_actionable_blob_pointer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = SpillStore::new(
+            tmp.path().to_path_buf(),
+            spill::MAX_TOTAL_BYTES,
+            Duration::from_secs(3600),
+        );
+        let big_a = json!({ "worker": "a", "body": "a".repeat(BUDGET * 2) });
+        let big_b = json!({ "worker": "b", "body": "b".repeat(BUDGET * 2) });
+
+        let out_a = bounded_in_store(big_a.clone(), |_| false, &store, "agent-alpha");
+        let mut last_b = Value::Null;
+        for _ in 0..25 {
+            last_b = bounded_in_store(big_b.clone(), |_| false, &store, "agent-beta");
+        }
+
+        let note_a = out_a["omitted"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .find(|n| n.starts_with("the whole answer, as JSON, is in "))
+            .expect("spill pointer note for alpha");
+        assert!(note_a.contains("blob \"agent-alpha/"));
+        assert!(note_a.contains("blob_read"));
+        let path_a = note_a
+            .strip_prefix("the whole answer, as JSON, is in ")
+            .and_then(|rest| rest.split_once(';'))
+            .map(|(p, _)| p)
+            .unwrap();
+        let saved_a: Value =
+            serde_json::from_slice(&std::fs::read(path_a).expect("alpha spill still on disk"))
+                .unwrap();
+        assert_eq!(saved_a, big_a);
+
+        let note_b = last_b["omitted"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .find(|n| n.starts_with("the whole answer, as JSON, is in "))
+            .expect("spill pointer note for beta");
+        assert!(note_b.contains("blob \"agent-beta/"));
+    }
 }

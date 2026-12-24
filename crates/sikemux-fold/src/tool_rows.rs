@@ -1153,6 +1153,17 @@ pub(super) const SPECS: &[(&str, Spec)] = &[
         },
     ),
     (
+        "blob_read",
+        Spec {
+            verb: "read blob",
+            kind: "read",
+            icon: "file",
+            target: &["{mode}", "{blob}"],
+            detail: &[],
+            plugin: None,
+        },
+    ),
+    (
         "consult",
         Spec {
             verb: "consult",

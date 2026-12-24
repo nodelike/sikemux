@@ -57,7 +57,8 @@ pub fn run(gateway: bool, omit_instructions: bool) -> i32 {
             return 1;
         }
     };
-    watch_parent();
+    bound::init_session(&agent_id);
+    watch_parent(agent_id.clone());
     let simulator = (!omit_instructions).then(|| simulator_offered(&agent_id));
     let advisor = (!omit_instructions).then(|| advisor_offered(&agent_id));
     let cwd = std::env::current_dir().ok();
@@ -65,6 +66,7 @@ pub fn run(gateway: bool, omit_instructions: bool) -> i32 {
         .as_deref()
         .is_some_and(sikemux_core::tasks::config::names_resources_near);
     let git = cwd.as_deref().is_some_and(has_git_near);
+    let session_for_close = agent_id.clone();
     serve(
         Arc::new(Offer::new(
             simulator,
@@ -76,6 +78,7 @@ pub fn run(gateway: bool, omit_instructions: bool) -> i32 {
         )),
         agent_id,
     );
+    bound::close_session(&session_for_close);
     0
 }
 
@@ -134,20 +137,21 @@ fn validate_agent_id(value: &str) -> Result<String, String> {
 /// watches for the reparenting that follows instead. Without this an agent that
 /// is killed rather than closed leaves its server running forever.
 #[cfg(unix)]
-fn watch_parent() {
+fn watch_parent(agent_id: String) {
     // SAFETY: `getppid` takes nothing and cannot fail.
     let launcher = unsafe { libc::getppid() };
     std::thread::spawn(move || loop {
         std::thread::sleep(PARENT_CHECK_INTERVAL);
         // SAFETY: `getppid` takes nothing and cannot fail.
         if unsafe { libc::getppid() } != launcher {
+            bound::close_session(&agent_id);
             std::process::exit(0);
         }
     });
 }
 
 #[cfg(not(unix))]
-fn watch_parent() {}
+fn watch_parent(_agent_id: String) {}
 
 /// The tools this agent is offered: the built-in ones as the running Sikemux
 /// describes them, and the ones its plugins offer. Listing and calling ask

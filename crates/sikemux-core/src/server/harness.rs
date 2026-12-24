@@ -1085,6 +1085,14 @@ async fn dispatch(
                 async move { code_mode::run(core, &request).await },
             ))
         }
+        "blob.read" => {
+            let params = request.params;
+            DispatchOutcome::Pending(Box::pin(async move {
+                tokio::task::spawn_blocking(move || crate::spill::query_default(&params))
+                    .await
+                    .map_err(|error| format!("blob_read worker panicked: {error}"))?
+            }))
+        }
         _ => DispatchOutcome::Pending(Box::pin(forward(core, request))),
     };
     let mut outcome = match pending {

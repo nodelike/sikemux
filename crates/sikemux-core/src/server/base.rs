@@ -118,6 +118,7 @@ pub(super) fn workspace_above() -> WorkspaceAbove {
             auto_classifier::reset_turn_breaker(core, agent_id);
             core.egress_proxy().revoke_agent(agent_id);
             launching::clear_temp(core, agent_id);
+            crate::spill::close_session(agent_id);
         },
         worktrees_closed: worktree::build_output::closed,
         title_moved: hosts::route::rows_moved,
