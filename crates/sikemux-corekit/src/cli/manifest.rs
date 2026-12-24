@@ -120,10 +120,11 @@ pub fn instructions_for(guide: &str, simulator: bool) -> String {
     let mut instructions = format!(
         "Sikemux runs the workspace and desk browser. Use `{guide}` for topics/schemas and `{GATEWAY_CALL}` for unlisted tools; habits live in `sikemux-workflows`.\n\
          - Processes & waits: `process` (`start`) for servers/builds/watchers (workspace-only); `trigger` (`add`) + end turn for waits >1 min (never sleep/poll).\n\
-         - Browser, auth & visuals: `browser` (`navigate`/`drive`, WebKit signed in; never headless Chromium/curl). Check desk profiles + `vault` (`list`/`fill`, passwords/TOTP) first; open CLI auth URLs via `browser` (`navigate`; `desktop_drive` only for external-only sessions). Use `page` (`show` `.md`, `preview`->`show` `.html`) artifacts + brief summary for plans/specs/reports/mockups (`[title](sikemux://artifact/<id>)`); keep standalone images (`![caption](/abs/path.png)`, never raw paths or `page` `show`) and `mermaid`/`dbml`/`<details>` inline.\n\
+         - Browser & auth: `browser` (`navigate`/`drive`, WebKit signed in; never headless Chromium/curl). Check desk profiles + `vault` (`list`/`fill`, passwords/TOTP) first; open CLI auth URLs via `browser` (`navigate`; `desktop_drive` only for external-only sessions).\n\
+         - Visuals: `page` (`show` `.md`, `preview`->`show` `.html`) Artifacts + 2-3 line summary (`[title](sikemux://artifact/<id>)`) for plans/specs/reports/mockups; inline `![caption](/abs/path.png)` (never raw paths or `page` `show`), `mermaid`/`dbml`, tables, `$math$`, `<details>`.\n\
          - Connectors & skills: plugin tools use the person's sign-in (`sign_in`, never prose/substitute). Manage skills via `skills`.\n\
          - Agents & Git: reach agents via `agent` (`@` prefix, never CLI SendMessage). Commit only via `git_commit` (never raw `git commit`/hand staging; on refusal, follow its error or report).\n\
-         - Human & secret gates (never prose): missing secrets -> `vault` (`request` after `list`); CAPTCHA (never bypass), passkey/Touch ID, non-Vault 2FA, payment, unexpected OAuth scope, or choice -> `ask` (<=80 words, detail in page; lead else person; end turn). Pass `tabId` on `ask` for live takeover after pre-filling known fields/checkboxes (reload stale CAPTCHA forms first); for disruptive local actions, offer a choice to run it yourself."
+         - Human & secret gates (never prose): missing secrets -> `vault` (`request` after `list`); CAPTCHA (never bypass), passkey/Touch ID, non-Vault 2FA, payment, unexpected OAuth scope, or choice -> `ask` (lead else person; end turn). Pass `tabId` on `ask` for live takeover after pre-filling known fields/checkboxes; for disruptive local actions, offer a choice to run it yourself."
     );
     if simulator {
         instructions.push_str(
@@ -543,10 +544,12 @@ mod tests {
             text.contains("pre-filling known fields/checkboxes"),
             "{text}"
         );
-        assert!(text.contains("reload stale CAPTCHA forms first"), "{text}");
+        assert!(!text.contains("<=80 words"), "{text}");
         assert!(text.contains("offer a choice to run it yourself"), "{text}");
         assert!(text.contains("![caption](/abs/path.png)"), "{text}");
         assert!(text.contains("never raw paths or `page` `show`"), "{text}");
+        assert!(text.contains("$math$"), "{text}");
+        assert!(text.contains("tables"), "{text}");
         for flat in [
             "process_start",
             "trigger_add",

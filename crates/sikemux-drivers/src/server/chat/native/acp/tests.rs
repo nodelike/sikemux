@@ -36,7 +36,6 @@ fn antigravity_supports_native_instructions_while_other_acp_agents_do_not() {
             Some("TOOLS"),
             &[
                 crate::server::gestures::PERSONALITY,
-                crate::server::gestures::CHAT_VISUALS,
                 antigravity::COLLISIONS,
             ],
             Some("BRIEF"),
@@ -44,9 +43,9 @@ fn antigravity_supports_native_instructions_while_other_acp_agents_do_not() {
         .as_deref()
         .map(|text| (
             text.contains("[gif:"),
-            text.contains("```mermaid"),
-            text.contains("ask_question"),
             text.contains("`trigger` (`action: \"add\""),
+            text.contains("`<artifacts>`/`brain/`"),
+            text.contains("`send_message` or `swarm`"),
         )),
         Some((true, true, true, true))
     );
@@ -65,15 +64,9 @@ fn antigravity_supports_native_instructions_while_other_acp_agents_do_not() {
 async fn reaction_gif_prompt_instruction_respects_sink_gifs_enabled() {
     assert_eq!(
         crate::server::gestures::prompt_lines(true),
-        &[
-            crate::server::gestures::PERSONALITY,
-            crate::server::gestures::CHAT_VISUALS,
-        ]
+        &[crate::server::gestures::PERSONALITY]
     );
-    assert_eq!(
-        crate::server::gestures::prompt_lines(false),
-        &[crate::server::gestures::CHAT_VISUALS]
-    );
+    assert!(crate::server::gestures::prompt_lines(false).is_empty());
 
     let (driver, sink, _rx) = test_driver();
     let launch = test_launch("antigravity");
@@ -94,7 +87,7 @@ async fn reaction_gif_prompt_instruction_respects_sink_gifs_enabled() {
         })
         .expect("system prompt append when gifs enabled");
     assert!(with_gifs.contains("[gif:"));
-    assert!(with_gifs.contains("```mermaid"));
+    assert!(with_gifs.contains("`trigger` (`action: \"add\""));
 
     sink.gifs.store(false, std::sync::atomic::Ordering::Relaxed);
     let without_gifs = Acp::session_meta(&driver, &launch, &servers, None)
@@ -107,8 +100,8 @@ async fn reaction_gif_prompt_instruction_respects_sink_gifs_enabled() {
         .expect("system prompt append when gifs disabled");
     assert!(!without_gifs.contains("[gif:"));
     assert!(!without_gifs.contains(crate::server::gestures::PERSONALITY));
-    assert!(without_gifs.contains("```mermaid"));
-    assert!(without_gifs.contains("ask_question"));
+    assert!(without_gifs.contains("`trigger` (`action: \"add\""));
+    assert!(!without_gifs.contains("ask_question"));
 }
 
 #[test]

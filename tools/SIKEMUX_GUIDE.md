@@ -178,7 +178,7 @@ Clicks, keys, and typing send real OS input without taking the person's keyboard
 ## browser-debugging: Network, console and scripts
 
 - `browser_network`: fetch/XHR calls only (filter by `filter`, `method`, `status`; pass `id` for full bodies). `documents` lists last 20 loads with errors.
-- `browser_console`: newest 20 messages (`limit`, `errors: true`).
+- `browser_console`: check first on page bugs; newest 20 messages (`limit`, `errors: true`).
 - `app_console`: Sikemux's own logs (`previous: true` for prior run).
 - `browser_evaluate`: single-tab in-page JS returning JSON (use `return`; promises await up to 60s; runs with page session; prefer `browser_drive` for multi-step flows). WebKit: "The string did not match the expected pattern" on `response.json()` means non-JSON response; "Load failed" means network/CORS/mixed-content failure.
 
