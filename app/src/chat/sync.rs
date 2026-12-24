@@ -370,11 +370,17 @@ impl Chat {
     pub fn trim(&mut self, cx: &mut App) {
         let transcript = self.transcript.read(cx);
         let rows = transcript.rows();
+        // Folded rows draw nothing, so any number of them can be in view.
+        let Some(drawn) = transcript.drawn() else {
+            return;
+        };
+        // An older page on its way joins the first row held, so that row has to stay.
+        let trims_top = !self.asked_earlier;
         let mut drops = Vec::new();
         let mut kept = 0..rows.len();
         if transcript.away() {
-            let top = transcript.list().logical_scroll_top().item_ix;
-            let from = (top > HELD_AROUND + SLACK_ROWS)
+            let top = drawn.start;
+            let from = (trims_top && top > HELD_AROUND + SLACK_ROWS)
                 .then(|| rows.get(top - HELD_AROUND))
                 .flatten();
             if let Some(from) = from {
@@ -384,14 +390,15 @@ impl Chat {
                     kept.start = top - HELD_AROUND;
                 }
             }
-            let edge = (rows.len() > top + 2 * HELD_AROUND + SLACK_ROWS)
-                .then(|| rows.get(top + 2 * HELD_AROUND - 1..=top + 2 * HELD_AROUND))
+            let end = drawn.end.max(top + 2 * HELD_AROUND);
+            let edge = (rows.len() > end + SLACK_ROWS)
+                .then(|| rows.get(end - 1..=end))
                 .flatten();
             if let Some([last, cut]) = edge {
                 if let Some(event) = last.first_event() {
                     (self.newer_after, self.detached) = (Some(event), true);
                     drops.push(Change::DropFrom(cut.id().to_owned().into()));
-                    kept.end = top + 2 * HELD_AROUND;
+                    kept.end = end;
                 }
             }
         } else {
@@ -405,6 +412,8 @@ impl Chat {
             let by_rows = (rows.len() > HELD_ROWS + SLACK_ROWS).then(|| rows.len() - HELD_ROWS);
             let cut = by_turns
                 .max(by_rows)
+                .map(|at| at.min(drawn.start))
+                .filter(|at| trims_top && *at > 0)
                 .and_then(|at| Some((at, rows.get(at)?)));
             if let Some((at, row)) = cut {
                 if let Some(event) = row.first_event() {
@@ -569,9 +578,21 @@ mod tests {
     use crate::hosts::Place;
     use crate::workbench::Workbench;
 
-    #[gpui::test]
-    fn steer_refusal_restores_draft_and_attach_failure_clears_stale_running(
+    fn settle(window: &mut VisualTestContext) {
+        for _ in 0..4 {
+            window.update(|window, _| window.refresh());
+            window.run_until_parked();
+        }
+    }
+
+    /// A window on the chat of `worker-1`, with both ends of its line to the core.
+    fn chatting(
         cx: &mut gpui::TestAppContext,
+    ) -> (
+        Entity<Workbench>,
+        mpsc::UnboundedSender<Update>,
+        mpsc::UnboundedReceiver<Ask>,
+        &mut VisualTestContext,
     ) {
         cx.update(|cx| {
             gpui_kit::init(cx);
@@ -579,7 +600,7 @@ mod tests {
             crate::chat::install(cx);
         });
         let (updates, from_core) = mpsc::unbounded_channel();
-        let (asks, mut asked) = mpsc::unbounded_channel();
+        let (asks, asked) = mpsc::unbounded_channel();
         let link = Link {
             updates: from_core,
             asks,
@@ -684,14 +705,15 @@ mod tests {
         updates
             .send(Update::View(Place::This, Box::new(view)))
             .expect("send view");
-
-        let settle = |window: &mut VisualTestContext| {
-            for _ in 0..4 {
-                window.update(|window, _| window.refresh());
-                window.run_until_parked();
-            }
-        };
         settle(window);
+        (bench, updates, asked, window)
+    }
+
+    #[gpui::test]
+    fn steer_refusal_restores_draft_and_attach_failure_clears_stale_running(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (bench, updates, mut asked, window) = chatting(cx);
 
         let head = ChatHead {
             connection: ChatConnection::Ready,
@@ -812,5 +834,169 @@ mod tests {
             saw_prompt_attach,
             "expected ChatAsk::Prompt with attach: true after AttachFailed"
         );
+    }
+
+    /// Row `at` of one long running turn, whose work is thoughts but for a failed call every
+    /// `fails` rows, which stays out of the fold.
+    fn worked(at: u64, fails: u64) -> serde_json::Value {
+        let part = match at.is_multiple_of(fails) {
+            true => json!({
+                "kind": "tool",
+                "id": format!("p{at}"),
+                "tool": {
+                    "toolCallId": format!("p{at}"),
+                    "title": "read",
+                    "status": "failed",
+                    "row": { "action": "read", "target": "a.rs", "family": "files" },
+                },
+                "failure": "No such file",
+            }),
+            false => json!({ "kind": "thought", "id": format!("p{at}"), "text": "Hm." }),
+        };
+        json!({ "id": format!("m{at}"), "role": "assistant", "parts": [part], "fromEvent": at })
+    }
+
+    /// Opens the chat on the last `held` of `whole` rows of that turn.
+    fn open_long_turn(
+        updates: &mpsc::UnboundedSender<Update>,
+        whole: u64,
+        held: u64,
+        fails: u64,
+        window: &mut VisualTestContext,
+    ) {
+        let head = ChatHead {
+            connection: ChatConnection::Ready,
+            running: true,
+            ..ChatHead::default()
+        };
+        updates
+            .send(Update::Connected("test".into()))
+            .expect("connected");
+        let from = whole - held;
+        let rows: Vec<_> = (from..whole).map(|at| worked(at, fails)).collect();
+        updates
+            .send(Update::Chat(
+                "worker-1".into(),
+                ChatNews::Attached(ChatAttachment::Live {
+                    view: json!({
+                        "head": head,
+                        "rows": rows,
+                        "subagents": {},
+                        "olderBefore": (from > 0).then_some(from),
+                    }),
+                    mark: ChatMark {
+                        feed: "f1".into(),
+                        seq: 1,
+                    },
+                }),
+            ))
+            .expect("attached");
+        settle(window);
+    }
+
+    /// Answers each ask for older rows as the core would, and says how many came.
+    fn answer_older(
+        updates: &mpsc::UnboundedSender<Update>,
+        asked: &mut mpsc::UnboundedReceiver<Ask>,
+        fails: u64,
+        most: usize,
+        window: &mut VisualTestContext,
+    ) -> usize {
+        let mut answered = 0;
+        while answered < most {
+            let Ok(ask) = asked.try_recv() else { break };
+            let Ask::Chat(ChatAsk::History { before, .. }) = ask else {
+                continue;
+            };
+            let from = before.saturating_sub(15);
+            let page = serde_json::from_value(json!({
+                "rows": (from..before).map(|at| worked(at, fails)).collect::<Vec<_>>(),
+                "olderBefore": (from > 0).then_some(from),
+            }))
+            .expect("page");
+            updates
+                .send(Update::Chat("worker-1".into(), ChatNews::Page(Some(page))))
+                .expect("page sent");
+            settle(window);
+            answered += 1;
+        }
+        answered
+    }
+
+    fn scroll_up(by: f32, window: &mut VisualTestContext) {
+        window.simulate_event(gpui_kit::ScrollEvent {
+            position: gpui_kit::point(px(700.), px(300.)),
+            delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(by))),
+            ..Default::default()
+        });
+        settle(window);
+    }
+
+    #[gpui::test]
+    fn a_long_folded_turn_loads_older_rows_until_it_scrolls(cx: &mut gpui::TestAppContext) {
+        let (bench, updates, mut asked, window) = chatting(cx);
+        open_long_turn(&updates, 3000, 185, 20, window);
+        for _ in 0..12 {
+            scroll_up(200., window);
+            answer_older(&updates, &mut asked, 20, 2, window);
+        }
+        window.update(|_, cx| {
+            let chat = bench.read(cx).chats.open.get("worker-1").expect("chat");
+            let transcript = chat.transcript.read(cx);
+            assert!(transcript.list().max_offset_for_scrollbar().y > px(100.));
+            let held: Vec<u64> = (transcript.rows().iter())
+                .filter_map(|row| row.message.from_event)
+                .collect();
+            assert!(
+                held.windows(2).all(|pair| pair[0] + 1 == pair[1]),
+                "older rows join with none missing"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn opened_work_stays_open_while_older_rows_load(cx: &mut gpui::TestAppContext) {
+        let (bench, updates, mut asked, window) = chatting(cx);
+        open_long_turn(&updates, 3000, 20, 20, window);
+        let reader = window.update(|_, cx| {
+            let chat = bench.read(cx).chats.open.get("worker-1").expect("chat");
+            chat.reader.clone()
+        });
+        reader.update(window, |reading, cx| {
+            reading.live_open = true;
+            cx.notify();
+        });
+        settle(window);
+        let first = reader.read_with(window, |reading, _| reading.live_work.clone());
+        assert!(answer_older(&updates, &mut asked, 20, 2, window) > 0);
+        reader.read_with(window, |reading, _| {
+            assert_ne!(reading.live_work, first);
+            assert!(reading.live_open);
+        });
+
+        let asks = json!({
+            "id": "asked",
+            "role": "user",
+            "parts": [{ "kind": "text", "id": "said", "text": "And now this." }],
+            "fromEvent": 3000,
+        });
+        let changes = json!([
+            { "op": "row", "row": asks },
+            { "op": "row", "row": worked(3001, 20) },
+        ]);
+        updates
+            .send(Update::Chat(
+                "worker-1".into(),
+                ChatNews::Changes {
+                    seq: 2,
+                    changes: crate::chat::changes::read(changes),
+                },
+            ))
+            .expect("changed");
+        settle(window);
+        reader.read_with(window, |reading, _| {
+            assert_eq!(reading.live_work.as_deref(), Some("m3001"));
+            assert!(!reading.live_open, "the next message's work starts folded");
+        });
     }
 }
