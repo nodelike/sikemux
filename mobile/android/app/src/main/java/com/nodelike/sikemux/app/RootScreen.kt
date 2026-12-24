@@ -125,7 +125,7 @@ private fun AuthenticatedApp(
 
     val anySheetOpen = accountSheetOpen || notifySheetOpen || stashSheetOpen || playbookCore != null
     BackHandler(enabled = anySheetOpen) { container.router.pop() }
-    VoiceDockedHost(container.voiceStore) {
+    VoiceDockedHost(container.voiceStore, hostThemes(container)) {
         RouteContent(
             currentRoute = currentRoute,
             anySheetOpen = anySheetOpen,
@@ -278,7 +278,7 @@ private fun AppOverlays(
         )
     }
     removeProblem?.let { RemoveDeviceFailedDialog(problem = it, onDismiss = { removeProblem = null }) }
-    VoiceOverlayHost(voice = container.voiceStore)
+    VoiceOverlayHost(container.voiceStore, hostThemes(container))
 }
 
 @Composable

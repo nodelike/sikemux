@@ -42,6 +42,7 @@ import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.design.SikemuxTheme
 import com.nodelike.sikemux.updates.UpdateChannelSource
 import com.nodelike.sikemux.updates.UpdateState
+import com.nodelike.sikemux.voice.HostTheme
 import java.io.File
 
 internal fun openExternalUrl(
@@ -237,3 +238,6 @@ internal fun HostScopedTheme(
     val palette = remember(published) { SikemuxPalette.fromPublished(published) }
     SikemuxTheme(palette = palette, content = content)
 }
+
+internal fun hostThemes(container: AppContainer): HostTheme =
+    { core, content -> HostScopedTheme(container, core, content) }

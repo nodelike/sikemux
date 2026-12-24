@@ -7,6 +7,7 @@ import com.nodelike.sikemux.BuildConfig
 import com.nodelike.sikemux.core.ShowcaseWorld
 import com.nodelike.sikemux.core.WireJson
 import com.nodelike.sikemux.home.HomeTab
+import com.nodelike.sikemux.voice.VoiceUiState
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
 import java.io.File
@@ -17,6 +18,7 @@ internal data class ShowcaseLaunch(
     val initialTab: HomeTab = HomeTab.Agents,
     val openSettings: Boolean = false,
     val openUrl: Uri? = null,
+    val voice: VoiceUiState? = null,
 )
 
 internal object ShowcaseHarness {
@@ -57,7 +59,9 @@ internal object ShowcaseHarness {
         val openUrl = openRaw?.let(Uri::parse)
         val core = world.paired.firstOrNull()?.core ?: ShowcaseWorld.STUDIO_CORE
         val (route, tab, settings) = resolveScene(core, scene)
-        return ShowcaseLaunch(world, route, tab, settings, openUrl)
+        val chat = openUrl?.pathSegments?.takeIf { "chat" in it }?.last() ?: (route as? Route.Chat)?.agentId
+        val voice = chat?.let { ShowcaseVoice.scene(scene, core, it) }
+        return ShowcaseLaunch(world, route, tab, settings, openUrl, voice)
     }
 
     private fun resolveScene(
@@ -69,6 +73,8 @@ internal object ShowcaseHarness {
             "quiet_stretch" -> Triple(Route.Chat(core = core, agentId = CHAT_QUIET_STRETCH), HomeTab.Agents, false)
             "settled_turn" -> Triple(Route.Chat(core = core, agentId = CHAT_LOGIN_FIX), HomeTab.Agents, false)
             "live_turn" -> Triple(Route.Chat(core = core, agentId = CHAT_SIGNUP_CHECK), HomeTab.Agents, false)
+            "dictation", "voice_call", "voice_call_minimized" ->
+                Triple(Route.Chat(core = core, agentId = CHAT_LOGIN_FIX), HomeTab.Agents, false)
             "call", "ask" -> Triple(Route.Call(core = core, callId = CALL_DB_MIGRATION), HomeTab.Asks, false)
             "secret_call" -> Triple(Route.Call(core = core, callId = CALL_PROD_SECRET), HomeTab.Asks, false)
             "artifact", "page" ->

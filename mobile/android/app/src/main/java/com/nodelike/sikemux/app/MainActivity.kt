@@ -9,6 +9,9 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.lifecycleScope
@@ -16,6 +19,8 @@ import com.nodelike.sikemux.core.LocalOrgLogos
 import com.nodelike.sikemux.design.SikemuxTheme
 import com.nodelike.sikemux.haptics.Haptics
 import com.nodelike.sikemux.haptics.LocalHaptics
+import com.nodelike.sikemux.voice.LocalVoiceStage
+import com.nodelike.sikemux.voice.VoiceUiState
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
@@ -23,6 +28,8 @@ import kotlinx.coroutines.launch
 class MainActivity : FragmentActivity() {
     private val container: AppContainer
         get() = (application as SikemuxApp).container
+
+    private var voiceStage by mutableStateOf<VoiceUiState?>(null)
 
     private val callSecretActive = MutableStateFlow(false)
 
@@ -45,6 +52,7 @@ class MainActivity : FragmentActivity() {
             CompositionLocalProvider(
                 LocalHaptics provides Haptics.current(),
                 LocalOrgLogos provides container.orgLogos,
+                LocalVoiceStage provides voiceStage,
             ) {
                 SikemuxTheme {
                     RootScreen(
@@ -96,6 +104,7 @@ class MainActivity : FragmentActivity() {
     private fun handleIncomingIntent(intent: Intent?) {
         val showcase = ShowcaseHarness.parseIntent(this, intent)
         if (showcase != null) {
+            voiceStage = showcase.voice
             container.enterShowcase(showcase)
             return
         }
