@@ -6,7 +6,6 @@ mod lines;
 mod menus;
 
 use std::path::PathBuf;
-use std::rc::Rc;
 
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
@@ -340,32 +339,13 @@ fn day_line(
         .into_any_element()
 }
 
-/// The composer as the Thoughts page wears it: the scope pill on its bar, and the mic.
+/// The composer as the Thoughts page wears it: the scope pill on its bar.
 pub(crate) fn composer(
     bench: &Workbench,
     composer: Composer,
     cx: &mut Context<Workbench>,
 ) -> Composer {
-    let this = cx.weak_entity();
-    let act = |run: fn(&mut Workbench, &mut Context<Workbench>)| -> crate::voice::dictation::Act {
-        let this = this.clone();
-        Rc::new(move |_: &mut Window, cx: &mut App| {
-            this.update(cx, run).ok();
-        })
-    };
-    let inline = bench.voice.read(cx).inline_for(
-        OWNER,
-        act(|bench, cx| bench.discard_dictation(cx)),
-        act(|bench, cx| bench.keep_dictation(cx)),
-        act(|bench, cx| bench.send_dictation(OWNER, cx)),
-    );
-    let composer = composer
-        .leading(menus::scope_pill(bench, cx))
-        .inline_dictation(inline);
-    match bench.composing(OWNER) {
-        Some(composing) => composer.dictation(composing.mic.clone()),
-        None => composer,
-    }
+    composer.leading(menus::scope_pill(bench, cx))
 }
 
 impl Workbench {
@@ -454,12 +434,6 @@ impl Workbench {
 
     /// Sends what the composer holds to the core, which picks who gets it.
     pub(crate) fn dump_thought(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let waits = self
-            .voice
-            .update(cx, |voice, cx| voice.send_after_words(OWNER, false, cx));
-        if waits {
-            return;
-        }
         let Some(composing) = self.chats.replies.get(OWNER) else {
             return;
         };

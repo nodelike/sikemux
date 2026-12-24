@@ -385,8 +385,9 @@ impl Workbench {
                 crate::terminal::keep_blinking(bench, cx)
             }),
             cx.observe(&voice, |bench, voice, cx| {
-                if let Some(agent) = voice.read(cx).affected_chat().map(str::to_owned) {
-                    bench.redraw_composer(&agent, cx);
+                let affected: Vec<String> = voice.read(cx).affected().map(str::to_owned).collect();
+                for owner in affected {
+                    bench.redraw_composer(&owner, cx);
                 }
                 if bench.settings.read(cx).is_open() {
                     bench.parts.redraw_stage(cx);

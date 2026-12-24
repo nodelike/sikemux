@@ -250,10 +250,10 @@ impl Page {
             "space" if open.work.is_some() => {}
             "enter" => {
                 if composer_busy {
-                    let id = open.id.clone();
+                    let owner = reply::owner(&open.id);
                     let _ = self
                         .bench
-                        .update(cx, |bench, cx| bench.reply(&id, window, cx));
+                        .update(cx, |bench, cx| bench.send(&owner, false, window, cx));
                 } else if open.tab.is_some() && self.cards.read(cx).chosen(open).is_empty() {
                     let id = open.id.clone();
                     let _ = self

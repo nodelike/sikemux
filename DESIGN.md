@@ -128,14 +128,14 @@ made for other apps.
 - A file path in a reply is one chip that wraps whole: its icon, the folder dimmed where the
   column has room (Mac), then the file name, in mono 12 on the raised surface with a strong
   border. A tap opens the file or shows the full path.
-- Voice lives in the surfaces already there, never in a box of its own inside one. Dictation
-  writes into the composer's text area (heard words in tertiary ink until kept) and the
-  composer's one row becomes discard, the level strip, the timer, keep and send, the strip in
-  `--text-secondary` and as wide as the room between; its hints sit outside the box. A live
-  call is one small floating card around an orb of fine luminous grains on Chladni lines, with
-  no disc or hard edge behind it; minimized, it is a one-line bar under the pane's header. The
-  orb and the level bars are one shader each on Mac and one canvas each on phones, and stop when
-  out of sight.
+- Voice lives in the surfaces already there, never in a box of its own inside one. Every
+  composer has the mic, and none grows while it listens. Dictation writes into the composer's
+  text area (heard words in tertiary ink until kept) and the composer's one row becomes
+  discard, the level strip, the timer, keep and send, the strip in `--text-secondary` and as
+  wide as the room between; its hints sit outside the box. A live call is one small floating
+  card around an orb of fine luminous grains on Chladni lines, with no disc or hard edge
+  behind it; minimized, it is a one-line bar under the pane's header. The orb and the level
+  bars are one shader each on Mac and one canvas each on phones, and stop when out of sight.
 - The composer's primary control (Send, Stop, Speak) is `--text-primary` with dark ink, never
   the accent; `--live` marks only a call that is on.
 - On a phone's sign-in screens, Continue on an address the person types is filled with the

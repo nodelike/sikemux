@@ -227,19 +227,17 @@ impl Composing {
 
 /// The composer's mic: it listens and then types what was said, and the first click turns
 /// dictation on.
-pub fn dictate(agent: &str, this: WeakEntity<Workbench>) -> crate::voice::Act {
-    let agent = agent.to_owned();
+pub fn dictate(owner: &str, this: WeakEntity<Workbench>) -> crate::voice::Act {
+    let owner = owner.to_owned();
     Rc::new(move |window, cx| {
         this.update(cx, |bench, cx| {
-            let (off, started) = bench.voice.update(cx, |voice, cx| voice.toggle(&agent, cx));
+            let off = bench.voice.update(cx, |voice, cx| voice.toggle(&owner, cx));
             if off {
                 crate::settings::set(bench, PreferenceChange::VoiceDictation(true));
                 window.push_notification(
                     t!("Dictation is on. The speech model downloads once, about 600 MB, then click the microphone again."),
                     cx,
                 );
-            } else if started {
-                bench.open_core_dictation_session(Some(agent.clone()), cx);
             }
         })
         .ok();
@@ -509,8 +507,9 @@ pub(super) fn notice(
 }
 
 /// What every composer offers, whatever it sends to: the files and chips going with the
-/// message, the menu over the word at the caret, and why the core turned the last message
-/// down or that it was just stashed; and whether the menu is open over it.
+/// message, the menu over the word at the caret, the mic and the words spoken into it, and why
+/// the core turned the last message down or that it was just stashed; and whether the menu is
+/// open over it.
 pub fn drafting(
     bench: &Workbench,
     owner: &str,
@@ -578,6 +577,7 @@ pub fn drafting(
     )
     .map(IntoElement::into_any_element);
     let notice = sent_notice(composing, owner, &this);
+    let acts = bench.dictation_acts(owner, cx);
     let composer = Composer::new(&composing.draft, provider, label, on_send, on_stop)
         .notice(notice)
         .attachments(
@@ -586,6 +586,8 @@ pub fn drafting(
             Rc::new(attach::on_paste(owner, cx)),
             attach::chip(cx.weak_entity(), attach::numbers(owner, cx.weak_entity())),
         )
+        .dictation(composing.mic.clone())
+        .inline_dictation(bench.voice.read(cx).inline_for(owner, acts))
         .menu(dock);
     Some((composer, offering))
 }
@@ -714,31 +716,6 @@ pub(super) fn composer(
         (on_send, on_stop),
         cx,
     )?;
-    let on_discard: crate::voice::dictation::Act = {
-        let this = this.clone();
-        Rc::new(move |_: &mut Window, cx: &mut App| {
-            this.update(cx, |bench, cx| bench.discard_dictation(cx))
-                .ok();
-        })
-    };
-    let on_keep: crate::voice::dictation::Act = {
-        let this = this.clone();
-        Rc::new(move |_: &mut Window, cx: &mut App| {
-            this.update(cx, |bench, cx| bench.keep_dictation(cx)).ok();
-        })
-    };
-    let on_dictation_send: crate::voice::dictation::Act = {
-        let (this, agent_id) = (this.clone(), agent.id.clone());
-        Rc::new(move |_: &mut Window, cx: &mut App| {
-            this.update(cx, |bench, cx| bench.send_dictation(&agent_id, cx))
-                .ok();
-        })
-    };
-    let inline_dictation =
-        bench
-            .voice
-            .read(cx)
-            .inline_for(&agent.id, on_discard, on_keep, on_dictation_send);
     let call_active = bench.is_agent_live_call(&agent.id, agent.chief, cx);
     let on_live_call: Act = {
         let (this, agent_id, agent_name, project) = (
@@ -775,8 +752,6 @@ pub(super) fn composer(
         .when(cfg!(target_os = "macos"), |composer| {
             composer.snapshot(snapshot(&agent.id, &this))
         })
-        .dictation(composing.mic.clone())
-        .inline_dictation(inline_dictation)
         .live_call(call_active, on_live_call)
         .suggestion(composing.suggested.clone());
     let (mut composer, tray_open) = with_stash(bench, &agent.id, composer, cx);
@@ -1438,10 +1413,7 @@ impl Workbench {
                     InputEvent::PressEnter {
                         shift: false,
                         secondary,
-                    } => match About::of(&owner) {
-                        Some(About::Call(call)) if *secondary => bench.follow_up(call, window, cx),
-                        _ => bench.send(&owner, *secondary, window, cx),
-                    },
+                    } => bench.send(&owner, *secondary, window, cx),
                     InputEvent::Change => {
                         let empty = draft.read(cx).value().is_empty();
                         if was_empty.replace(empty) != empty {
@@ -1746,18 +1718,19 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match About::of(agent) {
-            Some(About::Call(call)) => return self.reply(call, window, cx),
-            Some(About::Page { .. }) => return self.write_about_page(agent, primary, window, cx),
-            Some(About::Work { .. }) => return self.write_about_work(agent, primary, window, cx),
-            Some(About::Thoughts) => return self.dump_thought(window, cx),
-            None => {}
-        }
         let waits = self
             .voice
             .update(cx, |voice, cx| voice.send_after_words(agent, primary, cx));
         if waits {
             return;
+        }
+        match About::of(agent) {
+            Some(About::Call(call)) if primary => return self.follow_up(call, window, cx),
+            Some(About::Call(call)) => return self.reply(call, window, cx),
+            Some(About::Page { .. }) => return self.write_about_page(agent, primary, window, cx),
+            Some(About::Work { .. }) => return self.write_about_work(agent, primary, window, cx),
+            Some(About::Thoughts) => return self.dump_thought(window, cx),
+            None => {}
         }
         let preparing = self
             .chats
