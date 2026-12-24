@@ -11,6 +11,7 @@
 //! `sikemux://ask/<number>` opens one of the person's asks, as its card on the board does.
 //! `sikemux://install-mod?repo=<owner>/<name>` asks the person to install a mod from GitHub.
 //! `sikemux://theme?data=<base64url>` asks the person to save and wear a theme from the web editor.
+//! `sikemux://server?url=<origin>` asks the person to add a company's own Sikemux server.
 //! `sikemux://join#<token>` accepts an org invite on the signed-in account.
 
 use std::path::PathBuf;
@@ -183,6 +184,9 @@ pub fn follow(bench: &mut Workbench, link: &str, cx: &mut Context<Workbench>) {
     }
     if let Some(repo) = crate::mod_install::link(link) {
         return bench.offer_repo_mod(repo, cx);
+    }
+    if let Some(origin) = crate::servers::link(link) {
+        return bench.offer_server(origin, cx);
     }
     if let Some(theme) = crate::theme_install::link(link) {
         return match theme {

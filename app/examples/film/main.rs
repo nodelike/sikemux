@@ -98,6 +98,10 @@
 //!   calls FILE                  puts the calls FILE lists, as the core's view writes them, to
 //!                               the person: each asked by the agent of its asker's name, in the
 //!                               project of its project's name, raised its raisedAt ms ago
+//!   servers FILE                shows the servers FILE lists, as the core lists them, in place of
+//!                               the core's own
+//!   server-card CARD FILE       opens the add-server card on what FILE says a server answered:
+//!                               found, trust or waiting; no browser opens
 
 mod director;
 mod linked;
@@ -409,6 +413,8 @@ fn main() -> anyhow::Result<()> {
         #[cfg(target_os = "macos")]
         stand_in,
         calls: Vec::new(),
+        servers: Vec::new(),
+        scenes: (scene_dir, args.scenes_dir.clone()),
         update: None,
         signed_in: (world.account.is_none())
             .then(|| args.world.pointer("/signedIn/name"))

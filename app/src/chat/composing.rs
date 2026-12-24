@@ -1081,6 +1081,16 @@ pub(super) fn strip(
         picked: (head.and_then(|head| head.placed.as_ref()))
             .filter(|_| fresh)
             .and_then(|placed| placed.placed.clone().map(SharedString::from)),
+        offline: project
+            .filter(|_| fresh && host.is_none())
+            .and_then(|project| crate::servers::offline_for(bench, project))
+            .map(|server| {
+                t!(
+                    "{name} is offline. This chat runs on this host and syncs when the VPN is back.",
+                    name = server.server_name
+                )
+                .into()
+            }),
         fresh,
         host,
         host_kind: bench.host_kind_at(&place),

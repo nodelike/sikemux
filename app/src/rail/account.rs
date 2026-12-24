@@ -9,7 +9,7 @@ use gpui_kit::{
     div, px, Anchor, AnyElement, ClickEvent, Context, Div, FontWeight, InteractiveElement,
     IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
 };
-use sikemux_view::device::{AccountInfo, AccountOrg};
+use sikemux_view::device::{AccountInfo, AccountOrg, ServerAccountView};
 
 use super::Rail;
 use crate::icons::Icon;
@@ -31,10 +31,11 @@ pub(super) fn account(bench: &Workbench, cx: &mut Context<Workbench>) -> impl In
             .into_any_element();
     };
     let account = view.account.as_deref();
-    if account.is_none() && bench.signing_in {
+    if account.is_none() && bench.signing_in_to().is_some() {
         return foot(&t).child(signing_in(cx)).into_any_element();
     }
-    let orgs: Vec<AccountOrg> = sikemux_accounts::shown_orgs(account).cloned().collect();
+    let orgs = crate::servers::orgs(bench);
+    let servers = bench.servers.signed_in().count();
     let workspaces = workspaces(bench, &orgs, bench.team.read(cx));
     let shown = bench.shown_space();
     let front = workspaces.iter().find(|workspace| workspace.id == shown);
@@ -100,9 +101,12 @@ pub(super) fn account(bench: &Workbench, cx: &mut Context<Workbench>) -> impl In
             }),
         ),
     ];
-    let signed_in = account.is_some();
+    let signed_in = account.is_some() || servers > 0;
+    let several = servers > 1;
     let sign_out = act(|bench, _, _| bench.sign_out());
-    let sign_in = act(|bench, _, cx| bench.sign_in(cx));
+    let sign_in = act(|bench, window, cx| bench.add_server(window, cx));
+    let add_server = sign_in.clone();
+    let open_servers = act(|bench, window, cx| bench.open_settings(Page::Servers, window, cx));
     let join_org = act(|bench, _, cx| bench.prompt_join_org(cx));
     let new_workspace = act(crate::settings::add_workspace);
     let edit_workspaces = act(|bench, window, cx| {
@@ -128,8 +132,9 @@ pub(super) fn account(bench: &Workbench, cx: &mut Context<Workbench>) -> impl In
                     },
                 ));
             }
-            let (join_org, made, edited) = (
+            let (join_org, add_server, made, edited) = (
                 join_org.clone(),
+                add_server.clone(),
                 new_workspace.clone(),
                 edit_workspaces.clone(),
             );
@@ -139,10 +144,15 @@ pub(super) fn account(bench: &Workbench, cx: &mut Context<Workbench>) -> impl In
                         .on_click(move |event, window, cx| made(event, window, cx)),
                 )
                 .when(signed_in, |popup| {
-                    popup.item(
-                        join_org_item()
-                            .on_click(move |event, window, cx| join_org(event, window, cx)),
-                    )
+                    popup
+                        .item(
+                            join_org_item()
+                                .on_click(move |event, window, cx| join_org(event, window, cx)),
+                        )
+                        .item(
+                            account_item(n!("Add server…"), Icon::Server, None)
+                                .on_click(move |event, window, cx| add_server(event, window, cx)),
+                        )
                 })
                 .item(
                     account_item(n!("Edit Workspaces…"), Icon::Wrench, None)
@@ -150,8 +160,17 @@ pub(super) fn account(bench: &Workbench, cx: &mut Context<Workbench>) -> impl In
                 )
                 .separator();
             for (label, icon, trailing, act) in items.iter().cloned() {
-                if !signed_in && label == n!("Manage account") {
-                    continue;
+                if label == n!("Manage account") {
+                    if several {
+                        let open = open_servers.clone();
+                        popup = popup.item(
+                            account_item(n!("Servers"), Icon::Server, None)
+                                .on_click(move |event, window, cx| open(event, window, cx)),
+                        );
+                    }
+                    if several || !signed_in {
+                        continue;
+                    }
                 }
                 popup = popup.item(
                     account_item(label, icon, trailing)
@@ -159,6 +178,9 @@ pub(super) fn account(bench: &Workbench, cx: &mut Context<Workbench>) -> impl In
                 );
             }
             let (sign_out, sign_in) = (sign_out.clone(), sign_in.clone());
+            if several {
+                return popup;
+            }
             popup.separator().item(match signed_in {
                 true => account_item(n!("Sign out"), Icon::LogOut, None)
                     .on_click(move |event, window, cx| sign_out(event, window, cx)),
@@ -203,6 +225,8 @@ struct Workspace {
     lapsed: bool,
     /// How many of its org's people are online.
     online: usize,
+    /// Its org's server, while that is out of reach.
+    offline: Option<ServerAccountView>,
 }
 
 fn workspaces(
@@ -219,6 +243,7 @@ fn workspaces(
         mark: WorkspaceMark::Icon(Some(Icon::Stack)),
         lapsed: false,
         online: 0,
+        offline: None,
     };
     let spaces = spaces.iter().map(|space| {
         let org = (space.org_id.as_ref()).and_then(|id| orgs.iter().find(|org| org.id == *id));
@@ -234,6 +259,7 @@ fn workspaces(
             },
             lapsed: org.is_some_and(|org| !org.active),
             online: org.map_or(0, |org| team.online_in(&org.id)),
+            offline: org.and_then(|org| bench.servers.offline(&org.id)).cloned(),
         }
     });
     std::iter::once(all).chain(spaces).collect()
@@ -279,6 +305,9 @@ fn workspace_item(workspace: Workspace, at: usize, chosen: bool) -> PopupMenuIte
             .when(workspace.lapsed, |row| {
                 row.child(ui::plan_lapsed_mark(10., cx))
             })
+            .children((workspace.offline.as_ref()).map(|server| {
+                crate::servers::offline_ring(&format!("switch-{}", workspace.name), server, cx)
+            }))
             .when(workspace.online > 0, |row| {
                 row.child(
                     div()
@@ -540,13 +569,7 @@ fn signing_in(cx: &mut Context<Workbench>) -> impl IntoElement {
     let row = Row::new("account", t!("Finish signing in in your browser"))
         .detail(t!("Cancel"))
         .on_click(cx.listener(|bench, _, _, cx| {
-            bench.cancel_sign_in();
-            bench.redraw(
-                crate::workbench::PartSet::SIDE
-                    | crate::workbench::PartSet::STAGE
-                    | crate::workbench::PartSet::SHELL,
-                cx,
-            );
+            bench.stop_adding_server(cx);
         }));
     div().flex_1().min_w_0().child(
         row.mark(24., mark)

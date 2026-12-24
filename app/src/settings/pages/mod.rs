@@ -21,8 +21,10 @@ pub(super) mod connectors;
 pub(super) mod general;
 pub(crate) use account::sent as session_sent;
 pub(crate) use agents::account_dialog;
+pub use servers::{added as server_added, changed as servers_changed};
 pub(super) mod keybindings;
 pub(super) mod outside;
+pub(super) mod servers;
 pub(super) mod settled;
 pub(super) mod team;
 mod theme_file;
@@ -44,6 +46,7 @@ pub struct State {
     pub connectors: Option<connectors::Fields>,
     pub general: Option<general::Fields>,
     pub keybindings: Option<keybindings::Fields>,
+    pub servers: servers::Fields,
     pub settled: Option<settled::Fields>,
     pub team: Option<team::Fields>,
     pub vault: Option<vault::Fields>,
@@ -188,7 +191,7 @@ pub fn prepare(bench: &Workbench, page: Page, window: &Window, cx: &mut Context<
         Page::Skills | Page::Models => [agents].into(),
         Page::Account => [missing(pages.account.seen.is_some(), account::read_seen)].into(),
         Page::Team => [team_page].into(),
-        Page::About => Vec::new(),
+        Page::Servers | Page::About => Vec::new(),
     }
     .into_iter()
     .flatten()
@@ -217,6 +220,7 @@ pub fn render(
         (_, Some(Sub::Archived)) => settled::render(bench, pages, &lit, this, cx),
         (_, Some(Sub::AddModels)) => agents::render(bench, pages, page, sub, &lit, this, cx),
         (Page::Account, None) => account::render(bench, &lit, this, cx),
+        (Page::Servers, None) => servers::render(bench, pages, &lit, this, cx),
         (Page::Team, None) => team::render(bench, pages, &lit, this, cx),
         (Page::Vault, None) => vault::render(bench, pages, &lit, this, cx),
         (Page::General, None) => general::render(bench, pages, &lit, this, cx),
@@ -249,6 +253,7 @@ pub(super) fn header_action(
 ) -> Option<AnyElement> {
     match (page, sub) {
         (Page::Browser, None) => Some(browser_profiles::header_action(bench, this, cx)),
+        (Page::Servers, None) => Some(servers::header_action(this)),
         (Page::Workspaces, None) => Some(workspaces::header_action(this)),
         (Page::Models, Some(Sub::AddModels)) => Some(agents::add_models_action(this)),
         _ => None,

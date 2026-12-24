@@ -3,13 +3,11 @@
 use std::collections::HashMap;
 
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::input::InputState;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, Anchor, AnyElement, App, AppContext, ClipboardItem, Context, Entity, IntoElement,
-    ParentElement, SharedString, Styled, Subscription, Window,
+    div, px, Anchor, AnyElement, App, ClipboardItem, Context, Entity, IntoElement, ParentElement,
+    SharedString, Styled, Window,
 };
-use sikemux_calls::account::{AccountServerInfo, AccountServerSetParams};
 use sikemux_calls::call;
 use sikemux_calls::hosts::{HostRow, Reach as HostReach};
 use sikemux_calls::params::NoParams;
@@ -18,14 +16,12 @@ use sikemux_view::prefs::PreferenceChange;
 use sikemux_wire::accounts::protocol::RevokeReason;
 use sikemux_wire::protocol::{AccountLink, AccountLinkState};
 
-use crate::browser_profiles::flat_input;
 use crate::core::Target;
 use crate::icons::Icon;
 use crate::settings::index::Page::Account;
 use crate::settings::index::{row, section, Entry};
 use crate::settings::rows;
 use crate::theme::{self, Tokens, SPACE_1H, SPACE_2, SPACE_2H, SPACE_4, TEXT_2XS_H, TEXT_XS};
-use crate::toast;
 use crate::ui::{self, MenuRow};
 use crate::workbench::Workbench;
 
@@ -35,12 +31,6 @@ pub(in crate::settings) const ENTRIES: &[Entry] = &[
         Account,
         "Account",
         "account you your plan sign in sign out login profile apple google github microsoft email",
-    ),
-    row(
-        Account,
-        "Account",
-        "Server",
-        "server url self-hosted enterprise oidc sso ca certificate bundle",
     ),
     section(
         Account,
@@ -84,34 +74,14 @@ pub struct Fields {
     transfer: Transfer,
     sending_open: bool,
     adding_host: bool,
-    server_open: bool,
-    server_saving: bool,
-    server_error: Option<SharedString>,
-    server: Option<AccountServerInfo>,
-    server_url_input: Option<(Entity<InputState>, Subscription)>,
-    server_ca_input: Option<(Entity<InputState>, Subscription)>,
     /// When each linked host, by its key, was last reached, once the core answered.
     pub(super) seen: Option<HashMap<String, u64>>,
 }
 
-/// Asks the core when each linked host was last reached and reads the active server config.
-pub(super) fn read_seen(bench: &mut Workbench, window: &mut Window, cx: &mut Context<Workbench>) {
-    let url_input = cx.new(|cx| InputState::new(window, cx).placeholder("https://api.sikemux.com"));
-    let ca_input =
-        cx.new(|cx| InputState::new(window, cx).placeholder("/path/to/enterprise-ca-bundle.pem"));
-    let url_sub = super::follow_typing(bench, &url_input, cx);
-    let ca_sub = super::follow_typing(bench, &ca_input, cx);
-    let url_for_load = url_input.clone();
-    let ca_for_load = ca_input.clone();
-
+/// Asks the core when each linked host was last reached.
+pub(super) fn read_seen(bench: &mut Workbench, _: &mut Window, cx: &mut Context<Workbench>) {
     super::change_pages(bench, cx, |pages, _| {
         pages.account.seen.get_or_insert_default();
-        if pages.account.server_url_input.is_none() {
-            pages.account.server_url_input = Some((url_input, url_sub));
-        }
-        if pages.account.server_ca_input.is_none() {
-            pages.account.server_ca_input = Some((ca_input, ca_sub));
-        }
     });
 
     let asked = Target::here(&bench.asks).request_typed::<call::RemotePairing>(NoParams {});
@@ -127,121 +97,6 @@ pub(super) fn read_seen(bench: &mut Workbench, window: &mut Window, cx: &mut Con
         });
     })
     .detach();
-
-    let server_asked =
-        Target::here(&bench.asks).request_typed::<call::AccountServerGet>(NoParams {});
-    cx.spawn_in(window, async move |bench, cx| {
-        let Ok(server) = server_asked.await else {
-            return;
-        };
-        let _ = bench.update_in(cx, |bench, window, cx| {
-            let url_value = if server.api_url == server.default_api_url {
-                String::new()
-            } else {
-                server.api_url.clone()
-            };
-            let ca_value = server.extra_ca_certs.clone().unwrap_or_default();
-            url_for_load.update(cx, |state, cx| state.set_value(url_value, window, cx));
-            ca_for_load.update(cx, |state, cx| state.set_value(ca_value, window, cx));
-            super::change_pages(bench, cx, |pages, _| {
-                pages.account.server = Some(server);
-            });
-        });
-    })
-    .detach();
-}
-
-fn save_server(this: &Entity<Workbench>, reset: bool, window: &mut Window, cx: &mut App) {
-    let (api_url, extra_ca_certs, url_entity, ca_entity) = {
-        let bench = this.read(cx);
-        let Some(fields) = super::state(bench, cx).map(|pages| &pages.account) else {
-            return;
-        };
-        let url_entity = fields
-            .server_url_input
-            .as_ref()
-            .map(|(input, _)| input.clone());
-        let ca_entity = fields
-            .server_ca_input
-            .as_ref()
-            .map(|(input, _)| input.clone());
-        let api_url = if reset {
-            None
-        } else {
-            url_entity
-                .as_ref()
-                .map(|input| input.read(cx).value().trim().to_owned())
-                .filter(|value| !value.is_empty())
-        };
-        let extra_ca_certs = if reset {
-            None
-        } else {
-            ca_entity
-                .as_ref()
-                .map(|input| input.read(cx).value().trim().to_owned())
-                .filter(|value| !value.is_empty())
-        };
-        (api_url, extra_ca_certs, url_entity, ca_entity)
-    };
-
-    change(
-        this,
-        |fields| {
-            fields.server_saving = true;
-            fields.server_error = None;
-        },
-        cx,
-    );
-
-    let params = AccountServerSetParams {
-        api_url,
-        extra_ca_certs,
-    };
-    let this = this.clone();
-    this.update(cx, |bench, cx| {
-        let asked = Target::here(&bench.asks).request_typed::<call::AccountServerSet>(params);
-        cx.spawn_in(window, async move |bench, cx| {
-            let result = asked.await;
-            let _ = bench.update_in(cx, |bench, window, cx| match result {
-                Ok(server) => {
-                    let url_value = if server.api_url == server.default_api_url {
-                        String::new()
-                    } else {
-                        server.api_url.clone()
-                    };
-                    let ca_value = server.extra_ca_certs.clone().unwrap_or_default();
-                    if let Some(ref input) = url_entity {
-                        input.update(cx, |state, cx| state.set_value(url_value, window, cx));
-                    }
-                    if let Some(ref input) = ca_entity {
-                        input.update(cx, |state, cx| state.set_value(ca_value, window, cx));
-                    }
-                    super::change_pages(bench, cx, |pages, _| {
-                        pages.account.server_saving = false;
-                        pages.account.server_error = None;
-                        pages.account.server = Some(server);
-                    });
-                    bench.notify(
-                        toast::success(if reset {
-                            "Server reset to default"
-                        } else {
-                            "Server settings saved"
-                        }),
-                        cx,
-                    );
-                }
-                Err(error) => {
-                    let message: SharedString = error.to_string().into();
-                    super::change_pages(bench, cx, |pages, _| {
-                        pages.account.server_saving = false;
-                        pages.account.server_error = Some(message.clone());
-                    });
-                    bench.notify(toast::error(message), cx);
-                }
-            });
-        })
-        .detach();
-    });
 }
 
 /// Where the project in front is to go, and how, and what came of the last send.
@@ -315,18 +170,11 @@ fn top_row(
 
 fn signed_out(
     bench: &Workbench,
-    fields: Option<&Fields>,
     link: Option<&AccountLink>,
     this: &Entity<Workbench>,
     cx: &App,
 ) -> AnyElement {
-    let waiting = bench.signing_in;
-    let sign_in_label: SharedString = fields
-        .and_then(|fields| fields.server.as_ref())
-        .filter(|server| server.provider.as_deref() == Some("oidc"))
-        .and_then(|server| server.provider_label.as_deref())
-        .map(|label| format!("Sign in with {label}").into())
-        .unwrap_or_else(|| t!("Sign in").into());
+    let waiting = bench.signing_in_to().is_some();
     let (title, about) = match waiting {
         true => (
             t!("Finish signing in in your browser"),
@@ -342,14 +190,10 @@ fn signed_out(
     let this = this.clone();
     let action = match waiting {
         true => ui::Button::new("devices-cancel-sign-in", t!("Cancel"), ui::Variant::Outline)
-            .on_click(move |_, _, cx| {
-                this.update(cx, |bench, cx| {
-                    bench.cancel_sign_in();
-                    cx.notify();
-                })
-            }),
-        false => ui::Button::new("devices-sign-in", sign_in_label, ui::Variant::Primary)
-            .on_click(move |_, _, cx| this.update(cx, |bench, cx| bench.sign_in(cx))),
+            .on_click(move |_, _, cx| this.update(cx, |bench, cx| bench.stop_adding_server(cx))),
+        false => ui::Button::new("devices-sign-in", t!("Sign in"), ui::Variant::Primary).on_click(
+            move |_, window, cx| this.update(cx, |bench, cx| bench.add_server(window, cx)),
+        ),
     };
     top_row(
         ui::icon(Icon::Logo, 18.).into_any_element(),
@@ -394,147 +238,6 @@ fn pending_approval_banner(reason: &str, cx: &App) -> AnyElement {
                 ),
         )
         .into_any_element()
-}
-
-fn server_row(
-    fields: Option<&Fields>,
-    signed_in: bool,
-    this: &Entity<Workbench>,
-    cx: &App,
-) -> AnyElement {
-    let t = Tokens::get(cx);
-    let server = fields.and_then(|fields| fields.server.as_ref());
-    let current_url = server
-        .map(|s| s.api_url.as_str())
-        .unwrap_or("https://api.sikemux.com");
-    let is_custom = server.is_some_and(|s| s.api_url != s.default_api_url);
-    let open = fields.is_some_and(|fields| fields.server_open);
-    let summary: SharedString = match server.and_then(|s| s.provider_label.as_deref()) {
-        Some(label) if server.and_then(|s| s.provider.as_deref()) == Some("oidc") => {
-            format!("{current_url} ({label})").into()
-        }
-        _ if is_custom => current_url.to_owned().into(),
-        _ => format!("Default ({current_url})").into(),
-    };
-    let toggle = this.clone();
-    let control = if signed_in {
-        quiet(current_url.to_owned(), cx)
-    } else {
-        ui::Button::new(
-            "account-server-toggle",
-            if open { "Close" } else { "Configure" },
-            ui::Variant::Outline,
-        )
-        .on_click(move |_, _, cx| {
-            change(
-                &toggle,
-                |fields| fields.server_open = !fields.server_open,
-                cx,
-            )
-        })
-        .into_any_element()
-    };
-
-    let mut body =
-        div()
-            .flex()
-            .flex_col()
-            .child(rows::row_with(None, "Server", Some(summary), control, cx));
-
-    if open && !signed_in {
-        let saving = fields.is_some_and(|f| f.server_saving);
-        let env_locked = server.is_some_and(|s| s.env_locked);
-        let ca_env_locked = server.is_some_and(|s| s.ca_env_locked);
-        let save_this = this.clone();
-        let reset_this = this.clone();
-
-        let form = div()
-            .flex()
-            .flex_col()
-            .gap(SPACE_2)
-            .px(SPACE_4)
-            .pb(SPACE_4)
-            .when_some(
-                fields.and_then(|f| f.server_url_input.as_ref().map(|(i, _)| i)),
-                |form, input| {
-                    form.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.))
-                            .child(
-                                div()
-                                    .text_size(theme::ui_text(TEXT_2XS_H))
-                                    .text_color(t.text_secondary)
-                                    .child(if env_locked {
-                                        "Server URL (controlled by SIKEMUX_API_URL)"
-                                    } else {
-                                        "Server URL (leave blank for default)"
-                                    }),
-                            )
-                            .child(flat_input(input, 30., TEXT_XS, cx)),
-                    )
-                },
-            )
-            .when_some(
-                fields.and_then(|f| f.server_ca_input.as_ref().map(|(i, _)| i)),
-                |form, input| {
-                    form.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.))
-                            .child(
-                                div()
-                                    .text_size(theme::ui_text(TEXT_2XS_H))
-                                    .text_color(t.text_secondary)
-                                    .child(if ca_env_locked {
-                                        "Enterprise CA PEM bundle (controlled by SIKEMUX_EXTRA_CA_CERTS)"
-                                    } else {
-                                        "Enterprise CA PEM bundle (optional)"
-                                    }),
-                            )
-                            .child(flat_input(input, 30., TEXT_XS, cx)),
-                    )
-                },
-            )
-            .when_some(
-                fields.and_then(|f| f.server_error.clone()),
-                |form, error| form.child(rows::note(error, cx)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(SPACE_2)
-                    .child(
-                        ui::Button::new("account-server-save", "Save", ui::Variant::Primary)
-                            .disabled(saving || (env_locked && ca_env_locked))
-                            .on_click(move |_, window, cx| {
-                                save_server(&save_this, false, window, cx)
-                            }),
-                    )
-                    .when(
-                        is_custom || server.is_some_and(|s| s.extra_ca_certs.is_some()),
-                        |row| {
-                            row.child(
-                                ui::Button::new(
-                                    "account-server-reset",
-                                    "Reset to default",
-                                    ui::Variant::Ghost,
-                                )
-                                .disabled(saving || (env_locked && ca_env_locked))
-                                .on_click(move |_, window, cx| {
-                                    save_server(&reset_this, true, window, cx)
-                                }),
-                            )
-                        },
-                    ),
-            );
-        body = body.child(form);
-    }
-
-    body.into_any_element()
 }
 
 fn sign_out(this: &Entity<Workbench>) -> ui::Button {
@@ -972,8 +675,8 @@ pub fn render(
         .filter(|account| account.pending_approval)
         .and_then(|account| account.pending_approval_reason.as_deref())
         .or_else(|| {
-            fields
-                .and_then(|fields| fields.server.as_ref())
+            (bench.servers.shown())
+                .find(|server| server.primary && server.pending_approval)
                 .and_then(|server| server.pending_approval_reason.as_deref())
         });
     let hero: AnyElement = match account {
@@ -988,7 +691,7 @@ pub fn render(
             div().into_any_element(),
             cx,
         ),
-        None => signed_out(bench, fields, link, this, cx),
+        None => signed_out(bench, link, this, cx),
         Some(account) => top_row(
             crate::rail::avatar(bench, account, 28., &t).into_any_element(),
             account
@@ -1007,8 +710,7 @@ pub fn render(
         .child(hero)
         .when_some(pending_reason, |body, reason| {
             body.child(pending_approval_banner(reason, cx))
-        })
-        .child(server_row(fields, signed_in, this, cx));
+        });
     let mut sections = vec![
         rows::section(n!("Account"), None, None, lit("Account"), account_body, cx),
         your_hosts(bench, fields, signed_in, lit("Your hosts"), this, cx),

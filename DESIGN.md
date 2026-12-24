@@ -45,6 +45,11 @@ made for other apps.
   fills while it is held.
 - Settings pages are one sheet, not stacked cards: each section is a spaced-capital
   label over a hairline, then hairline rows.
+- Several Sikemux servers draw as one. The rail and pickers never name a server; an org whose
+  server can't be reached wears the muted ring and says why on hover, and what is already
+  on this host stays usable.
+- Adding a server is one centred card that asks one thing at a time, starting with the work
+  email. A Microsoft sign-in wears its own mark: a white button on dark, an outlined one on light.
 - Work's list is one unbroken feed: what needs the person first, then the rest newest first.
   No headers, dividers or Show more: the filter chips and each row's state say the rest.
   Snoozed calls show only under the Needs you chip.

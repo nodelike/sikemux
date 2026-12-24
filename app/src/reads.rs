@@ -2,10 +2,7 @@
 //! the field it is kept in, what follows an answer, and what clears it. For a new one the compiler
 //! asks for its source and what follows its answer, not for its field or the site that watches it.
 
-use crate::core::Target;
 use sikemux_calls::about::WhatsNew;
-use sikemux_calls::account::SignInPage;
-use sikemux_calls::params::NoParams;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
@@ -83,8 +80,8 @@ pub enum Read {
     Drafts,
     /// The worktree in front's pull requests.
     WorktreePulls,
-    SignIn,
-    SignInFinished,
+    /// The Sikemux servers this app is signed in to.
+    Servers,
     ProjectFiles,
     FilesList,
     PickerFolders,
@@ -110,8 +107,9 @@ pub enum Read {
 
 impl Read {
     /// What the window watches from the moment it opens.
-    pub const FROM_THE_START: [Read; 19] = [
+    pub const FROM_THE_START: [Read; 20] = [
         Read::Theme,
+        Read::Servers,
         Read::Plugins,
         Read::Hosts,
         Read::Update,
@@ -203,8 +201,7 @@ impl Read {
             Read::GitStatus => (git_call::Status::METHOD, &[Topic::Git]),
             Read::Drafts => (call::Drafts::METHOD, &[Topic::Drafts]),
             Read::WorktreePulls => (call::CodeHostPulls::METHOD, &[Topic::CodeHost]),
-            Read::SignIn => (call::AccountSignIn::METHOD, &[]),
-            Read::SignInFinished => (call::AccountSignInFinish::METHOD, &[]),
+            Read::Servers => (call::ServersList::METHOD, &[Topic::Account]),
             Read::ProjectFiles => (call::ProjectFiles::METHOD, &[]),
             Read::FilesList => (call::FilesList::METHOD, &[]),
             Read::PickerFolders => (call::ProjectRoots::METHOD, &[]),
@@ -666,21 +663,9 @@ impl Workbench {
                     .read(decoded(value, "account picture").flatten());
                 self.parts.redraw_set(PartSet::SIDE | PartSet::STAGE, cx);
             }
-            Read::SignIn => match decoded::<SignInPage>(value, "sign-in page") {
-                Some(page) => {
-                    cx.open_url(&page.url);
-                    Target::here(&self.asks)
-                        .answer::<call::AccountSignInFinish>(Read::SignInFinished, NoParams {});
-                }
-                None => {
-                    self.signing_in = false;
-                    self.redraw(PartSet::SIDE | PartSet::STAGE | PartSet::SHELL, cx);
-                }
-            },
-            Read::SignInFinished => {
-                self.signing_in = false;
-                crate::pairing::offer_account_phones(self, cx);
-                self.redraw(PartSet::SIDE | PartSet::STAGE | PartSet::SHELL, cx);
+            Read::Servers => {
+                let listed = decoded(value, "servers").unwrap_or_default();
+                self.take_servers(listed, cx);
             }
             Read::FilesList => {
                 self.files_retry.answered();
@@ -1030,19 +1015,6 @@ impl Workbench {
     ) {
         eprintln!("sikemux: the core refused {read:?}: {error}");
         match read {
-            Read::SignIn | Read::SignInFinished => {
-                if std::mem::take(&mut self.signing_in) {
-                    self.notify(
-                        crate::toast::error(t!(
-                            "Sikemux could not sign in: {error}",
-                            error = error
-                        ))
-                        .autohide(false),
-                        cx,
-                    );
-                    self.redraw(PartSet::SIDE | PartSet::STAGE | PartSet::SHELL, cx);
-                }
-            }
             Read::FilesList => self.files_retry.refused(
                 cx,
                 |bench| &mut bench.files_retry,

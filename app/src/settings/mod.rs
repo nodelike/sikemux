@@ -281,8 +281,8 @@ pub fn before_shortcut(
 }
 
 pub use pages::{
-    agent_vault_changed, devices_changed, plugins_changed, providers_changed, team_changed,
-    vault_changed, week_read,
+    agent_vault_changed, devices_changed, plugins_changed, providers_changed, server_added,
+    servers_changed, team_changed, vault_changed, week_read,
 };
 
 pub(crate) fn set(bench: &Workbench, change: PreferenceChange) {
@@ -496,6 +496,7 @@ pub fn view(bench: &Workbench, window: &Window, cx: &mut Context<Workbench>) -> 
         .border_t(crate::theme::border())
         .border_color(t.border)
         .child(me)
+        .child(page_row(Page::Servers))
         .when(account.is_some(), |foot| foot.child(page_row(Page::Team)))
         .children(index::FOOT.map(|page| {
             page_row(page).when(page == Page::About && !release.is_empty(), |row| {

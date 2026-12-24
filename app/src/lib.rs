@@ -73,6 +73,7 @@ mod screens;
 pub mod second_start;
 mod see_through;
 mod send_to;
+mod servers;
 pub mod settings;
 mod share;
 mod sim;
