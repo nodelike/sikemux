@@ -14,11 +14,13 @@ settle 10
 front Wren
 settle 2
 click 700,655
+settle 1
+click "The new checkout is live on staging."
 settle 2
 click 900,805
 settle 1
 snap dictation-ask-idle-dark
-voice dictate "Keep the euro stores as they are and round the totals on the receipt only"
+voice dictate "Looks right, ship it on Monday once the winter sale is over"
 hold 1
 snap dictation-ask-listening-dark
 voice cleaning
@@ -28,7 +30,7 @@ voice off
 prefer themeId aura-day
 settle 3
 snap dictation-ask-idle-light
-voice dictate "Keep the euro stores as they are and round the totals on the receipt only"
+voice dictate "Looks right, ship it on Monday once the winter sale is over"
 hold 1
 snap dictation-ask-listening-light
 voice off
