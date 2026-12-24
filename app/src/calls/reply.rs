@@ -387,7 +387,7 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> Option<Entity<ComposerView>> {
         if !self.chats.replies.contains_key(owner) {
-            let mut made = self.new_composing(owner, 1, window, cx);
+            let mut made = self.new_composing(owner, window, cx);
             let page_key = match About::of(owner) {
                 Some(About::Page { id, .. }) => Some(sikemux_view::chat::page_draft_key(id)),
                 _ => None,

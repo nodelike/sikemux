@@ -177,6 +177,7 @@ pub struct Composer {
     /// Stands one line tall until more is written and lets nothing behind it show through, as
     /// under a page or in a modal.
     slim: bool,
+    lines: usize,
     /// Fills its container instead of capping at the chat column width.
     full_width: bool,
     /// Send takes a click of the mouse alone, never a key, as a step to production must.
@@ -226,11 +227,18 @@ impl Composer {
             text_scale: 1.,
             suggestion: None,
             slim: false,
+            lines: 2,
             full_width: false,
             send_by_mouse: false,
             on_send,
             on_stop,
         }
+    }
+
+    /// How many lines tall its draft is while it holds fewer.
+    pub fn lines(mut self, lines: usize) -> Self {
+        self.lines = lines;
+        self
     }
 
     pub fn slim(mut self) -> Self {
@@ -445,6 +453,10 @@ impl RenderOnce for Composer {
             cx,
         );
         let focused = self.draft.focus_handle(cx).contains_focused(window, cx);
+        // What a composer without a line under its box is laid over leaves no room for hints.
+        let hints = self.strip.is_some();
+        // The tallest of the bar's buttons: the mode chip where there is one, or else Send.
+        let bar = px(if self.modes.is_some() { 31. } else { 30. });
         let dictation = self.inline_dictation.map(|dictation| {
             let draft = self.draft.read(cx);
             let (value, caret) = (draft.value(), draft.selected_range().start);
@@ -452,14 +464,9 @@ impl RenderOnce for Composer {
             let key =
                 ElementId::NamedInteger("composer-heard".into(), self.draft.entity_id().as_u64());
             (
-                dictation.promise(cx),
-                dictation.words(
-                    (before, after),
-                    text_size,
-                    if self.slim { 1. } else { 2. },
-                    cx,
-                ),
-                dictation.controls(key, cx),
+                hints.then(|| dictation.promise(cx)).flatten(),
+                dictation.words((before, after), text_size, self.lines as f32, cx),
+                dictation.controls(key, bar, cx),
             )
         });
         let dictating = dictation.is_some();
