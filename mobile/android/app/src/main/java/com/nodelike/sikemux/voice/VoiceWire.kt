@@ -1,7 +1,6 @@
 package com.nodelike.sikemux.voice
 
 import android.content.SharedPreferences
-import android.util.Base64
 import com.nodelike.sikemux.core.WireJson
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -10,6 +9,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import java.util.Base64
 
 internal object VoiceWire {
     private const val KEY_ENGINE = "engine"
@@ -18,6 +18,12 @@ internal object VoiceWire {
     private const val KEY_CLEANUP = "cleanup_dictation"
     private const val KEY_CAPTIONS = "live_captions"
     private const val KEY_SAVE_CALLS = "save_calls_to_chat"
+
+    private const val PROVIDER_AUTO = "auto"
+    private const val PROVIDER_LOCAL_PARAKEET = "local_parakeet"
+    private const val ENCODING_PCM16LE = "pcm16le"
+    private const val MONO_CHANNELS = 1
+    private const val PHASE_BARGE_IN = "barge_in"
 
     fun loadConfig(prefs: SharedPreferences): VoiceConfig =
         VoiceConfig(
@@ -43,34 +49,48 @@ internal object VoiceWire {
             .apply()
     }
 
-    fun encodeConfig(config: VoiceConfig): String =
-        buildJsonObject {
-            put("engine", JsonPrimitive(config.engine.wireValue))
+    fun encodeConfig(config: VoiceConfig): String {
+        val (dictationProvider, localMacFallback) =
+            when (config.engine) {
+                VoiceEngineChoice.AUTO -> PROVIDER_AUTO to true
+                VoiceEngineChoice.CLOUD -> PROVIDER_AUTO to false
+                VoiceEngineChoice.OFFLINE -> PROVIDER_LOCAL_PARAKEET to true
+            }
+        return buildJsonObject {
+            put("dictationProvider", JsonPrimitive(dictationProvider))
+            put("localMacFallback", JsonPrimitive(localMacFallback))
+            put("polishEnabled", JsonPrimitive(config.cleanupDictation))
             put("speakingVoice", JsonPrimitive(config.speakingVoice.wireValue))
             put("defaultAgent", JsonPrimitive(config.defaultAgent))
-            put("cleanupDictation", JsonPrimitive(config.cleanupDictation))
             put("liveCaptions", JsonPrimitive(config.liveCaptions))
             put("saveCallsToChat", JsonPrimitive(config.saveCallsToChat))
         }.toString()
+    }
 
     fun encodeDictationStart(
         agentId: String,
-        cleanup: Boolean,
+        polish: Boolean,
         sampleRateHz: Int,
     ): String =
         buildJsonObject {
             put("agentId", JsonPrimitive(agentId))
-            put("cleanup", JsonPrimitive(cleanup))
+            put("polish", JsonPrimitive(polish))
             put("sampleRateHz", JsonPrimitive(sampleRateHz))
+            put("channels", JsonPrimitive(MONO_CHANNELS))
+            put("encoding", JsonPrimitive(ENCODING_PCM16LE))
         }.toString()
 
     fun encodeDictationStop(
         sessionId: String,
         cancel: Boolean,
+        polish: Boolean? = null,
     ): String =
         buildJsonObject {
             put("sessionId", JsonPrimitive(sessionId))
             put("cancel", JsonPrimitive(cancel))
+            if (!cancel && polish != null) {
+                put("polish", JsonPrimitive(polish))
+            }
         }.toString()
 
     fun encodeAudioChunk(
@@ -79,24 +99,37 @@ internal object VoiceWire {
     ): String =
         buildJsonObject {
             put("sessionId", JsonPrimitive(sessionId))
-            put("seq", JsonPrimitive(chunk.sequence))
-            put("pcm16Base64", JsonPrimitive(Base64.encodeToString(chunk.pcm16, Base64.NO_WRAP)))
+            put("audioBase64", JsonPrimitive(Base64.getEncoder().encodeToString(chunk.pcm16)))
+            put("sequence", JsonPrimitive(chunk.sequence))
+            put("isFinal", JsonPrimitive(chunk.isFinal))
         }.toString()
 
     fun encodeCallStart(
         agentId: String,
-        config: VoiceConfig,
+        agentName: String,
+        sampleRateHz: Int,
     ): String =
         buildJsonObject {
             put("agentId", JsonPrimitive(agentId))
-            put("saveToChat", JsonPrimitive(config.saveCallsToChat))
-            put("speakingVoice", JsonPrimitive(config.speakingVoice.wireValue))
+            put("agentName", JsonPrimitive(agentName))
+            put("sampleRateHz", JsonPrimitive(sampleRateHz))
         }.toString()
 
     fun encodeCallInterrupt(sessionId: String): String =
         buildJsonObject {
             put("sessionId", JsonPrimitive(sessionId))
-            put("action", JsonPrimitive("interrupt"))
+            put("phase", JsonPrimitive(PHASE_BARGE_IN))
+        }.toString()
+
+    fun encodeCallUpdate(
+        sessionId: String,
+        phase: VoiceCallPhase,
+        muted: Boolean,
+    ): String =
+        buildJsonObject {
+            put("sessionId", JsonPrimitive(sessionId))
+            put("phase", JsonPrimitive(callPhaseWireValue(phase)))
+            put("muted", JsonPrimitive(muted))
         }.toString()
 
     fun encodeSessionOnly(sessionId: String): String =
@@ -108,16 +141,31 @@ internal object VoiceWire {
     ): VoiceConfig? =
         runCatching {
             val obj = WireJson.parseToJsonElement(raw).jsonObject
+            val engine =
+                parseEngineChoice(
+                    dictationProvider = obj.str("dictationProvider"),
+                    localMacFallback = obj.bool("localMacFallback"),
+                    legacyEngine = obj.str("engine"),
+                    fallback = base.engine,
+                )
             base.copy(
-                engine = VoiceEngineChoice.fromWire(obj.str("engine") ?: base.engine.wireValue),
+                engine = engine,
                 speakingVoice =
                     VoiceSpeakingStyle.fromWire(obj.str("speakingVoice") ?: base.speakingVoice.wireValue),
                 defaultAgent = obj.str("defaultAgent")?.ifBlank { null } ?: base.defaultAgent,
-                cleanupDictation = obj.bool("cleanupDictation") ?: base.cleanupDictation,
+                cleanupDictation =
+                    obj.bool("polishEnabled")
+                        ?: obj.bool("cleanupDictation")
+                        ?: base.cleanupDictation,
                 liveCaptions = obj.bool("liveCaptions") ?: base.liveCaptions,
                 saveCallsToChat = obj.bool("saveCallsToChat") ?: base.saveCallsToChat,
             )
         }.getOrNull()
+
+    fun parseDictationTranscript(raw: String): String? =
+        extractString(raw, "polishedText", "rawText", "cleanedText", "text", "transcript")
+
+    fun parseDictationPartial(raw: String): String? = extractString(raw, "partialText")
 
     fun extractString(
         raw: String,
@@ -125,7 +173,7 @@ internal object VoiceWire {
     ): String? =
         runCatching {
             val obj = WireJson.parseToJsonElement(raw).jsonObject
-            keys.firstNotNullOfOrNull { key -> obj.str(key)?.ifBlank { null } }
+            keys.firstNotNullOfOrNull { key -> obj.str(key)?.trim()?.ifBlank { null } }
         }.getOrNull()
 
     fun isUnsupportedRpc(err: Throwable): Boolean {
@@ -135,6 +183,41 @@ internal object VoiceWire {
             msg.contains("unsupported") ||
             msg.contains("unimplemented")
     }
+
+    fun formatRpcError(
+        err: Throwable,
+        fallback: String,
+    ): String =
+        if (isUnsupportedRpc(err)) {
+            "Update your host to enable unified voice."
+        } else {
+            err.message?.trim()?.takeIf(String::isNotBlank) ?: fallback
+        }
+
+    private fun parseEngineChoice(
+        dictationProvider: String?,
+        localMacFallback: Boolean?,
+        legacyEngine: String?,
+        fallback: VoiceEngineChoice,
+    ): VoiceEngineChoice =
+        when (dictationProvider?.lowercase()) {
+            PROVIDER_LOCAL_PARAKEET -> VoiceEngineChoice.OFFLINE
+            "managed_edge", "elevenlabs_scribe", "deepgram_nova3" -> VoiceEngineChoice.CLOUD
+            PROVIDER_AUTO ->
+                if (localMacFallback == false) VoiceEngineChoice.CLOUD else VoiceEngineChoice.AUTO
+            null ->
+                if (legacyEngine != null) VoiceEngineChoice.fromWire(legacyEngine) else fallback
+            else -> fallback
+        }
+
+    private fun callPhaseWireValue(phase: VoiceCallPhase): String =
+        when (phase) {
+            VoiceCallPhase.IDLE, VoiceCallPhase.CONNECTING, VoiceCallPhase.LISTENING -> "listening"
+            VoiceCallPhase.THINKING -> "thinking"
+            VoiceCallPhase.SPEAKING -> "speaking"
+            VoiceCallPhase.BARGE_IN -> PHASE_BARGE_IN
+            VoiceCallPhase.MUTED -> "muted"
+        }
 
     private fun JsonObject.str(key: String): String? = this[key]?.jsonPrimitive?.contentOrNull
 

@@ -16,6 +16,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import uniffi.sikemux_mobile.ConnectionInterface
 
 @Stable
@@ -27,12 +28,14 @@ class VoiceStore(
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) {
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-    private val capture = VoiceAudioCapture(scope, ioDispatcher)
+    private val capture: VoiceCaptureHandle = VoiceAudioCapture(scope, ioDispatcher)
     private val mutableState = MutableStateFlow(VoiceUiState(config = VoiceWire.loadConfig(prefs)))
     val state: StateFlow<VoiceUiState> = mutableStateFlow()
 
     private var timerJob: Job? = null
     private var dictationCallback: ((String, Boolean) -> Unit)? = null
+    private var dictationUploader: VoiceDictationUploader? = null
+    private var dictationAttempt = 0L
 
     private fun mutableStateFlow(): StateFlow<VoiceUiState> = mutableState.asStateFlow()
 
@@ -89,15 +92,16 @@ class VoiceStore(
             showNotice("Host is offline. Reconnect to use voice dictation.")
             return
         }
+        val attempt = ++dictationAttempt
         dictationCallback = onFinished
         mutableState.update {
             it.copy(
                 notice = null,
                 dictation =
                     DictationSession(
-                        phase = DictationPhase.LISTENING,
-                        core = core,
-                        agentId = agentId,
+                        DictationPhase.LISTENING,
+                        core,
+                        agentId,
                         levels = List(WAVE_BAR_COUNT) { IDLE_LEVEL },
                     ),
             )
@@ -108,24 +112,39 @@ class VoiceStore(
             val startRes = withContext(ioDispatcher) { runCatching { conn.call("voiceDictationStart", params) } }
             val sessionId =
                 startRes.fold(
-                    onSuccess = { raw -> VoiceWire.extractString(raw, "sessionId", "id") ?: "local-dictation" },
+                    onSuccess = { raw -> VoiceWire.extractString(raw, "sessionId", "id") },
                     onFailure = { err ->
                         handleRpcFailure(err, "Could not start voice dictation on this host.")
                         cancelDictation()
                         return@launch
                     },
                 )
+            if (sessionId == null) {
+                showNotice("Host returned an invalid dictation session.")
+                cancelDictation()
+                return@launch
+            }
+            if (dictationAttempt != attempt || mutableState.value.dictation.phase != DictationPhase.LISTENING) {
+                stopDictationRemote(conn, sessionId, cancel = true)
+                return@launch
+            }
+            val uploader =
+                VoiceDictationUploader(
+                    scope = scope,
+                    ioDispatcher = ioDispatcher,
+                    sessionId = sessionId,
+                    sendChunk = { payload -> conn.call("voiceDictationAudio", payload) },
+                    onPartial = { partial -> updateDictationTranscript(sessionId, partial) },
+                )
+            dictationUploader = uploader
             mutableState.update { it.copy(dictation = it.dictation.copy(sessionId = sessionId)) }
-            startTimer { tickDictation() }
+            startTimer(::tickDictation)
             val started =
                 capture.start(
-                    onChunk = { chunk -> onDictationChunk(conn, sessionId, chunk) },
-                    onError = { msg ->
-                        scope.launch {
-                            showNotice(msg)
-                            cancelDictation()
-                        }
-                    },
+                    preferVoiceRecognition = true,
+                    onLevel = ::pushDictationLevel,
+                    onChunk = uploader::enqueue,
+                    onError = { msg -> failDictation(msg) },
                 )
             if (!started) cancelDictation()
         }
@@ -134,45 +153,50 @@ class VoiceStore(
     fun stopDictation(sendImmediately: Boolean) {
         val current = mutableState.value.dictation
         if (!current.active || current.phase == DictationPhase.CLEANING) return
-        capture.stop()
+        val captureStopJob = capture.stop(flushPending = true)
         stopTimer()
         mutableState.update { it.copy(dictation = it.dictation.copy(phase = DictationPhase.CLEANING)) }
         val core = current.core
         val sessionId = current.sessionId
+        val polish = mutableState.value.config.cleanupDictation
         val callback = dictationCallback
+        val uploader = dictationUploader
         dictationCallback = null
+        dictationUploader = null
         scope.launch {
-            val transcript =
-                if (core != null && sessionId != null) {
-                    val conn = openWritableConnection(core)
-                    withContext(ioDispatcher) {
-                        runCatching {
-                            val params = VoiceWire.encodeDictationStop(sessionId, cancel = false)
-                            conn?.call("voiceDictationStop", params)?.let {
-                                VoiceWire.extractString(it, "cleanedText", "text", "transcript")
-                            }
-                        }.getOrNull()
-                    }
+            withTimeoutOrNull(STOP_FLUSH_TIMEOUT_MS) { captureStopJob?.join() }
+            val uploadError = uploader?.flushAndClose()
+            val conn = core?.let(::openWritableConnection)
+            val stopResult =
+                if (conn != null && sessionId != null) {
+                    val params = VoiceWire.encodeDictationStop(sessionId, cancel = false, polish = polish)
+                    withContext(ioDispatcher) { runCatching { conn.call("voiceDictationStop", params) } }
                 } else {
                     null
                 }
             mutableState.update { it.copy(dictation = DictationSession()) }
-            val text = transcript?.trim().orEmpty()
-            if (text.isNotEmpty()) callback?.invoke(text, sendImmediately) else showNotice("No speech detected.")
+            when (val outcome = resolveDictationStop(stopResult, uploadError)) {
+                is DictationStopOutcome.Transcript -> callback?.invoke(outcome.text, sendImmediately)
+                is DictationStopOutcome.Notice -> {
+                    if (outcome.unsupportedRpc) mutableState.update { it.copy(coreVoiceSupported = false) }
+                    showNotice(outcome.message)
+                }
+            }
         }
     }
 
     fun cancelDictation() {
+        dictationAttempt += 1L
         val current = mutableState.value.dictation
-        capture.stop()
+        capture.stop(flushPending = false)
         stopTimer()
+        dictationUploader?.cancel()
+        dictationUploader = null
         dictationCallback = null
         mutableState.update { it.copy(dictation = DictationSession()) }
         val conn = current.core?.let(::openWritableConnection) ?: return
         val sessionId = current.sessionId ?: return
-        scope.launch(ioDispatcher) {
-            runCatching { conn.call("voiceDictationStop", VoiceWire.encodeDictationStop(sessionId, cancel = true)) }
-        }
+        stopDictationRemote(conn, sessionId, cancel = true)
     }
 
     fun startCall(
@@ -209,7 +233,7 @@ class VoiceStore(
             )
         }
         scope.launch {
-            val params = VoiceWire.encodeCallStart(agentId, mutableState.value.config)
+            val params = VoiceWire.encodeCallStart(agentId, label, SAMPLE_RATE_HZ)
             val startRes = withContext(ioDispatcher) { runCatching { conn.call("voiceDuetStart", params) } }
             val sessionId =
                 startRes.fold(
@@ -223,34 +247,29 @@ class VoiceStore(
             mutableState.update {
                 it.copy(call = it.call.copy(phase = VoiceCallPhase.LISTENING, sessionId = sessionId))
             }
-            startTimer { tickCall() }
+            startTimer(::tickCall)
             val started =
                 capture.start(
-                    onChunk = { chunk -> onCallChunk(conn, sessionId, chunk) },
-                    onError = { msg ->
-                        scope.launch {
-                            showNotice(msg)
-                            endCall()
-                        }
-                    },
+                    preferVoiceRecognition = false,
+                    onLevel = ::onCallLevel,
+                    onChunk = { chunk -> onCallLevel(chunk.rms) },
+                    onError = { msg -> failCall(msg) },
                 )
             if (!started) endCall()
         }
     }
 
     fun toggleMute() {
+        var updatedCall: VoiceCallSession? = null
         mutableState.update { state ->
             if (!state.call.active) return@update state
-            val nextMuted = !state.call.muted
-            state.copy(
-                call =
-                    state.call.copy(
-                        muted = nextMuted,
-                        phase = if (nextMuted) VoiceCallPhase.MUTED else VoiceCallPhase.LISTENING,
-                        rmsLevel = if (nextMuted) 0f else state.call.rmsLevel,
-                    ),
-            )
+            state.withMutedToggled().also { updatedCall = it.call }
         }
+        val active = updatedCall ?: return
+        val conn = active.core?.let(::openWritableConnection) ?: return
+        val sessionId = active.sessionId ?: return
+        val payload = VoiceWire.encodeCallUpdate(sessionId, active.phase, active.muted)
+        scope.launch(ioDispatcher) { runCatching { conn.call("voiceDuetUpdate", payload) } }
     }
 
     fun toggleCaptions() {
@@ -278,7 +297,7 @@ class VoiceStore(
 
     fun endCall() {
         val current = mutableState.value.call
-        capture.stop()
+        capture.stop(flushPending = false)
         stopTimer()
         mutableState.update { it.copy(call = VoiceCallSession()) }
         val conn = current.core?.let(::openWritableConnection) ?: return
@@ -288,40 +307,42 @@ class VoiceStore(
         }
     }
 
-    private fun onDictationChunk(
+    private fun stopDictationRemote(
         conn: ConnectionInterface,
         sessionId: String,
-        chunk: VoiceAudioChunk,
+        cancel: Boolean,
     ) {
         scope.launch(ioDispatcher) {
-            runCatching { conn.call("voiceDictationAudio", VoiceWire.encodeAudioChunk(sessionId, chunk)) }
-        }
-        scope.launch {
-            mutableState.update { state ->
-                if (!state.dictation.active) return@update state
-                val levels = (state.dictation.levels.drop(1) + chunk.rms).takeLast(WAVE_BAR_COUNT)
-                state.copy(dictation = state.dictation.copy(levels = levels))
-            }
+            runCatching { conn.call("voiceDictationStop", VoiceWire.encodeDictationStop(sessionId, cancel)) }
         }
     }
 
-    private fun onCallChunk(
-        conn: ConnectionInterface,
+    private fun pushDictationLevel(level: Float) {
+        scope.launch { mutableState.update { it.withDictationLevel(level, WAVE_BAR_COUNT) } }
+    }
+
+    private fun updateDictationTranscript(
         sessionId: String,
-        chunk: VoiceAudioChunk,
+        partial: String,
     ) {
-        val call = mutableState.value.call
-        if (!call.active || call.muted) return
-        scope.launch(ioDispatcher) {
-            runCatching { conn.call("voiceDuetUpdate", VoiceWire.encodeAudioChunk(sessionId, chunk)) }
-        }
+        scope.launch { mutableState.update { it.withDictationPartial(sessionId, partial) } }
+    }
+
+    private fun onCallLevel(level: Float) {
+        scope.launch { mutableState.update { it.withCallLevel(level) } }
+    }
+
+    private fun failDictation(msg: String) {
         scope.launch {
-            mutableState.update { state ->
-                if (!state.call.active || state.call.muted) return@update state
-                val phase =
-                    if (state.call.phase == VoiceCallPhase.BARGE_IN) VoiceCallPhase.LISTENING else state.call.phase
-                state.copy(call = state.call.copy(phase = phase, rmsLevel = chunk.rms))
-            }
+            showNotice(msg)
+            cancelDictation()
+        }
+    }
+
+    private fun failCall(msg: String) {
+        scope.launch {
+            showNotice(msg)
+            endCall()
         }
     }
 
@@ -341,21 +362,9 @@ class VoiceStore(
         timerJob = null
     }
 
-    private fun tickDictation() {
-        mutableState.update { s ->
-            if (!s.dictation.active) {
-                s
-            } else {
-                s.copy(dictation = s.dictation.copy(elapsedSec = s.dictation.elapsedSec + 1))
-            }
-        }
-    }
+    private fun tickDictation() = mutableState.update(VoiceUiState::withDictationTick)
 
-    private fun tickCall() {
-        mutableState.update { s ->
-            if (!s.call.active) s else s.copy(call = s.call.copy(elapsedSec = s.call.elapsedSec + 1))
-        }
-    }
+    private fun tickCall() = mutableState.update(VoiceUiState::withCallTick)
 
     private fun openWritableConnection(core: String): ConnectionInterface? {
         if (hub.device(core)?.access == DeviceAccess.WATCH) return null
@@ -368,10 +377,8 @@ class VoiceStore(
     ) {
         if (VoiceWire.isUnsupportedRpc(err)) {
             mutableState.update { it.copy(coreVoiceSupported = false) }
-            showNotice("Update your host to enable unified voice.")
-        } else {
-            showNotice(err.message?.takeIf(String::isNotBlank) ?: fallback)
         }
+        showNotice(VoiceWire.formatRpcError(err, fallback))
     }
 
     private fun showNotice(message: String) = mutableState.update { it.copy(notice = VoiceNotice(message)) }
@@ -380,7 +387,8 @@ class VoiceStore(
         const val PREFS_NAME = "sikemux-voice-config"
         const val SAMPLE_RATE_HZ = 16_000
         const val WAVE_BAR_COUNT = 22
-        const val IDLE_LEVEL = 0.14f
+        const val IDLE_LEVEL = 0.08f
         const val TICK_MS = 1_000L
+        const val STOP_FLUSH_TIMEOUT_MS = 350L
     }
 }

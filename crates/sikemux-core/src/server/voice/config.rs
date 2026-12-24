@@ -279,9 +279,13 @@ impl VoiceConfig {
         }
     }
 
-    pub(crate) fn to_view(&self, edge: Option<&Arc<dyn ManagedVoiceEdge>>) -> VoiceConfigView {
+    pub(crate) fn to_view(
+        &self,
+        edge: Option<&Arc<dyn ManagedVoiceEdge>>,
+        parakeet_installed: bool,
+    ) -> VoiceConfigView {
         let secrets = self.resolve_secrets(edge);
-        let parakeet_ready = local_parakeet_available(self.local_mac_fallback);
+        let parakeet_ready = local_parakeet_available(self.local_mac_fallback, parakeet_installed);
         let resolved_dictation = VoiceProviderRegistry::resolve_dictation(
             self.dictation_provider,
             None,
@@ -409,8 +413,10 @@ impl VoiceProviderRegistry {
     }
 }
 
-pub(crate) fn local_parakeet_available(local_mac_fallback: bool) -> bool {
-    cfg!(target_os = "macos") && local_mac_fallback
+pub(crate) fn local_parakeet_available(local_mac_fallback: bool, parakeet_installed: bool) -> bool {
+    let platform_supported = cfg!(target_os = "macos")
+        || std::env::var_os("SIKEMUX_VOICE_EXECUTABLE").is_some_and(|v| !v.is_empty());
+    platform_supported && local_mac_fallback && parakeet_installed
 }
 
 fn validate_edge_url(raw: &str) -> Result<(), String> {

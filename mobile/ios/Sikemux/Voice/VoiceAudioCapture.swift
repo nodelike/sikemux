@@ -11,6 +11,7 @@ final class AVAudioCaptureEngine: VoiceAudioCaptureEngine {
     private var handler: (@MainActor (VoiceCaptureEvent) -> Void)?
     private var interruptionObserver: NSObjectProtocol?
     private var running = false
+    private var captureGeneration: UInt64 = 0
     private let sequenceCounter = SequenceCounter()
 
     private final class SequenceCounter: @unchecked Sendable {
@@ -30,6 +31,13 @@ final class AVAudioCaptureEngine: VoiceAudioCaptureEngine {
     }
 
     func start(onEvent: @escaping @MainActor (VoiceCaptureEvent) -> Void) async throws(VoiceCaptureProblem) {
+        try await start(mode: .spokenAudio, onEvent: onEvent)
+    }
+
+    func start(
+        mode: AVAudioSession.Mode,
+        onEvent: @escaping @MainActor (VoiceCaptureEvent) -> Void
+    ) async throws(VoiceCaptureProblem) {
         stop()
 
         let granted = await requestMicPermission()
@@ -47,7 +55,7 @@ final class AVAudioCaptureEngine: VoiceAudioCaptureEngine {
             let session = AVAudioSession.sharedInstance()
             try session.setCategory(
                 .playAndRecord,
-                mode: .voiceChat,
+                mode: mode,
                 options: [.defaultToSpeaker, .allowBluetoothHFP]
             )
             try session.setActive(true, options: .notifyOthersOnDeactivation)
@@ -77,11 +85,13 @@ final class AVAudioCaptureEngine: VoiceAudioCaptureEngine {
         self.engine = engine
         self.handler = onEvent
         self.running = true
+        captureGeneration &+= 1
+        let gen = captureGeneration
         sequenceCounter.reset()
 
         observeInterruptions()
 
-        let bufferFrames = AVAudioFrameCount(max(1024, Int(inputFormat.sampleRate * 0.25)))
+        let bufferFrames = AVAudioFrameCount(max(1024, Int(inputFormat.sampleRate * 0.10)))
         input.installTap(onBus: 0, bufferSize: bufferFrames, format: inputFormat) { [weak self] buffer, _ in
             guard let self else { return }
             let rms = Self.computeRms(buffer)
@@ -90,9 +100,11 @@ final class AVAudioCaptureEngine: VoiceAudioCaptureEngine {
             }
             let seq = self.sequenceCounter.next()
             let chunk = VoiceAudioChunk(data: data, rmsLevel: rms, sequence: seq)
-            Task { @MainActor [weak self] in
-                guard let self, self.running else { return }
-                self.handler?(.chunk(chunk))
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, self.running, self.captureGeneration == gen else { return }
+                    self.handler?(.chunk(chunk))
+                }
             }
         }
 
@@ -107,20 +119,37 @@ final class AVAudioCaptureEngine: VoiceAudioCaptureEngine {
 
     func stop() {
         let wasRunning = running
-        cleanupEngine()
-        if wasRunning {
-            handler?(.ended(nil))
+        let gen = captureGeneration
+        teardownEngineHardware()
+        guard wasRunning else {
+            running = false
+            handler = nil
+            return
         }
-        handler = nil
+        // Let any final tap chunk already queued on the main queue deliver in FIFO order before closing.
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+                guard self.captureGeneration == gen else { return }
+                let callback = self.handler
+                self.running = false
+                self.handler = nil
+                callback?(.ended(nil))
+            }
+        }
     }
 
     func cancel() {
+        captureGeneration &+= 1
         cleanupEngine()
         handler = nil
     }
 
     private func cleanupEngine() {
         running = false
+        teardownEngineHardware()
+    }
+
+    private func teardownEngineHardware() {
         if let observer = interruptionObserver {
             NotificationCenter.default.removeObserver(observer)
             interruptionObserver = nil
@@ -177,8 +206,7 @@ final class AVAudioCaptureEngine: VoiceAudioCaptureEngine {
             let s = samples[i]
             sum += s * s
         }
-        let rms = sqrt(sum / Float(count))
-        return min(1, max(0, rms * 5.2))
+        return VoiceAudioLevel.fromRms(sqrt(sum / Float(count)))
     }
 
     private nonisolated static func convertToPcm16(

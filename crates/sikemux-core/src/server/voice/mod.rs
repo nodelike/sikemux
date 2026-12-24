@@ -10,10 +10,11 @@
 pub mod bridge;
 pub mod config;
 pub mod glossary;
+pub mod local_parakeet;
 pub mod polish;
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
@@ -40,16 +41,20 @@ pub use glossary::SessionGlossary;
 
 use bridge::DuetSessionState;
 use config::{local_parakeet_available, VoiceProviderRegistry};
+use local_parakeet::LocalParakeetRunner;
 use polish::{DictationSessionState, DEFAULT_CHANNELS, DEFAULT_SAMPLE_RATE_HZ};
 
 const CONFIG_FILE: &str = "voice-config.json";
+const PARTIAL_WINDOW_SECONDS: usize = 15;
 
 pub(crate) struct Voice {
+    data_dir: Option<PathBuf>,
     kept: Kept,
     config: Mutex<VoiceConfig>,
     edge: RwLock<Option<Arc<dyn ManagedVoiceEdge>>>,
     http: OnceLock<reqwest::Client>,
-    dictation: Mutex<HashMap<String, DictationSessionState>>,
+    local_parakeet: Arc<LocalParakeetRunner>,
+    dictation: Arc<Mutex<HashMap<String, DictationSessionState>>>,
     duet: Mutex<HashMap<String, DuetSessionState>>,
     active_call: Mutex<Option<VoiceCallSnapshot>>,
 }
@@ -59,14 +64,20 @@ impl Voice {
         let kept = Kept::new(data_dir, CONFIG_FILE);
         let config: VoiceConfig = kept.load();
         Self {
+            data_dir: data_dir.map(Path::to_path_buf),
             kept,
             config: Mutex::new(config),
             edge: RwLock::new(None),
             http: OnceLock::new(),
-            dictation: Mutex::new(HashMap::new()),
+            local_parakeet: Arc::new(LocalParakeetRunner::default()),
+            dictation: Arc::new(Mutex::new(HashMap::new())),
             duet: Mutex::new(HashMap::new()),
             active_call: Mutex::new(None),
         }
+    }
+
+    pub(crate) fn local_parakeet_installed(&self) -> bool {
+        local_parakeet::is_installed(self.data_dir.as_deref())
     }
 
     pub(crate) fn active_call(&self) -> Option<VoiceCallSnapshot> {
@@ -111,15 +122,20 @@ pub fn set_managed_edge(core: &Core, edge: Arc<dyn ManagedVoiceEdge>) {
 
 pub(crate) fn config_get(core: &Core) -> VoiceConfigView {
     let edge = core.voice().managed_edge();
-    core.voice().config.locked().to_view(edge.as_ref())
+    let parakeet_installed = core.voice().local_parakeet_installed();
+    core.voice()
+        .config
+        .locked()
+        .to_view(edge.as_ref(), parakeet_installed)
 }
 
 pub(crate) fn config_set(core: &Core, params: VoiceConfigSetParams) -> CoreResult<VoiceConfigView> {
     let edge = core.voice().managed_edge();
+    let parakeet_installed = core.voice().local_parakeet_installed();
     let (view, prepared) = {
         let mut guard = core.voice().config.locked();
         guard.apply_update(params).map_err(CoreError::from)?;
-        let view = guard.to_view(edge.as_ref());
+        let view = guard.to_view(edge.as_ref(), parakeet_installed);
         let prepared = core.voice().kept.prepare(&*guard);
         (view, prepared)
     };
@@ -137,7 +153,10 @@ pub(crate) fn dictation_start(
     let cfg = core.voice().config_snapshot();
     let edge = core.voice().managed_edge();
     let secrets = cfg.resolve_secrets(edge.as_ref());
-    let parakeet_ready = local_parakeet_available(cfg.local_mac_fallback);
+    let parakeet_ready = local_parakeet_available(
+        cfg.local_mac_fallback,
+        core.voice().local_parakeet_installed(),
+    );
 
     let provider = VoiceProviderRegistry::resolve_dictation(
         cfg.dictation_provider,
@@ -186,6 +205,9 @@ pub(crate) fn dictation_start(
         audio_bytes: Vec::new(),
         last_sequence: 0,
         partial_hints: Vec::new(),
+        latest_partial: None,
+        last_partial_bytes: 0,
+        partial_in_flight: false,
     };
 
     core.voice().dictation.locked().insert(session_id, state);
@@ -196,22 +218,90 @@ pub(crate) fn dictation_audio(
     core: &Core,
     params: VoiceDictationAudioParams,
 ) -> CoreResult<VoiceDictationChunkResult> {
-    let mut sessions = core.voice().dictation.locked();
-    let session = sessions.get_mut(&params.session_id).ok_or_else(|| {
-        CoreError::from(format!("unknown dictation session {}", params.session_id))
-    })?;
-    let (bytes_accepted, duration_ms) = session
-        .append_chunk(
-            &params.audio_base64,
-            params.sequence,
-            params.transcript_hint.clone(),
-        )
-        .map_err(CoreError::from)?;
-    let partial_text = if session.partial_hints.is_empty() {
-        None
-    } else {
-        Some(session.partial_hints.join(" "))
+    let mut partial_job: Option<(String, Vec<u8>, u32, u8)> = None;
+    let (bytes_accepted, duration_ms, partial_text) = {
+        let mut sessions = core.voice().dictation.locked();
+        let session = sessions.get_mut(&params.session_id).ok_or_else(|| {
+            CoreError::from(format!("unknown dictation session {}", params.session_id))
+        })?;
+        let (bytes_accepted, duration_ms) = session
+            .append_chunk(
+                &params.audio_base64,
+                params.sequence,
+                params.transcript_hint.clone(),
+            )
+            .map_err(CoreError::from)?;
+
+        let bytes_per_sec =
+            (session.sample_rate_hz.max(1) as usize) * (session.channels.max(1) as usize) * 2;
+        let min_bytes = (bytes_per_sec * 4) / 5;
+        let should_decode_partial = session.provider
+            == sikemux_view::voice::DictationProvider::LocalParakeet
+            && session.encoding == VoiceAudioEncoding::Pcm16le
+            && !params.is_final
+            && !session.partial_in_flight
+            && session.audio_bytes.len() >= min_bytes
+            && session
+                .audio_bytes
+                .len()
+                .saturating_sub(session.last_partial_bytes)
+                >= bytes_per_sec;
+
+        if should_decode_partial {
+            let max_window = bytes_per_sec.saturating_mul(PARTIAL_WINDOW_SECONDS);
+            let frame_bytes = (session.channels.max(1) as usize) * 2;
+            let raw_start = session.audio_bytes.len().saturating_sub(max_window);
+            let start = raw_start - (raw_start % frame_bytes.max(2));
+            if let Some(slice) = session.audio_bytes.get(start..) {
+                session.partial_in_flight = true;
+                session.last_partial_bytes = session.audio_bytes.len();
+                partial_job = Some((
+                    session.session_id.clone(),
+                    slice.to_vec(),
+                    session.sample_rate_hz,
+                    session.channels,
+                ));
+            }
+        }
+
+        let partial_text = session.latest_partial.clone().or_else(|| {
+            (!session.partial_hints.is_empty()).then(|| session.partial_hints.join(" "))
+        });
+        (bytes_accepted, duration_ms, partial_text)
     };
+
+    if let Some((session_id, pcm_slice, sample_rate_hz, channels)) = partial_job {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let runner = Arc::clone(&core.voice().local_parakeet);
+            let dictation = Arc::clone(&core.voice().dictation);
+            let data_dir = core.voice().data_dir.clone();
+            handle.spawn_blocking(move || {
+                let decoded = runner.transcribe_audio_bytes(
+                    data_dir.as_deref(),
+                    &pcm_slice,
+                    sample_rate_hz,
+                    channels,
+                    VoiceAudioEncoding::Pcm16le,
+                );
+                let mut sessions = dictation.locked();
+                if let Some(session) = sessions.get_mut(&session_id) {
+                    session.partial_in_flight = false;
+                    if let Ok(text) = decoded {
+                        let trimmed = text.trim();
+                        if !trimmed.is_empty() {
+                            session.latest_partial = Some(trimmed.to_owned());
+                        }
+                    }
+                }
+            });
+        } else {
+            let mut sessions = core.voice().dictation.locked();
+            if let Some(session) = sessions.get_mut(&session_id) {
+                session.partial_in_flight = false;
+            }
+        }
+    }
+
     Ok(VoiceDictationChunkResult {
         session_id: params.session_id,
         sequence: params.sequence,
@@ -259,6 +349,9 @@ pub(crate) async fn dictation_stop(
 
     let raw_text = polish::transcribe_audio(
         http,
+        &core.voice().local_parakeet,
+        core.voice().data_dir.as_deref(),
+        cfg.local_mac_fallback,
         &session,
         &secrets,
         params.transcript_override.as_deref(),
@@ -634,7 +727,7 @@ mod tests {
         .expect("valid update");
 
         let edge: Arc<dyn ManagedVoiceEdge> = Arc::new(TestEdge);
-        let view = cfg.to_view(Some(&edge));
+        let view = cfg.to_view(Some(&edge), false);
         let json = serde_json::to_string(&view).expect("serialize view");
         assert!(!json.contains("el-secret-123"));
         assert!(!json.contains("gm-secret-456"));
@@ -906,5 +999,350 @@ mod tests {
         )
         .expect("duet stop");
         assert!(duet_done.stopped);
+    }
+
+    #[test]
+    fn local_parakeet_short_audio_returns_empty_transcript() {
+        let runner = LocalParakeetRunner::default();
+        let short_pcm = vec![0u8; 3_200]; // 100ms at 16 kHz mono PCM16LE (< 300ms minimum)
+        let text = runner
+            .transcribe_audio_bytes(None, &short_pcm, 16_000, 1, VoiceAudioEncoding::Pcm16le)
+            .expect("short audio should succeed as empty");
+        assert!(text.is_empty());
+    }
+
+    #[cfg(unix)]
+    mod local_parakeet_tests {
+        use super::*;
+        use std::ffi::OsString;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+        struct EnvGuard {
+            saved: Vec<(&'static str, Option<OsString>)>,
+        }
+
+        impl EnvGuard {
+            fn clear_cloud_and_set(overrides: &[(&'static str, Option<&Path>)]) -> Self {
+                const CLOUD_KEYS: &[&str] = &[
+                    "ELEVENLABS_API_KEY",
+                    "DEEPGRAM_API_KEY",
+                    "SIKEMUX_VOICE_EDGE_URL",
+                    "SIKEMUX_VOICE_EDGE_TOKEN",
+                    "GEMINI_API_KEY",
+                    "GOOGLE_API_KEY",
+                    "OPENAI_API_KEY",
+                    "GROQ_API_KEY",
+                    "ANTHROPIC_API_KEY",
+                    "SIKEMUX_VOICE_EXECUTABLE",
+                    "SIKEMUX_VOICE_MODELS_DIR",
+                ];
+                let mut saved = Vec::new();
+                for &key in CLOUD_KEYS {
+                    saved.push((key, std::env::var_os(key)));
+                    std::env::remove_var(key);
+                }
+                for &(key, val) in overrides {
+                    if !CLOUD_KEYS.contains(&key) {
+                        saved.push((key, std::env::var_os(key)));
+                    }
+                    match val {
+                        Some(path) => std::env::set_var(key, path),
+                        None => std::env::remove_var(key),
+                    }
+                }
+                Self { saved }
+            }
+        }
+
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                for (key, prev) in self.saved.drain(..).rev() {
+                    match prev {
+                        Some(val) => std::env::set_var(key, val),
+                        None => std::env::remove_var(key),
+                    }
+                }
+            }
+        }
+
+        fn install_fake_models(models_dir: &Path) {
+            std::fs::create_dir_all(models_dir.join("parakeet-tdt-0.6b-v3/Encoder.mlmodelc"))
+                .expect("create fake models sentinel");
+        }
+
+        fn write_executable_script(path: &Path, body: &str) {
+            std::fs::write(path, body).expect("write helper script");
+            let mut perms = std::fs::metadata(path).expect("metadata").permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(path, perms).expect("chmod +x");
+        }
+
+        #[tokio::test]
+        async fn local_parakeet_warm_helper_transcribes_mobile_pcm_and_polishes() {
+            let _lock = ENV_LOCK.lock().await;
+            let dir = tempfile::tempdir().expect("tempdir");
+            let data = dir.path().join("data");
+            let models = dir.path().join("models");
+            let helper = dir.path().join("sikemux-voice");
+            let prepare_log = dir.path().join("prepares.log");
+            std::fs::create_dir_all(&data).expect("data");
+            install_fake_models(&models);
+            write_executable_script(
+                &helper,
+                &format!(
+                    r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"prepare"'*)
+      echo 1 >> "{}"
+      echo '{{"type":"ready"}}'
+      ;;
+    *'"type":"transcribeFile"'*)
+      echo '{{"type":"transcript","text":"um ask at chief about sikemuxcore","seconds":0.05}}'
+      ;;
+  esac
+done
+"#,
+                    prepare_log.display()
+                ),
+            );
+            let _env = EnvGuard::clear_cloud_and_set(&[
+                ("SIKEMUX_VOICE_EXECUTABLE", Some(&helper)),
+                ("SIKEMUX_VOICE_MODELS_DIR", Some(&models)),
+            ]);
+
+            let core = Core::new(
+                sikemux_wire::protocol::BuildIdentity::default(),
+                Some(&data),
+            )
+            .expect("core");
+
+            let cfg_view = config_get(&core);
+            assert!(cfg_view.local_parakeet_available);
+            assert_eq!(
+                cfg_view.resolved_dictation_provider,
+                DictationProvider::LocalParakeet
+            );
+
+            // First dictation session: mobile PCM16LE chunks -> warm helper -> LocalCleanup polish.
+            let started = dictation_start(
+                &core,
+                Some(VoiceDictationStartParams {
+                    extra_terms: vec!["SikemuxCore".to_owned()],
+                    ..VoiceDictationStartParams::default()
+                }),
+            )
+            .expect("start");
+            assert_eq!(started.provider, DictationProvider::LocalParakeet);
+
+            let half_sec = base64::engine::general_purpose::STANDARD.encode(vec![0u8; 16_000]);
+            let chunk = dictation_audio(
+                &core,
+                VoiceDictationAudioParams {
+                    session_id: started.session_id.clone(),
+                    audio_base64: half_sec.clone(),
+                    sequence: 1,
+                    is_final: true,
+                    transcript_hint: None,
+                },
+            )
+            .expect("audio");
+            assert_eq!(chunk.bytes_accepted, 16_000);
+            assert_eq!(chunk.duration_ms, 500);
+
+            let result = dictation_stop(
+                &core,
+                VoiceDictationStopParams {
+                    session_id: started.session_id,
+                    cancel: false,
+                    polish: Some(true),
+                    draft_context: None,
+                    transcript_override: None,
+                },
+            )
+            .await
+            .expect("stop");
+            assert_eq!(result.provider, DictationProvider::LocalParakeet);
+            assert_eq!(result.raw_text, "um ask at chief about sikemuxcore");
+            assert_eq!(result.polished_text, "Ask @Chief about SikemuxCore");
+
+            let wire_json: serde_json::Value =
+                serde_json::to_value(&result).expect("serialize dictation result");
+            assert_eq!(wire_json["rawText"], "um ask at chief about sikemuxcore");
+            assert_eq!(wire_json["polishedText"], "Ask @Chief about SikemuxCore");
+
+            // Second session reuses the warm helper without re-running prepare.
+            let second = dictation_start(&core, None).expect("second start");
+            dictation_audio(
+                &core,
+                VoiceDictationAudioParams {
+                    session_id: second.session_id.clone(),
+                    audio_base64: half_sec,
+                    sequence: 1,
+                    is_final: true,
+                    transcript_hint: None,
+                },
+            )
+            .expect("second audio");
+            let second_res = dictation_stop(
+                &core,
+                VoiceDictationStopParams {
+                    session_id: second.session_id,
+                    cancel: false,
+                    polish: Some(false),
+                    draft_context: None,
+                    transcript_override: None,
+                },
+            )
+            .await
+            .expect("second stop");
+            assert_eq!(second_res.raw_text, "um ask at chief about sikemuxcore");
+            assert_eq!(
+                second_res.polished_text,
+                "um ask at chief about sikemuxcore"
+            );
+
+            let prepares = std::fs::read_to_string(&prepare_log)
+                .expect("read prepare log")
+                .lines()
+                .count();
+            assert_eq!(prepares, 1, "warm helper should only prepare once");
+        }
+
+        #[tokio::test]
+        async fn local_parakeet_falls_back_to_oneshot_transcribe_for_older_helper() {
+            let _lock = ENV_LOCK.lock().await;
+            let dir = tempfile::tempdir().expect("tempdir");
+            let data = dir.path().join("data");
+            let models = dir.path().join("models");
+            let helper = dir.path().join("sikemux-voice");
+            std::fs::create_dir_all(&data).expect("data");
+            install_fake_models(&models);
+            write_executable_script(
+                &helper,
+                r#"#!/bin/sh
+if [ "$1" = "--transcribe" ]; then
+  echo '{"type":"transcript","text":"oneshot fallback works","seconds":0.08}'
+  exit 0
+fi
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"prepare"'*)
+      echo '{"type":"ready"}'
+      ;;
+    *'"type":"transcribeFile"'*)
+      echo '{"type":"error","reason":"protocol","message":"unknown command"}'
+      ;;
+  esac
+done
+"#,
+            );
+            let _env = EnvGuard::clear_cloud_and_set(&[
+                ("SIKEMUX_VOICE_EXECUTABLE", Some(&helper)),
+                ("SIKEMUX_VOICE_MODELS_DIR", Some(&models)),
+            ]);
+
+            let core = Core::new(
+                sikemux_wire::protocol::BuildIdentity::default(),
+                Some(&data),
+            )
+            .expect("core");
+            let started = dictation_start(&core, None).expect("start");
+            let half_sec = base64::engine::general_purpose::STANDARD.encode(vec![0u8; 16_000]);
+            dictation_audio(
+                &core,
+                VoiceDictationAudioParams {
+                    session_id: started.session_id.clone(),
+                    audio_base64: half_sec,
+                    sequence: 1,
+                    is_final: true,
+                    transcript_hint: None,
+                },
+            )
+            .expect("audio");
+            let result = dictation_stop(
+                &core,
+                VoiceDictationStopParams {
+                    session_id: started.session_id,
+                    cancel: false,
+                    polish: Some(false),
+                    draft_context: None,
+                    transcript_override: None,
+                },
+            )
+            .await
+            .expect("oneshot fallback should succeed");
+            assert_eq!(result.raw_text, "oneshot fallback works");
+            assert_eq!(result.polished_text, "oneshot fallback works");
+        }
+
+        #[tokio::test]
+        async fn missing_models_preserves_mac_override_and_surfaces_actionable_error() {
+            let _lock = ENV_LOCK.lock().await;
+            let dir = tempfile::tempdir().expect("tempdir");
+            let data = dir.path().join("data");
+            let empty_models = dir.path().join("empty-models");
+            std::fs::create_dir_all(&data).expect("data");
+            std::fs::create_dir_all(&empty_models).expect("empty models");
+            let _env =
+                EnvGuard::clear_cloud_and_set(&[("SIKEMUX_VOICE_MODELS_DIR", Some(&empty_models))]);
+
+            let core = Core::new(
+                sikemux_wire::protocol::BuildIdentity::default(),
+                Some(&data),
+            )
+            .expect("core");
+            assert!(!config_get(&core).local_parakeet_available);
+
+            // Mac desktop path: dictation_start succeeds and transcript_override still works.
+            let mac_session = dictation_start(&core, None).expect("mac start must not fail");
+            let mac_res = dictation_stop(
+                &core,
+                VoiceDictationStopParams {
+                    session_id: mac_session.session_id,
+                    cancel: false,
+                    polish: Some(false),
+                    draft_context: None,
+                    transcript_override: Some("hello from mac".to_owned()),
+                },
+            )
+            .await
+            .expect("mac override must succeed");
+            assert_eq!(mac_res.polished_text, "hello from mac");
+
+            // Mobile audio path without models or cloud keys returns an actionable error.
+            let mobile_session = dictation_start(&core, None).expect("mobile start");
+            let half_sec = base64::engine::general_purpose::STANDARD.encode(vec![0u8; 16_000]);
+            dictation_audio(
+                &core,
+                VoiceDictationAudioParams {
+                    session_id: mobile_session.session_id.clone(),
+                    audio_base64: half_sec,
+                    sequence: 1,
+                    is_final: true,
+                    transcript_hint: None,
+                },
+            )
+            .expect("mobile audio");
+            let err = dictation_stop(
+                &core,
+                VoiceDictationStopParams {
+                    session_id: mobile_session.session_id,
+                    cancel: false,
+                    polish: Some(false),
+                    draft_context: None,
+                    transcript_override: None,
+                },
+            )
+            .await
+            .expect_err("mobile stop without models or keys must error");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("ElevenLabs") || msg.contains("speech model"),
+                "expected actionable error, got: {msg}"
+            );
+        }
     }
 }
