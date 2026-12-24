@@ -273,8 +273,8 @@ pub fn prompt(
         super::side::tell(core, agent_id, &mut context);
     }
     (core.chat_above().messages_worked)(core, agent_id);
-    (core.chat_above().messages_person_wrote)(core, agent_id);
     if whose.person {
+        (core.chat_above().messages_person_wrote)(core, agent_id);
         let words = context.first().map(|context| context.title.as_str());
         let title = feed::title(if text.trim().is_empty() {
             words.unwrap_or_default()
@@ -351,7 +351,9 @@ pub async fn steer(
     shown: bool,
 ) -> CoreResult<native::Steered> {
     mentions::fill(core, agent_id, &mut context);
-    (core.chat_above().messages_person_wrote)(core, agent_id);
+    if whose.person {
+        (core.chat_above().messages_person_wrote)(core, agent_id);
+    }
     let (reply, answer) = oneshot::channel();
     core.chats().running(agent_id)?.send(ChatCommand::Steer {
         text,
