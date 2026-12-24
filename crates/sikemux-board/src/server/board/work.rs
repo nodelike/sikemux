@@ -318,7 +318,7 @@ fn fold_card(
     }
 
     let matched_trigger = match_trigger_for_card(card, external_triggers, chiefs, open_card_counts);
-    let resolved_blocker = resolve_external_blocker(card, matched_trigger);
+    let resolved_blocker = resolve_external_blocker(board, card, matched_trigger);
 
     let requester_agent = card.asked.is_none() && card.created_by.is_some();
     let requester = match (&card.asked, &card.created_by) {
@@ -456,6 +456,7 @@ fn rules_in_force(board: &Board, card: &Card) -> Vec<WorkRule> {
 }
 
 fn resolve_external_blocker(
+    board: &Board,
     card: &Card,
     trigger: Option<&WorkExternalTrigger>,
 ) -> Option<ExternalBlocker> {
@@ -501,6 +502,45 @@ fn resolve_external_blocker(
             last_checked_at: None,
             trigger_id: None,
             source_hint: Some("github".to_owned()),
+        });
+    }
+
+    if let Some(since) = card
+        .asked
+        .as_ref()
+        .filter(|asked| asked.owners.is_empty() && !asked.is_completed())
+        .and_then(|asked| asked.nobody_since)
+    {
+        return Some(ExternalBlocker {
+            label: "No owner — previous worker closed".to_owned(),
+            since,
+            can_check_now: false,
+            next_check_at: None,
+            last_checked_at: None,
+            trigger_id: None,
+            source_hint: None,
+        });
+    }
+
+    let waiting_on = board.waits_on(card);
+    if !waiting_on.is_empty() {
+        let label = match waiting_on.as_slice() {
+            [dep_id] => match board.card(*dep_id).ok().map(Card::display_title) {
+                Some(dep_title) if !dep_title.trim().is_empty() => {
+                    format!("Waiting on #{dep_id}: {}", clipped(dep_title, 80))
+                }
+                _ => format!("Waiting on #{dep_id}"),
+            },
+            _ => format!("Waiting on {} tasks", waiting_on.len()),
+        };
+        return Some(ExternalBlocker {
+            label,
+            since: card.updated_at,
+            can_check_now: false,
+            next_check_at: None,
+            last_checked_at: None,
+            trigger_id: None,
+            source_hint: None,
         });
     }
 

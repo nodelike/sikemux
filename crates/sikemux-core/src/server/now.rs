@@ -105,6 +105,7 @@ impl super::part::Part for Now {
 
     fn start(&self, core: &Arc<Core>) -> Vec<tokio::task::JoinHandle<()>> {
         asks::carry_over(core);
+        asks::reconcile_closed_owners(core);
         for project in core.workspaces().projects() {
             refs_moved(core, &project.path.to_string_lossy());
         }
