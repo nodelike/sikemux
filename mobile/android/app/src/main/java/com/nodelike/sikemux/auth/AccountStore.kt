@@ -1,6 +1,8 @@
 package com.nodelike.sikemux.auth
 
+import android.app.Activity
 import androidx.compose.runtime.Stable
+import com.nodelike.sikemux.core.AuthMode
 import com.nodelike.sikemux.core.RevokeReason
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -16,8 +18,6 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
 import okhttp3.OkHttpClient
-import java.time.Instant
-import java.time.format.DateTimeParseException
 import kotlin.random.Random
 
 @Serializable
@@ -34,17 +34,6 @@ private fun decodeSaved(raw: String): Saved? =
         null
     }
 
-private fun signedInHosts(state: AccountState): AccountHosts =
-    (state as? AccountState.SignedIn)?.hosts ?: AccountHosts()
-
-private fun caughtState(
-    profile: AccountProfile,
-    caught: FoldCatch,
-): AccountState =
-    caught.deletesAt?.let {
-        AccountState.Deleted(profile, it)
-    } ?: AccountState.Folding(profile, FoldStep.Caught(caught))
-
 @Stable
 class AccountStore(
     val config: AccountConfig,
@@ -54,10 +43,19 @@ class AccountStore(
     private val scope: CoroutineScope,
     http: OkHttpClient = accountHttpClient(),
     now: () -> Long = System::currentTimeMillis,
+    oidcClientFactory: ((AccountConfig, SecretStore, OkHttpClient, () -> Long) -> OidcSessionClient)? = null,
 ) {
+    private val savedKey = config.secretKey(SAVED)
     val clerk = ClerkClient(config, secrets, http, now)
+    val oidcClient: OidcSessionClient? =
+        if (config.authMode == AuthMode.Oidc) {
+            oidcClientFactory?.invoke(config, secrets, http, now)
+                ?: OidcSessionClient(config, secrets, http, now)
+        } else {
+            null
+        }
     val api = AccountApi(config, http) { fresh -> token(fresh) }
-    private val fold = FoldGate(api, secrets, now)
+    private val fold = FoldGate(api, secrets, now, config::secretKey)
     private val live =
         LiveAccount(config, http, signer, secrets, { token(false) }, scope, LiveEvents(), now)
 
@@ -81,6 +79,8 @@ class AccountStore(
 
     @Volatile private var user: ClerkUser? = null
 
+    @Volatile private var oidcUser: OidcUser? = null
+
     @Volatile private var signedInWith: String? = null
     private var retry: Job? = null
     private var attempt = 0
@@ -88,7 +88,13 @@ class AccountStore(
     private val leaving = Mutex()
 
     fun load() {
-        val saved = secrets.read(SAVED)?.takeIf { clerk.hasClientToken }?.let(::decodeSaved)
+        val oidc = oidcClient
+        if (oidc != null) {
+            val saved = oidc.savedSession()
+            if (saved == null) mutableState.value = AccountState.SignedOut(null) else activateOidc(saved)
+            return
+        }
+        val saved = secrets.read(savedKey)?.takeIf { clerk.hasClientToken }?.let(::decodeSaved)
         if (saved == null) {
             mutableState.value = AccountState.SignedOut(fold.waiting)
             return
@@ -110,10 +116,34 @@ class AccountStore(
         apply(sessionId, signedIn, provider)
     }
 
+    suspend fun signInWithOidc(
+        activity: Activity,
+        prompt: String? = null,
+    ) {
+        val oidc = oidcClient ?: throw AccountProblem(null, "oidc_unconfigured", "OIDC is not configured.")
+        activateOidc(oidc.signIn(activity, prompt))
+    }
+
+    fun activateOidc(session: OidcSession) {
+        sessionId = null
+        user = null
+        oidcUser = session.user
+        signedInWith = session.user.providerName ?: config.oidc?.label
+        scope.launch { register() }
+    }
+
     suspend fun token(fresh: Boolean = false): String? {
-        val session = sessionId ?: return null
+        val oidc = oidcClient
+        val fetcher: suspend () -> String =
+            if (oidc != null) {
+                if (oidcUser == null && oidc.savedSession() == null) return null
+                suspend { oidc.token(fresh) }
+            } else {
+                val session = sessionId ?: return null
+                suspend { clerk.token(session, fresh) }
+            }
         return try {
-            clerk.token(session, fresh)
+            fetcher()
         } catch (problem: AccountProblem) {
             if (problem.status == AccountProblem.UNAUTHORIZED || problem.status == AccountProblem.NOT_FOUND) {
                 signOutHere(confirmed = false)
@@ -144,23 +174,23 @@ class AccountStore(
             live.forgetCursor()
             cleanup.forgetAccountData()
             if (!confirmed) signer.rotate()
-            sessionId?.let { session ->
-                try {
-                    clerk.removeSession(session)
-                } catch (ignored: AccountProblem) {
-                    Unit
-                }
+            val oidc = oidcClient
+            if (oidc != null) {
+                oidc.logout()
+            } else {
+                sessionId?.let { runCatching { clerk.removeSession(it) } }
+                clerk.forget()
             }
-            clerk.forget()
-            secrets.write(SAVED, null)
+            secrets.write(savedKey, null)
             sessionId = null
             user = null
+            oidcUser = null
             signedInWith = null
             mutableState.update { current ->
                 val kept = (current as? AccountState.Farewell)?.reason
                 val keepsHere = kept == FarewellReason.DeletedHere && farewell == FarewellReason.Deleted
                 val reason = if (keepsHere) kept else farewell
-                reason?.let(AccountState::Farewell) ?: AccountState.SignedOut(fold.waiting)
+                reason?.let(AccountState::Farewell) ?: AccountState.SignedOut(if (oidc == null) fold.waiting else null)
             }
         } finally {
             leaving.unlock()
@@ -168,7 +198,7 @@ class AccountStore(
     }
 
     fun dismissFarewell() {
-        mutableState.value = AccountState.SignedOut(fold.waiting)
+        mutableState.value = AccountState.SignedOut(if (oidcClient == null) fold.waiting else null)
     }
 
     fun dropFold() {
@@ -230,10 +260,18 @@ class AccountStore(
     }
 
     fun retryRegistration() {
-        if (user == null || registered) return
+        if (currentUserId == null || registered) return
         retry?.cancel()
         scope.launch { register() }
     }
+
+    private val currentUserId: String?
+        get() = user?.id ?: oidcUser?.id
+
+    private val currentProfile: AccountProfile?
+        get() =
+            user?.let { AccountProfile.of(it, signedInWith) }
+                ?: oidcUser?.toAccountProfile(config.oidc?.label)
 
     private fun apply(
         session: String,
@@ -242,8 +280,9 @@ class AccountStore(
     ) {
         sessionId = session
         user = signedIn
+        oidcUser = null
         signedInWith = provider
-        secrets.write(SAVED, accountJson.encodeToString(Saved.serializer(), Saved(session, signedIn, provider)))
+        secrets.write(savedKey, accountJson.encodeToString(Saved.serializer(), Saved(session, signedIn, provider)))
         scope.launch { follow(signedIn) }
     }
 
@@ -261,7 +300,7 @@ class AccountStore(
         sessionId = active.id
         user = signedIn
         val via = signedInWith
-        secrets.write(SAVED, accountJson.encodeToString(Saved.serializer(), Saved(active.id, signedIn, via)))
+        secrets.write(savedKey, accountJson.encodeToString(Saved.serializer(), Saved(active.id, signedIn, via)))
         val refreshed = AccountProfile.of(signedIn, via)
         mutableState.update { current ->
             when (current) {
@@ -274,78 +313,57 @@ class AccountStore(
         }
     }
 
-    private suspend fun follow(signedIn: ClerkUser) {
+    private val follow: suspend (ClerkUser) -> Unit = { signedIn ->
         val profile = AccountProfile.of(signedIn, signedInWith)
         mutableState.value = AccountState.Confirming(profile)
         when (val decision = fold.check(signedIn.id)) {
             FoldGate.Decision.Open -> open()
-            is FoldGate.Decision.Ask -> mutableState.value = caughtState(profile, decision.caught)
+            is FoldGate.Decision.Ask -> mutableState.value = caughtStateOf(profile, decision.caught)
             is FoldGate.Decision.Confirm ->
                 mutableState.value = AccountState.Folding(profile, FoldStep.Confirm(decision.waiting))
         }
     }
 
-    private suspend fun open() {
-        val current = user ?: return
-        fold.settle(current.id)
-        register()
-    }
-
-    private suspend fun register() {
-        val current = user ?: return
-        val profile = AccountProfile.of(current, signedInWith)
-        mutableState.update { AccountState.SignedIn(profile, Registration.Registering, signedInHosts(it)) }
-        try {
-            when (val decision = fold.beforeJoining(signer.key)) {
-                FoldGate.Decision.Open -> Unit
-                is FoldGate.Decision.Ask -> {
-                    mutableState.value = caughtState(profile, decision.caught)
-                    return
-                }
-                is FoldGate.Decision.Confirm -> return
-            }
-            val challenge = api.challenge()
-            val signature = signer.signRegistration(challenge.nonce, current.id)
-            val replaces = signer.replacedKeys().filter { it != signer.key }.takeIf { it.isNotEmpty() }
-            val phone =
-                api.register(
-                    DeviceRegistration(
-                        key = signer.key,
-                        role = DeviceRole.Client,
-                        name = signer.name.take(MAX_NAME),
-                        platform = DevicePlatform.Android,
-                        replaces = replaces,
-                        installationId = signer.installationId,
-                        nonce = challenge.nonce,
-                        signature = signature,
-                    ),
-                )
-            if (replaces != null) signer.clearReplacedKeys(replaces)
-            attempt = 0
-            mutableState.update { AccountState.SignedIn(profile, Registration.Registered, signedInHosts(it)) }
-            parseIsoEpochMs(phone.createdAt)?.let(mutablePhoneRegistered::tryEmit)
-            hosts.read()
-            if (inFront) live.start()
-        } catch (deleting: AccountDeleting) {
-            mutableState.value = AccountState.Deleted(profile, deleting.deletesAt)
-        } catch (problem: AccountProblem) {
-            if (problem.code == ApiCode.ADDRESS_PROVEN) return later { askAgain() }
-            val retrying = problem.retryable
-            mutableState.update {
-                AccountState.SignedIn(profile, Registration.Failed(problemText(problem), retrying), signedInHosts(it))
-            }
-            if (retrying) later { register() }
+    private val open: suspend () -> Unit = {
+        val current = user
+        if (current != null) {
+            fold.settle(current.id)
+            register()
         }
     }
 
-    private fun later(work: suspend () -> Unit) {
-        retry?.cancel()
-        val wait = retryDelayMillis(attempt++, Random.nextDouble())
-        retry =
-            scope.launch {
-                delay(wait)
-                work()
+    private suspend fun register() {
+        val userId = currentUserId ?: return
+        val profile = currentProfile ?: return
+        when (
+            val outcome =
+                performDeviceRegistration(
+                    userId = userId,
+                    profile = profile,
+                    isOidc = oidcClient != null,
+                    api = api,
+                    fold = fold,
+                    signer = signer,
+                    mutableState = mutableState,
+                )
+        ) {
+            is RegisterOutcome.Registered -> {
+                attempt = 0
+                outcome.createdAtMs?.let(mutablePhoneRegistered::tryEmit)
+                hosts.read()
+                if (inFront) live.start()
             }
+            RegisterOutcome.AskAgainLater, RegisterOutcome.RetryLater -> {
+                retry?.cancel()
+                val wait = retryDelayMillis(attempt++, Random.nextDouble())
+                retry =
+                    scope.launch {
+                        delay(wait)
+                        if (outcome == RegisterOutcome.AskAgainLater) askAgain() else register()
+                    }
+            }
+            RegisterOutcome.Stop -> Unit
+        }
     }
 
     private val registered: Boolean
@@ -377,13 +395,5 @@ class AccountStore(
 
     private companion object {
         const val SAVED = "sikemux.account"
-        const val MAX_NAME = 64
-
-        fun parseIsoEpochMs(text: String): Long? =
-            try {
-                Instant.parse(text).toEpochMilli()
-            } catch (_: DateTimeParseException) {
-                null
-            }
     }
 }

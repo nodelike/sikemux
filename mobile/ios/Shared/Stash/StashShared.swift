@@ -9,7 +9,29 @@ struct ShareSnapshot: Codable, Equatable {
         let project: String
         let chatId: String
         let provider: String
+        let serverId: String?
+        let apiUrl: String?
         var id: String { "\(host):\(projectId)" }
+
+        init(
+            host: String,
+            hostName: String,
+            projectId: String,
+            project: String,
+            chatId: String,
+            provider: String,
+            serverId: String? = nil,
+            apiUrl: String? = nil
+        ) {
+            self.host = host
+            self.hostName = hostName
+            self.projectId = projectId
+            self.project = project
+            self.chatId = chatId
+            self.provider = provider
+            self.serverId = serverId
+            self.apiUrl = apiUrl
+        }
     }
 
     let apiUrl: String
@@ -77,23 +99,30 @@ enum StashShared {
         }
     }
 
-    static func setKey(_ hex: String?) {
-        keychain.delete(keyAccount)
+    static func setKey(_ hex: String?, serverId: String? = nil) {
+        let account = keyAccountName(for: serverId)
+        keychain.delete(account)
         guard let hex else { return }
         do {
-            try keychain.write(keyAccount, hex)
+            try keychain.write(account, hex)
         } catch {
             print("sikemux: could not give the share extension this phone's key: \(error)")
         }
     }
 
-    static func key() -> String? {
+    static func key(serverId: String? = nil) -> String? {
+        let account = keyAccountName(for: serverId)
         do {
-            return try keychain.read(keyAccount)
+            return try keychain.read(account)
         } catch {
             print("sikemux: could not read this phone's key: \(error)")
             return nil
         }
+    }
+
+    private static func keyAccountName(for serverId: String?) -> String {
+        guard let serverId, !serverId.isEmpty, serverId != "cloud" else { return keyAccount }
+        return "\(keyAccount).\(serverId)"
     }
 
     private static var keychain: Keychain { Keychain(service: "sikemux.stash", group: keychainGroup()) }

@@ -34,8 +34,21 @@ enum ShareExtension {
 
     static func signIn() {
         signedIn = true
-        do { StashShared.setKey(try Identity.shared.keyHex()) } catch {
-            log.error("could not hand the share extension the key of this phone: \(error, privacy: .public)")
+        let registry = ServerRegistry.shared
+        let activePlane = registry.activePlane
+        do {
+            StashShared.setKey(try activePlane.identity.keyHex())
+        } catch {
+            log.error("could not hand the share extension the active server key: \(error, privacy: .public)")
+        }
+        for plane in registry.planes where plane.isSignedIn {
+            do {
+                StashShared.setKey(try plane.identity.keyHex(), serverId: plane.serverId.rawValue)
+            } catch {
+                log.error(
+                    "could not hand the share extension key for \(plane.serverId.rawValue, privacy: .public): \(error, privacy: .public)"
+                )
+            }
         }
         write()
     }
@@ -46,6 +59,9 @@ enum ShareExtension {
         written = nil
         StashShared.write(nil)
         StashShared.setKey(nil)
+        for plane in ServerRegistry.shared.planes {
+            StashShared.setKey(nil, serverId: plane.serverId.rawValue)
+        }
     }
 
     /// A host sent a new view, which may change its project chiefs.
@@ -70,8 +86,9 @@ enum ShareExtension {
     /// One row per project that has a chief across every host this phone has full access to, ordered with
     /// the project the phone last had open first, then most recently active.
     private static func write() {
+        let defaultApiUrl = ServerRegistry.shared.activePlane.origin.absoluteString
         if Lock.shared.on {
-            let next = ShareSnapshot(apiUrl: Config.apiUrl.absoluteString, chiefs: [], locked: true)
+            let next = ShareSnapshot(apiUrl: defaultApiUrl, chiefs: [], locked: true)
             guard next != written else { return }
             StashShared.write(next)
             written = next
@@ -81,6 +98,9 @@ enum ShareExtension {
         var order = 0
         for device in Hub.shared.devices where device.access == .full {
             guard let view = Hub.shared.live(device.core).view else { continue }
+            let plane = ServerRegistry.shared.plane(forServerId: device.owningServerId)
+            let serverId = plane.serverId.rawValue
+            let serverApiUrl = plane.origin.absoluteString
             var seenProjects = Set<String>()
             for project in view.workspace.projects {
                 guard let chatId = project.chief, project.chiefHome == nil else { continue }
@@ -100,7 +120,8 @@ enum ShareExtension {
                     (
                         ShareSnapshot.Chief(
                             host: device.core, hostName: device.displayName, projectId: project.id,
-                            project: project.name, chatId: chatId, provider: provider),
+                            project: project.name, chatId: chatId, provider: provider,
+                            serverId: serverId, apiUrl: serverApiUrl),
                         at,
                         order
                     ))
@@ -115,7 +136,8 @@ enum ShareExtension {
                     (
                         ShareSnapshot.Chief(
                             host: device.core, hostName: device.displayName, projectId: projectId,
-                            project: projectName, chatId: shown.agentId, provider: shown.cli),
+                            project: projectName, chatId: shown.agentId, provider: shown.cli,
+                            serverId: serverId, apiUrl: serverApiUrl),
                         shown.activeAt ?? 0,
                         order
                     ))
@@ -135,7 +157,7 @@ enum ShareExtension {
         }
         // Hosts not reached yet since launch know no chiefs; the last ones written stay until one is.
         if found.isEmpty, let written, !written.locked { return }
-        let next = ShareSnapshot(apiUrl: Config.apiUrl.absoluteString, chiefs: found.map(\.chief), locked: false)
+        let next = ShareSnapshot(apiUrl: defaultApiUrl, chiefs: found.map(\.chief), locked: false)
         guard next != written else { return }
         StashShared.write(next)
         written = next

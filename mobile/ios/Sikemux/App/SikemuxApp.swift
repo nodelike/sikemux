@@ -6,6 +6,7 @@ struct SikemuxApp: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) private var delegate
 
     init() {
+        Hub.shared.deviceResolver = ServerRegistry.shared
         CrashReports.shared.start()
     }
 
@@ -25,6 +26,7 @@ struct RootView: View {
     @Environment(\.scenePhase) private var scene
     @Bindable private var router = Router.shared
     private let account = Account.shared
+    private let registry = ServerRegistry.shared
     private let hub = Hub.shared
     private let session = AccountSession.shared
     private let fold = Fold.shared
@@ -90,31 +92,36 @@ struct RootView: View {
         }
         .onChange(of: account.state, initial: true) { _, state in
             session.follow(account.userId)
+            registry.syncSnapshot()
             CrashReports.shared.follow(account: account.userId)
-            if state != .loading { lock.follow(signedIn: account.isSignedIn) }
+            if state != .loading { lock.follow(signedIn: account.isSignedIn || registry.hasSignedInServer) }
+        }
+        .onChange(of: registry.hasSignedInServer) { _, signedIn in
+            if account.state != .loading { lock.follow(signedIn: account.isSignedIn || signedIn) }
         }
         .onChange(of: scene) { _, phase in
             if phase == .active {
-                session.foreground()
+                registry.foregroundAll()
             } else if phase == .background {
-                session.background()
+                registry.backgroundAll()
                 VoiceStore.shared.handleBackground()
             }
         }
         .onChange(of: network.updateRequired) { _, required in
-            if required != nil { Identity.shared.goOffline() }
+            if required != nil { registry.goOfflineAll() }
         }
         .task {
             Task { _ = await Network.shared.relays() }
             await account.load()
+            await registry.loadAll()
             await hub.reloadDevices()
             #if DEBUG
                 if let url = Showcase.opening { Router.shared.open(url) }
             #endif
         }
         .notificationsOffer()
-        .task(id: account.isSignedIn) {
-            guard account.isSignedIn else { return }
+        .task(id: account.isSignedIn || registry.hasSignedInServer) {
+            guard account.isSignedIn || registry.hasSignedInServer else { return }
             ShareExtension.signIn()
             Glances.signIn()
             StashStore.shared.start()
@@ -124,10 +131,10 @@ struct RootView: View {
 
     @ViewBuilder
     private var screens: some View {
-        switch account.state {
-        case .loading:
+        let signedIn = account.isSignedIn || registry.hasSignedInServer
+        if account.state == .loading && !registry.hasSignedInServer {
             EmptyView()
-        case .signedOut:
+        } else if !signedIn {
             if let farewell = session.farewell {
                 FarewellScreen(farewell: farewell)
             } else {
@@ -136,13 +143,13 @@ struct RootView: View {
                         .navigationDestination(for: Route.self) { ScreenFor(route: $0) }
                 }
             }
-        case .signedIn:
+        } else {
             if !lock.opened {
                 if lock.on { LockScreen() }
             } else {
-                if fold.gate != .open {
+                if account.isSignedIn && fold.gate != .open {
                     FoldScreen(gate: fold.gate)
-                } else if case .deleting(let deletesAt) = session.status {
+                } else if account.isSignedIn, case .deleting(let deletesAt) = session.status {
                     RestoreAccountScreen(deletesAt: deletesAt)
                 } else if hub.loaded {
                     NavigationStack(path: $router.path) {
@@ -188,7 +195,8 @@ struct ScreenFor: View {
         case .pairing(let core): HostScoped(core: core) { PairingScreen(core: core) }
         case .hostSignIn: HostSignInScreen()
         case .deleteAccount: DeleteAccountScreen()
-        case .share(let id, let key): ShareScreen(id: id, key: key)
+        case .share(let id, let key, let serverOrigin):
+            ShareScreen(id: id, key: key, serverOrigin: serverOrigin)
         case .signIn: SignInScreen()
         }
     }

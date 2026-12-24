@@ -4,10 +4,11 @@ import SwiftUI
 struct ShareScreen: View {
     let id: String
     let key: String?
+    var serverOrigin: String? = nil
 
     var body: some View {
         if let link = SharedChatLink(id: id, key: key) {
-            Watching(link: link).id(link.id)
+            Watching(link: link, serverOrigin: serverOrigin).id(link.id)
         } else {
             Screen {
                 Nav("Shared chat")
@@ -39,8 +40,8 @@ private struct Watching: View {
     @State private var scroll = TranscriptScroll()
     @State private var since = Date()
 
-    init(link: SharedChatLink) {
-        let session = ShareSession(link: link)
+    init(link: SharedChatLink, serverOrigin: String? = nil) {
+        let session = ShareSession(link: link, serverOrigin: serverOrigin)
         _session = State(initialValue: session)
         _context = State(initialValue: Self.context(session, provider: "agent"))
     }

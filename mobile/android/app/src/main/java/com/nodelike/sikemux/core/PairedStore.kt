@@ -41,7 +41,10 @@ data class PairedDevice(
     val backdrop: PairedBackdrop? = null,
     val lastSeen: Long? = null,
     val directAddress: String? = null,
+    val serverId: String = ServerId.CLOUD_VALUE,
 ) {
+    val owningServerId: ServerId
+        get() = ServerId(serverId.ifBlank { ServerId.CLOUD_VALUE })
     val displayName: String
         get() = name?.takeIf { it.isNotBlank() } ?: "Host ${core.take(8)}"
 

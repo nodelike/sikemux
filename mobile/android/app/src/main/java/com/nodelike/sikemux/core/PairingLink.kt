@@ -11,15 +11,22 @@ sealed interface PairingLink {
         val name: String? = null,
         val ticketJson: String? = null,
         val address: String? = null,
+        val serverOrigin: String? = null,
     ) : PairingLink
 
     data class HostSignIn(
         val code: String?,
+        val serverOrigin: String? = null,
     ) : PairingLink
 
     data class ShareChat(
         val shareId: String,
         val fragmentKey: String,
+        val serverOrigin: String? = null,
+    ) : PairingLink
+
+    data class Server(
+        val invite: ServerInvite,
     ) : PairingLink
 
     companion object {
@@ -38,10 +45,11 @@ sealed interface PairingLink {
             val segments = extractSegments(scheme, uri)
             val query = parseQuery(uri.rawQuery)
             return when (segments.firstOrNull()?.lowercase()) {
+                "server" -> ServerInviteUri.parse(raw)?.let(PairingLink::Server)
                 "pair", "join" -> parsePair(segments, query)
                 "device" -> parseDevicePairing(segments, query)
                 "host-sign-in" -> parseHostSignIn(query)
-                "share" -> parseShare(segments, uri.rawFragment)
+                "share" -> parseShare(segments, query, uri.rawFragment)
                 else -> null
             }
         }
@@ -73,6 +81,7 @@ sealed interface PairingLink {
                 name = query["name"]?.trim()?.takeIf { it.isNotEmpty() },
                 ticketJson = query["ticket"]?.trim()?.takeIf { it.isNotEmpty() },
                 address = query["addr"]?.trim()?.takeIf { it.isNotEmpty() },
+                serverOrigin = query["server"]?.let(ServerId::canonicalOrigin),
             )
         }
 
@@ -88,21 +97,30 @@ sealed interface PairingLink {
                 name = query["name"]?.trim()?.takeIf { it.isNotEmpty() },
                 ticketJson = query["ticket"]?.trim()?.takeIf { it.isNotEmpty() },
                 address = query["addr"]?.trim()?.takeIf { it.isNotEmpty() },
+                serverOrigin = query["server"]?.let(ServerId::canonicalOrigin),
             )
         }
 
         private fun parseHostSignIn(query: Map<String, String>): HostSignIn {
             val normalized = query["code"]?.trim()?.uppercase()?.takeIf { HOST_CODE_REGEX.matches(it) }
-            return HostSignIn(code = normalized)
+            return HostSignIn(
+                code = normalized,
+                serverOrigin = query["server"]?.let(ServerId::canonicalOrigin),
+            )
         }
 
         private fun parseShare(
             segments: List<String>,
+            query: Map<String, String>,
             rawFragment: String?,
         ): ShareChat? {
             val shareId = segments.getOrNull(1)?.trim()?.takeIf { it.isNotEmpty() } ?: return null
             val key = rawFragment?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-            return ShareChat(shareId = shareId, fragmentKey = key)
+            return ShareChat(
+                shareId = shareId,
+                fragmentKey = key,
+                serverOrigin = query["server"]?.let(ServerId::canonicalOrigin),
+            )
         }
 
         private fun parseQuery(rawQuery: String?): Map<String, String> {
