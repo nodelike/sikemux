@@ -427,3 +427,222 @@ async fn unowned_task_waiting_on_open_ask_or_vault_request_is_not_nudged() {
     assert_eq!(notes.len(), 1);
     assert!(notes[0].text.contains("raise an ask or vault_request"));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn landed_onto_pr_base_or_pushed_to_origin_suppresses_false_nags() {
+    let core = Core::new(Default::default(), None).unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let origin = root.path().join("origin.git");
+    std::fs::create_dir_all(&origin).unwrap();
+    git(&origin, &["init", "--bare", "-q"]);
+
+    let repo = root.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let project = project(&core, &repo).await;
+    git(
+        &repo,
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    );
+    git(&repo, &["push", "-q", "-u", "origin", "main"]);
+    let path = project.path.to_string_lossy().into_owned();
+
+    // Create lead's unmerged PR branch off main.
+    let lead_tree = root.path().join("lead-pr");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feat/pr-457",
+            lead_tree.to_str().unwrap(),
+            "main",
+        ],
+    );
+    git(
+        &lead_tree,
+        &["commit", "-q", "--allow-empty", "-m", "pr base commit"],
+    );
+
+    // Worker 1 is cut from feat/pr-457 and has an unlanded commit.
+    let w1_tree = root.path().join("worker-1");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feat/worker-1",
+            w1_tree.to_str().unwrap(),
+            "feat/pr-457",
+        ],
+    );
+    let w1_start = Git::quick(&w1_tree)
+        .trimmed(&["rev-parse", "HEAD"])
+        .unwrap();
+    git(
+        &w1_tree,
+        &["commit", "-q", "--allow-empty", "-m", "worker 1 commit"],
+    );
+
+    name(&core, "lead", &path, None);
+    open(&core, "lead", &project.id, &lead_tree, None);
+    name(&core, "worker-1", &path, Some("lead"));
+    let w1_agent = json!({
+        "id": "worker-1",
+        "provider": "claude",
+        "project": project.id,
+        "cwd": w1_tree,
+        "title": "worker-1",
+        "lead": "lead",
+        "permissionMode": "auto",
+        "worktree": {
+            "repo": repo,
+            "path": w1_tree,
+            "branch": "feat/worker-1",
+            "base": "feat/pr-457",
+            "startSha": w1_start,
+        },
+    })
+    .as_object()
+    .cloned()
+    .unwrap();
+    core.workspaces().put_agent_draft(w1_agent).unwrap();
+    core.inbox().started("worker-1");
+    core.inbox().ended("worker-1", None, None);
+    core.inbox().keep_work(
+        "worker-1",
+        Work {
+            changes: WorkAt::Committed,
+            head: None,
+            head_at: None,
+            project: path.clone(),
+            can_try: false,
+            own: Vec::new(),
+            shared: 0,
+        },
+    );
+
+    // Before landing onto feat/pr-457, the nag points at feat/pr-457 (not origin/main).
+    assert_eq!(
+        left_by_close(&core, "worker-1", "@Worker1").as_deref(),
+        Some("@Worker1 left a commit off feat/pr-457, and nothing tells anyone of them now.")
+    );
+
+    // Once landed onto feat/pr-457 (still unmerged into origin/main), no nag at all.
+    git(&lead_tree, &["merge", "-q", "--ff-only", "feat/worker-1"]);
+    let w1_head = Git::quick(&w1_tree)
+        .trimmed(&["rev-parse", "HEAD"])
+        .unwrap();
+    let w1 = core.workspaces().agent("worker-1").unwrap();
+    assert!(crate::server::turn_state::landed(
+        &core,
+        &path,
+        w1.worktree.as_ref(),
+        &w1_head
+    ));
+    assert_eq!(left_by_close(&core, "worker-1", "@Worker1"), None);
+    let ended_at = core.inbox().ending("worker-1").and_then(|e| e.at).unwrap();
+    let turns = HashMap::from([(
+        "worker-1".to_owned(),
+        crate::server::turn_state::now(&core, "worker-1").unwrap(),
+    )]);
+    let mut seen = HashMap::new();
+    let (left, _) = read(&core, &turns, &mut seen, ended_at + GRACE_MS + 60_000);
+    assert!(
+        left.is_empty(),
+        "landed-to-PR-branch worker must not emit idle nag"
+    );
+
+    // Worker 2 pushes its own branch to origin/feat/worker-2 (still unmerged into origin/main).
+    let w2_tree = root.path().join("worker-2");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feat/worker-2",
+            w2_tree.to_str().unwrap(),
+            "main",
+        ],
+    );
+    let w2_start = Git::quick(&w2_tree)
+        .trimmed(&["rev-parse", "HEAD"])
+        .unwrap();
+    git(
+        &w2_tree,
+        &["commit", "-q", "--allow-empty", "-m", "worker 2 pr commit"],
+    );
+    name(&core, "worker-2", &path, Some("lead"));
+    let w2_agent = json!({
+        "id": "worker-2",
+        "provider": "claude",
+        "project": project.id,
+        "cwd": w2_tree,
+        "title": "worker-2",
+        "lead": "lead",
+        "permissionMode": "auto",
+        "worktree": {
+            "repo": repo,
+            "path": w2_tree,
+            "branch": "feat/worker-2",
+            "base": "main",
+            "startSha": w2_start,
+        },
+    })
+    .as_object()
+    .cloned()
+    .unwrap();
+    core.workspaces().put_agent_draft(w2_agent).unwrap();
+    core.inbox().started("worker-2");
+    core.inbox().ended("worker-2", None, None);
+    core.inbox().keep_work(
+        "worker-2",
+        Work {
+            changes: WorkAt::Committed,
+            head: None,
+            head_at: None,
+            project: path,
+            can_try: false,
+            own: Vec::new(),
+            shared: 0,
+        },
+    );
+
+    // Before push: flags off origin/main.
+    assert_eq!(
+        left_by_close(&core, "worker-2", "@Worker2").as_deref(),
+        Some("@Worker2 left a commit off origin/main, and nothing tells anyone of them now.")
+    );
+
+    // After pushing to origin/feat/worker-2: no idle nag and no close-time nag.
+    git(&w2_tree, &["push", "-q", "-u", "origin", "feat/worker-2"]);
+    assert_eq!(left_by_close(&core, "worker-2", "@Worker2"), None);
+    let w2_turns = HashMap::from([(
+        "worker-2".to_owned(),
+        crate::server::turn_state::now(&core, "worker-2").unwrap(),
+    )]);
+    let (left, _) = read(&core, &w2_turns, &mut seen, ended_at + GRACE_MS + 60_000);
+    assert!(
+        left.is_empty(),
+        "pushed worker branch must not emit idle nag"
+    );
+
+    // A new unpushed commit on top flags only against origin/feat/worker-2, then clears on push.
+    git(
+        &w2_tree,
+        &["commit", "-q", "--allow-empty", "-m", "follow-up commit"],
+    );
+    assert_eq!(
+        left_by_close(&core, "worker-2", "@Worker2").as_deref(),
+        Some(
+            "@Worker2 left a commit off origin/feat/worker-2, and nothing tells anyone of them now."
+        )
+    );
+    git(&w2_tree, &["push", "-q", "origin", "feat/worker-2"]);
+    assert_eq!(left_by_close(&core, "worker-2", "@Worker2"), None);
+}
