@@ -1,5 +1,5 @@
 //! A quiet stretch's trace: each background wake as a line saying what woke the agent, over the
-//! thoughts and tool calls it made, hung off one hairline spine. A wake is drawn on its own row,
+//! thoughts and tool calls it made, hung off one hairline rail. A wake is drawn on its own row,
 //! so a long stretch stays as cheap to scroll as the rows it folds.
 
 use gpui_kit::prelude::FluentBuilder;
@@ -13,7 +13,7 @@ use sikemux_view::chat::{
 };
 use sikemux_view::prefs::ChatDetail;
 
-use super::trace::{self, RAIL, RAIL_GAP};
+use super::trace::{self, Mark, RAIL, RAIL_GAP, TAIL};
 use super::{ChatRow, Drawn};
 use crate::icons::Icon;
 use crate::theme::{self, Tokens, TEXT_2XS_H, TEXT_3XS_H, TEXT_XS_H};
@@ -23,11 +23,9 @@ const HEAD: f32 = 20.;
 /// The space between two causes of one wake, and how much of a cause's line its mark takes.
 const HEAD_GAP: f32 = 3.;
 const NODE: f32 = 18.;
-/// The space above a wake and below it, which the spine runs through.
+/// The space above a wake and below it, which the rail runs through.
 const ABOVE: f32 = 5.;
 const BELOW: f32 = 4.;
-/// How far short of the last wake's foot the spine stops.
-const SPINE_FOOT: f32 = 6.;
 
 /// How many wakes a stretch folds, as its line says after how long it worked.
 pub(super) fn wakes_said(stretch: &WorkStretch) -> String {
@@ -60,7 +58,7 @@ fn shows_entries(wake: &WorkWake, detail: ChatDetail, looks: &Drawn) -> bool {
     detail != ChatDetail::Compact || looks.reading.opened.contains(&wake_key(wake))
 }
 
-/// The wake drawn on row `ix`, with the spine joining it to the wakes before and after.
+/// The wake drawn on row `ix`, with the rail joining it to the wakes before and after.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn wake(
     rows: &[ChatRow],
@@ -74,32 +72,8 @@ pub(super) fn wake(
 ) -> AnyElement {
     let detail = super::detail::current(cx);
     let open = shows_entries(wake, detail, looks) && !wake.entries.is_empty();
-    let spine = looks.rule;
-    let line = |shown: bool| div().w(px(1.)).when(shown, |line| line.bg(spine));
-    let heads = wake.causes.len().max(1);
-    let edge = (HEAD - NODE) / 2.;
-    let rail = div()
-        .w(px(RAIL))
-        .flex_none()
-        .flex()
-        .flex_col()
-        .items_center()
-        .child(line(!first).h(px(ABOVE + edge)))
-        .children((0..heads).flat_map(|at| {
-            let joint = (at > 0).then(|| line(true).h(px(HEAD_GAP + 2. * edge)));
-            let mark = div()
-                .h(px(NODE))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(node(wake.causes.get(at), looks, cx));
-            joint.into_iter().chain([mark])
-        }))
-        .child(
-            line(!last || open)
-                .flex_1()
-                .when(last, |line| line.mb(px(BELOW + SPINE_FOOT))),
-        );
+    let rule = looks.rule;
+    let line = |shown: bool| div().w(px(1.)).when(shown, |line| line.bg(rule));
     let meta = meta(wake, looks, cx);
     let mut heads: Vec<Div> = match wake.causes.is_empty() {
         true => vec![head(None, looks)],
@@ -138,6 +112,7 @@ pub(super) fn wake(
             .test_support()
             .into_any_element(),
     };
+    let mut dots = trace::Dots::default();
     let body = super::rows::unfolding(
         &format!("wake-body:{}", wake.id),
         open,
@@ -147,20 +122,41 @@ pub(super) fn wake(
             let width = width.map(|width| width - px(RAIL + RAIL_GAP));
             let word = word_column(looks.reading.row_index.stretch(rows, fold), wake);
             let mut from = ix;
-            let entries: Vec<AnyElement> = (wake.entries.iter())
+            let entries = (wake.entries.iter())
                 .filter_map(|entry| {
                     let at = (rows, &mut from, fold);
                     self::entry(at, entry, (word, width), looks, window, cx)
                 })
                 .collect();
-            div()
-                .pt(px(3.))
-                .flex()
-                .flex_col()
-                .min_w_0()
-                .children(entries)
+            let (entries, beside) = trace::stack(entries);
+            dots = beside;
+            entries.pt(px(3.))
         },
     );
+    let causes = wake.causes.len().max(1);
+    let edge = (HEAD - NODE) / 2.;
+    let rail = div()
+        .w(px(RAIL))
+        .flex_none()
+        .flex()
+        .flex_col()
+        .items_center()
+        .child(line(!first).h(px(ABOVE + edge)))
+        .children((0..causes).flat_map(|at| {
+            let joint = (at > 0).then(|| line(true).h(px(HEAD_GAP + 2. * edge)));
+            let mark = div()
+                .h(px(NODE))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(node(wake.causes.get(at), looks, cx));
+            joint.into_iter().chain([mark])
+        }))
+        .children((!last || open).then(|| {
+            trace::rail(dots, last, rule)
+                .flex_1()
+                .when(last, |rail| rail.mb(px(BELOW - TAIL)))
+        }));
     div()
         .w_full()
         .min_w_0()
@@ -189,7 +185,7 @@ fn said_of(wake: &WorkWake) -> String {
     }
 }
 
-/// What stands on the spine for a wake's cause: a trigger's timer, the mark of who wrote, or a
+/// What stands on the rail for a wake's cause: a trigger's timer, the mark of who wrote, or a
 /// dot where nothing says what woke the agent.
 fn node(cause: Option<&WakeCause>, looks: &Drawn, cx: &App) -> AnyElement {
     let dot = || {
@@ -293,10 +289,11 @@ fn entry(
     looks: &Drawn,
     window: &mut Window,
     cx: &mut App,
-) -> Option<AnyElement> {
-    match entry {
+) -> Option<(Mark, AnyElement)> {
+    let drawn = match entry {
         WakeEntry::Thought { part_id, text, .. } => {
-            Some(trace::thought(part_id, text, width, looks, window, cx))
+            let thought = trace::thought(part_id, text, false, width, looks, window, cx);
+            return Some((Mark::Dot, thought));
         }
         WakeEntry::Tool {
             row_id,
@@ -309,7 +306,17 @@ fn entry(
         } => {
             let drawn = part_of(rows, from, fold, row_id, part_id).and_then(|(row, part)| {
                 let named = &row.message.named;
-                trace::call(row_id, part, named, Some(verb), word, looks, window, cx)
+                trace::call(
+                    row_id,
+                    part,
+                    named,
+                    Some(verb),
+                    false,
+                    word,
+                    looks,
+                    window,
+                    cx,
+                )
             });
             // A call whose row the chat no longer holds still says what it was.
             drawn.or_else(|| {
@@ -330,7 +337,8 @@ fn entry(
                         took.and_then(trace::took)
                             .map(|took| took.into_any_element()),
                     ));
-                Some(trace::line(lead, about, Some(end), looks).into_any_element())
+                let mark = (Mark::Tick, false);
+                Some(trace::line(mark, Some(lead), about, Some(end), looks).into_any_element())
             })
         }
         WakeEntry::Subagent {
@@ -347,7 +355,8 @@ fn entry(
             cx,
         )),
         WakeEntry::Unknown => None,
-    }
+    };
+    drawn.map(|drawn| (Mark::Tick, drawn))
 }
 
 /// The row and the part an entry was made from, looked for among the stretch's rows from `from`

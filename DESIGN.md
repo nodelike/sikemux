@@ -90,14 +90,19 @@ made for other apps.
   until pressed, and work that a reply, a steer or a mid-turn message cuts off keeps a line
   of its own. The matrix honors reduced motion and sleeps at 0 Hz when settled.
 - The trace is one flat list wherever work opens (a turn, live work, each wake of a quiet
-  stretch), hung off one neutral hairline spine under the slot (never a colour on the row's
-  left edge): no branches, no cards, no fold inside the fold. A call is one row: its icon at
-  13 and its word in mono, both in the colour of what it did, what it was about, then `×N`
-  and how long it took in mono 10.5 in one right-hand column (nothing under a second, a
-  clock while it runs). No word names the kind of tool; the icon carries it, with a tooltip
-  on Mac and the spoken label on phones. A thought is plain prose in muted ink, 12 on an 18
-  line from the words' column to the right edge, with no label, rule or button, held to two
-  lines with `more`. Only an opened output has a fill.
+  stretch), hung off one neutral hairline rail under the slot (never a colour on the row's
+  left edge): no branches, no cards, no fold inside the fold. A 5 dot in quiet ink stands on
+  the rail beside each thought, the rail left open around it, and a 9 tick reaches from the
+  rail towards each call and fades to nothing, lit while its row is pointed at. The rail
+  runs from the fold's line, or from the first dot or tick where there is none, and fades
+  out over its last 44 where the work ends. While the turn runs, the newest row's dot or
+  tick is the accent. A call is one row: its icon at 13 and its word in mono, both in the
+  colour of what it did, what it was about, then `×N` and how long it took in mono 10.5 in
+  one right-hand column (nothing under a second, a clock while it runs). No word names the
+  kind of tool; the icon carries it, with a tooltip on Mac and the spoken label on phones. A
+  thought is plain prose in muted ink, 12 on an 18 line from the icons' column to the right
+  edge, 10 clear of what came before it, with no label, rule or button, held to two lines
+  with `more`. Only an opened output has a fill.
 - A subagent is one row (its mark, its name, its task, how it stands) that opens the
   subagent's own chat over the pane, with a way back. It never unfolds in place.
 - A quiet stretch is a run of background wakes (triggers, letters between agents, Sikemux's
