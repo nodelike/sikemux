@@ -247,7 +247,7 @@ impl Told for ChatTelling {
     }
 
     fn rotates(&self) -> bool {
-        self.chat.chief()
+        self.chat.is_persistent()
             && (self.chat.core.upgrade()).is_some_and(|core| super::super::rotation::on(&core))
     }
 
@@ -970,13 +970,31 @@ pub async fn run<B: Backend>(
                 return Ok(running.hand_over(reply).await);
             }
             Woke::Command(Some(ChatCommand::TakeHandoff)) => {
-                if !running.chat.working() {
+                if running.chat.working()
+                    || running.chat.prompted()
+                    || running.chat.feed.has_queued()
+                    || !commands.is_empty()
+                {
+                    running.chat.meter.compaction_failed();
+                } else if running.backend.supports_handoff() {
                     match running.take_note(commands).await {
-                        Ok(note) => running.chat.rotation.note_handoff(note),
-                        Err(error) => eprintln!("sikemux core: no handoff note was taken: {error}"),
+                        Ok(note) => {
+                            running.chat.rotation.note_handoff(note);
+                            running.chat.meter.compaction_over();
+                        }
+                        Err(error) => {
+                            running.chat.meter.compaction_failed();
+                            eprintln!("sikemux core: no handoff note was taken: {error}");
+                        }
                     }
+                } else if running.backend.supports_compact() {
+                    if let Err(error) = running.backend.compact().await {
+                        running.chat.meter.compaction_failed();
+                        eprintln!("sikemux core: an idle chat was not compacted: {error}");
+                    }
+                } else {
+                    running.chat.meter.compaction_failed();
                 }
-                running.chat.meter.compaction_over();
                 ControlFlow::Continue(())
             }
             Woke::Command(Some(ChatCommand::Compact)) => {
@@ -985,9 +1003,9 @@ pub async fn run<B: Backend>(
                     || running.chat.feed.has_queued()
                     || !commands.is_empty()
                 {
-                    running.chat.meter.compaction_over();
+                    running.chat.meter.compaction_failed();
                 } else if let Err(error) = running.backend.compact().await {
-                    running.chat.meter.compaction_over();
+                    running.chat.meter.compaction_failed();
                     eprintln!("sikemux core: an idle chat was not compacted: {error}");
                 }
                 ControlFlow::Continue(())
@@ -1081,11 +1099,15 @@ impl<B: Backend> Running<'_, B> {
         {
             return;
         }
-        let note = self.take_note(commands).await.ok();
+        let note = if self.backend.supports_handoff() {
+            self.take_note(commands).await.ok()
+        } else {
+            None
+        };
         rotation::readied(&self.chat, &session, note);
     }
 
-    /// Compacts an Antigravity chat that finished a turn at or past its 150K cap while its
+    /// Compacts an Antigravity chat that finished a turn at or past its cap while its
     /// prompt cache is still hot.
     async fn compact_over_cap(&mut self) {
         let Some(core) = self.chat.core.upgrade() else {
@@ -1095,8 +1117,8 @@ impl<B: Backend> Running<'_, B> {
             return;
         }
         if let Err(error) = self.backend.compact().await {
-            self.chat.meter.compaction_over();
-            eprintln!("sikemux core: an Antigravity chat over 150K was not compacted: {error}");
+            self.chat.meter.compaction_failed();
+            eprintln!("sikemux core: an Antigravity chat over cap was not compacted: {error}");
         }
     }
 
@@ -1147,7 +1169,7 @@ impl<B: Backend> Running<'_, B> {
             )
         });
         let brief_rev = (core.chat_above().memory_revision)(&core);
-        let brief = rotation::brief(&core, &self.chat);
+        let brief = rotation::brief_for(&core, &self.chat, B::supports_instructions(self.launch));
         if !rotation::pays(&core, &self.chat, reason, &brief.whole) {
             rotation::stays(&self.chat, self.footing());
             return;
@@ -1259,13 +1281,13 @@ impl<B: Backend> Running<'_, B> {
     /// Summarises a big chat whose prompt cache expired before its message goes, unless the
     /// person keeps the full history, so the message reads the summary rather than all of it.
     async fn summarise_first(&mut self) -> Summarise {
-        if !cap::summarises_first(&self.chat) {
+        if !self.backend.supports_compact() || !cap::summarises_first(&self.chat) {
             return Summarise::Ready;
         }
         cap::summarising(&self.chat);
         if let Err(error) = self.backend.compact().await {
             eprintln!("sikemux core: the chat goes as it is, as it was not summarised: {error}");
-            self.chat.meter.compaction_over();
+            self.chat.meter.compaction_failed();
             return Summarise::Ready;
         }
         self.wait_for_compaction().await
@@ -1383,7 +1405,8 @@ impl<B: Backend> Running<'_, B> {
         // the next message. Kept on the replay, it goes again with the message.
         let carries = !B::supports_instructions(self.launch)
             && replay.context.len() < MAX_CONTEXT_ITEMS
-            && !crate::server::chat::prompt::is_command(&replay.text);
+            && !crate::server::chat::prompt::is_command(&replay.text)
+            && !replay.context.iter().any(rotation::is_brief);
         if carries {
             if let Some(brief) = self.chat.take_brief() {
                 if let Some(core) = self.chat.core.upgrade() {
@@ -2023,7 +2046,7 @@ impl<B: Backend> Running<'_, B> {
                     let _ = reply.send(asking.await);
                 });
             }
-            ChatCommand::Compact => self.chat.meter.compaction_over(),
+            ChatCommand::Compact => self.chat.meter.compaction_failed(),
             ChatCommand::Suggest => {
                 if !self.chat.turn_running() {
                     self.backend.suggest();
@@ -2032,7 +2055,7 @@ impl<B: Backend> Running<'_, B> {
             ChatCommand::HandOver { reply } => {
                 let _ = reply.send(Err("the chat's loop hands it over itself".into()));
             }
-            ChatCommand::TakeHandoff => self.chat.meter.compaction_over(),
+            ChatCommand::TakeHandoff => self.chat.meter.compaction_failed(),
         }
         ControlFlow::Continue(())
     }

@@ -288,6 +288,17 @@ impl ChatCommand {
             _ => false,
         }
     }
+
+    /// Something that should immediately interrupt an in-flight handoff note: anything from
+    /// the person plus any incoming mailbox letter or prompt (such as an urgent worker crash
+    /// or ask report).
+    fn wakes_handoff(&self) -> bool {
+        self.is_persons()
+            || matches!(
+                self,
+                Self::Letter { .. } | Self::Prompt { .. } | Self::Steer { .. }
+            )
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1648,7 +1659,7 @@ impl Chat {
         if self.unstarted.load(Ordering::Acquire) {
             match command {
                 ChatCommand::Compact | ChatCommand::TakeHandoff => {
-                    self.meter.compaction_over();
+                    self.meter.compaction_failed();
                     return Ok(());
                 }
                 ChatCommand::Cancel
@@ -1662,9 +1673,9 @@ impl Chat {
                 _ => self.start_agent(),
             }
         }
-        let persons = command.is_persons();
+        let wakes_handoff = command.wakes_handoff();
         self.commands.send(command).map_err(|_| STOPPED)?;
-        if persons {
+        if wakes_handoff {
             self.person_came.notify_one();
         }
         Ok(())

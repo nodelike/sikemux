@@ -625,6 +625,10 @@ impl Backend for Codex {
 
     const EFFORT_MID_TURN: bool = true;
 
+    async fn compact(&mut self) -> Result<(), String> {
+        Err("Codex cannot compact quietly".to_owned())
+    }
+
     async fn start(
         launch: &ChatLaunch,
         brief: Option<&str>,

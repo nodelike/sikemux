@@ -645,6 +645,14 @@ impl Backend for Claude {
 
     const EFFORT_MID_TURN: bool = true;
 
+    fn supports_handoff(&self) -> bool {
+        self.shared.locked().tool_hook
+    }
+
+    fn supports_compact(&self) -> bool {
+        true
+    }
+
     async fn start(
         launch: &ChatLaunch,
         brief: Option<&str>,

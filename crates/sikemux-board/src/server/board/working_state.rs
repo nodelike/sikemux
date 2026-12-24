@@ -4,11 +4,11 @@
 //! Stores structured, domain-agnostic watermarks, active beliefs, open commitments,
 //! suppressed keys, and next focus across months of session rotations and host failovers.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Condvar, Mutex};
 
 use sikemux_process::sync::Locked;
 use sikemux_view::work::{
@@ -29,6 +29,109 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 pub struct WorkingStateStore {
     root: Option<PathBuf>,
     cache: Mutex<HashMap<(String, u64), WorkWorkingState>>,
+    writer: Arc<Writer>,
+}
+
+/// Persists working-state snapshots and directory rekeys on a dedicated thread so callers
+/// (including Tokio workers) never block on `sync_all()` and writes preserve cache order.
+#[derive(Default)]
+struct Writer {
+    writes: Mutex<Writes>,
+    done: Condvar,
+}
+
+#[derive(Default)]
+struct Writes {
+    waiting: VecDeque<WriteOp>,
+    writing: bool,
+}
+
+enum WriteOp {
+    Write { path: PathBuf, bytes: Vec<u8> },
+    MoveDir { from: PathBuf, to: PathBuf },
+}
+
+impl Writer {
+    fn hand_write(self: &Arc<Self>, path: PathBuf, bytes: Vec<u8>) {
+        let mut writes = self.writes.locked();
+        // Coalesce repeated writes to the same file only after any pending directory rename.
+        for op in writes.waiting.iter_mut().rev() {
+            match op {
+                WriteOp::Write {
+                    path: existing,
+                    bytes: existing_bytes,
+                } if *existing == path => {
+                    *existing_bytes = bytes;
+                    self.ensure_running(writes);
+                    return;
+                }
+                WriteOp::MoveDir { .. } => break,
+                WriteOp::Write { .. } => {}
+            }
+        }
+        writes.waiting.push_back(WriteOp::Write { path, bytes });
+        self.ensure_running(writes);
+    }
+
+    fn hand_move_dir(self: &Arc<Self>, from: PathBuf, to: PathBuf) {
+        let mut writes = self.writes.locked();
+        writes.waiting.push_back(WriteOp::MoveDir { from, to });
+        self.ensure_running(writes);
+    }
+
+    fn ensure_running(self: &Arc<Self>, mut writes: std::sync::MutexGuard<'_, Writes>) {
+        if writes.writing {
+            return;
+        }
+        writes.writing = true;
+        drop(writes);
+        let writer = self.clone();
+        let spawned = std::thread::Builder::new()
+            .name("sikemux-working-state".into())
+            .spawn(move || writer.write_all());
+        if spawned.is_err() {
+            self.write_all();
+        }
+    }
+
+    fn write_all(&self) {
+        loop {
+            let next = {
+                let mut writes = self.writes.locked();
+                let next = writes.waiting.pop_front();
+                if next.is_none() {
+                    writes.writing = false;
+                    self.done.notify_all();
+                }
+                next
+            };
+            let Some(op) = next else {
+                return;
+            };
+            match op {
+                WriteOp::Write { path, bytes } => {
+                    if let Err(error) = WorkingStateStore::write_atomic_fsync(&path, &bytes) {
+                        eprintln!(
+                            "sikemux core: working state {} was not saved: {error}",
+                            path.display()
+                        );
+                    }
+                }
+                WriteOp::MoveDir { from, to } => WorkingStateStore::move_dir_on_disk(&from, &to),
+            }
+        }
+    }
+
+    fn flush(&self) {
+        let writes = self.writes.locked();
+        drop(
+            self.done
+                .wait_while(writes, |writes| {
+                    writes.writing || !writes.waiting.is_empty()
+                })
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+    }
 }
 
 impl WorkingStateStore {
@@ -40,7 +143,12 @@ impl WorkingStateStore {
         Self {
             root,
             cache: Mutex::default(),
+            writer: Arc::default(),
         }
+    }
+
+    pub fn flush(&self) {
+        self.writer.flush();
     }
 
     fn stem(key: &str) -> String {
@@ -105,8 +213,9 @@ impl WorkingStateStore {
         Some(loaded)
     }
 
-    pub fn save(
+    fn persist_locked(
         &self,
+        cache: &mut HashMap<(String, u64), WorkWorkingState>,
         key: &str,
         mut state: WorkWorkingState,
         now: u64,
@@ -114,13 +223,21 @@ impl WorkingStateStore {
         state.schema_version = WORKING_STATE_SCHEMA_VERSION;
         enforce_bounds(&mut state, now);
         let bytes = serde_json::to_vec(&state).map_err(|error| error.to_string())?;
+        cache.insert((key.to_owned(), state.work_id), state.clone());
         if let Some(path) = self.file_for(key, state.work_id) {
-            Self::write_atomic_fsync(&path, &bytes).map_err(|error| error.to_string())?;
+            self.writer.hand_write(path, bytes);
         }
-        self.cache
-            .locked()
-            .insert((key.to_owned(), state.work_id), state.clone());
         Ok(state)
+    }
+
+    pub fn save(
+        &self,
+        key: &str,
+        state: WorkWorkingState,
+        now: u64,
+    ) -> Result<WorkWorkingState, String> {
+        let mut cache = self.cache.locked();
+        self.persist_locked(&mut cache, key, state, now)
     }
 
     pub fn apply_patch(
@@ -131,8 +248,12 @@ impl WorkingStateStore {
         patch: WorkingStatePatch,
         now: u64,
     ) -> Result<WorkWorkingState, String> {
-        let mut state = self
-            .get(key, work_id)
+        let mut cache = self.cache.locked();
+        let cache_key = (key.to_owned(), work_id);
+        let mut state = cache
+            .get(&cache_key)
+            .cloned()
+            .or_else(|| self.load_from_disk(key, work_id))
             .unwrap_or_else(|| WorkWorkingState::empty(work_id, lease_epoch, now));
         state.schema_version = WORKING_STATE_SCHEMA_VERSION;
         state.work_id = work_id;
@@ -205,7 +326,7 @@ impl WorkingStateStore {
             state.next_focus = next_focus.filter(|text| !text.trim().is_empty());
         }
 
-        self.save(key, state, now)
+        self.persist_locked(&mut cache, key, state, now)
     }
 
     /// Renders a compact structured prompt block injected when waking a standing or persistent Work.
@@ -300,9 +421,14 @@ impl WorkingStateStore {
         incoming: Vec<WorkWorkingState>,
         now: u64,
     ) -> Result<usize, String> {
+        let mut cache = self.cache.locked();
         let mut merged = 0usize;
         for state in incoming {
-            let existing = self.get(key, state.work_id);
+            let cache_key = (key.to_owned(), state.work_id);
+            let existing = cache
+                .get(&cache_key)
+                .cloned()
+                .or_else(|| self.load_from_disk(key, state.work_id));
             let dominates = match existing {
                 None => true,
                 Some(ref current) => {
@@ -311,42 +437,46 @@ impl WorkingStateStore {
                 }
             };
             if dominates {
-                self.save(key, state, now)?;
+                self.persist_locked(&mut cache, key, state, now)?;
                 merged += 1;
             }
         }
         Ok(merged)
     }
 
+    fn move_dir_on_disk(old_dir: &Path, new_dir: &Path) {
+        if old_dir.exists() && old_dir != new_dir {
+            if !new_dir.exists() {
+                let _ = std::fs::rename(old_dir, new_dir);
+            } else if let Ok(entries) = std::fs::read_dir(old_dir) {
+                for entry in entries.flatten() {
+                    let dest = new_dir.join(entry.file_name());
+                    if !dest.exists() {
+                        let _ = std::fs::rename(entry.path(), dest);
+                    }
+                }
+                let _ = std::fs::remove_dir(old_dir);
+            }
+        }
+    }
+
     pub fn rekey(&self, old_key: &str, new_key: &str) {
         if old_key == new_key {
             return;
         }
-        {
-            let mut cache = self.cache.locked();
-            let moving: Vec<((String, u64), WorkWorkingState)> = cache
-                .iter()
-                .filter(|((key, _), _)| key == old_key)
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect();
-            for ((_, work_id), state) in moving {
-                cache.remove(&(old_key.to_owned(), work_id));
-                cache.insert((new_key.to_owned(), work_id), state);
-            }
+        let mut cache = self.cache.locked();
+        let moving: Vec<((String, u64), WorkWorkingState)> = cache
+            .iter()
+            .filter(|((key, _), _)| key == old_key)
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for ((_, work_id), state) in moving {
+            cache.remove(&(old_key.to_owned(), work_id));
+            cache.insert((new_key.to_owned(), work_id), state);
         }
         if let (Some(old_dir), Some(new_dir)) = (self.dir_for(old_key), self.dir_for(new_key)) {
-            if old_dir.exists() && old_dir != new_dir {
-                if !new_dir.exists() {
-                    let _ = std::fs::rename(&old_dir, &new_dir);
-                } else if let Ok(entries) = std::fs::read_dir(&old_dir) {
-                    for entry in entries.flatten() {
-                        let dest = new_dir.join(entry.file_name());
-                        if !dest.exists() {
-                            let _ = std::fs::rename(entry.path(), dest);
-                        }
-                    }
-                    let _ = std::fs::remove_dir(&old_dir);
-                }
+            if old_dir != new_dir {
+                self.writer.hand_move_dir(old_dir, new_dir);
             }
         }
     }
@@ -516,7 +646,8 @@ mod tests {
         assert!(saved.suppressed_keys.contains_key("active-key"));
         assert!(serialized_len(&saved) <= MAX_WORKING_STATE_BYTES);
 
-        // Fresh store reloads persisted sidecar from disk.
+        // Fresh store reloads persisted sidecar from disk after async writer flushes.
+        store.flush();
         let reloaded = WorkingStateStore::new(Some(&dir.0));
         let prompt = reloaded
             .render_prompt_context("org/ops", 7, now + 100)
@@ -551,5 +682,69 @@ mod tests {
             reloaded.get("org/ops", 7).unwrap().next_focus.as_deref(),
             Some("New shed epoch focus")
         );
+    }
+
+    #[test]
+    fn apply_patch_concurrent_threads_never_lose_updates_and_rekey_preserves_order() {
+        let dir = TestDir::new("working-state-concurrent");
+        let store = Arc::new(WorkingStateStore::new(Some(&dir.0)));
+        let now = 90_000u64;
+        let workers = 16usize;
+
+        let barrier = Arc::new(std::sync::Barrier::new(workers));
+        let mut handles = Vec::with_capacity(workers);
+        for i in 0..workers {
+            let store = store.clone();
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                let mut patch = WorkingStatePatch::default();
+                patch
+                    .set_watermarks
+                    .insert(format!("wm-{i}"), format!("v-{i}"));
+                patch.upsert_commitments.push(CommitmentItem {
+                    id: format!("c-{i}"),
+                    summary: format!("Commitment {i}"),
+                    owner: Some(format!("worker-{i}")),
+                    due_at: Some(now + i as u64),
+                });
+                store
+                    .apply_patch("org/ops", 42, 1, patch, now + i as u64)
+                    .expect("apply_patch succeeds");
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("thread finished");
+        }
+
+        let live = store.get("org/ops", 42).expect("cached working state");
+        assert_eq!(live.watermarks.len(), workers);
+        assert_eq!(live.open_commitments.len(), workers);
+        for i in 0..workers {
+            assert_eq!(
+                live.watermarks.get(&format!("wm-{i}")).map(String::as_str),
+                Some(format!("v-{i}").as_str())
+            );
+        }
+
+        // Rekey immediately while async writes may still be in flight, then flush and reload.
+        store.rekey("org/ops", "org/ops-renamed");
+        store.flush();
+
+        let reloaded = WorkingStateStore::new(Some(&dir.0));
+        let persisted = reloaded
+            .get("org/ops-renamed", 42)
+            .expect("reloaded state after concurrent patches and rekey");
+        assert_eq!(persisted.watermarks.len(), workers);
+        assert_eq!(persisted.open_commitments.len(), workers);
+        for i in 0..workers {
+            assert_eq!(
+                persisted
+                    .watermarks
+                    .get(&format!("wm-{i}"))
+                    .map(String::as_str),
+                Some(format!("v-{i}").as_str())
+            );
+        }
     }
 }

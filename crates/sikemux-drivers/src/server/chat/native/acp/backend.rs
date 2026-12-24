@@ -705,6 +705,10 @@ impl Backend for Acp {
         is_antigravity(launch)
     }
 
+    fn supports_compact(&self) -> bool {
+        self.driver.antigravity && self.driver.turns.locked().native_compact
+    }
+
     async fn start(
         launch: &ChatLaunch,
         brief: Option<&str>,
