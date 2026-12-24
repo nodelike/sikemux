@@ -1,1 +1,168 @@
-Written by scripts/stamp-nightly.sh for nightlies and scripts/promote.sh for stable releases.
+# Sikemux v0.6.8
+
+Promoted from `v0.6.8-nightly.241`.
+
+## What's New
+
+- Speed up Library thumbnail capture and decoding
+- The Tasks desk is now Work: what needs you as cards you settle in place, everything else as a one-line quiet radar…
+- Add Workstream v2 core and view projection (Slice 1)
+- Notch: defer display rebuilds and avoid hiding parked islands
+- Keep harness tool dispatch arms inline in async fn dispatch
+- On Work, a task waiting on something outside (CI, a check, a run) has Check now, and work dropped today can be brought back with Undo
+- App: build the Work page without reading the busy Workbench
+- Core: match chats' outside waits to their project's Work
+- App: Work list and memo QA pass, desk band, Blocked opens itself
+- App: Work memo drops one-place trails, snoozed rows show wake time
+- App: Work rows give the line full width, memo drops repeats
+- Notch: avoid main-thread LaunchServices IPC in Panels.lookAround
+- Rundeck and other connectors now report 403 permission errors directly instead of marking the connector signed out…
+- Desktop: harden macOS TCC lifecycle, diagnostics, and DR checks
+- Chat ordered list markers stay on one line at all text scales and for lists with 100+ items
+- Browser: prevent macOS scaled viewport quadrant clipping on resize
+- The OpenCode model picker and worker startup use the supported serve command
+- OpenCode chats send their messages in the shape the installed OpenCode version expects
+- Read OpenCode 1's session events and wait for its configured models
+- Recover missing Antigravity trajectory DBs on session load
+- Signing in to an agent's default account while another account is active now rechecks the signed-in account instead of reporting it signed out
+- Antigravity sign-in on Linux without a system keyring now uses the same file token store as Sikemux's status check
+- Antigravity sign-in now shows the actual account eligibility or billing-plan error from `agy` while keeping Sign in available to try another account
+- Browser: avoid dpi scale-factor panics in Linux wry bounds
+- Antigravity: recover transient ACP auth, unknown model key, and MCP detach
+- Notch: avoid synchronous display and redundant resizes in Panels.rebuild
+- IOS chat composer supports live native voice dictation via the mic button beside Send
+- Chat turns now automatically retry with exponential backoff when network connectivity drops transiently instead of failing immediately
+- Fix empty Antigravity model and effort picker on degraded sessions
+- Remove git counts from sidebar Changes row
+- Asks no longer display verification proof badges in the list or detail header
+- Desk: restore file drag-and-drop onto composers in the desk
+- Verify artifact links at turn end and attach verified handoffs
+- Avoid indexing/slicing in turn artifact link verification
+- Board: use snapshot checkouts on non-git board trigger handoff
+- remote_mcp: fix Google OAuth, add Docs/Sheets and multi-account spaces
+- Core: match symlinked paths when resolving Foreign.project
+- Add lazy `mail` tool reference and `mail` watch filter on `trigger`
+- Mail: wire RemoteMcpManager multi-account and OAuth refresh helpers
+- Work page shows work grouped by state with a With column
+- Fix Work detail panic, split-pane layout, and visual polish
+- Polish wide Work column widths, single-line narrow filters, and film label
+- Make work-v2.film snooze click deterministic and label Handoffs toggle
+- Anchor Work overflow menu downward and keep agents out of facepiles
+- Fix Antigravity account switch auth and third-party quota selection
+- Board,core: add standing works lifecycle, run ledger, and triggers
+- Triggers: route mail triggers to standing works and taint before prompt
+- Server,protocol: add auth discovery schema and MIT EE extension seams
+- Standing work shows Watching or Paused on the Work page, with its triggers, playbook rules and recent runs on the work itself
+- Work: fade narrow filter chips, quiet open strips
+- Self-hosted Sikemux supports direct OIDC SSO on web and desktop, custom server URLs with enterprise CA bundles in Settings -> Account…
+- Wake lead immediately on worker auth and limit failures
+- Claude Code chats compact where your own `autoCompactWindow` or `CLAUDE_CODE_AUTO_COMPACT_WINDOW` says when you set one (otherwise still near 150K…
+- A speaker icon now shows on tabs, rail rows and project rows while a browser page there plays sound; click it to jump to that page
+- Preserve worker parent reports and agent_read across auto-compaction
+- Prevent duplicate account-switch asks on accounts_by_hand limits
+- Fix Antigravity spawn account selection for model-specific quota pools
+- Eval: freeze pinned brief prefix, log cache cliffs, add calibration KPIs
+- Wire v19, single-RTT workFeed/workDetail RPCs, and mobile codegen
+- Add harness-agnostic Universal Auto Mode classifier and choke points
+- Add Track 4 Phase 2 Dreaming Memory and Offline Auditor engines
+- Fix remote agent_send runOn for host-mirror and resting workers
+- Document the Chat detail setting (Quiet, Compact, Full), live thinking indicator…
+- Prefix agent handle with @ in Answered Ask wakeup spine
+- Add sikemux-sandbox and taint-coupled loopback EgressProxy
+- Core: Durable Research & Strategic Signal Memory (Phase 1A)
+- Route local model runners through the loopback proxy, surface discovered local models to leads and role routing, and enable Pi local model routing
+- Unified Mac Voice UX adds inline cleaned dictation with Parakeet offline fallback, one-tap live voice calls (Option+Space) with a Cymatics orb overlay…
+- Sim: box FileReader drains for Swift 6.3 Task sending check
+- Lazily initialize Intake HTTP client with aws-lc-rs rustls provider
+- Notch: avoid main-thread AppHang on NSOpenPanel (SIKEMUX-NOTCH-Q)
+- Pre-filter small raster and SVG icons at device pixels for 1x displays
+- Select text on any artifact and click "Add to chat" to quote it inline in the artifact's composer
+- Fix Plan limits and quota-room for expired Claude subscriptions
+- Remove MAX_AUTO_TURNS freeze and isolate waiting mail from prompts
+- Fix wait-without-wake false positive for repeating triggers
+- Cover TriggerWhen::Mail in Triggers::has_wake after rebase onto main
+- Settings -> Agents now checks for newer Antigravity CLI (`agy`) versions and prompts to update them alongside other supported agents
+- Chat: send slash commands without the core's notes
+- `/autocompact` in a Claude chat also holds for later chats on the same model, except the first one on a model name that account has not used yet
+- Chat: keep Claude model-name learning and slash-command guards accurate
+- Retry and recover agent accounts book on core reconnect
+- Fix teammate agent_read routing, board target alignment, and holder
+- Stuck core recovery now detects hangs faster, shows live restart progress with a retry fallback, and links directly to `core.log`
+- Fix transcript tool row overflow and agent batch maxItems cap
+- Webhook triggers (`webhook: true`) now accept an optional `where` object to pre-filter deliveries by HTTP headers (`header.<name>`) or dot-separated JSON body fields (`any` / `not` / scalar or list match) before spawning agents or board cards
+- Enter caller Tokio runtime in sikemux-process lane workers
+- Removed the manual "Send work request" UI action from the Teammates popover, Settings -> Team, and the Send to Teammate artifact modal
+- Fix merged MCP family tool schema parameter collisions
+- Add local model discovery, local-models.d contract, and proxy headers
+- Chat: never interrupt active turns for auto-compaction
+- Mac: trim DMG below 33 MB via 16 KB codesign pages and cold JSON
+- Add WAL in-flight checkpoints and deterministic evidence-citation gate
+- Desktop: add stale TCC cdhash recovery for Input Monitoring and Screen Recording
+- Fold consecutive quiet background wakes into one WorkStretch
+- Draw the thinking matrix bare on Mac, iPhone and Android
+- Add Phase 1A multi-server auth discovery, OS CA TLS, and client DTOs
+- Fix Linux low-RAM host memory choking and systemd-oomd kills
+- desktop_drive now supports stateId binding on coordinate actions, win.move, 7-point live visual preflight + FOCUS_OWNER checks, same-lease afterSnapshot capture…
+- Mcp: host-signed exact-call auth gate and BM25 tool discovery
+- Protocol: allow plugins.search in PLUGIN_METHODS
+- Keep chats with pending mail awake during idle sleep sweeps
+- Agents: snapshot Grok session mtimes before sorting
+- Chat: never race user turns against in-flight compaction
+- Work: draw the person's photo as a circle
+- Keep Linux agent TMPDIR short to prevent sccache SUN_LEN errors
+- Whats-new: read static release manifests before GitHub API
+- Work: exclude standing triggers and chief cross-card wait matching
+- Intake: add durable Thought Dump store, transcript RPC, and rail badge
+- App: expose typed Thought Dump Target RPC wrappers
+- App: pass Some(params) in Target::thought_list
+- The Work list is a single feed, newest first, with what needs you kept on top
+- Under All, the Work list has no headers or dividers
+- Board,core: unify work identity, subject correlation, and no-op folding
+- An answered ask in a chat is one card: the question on one line with your answer under it, and any picture you sent along
+- Calls: settle joined calls when a sibling question is already closed
+- In Quiet, pressing the live Thinking bar opens the turn's work beneath it and it folds again by itself when a reply, a steer or a message arrives
+- Pin the Worked line on interrupted work in the Claude rows fixture
+- Transfer local page previews to remote Browser Home
+- Worktree: never wipe build outputs of live agent worktrees
+- Dictation now writes inside the composer as you speak, with one row under the words to discard, keep or send them
+- Voice: dictation's level strip fills the composer's row
+- Voice: quieter ink for dictation's level strip
+- Gate messages_person_wrote on whose.person in chat prompt and steer
+- Harden board-trigger auto-close and worktree cleanup guards
+- Regenerated system-prompts reference with leaner Wave 1 prompts and corrected Layer 3 to note that sikemux-workflows is seeded on disk for on-demand loading rather than auto-injected
+- Work: deduplicate follow-up asks and restore Done/Blocked states
+- Fix thought dump dispatch failures, path lookup, and local runners
+- Repo,core: sync checked-out worktrees on land and stop false unpushed nags
+- Fold: stop classifying non-file Sikemux tools as ToolFamily::Files
+- In Quiet chat detail, a run of background wakes (triggers firing, teammates reporting back) folds to one "Worked for" line
+- Count a fold's calls by kind and time work a message cut off
+- Fold a stopped turn at once and count only real files as file work
+- In a chat, an agent's work folds behind one line that says what it is doing while it runs and what it did once it settles
+- The left rail no longer has HOSTS or a Terminal row; terminals, processes and Connect… live on the right rail's Terminals page; SSH addresses open as terminals
+- Terminals: name SSH tabs by address, label the Devices gauge
+- Fix teammate work ID collision and enrich teammate work detail
+- Give the keys to the view that fills its tab
+- Work has a search field in its header
+- On Android, dictated words now appear inside the message box as you speak, and the live call has a new look that follows your theme
+- On iPhone, dictated words now appear inside the message box as you speak, and the live call has a new look that follows your theme
+- Fix mobile dictation Parakeet backend, RPC wire mismatches, and capture
+- Core: add simultaneous multi-server ServerRegistry architecture
+- App: add typed Target RPC helpers for servers.* multi-server calls
+- Fix silently dropped typed messages in worker chats
+- Accounts: use sikemux_process for macOS dig lookup
+- Fix Android sim stale accessibility cache after Compose taps
+- Added the `consult` mid-turn frontier advisor tool (offered conditionally for fast/cheap executors) and domain-agnostic `WorkGrader` with `EmissionGuard` and `GradeReceipt` support
+- Keep working turn phase active while an older ask is open
+- Jira, Linear, Vercel, and Cloudflare now connect via official first-party Remote MCP presets (Atlassian, Linear, Vercel…
+- Settings > Servers adds more than one Sikemux server; an email finds the company's server, or paste its URL
+- Opened work in a chat marks each thought with a dot and each tool call with a tick on its line
+- Phones can sign in to several servers at once: Sikemux Cloud and any company servers, from an email address, a server URL, a QR code or an invite link
+- Sim: verify Android /data space before uninstalling on reinstall
+- Core: canonicalize symlinked project paths in server_for_project
+- Long running chats scroll back through failed calls and opened work
+- Repo: detect rebase-merged worktrees via git cherry against base
+- Empryo joins the supported coding agents with ACP chat, official installer setup, and its Mote brand mark
+- Fix Empryo signed-out status after rebase onto main
+- Use Empryo light Mote palette on light themes
+- Thoughts takes files dropped anywhere on the page and pasted pictures
+- Keep the cursor in a thought when its composer is clicked
