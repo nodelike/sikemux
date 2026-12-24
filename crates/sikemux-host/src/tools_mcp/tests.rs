@@ -2686,13 +2686,7 @@ fn agent_family_accepts_large_agent_batches_and_widens_bounds_across_actions() {
     assert_eq!(prop["items"]["maximum"], json!(500));
 }
 
-fn load_plugin_family_declaration(plugin_dir: &str) -> Value {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../plugins")
-        .join(plugin_dir)
-        .join("manifest.json");
-    let text = std::fs::read_to_string(&path).expect("plugin manifest");
-    let manifest: Value = serde_json::from_str(&text).expect("plugin JSON");
+fn merge_plugin_family_declaration(manifest: Value) -> Value {
     let tools: Vec<Tool> = manifest
         .get("tools")
         .and_then(Value::as_array)
@@ -2821,26 +2815,67 @@ fn merged_family_schemas_do_not_leak_enums_bounds_types_or_nested_item_fields() 
         );
     }
 
-    // Plugin family collisions: cloudflare.type drops zone_create's enum; jira.comments unions boolean|integer.
-    let cloudflare = load_plugin_family_declaration("cloudflare");
-    let cf_type = cloudflare
+    // Plugin family collisions: enum+free-text drops the enum (preserving choices in description),
+    // and boolean+integer unions both types.
+    let dns_family = merge_plugin_family_declaration(json!({
+        "family": { "name": "dns_plug", "description": "DNS plugin" },
+        "tools": [
+            {
+                "name": "dns_plug_zone_create",
+                "method": "zoneCreate",
+                "description": "Create a zone",
+                "properties": {
+                    "type": { "type": "string", "enum": ["full", "partial", "secondary"], "description": "Zone type" }
+                }
+            },
+            {
+                "name": "dns_plug_record_create",
+                "method": "recordCreate",
+                "description": "Create a record",
+                "properties": {
+                    "type": { "type": "string", "description": "DNS record type" }
+                }
+            }
+        ]
+    }));
+    let dns_type = dns_family
         .pointer("/inputSchema/properties/type")
-        .expect("cloudflare.type");
+        .expect("dns_plug.type");
     assert!(
-        cf_type.get("enum").is_none(),
-        "cloudflare.type must not inherit zone_create's enum: {cf_type}"
+        dns_type.get("enum").is_none(),
+        "dns_plug.type must not inherit zone_create's enum: {dns_type}"
     );
-    assert_eq!(cf_type["type"], json!("string"));
+    assert_eq!(dns_type["type"], json!("string"));
     assert!(
-        field(cf_type, "description").contains("full|partial|secondary"),
-        "cloudflare.type should preserve zone_create enum choices in description: {cf_type}"
+        field(dns_type, "description").contains("full|partial|secondary"),
+        "dns_plug.type should preserve zone_create enum choices in description: {dns_type}"
     );
 
-    let jira = load_plugin_family_declaration("jira");
-    let jira_comments = jira
+    let tracker_family = merge_plugin_family_declaration(json!({
+        "family": { "name": "tracker_plug", "description": "Issue tracker plugin" },
+        "tools": [
+            {
+                "name": "tracker_plug_get",
+                "method": "get",
+                "description": "Get an issue",
+                "properties": {
+                    "comments": { "type": "boolean", "description": "Include comments" }
+                }
+            },
+            {
+                "name": "tracker_plug_search",
+                "method": "search",
+                "description": "Search issues",
+                "properties": {
+                    "comments": { "type": "integer", "description": "Max comments" }
+                }
+            }
+        ]
+    }));
+    let tracker_comments = tracker_family
         .pointer("/inputSchema/properties/comments")
-        .expect("jira.comments");
-    assert_eq!(jira_comments["type"], json!(["boolean", "integer"]));
+        .expect("tracker_plug.comments");
+    assert_eq!(tracker_comments["type"], json!(["boolean", "integer"]));
 }
 
 #[test]
