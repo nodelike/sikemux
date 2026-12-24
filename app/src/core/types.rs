@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
+use sikemux_calls::chat::QueuedMessageParams;
 use sikemux_calls::chat_find::FindAnswer;
 use sikemux_calls::chat_find::FindParams;
 use sikemux_calls::workspace::AgentPatch;
@@ -74,6 +75,7 @@ pub enum Update {
 
 pub enum ChatNews {
     Attached(ChatAttachment),
+    AttachFailed,
     Arrived(ChatAttachment),
     Taken(Option<ChatAttachment>),
     Changes {
@@ -382,6 +384,12 @@ pub enum ChatAsk {
         context: Vec<ChatContext>,
         attach: bool,
     },
+    Steer {
+        agent: String,
+        ids: Vec<String>,
+        message: Option<QueuedMessageParams>,
+        attach: bool,
+    },
     Keep {
         agent: String,
         name: String,
@@ -439,6 +447,7 @@ impl ChatAsk {
             | ChatAsk::Around { agent, .. }
             | ChatAsk::Find { agent, .. }
             | ChatAsk::Prompt { agent, .. }
+            | ChatAsk::Steer { agent, .. }
             | ChatAsk::Keep { agent, .. }
             | ChatAsk::Cancel { agent }
             | ChatAsk::Edit { agent, .. }

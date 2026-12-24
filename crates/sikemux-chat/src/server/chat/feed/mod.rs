@@ -131,6 +131,8 @@ pub struct FeedState {
     permission_mode: PermissionMode,
     title: Option<String>,
     reach: Option<(String, Reach)>,
+    #[serde(default)]
+    queued: Vec<Queued>,
 }
 
 pub struct Feed {
@@ -459,7 +461,7 @@ impl Feed {
                 cost_usd: None,
                 closed: false,
                 holding: false,
-                queued: Vec::new(),
+                queued: state.queued,
                 guests: Vec::new(),
                 triggers: Vec::new(),
                 asked_by: Vec::new(),
@@ -511,6 +513,7 @@ impl Feed {
             permission_mode: inner.permission_mode,
             title: inner.title.clone(),
             reach: inner.reach.clone(),
+            queued: std::mem::take(&mut inner.queued),
         };
         Some((state, subscribers))
     }
@@ -852,6 +855,17 @@ impl Feed {
             self.queue_changed(&mut inner);
         }
         taken
+    }
+
+    pub fn restore_queued(&self, mut messages: Vec<Queued>) {
+        if messages.is_empty() {
+            return;
+        }
+        let mut inner = self.inner.locked();
+        messages.append(&mut inner.queued);
+        messages.truncate(MAX_QUEUED);
+        inner.queued = messages;
+        self.queue_changed(&mut inner);
     }
 
     pub fn clear_queue(&self) {

@@ -32,7 +32,7 @@ use sikemux_view::device::HostInfo;
 use sikemux_wire::protocol::{ask, Event, LaunchIdentity, NetworkChange, SessionId, SpawnTarget};
 use tokio::sync::{mpsc, oneshot};
 
-use self::chat::{chat, open_chat_on, report, Beginning};
+use self::chat::{chat, open_chat_on, refuse_chat_ask, report, Beginning};
 use self::home::{forced_update_marker, start_at_login};
 use self::hosts::{
     call_linked, follow_links, heard_from, reach_hosts_later, read, read_device_view, read_on,
@@ -532,16 +532,11 @@ async fn run(
                                             None => None,
                                         }) else {
                                             eprintln!("sikemux: {host}'s chats are out of reach");
-                                            if let ChatAsk::Move { agent, .. }
-                                            | ChatAsk::Restart { agent, held: true } = ask
-                                            {
-                                                let _ = updates.send(Update::Chat(
-                                                    agent,
-                                                    ChatNews::MoveFailed {
-                                                        error: format!("{host} is out of reach"),
-                                                    },
-                                                ));
-                                            }
+                                            refuse_chat_ask(
+                                                ask,
+                                                format!("{host} is out of reach"),
+                                                &updates,
+                                            );
                                             return;
                                         };
                                         let (told, mut heard) = mpsc::unbounded_channel();
@@ -663,7 +658,7 @@ async fn run(
                 if stopping.load(Ordering::Acquire) {
                     let _ = updates.send(Update::Stopped);
                     if matches!(
-                        wait_to_start(&home, &mut asks, &mut watches).await,
+                        wait_to_start(&home, &updates, &mut asks, &mut watches).await,
                         WaitOutcome::Closed
                     ) {
                         return;
@@ -741,7 +736,7 @@ async fn handle_stuck(
 ) -> bool {
     let _ = updates.send(Update::Stuck(pid));
     loop {
-        match wait_to_start(home, asks, watches).await {
+        match wait_to_start(home, updates, asks, watches).await {
             WaitOutcome::Closed => return false,
             WaitOutcome::CoreAnswered => return true,
             WaitOutcome::RequestedStart => {
@@ -786,14 +781,16 @@ async fn probe_socket(socket: std::path::PathBuf) -> bool {
 
 async fn wait_to_start(
     home: &Home,
+    updates: &mpsc::UnboundedSender<Update>,
     asks: &mut mpsc::UnboundedReceiver<Ask>,
     watches: &mut Watches,
 ) -> WaitOutcome {
-    wait_to_start_every(home, asks, watches, STOPPED_LOOK).await
+    wait_to_start_every(home, updates, asks, watches, STOPPED_LOOK).await
 }
 
 async fn wait_to_start_every(
     home: &Home,
+    updates: &mpsc::UnboundedSender<Update>,
     asks: &mut mpsc::UnboundedReceiver<Ask>,
     watches: &mut Watches,
     look_every: Duration,
@@ -815,11 +812,17 @@ async fn wait_to_start_every(
                     watches.set(None, key, watch);
                 }
                 Some(Ask::Unwatch(key)) => watches.remove(None, key),
+                Some(Ask::Chat(ask)) => {
+                    refuse_chat_ask(ask, "Sikemux core is not running".to_owned(), updates);
+                }
                 Some(Ask::On(host, ask)) => match *ask {
                     Ask::Watch(key, watch) => {
                         watches.set(Some(&host), key, watch);
                     }
                     Ask::Unwatch(key) => watches.remove(Some(&host), key),
+                    Ask::Chat(ask) => {
+                        refuse_chat_ask(ask, "Sikemux core is not running".to_owned(), updates);
+                    }
                     _ => {}
                 },
                 Some(_) => {}
@@ -923,6 +926,7 @@ mod tests {
             .build()
             .expect("tokio runtime");
         let home = Home::at(socket.clone());
+        let (updates_tx, _updates_rx) = tokio::sync::mpsc::unbounded_channel();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let mut watches = Watches::default();
 
@@ -934,8 +938,14 @@ mod tests {
                 let _ = sender.send(Ask::StartCore);
                 at
             });
-            let outcome =
-                wait_to_start_every(&home, &mut rx, &mut watches, Duration::from_millis(10)).await;
+            let outcome = wait_to_start_every(
+                &home,
+                &updates_tx,
+                &mut rx,
+                &mut watches,
+                Duration::from_millis(10),
+            )
+            .await;
             let sent_at = sent.await.expect("sender");
             (outcome, sent_at.elapsed())
         });
@@ -949,5 +959,98 @@ mod tests {
             elapsed < Duration::from_millis(100),
             "Ask::StartCore waited {elapsed:?} while a hung socket probe was in flight"
         );
+    }
+
+    #[test]
+    fn wait_to_start_refuses_chat_sends_and_attach_instead_of_dropping() {
+        use sikemux_calls::chat::QueuedMessageParams;
+
+        use super::{ChatAsk, ChatNews, Update};
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let home = Home::at(dir.path().join("missing.sock"));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let (updates_tx, mut updates_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut watches = Watches::default();
+
+        tx.send(Ask::Chat(ChatAsk::Prompt {
+            agent: "w1".into(),
+            text: "hello worker".into(),
+            paths: Vec::new(),
+            context: Vec::new(),
+            attach: true,
+        }))
+        .unwrap();
+        tx.send(Ask::Chat(ChatAsk::Steer {
+            agent: "w2".into(),
+            ids: Vec::new(),
+            message: Some(QueuedMessageParams {
+                text: "steer worker".into(),
+                paths: Vec::new(),
+                context: Vec::new(),
+            }),
+            attach: false,
+        }))
+        .unwrap();
+        tx.send(Ask::Chat(ChatAsk::Edit {
+            agent: "w3".into(),
+            message: "m1".into(),
+            text: "edited text".into(),
+            paths: Vec::new(),
+        }))
+        .unwrap();
+        tx.send(Ask::Chat(ChatAsk::Attach {
+            agent: "w4".into(),
+            since: None,
+        }))
+        .unwrap();
+        tx.send(Ask::On(
+            "remote".into(),
+            Box::new(Ask::Chat(ChatAsk::Prompt {
+                agent: "w5".into(),
+                text: "remote worker".into(),
+                paths: Vec::new(),
+                context: Vec::new(),
+                attach: false,
+            })),
+        ))
+        .unwrap();
+        tx.send(Ask::StartCore).unwrap();
+
+        let outcome = runtime.block_on(wait_to_start_every(
+            &home,
+            &updates_tx,
+            &mut rx,
+            &mut watches,
+            Duration::from_secs(10),
+        ));
+        assert_eq!(outcome, WaitOutcome::RequestedStart);
+
+        let mut refused = Vec::new();
+        let mut attach_failed = Vec::new();
+        while let Ok(update) = updates_rx.try_recv() {
+            match update {
+                Update::Chat(agent, ChatNews::Refused { error, text }) => {
+                    assert!(!error.is_empty());
+                    refused.push((agent, text));
+                }
+                Update::Chat(agent, ChatNews::AttachFailed) => attach_failed.push(agent),
+                _ => {}
+            }
+        }
+        assert_eq!(
+            refused,
+            vec![
+                ("w1".into(), "hello worker".into()),
+                ("w2".into(), "steer worker".into()),
+                ("w3".into(), "edited text".into()),
+                ("w5".into(), "remote worker".into()),
+            ]
+        );
+        assert_eq!(attach_failed, vec!["w4".to_owned()]);
     }
 }

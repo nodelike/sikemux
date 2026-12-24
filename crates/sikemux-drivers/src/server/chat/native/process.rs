@@ -4,6 +4,7 @@
 
 use sikemux_process::command::Stdio;
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -57,18 +58,30 @@ impl TestInput {
 
 /// Writes one message per line to the agent. Clones share the same pipe.
 #[derive(Clone)]
-pub struct Writer(mpsc::UnboundedSender<Input>);
+pub struct Writer {
+    tx: mpsc::UnboundedSender<Input>,
+    open: Arc<AtomicBool>,
+}
 
 impl Writer {
     #[cfg(test)]
     pub fn test_pipe() -> (Self, TestInput) {
         let (tx, rx) = mpsc::unbounded_channel();
-        (Self(tx), TestInput(rx))
+        (
+            Self {
+                tx,
+                open: Arc::new(AtomicBool::new(true)),
+            },
+            TestInput(rx),
+        )
     }
 
     pub fn send(&self, message: &Value) -> Result<(), String> {
+        if !self.open.load(Ordering::Acquire) {
+            return Err("The agent is no longer reading its input".to_owned());
+        }
         let line = serde_json::to_string(message).map_err(|error| error.to_string())?;
-        self.0
+        self.tx
             .send(Input::Line(line))
             .map_err(|_| "The agent is no longer reading its input".to_owned())
     }
@@ -185,7 +198,8 @@ impl Process {
             stderr,
         } = pipes;
         let (input, queue) = mpsc::unbounded_channel();
-        tokio::spawn(write_lines(stdin, queue));
+        let open = Arc::new(AtomicBool::new(true));
+        tokio::spawn(write_lines(stdin, queue, open.clone()));
 
         let tail = Arc::new(Mutex::new(VecDeque::from(stderr_tail)));
         let (stop_stderr, stopped) = oneshot::channel();
@@ -210,7 +224,7 @@ impl Process {
                 private: !withheld(&launch.provider, &launch.env).is_empty(),
                 grace: None,
             },
-            Writer(input),
+            Writer { tx: input, open },
             Lines {
                 pipe: stdout,
                 buffer: unread,
@@ -345,18 +359,25 @@ pub fn kill_group(pid: u32) {
     sikemux_process::terminate_tree(pid, true);
 }
 
-async fn write_lines(mut pipe: AgentInput, mut queue: mpsc::UnboundedReceiver<Input>) {
-    let mut open = true;
+async fn write_lines(
+    mut pipe: AgentInput,
+    mut queue: mpsc::UnboundedReceiver<Input>,
+    open: Arc<AtomicBool>,
+) {
     while let Some(input) = queue.recv().await {
         match input {
             Input::Line(mut line) => {
+                if !open.load(Ordering::Acquire) {
+                    continue;
+                }
                 line.push('\n');
-                if open && pipe.write_all(line.as_bytes()).await.is_err() {
-                    open = false;
+                if let Err(error) = pipe.write_all(line.as_bytes()).await {
+                    eprintln!("sikemux: agent stdin write failed: {error}");
+                    open.store(false, Ordering::Release);
                 }
             }
             Input::Release(reply) => {
-                let _ = reply.send(open.then_some(pipe));
+                let _ = reply.send(open.load(Ordering::Acquire).then_some(pipe));
                 return;
             }
         }
@@ -600,4 +621,43 @@ pub async fn hand_over<R: Reads, State: Serialize>(
     let state = serde_json::to_value(state(reader)).map_err(|error| error.to_string())?;
     let released = process.release(lines).await?;
     Ok((state, released))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn writer_reports_error_after_stdin_pipe_breaks() {
+        let (stdin, reader) = tokio::net::unix::pipe::pipe().expect("unix pipe");
+        drop(reader);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let open = Arc::new(AtomicBool::new(true));
+        let task = tokio::spawn(write_lines(stdin, rx, open.clone()));
+        let writer = Writer {
+            tx,
+            open: open.clone(),
+        };
+
+        // First write triggers EPIPE inside `write_lines` and closes `open`.
+        let _ = writer.send(&serde_json::json!({ "type": "user", "text": "first" }));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while open.load(Ordering::Acquire) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("broken stdin pipe should mark writer closed");
+
+        let error = writer
+            .send(&serde_json::json!({ "type": "user", "text": "second" }))
+            .expect_err("subsequent send must fail instead of silently discarding");
+        assert!(
+            error.contains("no longer reading its input"),
+            "unexpected error: {error}"
+        );
+
+        drop(writer);
+        let _ = task.await;
+    }
 }
