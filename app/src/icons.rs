@@ -421,11 +421,11 @@ impl AssetSource for Icons {
 enum SharpPicture {}
 
 impl Asset for SharpPicture {
-    type Source = (Icon, i32);
+    type Source = (Icon, i32, bool);
     type Output = Result<Arc<RenderImage>, ImageCacheError>;
 
     fn load(
-        (icon, side): Self::Source,
+        (icon, side, dark): Self::Source,
         cx: &mut App,
     ) -> impl Future<Output = Self::Output> + Send + 'static {
         let renderer = cx.svg_renderer();
@@ -434,6 +434,17 @@ impl Asset for SharpPicture {
                 .iter()
                 .find(|(name, _)| *name == icon.path())
                 .map_or(&[][..], |(_, bytes)| *bytes);
+            let recolored;
+            let bytes = if icon == Icon::Empryo && !dark {
+                // Empryo ships separate dark and light Mote palettes for contrast on each ground.
+                recolored = String::from_utf8_lossy(bytes)
+                    .replace("#a6dcf0", "#31697e")
+                    .replace("#eca3c4", "#a34170")
+                    .into_bytes();
+                recolored.as_slice()
+            } else {
+                bytes
+            };
             let svg = renderer.parse_svg(bytes)?;
             let side = DevicePixels(side);
             Ok(renderer.render_parsed(&svg, SvgSize::ExactSize(size(side, side)))?)
@@ -446,8 +457,9 @@ impl Asset for SharpPicture {
 pub fn sharp_picture(icon: Icon, points: f32) -> ImageSource {
     ImageSource::Custom(Arc::new(move |window, cx| {
         let side = (points * window.scale_factor()).ceil() as i32;
+        let dark = icon != Icon::Empryo || crate::theme::Tokens::get(cx).dark;
         window
-            .use_asset::<SharpPicture>(&(icon, side), cx)
+            .use_asset::<SharpPicture>(&(icon, side, dark), cx)
             .or_else(|| {
                 let while_it_renders = Resource::Embedded(icon.path().into());
                 window.use_asset::<ImgResourceLoader>(&while_it_renders, cx)
