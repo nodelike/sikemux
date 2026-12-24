@@ -34,6 +34,11 @@ internal object ShowcaseHarness {
     const val PAGE_PERF_REPORT = "showcase-page-1"
     const val PAGE_DIFF_AUDIT = "showcase-page-2"
 
+    private const val RUNNING_FOR_MS = 41_000L
+    private val RUNNING = Regex(""""running": ?true""")
+    private val SENT_TIME = Regex(""""sentAt": ?(\d{13})""")
+    private val RECORDED_TIME = Regex("""("(?:at|sentAt|startedAt|endedAt)": ?)(\d{13})""")
+
     fun parseIntent(
         context: Context,
         intent: Intent?,
@@ -102,9 +107,10 @@ internal object ShowcaseHarness {
         sceneChats: Map<String, String> = emptyMap(),
     ): ShowcaseWorld {
         val base = ShowcaseWorld.defaultMultiHost()
-        val chats =
+        val recorded =
             mapOf(CHAT_CHIEF to adapterChat, CHAT_ADAPTER_HUNT to adapterChat, CHAT_PAGE_SHOWN to pageChat) +
                 sceneChats
+        val chats = recorded.mapValues { (_, chat) -> runningNow(chat, now) }
         return base.copy(
             viewsByCore =
                 mapOf(
@@ -128,6 +134,17 @@ internal object ShowcaseHarness {
                     "snoozePresets" to ShowcaseFixtures.snoozePresetsJson(now),
                 ),
         )
+    }
+
+    // A running turn's clock counts from now, so a recorded one has all its times moved along by the same amount.
+    private fun runningNow(
+        chatJson: String,
+        now: Long,
+    ): String {
+        if (!RUNNING.containsMatchIn(chatJson)) return chatJson
+        val asked = SENT_TIME.find(chatJson)?.groupValues?.get(1)?.toLong() ?: return chatJson
+        val moved = now - RUNNING_FOR_MS - asked
+        return RECORDED_TIME.replace(chatJson) { "${it.groupValues[1]}${it.groupValues[2].toLong() + moved}" }
     }
 
     // A recorded chat carries what each of its tool calls answers when opened, by tool call id.

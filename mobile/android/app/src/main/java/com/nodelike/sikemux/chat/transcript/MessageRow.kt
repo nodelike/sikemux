@@ -142,6 +142,10 @@ private fun tuckedParts(
         .mapTo(HashSet()) { it.partId }
 }
 
+// Keeps what the agent says clear of the work above and below it, which is often a message of its own.
+private val PROSE_GAP = 6.dp
+private val PROSE_TOP_AFTER_PART = 10.dp
+
 @Composable
 private fun MessagePartsColumn(
     parts: List<ChatPart>,
@@ -177,14 +181,14 @@ private fun MessagePartsColumn(
                 is PartGroup.Pages -> PageCardView(group.pages, callbacks.onOpenArtifact, ctx.core, ctx.fileCache)
                 is PartGroup.Deliverables -> DeliverableCardView(group.id, group.set, ctx, callbacks)
                 is PartGroup.Single -> {
-                    val topPad =
-                        if (index > 0 && group.part is ChatPart.Text && group.part.text.isNotBlank()) 10.dp else 0.dp
+                    val prose = group.part is ChatPart.Text && group.part.text.isNotBlank()
+                    val topPad = if (index > 0) PROSE_TOP_AFTER_PART else PROSE_GAP
                     SinglePartView(
                         part = group.part,
                         last = isLast,
                         restored = restored,
                         scope = scope,
-                        modifier = Modifier.padding(top = topPad),
+                        modifier = if (prose) Modifier.padding(top = topPad, bottom = PROSE_GAP) else Modifier,
                     )
                 }
             }
