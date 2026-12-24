@@ -7,33 +7,54 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
+use serde_json::{json, Map, Value};
 use sikemux_agents::launch::providers::{
-    AnthropicApi, AnthropicAuth, KeySpec, Kind, Provider, ProviderOrg,
+    AnthropicApi, AnthropicAuth, Custom, KeySpec, Kind, LocalDiscoveryUpdate, OrgKey, Provider,
+    ProviderOrg, Providers,
 };
+use sikemux_calls::workspace::AddProjectParams;
+use sikemux_view::changed::Topic;
 use sikemux_view::intake::{
-    ThoughtAction, ThoughtDelivery, ThoughtDispatchState, ThoughtDumpRequest, ThoughtListRequest,
-    ThoughtReceiptActionKind, ThoughtReceiptActionRequest, ThoughtReceiptView, ThoughtScopeLock,
-    ThoughtSource, ThoughtTargetKind, ThoughtTrustTier,
+    RoutedPartView, ThoughtAction, ThoughtDelivery, ThoughtDispatchState, ThoughtDumpRequest,
+    ThoughtListRequest, ThoughtReceiptActionKind, ThoughtReceiptActionRequest, ThoughtReceiptView,
+    ThoughtScopeLock, ThoughtSource, ThoughtTargetKind, ThoughtTrustTier,
 };
 use sikemux_view::work::WorkLifecycle;
+use sikemux_wire::protocol::{BuildIdentity, ChatLaunch, Event, PermissionMode, ServerMessage};
 
 use super::directory::{
     build_routing_directory, DirectoryAsk, DirectoryProject, DirectorySpace, DirectoryWork,
     RoutingDirectory, MAX_ACTIVE_WORKS_PER_SPACE, MAX_DIRECTORY_CHARS, MAX_DIRECTORY_TOKENS,
 };
 use super::receipts::{
-    DispatchedResult, MovePayload, ReceiptRecord, ReceiptStore, GRACE_HOLD_MS, RETRACT_WINDOW_MS,
+    dispatch_part_live, handle_receipt_action, resolve_chief_project_id,
+    schedule_grace_flush_after, DispatchedResult, MovePayload, ReceiptRecord, ReceiptStore,
+    GRACE_HOLD_MS, RETRACT_WINDOW_MS,
 };
 use super::router::{
-    complete_with_endpoints, route_thought, select_non_org_providers_from, ResolvedRouterEndpoint,
-    RouterCompletion, RouterLlmBackend, RouterMessage, ThoughtEnvelope,
+    complete_with_endpoints, route_thought, select_non_org_providers,
+    select_non_org_providers_from, ResolvedRouterEndpoint, RouterCompletion, RouterLlmBackend,
+    RouterMessage, ThoughtEnvelope,
 };
 use super::Intake;
+use crate::server::access::Peer;
+use crate::server::changed;
+use crate::server::chat::{self, ChatCommand};
+use crate::server::chat_state::ChatParts;
+use crate::server::connection::ClientConn;
+use crate::server::device_view::DeviceViewCore;
+use crate::server::parts::Parts;
+use crate::server::serving::ServeCore;
 use crate::server::space::taint::TaintRegistry;
+use crate::server::workspace;
+use crate::server::workspace_state::WorkspaceParts;
+use crate::server::{Core, ServerCore};
 
 struct MockBackend {
     response: String,
@@ -1357,4 +1378,494 @@ async fn scope_lock_filters_routing_and_populates_targets_scopes_and_agent_cli()
     );
     assert_eq!(out_org.parts[0].target_agent_cli.as_deref(), Some("claude"));
     assert_eq!(out_org.parts[0].target_chief_name.as_deref(), Some("Elena"));
+}
+
+async fn setup_local_project_with_chief(
+    core: &Arc<Core>,
+    folder: &std::path::Path,
+    chief_id: &str,
+) -> (
+    String,
+    String,
+    tokio::sync::mpsc::UnboundedReceiver<ChatCommand>,
+) {
+    std::fs::create_dir_all(folder).unwrap();
+    let project = workspace::add_project(
+        core,
+        AddProjectParams {
+            path: folder.to_path_buf(),
+            name: Some("Treasury".into()),
+            id: None,
+            space: None,
+        },
+    )
+    .await
+    .unwrap();
+    let folder_str = project.path.to_string_lossy().into_owned();
+    let map: Map<String, Value> = serde_json::from_value(json!({
+        "id": chief_id,
+        "project": project.id,
+        "provider": "claude",
+        "cwd": project.path,
+        "permissionMode": "workspace-write",
+        "title": "Chief",
+    }))
+    .unwrap();
+    core.workspaces().put_agent_draft(map).unwrap();
+    core.workspaces()
+        .set_chief(&project.id, chief_id, 1)
+        .unwrap();
+    let inserted = core
+        .chats()
+        .insert(
+            core,
+            ChatLaunch {
+                agent_id: chief_id.to_owned(),
+                provider: "claude".to_owned(),
+                cwd: project.path.clone(),
+                program: PathBuf::from("claude"),
+                args: Vec::new(),
+                env: BTreeMap::new(),
+                mcp_servers: Vec::new(),
+                resume_id: None,
+                permission_mode: PermissionMode::default(),
+                model: None,
+                model_provider: None,
+                effort: None,
+                account: None,
+                fallbacks: Vec::new(),
+            },
+            chat::Origin::default(),
+            None,
+        )
+        .unwrap();
+    (project.id, folder_str, inserted.queue)
+}
+
+fn sample_routed_chief_part(
+    project: String,
+    project_label: &str,
+    segment: &str,
+    state: ThoughtDispatchState,
+    grace_until_ms: Option<u64>,
+) -> RoutedPartView {
+    RoutedPartView {
+        part_idx: 0,
+        cleaned_segment: segment.to_owned(),
+        action: ThoughtAction::RouteProjectChief,
+        state,
+        trust_tier: ThoughtTrustTier::Internal,
+        work_kind_hint: None,
+        org_id: None,
+        org_label: None,
+        space_id: None,
+        space_label: None,
+        project: Some(project),
+        project_label: Some(project_label.to_owned()),
+        target_agent_id: None,
+        target_agent_cli: Some("claude".to_owned()),
+        target_chief_name: Some("Elena".to_owned()),
+        target_work_id: None,
+        target_work_title: None,
+        target_ask_id: None,
+        prefilled_answer: None,
+        confidence: 0.99,
+        stage: 0,
+        rationale: Some("Matched project".to_owned()),
+        blocked_reason: None,
+        chips: Vec::new(),
+        grace_until_ms,
+        retract_until_ms: None,
+        queued_message_id: None,
+    }
+}
+
+#[tokio::test]
+async fn dispatch_part_live_resolves_project_path_to_id_for_local_chief() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = sikemux_process::files::real_path(tmp.path()).unwrap();
+    let data_dir = root.join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let core = Core::new(BuildIdentity::default(), Some(&data_dir)).unwrap();
+
+    let (project_id, folder_str, mut queue) =
+        setup_local_project_with_chief(&core, &root.join("treasury"), "agent-chief-treasury").await;
+    assert_ne!(project_id, folder_str);
+
+    assert_eq!(resolve_chief_project_id(&core, &folder_str), project_id);
+    assert_eq!(resolve_chief_project_id(&core, &project_id), project_id);
+
+    let part = sample_routed_chief_part(
+        folder_str,
+        "Treasury",
+        "Audit Q3 vendor terms",
+        ThoughtDispatchState::GraceHold,
+        Some(1),
+    );
+    let dispatched = dispatch_part_live(
+        &core,
+        &Peer::App,
+        &part,
+        ThoughtDelivery::Steer,
+        &[],
+        "dump-path-to-id",
+    )
+    .await
+    .expect("dispatch_part_live should resolve folder path to project id for chief::open");
+
+    assert_eq!(dispatched.agent_id.as_deref(), Some("agent-chief-treasury"));
+    assert_eq!(dispatched.agent_cli.as_deref(), Some("claude"));
+    assert_eq!(
+        dispatched.payload,
+        Some(MovePayload::ChatQueue {
+            agent_id: "agent-chief-treasury".to_owned(),
+            message_id: "thought-dump-path-to-id-0".to_owned(),
+        })
+    );
+
+    let mut received_thought = false;
+    while let Ok(cmd) = queue.try_recv() {
+        if let ChatCommand::Prompt { text, .. } = cmd {
+            if text == "Audit Q3 vendor terms" {
+                received_thought = true;
+            }
+        }
+    }
+    assert!(
+        received_thought,
+        "local project @Chief chat should receive the routed prompt"
+    );
+}
+
+#[tokio::test]
+async fn grace_flush_failure_transitions_out_of_grace_hold_broadcasts_and_allows_retry_and_move() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = sikemux_process::files::real_path(tmp.path()).unwrap();
+    let data_dir = root.join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let core = Core::new(BuildIdentity::default(), Some(&data_dir)).unwrap();
+
+    let (client, mut frames) = ClientConn::inside(&core, Peer::App);
+    core.register_client(client);
+    let changes_task = tokio::spawn(changed::serve(core.clone()));
+
+    let failing_part = sample_routed_chief_part(
+        "/missing/remote-host/project".to_owned(),
+        "Remote Project",
+        "Follow up with vendor",
+        ThoughtDispatchState::GraceHold,
+        Some(1),
+    );
+    core.intake().receipts.insert(ReceiptRecord {
+        view: ThoughtReceiptView {
+            receipt_id: "rcpt-grace-fail".into(),
+            dump_id: "dump-grace-fail".into(),
+            raw_text: "@remote-project Follow up with vendor".into(),
+            attachments: Vec::new(),
+            scope_lock: ThoughtScopeLock::All,
+            dismissed: false,
+            source: ThoughtSource::Typed,
+            created_at: 1,
+            routing_ms: 1,
+            provider_used: Some("stage0".into()),
+            parts: vec![failing_part],
+        },
+        delivery: ThoughtDelivery::Steer,
+        attachments: Vec::new(),
+        payloads: HashMap::new(),
+    });
+    assert_eq!(core.intake().receipts.needs_you_count(), 0);
+
+    schedule_grace_flush_after(core.clone(), Peer::App, "rcpt-grace-fail".into(), 0)
+        .await
+        .unwrap();
+
+    // Failed dispatch must leave GraceHold cleanly into actionable TriageDraft with error reason.
+    let after_fail = core
+        .intake()
+        .receipts
+        .get_view("rcpt-grace-fail")
+        .expect("receipt present");
+    assert_eq!(after_fail.parts[0].state, ThoughtDispatchState::TriageDraft);
+    assert_eq!(after_fail.parts[0].grace_until_ms, None);
+    let reason = after_fail.parts[0]
+        .blocked_reason
+        .as_deref()
+        .expect("blocked_reason populated");
+    assert!(
+        reason.contains("Could not deliver:") && reason.contains("not on this host"),
+        "unexpected failure reason: {reason}"
+    );
+    assert_eq!(
+        after_fail.parts[0].rationale.as_deref(),
+        Some(reason),
+        "rationale should surface the failure reason too"
+    );
+    assert_eq!(core.intake().receipts.needs_you_count(), 1);
+    assert_eq!(core.build_device_view().0.thoughts_need_you, 1);
+
+    // Confirm persistence across SQLite reopen.
+    let reopened = ReceiptStore::open(Some(&data_dir));
+    assert_eq!(reopened.needs_you_count(), 1);
+    let persisted = reopened
+        .get_view("rcpt-grace-fail")
+        .expect("persisted receipt");
+    assert_eq!(persisted.parts[0].state, ThoughtDispatchState::TriageDraft);
+    assert_eq!(persisted.parts[0].blocked_reason.as_deref(), Some(reason));
+
+    // Confirm Topic::Thoughts change broadcast reached connected clients.
+    let mut saw_thoughts_topic = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(250), frames.recv()).await {
+            Ok(Some(frame)) => {
+                let decoded = sikemux_wire::protocol::read_frame_sync(&mut &frame[..])
+                    .unwrap()
+                    .unwrap();
+                if let Ok(ServerMessage::Event {
+                    event: Event::Changed { topic, .. },
+                }) = serde_json::from_slice(&decoded.payload)
+                {
+                    if Topic::of_json(&topic) == Topic::Thoughts {
+                        saw_thoughts_topic = true;
+                        break;
+                    }
+                }
+            }
+            _ => break,
+        }
+    }
+    assert!(
+        saw_thoughts_topic,
+        "failed grace flush must broadcast Topic::Thoughts"
+    );
+
+    // Redirecting the failed part via Move to a live local project @Chief succeeds and clears needs_you.
+    let (_project_id, folder_str, mut queue) =
+        setup_local_project_with_chief(&core, &root.join("treasury"), "agent-chief-move").await;
+    let moved = handle_receipt_action(
+        &core,
+        &Peer::App,
+        ThoughtReceiptActionRequest {
+            receipt_id: "rcpt-grace-fail".into(),
+            part_idx: Some(0),
+            action: ThoughtReceiptActionKind::Move,
+            chip_id: None,
+            target_space_id: None,
+            target_project: Some(folder_str.clone()),
+            target_work_id: None,
+            target_ask_id: None,
+            target_action: Some(ThoughtAction::RouteProjectChief),
+            confirm_production: false,
+        },
+    )
+    .await
+    .expect("Move from failed TriageDraft should dispatch cleanly");
+    assert_eq!(moved.parts[0].state, ThoughtDispatchState::Moved);
+    assert_eq!(moved.parts[0].blocked_reason, None);
+    assert_eq!(core.intake().receipts.needs_you_count(), 0);
+
+    // Retrying a failed TriageDraft via SendNow also succeeds once its target is deliverable.
+    let retry_part = sample_routed_chief_part(
+        folder_str,
+        "Treasury",
+        "Retry vendor follow-up",
+        ThoughtDispatchState::GraceHold,
+        Some(1),
+    );
+    core.intake().receipts.insert(ReceiptRecord {
+        view: ThoughtReceiptView {
+            receipt_id: "rcpt-retry".into(),
+            dump_id: "dump-retry".into(),
+            raw_text: "@treasury Retry vendor follow-up".into(),
+            attachments: Vec::new(),
+            scope_lock: ThoughtScopeLock::All,
+            dismissed: false,
+            source: ThoughtSource::Typed,
+            created_at: 2,
+            routing_ms: 1,
+            provider_used: Some("stage0".into()),
+            parts: vec![retry_part],
+        },
+        delivery: ThoughtDelivery::Steer,
+        attachments: Vec::new(),
+        payloads: HashMap::new(),
+    });
+    core.intake().receipts.mark_dispatch_failed(
+        "rcpt-retry",
+        0,
+        2,
+        "temporary launch failure".into(),
+        false,
+    );
+    assert_eq!(core.intake().receipts.needs_you_count(), 1);
+
+    let retried = handle_receipt_action(
+        &core,
+        &Peer::App,
+        ThoughtReceiptActionRequest {
+            receipt_id: "rcpt-retry".into(),
+            part_idx: Some(0),
+            action: ThoughtReceiptActionKind::SendNow,
+            chip_id: None,
+            target_space_id: None,
+            target_project: None,
+            target_work_id: None,
+            target_ask_id: None,
+            target_action: None,
+            confirm_production: false,
+        },
+    )
+    .await
+    .expect("SendNow should retry a targeted failed TriageDraft");
+    assert_eq!(retried.parts[0].state, ThoughtDispatchState::Dispatched);
+    assert_eq!(retried.parts[0].blocked_reason, None);
+    assert_eq!(core.intake().receipts.needs_you_count(), 0);
+
+    let mut prompts = Vec::new();
+    while let Ok(cmd) = queue.try_recv() {
+        if let ChatCommand::Prompt { text, .. } = cmd {
+            prompts.push(text);
+        }
+    }
+    assert!(prompts.iter().any(|t| t == "Follow up with vendor"));
+    assert!(prompts.iter().any(|t| t == "Retry vendor follow-up"));
+
+    changes_task.abort();
+}
+
+#[test]
+fn select_non_org_providers_includes_keyless_local_runners_ahead_of_personal_and_excludes_org() {
+    let temp = tempfile::tempdir().unwrap();
+    let providers = Providers::new(temp.path());
+
+    // Simulate discovered keyless local runners (oMLX + Ollama) with live served models;
+    // leave catalogue `lmstudio` unprobed / idle so it should not be added.
+    let discovered_omlx = Arc::new(Provider {
+        id: "omlx".into(),
+        label: "oMLX".into(),
+        kind: Kind::Local,
+        sign_up_url: "http://127.0.0.1:8000".into(),
+        key: None,
+        openai: "http://127.0.0.1:8000/v1".into(),
+        responses: true,
+        anthropic: None,
+        gemini: None,
+        models_dev: None,
+        model: None,
+        agent_models: BTreeMap::new(),
+        custom: false,
+        org: None,
+    });
+    let mut local_models = BTreeMap::new();
+    local_models.insert(
+        "omlx".to_owned(),
+        vec!["mlx-community/Qwen3-Coder-30B-A3B-Instruct-4bit".to_owned()],
+    );
+    local_models.insert("ollama".to_owned(), vec!["qwen3:8b".to_owned()]);
+    providers.apply_local_discovery(LocalDiscoveryUpdate {
+        providers: vec![discovered_omlx],
+        keys: HashMap::new(),
+        models: local_models,
+        model_facts: BTreeMap::new(),
+    });
+
+    // Also add a user-configured keyless custom local runner.
+    providers
+        .add_custom(
+            Custom {
+                id: "my-local".into(),
+                label: "My Local Runner".into(),
+                base_url: "http://127.0.0.1:9999/v1".into(),
+                keyed: false,
+                responses: false,
+                anthropic: None,
+            },
+            None,
+        )
+        .unwrap();
+
+    // Connect a personal keyed cloud provider and an employer org-paid key.
+    providers.set_connected("mistral", true).unwrap();
+    providers.remember_key("mistral", Some("sk-personal-mistral".into()));
+    providers.set_org_keys(&[OrgKey {
+        org: ProviderOrg {
+            id: "org-acme".into(),
+            name: "Acme Corp".into(),
+        },
+        provider: "openrouter".into(),
+        key: "sk-org-acme-secret".into(),
+    }]);
+
+    let endpoints = select_non_org_providers(&providers)
+        .expect("keyless local runners + personal provider should resolve");
+    let labels: Vec<String> = endpoints
+        .iter()
+        .map(ResolvedRouterEndpoint::label)
+        .collect();
+
+    assert_eq!(
+        labels.first().map(String::as_str),
+        Some("local:omlx/mlx-community/Qwen3-Coder-30B-A3B-Instruct-4bit"),
+        "discovered keyless oMLX must be prioritized first: {labels:?}"
+    );
+    assert!(
+        labels.iter().any(|l| l == "local:ollama/qwen3:8b"),
+        "probed keyless Ollama must reach split router: {labels:?}"
+    );
+    assert!(
+        labels.iter().any(|l| l.starts_with("local:my-local/")),
+        "custom keyless local runner must reach split router: {labels:?}"
+    );
+    assert!(
+        !labels.iter().any(|l| l.contains("lmstudio")),
+        "unprobed idle catalogue local runner must not be selected: {labels:?}"
+    );
+    assert!(
+        !labels
+            .iter()
+            .any(|l| l.contains("org-acme") || l.contains("org:") || l.contains("openrouter")),
+        "org-paid provider must never be selected: {labels:?}"
+    );
+    let ollama_pos = labels
+        .iter()
+        .position(|l| l == "local:ollama/qwen3:8b")
+        .unwrap();
+    let mistral_pos = labels
+        .iter()
+        .position(|l| l.starts_with("personal:mistral/"))
+        .unwrap();
+    assert!(
+        ollama_pos < mistral_pos,
+        "local runners must precede keyed personal cloud providers: {labels:?}"
+    );
+
+    // Keyless-only environment (zero connected keyed providers): local runner still resolves!
+    let temp_local_only = tempfile::tempdir().unwrap();
+    let local_only = Providers::new(temp_local_only.path());
+    local_only.set_local_models("ollama", Some(vec!["qwen3:8b".into()]));
+    assert!(local_only.connected().is_empty());
+    let local_endpoints = select_non_org_providers(&local_only)
+        .expect("keyless local runner must work even when providers.connected() is empty");
+    assert_eq!(local_endpoints.len(), 1);
+    assert_eq!(local_endpoints[0].label(), "local:ollama/qwen3:8b");
+    assert!(local_endpoints[0].is_local());
+
+    // Org-only environment must still fail with the explicit privacy-boundary error.
+    let temp_org_only = tempfile::tempdir().unwrap();
+    let org_only = Providers::new(temp_org_only.path());
+    org_only.set_org_keys(&[OrgKey {
+        org: ProviderOrg {
+            id: "org-acme".into(),
+            name: "Acme Corp".into(),
+        },
+        provider: "openrouter".into(),
+        key: "sk-org-acme-secret".into(),
+    }]);
+    let err = select_non_org_providers(&org_only)
+        .expect_err("org-only providers must be rejected for cross-org thought routing");
+    assert!(
+        err.contains("org-paid keys are forbidden"),
+        "unexpected org-only error: {err}"
+    );
 }
