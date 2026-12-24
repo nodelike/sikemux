@@ -14,7 +14,8 @@
 // has only the stretches its own bars pass through.
 //
 // Nothing measures the microphone yet, so a stretch is when the recognizer was hearing
-// words, and the heights within it take the rhythm of speech.
+// words, and the heights within it take the rhythm of speech. A bar of speech is fainter the
+// shorter it is, so a pause is a quiet row of dots.
 
 fn bars_roll(seed: f32) -> f32 {
     return fract(sin(seed * 12.9898) * 43758.5453);
@@ -48,6 +49,7 @@ fn fs_main(input: Varying) -> @location(0) vec4<f32> {
 
     let voice = shader.params[2];
     var tall = 0.0;
+    var strong = 1.0;
     if (voice.x > 0.0) {
         let slot = floor(globals.time / voice.x) - (voice.y + setup.x - 1.0 - bar);
         let moment = (slot + 0.5) * voice.x;
@@ -60,6 +62,7 @@ fn fs_main(input: Varying) -> @location(0) vec4<f32> {
         let phrase = 0.55 + 0.45 * sin(moment * 1.3 + 1.0);
         let loud = (0.3 + 0.7 * syllables * phrase) * (0.55 + 0.45 * bars_roll(slot));
         tall = clamp(spoken * loud * 1.25, 0.1, 1.0);
+        strong = mix(0.5, 1.0, smoothstep(0.1, 0.55, tall));
     } else {
         let swing = 0.5 + 0.5 * sin(globals.time * (5.6 + 1.9 * bars_roll(bar + 3.0)) + bar * 1.7);
         let rest = 0.45 + 0.55 * sin(3.14159265 * (bar + 0.5) / setup.x);
@@ -70,7 +73,7 @@ fn fs_main(input: Varying) -> @location(0) vec4<f32> {
     let off = vec2<f32>(local.x - bar * pitch - cap, local.y - 0.5 * size.y);
     let reach = max(0.5 * size.y * tall - cap, 0.0);
     let past = length(vec2<f32>(off.x, max(abs(off.y) - reach, 0.0))) - cap;
-    let solid = shader.params[1].a * clamp(0.5 - past * scale, 0.0, 1.0);
+    let solid = shader.params[1].a * strong * clamp(0.5 - past * scale, 0.0, 1.0);
     if (solid <= 0.002) {
         discard;
     }
