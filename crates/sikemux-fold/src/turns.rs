@@ -158,13 +158,16 @@ fn reply_from(parts: &[(usize, usize, &ChatPart)], is_reply: fn(&ChatPart) -> bo
     from
 }
 
-/// The kind a fold line counts a call under.
+/// The kind a fold line counts a call under. Our own tools that change or read a note or a task
+/// are in the files family with no file, so only a call that names one counts as a file's.
 fn work_kind(row: &ToolRow) -> WorkKind {
     use ToolFamily as F;
     use ToolIntent as I;
+    let file = row.path.is_some();
     match (row.family, row.intent) {
-        (F::Files, I::Edit | I::Write | I::Move | I::Delete) => WorkKind::Edited,
-        (F::Files | F::Shell, I::Read | I::View) => WorkKind::Read,
+        (F::Files, I::Edit | I::Write | I::Move | I::Delete) if file => WorkKind::Edited,
+        (F::Files, I::Read | I::View) if file => WorkKind::Read,
+        (F::Shell, I::Read | I::View) => WorkKind::Read,
         (F::Files | F::Shell | F::Web, I::Search) => WorkKind::Searched,
         (F::Shell, _) => WorkKind::Ran,
         (F::Browser | F::Simulator, _) => WorkKind::Browsed,
@@ -248,20 +251,20 @@ fn closes_with_writing(parts: &[(usize, usize, &ChatPart)]) -> bool {
     )
 }
 
-/// Whether the run `start..=end` is over: its turn ended with it, or a later row took over from
-/// it, as a steer or a message that lands mid-turn does.
+/// Whether the run `start..=end` is over: its turn ended with it or was stopped in it, or a
+/// later row took over from it, as a steer or a message that lands mid-turn does.
 fn run_over(rows: &[Row], start: usize, end: usize) -> bool {
     end + 1 < rows.len()
         || rows
             .iter()
             .take(end + 1)
             .skip(start)
-            .any(|row| row.finished)
+            .any(|row| row.finished || row.stopped)
 }
 
 /// A finished turn folds behind the writing it closed with, or the messages it sent when it
-/// closed with none. One that was stopped or failed before closing with any stays open for as
-/// long as nothing follows it.
+/// closed with none, and a stopped one behind a line that says so. One that failed before
+/// closing with any stays open for as long as nothing follows it.
 fn work_fold(rows: &[Row], start: usize, end: usize) -> Option<TurnFold> {
     let parts = turn_parts(rows, start, end);
     let wrote = closes_with_writing(&parts);
