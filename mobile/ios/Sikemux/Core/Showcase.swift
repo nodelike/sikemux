@@ -23,7 +23,7 @@
             id: "showcase", firstName: "Edon", lastName: nil, imageUrl: nil, hasImage: false,
             primaryEmailAddressId: nil, emailAddresses: [], externalAccounts: nil, passwordEnabled: nil)
 
-        fileprivate static func argument(_ name: String) -> String? {
+        static func argument(_ name: String) -> String? {
             let arguments = ProcessInfo.processInfo.arguments
             guard let at = arguments.firstIndex(of: name), at + 1 < arguments.count else { return nil }
             return arguments[at + 1]
@@ -43,12 +43,13 @@
                 return String(decoding: data, as: UTF8.self)
             }
             let texts = { (value: Any?) in ((value as? [String: Any]) ?? [:]).mapValues(text) }
-            let paired = (try? JSONDecoder().decode([PairedDevice].self, from: Data(text(world["paired"]).utf8))) ?? []
+            let mac = (try? JSONDecoder().decode([PairedDevice].self, from: Data(text(world["paired"]).utf8))) ?? []
             return Showcase(
                 view: text(world["view"]), host: text(world["host"]), calls: texts(world["calls"]),
                 chats: texts(world["chats"]),
                 details: ((world["details"] as? [String: Any]) ?? [:]).mapValues(texts),
-                files: (world["files"] as? [String: String]) ?? [:], paired: paired)
+                files: (world["files"] as? [String: String]) ?? [:],
+                paired: ShowcaseServers.current?.paired(main: mac) ?? mac)
         }
     }
 
@@ -76,12 +77,18 @@
     /// The pretend Mac's connection: it sends the view once and answers every request from the showcase file.
     final class ShowcaseConnection: Connection, @unchecked Sendable {
         private let world: Showcase
+        private let core: String
         private var open = true
 
-        init(_ world: Showcase, listener: CoreListener) {
+        init(_ world: Showcase, listener: ListenerBox) throws {
             self.world = world
+            core = listener.core
             super.init(noHandle: NoHandle())
-            let view = world.view
+            let servers = ShowcaseServers.current
+            if let server = servers?.server(of: listener.core), server.state != .connected {
+                throw MobileError.Connection(message: "Can't reach it")
+            }
+            let view = servers?.view(of: listener.core, from: world.view) ?? world.view
             Task.detached { try? listener.events(events: [.view(viewJson: view)]) }
         }
 
@@ -111,7 +118,12 @@
             guard let chat = world.chats[agentId] else { return .missing }
             return .live(viewJson: chat, mark: ChatMark(feed: agentId, seq: 0))
         }
-        override func host() async throws -> String { world.host }
+        override func host() async throws -> String {
+            guard let made = ShowcaseServers.current?.server(of: core)?.hosts.first(where: { $0?.core == core }) ?? nil
+            else { return world.host }
+            return
+                #"{"name": "\#(made.name)", "model": "", "version": "0.4.2", "channel": "stable", "home": "/home/dev"}"#
+        }
         override func isOpen() -> Bool { open }
         override func close() { open = false }
         override func answerPermission(agentId: String, requestId: String, optionId: String?) async throws {}

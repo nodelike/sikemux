@@ -44,8 +44,10 @@ final class ServerRegistry: ServerDeviceResolver {
         return planesById[.cloud]!
     }
 
+    /// The server last signed in to, or another one once the person has left that.
     var activePlane: ServerPlane {
-        planesById[activeServerId] ?? cloudPlane
+        let chosen = plane(forServerId: activeServerId)
+        return chosen.isSignedIn ? chosen : planes.first(where: \.isSignedIn) ?? chosen
     }
 
     var planes: [ServerPlane] {
@@ -67,9 +69,12 @@ final class ServerRegistry: ServerDeviceResolver {
 
     // MARK: - Discovery & Invite Helpers
 
-    /// Discovers a Sikemux server from either a URL (`https://sikemux.swishx.com`) or work email (`alice@swishx.com`).
+    /// Discovers a Sikemux server from either a URL (`https://sikemux.example.com`) or work email (`sam@example.com`).
     func discoverServer(_ urlOrEmail: String) async throws -> DiscoveredServer {
-        try await AuthConfigDiscovery(defaultCloudOrigin: defaultCloudOrigin).discover(urlOrEmail)
+        #if DEBUG
+            if let servers = ShowcaseServers.current { return try servers.found(urlOrEmail) }
+        #endif
+        return try await AuthConfigDiscovery(defaultCloudOrigin: defaultCloudOrigin).discover(urlOrEmail)
     }
 
     /// Parses and validates a `sikemux://server?url=...` invite URI.
@@ -90,6 +95,9 @@ final class ServerRegistry: ServerDeviceResolver {
     func loadAll() async {
         guard !loaded else { return }
         loaded = true
+        #if DEBUG
+            if let servers = ShowcaseServers.current { return await servers.fill(self) }
+        #endif
         restorePersisted()
         recompute()
         for plane in planes {
@@ -101,19 +109,19 @@ final class ServerRegistry: ServerDeviceResolver {
     /// Adds (or updates) a server plane, discovering `GET /v1/auth/config` if not already supplied.
     @discardableResult
     func addServer(origin rawOrigin: String, authConfig supplied: AuthConfig? = nil) async throws -> ServerSummary {
-        guard let canonical = ServerId.canonicalOrigin(rawOrigin),
-            let serverId = ServerId.fromOrigin(canonical, defaultCloudOrigin: defaultCloudOrigin),
-            let url = URL(string: canonical)
-        else {
+        let found: DiscoveredServer
+        if let supplied {
+            guard let origin = ServerId.canonicalOrigin(rawOrigin),
+                let id = ServerId.fromOrigin(origin, defaultCloudOrigin: defaultCloudOrigin)
+            else { throw ServerDiscoveryError(String(localized: "Enter a valid HTTPS server URL.")) }
+            found = DiscoveredServer(origin: origin, serverId: id, config: supplied)
+        } else {
+            found = try await AuthConfigDiscovery(defaultCloudOrigin: defaultCloudOrigin).fetchServerConfig(rawOrigin)
+        }
+        guard let url = URL(string: found.origin) else {
             throw ServerDiscoveryError(String(localized: "Enter a valid HTTPS server URL."))
         }
-        let config: AuthConfig
-        if let supplied {
-            config = supplied
-        } else {
-            config = try await AuthConfigDiscovery(defaultCloudOrigin: defaultCloudOrigin)
-                .fetchServerConfig(canonical).config
-        }
+        let (canonical, serverId, config) = (found.origin, found.serverId, found.config)
         if let existing = planesById[serverId] {
             existing.applyAuthConfig(config)
             persistedEntries[serverId] = PersistedServerEntry(
@@ -245,8 +253,7 @@ final class ServerRegistry: ServerDeviceResolver {
     /// Recomputes `servers`, `allHosts`, `hasSignedInServer`, and feeds non-Cloud hosts to `AccountHosts`.
     func syncSnapshot() {
         recompute()
-        let external = planes.filter { !$0.isCloud }.flatMap(\.hosts)
-        AccountHosts.shared.setExternalHosts(external)
+        AccountHosts.shared.setExternalHosts(of: planes.filter { !$0.isCloud })
         if hasSignedInServer { ShareExtension.signIn() }
     }
 
@@ -283,7 +290,7 @@ final class ServerRegistry: ServerDeviceResolver {
         for id in orderedIds {
             guard let plane = planesById[id] else { continue }
             summaries.append(plane.summary)
-            if plane.isSignedIn { anySignedIn = true }
+            if plane.hasAccount { anySignedIn = true }
             for host in plane.hosts where seenHostKeys.insert(host.key).inserted {
                 mergedHosts.append(
                     ServerHostEntry(serverId: plane.serverId, serverName: plane.displayName, device: host)
@@ -324,6 +331,9 @@ final class ServerRegistry: ServerDeviceResolver {
     }
 
     private func persist() {
+        #if DEBUG
+            if ShowcaseServers.current != nil { return }
+        #endif
         let entries = orderedIds.compactMap { id -> PersistedServerEntry? in
             if let kept = persistedEntries[id] { return kept }
             guard let plane = planesById[id] else { return nil }

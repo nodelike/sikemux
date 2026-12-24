@@ -16,6 +16,7 @@ final class OidcSessionClient {
     @ObservationIgnored private let urlSession: URLSession
     @ObservationIgnored private let keychainItem: String
     @ObservationIgnored private var refreshing: Task<OidcSession, Error>?
+    @ObservationIgnored var onExpired: (() -> Void)?
 
     init(
         serverId: ServerId,
@@ -34,12 +35,13 @@ final class OidcSessionClient {
         authConfigProvider = provider
     }
 
-    var isSignedIn: Bool { session != nil }
-    var userId: String? { session?.user.id }
+    var isExpired: Bool { session?.expired == true }
+    var isSignedIn: Bool { session != nil && !isExpired }
+    var userId: String? { isSignedIn ? session?.user.id : nil }
 
-    func load() {
+    func load() async {
         do {
-            guard let raw = try Keychain.app.read(keychainItem) else {
+            guard let raw = try await Keychain.onceUnlocked({ try Keychain.app.read(keychainItem) }) else {
                 session = nil
                 return
             }
@@ -55,6 +57,13 @@ final class OidcSessionClient {
     /// Runs the full Authorization Code + PKCE S256 sign-in flow via `ASWebAuthenticationSession`.
     @discardableResult
     func signIn(prompt: String? = nil) async throws -> OidcSession {
+        #if DEBUG
+            if ShowcaseServers.current != nil {
+                let made = OidcSession.showcase()
+                pretend(made)
+                return made
+            }
+        #endif
         guard let oidc = authConfigProvider()?.oidc else { throw OidcAuthError.notConfigured }
         let redirect = OidcPkce.redirectUri(scheme: Config.urlScheme)
         let challenge = OidcPkce.generate()
@@ -73,10 +82,18 @@ final class OidcSessionClient {
         case .failure(let code, let description):
             throw OidcAuthError.callbackFailed(description ?? code)
         case .code(let code):
+            guard OidcPkce.cameFrom(apiOrigin.absoluteString, callbackURL) else {
+                throw OidcAuthError.callbackFailed(
+                    String(localized: "This sign-in came back from a different server. Try again."))
+            }
             return try await exchangeCode(
                 code: code, verifier: challenge.verifier, redirectUri: redirect, oidc: oidc)
         }
     }
+
+    #if DEBUG
+        func pretend(_ session: OidcSession?) { self.session = session }
+    #endif
 
     /// Exchanges an authorization code and PKCE verifier at `oidc.mobileExchangeUrl`.
     @discardableResult
@@ -106,7 +123,7 @@ final class OidcSessionClient {
 
     /// Returns a valid bearer token, proactively refreshing when within 30 seconds of expiry.
     func token(fresh: Bool = false) async throws -> String {
-        guard let current = session else { throw OidcAuthError.signedOut }
+        guard let current = session, !isExpired else { throw OidcAuthError.signedOut }
         if !fresh, current.isFresh() { return current.accessToken }
         let updated = try await refresh()
         return updated.accessToken
@@ -121,21 +138,23 @@ final class OidcSessionClient {
         return try await task.value
     }
 
-    /// Best-effort server logout followed by clearing local credentials.
-    func signOut() async {
+    /// Clears the local credentials, then tells the server without making anyone wait for it.
+    func signOut() {
         let current = session
         forget()
-        guard let current, let oidc = authConfigProvider()?.oidc,
+        guard let current, current.expired != true, let oidc = authConfigProvider()?.oidc,
             let logoutURL = oidc.resolvedLogoutUrl(apiOrigin: apiOrigin)
         else { return }
         struct LogoutBody: Encodable {
             let refreshToken: String?
         }
-        _ = try? await postJSON(
-            url: logoutURL,
-            body: LogoutBody(refreshToken: current.refreshToken),
-            bearer: current.accessToken
-        )
+        Task {
+            _ = try? await postJSON(
+                url: logoutURL,
+                body: LogoutBody(refreshToken: current.refreshToken),
+                bearer: current.accessToken
+            )
+        }
     }
 
     /// Clears persisted credentials for this server without network traffic.
@@ -146,10 +165,19 @@ final class OidcSessionClient {
         Keychain.app.delete(keychainItem)
     }
 
+    private func expire() {
+        guard let current = session else { return }
+        persist(
+            OidcSession(
+                accessToken: "", refreshToken: nil, expiresAtEpochSeconds: nil, user: current.user,
+                providerLabel: current.providerLabel, expired: true))
+        onExpired?()
+    }
+
     private func performRefresh() async throws -> OidcSession {
-        guard let current = session else { throw OidcAuthError.signedOut }
+        guard let current = session, !isExpired else { throw OidcAuthError.signedOut }
         guard let refreshToken = current.refreshToken, !refreshToken.isEmpty else {
-            forget()
+            expire()
             throw OidcAuthError.signedOut
         }
         guard let oidc = authConfigProvider()?.oidc,
@@ -163,6 +191,8 @@ final class OidcSessionClient {
         do {
             let data = try await postJSON(
                 url: refreshURL, body: RefreshBody(refreshToken: refreshToken), bearer: nil)
+            // Signing out cancels this, and what it brings back must not sign the person in again.
+            try Task.checkCancellation()
             let next = try OidcSessionDecoder.decode(
                 data: data,
                 providerLabel: current.providerLabel ?? oidc.label,
@@ -172,8 +202,8 @@ final class OidcSessionClient {
             persist(next)
             return next
         } catch let error as OidcAuthError {
-            if case .exchangeFailed(let status, _) = error, status == 401 || status == 403 {
-                forget()
+            if case .exchangeFailed(let status, _) = error, status == 401 {
+                expire()
             }
             throw error
         }

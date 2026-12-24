@@ -950,9 +950,9 @@ struct HomeSidebarOverlay<Content: View>: View {
                     )
                 }
 
-                ForEach(data.projects) { project in
+                SidebarOrgs(projects: data.projects) { project, underHeading in
                     let selected = data.selectedProjectKey == project.key
-                    projectRow(project, selected: selected)
+                    projectRow(project, selected: selected, plain: underHeading)
                     if selected {
                         treeChildren(
                             agentsCount: project.agentCount,
@@ -1010,7 +1010,7 @@ struct HomeSidebarOverlay<Content: View>: View {
         .accessibilityAddTraits(selected ? [.isSelected, .isButton] : .isButton)
     }
 
-    private func projectRow(_ project: SidebarProject, selected: Bool) -> some View {
+    private func projectRow(_ project: SidebarProject, selected: Bool, plain: Bool) -> some View {
         Button {
             Haptics.select()
             if selected {
@@ -1020,11 +1020,8 @@ struct HomeSidebarOverlay<Content: View>: View {
             }
         } label: {
             HStack(spacing: 12) {
-                ProjectGlyph(shared: project.shared, size: 17)
-                Text(project.name)
-                    .font(Theme.ui(14.5, .medium))
-                    .tracking(-0.15)
-                    .foregroundStyle(palette.ink)
+                ProjectGlyph(shared: plain ? nil : project.shared, size: 17)
+                SidebarProjectName(name: project.name)
                     .lineLimit(1)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 SidebarProjectTrailing(project: project)

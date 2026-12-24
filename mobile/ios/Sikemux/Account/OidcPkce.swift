@@ -80,14 +80,22 @@ enum OidcPkce {
             return .failure(code: error, description: query["error_description"])
         }
         guard let state = query["state"], state == expectedState else {
-            return .failure(code: "state_mismatch", description: "The sign-in state did not match.")
+            return .failure(code: "state_mismatch", description: String(localized: "The sign-in state did not match."))
         }
         guard let code = query["code"], !code.isEmpty else {
             return .failure(
                 code: "missing_code",
-                description: "The sign-in callback did not include an authorization code.")
+                description: String(localized: "The sign-in callback did not include an authorization code."))
         }
         return .code(code)
+    }
+
+    /// Every server shares one callback address, so the callback has to say which server answered (RFC 9207). Without
+    /// it, a hostile server could pass the person on to their real one and collect the code meant for that.
+    static func cameFrom(_ origin: String, _ callback: URL) -> Bool {
+        let items = URLComponents(url: callback, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        let issuers = items.filter { $0.name == "iss" }.compactMap(\.value)
+        return issuers.count == 1 && ServerId.canonicalOrigin(issuers[0]) == ServerId.canonicalOrigin(origin)
     }
 
     static func base64URLEncode(_ data: Data) -> String {
@@ -132,6 +140,8 @@ struct OidcSession: Codable, Equatable, Sendable {
     let expiresAtEpochSeconds: Int64?
     let user: OidcUser
     let providerLabel: String?
+    /// The server stopped taking this session, so the person has to sign in again.
+    var expired: Bool?
 
     func isFresh(nowEpochSeconds: Int64 = Int64(Date().timeIntervalSince1970), marginSeconds: Int64 = 30) -> Bool {
         guard let exp = expiresAtEpochSeconds else { return true }

@@ -79,6 +79,8 @@ struct RootView: View {
         .sheet(shown: Bindable(VoiceStore.shared).settingsShown, tall: true) {
             VoiceSettingsSheet()
         }
+        .asksAboutInvites(when: settled && (!signedIn || lock.opened))
+        .showsToasts()
         .alert("New device on your account", isPresented: newDeviceShown, presenting: session.newDevice) { device in
             Button("Keep", role: .cancel) {}
             Button("Remove", role: .destructive) { session.remove(device) }
@@ -94,7 +96,7 @@ struct RootView: View {
             session.follow(account.userId)
             registry.syncSnapshot()
             CrashReports.shared.follow(account: account.userId)
-            if state != .loading { lock.follow(signedIn: account.isSignedIn || registry.hasSignedInServer) }
+            if state != .loading { lock.follow(signedIn: signedIn) }
         }
         .onChange(of: registry.hasSignedInServer) { _, signedIn in
             if account.state != .loading { lock.follow(signedIn: account.isSignedIn || signedIn) }
@@ -120,8 +122,8 @@ struct RootView: View {
             #endif
         }
         .notificationsOffer()
-        .task(id: account.isSignedIn || registry.hasSignedInServer) {
-            guard account.isSignedIn || registry.hasSignedInServer else { return }
+        .task(id: signedIn) {
+            guard signedIn else { return }
             ShareExtension.signIn()
             Glances.signIn()
             StashStore.shared.start()
@@ -129,16 +131,19 @@ struct RootView: View {
         }
     }
 
+    private var signedIn: Bool { account.isSignedIn || registry.hasSignedInServer }
+
+    private var settled: Bool { account.state != .loading || registry.hasSignedInServer }
+
     @ViewBuilder
     private var screens: some View {
-        let signedIn = account.isSignedIn || registry.hasSignedInServer
-        if account.state == .loading && !registry.hasSignedInServer {
+        if !settled {
             EmptyView()
         } else if !signedIn {
             if let farewell = session.farewell {
                 FarewellScreen(farewell: farewell)
             } else {
-                NavigationStack {
+                NavigationStack(path: $router.entry) {
                     WelcomeScreen()
                         .navigationDestination(for: Route.self) { ScreenFor(route: $0) }
                 }
@@ -197,7 +202,8 @@ struct ScreenFor: View {
         case .deleteAccount: DeleteAccountScreen()
         case .share(let id, let key, let serverOrigin):
             ShareScreen(id: id, key: key, serverOrigin: serverOrigin)
-        case .signIn: SignInScreen()
+        case .servers: ServersScreen()
+        case .signIn(let email): SignInScreen(email: email ?? "")
         }
     }
 }

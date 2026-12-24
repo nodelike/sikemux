@@ -2,15 +2,19 @@ import Foundation
 import OSLog
 
 extension ServerPlane {
-    func readHosts() {
+    @discardableResult
+    func readHosts() -> Task<Void, Never>? {
         if isCloud {
             AccountHosts.shared.read()
-            return
+            return nil
         }
-        guard currentUserId != nil else { return }
+        guard currentUserId != nil else { return nil }
+        #if DEBUG
+            if let servers = ShowcaseServers.current { return servers.answer(self) }
+        #endif
         hostsReading += 1
         let current = hostsReading
-        Task {
+        return Task {
             do {
                 let found = try await api.hosts()
                 guard current == hostsReading else { return }
@@ -67,25 +71,39 @@ extension ServerPlane {
             await Leave.signOutHere(confirmed: confirmed)
             return
         }
-        follow(nil)
-        await Notify.shared.forget(serverId: serverId)
-        HostJoins.shared.forgetServer(serverId)
-        await withTaskGroup(of: Void.self) { group in
-            for device in Hub.shared.devices where device.owningServerId == serverId {
-                group.addTask { await Hub.shared.forget(device.core) }
-            }
-        }
-        LiveAccount.forgetCursor(for: serverId)
+        let last = isLastAccount
+        await forgetAccount()
         if !confirmed { await identity.rotateKey() }
-        await oidc?.signOut()
+        oidc?.signOut()
+        if last { await Leave.forgetPhone() }
         onChange?()
+        if last { Router.shared.root() }
     }
 
     /// Tears down and wipes all persisted credentials, identity keys, cursors, and cached relays for removal.
     func tearDownAndClear() async {
         guard !isCloud else { return }
+        let last = isLastAccount
+        await forgetAccount()
+        oidc?.forget()
+        network.clearCache()
+        await identity.clearServerIdentity()
+        if last { await Leave.forgetPhone() }
+        onChange?()
+        if last { Router.shared.root() }
+    }
+
+    /// Whether leaving here leaves the phone with no account. A first sign-in that was given up is not leaving.
+    private var isLastAccount: Bool {
+        hasAccount && !ServerRegistry.shared.planes.contains { $0.serverId != serverId && $0.hasAccount }
+    }
+
+    /// Forgets this server's hosts and whatever else the phone kept for the person who was signed in.
+    func forgetAccount() async {
+        endSession()
         follow(nil)
         await Notify.shared.forget(serverId: serverId)
+        StashShared.setKey(nil, serverId: serverId.rawValue)
         HostJoins.shared.forgetServer(serverId)
         await withTaskGroup(of: Void.self) { group in
             for device in Hub.shared.devices where device.owningServerId == serverId {
@@ -93,10 +111,6 @@ extension ServerPlane {
             }
         }
         LiveAccount.forgetCursor(for: serverId)
-        oidc?.forget()
-        network.clearCache()
-        await identity.clearServerIdentity()
-        onChange?()
     }
 
     func follow(_ nextUserId: String?) {
@@ -114,6 +128,7 @@ extension ServerPlane {
                 stashChanged: { StashStore.shared.changed() },
                 deviceAdded: { [weak self] key in Task { await self?.askAbout(key) } },
                 ready: { [weak self] in self?.retryHosts() },
+                lost: { [weak self] in self?.readHosts() },
                 gone: { [weak self] _ in
                     Task { await self?.signOutHere(confirmed: true) }
                 }
@@ -147,19 +162,38 @@ extension ServerPlane {
         selfHostedHostsProblem = nil
     }
 
-    func register() {
-        guard !isCloud, let userId = currentUserId, !registering else { return }
+    /// The server stopped taking the session. Its hosts stay listed until the person signs in again or out.
+    func expired() {
+        retrying?.cancel()
+        live?.stop()
+        live = nil
+        registered = false
+        registering = false
+        selfHostedStatus = nil
+        selfHostedHostsProblem = nil
+        hostsReading += 1
+        currentUserId = nil
+        onChange?()
+    }
+
+    @discardableResult
+    func register() -> Task<Void, Never>? {
+        guard !isCloud, let userId = currentUserId, !registering else { return nil }
         retrying?.cancel()
         registering = true
-        selfHostedStatus = .registering
+        if attempt == 0, !summary.isPendingApproval { selfHostedStatus = .registering }
         onChange?()
-        Task {
+        #if DEBUG
+            if let servers = ShowcaseServers.current { return servers.answer(self) }
+        #endif
+        return Task {
             do {
                 let phone = try await api.registerPhone(userId: userId, identity: identity)
                 registering = false
                 guard self.currentUserId == userId else { return }
                 registered = true
                 selfHostedStatus = .registered
+                attempt = 0
                 if front { live?.start() }
                 onChange?()
                 if pushEnabled {

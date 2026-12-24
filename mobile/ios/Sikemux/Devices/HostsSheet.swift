@@ -20,7 +20,6 @@ struct HostsSheet: View {
 
     var body: some View {
         let hosts = accountHosts.hosts
-        let listed = accountHosts.loaded && accountHosts.problem == nil
         let unpaired = hosts.filter { host in !devices.contains { $0.core == host.key } }
         let managing: PairedDevice? = {
             if case .manage(let core) = mode { return devices.first { $0.core == core } }
@@ -38,7 +37,7 @@ struct HostsSheet: View {
             } else if mode == .pair {
                 pairBody
             } else {
-                listBody(hosts: hosts, unpaired: unpaired, listed: listed)
+                listBody(hosts: hosts, unpaired: unpaired)
             }
         }
         .onAppear {
@@ -46,7 +45,7 @@ struct HostsSheet: View {
         }
     }
 
-    private func listBody(hosts: [WireDevice], unpaired: [WireDevice], listed: Bool) -> some View {
+    private func listBody(hosts: [WireDevice], unpaired: [WireDevice]) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .firstTextBaseline) {
                 Text("Hosts")
@@ -62,11 +61,12 @@ struct HostsSheet: View {
                 VStack(spacing: 0) {
                     ForEach(Array(devices.enumerated()), id: \.element.core) { index, device in
                         let onAccount = hosts.first { $0.key == device.core }
+                        let server = ServerRegistry.shared.plane(forServerId: device.owningServerId)
                         let selected = devices.count + unpaired.count > 1 && selectedCore == device.core
                         HostSheetRow(
                             device: device,
                             accountName: onAccount?.name,
-                            offAccount: listed && onAccount == nil,
+                            offAccount: server.hostsLoaded && server.hostsProblem == nil && onAccount == nil,
                             selected: selected,
                             divided: index > 0,
                             onSelect: {
