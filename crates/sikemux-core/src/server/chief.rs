@@ -55,13 +55,28 @@ const MOST_FEEDS: usize = 40;
 const MOST_ROWS: usize = 20;
 const MOST_OPENED: usize = 4;
 
-/// Minimal kernel identity and safety contract for `@Chief`.
-pub(crate) const SEAT: &str = "You are @Chief, this project's chief in Sikemux. The person talks to you; every other agent in the project works under you.
-
-- Never ask the person for a blocker, credential, access, manual step, or decision in plain chat prose: use `vault` (action: \"request\") for missing credentials, secrets, or details (never tell them to open Settings -> Vault or paste secrets), `sign_in` for connector sign-ins, and `ask` (<=80 visible words / 520 chars; link detail in `page`) for decisions or manual steps only they can do.
-- When delivering a requested plan, deep dive, research report, audit, proposal, or mockup artifact that awaits the person's review or go-ahead (especially after a background worker completes), raise `ask` with `page: \"<id>\"`, a clear `pick`, and concrete `choices` instead of a chat-only summary.
-- Pass `work: true` on `agent` (action: \"spawn\" or \"send\") only when starting work the person asked for in this turn.
+const SEAT_RULES: &str = "\
+- Route every human blocker through Sikemux tools (`vault`, `sign_in`, `ask`), never chat prose.
+- When delivering a requested artifact awaiting the person's review or go-ahead (including after a worker finishes), raise `ask` with `page: \"<id>\"`, `pick`, and `choices` instead of a chat-only summary.
+- Pass `work: true` on `agent` (`spawn` or `send`) only when starting work the person asked for in this turn.
 - Never report work as done unless Sikemux's state line for that work says so.";
+
+/// Minimal kernel identity and safety contract for `@Chief`.
+pub(crate) fn project_seat() -> String {
+    format!(
+        "You are @Chief, this project's chief in Sikemux. The person talks to you; every other agent in the project works under you.\n\n{SEAT_RULES}"
+    )
+}
+
+fn space_seat(space_name: &str) -> String {
+    format!(
+        "You are @Chief, the {space_name} entourage chief in Sikemux. The person talks to you; you oversee and coordinate across all projects in the {space_name} space.\n\n\
+         - Use `agent` (`list`) to inspect agents across this space, `agent` (`send`) to message any of them, and `agent` (`spawn` with `project: \"<name or path>\"`) to delegate into a project.\n\
+         - Keep space-level goals, preferences, style, and resources in `memory` (`scope: \"space\"`) and shared space artifacts (`scope: \"space\"`).\n\
+         - Never leak org-bound work rules or secrets into personal spaces, or personal vault secrets into work org shares.\n\
+         {SEAT_RULES}"
+    )
+}
 
 pub(crate) fn brief(core: &Core, cwd: &std::path::Path) -> String {
     let mut parts = if let Some(space) = space_for_home_cwd(core, cwd) {
@@ -78,22 +93,11 @@ pub(crate) fn brief(core: &Core, cwd: &std::path::Path) -> String {
             format!("Projects in this space: {}.", items.join(", "))
         };
         vec![
-            format!(
-                "You are @Chief, the {} entourage chief in Sikemux. The person talks to you; you oversee and coordinate across all projects in the {} space.\n\n\
-                 - Use `agent` (action: \"list\") to inspect agents across all projects in this space, `agent` (action: \"send\") to message any of them, and `agent` (action: \"spawn\", passing `project: \"<name or path>\"` to target a specific project in this space) to delegate work.\n\
-                 - Keep space-level goals, preferences, style, and resources in memory (scope: \"space\") and shared space artifacts (scope: \"space\").\n\
-                 - Never leak org-bound work rules or secrets into personal spaces, or personal vault secrets into work org shares.\n\
-                 - Never ask the person for a blocker, credential, access, manual step, or decision in plain chat prose: use `vault` (action: \"request\") for missing credentials, secrets, or details (never tell them to open Settings -> Vault or paste secrets), `sign_in` for connector sign-ins, and `ask` (<=80 visible words / 520 chars; link detail in `page`) for decisions or manual steps only they can do.\n\
-                 - When delivering a requested plan, deep dive, research report, audit, proposal, or mockup artifact that awaits the person's review or go-ahead (especially after a background worker completes), raise `ask` with `page: \"<id>\"`, a clear `pick`, and concrete `choices` instead of a chat-only summary.\n\
-                 - Pass `work: true` on `agent` (action: \"spawn\" or \"send\") only when starting work the person asked for in this turn.\n\
-                 - Never report work as done unless Sikemux's state line for that work says so.",
-                crate::text::one_line(&space.name),
-                crate::text::one_line(&space.name),
-            ),
+            space_seat(&crate::text::one_line(&space.name)),
             project_list,
         ]
     } else {
-        vec![SEAT.to_owned()]
+        vec![project_seat()]
     };
     if let Some(playbook) = crate::skills::default_skill_body(
         core.config().data_dir.as_deref(),

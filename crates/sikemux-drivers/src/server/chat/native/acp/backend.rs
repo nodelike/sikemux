@@ -465,7 +465,6 @@ impl Acp {
                 if driver.sink.gifs_enabled() {
                     labeled_extras.push(("personality", crate::server::gestures::PERSONALITY));
                 }
-                labeled_extras.push(("chat_visuals", crate::server::gestures::CHAT_VISUALS));
                 labeled_extras.push(("antigravity_collisions", antigravity::COLLISIONS));
             }
             let extras: Vec<&str> = labeled_extras.iter().map(|(_, text)| *text).collect();

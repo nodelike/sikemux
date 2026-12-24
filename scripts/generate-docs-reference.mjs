@@ -248,16 +248,23 @@ const [
   ),
 ]);
 
+const seatRules = extractRustString(
+  chiefSrc,
+  "const SEAT_RULES: &str =",
+  "chief.rs SEAT_RULES",
+);
 const projectChiefSeat = extractRustString(
   chiefSrc,
-  "pub(crate) const SEAT: &str =",
-  "chief.rs SEAT",
-);
+  "pub(crate) fn project_seat() -> String {\n    format!(",
+  "chief.rs project_seat",
+).replaceAll("{SEAT_RULES}", seatRules);
 const spaceChiefTemplate = extractRustString(
   chiefSrc,
-  "vec![\n            format!(",
-  "chief.rs space @Chief template",
-).replaceAll("{}", "<space>");
+  "fn space_seat(space_name: &str) -> String {\n    format!(",
+  "chief.rs space_seat",
+)
+  .replaceAll("{space_name}", "<space>")
+  .replaceAll("{SEAT_RULES}", seatRules);
 
 const baseToolInstructions = extractRustString(
   manifestSrc,
@@ -282,11 +289,6 @@ const gatewayWrapper = unescapeFormatBraces(
   .replaceAll("{GATEWAY_CALL}", "call")
   .trimStart();
 
-const chatVisuals = extractRustString(
-  gesturesSrc,
-  "pub const CHAT_VISUALS: &str =",
-  "gestures.rs CHAT_VISUALS",
-);
 const personalityPrompt = extractRustString(
   gesturesSrc,
   "pub const PERSONALITY: &str =",
@@ -370,21 +372,21 @@ const promptSections = [
 
 Every native chat in Sikemux receives a deterministic stack of prompt layers (frozen per vendor session to preserve prompt caching):
 
-1. **Tool contract & formatting:** Base \`sikemux-tools\` instructions (+ optional simulator line + gateway tool list), \`CHAT_VISUALS\`, optional \`PERSONALITY\` (when reaction GIFs are enabled), and harness collision overrides (e.g. Antigravity).
+1. **Tool contract & formatting:** Base \`sikemux-tools\` instructions (including chat visuals, optional simulator line, and gateway tool list), optional \`PERSONALITY\` (when reaction GIFs are enabled), and harness collision overrides (e.g. Antigravity).
 2. **Seat identity:** Project \`@Chief\` kernel contract, Space \`@Chief\` entourage contract (+ space project list), or Standing Role (\`agent_hire\`) seat line.
-3. **Default playbooks:** Editable skills \`sikemux-chief\` (for \`@Chief\`) and \`sikemux-workflows\` (for all agents).
+3. **Default playbooks:** Editable skill \`sikemux-chief\` is appended directly to \`@Chief\`'s system prompt; \`sikemux-workflows\` is seeded on disk for on-demand loading rather than auto-injected.
 4. **Memory brief:** Pinned & active rules, pinned decisions/knowledge, active goal rules, and FTS5/BM25-retrieved knowledge/decisions for the task.
 5. **Turn envelopes & continuity:** Worker task envelope (\`<agent-message>\` with reporting rules), session rotation handoff brief, and post-compaction keep-list / rule re-injection.`,
 
   `## Project @Chief seat
 
-Source: \`crates/sikemux-core/src/server/chief.rs\` (\`SEAT\`).
+Source: \`crates/sikemux-core/src/server/chief.rs\` (\`project_seat\`, composed with \`SEAT_RULES\`).
 
 ${fence(projectChiefSeat)}`,
 
   `## Space @Chief seat
 
-Source: \`crates/sikemux-core/src/server/chief.rs\` (\`brief\`). Followed by \`Projects in this space: <name (path), ...>.\`
+Source: \`crates/sikemux-core/src/server/chief.rs\` (\`space_seat\`, composed with \`SEAT_RULES\`). Followed by \`Projects in this space: <name (path), ...>.\`
 
 ${fence(spaceChiefTemplate)}`,
 
@@ -416,7 +418,7 @@ ${fence(workerReportTrue)}
 
 ${fence(workerReportFalse)}
 
-**Peer \`agent_send\` default note:**
+**Peer \`agent\` (\`send\`) default note:**
 
 ${fence(peerMessageNote)}`,
 
@@ -436,17 +438,13 @@ ${fence(gatewayWrapper)}`,
 
   `## Default workflow habits (\`sikemux-workflows\`)
 
-Source: \`crates/sikemux-agents/skills/sikemux-workflows/SKILL.md\` (editable per project/host).
+Source: \`crates/sikemux-agents/skills/sikemux-workflows/SKILL.md\` (editable per project/host; seeded on disk and loaded on demand, not auto-injected).
 
 ${fence(stripFrontmatter(workflowsSkillMd), "markdown")}`,
 
-  `## Chat visuals, gestures, and harness overrides
+  `## Gestures and harness overrides
 
-Source: \`crates/sikemux-drivers/src/server/gestures.rs\` and \`crates/sikemux-drivers/src/server/chat/native/antigravity.rs\`.
-
-**Chat rendering (\`CHAT_VISUALS\`):**
-
-${fence(chatVisuals)}
+Source: \`crates/sikemux-drivers/src/server/gestures.rs\` and \`crates/sikemux-drivers/src/server/chat/native/antigravity.rs\`. (Chat visuals live in \`instructions_for\` above.)
 
 **Reaction GIFs (\`PERSONALITY\`, only when GIFs are enabled):**
 
