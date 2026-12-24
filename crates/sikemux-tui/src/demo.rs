@@ -900,7 +900,7 @@ fn sample_chat_store() -> ChatStore {
                 id: "fold-1".into(),
                 last: "row-2".into(),
                 from: 4,
-                shown: Vec::new(),
+                shown: vec![4],
                 calls: 2,
                 took: Some(39_000),
                 thought: false,

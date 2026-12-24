@@ -3597,6 +3597,45 @@ fn a_turn_that_ends_on_a_message_to_another_agent_folds_around_it() {
 }
 
 #[test]
+fn a_failed_call_folds_with_the_rest_of_a_turns_work() {
+    for (closing, stop) in [
+        ("The state lives in stream.rs.", "end_turn"),
+        ("-", "cancelled"),
+    ] {
+        let mut chat = Chat::running();
+        chat.update(say(
+            "agent_thought_chunk",
+            "Reading where the state is kept.",
+        ));
+        for (id, status) in [("t1", "failed"), ("t2", "completed"), ("t3", "failed")] {
+            chat.update(json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": id,
+                "title": "Read working_state.rs",
+                "kind": "read",
+                "status": status,
+                "rawOutput": "File does not exist."
+            }));
+        }
+        chat.update(say("agent_message_chunk", closing))
+            .turn_completed(Some(stop));
+        let rows = chat.rows();
+        let failed = (rows.iter().flat_map(|row| &row.parts)).filter(|part| {
+            matches!(
+                part,
+                ChatPart::Tool {
+                    failure: Some(_),
+                    ..
+                }
+            )
+        });
+        assert_eq!(failed.count(), 2);
+        assert_eq!(bare_work(&rows), Vec::<&str>::new(), "after {stop}");
+        assert_eq!(rows[0].fold.as_ref().map(|fold| fold.calls), Some(3));
+    }
+}
+
+#[test]
 fn worker_page_notices_are_ignored_in_parent_transcript() {
     let legacy_worker_page = json!({
         "sessionUpdate": "agent_notice",
@@ -5707,7 +5746,7 @@ fn quiet_stretch_single_trigger_wake_carries_cause_and_flat_entries() {
 }
 
 #[test]
-fn quiet_stretch_breaks_on_human_message_ask_answer_and_outliving_failure() {
+fn quiet_stretch_breaks_on_a_human_message_and_keeps_a_failed_call() {
     let mut chat = Chat::new();
     let t0 = 1_795_488_600_000u64;
     let trigger =
@@ -5739,7 +5778,7 @@ fn quiet_stretch_breaks_on_human_message_ask_answer_and_outliving_failure() {
         .turn_completed(Some("end_turn"));
     chat.flush();
 
-    // Wake 2: trigger + failed tool (outlives fold -> closes stretch 2 right after it).
+    // Wake 2: trigger + failed tool, which folds like any other call.
     chat.at(t0 + 20_000)
         .prompt(json!({ "text": trigger }))
         .turn_started()
@@ -5763,7 +5802,7 @@ fn quiet_stretch_breaks_on_human_message_ask_answer_and_outliving_failure() {
         .turn_completed(Some("end_turn"));
     chat.flush();
 
-    // Wake 3: trigger + tool after failure -> MUST start a fresh stretch 3, not merge into stretch 2!
+    // Wake 3: trigger + tool, joining the stretch of wake 2.
     chat.at(t0 + 30_000)
         .prompt(json!({ "text": trigger }))
         .turn_started()
@@ -5781,24 +5820,20 @@ fn quiet_stretch_breaks_on_human_message_ask_answer_and_outliving_failure() {
     chat.flush();
 
     let rows = chat.rows();
-    let stretches: Vec<(&str, usize)> = rows
+    let stretches: Vec<_> = rows
         .iter()
-        .filter_map(|row| {
-            let fold = row.fold.as_ref()?;
-            let stretch = fold.stretch.as_ref()?;
-            Some((fold.id.as_str(), stretch.wakes.len()))
-        })
+        .filter_map(|row| row.fold.as_ref()?.stretch.as_ref())
         .collect();
-    assert_eq!(
-        stretches.len(),
-        3,
-        "human message and failed tool must split into 3 separate stretches"
-    );
-    assert_eq!(stretches[0].1, 1);
-    assert_eq!(stretches[1].1, 1);
-    assert_eq!(stretches[2].1, 1);
-    assert_ne!(stretches[0].0, stretches[1].0);
-    assert_ne!(stretches[1].0, stretches[2].0);
+    let wakes: Vec<usize> = stretches.iter().map(|it| it.wakes.len()).collect();
+    assert_eq!(wakes, [1, 2], "only the human message splits the stretch");
+    assert_eq!(stretches[1].calls, 2);
+    assert!(matches!(
+        &stretches[1].wakes[0].entries[0],
+        WakeEntry::Tool {
+            status: Some(ToolStatus::Failed),
+            ..
+        }
+    ));
 }
 
 #[test]

@@ -76,8 +76,8 @@ made for other apps.
 - An agent's work in a chat has three levels and never a fourth: one line, the flat trace it
   opens onto in place, and one opened output under a call. Nothing opens itself, and once a
   turn settles the reader's own press decides. Chat detail (`Quiet` default, `Compact`,
-  `Full`) sets how much stays in view: `Quiet` tucks thinking and routine tool calls behind
-  the line and always shows replies, questions, artifacts, failures, running subagents,
+  `Full`) sets how much stays in view: `Quiet` tucks thinking and every tool call, failed ones
+  too, behind the line and always shows replies, questions, artifacts, running subagents,
   changed files, account/compaction dividers and answered asks; `Compact` and `Full` drop
   the line and draw the same flat rows in place, a thought held to two lines in `Compact`
   and whole in `Full`.
