@@ -29,6 +29,7 @@ use tokio::sync::mpsc;
 use crate::desk::{DeskItem, DeskKind};
 use crate::workbench::Workbench;
 
+pub use crate::servers::stage_card as stage_server_card;
 pub use crate::voice::orb::alone as voice_orb;
 pub use crate::voice::stage as stage_voice;
 

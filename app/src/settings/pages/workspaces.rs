@@ -277,10 +277,7 @@ pub fn render(
     let fields = &pages.workspaces;
     let t = Tokens::get(cx).clone();
     let spaces = spaces(bench);
-    let orgs: Vec<AccountOrg> =
-        sikemux_accounts::shown_orgs(bench.this_view().and_then(|view| view.account.as_deref()))
-            .cloned()
-            .collect();
+    let orgs = crate::servers::orgs(bench);
     let rows: Vec<AnyElement> = spaces
         .iter()
         .enumerate()

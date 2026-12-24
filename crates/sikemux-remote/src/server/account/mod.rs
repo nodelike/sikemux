@@ -31,9 +31,7 @@ pub use orgs::{
     OrgAutonomyPolicyRecord, OrgPolicy, PolicySigningKeys, PolicyVerification,
     DEFAULT_OFFLINE_GRACE_SECS,
 };
-pub use server_config::{
-    get as server_config, load_and_apply as load_server_config, set as set_server_config,
-};
+pub use server_config::load_and_apply as load_server_config;
 pub use sikemux_calls::account::AccountPictureParams;
 pub use sikemux_calls::account::{JoinedOrg, SeatFoldLink, SignInCode, SignInPage};
 use std::collections::HashMap;
@@ -512,13 +510,6 @@ fn authorize_url(redirect: &str, state: &str, challenge: &str) -> String {
     format!("{CLERK}/oauth/authorize?{query}")
 }
 
-/// Starts a browser sign-in on the primary server, in place of any under way, and answers with
-/// the address the person signs in at, which the client opens in their browser.
-pub async fn sign_in(core: &Arc<Core>, peer: Peer) -> CoreResult<SignInPage> {
-    let server = core.servers().primary();
-    sign_in_on(core, &server, peer).await
-}
-
 /// Starts a browser sign-in (Clerk or OIDC PKCE) on a specific `server`.
 /// Multiple servers can sign in concurrently using independent loopback listeners and auth modes.
 pub async fn sign_in_on(
@@ -643,10 +634,6 @@ pub async fn sign_in_finished_on(server: &ServerContext) -> CoreResult<AccountIn
         Some(result) => result.map_err(CoreError::from),
         None => Err("sign-in was cancelled".into()),
     }
-}
-
-pub fn cancel_sign_in(core: &Core) {
-    cancel_sign_in_on(&core.servers().primary());
 }
 
 pub fn cancel_sign_in_on(server: &ServerContext) {

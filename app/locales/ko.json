@@ -3289,7 +3289,6 @@
   "Your own dark, middle and light colour.": "직접 고른 어두운 색, 중간 색, 밝은 색.",
   "Your own keys, plans and local models for any agent.": "모든 에이전트에서 쓸 수 있는 나만의 키, 요금제, 로컬 모델입니다.",
   "Your own picture, drawn in dots.": "내 이미지를 점으로 그립니다.",
-  "Your phone finds this host through it.": "휴대폰이 이를 통해 이 호스트를 찾습니다.",
   "Your projects and chats stay here. Sync and your orgs stop until you sign in again.": "프로젝트와 채팅은 여기에 남습니다. 다시 로그인할 때까지 동기화와 조직 기능이 중단됩니다.",
   "Your terminals and agents kept running while Sikemux was closed. Use Quit and Stop Everything ({keys}) to stop them.": "Sikemux가 닫혀 있는 동안에도 터미널과 에이전트는 계속 실행되었습니다. 중지하려면 종료 후 모두 중지({keys})를 사용하세요.",
   "Your words only, no pick": "내 말만, 선택 없음",

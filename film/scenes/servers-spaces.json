@@ -1,0 +1,21 @@
+{
+  "spaces": [
+    {
+      "id": "personal",
+      "name": "Personal",
+      "icon": "home"
+    },
+    {
+      "id": "work",
+      "name": "Acme",
+      "icon": "briefcase",
+      "orgId": "org_acme"
+    },
+    {
+      "id": "northwind",
+      "name": "Northwind",
+      "icon": "briefcase",
+      "orgId": "srv_northwind/org_1"
+    }
+  ]
+}

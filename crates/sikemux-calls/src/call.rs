@@ -183,15 +183,11 @@ crate::calls! {
     "openDeskMod" OpenDeskMod (crate::layout::DeskModParams) -> ();
     "closeDeskMod" CloseDeskMod (crate::layout::DeskModParams) -> ();
     "resizeSplit" ResizeSplit (crate::layout::ResizeSplit) -> ();
-    "accountSignIn" AccountSignIn (crate::params::NoParams) -> crate::account::SignInPage;
     "accountSignInByCode" AccountSignInByCode (crate::params::NoParams) -> crate::account::SignInCode;
     "accountSignInFinish" AccountSignInFinish (crate::params::NoParams) -> sikemux_view::device::AccountInfo;
-    "accountSignInCancel" AccountSignInCancel (crate::params::NoParams) -> ();
     "accountSignOut" AccountSignOut (crate::params::NoParams) -> ();
     "accountBringSeat" AccountBringSeat (crate::params::NoParams) -> crate::account::SeatFoldLink;
     "accountJoinOrg" AccountJoinOrg (crate::account::JoinOrgParams) -> crate::account::JoinedOrg;
-    "accountServerGet" AccountServerGet (crate::params::NoParams) -> crate::account::AccountServerInfo;
-    "accountServerSet" AccountServerSet (crate::account::AccountServerSetParams) -> crate::account::AccountServerInfo;
     "servers.list" ServersList (crate::params::NoParams) -> Vec<sikemux_view::device::ServerAccountView>;
     "servers.discover" ServersDiscover (crate::servers::ServersDiscoverParams) -> crate::servers::ServerDiscoveryPreview;
     "servers.add" ServersAdd (crate::servers::ServersAddParams) -> sikemux_view::device::ServerAccountView;

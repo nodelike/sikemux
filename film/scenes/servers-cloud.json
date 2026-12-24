@@ -1,0 +1,26 @@
+[
+  {
+    "serverId": "cloud",
+    "serverName": "Sikemux Cloud",
+    "serverUrl": "https://api.sikemux.com",
+    "appOrigin": "https://app.sikemux.com",
+    "isCloud": true,
+    "primary": true,
+    "authMode": "clerk",
+    "status": "connected",
+    "signedIn": true,
+    "userName": "Edon Ramos",
+    "orgs": [
+      {
+        "id": "org_acme",
+        "orgId": "org_acme",
+        "name": "Acme",
+        "role": "owner",
+        "active": true,
+        "serverId": "cloud",
+        "serverName": "Sikemux Cloud",
+        "serverReach": "connected"
+      }
+    ]
+  }
+]

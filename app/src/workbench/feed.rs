@@ -837,8 +837,10 @@ impl Workbench {
     pub(crate) fn watch_picture(&mut self, cx: &mut Context<Self>) {
         let account = self.this_view().and_then(|view| view.account.as_deref());
         let hash = account.and_then(|account| account.picture_hash.clone());
-        let orgs = account.map_or(&[][..], |account| account.orgs.as_slice());
-        let fetch = cx.default_global::<crate::picture::OrgLogos>().follow(orgs);
+        let orgs = crate::servers::orgs(self);
+        let fetch = cx
+            .default_global::<crate::picture::OrgLogos>()
+            .follow(&orgs);
         self.picture.follow(hash, &self.asks);
         for logo in fetch {
             let asked = Target::here(&self.asks)

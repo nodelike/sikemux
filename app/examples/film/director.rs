@@ -51,6 +51,16 @@ pub(super) struct Tween {
 #[derive(Debug)]
 pub(super) struct Finished;
 
+/// The file a step names, beside its scene.
+fn read_beside(
+    (scenes, shared): &(PathBuf, Option<PathBuf>),
+    step: &Step,
+    at: usize,
+) -> anyhow::Result<Vec<u8>> {
+    let path = resolve_scene_path(scenes, shared.as_deref(), step.text(at)?);
+    std::fs::read(&path).with_context(|| format!("line {}: {}", step.line, path.display()))
+}
+
 impl std::fmt::Display for Finished {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         f.write_str("every still is taken")
@@ -89,6 +99,9 @@ pub(super) struct Director {
     /// Calls the scene put to the person that no agent asked, kept in this host's view over
     /// whatever the core says.
     pub(super) calls: Vec<sikemux_view::calls::PersonCall>,
+    pub(super) servers: Vec<sikemux_view::device::ServerAccountView>,
+    /// The folders a step's files are looked for in: the scene's own, then the shared one.
+    pub(super) scenes: (PathBuf, Option<PathBuf>),
     pub(super) compositor: Compositor,
     pub(super) output: (u32, u32),
     pub(super) sink: Sink,
@@ -232,7 +245,7 @@ impl Director {
                     }
                     if view.account.as_deref() != Some(&account) {
                         view.account = Some(Box::new(account));
-                        cx.notify();
+                        bench.redraw_all(cx);
                     }
                 }
             })
@@ -249,6 +262,53 @@ impl Director {
                 if bench.reads.update.as_ref() != Some(&update) {
                     bench.reads.update = Some(update);
                     cx.notify();
+                }
+            })
+        });
+    }
+
+    /// Shows the scene's servers over the core's, which knows none but the film's own, with
+    /// their orgs on the person's account and on the projects of a space linked to one.
+    fn seed_servers(&mut self) {
+        let Some(bench) = self.bench.clone().filter(|_| !self.servers.is_empty()) else {
+            return;
+        };
+        let servers = &self.servers;
+        self.cx.update(|cx| {
+            bench.update(cx, |bench, cx| {
+                bench.take_servers(servers.clone(), cx);
+                let Some(view) = bench.feeds.this.view.as_mut() else {
+                    return;
+                };
+                let orgs = || servers.iter().flat_map(|server| &server.orgs);
+                let mut moved = false;
+                if let Some(account) = view.account.as_deref_mut() {
+                    let theirs = (servers.iter().filter(|server| server.primary))
+                        .flat_map(|server| &server.orgs)
+                        .map(|org| sikemux_view::device::AccountOrg {
+                            id: org.id.clone(),
+                            name: org.name.clone(),
+                            role: org.role,
+                            active: org.active,
+                            preview: org.preview,
+                            hidden: org.hidden,
+                            logo: org.logo.clone(),
+                        })
+                        .collect();
+                    moved = account.orgs != theirs;
+                    account.orgs = theirs;
+                }
+                for shared in (view.workspace.projects.iter_mut())
+                    .filter_map(|project| project.shared.as_mut())
+                    .filter(|shared| shared.name.is_empty())
+                {
+                    if let Some(org) = orgs().find(|org| org.id == shared.org) {
+                        shared.name.clone_from(&org.name);
+                        moved = true;
+                    }
+                }
+                if moved {
+                    bench.redraw_all(cx);
                 }
             })
         });
@@ -450,6 +510,7 @@ impl Director {
             self.sign_in();
             self.seed_update();
             self.seed_calls();
+            self.seed_servers();
             self.apply()?;
             self.cx.advance_clock(step);
             self.pump()?;
@@ -1122,6 +1183,21 @@ impl Director {
                     call.raised_at = now.saturating_sub(call.raised_at);
                 }
                 self.calls = calls;
+            }
+            "servers" => {
+                self.servers = serde_json::from_slice(&read_beside(&self.scenes, step, 0)?)?
+            }
+            #[cfg(feature = "drive")]
+            "server-card" => {
+                let found = serde_json::from_slice(&read_beside(&self.scenes, step, 1)?)?;
+                let bench = self.bench.clone().context("no window")?;
+                let card = step.text(0)?;
+                (self.cx.update(|cx| {
+                    bench.update(cx, |bench, cx| {
+                        sikemux_gpui::drive::stage_server_card(bench, card, found, cx)
+                    })
+                }))
+                .map_err(|error| anyhow!("line {}: {error}", step.line))?;
             }
             "toast" => {
                 let said = step.text(0)?.to_owned();

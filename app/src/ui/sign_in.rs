@@ -213,14 +213,17 @@ pub fn label(words: impl Into<SharedString>, cx: &App) -> Div {
 /// A quiet way round the form, as words that underline under the pointer.
 pub fn link(id: impl Into<ElementId>, label: impl Into<SharedString>, cx: &App) -> Stateful<Div> {
     let t = Tokens::get(cx).clone();
+    let label = label.into();
     div()
         .id(id)
+        .role(gpui::Role::Link)
+        .aria_label(label.clone())
         .flex_none()
         .cursor_pointer()
         .text_size(theme::ui_text(TEXT_XS))
         .text_color(t.text_secondary)
         .hover(move |link| link.text_color(t.text_primary).underline())
-        .child(label.into())
+        .child(label)
 }
 
 /// The links under a form, wrapping onto a second line when they do not fit.

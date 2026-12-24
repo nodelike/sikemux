@@ -97,6 +97,8 @@ pub struct Strip {
     /// Why smart accounts started this new chat on its account, said beside the account until
     /// the first message.
     pub picked: Option<SharedString>,
+    /// What a new chat still does while its org's server cannot be reached.
+    pub offline: Option<SharedString>,
     /// Nothing is sent yet, so the line sits on a new chat's glow and is drawn in full ink.
     pub fresh: bool,
     /// The project is on its way to another host, where the chat goes next: the host says so.
@@ -409,7 +411,7 @@ impl Composer {
 }
 
 impl RenderOnce for Composer {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(mut self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = Tokens::get(cx).clone();
         let fill = Hsla {
             a: t.surface_composer.a * COMPOSER_SOLID,
@@ -636,6 +638,7 @@ impl RenderOnce for Composer {
             });
         let full_width = self.full_width;
         let has_strip = self.strip.is_some();
+        let offline = self.strip.as_mut().and_then(|strip| strip.offline.take());
         // While words are spoken in, the line under the box says dictation works elsewhere too.
         let context = match dictating {
             true => Some(crate::voice::dictation::anywhere(full_width, cx).into_any_element()),
@@ -741,6 +744,7 @@ impl RenderOnce for Composer {
                 )
             })
             .children(context)
+            .children(offline.map(|words| offline_line(words, cx)))
     }
 }
 
@@ -822,6 +826,19 @@ fn notice_line_row(notice: Notice, full_width: bool, cx: &App) -> gpui_kit::Div 
                     .clicks(move |_, window, cx| act(window, cx)),
             ),
     }
+}
+
+/// Under a new chat whose org's server cannot be reached: what the chat still does.
+fn offline_line(words: SharedString, cx: &App) -> gpui_kit::Div {
+    div()
+        .pt(SPACE_2)
+        .flex()
+        .items_center()
+        .gap(SPACE_2)
+        .text_size(crate::theme::ui_text(TEXT_XS))
+        .text_color(Tokens::get(cx).text_tertiary)
+        .child(ui::dot(ui::Tone::Idle, cx))
+        .child(words)
 }
 
 /// Where the chat runs, quietly under the box: its host, project and branch on the left,

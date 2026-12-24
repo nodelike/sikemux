@@ -111,8 +111,7 @@ pub struct Workbench {
     pub(crate) mod_search: crate::agents::searched::Search,
     pub shown: crate::screens::experience::Shown,
     pub(crate) picture: crate::picture::AccountPicture,
-    /// From asking the core to sign in until the browser is done or gives up.
-    pub signing_in: bool,
+    pub servers: crate::servers::Servers,
     pub(crate) adding_account: Option<crate::pairing::AddAccount>,
     /// Where remote access stands, once the core has said.
     pub remote: Option<RemoteStatus>,
@@ -473,7 +472,7 @@ impl Workbench {
             pairing: crate::pairing::RemotePairing::new(cx),
             shown: Default::default(),
             picture: crate::picture::AccountPicture::default(),
-            signing_in: false,
+            servers: crate::servers::Servers::default(),
             adding_account: None,
             remote: None,
             accounts: Default::default(),
@@ -1229,7 +1228,6 @@ impl Render for Workbench {
                     .children(crate::settings::account_dialog(self, &cx.entity(), cx))
                     .children(crate::agents::setup::sheet(self, &cx.entity(), cx))
                     .children(crate::connector_sign_in::dialog(self, &cx.entity(), cx))
-                    .children(crate::pairing::sign_in_box(self, cx))
                     .children(reconnecting)
                     .children(stopped)
                     .children(required)

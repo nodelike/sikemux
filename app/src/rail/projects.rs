@@ -206,29 +206,33 @@ pub(super) fn project_tree(
                 cx,
             ))
     });
-    let shared = (front.as_ref()).and_then(|copy| {
-        bench
-            .project_on(&copy.place, &copy.project)?
-            .shared
-            .as_ref()
-    });
+    let project = (front.as_ref()).and_then(|copy| bench.project_on(&copy.place, &copy.project));
+    let shared = project.and_then(|project| project.shared.as_ref());
     let mark = match shared.filter(|shared| !shared.name.is_empty()) {
         Some(shared) => ui::org_mark(&shared.name, &shared.org, 14., cx).into_any_element(),
         None => project_glyph(13., cx).into_any_element(),
     };
+    let offline = project
+        .and_then(|project| crate::servers::offline_for(bench, project))
+        .map(|server| crate::servers::offline_ring(&key, server, cx));
     let status = sounding_desk(bench, folded, cx)
         .and_then(|desk| bench.sound_mark(format!("project-sound-{key}"), &desk, cx))
         .or_else(|| rollup(bench, folded, cx));
+    let (offline, status) = match status {
+        None => (None, offline),
+        status => (offline, status),
+    };
     let copy_note = crate::copies::copy_note(bench, folded, cx);
     let clone_note = crate::copies::clone_note(bench, folded, cx);
     let (held_tip, where_held) = crate::copies::where_held(bench, folded, named_alike, cx);
+    let ring = if offline.is_some() { 21. } else { 0. };
     let faces_budget = project_faces_budget(
         bench.rail_width(Rail::Side),
         status.is_some(),
         copy_note.is_some(),
         clone_note.is_some(),
         where_held.as_ref().map_or(0., |(_, width)| *width),
-    );
+    ) - ring;
     let go = {
         let (front, identity) = (front, folded.identity.clone());
         cx.listener(move |bench, _, _, cx| {
@@ -254,6 +258,7 @@ pub(super) fn project_tree(
     .children(copy_note)
     .children(clone_note)
     .children(where_held.map(|(badge, _)| badge))
+    .children(offline)
     .status(status)
     .into_any_element();
     let row = crate::drag::project(
@@ -489,7 +494,7 @@ fn workspace_menu(
     let view = bench.this_view();
     let inherited_from =
         view.and_then(|view| crate::spaces::inherited_parent_name(&view.workspace, folded.here()));
-    let orgs = account_orgs(bench);
+    let orgs = crate::servers::orgs(bench);
     let spaces: Vec<SpaceRow> = view.map_or(Vec::new(), |view| {
         (view.workspace.spaces.iter())
             .map(|space| {
@@ -576,17 +581,6 @@ fn workspace_menu(
 }
 
 /// The orgs this host shows that the account holds a seat in.
-fn account_orgs(bench: &Workbench) -> Vec<AccountOrg> {
-    (bench.this_view())
-        .and_then(|view| view.account.as_deref())
-        .map_or(Vec::new(), |account| {
-            (account.orgs.iter())
-                .filter(|org| !org.hidden)
-                .cloned()
-                .collect()
-        })
-}
-
 /// Who sees the board of the copy in front: `Connected to <org> ›` with Pause and Disconnect
 /// while an org does, else `Connect to <org>` for each org whose Team plan is paid.
 fn team_menu(
@@ -602,7 +596,7 @@ fn team_menu(
     );
     let this = cx.weak_entity();
     let shared = (project.shared.clone()).filter(|shared| !shared.name.is_empty());
-    let orgs: Vec<AccountOrg> = account_orgs(bench)
+    let orgs: Vec<AccountOrg> = crate::servers::orgs(bench)
         .into_iter()
         .filter(|org| org.active)
         .collect();

@@ -1,0 +1,14 @@
+{
+  "serverId": "srv_northwind",
+  "serverName": "Northwind",
+  "apiOrigin": "https://sikemux.northwind.com",
+  "appOrigin": "https://sikemux.northwind.com",
+  "authMode": "oidc",
+  "providerKind": "microsoft",
+  "providerLabel": "Microsoft",
+  "allowedDomains": [
+    "northwind.com"
+  ],
+  "alreadyAdded": false,
+  "source": "dns_txt"
+}

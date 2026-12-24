@@ -141,9 +141,11 @@ pub(crate) async fn add(
     params: ServersAddParams,
 ) -> CoreResult<ServerAccountView> {
     let normalized = validate_api_url(&params.url).map_err(CoreError::from)?;
-    let ca_path = non_empty_trimmed(params.extra_ca_certs.as_deref());
     let server_id =
         ServerId::from_origin(&normalized).map_err(|error| CoreError::from(error.to_string()))?;
+    let known = core.servers().get(&server_id);
+    let ca_path = non_empty_trimmed(params.extra_ca_certs.as_deref())
+        .or_else(|| known.and_then(|server| server.extra_ca_certs()));
 
     let auth_config =
         match fetch_auth_config_for(&normalized, ca_path.as_deref().map(Path::new)).await {
