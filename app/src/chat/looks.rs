@@ -119,8 +119,6 @@ pub(super) struct Tints {
     pub(super) deleted_ground: Hsla,
     pub(super) added_mark: Hsla,
     pub(super) deleted_mark: Hsla,
-    pub(super) spine: Hsla,
-    pub(super) tick: Hsla,
     /// The ground and border under a diff or what a command printed, and the printed text.
     pub(super) sunken: Hsla,
     pub(super) well_border: Hsla,
@@ -164,8 +162,6 @@ impl Tints {
                 a: 0.26,
                 ..t.git_deleted
             },
-            spine: t.tree_spine,
-            tick: t.tree_tick,
             sunken: t.surface_sunken,
             well_border: t.border,
             printed: t.text_secondary,

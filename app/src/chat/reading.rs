@@ -96,13 +96,13 @@ impl RowIndex {
 pub(super) struct Reading {
     pub(super) opened: HashSet<String>,
     pub(super) folds: HashMap<String, bool>,
-    /// The first row of the running turn's work the reader opened, which folds again once
-    /// that work is over or another message takes over from it.
+    /// The first row of the work the running turn folds away in `Quiet`, when it has any.
+    pub(super) live_work: Option<String>,
+    /// That row once the reader opened the work, which folds again once the work is over or
+    /// another message takes over from it.
     pub(super) live_open: Option<String>,
-    /// The line that says what the agent is doing, and whether the rows draw it over the work
-    /// it opened: not while it says how the turn stands instead.
+    /// The line that heads the running turn's work, saying what the agent is doing.
     pub(super) live_head: Option<AnyView>,
-    pub(super) live_headed: bool,
     pub(super) tools: tools::Opened,
     pub(super) subagents: HashMap<String, Vec<ChatRow>>,
     pub(super) running: Rc<Cell<bool>>,
@@ -183,9 +183,7 @@ impl Reading {
         self.opened.clear();
         self.folds.clear();
         self.teams.clear();
-        self.tools.clear_runs();
         self.live_open = None;
-        self.live_headed = false;
     }
 }
 

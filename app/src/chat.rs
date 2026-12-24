@@ -32,7 +32,7 @@ use sikemux_view::catalog::ChatDriver;
 use sikemux_view::chat::{
     AgentLetter, AgentNotice, ChatConnection, ChatFailure, ChatHead, ChatPart, ChatRole,
     FailureKind, FiredRequest, LetterKind, MoveReason, NoticeSeverity, NoticeState, PermissionAsk,
-    SubagentCard, SubagentState, TeamLine, WorkFold, WorkStretch,
+    SubagentCard, TeamLine, WorkFold, WorkStretch,
 };
 use sikemux_view::layout::PaneKind;
 use sikemux_view::questions::{AgentQuestion, QuestionState};
@@ -105,12 +105,15 @@ mod schema;
 mod shown;
 pub(crate) mod sign_in_card;
 mod stretch;
+mod subagent;
+mod trace;
 pub(crate) use shown::{turn_picture, turn_picture_held};
 pub(crate) mod bug_cards;
 pub(crate) mod status;
 mod team;
 mod tools;
 pub(crate) mod vault_cards;
+mod working;
 pub(crate) use installing::installs_moved;
 
 mod workbench;
@@ -243,6 +246,10 @@ pub struct Chat {
     pub finding: Option<find::Finding>,
     plan_open: bool,
     activity_line: Entity<status::Activity>,
+    /// The line that heads the running turn's work in the rows.
+    working: Entity<working::Working>,
+    /// The subagent whose own chat is open over this one's pane.
+    subagent: Option<subagent::Opened>,
     announcer: Entity<announce::Announcer>,
     calls: Entity<crate::calls::InChat>,
     pub target: Target,
@@ -418,13 +425,10 @@ impl Chat {
                     .ok();
             }
         });
-        let activity_line = cx.new(|_| {
-            let mut activity = status::Activity::new(provider, target.clone());
-            activity.bind_reader(reader.downgrade());
-            activity
-        });
+        let activity_line = cx.new(|_| status::Activity::new(provider, target.clone()));
+        let working = cx.new(|_| working::Working::new(kept_looks.clone()));
         reader.update(cx, |reading, _| {
-            reading.live_head = Some(activity_line.clone().into());
+            reading.live_head = Some(working.clone().into());
         });
         let footer = cx.new(|cx| {
             Footer::new(
@@ -448,6 +452,8 @@ impl Chat {
             plan_open: false,
             first_sent: Cell::new(None),
             activity_line,
+            working,
+            subagent: None,
             announcer: cx.new(|_| announce::Announcer::default()),
             calls,
             target,
@@ -528,35 +534,40 @@ impl Chat {
     }
 
     fn follow_activity(&self, cx: &mut App) {
-        let (live_from, thought_peek) = self.live_work(cx);
+        let live = self.live_work(cx);
         let turn = (self.state.as_ref())
             .and_then(|head| head.turn.as_ref())
             .filter(|_| !self.is_new(cx));
         let doing = self.activity();
-        // Work the reader opened folds again once it is over or another message takes over, and
-        // is headed by the line only while the line says what the agent is doing.
-        let (was_open, was_headed) = {
+        // Work the reader opened folds again once it is over or another message takes over.
+        let from = live.as_ref().map(|live| live.from.clone());
+        let (was_work, was_open) = {
             let reading = self.reader.read(cx);
-            (reading.live_open.clone(), reading.live_headed)
+            (reading.live_work.clone(), reading.live_open.clone())
         };
-        let open = was_open
-            .clone()
-            .filter(|open| Some(open) == live_from.as_ref());
-        let headed = open.is_some() && doing.is_some() && turn.is_none_or(|turn| turn.on.is_none());
-        if (&open, headed) != (&was_open, was_headed) {
+        let open = was_open.clone().filter(|open| Some(open) == from.as_ref());
+        if (&from, &open) != (&was_work, &was_open) {
             self.reader.update(cx, |reading, cx| {
-                (reading.live_open, reading.live_headed) = (open, headed);
+                (reading.live_work, reading.live_open) = (from.clone(), open);
                 cx.notify();
             });
         }
-        let doing = doing.map(|doing| match self.live_run_shown(cx) {
+        let named = turn.is_some_and(|turn| turn.on.is_some());
+        let waits = turn
+            .filter(|turn| turn.state == sikemux_view::turn::TurnPhase::NeedsYou)
+            .map(|turn| turn.since);
+        let headed = live.is_some();
+        self.working.update(cx, |working, cx| {
+            working.set(live, doing.clone().filter(|_| !named), waits, cx)
+        });
+        let doing = doing.map(|doing| match self.shows_running_call(cx) {
             true => doing.without_what(),
             false => doing,
         });
         let step = doing.as_ref().map(status::Doing::whole);
         self.activity_line.update(cx, |activity, cx| {
             activity.set_turn(turn, cx);
-            activity.set_live(thought_peek, live_from, headed, cx);
+            activity.set_headed(headed, cx);
             activity.set(doing, cx)
         });
         let transcript = self.transcript.clone();
@@ -567,66 +578,51 @@ impl Chat {
         });
     }
 
-    /// The first row of the work `Quiet` tucks away while the turn runs, when it has any, and
-    /// a line of its latest thought.
-    fn live_work(&self, cx: &App) -> (Option<String>, Option<SharedString>) {
+    /// The work `Quiet` folds away while the turn runs, when it has any: its first row, when
+    /// the agent began it, and a line of its latest thought until a reply is being written.
+    fn live_work(&self, cx: &App) -> Option<working::Live> {
+        if detail::current(cx) != sikemux_view::prefs::ChatDetail::Quiet {
+            return None;
+        }
         let transcript = self.transcript.read(cx);
         let rows = transcript.rows();
-        let Some(from) = rows::live_from(rows, self.running()) else {
-            return (None, None);
-        };
+        let from = rows::live_from(rows, self.running())?;
         let live = rows.get(from..).unwrap_or_default();
-        let mut work = (live.iter().rev())
-            .flat_map(|row| row.message.parts.iter().rev())
-            .filter(|part| rows::tucked_while_live(part))
-            .peekable();
-        if work.peek().is_none() {
-            return (None, None);
-        }
-        let thought_peek = work.find_map(|part| match part {
-            ChatPart::Thought { text, .. } => rows::thought_preview(text),
-            _ => None,
-        });
-        (live.first().map(|row| row.message.id.clone()), thought_peek)
+        let mut parts = (live.iter().rev()).flat_map(|row| row.message.parts.iter().rev());
+        let writes = matches!(parts.clone().next(), Some(ChatPart::Text { .. }));
+        let mut work = parts.by_ref().filter(|part| rows::tucked_while_live(part));
+        let latest = work.next()?;
+        let peek = (!writes)
+            .then(|| {
+                [latest]
+                    .into_iter()
+                    .chain(work)
+                    .find_map(|part| match part {
+                        ChatPart::Thought { text, .. } => rows::thought_preview(text),
+                        _ => None,
+                    })
+            })
+            .flatten();
+        let first = live.first()?;
+        Some(working::Live {
+            from: first.message.id.clone(),
+            began: first.message.sent_at,
+            peek,
+        })
     }
 
-    fn live_run_shown(&self, cx: &App) -> bool {
-        let detail = detail::current(cx);
-        let reading = self.reader.read(cx);
-        if detail == sikemux_view::prefs::ChatDetail::Quiet && !reading.live_headed {
+    /// Whether the call that runs shows as its own line right over the line under the last
+    /// row, which then need not say again what the call is on.
+    fn shows_running_call(&self, cx: &App) -> bool {
+        if detail::current(cx) == sikemux_view::prefs::ChatDetail::Quiet {
             return false;
         }
-        let Some(active) = self
-            .state
-            .as_ref()
-            .and_then(|head| head.active_tool.as_deref())
+        let Some(active) = (self.state.as_ref()).and_then(|head| head.active_tool.as_deref())
         else {
             return false;
         };
-        let transcript = self.transcript.read(cx);
-        let Some(row) = transcript.rows().last() else {
-            return false;
-        };
-        let parts = &row.message.parts;
-        let Some(at) = parts.iter().position(|part| part.id() == active) else {
-            return false;
-        };
-        let head = (parts.iter().take(at + 1))
-            .rev()
-            .take_while(|part| {
-                matches!(
-                    part,
-                    ChatPart::Tool {
-                        page: None,
-                        deliverables: None,
-                        gif: None,
-                        ..
-                    }
-                )
-            })
-            .last();
-        let default_open = detail != sikemux_view::prefs::ChatDetail::Compact;
-        head.is_some_and(|head| reading.tools.run_open(head.id()).unwrap_or(default_open))
+        (self.transcript.read(cx).rows().last())
+            .is_some_and(|row| row.message.parts.iter().any(|part| part.id() == active))
     }
 
     pub(crate) fn hold_place(&self, cx: &mut App) {

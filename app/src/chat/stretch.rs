@@ -5,23 +5,20 @@
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
-    div, px, AnyElement, App, Div, FontWeight, Hsla, InteractiveElement, IntoElement,
-    ParentElement, Pixels, SharedString, StatefulInteractiveElement, Styled, TextRun, Window,
+    div, px, AnyElement, App, Div, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    Pixels, SharedString, StatefulInteractiveElement, Styled, Window,
 };
 use sikemux_view::chat::{
-    ChatPart, SubagentState, WakeCause, WakeCauseKind, WakeEntry, WorkFold, WorkStretch, WorkWake,
+    ChatPart, WakeCause, WakeCauseKind, WakeEntry, WorkFold, WorkStretch, WorkWake,
 };
 use sikemux_view::prefs::ChatDetail;
 
-use super::{tools, ChatRow, Drawn};
+use super::trace::{self, RAIL, RAIL_GAP};
+use super::{ChatRow, Drawn};
 use crate::icons::Icon;
-use crate::theme::{self, Tokens, TEXT_2XS, TEXT_2XS_H, TEXT_3XS_H, TEXT_XS, TEXT_XS_H};
+use crate::theme::{self, Tokens, TEXT_2XS_H, TEXT_3XS_H, TEXT_XS_H};
 use crate::ui::{self, Clicks};
 
-/// The spine's column, as wide as the mark on the line a stretch folds behind so the spine
-/// drops from it, and the space between it and what hangs off it.
-const RAIL: f32 = 17.;
-const RAIL_GAP: f32 = 8.;
 const HEAD: f32 = 20.;
 /// The space between two causes of one wake, and how much of a cause's line its mark takes.
 const HEAD_GAP: f32 = 3.;
@@ -31,20 +28,6 @@ const ABOVE: f32 = 5.;
 const BELOW: f32 = 4.;
 /// How far short of the last wake's foot the spine stops.
 const SPINE_FOOT: f32 = 6.;
-/// A call's icon, held to the left of its box so it starts where a wake's words do.
-const ICON: f32 = 13.;
-/// The width of a character of the mono face a call's word is set in, at its size.
-const MONO_CHAR: f32 = 6.6;
-/// The fewest and the most characters the column of the calls' words is cut for.
-const WORD_CHARS: (usize, usize) = (4, 10);
-/// Room for a wake's `2m 12s`, so the clock before it stands in one column down the trace.
-const TOOK: f32 = 38.;
-const ENTRY_GAP: f32 = 8.;
-const ENTRY: f32 = 22.;
-const THOUGHT_LINE: f32 = 18.;
-const THOUGHT_LINES: usize = 2;
-/// A tool's detail is indented 33 by its own drawing.
-const DETAIL_OWN_INDENT: f32 = 33.;
 
 /// How many wakes a stretch folds, as its line says after how long it worked.
 pub(super) fn wakes_said(stretch: &WorkStretch) -> String {
@@ -58,14 +41,12 @@ pub(super) fn wakes_said(stretch: &WorkStretch) -> String {
 /// what the calls were about starts on one line down the trace.
 fn word_column(stretch: Option<&WorkStretch>, wake: &WorkWake) -> f32 {
     let wakes = stretch.map_or(std::slice::from_ref(wake), |stretch| &stretch.wakes);
-    let longest = (wakes.iter().flat_map(|wake| &wake.entries))
-        .filter_map(|entry| match entry {
+    trace::word_column((wakes.iter().flat_map(|wake| &wake.entries)).filter_map(
+        |entry| match entry {
             WakeEntry::Tool { verb, .. } => Some(verb.chars().count()),
             _ => None,
-        })
-        .max()
-        .unwrap_or(0);
-    longest.clamp(WORD_CHARS.0, WORD_CHARS.1) as f32 * MONO_CHAR + 1.
+        },
+    ))
 }
 
 /// Where the reader's choice to open one wake in `Compact` is kept.
@@ -121,9 +102,9 @@ pub(super) fn wake(
         );
     let meta = meta(wake, looks, cx);
     let mut heads: Vec<Div> = match wake.causes.is_empty() {
-        true => vec![head(None, looks, cx)],
+        true => vec![head(None, looks)],
         false => (wake.causes.iter())
-            .map(|cause| head(Some(cause), looks, cx))
+            .map(|cause| head(Some(cause), looks))
             .collect(),
     };
     if let Some(closing) = heads.pop() {
@@ -211,7 +192,6 @@ fn said_of(wake: &WorkWake) -> String {
 /// What stands on the spine for a wake's cause: a trigger's timer, the mark of who wrote, or a
 /// dot where nothing says what woke the agent.
 fn node(cause: Option<&WakeCause>, looks: &Drawn, cx: &App) -> AnyElement {
-    let t = Tokens::get(cx);
     let dot = || {
         div()
             .size(px(5.))
@@ -224,7 +204,7 @@ fn node(cause: Option<&WakeCause>, looks: &Drawn, cx: &App) -> AnyElement {
     };
     match cause.kind {
         WakeCauseKind::Trigger => ui::icon(Icon::Timer, 12.5)
-            .text_color(t.cmd)
+            .text_color(looks.quiet)
             .into_any_element(),
         WakeCauseKind::Sikemux => ui::chief_mark(14.),
         WakeCauseKind::Mail => match (cause.agent_id.as_deref(), cause.cli.as_deref()) {
@@ -238,8 +218,7 @@ fn node(cause: Option<&WakeCause>, looks: &Drawn, cx: &App) -> AnyElement {
 }
 
 /// One cause's line: who it came from, then what it said.
-fn head(cause: Option<&WakeCause>, looks: &Drawn, cx: &App) -> Div {
-    let t = Tokens::get(cx);
+fn head(cause: Option<&WakeCause>, looks: &Drawn) -> Div {
     let from = cause
         .filter(|cause| cause.kind != WakeCauseKind::Trigger)
         .and_then(|cause| cause.name.as_deref())
@@ -267,12 +246,13 @@ fn head(cause: Option<&WakeCause>, looks: &Drawn, cx: &App) -> Div {
                 .min_w_0()
                 .truncate()
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(t.text_secondary)
+                .text_color(looks.ink)
                 .child(title),
         )
 }
 
-/// A wake's facts at the right of its line: that it replied, when it began, and how long it took.
+/// A wake's facts at the right of its line: that it replied, and when it began, in the column
+/// its calls' times stand in.
 fn meta(wake: &WorkWake, looks: &Drawn, cx: &App) -> Div {
     let t = Tokens::get(cx);
     let replied = wake.replied.then(|| {
@@ -290,17 +270,9 @@ fn meta(wake: &WorkWake, looks: &Drawn, cx: &App) -> Div {
         .gap(px(8.))
         .font(theme::mono())
         .text_size(theme::ui_text(TEXT_3XS_H))
-        .text_color(looks.faint)
+        .text_color(looks.quiet)
         .children(replied)
-        .children(wake.at.map(hour))
-        .children(wake.took.map(|took| {
-            div()
-                .min_w(px(TOOK))
-                .flex()
-                .justify_end()
-                .text_color(looks.quiet)
-                .child(crate::ui::time::took(took))
-        }))
+        .child(trace::timed(wake.at.map(|at| hour(at).into_any_element())))
 }
 
 /// The time of day alone, as the chat's other clocks write it.
@@ -313,8 +285,7 @@ fn hour(at: u64) -> String {
         .unwrap_or_default()
 }
 
-/// One thing a wake did, as one line: a call as its own row draws it, with the kind of tool it
-/// was and how long it took at the end, or a thought, or an agent it started.
+/// One thing a wake did, as one line of the trace: a call, a thought, or an agent it started.
 fn entry(
     (rows, from, fold): (&[ChatRow], &mut usize, &WorkFold),
     entry: &WakeEntry,
@@ -323,114 +294,58 @@ fn entry(
     window: &mut Window,
     cx: &mut App,
 ) -> Option<AnyElement> {
-    let secondary = Tokens::get(cx).text_secondary;
     match entry {
         WakeEntry::Thought { part_id, text, .. } => {
-            Some(thought(part_id, text, (word, width), looks, window, cx))
+            Some(trace::thought(part_id, text, width, looks, window, cx))
         }
         WakeEntry::Tool {
             row_id,
             part_id,
-            category,
             verb,
             target,
             took,
             times,
             ..
         } => {
-            let flat = part_of(rows, from, fold, row_id, part_id).and_then(|(row, part)| {
-                tools::flat(row_id, part, &row.message.named, looks, window, cx)
+            let drawn = part_of(rows, from, fold, row_id, part_id).and_then(|(row, part)| {
+                let named = &row.message.named;
+                trace::call(row_id, part, named, Some(verb), word, looks, window, cx)
             });
-            let (icon, tint, about, toggle, opened) = match flat {
-                Some(flat) => (
-                    Some(flat.icon),
-                    flat.tint,
-                    flat.target,
-                    flat.toggle,
-                    flat.detail,
-                ),
-                None => (None, looks.quiet, None, None, None),
-            };
-            let lead = lead(icon, verb.clone(), tint, word);
-            let about = about.unwrap_or_else(|| div().min_w_0());
-            let end = div()
-                .children(
-                    times
-                        .filter(|times| *times > 1)
-                        .map(|times| format!("×{times}")),
-                )
-                .child(category.clone())
-                .child(
-                    div()
-                        .min_w(px(TOOK))
-                        .flex()
-                        .justify_end()
-                        .children(took.map(crate::ui::time::took)),
-                );
-            let said = match target.is_empty() {
-                true => verb.clone(),
-                false => format!("{verb} {target}"),
-            };
-            let hover = looks.hover;
-            let line = line(lead, about.flex_1(), Some(end), looks)
-                .id(SharedString::from(format!("wake-call:{part_id}")));
-            let line = match toggle {
-                None => line.into_any_element(),
-                Some(toggle) => line
-                    .cursor_pointer()
-                    .hover(move |line| line.bg(hover))
-                    .clicks(toggle)
-                    .role(gpui::Role::Button)
-                    .aria_label(SharedString::from(said))
-                    .test_support()
-                    .into_any_element(),
-            };
-            // Under what the call was about, past its icon and word.
-            let indent = ICON + ENTRY_GAP + word + ENTRY_GAP - DETAIL_OWN_INDENT;
-            Some(
-                div()
-                    .flex()
-                    .flex_col()
+            // A call whose row the chat no longer holds still says what it was.
+            drawn.or_else(|| {
+                let lead = trace::lead(None, verb.clone(), looks.quiet, word);
+                let about = div()
+                    .flex_1()
                     .min_w_0()
-                    .child(line)
-                    .children(opened.map(|opened| div().ml(px(indent)).child(opened)))
-                    .into_any_element(),
-            )
+                    .truncate()
+                    .text_color(looks.ink)
+                    .child(target.clone());
+                let end = div()
+                    .children(
+                        times
+                            .filter(|times| *times > 1)
+                            .map(|times| format!("×{times}")),
+                    )
+                    .child(trace::timed(
+                        took.and_then(trace::took)
+                            .map(|took| took.into_any_element()),
+                    ));
+                Some(trace::line(lead, about, Some(end), looks).into_any_element())
+            })
         }
         WakeEntry::Subagent {
-            name, task, state, ..
-        } => {
-            let icon = ui::picture(Icon::Agent, 11., looks.quiet);
-            let lead = lead(Some(icon), t!("agent").to_owned(), looks.quiet, word);
-            let value = div()
-                .flex_1()
-                .min_w_0()
-                .h(px(ENTRY))
-                .flex()
-                .items_center()
-                .gap(px(MONO_CHAR))
-                .child(
-                    div()
-                        .flex_none()
-                        .text_color(looks.quiet)
-                        .child(format!("@{}", name.trim_start_matches('@'))),
-                )
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .text_color(secondary)
-                        .child(task.clone()),
-                );
-            let state = match state {
-                SubagentState::Running => t!("running"),
-                SubagentState::Completed => t!("done"),
-                SubagentState::Failed => t!("failed"),
-                SubagentState::Cancelled => t!("stopped"),
-                SubagentState::Disconnected => t!("lost"),
-            };
-            Some(line(lead, value, Some(div().child(state)), looks).into_any_element())
-        }
+            session_id,
+            name,
+            task,
+            state,
+            ..
+        } => Some(trace::subagent_line(
+            (session_id, name, task),
+            *state,
+            word,
+            looks,
+            cx,
+        )),
         WakeEntry::Unknown => None,
     }
 }
@@ -454,154 +369,4 @@ fn part_of<'a>(
     let row = in_stretch(*from)?;
     let part = (row.message.parts.iter()).find(|held| held.id() == part)?;
     Some((row, part))
-}
-
-/// What a call's line starts with: its icon, then its word in the colour of what it did, in a
-/// column as wide as the stretch's longest.
-fn lead(icon: Option<AnyElement>, said: String, tint: Hsla, word: f32) -> Div {
-    div()
-        .flex_none()
-        .h(px(ENTRY))
-        .flex()
-        .items_center()
-        .gap(px(ENTRY_GAP))
-        .child(div().w(px(ICON)).flex_none().flex().children(icon))
-        .child(
-            div()
-                .w(px(word))
-                .flex_none()
-                .truncate()
-                .text_color(tint)
-                .child(said),
-        )
-}
-
-/// An entry's line, set in the mono a call's own row is: what it starts with, what it was, and
-/// what stands at its end in one column down the trace.
-fn line(lead: Div, value: Div, end: Option<Div>, looks: &Drawn) -> Div {
-    div()
-        .mx(px(-6.))
-        .px(px(6.))
-        .flex()
-        .items_start()
-        .gap(px(ENTRY_GAP))
-        .min_w_0()
-        .rounded(theme::radius_2())
-        .font_family(theme::mono_font())
-        .text_size(theme::ui_text(TEXT_2XS))
-        .child(lead)
-        .child(value)
-        .children(end.map(|end| {
-            end.flex_none()
-                .h(px(ENTRY))
-                .pl(px(ENTRY_GAP))
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .whitespace_nowrap()
-                .text_size(theme::ui_text(TEXT_3XS_H))
-                .text_color(looks.quiet)
-        }))
-}
-
-/// A thought, muted and held to two lines until the reader asks for more of it. It has no icon:
-/// its kind starts where a call's icon does, and its words where what a call was about does.
-fn thought(
-    part: &str,
-    text: &str,
-    (word, width): (f32, Option<Pixels>),
-    looks: &Drawn,
-    window: &mut Window,
-    cx: &mut App,
-) -> AnyElement {
-    let t = Tokens::get(cx);
-    let key = format!("more:{part}");
-    let whole = super::detail::current(cx) == ChatDetail::Full;
-    let opened = looks.reading.opened.contains(&key);
-    let text = SharedString::from(text.to_owned());
-    let kind = ICON + ENTRY_GAP + word;
-    let long = !whole && runs_past(&text, width.map(|width| width - px(kind)), window);
-    let lead = div()
-        .w(px(kind))
-        .flex_none()
-        .h(px(ENTRY))
-        .flex()
-        .items_center()
-        .text_size(theme::ui_text(TEXT_3XS_H))
-        .text_color(looks.quiet)
-        .child(t!("thought"));
-    let value = div()
-        .flex_1()
-        .min_w_0()
-        .py(px((ENTRY - THOUGHT_LINE) / 2.))
-        .font_family(theme::ui_font())
-        .text_size(theme::ui_text(TEXT_XS))
-        .line_height(px(THOUGHT_LINE))
-        .text_color(looks.quiet)
-        .when(long && !opened, |value| {
-            value.line_clamp(THOUGHT_LINES).text_ellipsis()
-        })
-        .child(text);
-    let (reader, ink) = (looks.reader.clone(), looks.ink);
-    let said = match opened {
-        true => t!("less"),
-        false => t!("more"),
-    };
-    let more = long.then(|| {
-        div()
-            .id(SharedString::from(format!("wake-more:{part}")))
-            .flex_none()
-            .self_end()
-            .h(px(ENTRY))
-            .flex()
-            .items_center()
-            .font_family(theme::ui_font())
-            .text_size(theme::ui_text(TEXT_2XS_H))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(t.text_secondary)
-            .cursor_pointer()
-            .hover(move |more| more.text_color(ink))
-            .child(said)
-            .clicks(move |_, _, cx| {
-                reader.update(cx, |reading, cx| {
-                    reading.toggle(&key);
-                    cx.notify();
-                })
-            })
-            .role(gpui::Role::Button)
-            .aria_label(said)
-            .test_support()
-            .into_any_element()
-    });
-    line(lead, value, None, looks)
-        .children(more)
-        .into_any_element()
-}
-
-/// Whether a thought takes more lines than it is held to, at the width its words get beside
-/// the word that opens them.
-fn runs_past(text: &SharedString, width: Option<Pixels>, window: &mut Window) -> bool {
-    const MORE: f32 = 40.;
-    let Some(width) = width.map(|width| width - px(ENTRY_GAP + ENTRY_GAP + MORE)) else {
-        return text.len() > 160;
-    };
-    let style = window.text_style();
-    let size = theme::ui_text(TEXT_XS).to_pixels(window.rem_size());
-    let run = TextRun {
-        len: text.len(),
-        font: style.font(),
-        color: style.color,
-        background_color: None,
-        underline: None,
-        strikethrough: None,
-    };
-    window
-        .text_system()
-        .shape_text(text.clone(), size, &[run], Some(width), None)
-        .is_ok_and(|lines| {
-            let drawn: usize = (lines.iter())
-                .map(|line| line.wrap_boundaries().len() + 1)
-                .sum();
-            drawn > THOUGHT_LINES
-        })
 }

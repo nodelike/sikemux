@@ -23,13 +23,16 @@ say quiet-stretch-6.txt
 settle 9
 snap quiet-stretch
 click "6 background wakes"
+move 1300,820 0.2
 settle 2
 snap quiet-stretch-open
-click "test pnpm"
+click "shell, test pnpm"
+move 1300,820 0.2
 settle 2
 snap quiet-stretch-call
-click "test pnpm"
+click "shell, test pnpm"
 click "6 background wakes"
+move 1300,820 0.2
 prefer chatDetail compact
 settle 2
 snap quiet-stretch-compact

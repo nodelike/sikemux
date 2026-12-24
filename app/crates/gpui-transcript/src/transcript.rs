@@ -235,14 +235,7 @@ impl<R: Row> Transcript<R> {
         draw_row: impl Fn(&[R], usize, &Pen, &mut Window, &mut App) -> AnyElement + 'static,
         cx: &mut Context<Self>,
     ) -> Self {
-        let list = ListState::new(rows.len() + 1, ListAlignment::Bottom, px(400.));
-        list.set_follow_mode(FollowMode::Tail);
-        let this = cx.weak_entity();
-        list.set_scroll_handler(move |event, window, cx| {
-            let (visible, away) = (event.visible_range.clone(), !event.is_following_tail);
-            this.update(cx, |this, cx| this.scrolled(visible, away, window, cx))
-                .ok();
-        });
+        let list = Self::list_of(rows.len(), ListAlignment::Bottom, cx);
         Transcript {
             rows,
             list,
@@ -279,6 +272,26 @@ impl<R: Row> Transcript<R> {
             arrived: Vec::new(),
             letting_go: Vec::new(),
         }
+    }
+
+    /// The list `rows` rows are laid out in, with the footer's place after the last of them.
+    fn list_of(rows: usize, alignment: ListAlignment, cx: &mut Context<Self>) -> ListState {
+        let list = ListState::new(rows + 1, alignment, px(400.));
+        list.set_follow_mode(FollowMode::Tail);
+        let this = cx.weak_entity();
+        list.set_scroll_handler(move |event, window, cx| {
+            let (visible, away) = (event.visible_range.clone(), !event.is_following_tail);
+            this.update(cx, |this, cx| this.scrolled(visible, away, window, cx))
+                .ok();
+        });
+        list
+    }
+
+    /// Starts the rows at the top of their place rather than resting them on its foot, for rows
+    /// with nothing under them to rest on. They still follow the newest once they fill it.
+    pub fn from_top(mut self, cx: &mut Context<Self>) -> Self {
+        self.list = Self::list_of(self.rows.len(), ListAlignment::Top, cx);
+        self
     }
 
     /// Looks for `query` in every row, or stops looking with none.

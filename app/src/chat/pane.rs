@@ -292,6 +292,7 @@ pub fn pane(
                 attach::drop_hint(t!("Drop files or folders into this session"), id, bench, cx);
             pane.child(gpui_kit::deferred(hint))
         });
+    let subagent = super::subagent::pane(agent, chat, cx);
     let this = cx.weak_entity();
     let agent = id.to_owned();
     div()
@@ -318,6 +319,7 @@ pub fn pane(
         .on_action(text_size::<TextSizeReset>(&this, None))
         .relative()
         .child(pane)
+        .children(subagent)
         .child(chat.announcer.clone())
 }
 
