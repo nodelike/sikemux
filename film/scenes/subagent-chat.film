@@ -1,0 +1,13 @@
+# A subagent as one row in its parent's chat, then its own chat opened over the pane.
+stage 1440 1280
+window 1440 1280
+prefer themeId aura-noir
+project storefront shop
+chat Wren
+title "Cart total bug"
+say "delegate 600000"
+settle 4
+snap subagent-row
+click "Find the adapter"
+settle 2
+snap subagent-chat

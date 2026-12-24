@@ -42,29 +42,53 @@ made for other apps.
   quiet (secondary and tertiary ink, no accent); its Triggers, Playbook and Runs show only
   when they hold something, so finite work wears none of that chrome.
 - Chat transcript text is reading text at full ink; don't mute it.
-- Chat detail (`Quiet` default, `Compact`, `Full`) controls how much intermediate agent work stays visible in the transcript: `Quiet` tucks thinking and routine tool runs behind a single `Worked for Ns` fold while keeping replies, artifacts, failures, account/compaction dividers, and answered asks always visible; `Compact` folds each thinking block, tool run, and system message to one line; `Full` opens them inline. While an agent is live, the activity bar renders a bare 3x3 living matrix (no border, fill or halo behind it) beside a shimmering active-phase label and fading one-line thought peek, honoring reduced motion and sleeping at 0 Hz when settled. In `Quiet`, pressing that bar opens the turn's work beneath it: the bar becomes the head of the work, and thoughts and tool runs run on under it with the newest kept in view, thoughts as plain quiet prose with no label and no rule beside them. The work folds again by itself once a reply, a steer, or a message arriving mid-turn takes over, and work cut off that way keeps a `Worked` line of its own, so nothing is ever left open without a line to fold it behind.
+- An agent's work in a chat has three levels and never a fourth: one line, the flat trace it
+  opens onto in place, and one opened output under a call. Nothing opens itself, and once a
+  turn settles the reader's own press decides. Chat detail (`Quiet` default, `Compact`,
+  `Full`) sets how much stays in view: `Quiet` tucks thinking and routine tool calls behind
+  the line and always shows replies, questions, artifacts, failures, running subagents,
+  changed files, account/compaction dividers and answered asks; `Compact` and `Full` drop
+  the line and draw the same flat rows in place, a thought held to two lines in `Compact`
+  and whole in `Full`.
 - An answered ask is one quiet surface in the chat: the asker's mark and the question on one
   line, then the person's answer beside a green check, with pictures sent along at their own
   shape. It opens in place onto the whole question as plain text. Nothing hangs outside the
   surface, nothing is boxed inside it, and the answer is said once.
-- The fold line (`Worked for 12s · 3 tool calls`) is the agent's mark at 17, then 12.5 words
-  in quiet ink and a chevron after them, over a 1px hairline the width of the column.
+- The fold line is one line live and settled, so nothing moves when a turn settles: a 17
+  slot (the bare 3x3 living matrix while the turn works, the agent's mark once settled),
+  then 12.5 medium words in quiet ink and a chevron right after them, over a 1px hairline
+  the width of the column. Live, it says what the agent is doing and how long the turn has
+  run (`Running pnpm test · 41s`, else `Working for 41s`), with one line of the latest
+  thought under the hairline until the reply starts, and `Waiting for you · 41s of work`
+  beside the mark when a question holds it. Settled, it says what the core counted in
+  `fold.did`: the first two kinds as phrases, then the rest as a count (`Worked for 54s ·
+  edited 2 files, ran 1 command, 3 more`), or `7 tool calls` when no kind has a name;
+  `Thought for` when it only thought, `Stopped after` when the person stopped it, and no
+  time under a second (`Worked · read 1 file`). The line
+  heads the turn's work in the transcript and live work folds as settled work does: shut
+  until pressed, and work that a reply, a steer or a mid-turn message cuts off keeps a line
+  of its own. The matrix honors reduced motion and sleeps at 0 Hz when settled.
+- The trace is one flat list wherever work opens (a turn, live work, each wake of a quiet
+  stretch), hung off one neutral hairline spine under the slot (never a colour on the row's
+  left edge): no branches, no cards, no fold inside the fold. A call is one row: its icon at
+  13 and its word in mono, both in the colour of what it did, what it was about, then `×N`
+  and how long it took in mono 10.5 in one right-hand column (nothing under a second, a
+  clock while it runs). No word names the kind of tool; the icon carries it, with a tooltip
+  on Mac and the spoken label on phones. A thought is plain prose in muted ink, 12 on an 18
+  line from the words' column to the right edge, with no label, rule or button, held to two
+  lines with `more`. Only an opened output has a fill.
+- A subagent is one row (its mark, its name, its task, how it stands) that opens the
+  subagent's own chat over the pane, with a way back. It never unfolds in place.
 - A quiet stretch is a run of background wakes (triggers, letters between agents, Sikemux's
   own notes) that the core folds as one, read from `fold.stretch`; clients never guess which
-  rows fold. Its fold line counts the wakes, the tool calls and the messages among what woke
-  the agent (`Worked for 2m 04s · 6 background wakes · 7 tool calls · 3 messages`), leaves
-  out a count of none, and says `6 wakes` on a phone too narrow for the whole line. It opens
-  in place onto a trace. The trace hangs off one neutral hairline spine under the agent's
-  mark (never a colour on the row's left edge). Each wake is a 12.5 medium line: the
-  trigger's timer or the sender's mark, `@Name`, what it said, then its clock time and how
-  long it took in mono 10.5. What woke the agent never sits above the fold line. Under a
-  wake, thought is 12 on an 18 line in muted ink beside the word `thought`, held to two lines
-  with `more`, and each tool call is one flat row drawn as the chat's own tool rows are: its
-  icon and its word in the colour of what it did, then what it was about in mono. The kind
-  of tool (`browser`, `shell`, `memory`, `agent`) and how long it took close the row in mono
-  10.5, in one column under the wakes' clocks. A tap opens the row onto what it printed or
-  changed. No fold sits inside the fold. `Compact` drops the fold line and shows one line per
-  wake; `Full` shows the trace open.
+  rows fold. Its fold line also counts the wakes, and the messages among what woke the
+  agent (`Worked for 2m 04s · 6 background wakes · 3 browser steps, 4 more · 3 messages`),
+  leaves out a count of none, and says less on a phone too narrow for the whole line, down
+  to `6 wakes`. Each wake heads its rows in the trace with a 12.5 medium line at full ink:
+  the trigger's timer or the sender's mark in quiet ink, `@Name`, what it said, `replied`
+  when it did, then its clock time in the time column. What woke the agent never sits above
+  the fold line. `Compact` drops the fold line and shows one line per wake until pressed;
+  `Full` shows the trace open.
 - A file path in a reply is one chip that wraps whole: its icon, the folder dimmed where the
   column has room (Mac), then the file name, in mono 12 on the raised surface with a strong
   border. A tap opens the file or shows the full path.

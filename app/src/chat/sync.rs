@@ -90,7 +90,11 @@ impl Chat {
     }
 
     fn show(&mut self, view: ChatView, cx: &mut App) {
-        let subagents = rows_by_session(view.subagents);
+        let mut subagents = rows_by_session(view.subagents);
+        if let Some(opened) = &self.subagent {
+            let rows = subagents.remove(&opened.session).unwrap_or_default();
+            opened.push(Change::Reset(rows), cx);
+        }
         self.reader.update(cx, |reading, cx| {
             reading.subagents = subagents;
             cx.notify();
@@ -429,6 +433,10 @@ impl Chat {
                     row,
                     within: Some(session),
                 } => {
+                    if let Some(opened) = self.subagent_open(&session) {
+                        opened.push(Change::Put(ChatRow::new(row)), cx);
+                        continue;
+                    }
                     self.reader.update(cx, |reading, cx| {
                         let held = reading.subagents.entry(session).or_default();
                         match held.iter_mut().find(|held| held.message.id == row.id) {
@@ -493,6 +501,12 @@ impl Chat {
         change: impl FnOnce(&mut ChatRow) + 'static,
         cx: &mut App,
     ) {
+        if let Some(opened) = within
+            .as_deref()
+            .and_then(|session| self.subagent_open(session))
+        {
+            return opened.push(Change::Update(row.into(), Box::new(change)), cx);
+        }
         match within {
             Some(session) => self.reader.update(cx, |reading, cx| {
                 let held = reading
