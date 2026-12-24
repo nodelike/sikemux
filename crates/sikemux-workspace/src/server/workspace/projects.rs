@@ -8,9 +8,15 @@ impl Workspaces {
         id: Option<String>,
         space: Option<String>,
     ) -> CoreResult<ProjectInfo> {
+        let path = canonical_path(&path);
         let (path, name) = normalize_project_input(path, name);
+        let path = canonical_path(&path);
         let project = self.change(|saved| {
-            if let Some(project) = saved.projects.iter().find(|project| project.path == path) {
+            if let Some(project) = saved
+                .projects
+                .iter()
+                .find(|project| canonical_path(&project.path) == path)
+            {
                 return Ok(project.clone());
             }
             if saved.projects.len() >= MAX_PROJECTS {
@@ -227,10 +233,16 @@ impl Workspaces {
     pub fn space_of_path(&self, path: &Path) -> Option<SpaceInfo> {
         let mut projects = self.projects();
         self.reaches.follow(&mut projects);
-        let resolved = self.project_of(path);
-        let project = projects
-            .iter()
-            .find(|p| p.path == path || p.path.to_string_lossy() == resolved || p.id == resolved)?;
+        let canonical = canonical_path(path);
+        let resolved = self.project_of(&canonical);
+        let project = projects.iter().find(|p| {
+            let known = canonical_path(&p.path);
+            p.path == path
+                || known == canonical
+                || p.path.to_string_lossy() == resolved
+                || known.to_string_lossy() == resolved
+                || p.id == resolved
+        })?;
         let space_id = project.space.as_deref()?;
         self.space_info(space_id)
     }
@@ -772,14 +784,16 @@ pub fn is_managed_host_mirror(path: &Path) -> bool {
     false
 }
 
+fn canonical_path(path: &Path) -> PathBuf {
+    sikemux_process::files::real_path(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
 pub fn project_of(cwd: &Path, projects: &[PathBuf]) -> String {
-    let canonical =
-        |path: &Path| sikemux_process::files::real_path(path).unwrap_or_else(|_| path.to_owned());
-    let cwd = canonical(cwd);
+    let cwd = canonical_path(cwd);
     let path = in_main_checkout(&cwd).unwrap_or(cwd);
     projects
         .iter()
-        .map(|project| canonical(project))
+        .map(|project| canonical_path(project))
         .filter(|project| path.starts_with(project))
         .max_by_key(|project| project.as_os_str().len())
         .unwrap_or(path)

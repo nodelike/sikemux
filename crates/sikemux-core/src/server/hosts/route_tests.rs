@@ -542,7 +542,11 @@ async fn closing_remote_worker_deletes_its_worktree_including_target() {
         "closing worker must remove its team tree record"
     );
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while wt_path.exists() && std::time::Instant::now() < deadline {
+    // `worktree::remove` deletes the directory first and drops the branch on the same blocking
+    // task afterwards, so wait for both to finish before asserting.
+    while (wt_path.exists() || crate::server::worktree::branch_exists(&mirror, &branch))
+        && std::time::Instant::now() < deadline
+    {
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
     assert!(

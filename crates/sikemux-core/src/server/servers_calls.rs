@@ -369,4 +369,103 @@ mod tests {
             cloud.server_id
         );
     }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn server_for_project_canonicalizes_symlinked_paths_without_cloud_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let real_root = dir.path().join("real");
+        let ee_space_proj = real_root.join("ee-space-repo");
+        let ee_space_nested = ee_space_proj.join("crates/app");
+        let ee_shared_proj = real_root.join("ee-shared-repo");
+        let link_root = dir.path().join("link");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&ee_space_nested).unwrap();
+        std::fs::create_dir_all(&ee_shared_proj).unwrap();
+        std::os::unix::fs::symlink(&real_root, &link_root).unwrap();
+
+        let ee_space_via_link = link_root.join("ee-space-repo");
+        let ee_nested_via_link = link_root.join("ee-space-repo/crates/app");
+        let ee_shared_via_link = link_root.join("ee-shared-repo");
+
+        let core = Core::new(Default::default(), Some(&data)).unwrap();
+        let cloud = core.servers().primary();
+        let ee_entry =
+            ServerEntry::from_origin("https://sikemux.fernhill.example", None, None, false)
+                .unwrap();
+        let ee = core.servers().add_or_update(ee_entry, false).unwrap();
+        let ee_org = ee.canonical_org_id("org_fernhill");
+
+        workspace::set_spaces(
+            &core,
+            SpacesParams {
+                spaces: vec![SpaceInfo {
+                    id: "sp-ee".into(),
+                    name: "Fernhill".into(),
+                    icon: "building".into(),
+                    browser_profile: None,
+                    org_id: Some(ee_org.clone()),
+                    chief: None,
+                    overlap_spaces: Vec::new(),
+                }],
+            },
+        )
+        .unwrap();
+
+        // Bind via symlink path, look up via both symlink and canonical path (plus a nested dir).
+        let ee_info =
+            workspace::add_project(&core, AddProjectParams::at(ee_space_via_link.clone()))
+                .await
+                .unwrap();
+        workspace::update_project(
+            &core,
+            UpdateProjectParams::space(ee_info.id, Some("sp-ee".into())),
+        )
+        .unwrap();
+
+        // Bind a board-shared project via canonical path, look up via symlink path.
+        let _shared_info =
+            workspace::add_project(&core, AddProjectParams::at(ee_shared_proj.clone()))
+                .await
+                .unwrap();
+        crate::server::board::person_share(
+            &core,
+            ee_shared_proj.to_string_lossy().into_owned(),
+            Some(ee_org),
+        )
+        .await
+        .unwrap();
+
+        for path in [
+            ee_space_proj.as_path(),
+            ee_space_via_link.as_path(),
+            ee_nested_via_link.as_path(),
+            ee_shared_proj.as_path(),
+            ee_shared_via_link.as_path(),
+        ] {
+            assert_eq!(
+                crate::server::shares::server_for_project(&core, path)
+                    .unwrap()
+                    .server_id,
+                ee.server_id,
+                "path {path:?} must resolve to the EE org server"
+            );
+        }
+
+        // Non-existent paths fall back cleanly without panicking or failing canonicalization.
+        let missing = dir.path().join("does-not-exist-yet");
+        assert_eq!(
+            crate::server::shares::server_for_project(&core, &missing)
+                .unwrap()
+                .server_id,
+            cloud.server_id
+        );
+
+        // Removing the EE server MUST fail for symlinked EE paths rather than falling back to Cloud.
+        core.servers().remove(&ee.server_id).unwrap();
+        assert!(crate::server::shares::server_for_project(&core, &ee_space_via_link).is_err());
+        assert!(crate::server::shares::server_for_project(&core, &ee_nested_via_link).is_err());
+        assert!(crate::server::shares::server_for_project(&core, &ee_shared_via_link).is_err());
+    }
 }
