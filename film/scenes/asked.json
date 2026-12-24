@@ -20,6 +20,30 @@
     "steps": [{ "say": "The EU and the UK for now. @Nami left the US for a later task." }]
   },
   {
+    "when": "cent off on the receipt",
+    "steps": [
+      { "tool": "mcp__sikemux-tools__task", "call": "task.add", "input": { "title": "Receipt rounding", "claim": true }, "ms": 300 },
+      { "say": "Looking into it." },
+      { "tool": "Bash", "input": { "command": "pnpm test", "description": "Run the tests" }, "result": "ok", "ms": 600000 }
+    ]
+  },
+  {
+    "when": "sold-out items first",
+    "steps": [
+      { "tool": "mcp__sikemux-tools__task", "call": "task.add", "input": { "title": "Search order", "claim": true }, "ms": 300 },
+      { "say": "Looking into it." },
+      { "tool": "Bash", "input": { "command": "pnpm test", "description": "Run the tests" }, "result": "ok", "ms": 600000 }
+    ]
+  },
+  {
+    "when": "19% for every country",
+    "steps": [
+      { "tool": "mcp__sikemux-tools__task", "call": "task.add", "input": { "title": "Tax per country", "claim": true }, "ms": 300 },
+      { "say": "Looking into it." },
+      { "tool": "Bash", "input": { "command": "pnpm test", "description": "Run the tests" }, "result": "ok", "ms": 600000 }
+    ]
+  },
+  {
     "when": "",
     "steps": [
       { "say": "Looking into it." },

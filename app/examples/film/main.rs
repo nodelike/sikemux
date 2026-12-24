@@ -20,7 +20,7 @@
 //!                               each project step without its own REMOTE gets ORIGIN
 //!   project NAME FOLDER [REMOTE] copies FOLDER, beside the scene, into a new git project
 //!   signed-in                   signs the film's core in to a local accounts API, as the
-//!                               person, host and orgs the world's sikemuxAccount names; a
+//!                               person and host the world's sikemuxAccount names; a
 //!                               scene with a host step and none of these signs in first
 //!   signed-out                  signs Antigravity out; its sign-in in a terminal asks for a
 //!                               code: 4821 signs it in, 0000 ends well but leaves it signed out
