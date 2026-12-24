@@ -78,7 +78,7 @@ internal fun TraceSubagentRow(
             SubagentMark(provider = scope.ctx.provider)
         }
         Text(
-            text = ChatWords.formatHandle(name),
+            text = name,
             style = typography.ui(12.5f, FontWeight.Medium),
             color = palette.ink,
             maxLines = 1,

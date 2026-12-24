@@ -49,7 +49,7 @@ internal fun LiveSubagentsSection(
     SectionLabel(text = LiveWork.kindWord("subagent", subagents.size), count = subagents.size)
     subagents.forEach { sub ->
         LiveItemRow(
-            title = ChatWords.formatHandle(sub.name),
+            title = sub.name,
             detail = sub.activityText(),
             cost = sub.costLabel(),
             mark = { AgentMarkIcon(provider = provider, chief = false, sizeDp = 16f) },
