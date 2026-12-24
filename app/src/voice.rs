@@ -882,13 +882,13 @@ pub fn stage(
     use crate::workbench::PartSet;
 
     let word = |at: usize| step.get(at).map(String::as_str);
-    let front = bench.agent().ok_or("voice needs a chat in front")?;
+    let front = bench.agent();
     match word(0) {
         Some("dictate") => {
             let words: SharedString = word(1).unwrap_or_default().to_owned().into();
             let owner = match bench.typing_into(window, cx) {
                 Some(Target::Chat(owner)) => owner,
-                _ => front.id.clone(),
+                _ => front.ok_or("voice dictate needs a composer")?.id,
             };
             bench.voice.update(cx, |voice, cx| {
                 voice.phase = Phase::Listening;
@@ -916,6 +916,7 @@ pub fn stage(
             cx.notify();
         }),
         Some("call") => {
+            let front = front.ok_or("voice call needs a chat in front")?;
             let staged = match word(1) {
                 Some("listening") => call::Staged::Phase(VoiceCallPhase::Listening),
                 Some("thinking") => call::Staged::Phase(VoiceCallPhase::Thinking),
