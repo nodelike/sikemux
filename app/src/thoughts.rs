@@ -11,8 +11,9 @@ use std::rc::Rc;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     actions, div, px, AnyElement, App, AppContext, Context, Entity, FocusHandle, Focusable,
-    FontWeight, InteractiveElement, IntoElement, KeyBinding, ParentElement, Render, ScrollHandle,
-    SharedString, StatefulInteractiveElement, Styled, WeakEntity, Window,
+    FontWeight, InteractiveElement, IntoElement, KeyBinding, MouseButton, MouseDownEvent,
+    ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
+    WeakEntity, Window,
 };
 use sikemux_calls::call;
 use sikemux_view::intake::{
@@ -152,7 +153,16 @@ pub fn pane(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
                 .flex_col()
                 .child(ui::PaneHeader::new(t!("Thoughts")))
                 .child(body)
-                .children(page.foot.clone().map(|foot| div().flex_none().child(foot)))
+                .children(page.foot.clone().map(|foot| {
+                    // A click beside the words keeps the cursor in them instead of focusing the page.
+                    let keep = |_: &MouseDownEvent, window: &mut Window, _: &mut App| {
+                        window.prevent_default();
+                    };
+                    div()
+                        .flex_none()
+                        .on_mouse_down(MouseButton::Left, keep)
+                        .child(foot)
+                }))
                 .when(cx.has_active_drag(), |pane| {
                     let words = t!("Drop files to send with your thought");
                     let hint = crate::chat::drop_hint(words, OWNER, bench, cx);
