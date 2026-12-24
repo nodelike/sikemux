@@ -543,6 +543,8 @@ pub struct WorkspaceAgent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lead: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub side_of: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_id: Option<String>,

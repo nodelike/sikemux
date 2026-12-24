@@ -25,7 +25,63 @@ use crate::server::changed::{ChangedCore, What};
 use crate::server::parts::Parts;
 use crate::server::workspace_state::WorkspaceParts;
 
-fn own_checkout(params: &Value) -> Result<bool, String> {
+pub(crate) const DEFAULT_MAX_SPAWN_DEPTH: usize = 2;
+pub(crate) const READ_ONLY_MAX_SPAWN_DEPTH: usize = 3;
+
+pub(crate) fn is_read_only_worker(params: &Value, own_checkout: bool) -> bool {
+    if own_checkout {
+        return false;
+    }
+    if params.get("readOnly").and_then(Value::as_bool) == Some(true) {
+        return true;
+    }
+    let Some(role) = params.get("role").and_then(Value::as_str) else {
+        return false;
+    };
+    matches!(
+        role.trim().to_ascii_lowercase().as_str(),
+        "research"
+            | "verify"
+            | "independent-grade"
+            | "audit"
+            | "compliance"
+            | "fact-check"
+            | "factcheck"
+            | "check"
+            | "review"
+            | "reviewer"
+            | "qa"
+            | "grade"
+            | "grader"
+            | "scout"
+            | "explore"
+            | "readonly"
+            | "read-only"
+            | "read_only"
+    )
+}
+
+pub(crate) fn check_spawn_depth(
+    core: &Core,
+    lead_id: &str,
+    read_only: bool,
+) -> Result<usize, String> {
+    let next_depth = core.names().leads_of(lead_id).len() + 1;
+    let max_depth = if read_only {
+        READ_ONLY_MAX_SPAWN_DEPTH
+    } else {
+        DEFAULT_MAX_SPAWN_DEPTH
+    };
+    if next_depth > max_depth {
+        return Err(format!(
+            "spawn depth {next_depth} exceeds max_spawn_depth ({max_depth} for {} workers); finish the work yourself or ask your lead to delegate",
+            if read_only { "read-only" } else { "standard" }
+        ));
+    }
+    Ok(next_depth)
+}
+
+pub(super) fn own_checkout(params: &Value) -> Result<bool, String> {
     match params.get("checkout") {
         None | Some(Value::Null) => Ok(false),
         Some(Value::String(checkout)) if checkout == "own" => Ok(true),
@@ -163,6 +219,7 @@ pub(super) struct Started {
     pub(super) lead_name: String,
     pub(super) lead_cli: String,
     pub(super) reports: bool,
+    pub(super) group: Option<messages::group::GroupSpec>,
     pub(super) chat: Arc<chat::Chat>,
     pub(super) checkout: Option<Box<AgentWorktree>>,
 }
@@ -271,6 +328,7 @@ pub(crate) fn start_for_host(core: &Arc<Core>, plan: ForHost) -> Result<Value, S
         lead_name: plan.lead_name,
         lead_cli: plan.lead_cli,
         reports: plan.reports,
+        group: None,
         chat,
         checkout: None,
     };
@@ -305,8 +363,12 @@ pub(super) fn start(
             Some(providers.routing(model.as_deref()?)?.id.clone())
         });
     let reports = reports_back(params)?;
+    let group = messages::group::parse_group_spec(params)?;
     let task = task_title(params)?;
     let own = own_checkout(params)?;
+    if resume.is_none() {
+        check_spawn_depth(core, &lead_id, is_read_only_worker(params, own))?;
+    }
     if own && resume.is_some() {
         return Err("resume reopens a session where it ran; leave checkout out".into());
     }
@@ -475,14 +537,28 @@ pub(super) fn start(
         worktree::agent::warm_up(tree);
     }
     let own_tree = (checkout.0.as_ref()).or_else(|| resumed.as_ref()?.worktree.as_ref());
-    if let Some(checkout) = own_tree {
-        let mut checkout = checkout.clone();
-        super::super::ports::checkout::claim(core, &mut checkout);
-        let kept = core
-            .workspaces()
-            .edit_agent(&agent_id, |agent| agent.worktree = Some(checkout));
+    if own_tree.is_some() || group.is_some() {
+        let claimed_tree = own_tree.map(|checkout| {
+            let mut checkout = checkout.clone();
+            super::super::ports::checkout::claim(core, &mut checkout);
+            checkout
+        });
+        let group_id = group.as_ref().map(|spec| spec.id.clone());
+        let kept = core.workspaces().edit_agent(&agent_id, |agent| {
+            if let Some(checkout) = claimed_tree {
+                agent.worktree = Some(checkout);
+            }
+            if let Some(id) = group_id {
+                agent.group = Some(id);
+            }
+        });
         if let Err(error) = kept {
-            eprintln!("sikemux core: a worker's own checkout was not kept on its record: {error}");
+            eprintln!("sikemux core: a worker's metadata was not kept on its record: {error}");
+        }
+    }
+    if reports {
+        if let Some(spec) = &group {
+            messages::group::register_member(core, &lead_id, &agent_id, &named.name, spec);
         }
     }
     if let Some(was) = was {
@@ -507,6 +583,7 @@ pub(super) fn start(
         lead_name,
         lead_cli: lead.cli_word().to_owned(),
         reports,
+        group,
         chat,
         checkout: (checkout.0.take())
             .or_else(|| resumed.filter(|resumed| resumed.made_again)?.worktree)
@@ -701,12 +778,16 @@ pub(super) async fn hand_task(
         }
         Err(error) => error.to_string(),
     };
-    messages::report_as(
+    let detail = format!("{name} did not start, so it never got your prompt: {failed}");
+    if messages::group::fail_member(
         core,
-        agent_id,
-        Some(name.clone()),
-        lead_id,
-        format!("{name} did not start, so it never got your prompt: {failed}"),
+        &agent_id,
+        format!("failed to start: {failed}"),
+        Some(detail.clone()),
     )
-    .await;
+    .await
+    {
+        return;
+    }
+    messages::report_as(core, agent_id, Some(name.clone()), lead_id, detail).await;
 }

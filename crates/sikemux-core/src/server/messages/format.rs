@@ -37,6 +37,8 @@ pub(super) struct Letter {
     pub(super) calm: Option<CalmWait>,
     /// Depth of a cross-project peer consult chain (`1` = initial ask, `2` = terminal reply).
     pub(super) consult_hop: Option<u8>,
+    /// Optional completion-barrier group id carried into `Origin`.
+    pub(super) group: Option<String>,
 }
 
 /// A question the person answered, and the agent that asked it.
@@ -154,6 +156,7 @@ impl Letter {
             awaited: false,
             calm: None,
             consult_hop: None,
+            group: None,
         }
     }
 
@@ -330,6 +333,7 @@ pub(crate) fn task_with_tail(
         awaited: false,
         calm: None,
         consult_hop: None,
+        group: None,
         note: Some(format!(
             "{lead_shown} (another Sikemux agent) started you; it is your lead, not the person: report to it. {answer}"
         )),
@@ -380,5 +384,6 @@ pub(super) fn letter_from(
         awaited: false,
         calm: None,
         consult_hop: None,
+        group: None,
     }
 }

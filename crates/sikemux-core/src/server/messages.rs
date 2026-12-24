@@ -28,6 +28,9 @@ use super::{launching, Core, CoreResult};
 
 mod delivery;
 mod format;
+pub(crate) mod group;
+#[cfg(test)]
+mod group_tests;
 pub mod log;
 mod mailbox;
 mod reports;
@@ -128,6 +131,7 @@ pub(crate) async fn hand_task(
             kind: MessageKind::Message,
             awaited: false,
             calm: None,
+            group: None,
         }),
         mark: None,
         paths: Vec::new(),
@@ -741,6 +745,7 @@ async fn carry(
             kind: letter.kind,
             awaited: letter.awaited,
             calm: letter.calm,
+            group: letter.group.clone(),
         }),
         mark: None,
         paths: Vec::new(),
@@ -875,6 +880,7 @@ pub(crate) async fn from_host(
         awaited: false,
         calm: None,
         consult_hop: None,
+        group: None,
     };
     if let Some((branch, count)) = landed {
         letter.text.push_str(&format!(
@@ -1022,6 +1028,7 @@ pub(crate) async fn answer(
             awaited: false,
             calm: None,
             consult_hop: None,
+            group: None,
         }
     });
     let mut letter = letters.next().ok_or("there is no answer to send")?;

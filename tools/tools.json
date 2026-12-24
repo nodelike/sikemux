@@ -1049,7 +1049,24 @@
         "project": {"description": "Target project (Space @Chief)", "type": "string", "minLength": 1, "maxLength": 4096},
         "resume": {"description": "sessionId or closed remote worker", "type": "string", "minLength": 1, "maxLength": 4096},
         "host": {"description": "Host, auto, or os/arch", "type": "string", "minLength": 1, "maxLength": 200},
-        "uncommitted": {"description": "Carry uncommitted work", "type": "boolean"}
+        "uncommitted": {"description": "Carry uncommitted work", "type": "boolean"},
+        "group": {
+          "description": "Completion barrier group id linking sibling workers",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "groupPolicy": {
+          "description": "best_effort (default) or first_fail",
+          "type": "string",
+          "enum": ["best_effort", "first_fail"]
+        },
+        "groupTimeoutMs": {
+          "description": "Barrier timeout ms (default 600000)",
+          "type": "integer",
+          "minimum": 1000,
+          "maximum": 3600000
+        }
       },
       "required": ["title", "prompt"]
     },

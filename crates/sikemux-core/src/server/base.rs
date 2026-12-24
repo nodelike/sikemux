@@ -111,6 +111,7 @@ pub(super) fn workspace_above() -> WorkspaceAbove {
             chat::rotation::forget(core, agent_id);
             memory::agent_closed(core, agent_id);
             finished::moved(core);
+            messages::group::close_member_and_notify(core, agent_id);
             messages::recheck_calm_for_child(core, agent_id);
             core.line().agent_closed(core, agent_id);
             swarm_safety::forget_agent(core, agent_id);
@@ -730,6 +731,8 @@ pub(super) fn board_above() -> BoardAbove {
                 core, project, cwd, role,
             ))
         },
+        swarm_bind_agent_work: super::swarm_safety::bind_agent_work,
+        swarm_set_work_budget: super::swarm_safety::set_work_budget_max_usd,
     }
 }
 

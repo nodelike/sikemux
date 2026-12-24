@@ -216,6 +216,9 @@ pub async fn take_up_standing(
                 .boards()
                 .runs
                 .bind_agent(&key, &project, work_id, &run_id, &reached);
+            let (root_id, max_usd) = super::verifier::work_budget_target(&core, &project, work_id)
+                .unwrap_or((work_id, None));
+            (core.board_above().swarm_bind_agent_work)(&core, &reached, &project, root_id, max_usd);
             super::record_standing_seat(&core, &project, work_id, &reached);
             return Ok(reached);
         }
@@ -258,6 +261,9 @@ pub async fn take_up_standing(
         .boards()
         .runs
         .bind_agent(&key, &project, work_id, &run_id, &agent);
+    let (root_id, max_usd) =
+        super::verifier::work_budget_target(&core, &project, work_id).unwrap_or((work_id, None));
+    (core.board_above().swarm_bind_agent_work)(&core, &agent, &project, root_id, max_usd);
     let letter = (core.board_above().trigger_letter)(prompt, note);
     hand_task(
         &core,

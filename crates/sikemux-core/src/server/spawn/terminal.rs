@@ -10,7 +10,10 @@ use super::super::messages;
 use super::super::names::Worker;
 use super::super::workspace::{new_agent, LauncherId};
 use super::super::Core;
-use super::launch::{default_worker_effort, effort_param, reports_back, task_title};
+use super::launch::{
+    check_spawn_depth, default_worker_effort, effort_param, is_read_only_worker, reports_back,
+    task_title,
+};
 use super::{hire_held, lead_of, rename_in, woken_by_answers, MAX_MODEL_CHARS, REPORTS};
 use crate::cli::protocol::HarnessRequest;
 use crate::launch::PermissionMode;
@@ -32,6 +35,7 @@ struct Opening {
     lead_name: String,
     lead_cli: String,
     reports: bool,
+    group: Option<messages::group::GroupSpec>,
 }
 
 fn plan_terminal(core: &Core, request: &HarnessRequest) -> Result<Opening, String> {
@@ -49,7 +53,9 @@ fn plan_terminal(core: &Core, request: &HarnessRequest) -> Result<Opening, Strin
         return Err("provider works only for a chat; leave mode out to start one".into());
     }
     let reports = reports_back(params)?;
+    let group = messages::group::parse_group_spec(params)?;
     let task = task_title(params)?;
+    check_spawn_depth(core, &lead_id, is_read_only_worker(params, false))?;
     if super::super::hosts::route::lead_host(core, &lead_id).is_some() {
         return Err("your team's lead runs on another host, so the agents you start run as chats; leave out mode".into());
     }
@@ -137,6 +143,7 @@ fn plan_terminal(core: &Core, request: &HarnessRequest) -> Result<Opening, Strin
         lead_id,
         lead_name,
         reports,
+        group,
     })
 }
 
@@ -163,6 +170,7 @@ async fn open_terminal(core: &Arc<Core>, opening: &Opening) -> Result<(), String
                 .clone()
                 .or(lead.effort.filter(|_| same && opening.model == lead.model)),
             worktree: lead.worktree,
+            group: opening.group.as_ref().map(|spec| spec.id.clone()),
             ..new_agent(
                 opening.agent_id.clone(),
                 opening.provider.clone(),
@@ -203,6 +211,17 @@ pub(super) async fn spawn_terminal(
             super::super::names::at_name(&opening.name)
         ));
     }
+    if opening.reports {
+        if let Some(spec) = &opening.group {
+            messages::group::register_member(
+                core,
+                &opening.lead_id,
+                &opening.agent_id,
+                &opening.name,
+                spec,
+            );
+        }
+    }
     let task = messages::task(
         core,
         &opening.agent_id,
@@ -236,7 +255,7 @@ pub(super) async fn spawn_terminal(
     });
     let reports = opening.reports;
     let shown = super::super::names::at_name(&opening.name);
-    let answer = json!({
+    let mut answer = json!({
         "name": shown,
         "agentId": opening.agent_id,
         "cli": opening.provider,
@@ -248,5 +267,10 @@ pub(super) async fn spawn_terminal(
             if opening.reports { REPORTS } else { "" },
         ),
     });
+    if let (Some(spec), Some(fields)) = (&opening.group, answer.as_object_mut()) {
+        fields.insert("group".into(), spec.id.clone().into());
+        fields.insert("groupPolicy".into(), spec.policy.as_str().into());
+        fields.insert("groupTimeoutMs".into(), spec.timeout_ms.into());
+    }
     Ok(woken_by_answers(answer, reports))
 }

@@ -514,10 +514,22 @@ async fn lead_reads(core: &Arc<Core>, question: &Question, text: String, note: S
     {
         return;
     }
-    let mut state = core.harness().questions.state.locked();
-    if let Some(open) = state.open.iter_mut().find(|open| open.id == question.id) {
-        open.stage = Stage::Person { lead: None };
-        core.harness().questions.changed(&mut state);
+    let mut fell_back_to_person = false;
+    {
+        let mut state = core.harness().questions.state.locked();
+        if let Some(open) = state.open.iter_mut().find(|open| open.id == question.id) {
+            open.stage = Stage::Person { lead: None };
+            core.harness().questions.changed(&mut state);
+            fell_back_to_person = true;
+        }
+    }
+    if fell_back_to_person {
+        let summary = question
+            .header
+            .as_deref()
+            .unwrap_or(&question.text)
+            .to_owned();
+        messages::group::note_person_ask_and_flush(core, &question.agent_id, summary).await;
     }
 }
 
@@ -690,6 +702,12 @@ pub(crate) async fn ask(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
         .await
         {
             Ok(delivery) => {
+                let summary = question
+                    .header
+                    .as_deref()
+                    .unwrap_or(&question.text)
+                    .to_owned();
+                messages::group::note_person_ask_and_flush(core, &agent_id, summary).await;
                 let note = if delivery.queued {
                     format!(
                         "Queued for {}'s Story Deck (will deliver when their host connects or accepts trust). Their answer will arrive as a message here.",
@@ -728,12 +746,14 @@ pub(crate) async fn ask(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
     hold_for(core, &question, held_question.as_deref());
     hand_to_lead(core, &question).await;
     if let (Some(call_tab), Some(lead_id)) = (&question.tab, reachable_lead(core, &agent_id)) {
-        let title = question.header.as_deref().unwrap_or(&question.text);
-        let notice = format!(
-            "@{} raised a live browser takeover ask straight to the person ({title}: {}; tab {}, ask {}).",
-            question.name, call_tab.url, call_tab.tab_id, question.id
-        );
-        let _ = messages::from_sikemux(core, lead_id, notice).await;
+        if !messages::group::is_in_active_group(core, &agent_id) {
+            let title = question.header.as_deref().unwrap_or(&question.text);
+            let notice = format!(
+                "@{} raised a live browser takeover ask straight to the person ({title}: {}; tab {}, ask {}).",
+                question.name, call_tab.url, call_tab.tab_id, question.id
+            );
+            let _ = messages::from_sikemux(core, lead_id, notice).await;
+        }
     }
     let question = core
         .harness()
@@ -745,6 +765,14 @@ pub(crate) async fn ask(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
         .find(|open| open.id == question.id)
         .cloned()
         .unwrap_or(question);
+    if question.asks_person() {
+        let summary = question
+            .header
+            .as_deref()
+            .unwrap_or(&question.text)
+            .to_owned();
+        messages::group::note_person_ask_and_flush(core, &agent_id, summary).await;
+    }
     let mut answer = json!({
         "questionId": question.id,
         "askedOf": match &question.stage {
@@ -1152,6 +1180,7 @@ pub(crate) fn put_to_person(
     choices: Vec<QuestionChoice>,
     approval: Approval,
 ) -> Result<(), String> {
+    let summary = header.clone();
     open(
         core,
         agent_id,
@@ -1171,8 +1200,9 @@ pub(crate) fn put_to_person(
             task_id: None,
             work_id: None,
         }],
-    )
-    .map(drop)
+    )?;
+    messages::group::note_person_ask_and_notify(core, agent_id, summary);
+    Ok(())
 }
 
 /// Asks the person something a dialog in `agent_id`'s process is blocked on.
@@ -1208,8 +1238,9 @@ pub(crate) fn ask_for_dialog(
             task_id: None,
             work_id: None,
         }],
-    )
-    .map(drop)
+    )?;
+    messages::group::note_person_ask_and_notify(core, agent_id, header.to_owned());
+    Ok(())
 }
 
 /// Closes the question on `agent_id`'s dialog `only`, or on all its dialogs,

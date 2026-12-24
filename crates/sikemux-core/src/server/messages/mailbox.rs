@@ -25,6 +25,8 @@ use crate::server::Core;
 #[serde(rename_all = "camelCase")]
 pub(super) struct MailboxRecord {
     waiting: HashMap<String, Vec<Queued>>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    group_barriers: HashMap<String, super::group::GroupBarrier>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,6 +55,9 @@ pub(super) struct Origin {
     /// When a calm report may start the agent's turn; until then it rides on the next one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) calm: Option<CalmWait>,
+    /// Optional completion-barrier group id this message belongs to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) group: Option<String>,
 }
 
 /// A message waiting for its agent, as the agent reads it.
@@ -233,6 +238,8 @@ pub(super) struct State {
     pub(super) remote_unread: HashMap<String, RemoteReport>,
     /// Active inbound cross-project consult hop depth per agent, cleared on person intervention.
     pub(super) consult_hops: HashMap<String, ConsultHop>,
+    /// Active completion barriers keyed by `lead_id::group_id`, persisted in `agent-mailbox.json`.
+    pub(super) group_barriers: HashMap<String, super::group::GroupBarrier>,
 }
 
 impl State {
@@ -284,7 +291,16 @@ impl State {
             texts.append(queued);
             *queued = texts;
         }
-        MailboxRecord { waiting }
+        let group_barriers = self
+            .group_barriers
+            .iter()
+            .filter(|(_, barrier)| !barrier.disarmed)
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        MailboxRecord {
+            waiting,
+            group_barriers,
+        }
     }
 }
 
@@ -313,9 +329,22 @@ impl Mailbox {
         let kept = Kept::new(data_dir, FILE);
         let mut record: MailboxRecord = kept.load();
         record.waiting.retain(|agent_id, _| known(agent_id));
+        record
+            .group_barriers
+            .retain(|_, barrier| !barrier.disarmed && known(&barrier.lead_id));
+        for barrier in record.group_barriers.values_mut() {
+            for member in &mut barrier.members {
+                if matches!(member.status, super::group::GroupMemberStatus::Active)
+                    && !known(&member.agent_id)
+                {
+                    member.status = super::group::GroupMemberStatus::Closed;
+                }
+            }
+        }
         Self {
             state: Mutex::new(State {
                 waiting: record.waiting,
+                group_barriers: record.group_barriers,
                 ..State::default()
             }),
             kept,
@@ -646,6 +675,7 @@ impl Mailbox {
                     kind: MessageKind::Report,
                     awaited: false,
                     calm: None,
+                    group: None,
                 }),
                 mark: None,
                 paths: Vec::new(),

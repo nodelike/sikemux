@@ -440,6 +440,14 @@ impl Questions {
             .any(|question| question.agent_id == agent_id)
     }
 
+    pub(crate) fn has_open_for_lead(&self, agent_id: &str) -> bool {
+        self.state
+            .locked()
+            .open
+            .iter()
+            .any(|question| question.agent_id == agent_id && question.lead_id().is_some())
+    }
+
     pub(crate) fn has_open_tab_ask(&self, agent_id: &str) -> bool {
         self.state
             .locked()

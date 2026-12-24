@@ -54,6 +54,7 @@ pub(super) async fn deliver_as(
             kind: letter.kind,
             awaited: letter.awaited,
             calm: letter.calm,
+            group: letter.group.clone(),
         }),
         mark: letter.puts.clone(),
         paths: letter.paths.clone(),
@@ -512,6 +513,12 @@ pub(crate) fn from_person(core: &Arc<Core>, agent_id: &str, text: String) -> Cor
     worked(core, agent_id);
     person_wrote(core, agent_id);
     crate::server::now::asks::asked(core, agent_id, &text, &[], None);
+    let group_headers = super::group::status_headers_for_lead(core, agent_id);
+    let text = if group_headers.is_empty() {
+        text
+    } else {
+        format!("{}\n\n{text}", group_headers.join("\n"))
+    };
     let text = match core.harness().questions.open_calls_note(agent_id, |id| {
         use crate::server::repo_state::RepoParts as _;
         core.person_calls().question_snoozed_until(id)
@@ -748,6 +755,14 @@ pub(crate) fn settle(core: &Arc<Core>) {
         }
     }
     let mut next = None;
+    let (ready_barriers, barrier_next) = super::group::sweep_barriers(core, agent_closed);
+    next = sooner(next, barrier_next);
+    for (barrier, kind) in ready_barriers {
+        let core = core.clone();
+        tokio::spawn(async move {
+            super::group::deliver_group_digest(&core, &barrier, kind, None).await;
+        });
+    }
     for agent_id in due {
         if core.inbox().stopped_by(&agent_id).is_some() && !agent_closed(core, &agent_id) {
             continue;
@@ -1034,9 +1049,19 @@ pub(super) fn note_wake_failed(core: &Arc<Core>, agent_id: &str, reason: &str) -
         if let Some(lead) = core.names().reports_to(agent_id) {
             let core = core.clone();
             let worker = agent_id.to_owned();
-            let text = format!("Could not wake to read your message: {reason}");
+            let reason = reason.to_owned();
             tokio::spawn(async move {
-                super::report(&core, worker, lead, text).await;
+                let text = format!("Could not wake to read your message: {reason}");
+                if !super::group::fail_member(
+                    &core,
+                    &worker,
+                    format!("wake failed: {reason}"),
+                    Some(text.clone()),
+                )
+                .await
+                {
+                    super::report(&core, worker, lead, text).await;
+                }
             });
         }
     }

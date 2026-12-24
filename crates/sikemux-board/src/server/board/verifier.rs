@@ -1072,21 +1072,35 @@ pub fn record_stepping_stone(
     Ok(stone)
 }
 
+pub fn work_budget_target(core: &Core, project: &str, card_id: u64) -> Option<(u64, Option<f64>)> {
+    let state = core.boards().state.locked();
+    let board = state.of(project)?;
+    let card = board.card(card_id).ok()?;
+    let root = board.goal_above(card);
+    let max_usd = root.goal.ledger().budget.as_ref().and_then(|b| b.max_usd);
+    Some((root.id, max_usd))
+}
+
 pub fn set_budget(
     core: &Core,
     project: &str,
     goal_card: u64,
     budget: GoalBudget,
 ) -> Result<(), String> {
-    let mut state = core.boards().state.locked();
-    let board = state
-        .of_mut(project)
-        .ok_or_else(|| "Project has no board".to_owned())?;
-    let root_id = board.goal_above(board.card(goal_card)?).id;
-    let card = board.card_mut(root_id)?;
-    card.goal.ledger_mut().budget = Some(budget);
-    card.updated_at = epoch_ms();
-    core.boards().save(&mut state, project);
+    let max_usd = budget.max_usd;
+    let root_id = {
+        let mut state = core.boards().state.locked();
+        let board = state
+            .of_mut(project)
+            .ok_or_else(|| "Project has no board".to_owned())?;
+        let root_id = board.goal_above(board.card(goal_card)?).id;
+        let card = board.card_mut(root_id)?;
+        card.goal.ledger_mut().budget = Some(budget);
+        card.updated_at = epoch_ms();
+        core.boards().save(&mut state, project);
+        root_id
+    };
+    (core.board_above().swarm_set_work_budget)(core, project, root_id, max_usd);
     Ok(())
 }
 

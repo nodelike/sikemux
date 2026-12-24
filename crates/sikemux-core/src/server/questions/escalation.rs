@@ -437,6 +437,7 @@ pub(crate) fn settle(core: &Arc<Core>) {
     };
     let now = epoch_ms();
     let mut withdrawn = Vec::new();
+    let mut escalated_to_person: Vec<(String, String)> = Vec::new();
     let mut gone_questions: Vec<(String, Option<u64>, String)> = Vec::new();
     let mut next = None;
     {
@@ -490,6 +491,14 @@ pub(crate) fn settle(core: &Arc<Core>) {
                 question.stage = Stage::Person {
                     lead: (!unread).then(|| (lead_id.clone(), lead_name.clone())),
                 };
+                escalated_to_person.push((
+                    question.agent_id.clone(),
+                    question
+                        .header
+                        .as_deref()
+                        .unwrap_or(&question.text)
+                        .to_owned(),
+                ));
                 changed = true;
             } else if let Some(at) = ended_at.filter(|_| !unread) {
                 next = sooner(next, Some(at + LEAD_GRACE_MS));
@@ -502,6 +511,9 @@ pub(crate) fn settle(core: &Arc<Core>) {
     }
     for (lead, question) in withdrawn {
         messages::withdraw(core, &lead, &question);
+    }
+    for (agent_id, summary) in escalated_to_person {
+        messages::group::note_person_ask_and_notify(core, &agent_id, summary);
     }
     for (project, task_id, ask_id) in gone_questions {
         crate::server::board::on_ask_withdrawn(core, &project, task_id, &ask_id);
