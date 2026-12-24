@@ -5,6 +5,7 @@ mod list;
 mod memo;
 pub(crate) mod model;
 mod parts;
+mod search;
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -37,6 +38,32 @@ const FILES: usize = 4;
 const RUNS: usize = 6;
 /// Pane widths below this use the compact 2-line split-pane layout.
 pub(super) const NARROW: f32 = 640.;
+/// Pane widths below this have no room for a search field beside the page's name.
+const TIGHT: f32 = 300.;
+
+/// How much room the pane has, as last measured.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Room {
+    Tight,
+    Narrow,
+    Wide,
+}
+
+impl Room {
+    fn of(width: f32) -> Self {
+        match width {
+            // Not measured yet.
+            width if width <= 1. => Self::Narrow,
+            width if width < TIGHT => Self::Tight,
+            width if width < NARROW => Self::Narrow,
+            _ => Self::Wide,
+        }
+    }
+}
+
+pub(crate) fn install(cx: &mut App) {
+    search::install(cx);
+}
 
 pub struct Page {
     bench: WeakEntity<Workbench>,
@@ -45,6 +72,7 @@ pub struct Page {
     open: Option<String>,
     /// What the list is narrowed to.
     filter: Option<list::Filter>,
+    search: Entity<search::Search>,
     proof_open: HashSet<String>,
     /// Work whose outside wait is being checked right now.
     checking: HashSet<String>,
@@ -67,6 +95,8 @@ pub struct Page {
     /// The list's lines as last drawn, and where it is scrolled to.
     lines: Vec<list::Line>,
     list: ListState,
+    /// What the list shows was just narrowed or widened, so it starts from its top again.
+    to_top: bool,
     memo_scroll: ScrollHandle,
     focus: FocusHandle,
     _cards: Subscription,
@@ -80,29 +110,35 @@ impl Page {
     ) -> Entity<Self> {
         let bench = cx.entity().downgrade();
         let agent = agent.to_owned();
-        cx.new(|cx| Self {
-            bench,
-            agent,
-            open: None,
-            filter: None,
-            proof_open: HashSet::new(),
-            checking: HashSet::new(),
-            snoozed_open: false,
-            dropped_open: false,
-            activity_handoffs: false,
-            activity_all: false,
-            files_all: false,
-            triggers_open: false,
-            rules_open: false,
-            runs: HashMap::new(),
-            reading_runs: HashSet::new(),
-            activity_at: 0,
-            pane_width: Rc::new(Cell::new(0.)),
-            lines: Vec::new(),
-            list: ListState::new(0, ListAlignment::Top, gpui_kit::px(800.)),
-            memo_scroll: ScrollHandle::new(),
-            focus: cx.focus_handle(),
-            _cards: cx.observe(&cards, |_, _, cx| cx.notify()),
+        cx.new(|cx| {
+            let page = cx.weak_entity();
+            let search = cx.new(|_| search::Search::new(page));
+            Self {
+                bench,
+                agent,
+                open: None,
+                filter: None,
+                search,
+                proof_open: HashSet::new(),
+                checking: HashSet::new(),
+                snoozed_open: false,
+                dropped_open: false,
+                activity_handoffs: false,
+                activity_all: false,
+                files_all: false,
+                triggers_open: false,
+                rules_open: false,
+                runs: HashMap::new(),
+                reading_runs: HashSet::new(),
+                activity_at: 0,
+                pane_width: Rc::new(Cell::new(0.)),
+                lines: Vec::new(),
+                list: ListState::new(0, ListAlignment::Top, gpui_kit::px(800.)),
+                to_top: false,
+                memo_scroll: ScrollHandle::new(),
+                focus: cx.focus_handle(),
+                _cards: cx.observe(&cards, |_, _, cx| cx.notify()),
+            }
         })
     }
 
@@ -264,9 +300,12 @@ impl Page {
         (self.runs.get(&item.key)).map_or_else(Vec::new, |(_, runs)| runs.clone())
     }
 
-    pub(super) fn is_narrow(&self) -> bool {
-        let width = self.pane_width.get();
-        width <= 1. || width < NARROW
+    fn room(&self) -> Room {
+        Room::of(self.pane_width.get())
+    }
+
+    fn is_narrow(&self) -> bool {
+        self.room() != Room::Wide
     }
 
     fn me(&self, cx: &App) -> parts::Me {
@@ -297,6 +336,12 @@ impl Page {
     fn back(&mut self, cx: &mut Context<Self>) {
         self.open = None;
         self.with_bench(cx, |bench, cx| bench.parts.redraw_stage(cx));
+        cx.notify();
+    }
+
+    /// Draws the list again from its top, for a new filter or search.
+    fn narrowed(&mut self, cx: &mut Context<Self>) {
+        self.to_top = true;
         cx.notify();
     }
 
@@ -492,7 +537,12 @@ impl Render for Page {
     }
 }
 
-/// Tracks the pane's painted width and refreshes `Page` when crossing the narrow/wide breakpoint.
+/// Where the keys go in the Work page of `agent`'s desk.
+pub(crate) fn focus_of(page: &Entity<Page>, cx: &App) -> FocusHandle {
+    page.read(cx).focus.clone()
+}
+
+/// Tracks the pane's painted width and redraws when it crosses into another `Room`.
 pub(super) fn width_probe(page: &Page, cx: &mut Context<Page>) -> gpui_kit::AnyElement {
     let width_cell = page.pane_width.clone();
     let this = cx.entity().downgrade();
@@ -501,10 +551,8 @@ pub(super) fn width_probe(page: &Page, cx: &mut Context<Page>) -> gpui_kit::AnyE
             let next: f32 = bounds.size.width.into();
             let prev = width_cell.get();
             if next > 1. && (next - prev).abs() > 1. {
-                let was_narrow = prev <= 1. || prev < NARROW;
-                let now_narrow = next < NARROW;
                 width_cell.set(next);
-                if was_narrow != now_narrow {
+                if Room::of(prev) != Room::of(next) {
                     let this = this.clone();
                     cx.defer(move |cx| {
                         let _ = this.update(cx, |_, cx| cx.notify());
@@ -520,19 +568,30 @@ pub(super) fn width_probe(page: &Page, cx: &mut Context<Page>) -> gpui_kit::AnyE
     .into_any_element()
 }
 
-/// The memo's scroll, keys and composer share one root so Escape reaches it from anywhere.
-fn root(page: &Page, cx: &mut Context<Page>) -> gpui_kit::Div {
+/// What holds the header and the page together, so Command-F and Escape work from either.
+/// Without a context of its own the workbench would take the keys back at once.
+pub(crate) fn frame(page: &Entity<Page>, cx: &App) -> gpui_kit::Div {
     use gpui_kit::InteractiveElement;
-    let this = cx.entity().downgrade();
+    let (finding, leaving) = (page.downgrade(), page.downgrade());
     div()
-        .relative()
-        .size_full()
-        .flex()
-        .flex_col()
-        .track_focus(&page.focus)
-        .on_key_down(move |event: &KeyDownEvent, _, cx| {
-            let _ = this.update(cx, |page, cx| page.on_key(event, cx));
+        .key_context(search::CONTEXT)
+        .track_focus(&focus_of(page, cx))
+        .on_action(move |_: &search::FindWork, window, cx| {
+            let search = (finding.upgrade()).and_then(|page| search_of(&page, cx));
+            match search {
+                Some(search) => search.update(cx, |search, cx| search.find(window, cx)),
+                None => cx.propagate(),
+            }
         })
+        .on_key_down(move |event: &KeyDownEvent, _, cx| {
+            let _ = leaving.update(cx, |page, cx| page.on_key(event, cx));
+        })
+}
+
+/// The header's search field, while the list it searches is on show.
+pub(crate) fn search_of(page: &Entity<Page>, cx: &App) -> Option<Entity<search::Search>> {
+    let page = page.read(cx);
+    page.open.is_none().then(|| page.search.clone())
 }
 
 /// The desk band's left side: the page's name and what needs the person, or the way back.
@@ -559,6 +618,7 @@ pub(crate) fn band(
     }
     let waiting = board_of(bench, &agent, cx).needs_you.len();
     div()
+        .min_w_0()
         .px(crate::theme::SPACE_1H)
         .flex()
         .items_center()
@@ -566,6 +626,7 @@ pub(crate) fn band(
         .text_size(crate::theme::ui_text(crate::theme::TEXT_SM))
         .child(
             div()
+                .flex_none()
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(t.text_primary)
                 .child(t!("Work")),
@@ -573,6 +634,8 @@ pub(crate) fn band(
         .when(waiting > 0, |it| {
             it.child(
                 div()
+                    .min_w_0()
+                    .truncate()
                     .text_color(t.warn)
                     .font_features(crate::theme::tabular())
                     .child(t!("{count} need you", count = waiting)),

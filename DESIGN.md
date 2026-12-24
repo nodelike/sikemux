@@ -38,6 +38,12 @@ made for other apps.
 - Work's list is one unbroken feed: what needs the person first, then the rest newest first.
   No headers, dividers or Show more: the filter chips and each row's state say the rest.
   Snoozed calls show only under the Needs you chip.
+- Work's search sits at the right of the header row, above its hairline, opposite the page's
+  name. It gives way before the name does, and in the tightest pane rests as its glyph. The
+  filter strip under it holds chips alone, which wrap in a split pane so none is ever cut off.
+  A search works inside the picked chip and starts the list from its top, every chip stays put
+  and counts matches, and snoozed or dropped Work that matches shows as a row, so a search
+  never denies Work that is there.
 - Work's STATE column is one plain label. Standing work that is watching or paused stays
   quiet (secondary and tertiary ink, no accent); its Triggers, Playbook and Runs show only
   when they hold something, so finite work wears none of that chrome.

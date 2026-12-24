@@ -1,11 +1,11 @@
 //! The Work list: one unbroken feed, what needs the person first and then every other Work newest
 //! first, each row saying its state, who has it, and when it last moved. A filter strip, which stays put
-//! over the scroll, narrows it to one state. Only the rows in view are drawn, however many there are.
+//! over the scroll, narrows it to one state, and the header's search to the Work holding the words
+//! typed. Only the rows in view are drawn, however many there are.
 
 use std::rc::Rc;
 
 use gpui_kit::prelude::FluentBuilder;
-use gpui_kit::Hsla;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
     div, px, AnyElement, App, Context, Div, FontWeight, InteractiveElement, IntoElement,
@@ -14,6 +14,7 @@ use gpui_kit::{
 
 use super::model::{Lifecycle, With, WorkBoard, WorkItem, WorkState};
 use super::parts::{self, Me};
+use super::search;
 use super::Page;
 use crate::icons::Icon;
 use crate::theme::{self, Tokens, SPACE_1, SPACE_1H, SPACE_2, SPACE_3, SPACE_4};
@@ -41,10 +42,19 @@ pub(super) enum Filter {
     Standing,
 }
 
+fn holds(filter: Option<Filter>, item: &WorkItem) -> bool {
+    match filter {
+        None => true,
+        Some(Filter::Standing) => item.lifecycle == Lifecycle::Standing,
+        Some(Filter::State(only)) => item.state == only,
+    }
+}
+
 /// One line of the list, named by what it shows so a redraw moves only the lines that changed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Line {
     AllClear,
+    NoMatch,
     Work(String),
     SnoozedFold,
     Snoozed(String),
@@ -55,12 +65,24 @@ pub(super) enum Line {
 
 pub(super) fn list(page: &mut Page, board: WorkBoard, cx: &mut Context<Page>) -> AnyElement {
     let narrow = page.is_narrow();
+    let found = page.search.read(cx).words(cx).map(|words| {
+        (board.everything())
+            .filter(|item| words.find(item))
+            .collect::<Vec<_>>()
+    });
     let teammates = (page.bench.upgrade()).is_some_and(|bench| {
         crate::task_list::teammates_block(bench.read(cx), &page.agent, &page.bench, cx).is_some()
     });
-    let lines = lines(page, &board, teammates);
+    let lines = match &found {
+        Some(found) => found_lines(page.filter, found),
+        None => lines(page, &board, teammates),
+    };
     ui::relist(&page.list, &page.lines, &lines);
     page.lines = lines;
+    // Lines put in above the first one push it down, so the top is found again after them.
+    if std::mem::take(&mut page.to_top) {
+        page.list.scroll_to(ListOffset::default());
+    }
     let (view, this, me) = (cx.entity(), cx.entity().downgrade(), page.me(cx));
     let column = move |block: AnyElement| {
         div()
@@ -73,7 +95,7 @@ pub(super) fn list(page: &mut Page, board: WorkBoard, cx: &mut Context<Page>) ->
                     .child(block),
             )
     };
-    let filters = filters(page, &board, narrow, &this, cx).into_any_element();
+    let filters = filters(page, &board, found.as_deref(), narrow, &this, cx).into_any_element();
     let board = Rc::new(board);
     let rows = gpui_kit::list(page.list.clone(), move |index, _, cx| {
         let cx = &*cx;
@@ -98,11 +120,7 @@ pub(super) fn list(page: &mut Page, board: WorkBoard, cx: &mut Context<Page>) ->
 /// What needs the person, then the feed in the order the board keeps it, then today's drops:
 /// one run of rows with no headers between them.
 fn lines(page: &Page, board: &WorkBoard, teammates: bool) -> Vec<Line> {
-    let wanted = |item: &&WorkItem| match page.filter {
-        None => true,
-        Some(Filter::Standing) => item.lifecycle == Lifecycle::Standing,
-        Some(Filter::State(only)) => item.state == only,
-    };
+    let wanted = |item: &&WorkItem| holds(page.filter, item);
     let shows = |state| match page.filter {
         None => true,
         Some(only) => only == Filter::State(state),
@@ -129,6 +147,23 @@ fn lines(page: &Page, board: &WorkBoard, teammates: bool) -> Vec<Line> {
     lines
 }
 
+/// What a search found under `filter`. Snoozed and dropped Work comes out of its folds, or a
+/// search would deny Work that is there.
+fn found_lines(filter: Option<Filter>, found: &[&WorkItem]) -> Vec<Line> {
+    let mut lines: Vec<Line> = (found.iter())
+        .filter(|item| holds(filter, item))
+        .map(|item| match (item.snoozed_until, &item.dropped) {
+            (Some(_), _) => Line::Snoozed(item.key.clone()),
+            (None, Some(_)) => Line::Dropped(item.key.clone()),
+            (None, None) => Line::Work(item.key.clone()),
+        })
+        .collect();
+    if lines.is_empty() {
+        lines.push(Line::NoMatch);
+    }
+    lines
+}
+
 fn among<'a>(items: &'a [WorkItem], key: &str) -> Option<&'a WorkItem> {
     items.iter().find(|item| item.key == key)
 }
@@ -144,6 +179,7 @@ fn draw(
 ) -> Option<AnyElement> {
     Some(match line {
         Line::AllClear => all_clear(narrow, cx).into_any_element(),
+        Line::NoMatch => search::no_match(&page.search, narrow, cx).into_any_element(),
         Line::Work(key) => {
             let item = among(&board.needs_you, key).or_else(|| among(&board.radar, key))?;
             row(item, narrow, me, this, None, cx)
@@ -169,30 +205,24 @@ pub(super) fn key_id(key: &str) -> String {
     key.replace(':', "-")
 }
 
-fn shown_in(board: &WorkBoard, state: WorkState, standing: bool) -> Vec<&WorkItem> {
-    let all: Vec<&WorkItem> = match state {
-        WorkState::NeedsYou => board.needs_you.iter().collect(),
-        state => board.in_state(state).collect(),
-    };
-    match standing {
-        true => (all.into_iter())
-            .filter(|item| item.lifecycle == Lifecycle::Standing)
-            .collect(),
-        false => all,
-    }
-}
-
-/// Filter chips: All, each state that holds anything, then Standing; the picked one lit. One line
-/// at any width: chips scroll sideways rather than wrap. Picking one starts the list from its top.
-fn filters(page: &Page, board: &WorkBoard, narrow: bool, this: &WeakEntity<Page>, cx: &App) -> Div {
+/// Filter chips: All, each state that holds anything, then Standing; the picked one lit. They wrap
+/// in a narrow pane, so none is ever cut off. A search keeps every chip in its place and counts
+/// what it `found` under each.
+fn filters(
+    page: &Page,
+    board: &WorkBoard,
+    found: Option<&[&WorkItem]>,
+    narrow: bool,
+    this: &WeakEntity<Page>,
+    cx: &App,
+) -> Div {
     let t = Tokens::get(cx);
-    let total: usize = (STATES.iter())
-        .map(|&state| shown_in(board, state, false).len())
-        .sum();
-    let standing: usize = (STATES.iter())
-        .map(|&state| shown_in(board, state, true).len())
-        .sum();
-    let chip = |id: String, words: &str, count: usize, only: Option<Filter>| {
+    let feed: Vec<&WorkItem> = board.needs_you.iter().chain(&board.radar).collect();
+    let any = |only: Filter| feed.iter().any(|item| holds(Some(only), item));
+    let chip = |id: String, words: &str, only: Option<Filter>| {
+        let count = (found.unwrap_or(&feed).iter())
+            .filter(|item| holds(only, item))
+            .count();
         let lit = page.filter == only;
         let this = this.clone();
         div()
@@ -238,23 +268,20 @@ fn filters(page: &Page, board: &WorkBoard, narrow: bool, this: &WeakEntity<Page>
                         true => None,
                         false => only,
                     };
-                    page.list.scroll_to(ListOffset::default());
-                    cx.notify();
+                    page.narrowed(cx);
                 });
             })
     };
-    let states = (STATES.iter()).filter_map(|&state| {
-        let count = shown_in(board, state, false).len();
-        (count > 0).then(|| {
+    let states = (STATES.iter())
+        .filter(|&&state| any(Filter::State(state)))
+        .map(|&state| {
             chip(
                 format!("work-filter-{state:?}"),
                 parts::state_words(state),
-                count,
                 Some(Filter::State(state)),
             )
-        })
-    });
-    let standing = (standing > 0).then(|| {
+        });
+    let standing = any(Filter::Standing).then(|| {
         div()
             .flex_none()
             .flex()
@@ -274,17 +301,14 @@ fn filters(page: &Page, board: &WorkBoard, narrow: bool, this: &WeakEntity<Page>
             .child(chip(
                 "work-filter-standing".into(),
                 t!("Standing"),
-                standing,
                 Some(Filter::Standing),
             ))
     });
-    let row = div()
-        .id("work-filters")
-        .overflow_x_scroll()
+    div()
         .pb(px(10.))
         .when(narrow, |it| it.px(SPACE_4))
         .flex()
-        .flex_nowrap()
+        .flex_wrap()
         .items_center()
         .gap(match narrow {
             true => px(2.),
@@ -292,24 +316,9 @@ fn filters(page: &Page, board: &WorkBoard, narrow: bool, this: &WeakEntity<Page>
         })
         .border_b_1()
         .border_color(t.line_soft)
-        .child(chip("work-filter-all".into(), t!("All"), total, None))
+        .child(chip("work-filter-all".into(), t!("All"), None))
         .children(states)
-        .children(standing);
-    // Narrow panes scroll the chips sideways; a fade at the edge says there are more.
-    let fade = narrow.then(|| {
-        div()
-            .absolute()
-            .top_0()
-            .right_0()
-            .bottom(px(11.))
-            .w(px(28.))
-            .bg(gpui_kit::linear_gradient(
-                90.,
-                gpui_kit::linear_color_stop(Hsla { a: 0., ..t.surface }, 0.),
-                gpui_kit::linear_color_stop(t.surface, 1.),
-            ))
-    });
-    div().relative().child(row).children(fade)
+        .children(standing)
 }
 
 fn all_clear(narrow: bool, cx: &App) -> Div {
@@ -505,10 +514,7 @@ fn row(
                 .truncate()
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(parts::state_text_color(item.state, t))
-                .child(match item.dropped {
-                    Some(_) => t!("Dropped"),
-                    None => parts::state_words(item.state),
-                }),
+                .child(parts::state_label(item)),
         });
     let holder = div()
         .w(px(WITH_W))

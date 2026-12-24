@@ -301,6 +301,7 @@ pub(super) fn install(asks: mpsc::UnboundedSender<Ask>, cx: &mut App) {
     crate::settings::install(cx);
     crate::hosts::page::install(cx);
     crate::pages::library::install(cx);
+    crate::work::install(cx);
     crate::swarm::install(cx);
     crate::thoughts::install(cx);
     crate::pickers::project_switcher::install(cx);

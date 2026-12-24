@@ -116,6 +116,8 @@ pub(crate) struct WorkItem {
     pub requester: Holder,
     /// Who answers for it, when the core names someone.
     pub owner: Option<Holder>,
+    /// The agent that has it, by name: never drawn, but a search finds the Work by it.
+    pub owner_agent: Option<String>,
     pub group: Option<String>,
     pub stage: Option<String>,
     pub choices: Vec<Choice>,
@@ -235,16 +237,16 @@ pub(crate) struct WorkBoard {
 }
 
 impl WorkBoard {
-    pub(crate) fn find(&self, key: &str) -> Option<&WorkItem> {
+    /// Every Work it holds, in the order the list draws them.
+    pub(crate) fn everything(&self) -> impl Iterator<Item = &WorkItem> {
         (self.needs_you.iter())
             .chain(&self.snoozed)
             .chain(&self.radar)
             .chain(&self.dropped)
-            .find(|item| item.key == key)
     }
 
-    pub(crate) fn in_state(&self, state: WorkState) -> impl Iterator<Item = &WorkItem> {
-        self.radar.iter().filter(move |item| item.state == state)
+    pub(crate) fn find(&self, key: &str) -> Option<&WorkItem> {
+        self.everything().find(|item| item.key == key)
     }
 }
 
@@ -342,6 +344,7 @@ fn of_item(
         owner: (item.owner.as_deref())
             .filter(|name| !name.trim().is_empty())
             .map(|name| holder_of(name, item.state != WorkState::WithOthers)),
+        owner_agent: (item.owner.clone()).filter(|_| item.state != WorkState::WithOthers),
         group: item.group.clone(),
         stage: item.stage.clone(),
         choices: (item.quick_actions.iter())
@@ -428,6 +431,7 @@ fn snoozed(from: &Sources) -> Vec<WorkItem> {
                 ask: Some(call.question.clone()),
                 requester: requester.clone(),
                 owner: None,
+                owner_agent: None,
                 group: None,
                 stage: None,
                 choices: Vec::new(),
@@ -481,6 +485,7 @@ fn dropped(from: &Sources) -> Vec<WorkItem> {
                 ask: None,
                 requester: Holder::You,
                 owner: None,
+                owner_agent: None,
                 group: None,
                 stage: None,
                 choices: Vec::new(),
