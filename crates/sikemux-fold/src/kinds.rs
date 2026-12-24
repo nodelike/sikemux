@@ -45,7 +45,14 @@ pub(super) fn kind(
     server: Option<&str>,
 ) -> Kind {
     let called = sikemux_tool_of(&tool.title, tool.raw_input.as_ref(), args);
-    let ours = (sikemux_tool_name(&tool.title) != tool.title.trim()).then_some(called.as_ref());
+    let is_ours_spec = |candidate: &str| {
+        super::tool_rows::SPECS
+            .iter()
+            .any(|(spec_name, spec)| spec.plugin.is_none() && *spec_name == candidate)
+    };
+    let ours = (sikemux_tool_name(&tool.title) != tool.title.trim()
+        || (server.is_none() && is_ours_spec(called.as_ref())))
+    .then_some(called.as_ref());
     let name = ours
         .or_else(|| tool_name(tool))
         .or_else(|| server.and(Some(tool.title.as_str())))
@@ -70,6 +77,23 @@ pub(super) fn kind(
     }
     if let Some(server) = server.filter(|_| ours.is_none()) {
         return plain(service(server, name), service_intent(name));
+    }
+    // Sikemux's own non-file tools (memory, decide, triggers, vault, mail, space, etc.)
+    // must never fall through to `ToolFamily::Files` just because their spec kind is edit/read.
+    if ours.is_some() {
+        let intent = match action {
+            ToolAction::Read => ToolIntent::Read,
+            ToolAction::Edit => ToolIntent::Edit,
+            ToolAction::Delete => ToolIntent::Delete,
+            ToolAction::Move => ToolIntent::Move,
+            ToolAction::Search => ToolIntent::Search,
+            ToolAction::Fetch => ToolIntent::Fetch,
+            ToolAction::SwitchMode => ToolIntent::Mode,
+            ToolAction::Execute | ToolAction::Think | ToolAction::Mcp | ToolAction::Other => {
+                ToolIntent::Use
+            }
+        };
+        return plain(ToolFamily::Other, intent);
     }
     match action {
         ToolAction::Execute => command(tool),
@@ -126,7 +150,7 @@ fn named(name: &str, tool: &ToolCall, args: &Map<String, Value>) -> Option<Kind>
             })
         }
         "ExitPlanMode" | "EnterPlanMode" => (F::Other, I::Mode, None),
-        "agent_send" | "SendMessage" => (F::Agents, I::Message, agent()),
+        "agent_send" | "agent_teammate" | "SendMessage" => (F::Agents, I::Message, agent()),
         "send_message" => (F::Agents, I::Message, arg("Recipient")),
         "agent_spawn" => (F::Agents, I::Start, arg("name")),
         "Agent" | "Task" => (F::Agents, I::Start, arg("subagent_type")),
@@ -185,7 +209,11 @@ fn named(name: &str, tool: &ToolCall, args: &Map<String, Value>) -> Option<Kind>
         | "read_network_requests"
         | "preview_logs" => (F::Browser, I::Read, None),
         "browser_viewport" | "browser_close_tab" | "browser_dialog" | "browser_batch"
-        | "resize_window" | "preview_stop" => (F::Browser, I::Use, None),
+        | "browser_handoff" | "resize_window" | "preview_stop" => (F::Browser, I::Use, None),
+        "task_add" | "task_claim" | "task_update" => (F::Trackers, I::Edit, None),
+        "task_list" => (F::Trackers, I::Read, None),
+        "memory_add" | "memory_update" | "decide" => (F::Other, I::Edit, None),
+        "memory_list" => (F::Other, I::Read, None),
         "sim_tap" | "sim_swipe" | "sim_button" | "sim_touch_path" | "sim_touch2_path" => {
             (F::Simulator, I::Click, None)
         }
