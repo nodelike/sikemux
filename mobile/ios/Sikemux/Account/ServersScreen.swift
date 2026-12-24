@@ -24,7 +24,9 @@ struct ServersScreen: View {
                         }
                     }
                     InsetCard {
-                        InsetActionRow(icon: Icons.plus, title: "Add server") {
+                        InsetActionRow(
+                            icon: Icons.plus, title: "Add server", iconColor: palette.accent, titleColor: palette.accent
+                        ) {
                             Haptics.select()
                             adding = true
                         }

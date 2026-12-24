@@ -10,17 +10,11 @@ struct EmptyHome: View {
     @State private var addingAt: Int?
     @State private var signingIn = false
 
-    /// The company that has yet to let the person in, when that is the only server they have.
-    private var waiting: String? {
-        let servers = ServerRegistry.shared.listed.filter { $0.reach != .signedOut }
-        guard servers.count == 1, let only = servers.first, only.reach == .pendingApproval else { return nil }
-        return only.displayName
-    }
-
-    /// The server to sign in to again, when every one the person has stopped taking their sign-in.
-    private var expired: ServerSummary? {
-        let servers = ServerRegistry.shared.listed.filter { $0.reach != .signedOut }
-        return servers.allSatisfy { $0.reach == .authExpired } ? servers.first : nil
+    /// The company standing between the person and their hosts, when no other server could list any.
+    private var keptOutBy: ServerSummary? {
+        let joined = ServerRegistry.shared.listed.filter { $0.reach != .signedOut }
+        guard joined.allSatisfy({ !$0.isCloud && $0.needsSomeone }) else { return nil }
+        return joined.first { $0.reach == .authExpired } ?? joined.first
     }
 
     var body: some View {
@@ -55,22 +49,23 @@ struct EmptyHome: View {
                 ScrollView(showsIndicators: false) {
                     VStack(spacing: 10) {
                         ForEach(unpaired, id: \.key) { AccountHostCard(host: $0) }
-                        if unpaired.isEmpty, let waiting {
+                        if unpaired.isEmpty, let keptOutBy, keptOutBy.reach == .pendingApproval {
                             Prompt(
                                 icon: Icons.hourglass, title: String(localized: "Waiting for an admin to approve you"),
-                                detail: String(localized: "\(waiting) lets you in once an admin says yes.")
+                                detail: String(
+                                    localized: "\(keptOutBy.displayName) lets you in once an admin says yes.")
                             )
                             .padding(.top, 60)
-                        } else if unpaired.isEmpty, let expired {
+                        } else if unpaired.isEmpty, let keptOutBy {
                             Prompt(
                                 icon: Icons.lock,
-                                title: String(localized: "Your sign-in to \(expired.displayName) expired"),
+                                title: String(localized: "Your sign-in to \(keptOutBy.displayName) expired"),
                                 detail: String(localized: "Sign in again to see its hosts.")
                             ) {
                                 ActionButton("Sign in", kind: .primary, busy: signingIn) {
                                     signingIn = true
                                     Task {
-                                        await ServerRegistry.shared.signInAgain(expired.id)
+                                        await ServerRegistry.shared.signInAgain(keptOutBy.id)
                                         signingIn = false
                                     }
                                 }
