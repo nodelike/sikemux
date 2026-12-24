@@ -16,7 +16,7 @@ struct SubagentRow: View {
         } label: {
             HStack(spacing: TraceColumns.gap) {
                 AgentMark(provider: context.provider, size: 13).frame(width: TraceColumns.icon, alignment: .leading)
-                Text(verbatim: name.asHandle).font(Theme.ui(12.5, .medium)).foregroundStyle(palette.ink)
+                Text(verbatim: name).font(Theme.ui(12.5, .medium)).foregroundStyle(palette.ink)
                     .layoutPriority(1)
                 Text(verbatim: task ?? "").font(Theme.ui(12.5)).foregroundStyle(palette.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -30,7 +30,7 @@ struct SubagentRow: View {
         .buttonStyle(ActiveFill(radius: 6))
         .padding(.horizontal, -6)
         .accessibilityLabel(
-            [String(localized: "Subagent \(name.asHandle)"), task, ChatWords.subagent(state)].compactMap { $0 }
+            [String(localized: "Subagent \(name)"), task, ChatWords.subagent(state)].compactMap { $0 }
                 .joined(separator: ", ")
         )
         .accessibilityHint("Opens its chat")
@@ -51,11 +51,6 @@ extension SubagentCard {
         if calls > 0 { pieces.append(ChatWords.callCount(calls)) }
         return pieces.isEmpty ? nil : pieces.joined(separator: " · ")
     }
-}
-
-extension String {
-    /// An agent's name with the at sign it always carries.
-    fileprivate var asHandle: String { hasPrefix("@") ? self : "@\(self)" }
 }
 
 private struct SubagentWord: View {
@@ -85,19 +80,22 @@ struct SubagentSheet: View {
         VStack(alignment: .leading, spacing: 0) {
             if let card { head(card) }
             Rectangle().fill(palette.ink.opacity(0.14)).frame(height: 1)
-            ScrollView {
-                VStack(alignment: .leading, spacing: 0) {
-                    if parts.isEmpty {
-                        Text("No output yet.").font(Theme.ui(12.5)).foregroundStyle(palette.inkFaint)
-                            .padding(.vertical, 6)
-                    } else {
-                        Parts(parts: parts, live: card?.state == .running, verb: TraceColumns.verb(parts))
+            GeometryReader { sheet in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 0) {
+                        if parts.isEmpty {
+                            Text("No output yet.").font(Theme.ui(12.5)).foregroundStyle(palette.inkFaint)
+                                .padding(.vertical, 6)
+                        } else {
+                            Parts(parts: parts, live: card?.state == .running, verb: TraceColumns.verb(parts))
+                        }
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, 10)
+                    .frame(minHeight: sheet.size.height, alignment: .top)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.vertical, 10)
+                .defaultScrollAnchor(card?.state == .running ? .bottom : .top)
             }
-            .defaultScrollAnchor(card?.state == .running ? .bottom : .top)
         }
         .id(sessionId)
     }
@@ -106,7 +104,7 @@ struct SubagentSheet: View {
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: TraceColumns.gap) {
                 AgentMark(provider: context.provider, size: 17)
-                Text(verbatim: card.name.asHandle).font(Theme.ui(15, .semibold)).foregroundStyle(palette.ink)
+                Text(verbatim: card.name).font(Theme.ui(15, .semibold)).foregroundStyle(palette.ink)
                     .lineLimit(1).accessibilityAddTraits(.isHeader)
                 Spacer(minLength: 0)
                 SubagentWord(state: card.state)
