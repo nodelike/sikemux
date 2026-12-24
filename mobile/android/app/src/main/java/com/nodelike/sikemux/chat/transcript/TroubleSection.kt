@@ -29,7 +29,6 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import com.nodelike.sikemux.core.AgentFace
 import com.nodelike.sikemux.core.ChatAccounts
 import com.nodelike.sikemux.core.ChatConnection
 import com.nodelike.sikemux.core.ChatFailure
@@ -39,32 +38,6 @@ import com.nodelike.sikemux.design.BrandMark
 import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxTheme
 import com.nodelike.sikemux.design.mixedWith
-
-@Suppress("UnusedParameter")
-@Composable
-fun ActivityStatusLine(
-    provider: String,
-    chief: Boolean,
-    doing: DoingLine,
-    sinceMs: Long,
-    modifier: Modifier = Modifier,
-    face: AgentFace? = null,
-    moves: Boolean = false,
-    thoughtPeek: String? = null,
-    expandable: Boolean = false,
-    expanded: Boolean = false,
-    onToggleExpand: (() -> Unit)? = null,
-) {
-    LivingActivityRow(
-        doing = doing,
-        sinceMs = sinceMs,
-        modifier = modifier,
-        thoughtPeek = thoughtPeek,
-        expandable = expandable,
-        expanded = expanded,
-        onToggleExpand = onToggleExpand,
-    )
-}
 
 @Composable
 fun QueuedMessagesFooter(held: List<QueuedMessage>) {

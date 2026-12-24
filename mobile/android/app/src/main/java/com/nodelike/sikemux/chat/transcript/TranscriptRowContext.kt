@@ -26,6 +26,7 @@ data class MessageRowCallbacks(
     val onCancelEdit: () -> Unit = {},
     val onSendEdit: (String, String) -> Unit = { _, _ -> },
     val onToggleWork: (String) -> Unit = {},
+    val onToggleLive: () -> Unit = {},
     val onToggleTeam: (String) -> Unit = {},
     val onShowTeamAll: (String) -> Unit = {},
     val onToggleLeftOut: (String) -> Unit = {},

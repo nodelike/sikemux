@@ -15,292 +15,310 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.LineHeightStyle
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
+import com.nodelike.sikemux.core.ChatDetail
 import com.nodelike.sikemux.core.ChatMessage
 import com.nodelike.sikemux.core.ChatPart
+import com.nodelike.sikemux.core.ToolStatus
 import com.nodelike.sikemux.core.WakeEntry
-import com.nodelike.sikemux.core.WorkStretch
+import com.nodelike.sikemux.core.WhyChip
+import com.nodelike.sikemux.core.normalized
 import com.nodelike.sikemux.design.BrandMark
 import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxTheme
-import com.nodelike.sikemux.design.SikemuxTypography
 import com.nodelike.sikemux.haptics.Haptics
 
-private val ICON_WIDTH = 14.dp
-private val ENTRY_GAP = 8.dp
+internal val TRACE_ICON_WIDTH = 14.dp
+internal val TRACE_GAP = 8.dp
+internal val TRACE_ROW_HEIGHT = 32.dp
 
-// Room for `902ms`, so the kinds of tool before it stand in one column down the trace.
-internal val TRACE_TOOK_WIDTH = 32.dp
+// Where a call's words start, past its icon.
+internal val TRACE_WORDS_START = TRACE_ICON_WIDTH + TRACE_GAP
 
-// The column of the calls' words, cut for the longest in the stretch so what they were about starts on one line.
-internal fun traceWordWidth(stretch: WorkStretch): Dp {
-    val longest =
-        stretch.wakes.orEmpty().maxOfOrNull { wake ->
-            wake.entries.orEmpty().maxOfOrNull { entry -> (entry as? WakeEntry.Tool)?.verb?.length ?: 0 } ?: 0
-        } ?: 0
-    return (longest.coerceIn(4, 9) * 6.9f + 1f).dp
+// Room for `2m 12s`, so every time down the trace stands in one column.
+internal val TRACE_TOOK_WIDTH = 38.dp
+
+// The space between the line's mark, which the spine drops from, and what hangs off it.
+internal val TRACE_RAIL_GAP = 8.dp
+
+private const val SHORTEST_TIME_MS = 1_000L
+
+// How wide the column of the calls' verbs is, cut for the longest of them.
+internal fun verbWidth(chars: Int): Dp = (verbChars(chars) * 6.9f + 1f).dp
+
+@Immutable
+internal data class TraceScope(
+    val ctx: TranscriptRowContext,
+    val callbacks: MessageRowCallbacks,
+    val mdCallbacks: MarkdownCallbacks,
+    val crew: TranscriptCrew,
+    val whyChips: List<WhyChip>,
+    val verb: Dp,
+)
+
+// A run of a turn's work, one line to each thing. Under the turn's line it hangs off a spine; drawn in place it stands
+// on the column's own edge.
+@Composable
+internal fun TraceGroup(
+    group: PartGroup.Trace,
+    live: Boolean,
+    scope: TraceScope,
+    single: @Composable (ChatPart) -> Unit,
+) {
+    val spine = SikemuxTheme.palette.borderStrong
+    val rail =
+        if (group.tucked) {
+            Modifier
+                .drawBehind {
+                    val x = (TRACE_NODE_WIDTH / 2).toPx()
+                    drawLine(spine, Offset(x, 0f), Offset(x, size.height), strokeWidth = 1.dp.toPx())
+                }
+                .padding(start = TRACE_NODE_WIDTH + TRACE_RAIL_GAP)
+        } else {
+            Modifier
+        }
+    val whole = scope.ctx.detail.normalized() == ChatDetail.FULL
+    Column(modifier = Modifier.fillMaxWidth().then(rail)) {
+        group.parts.forEachIndexed { index, part ->
+            key(part.partId) {
+                when (part) {
+                    is ChatPart.Tool -> TraceCallRow(part = part, scope = scope)
+                    is ChatPart.Thought ->
+                        TraceThoughtRow(
+                            partId = part.id,
+                            text = part.text,
+                            tree = part.md,
+                            last = live && index == group.parts.lastIndex,
+                            whole = whole,
+                            scope = scope,
+                        )
+                    is ChatPart.Subagent -> TraceSubagentRow(card = part.subagent, scope = scope)
+                    else -> single(part)
+                }
+            }
+        }
+    }
 }
-
-// Compose trims the first and last line by default; a trace row keeps its whole 18 line.
-private val wholeLine = LineHeightStyle(LineHeightStyle.Alignment.Center, LineHeightStyle.Trim.None)
-
-private fun SikemuxTypography.traceValue(
-    sizeSp: Float = 12f,
-    weight: FontWeight = FontWeight.Normal,
-): TextStyle = ui(sizeSp, weight).copy(lineHeight = 18.sp, lineHeightStyle = wholeLine)
 
 @Composable
 internal fun WakeBody(
     entries: List<WakeEntry>,
     rows: List<ChatMessage>,
-    word: Dp,
     whole: Boolean,
-    ctx: TranscriptRowContext,
-    callbacks: MessageRowCallbacks,
+    scope: TraceScope,
     modifier: Modifier = Modifier,
 ) {
-    val tools =
-        remember(rows) {
-            buildMap {
-                for (row in rows) {
-                    for (part in row.parts) if (part is ChatPart.Tool) put(part.id, part)
-                }
-            }
-        }
+    val parts = remember(rows) { rows.flatMap { it.parts }.associateBy { it.partId } }
     Column(modifier = modifier.fillMaxWidth()) {
         for (entry in entries) {
             when (entry) {
                 is WakeEntry.Thought ->
-                    key(entry.partId) { TraceThoughtRow(entry = entry, word = word, whole = whole, ctx = ctx) }
-                is WakeEntry.Tool ->
                     key(entry.partId) {
-                        TraceToolRow(
-                            entry = entry,
-                            part = tools[entry.partId],
-                            word = word,
-                            ctx = ctx,
-                            callbacks = callbacks,
+                        val part = parts[entry.partId] as? ChatPart.Thought
+                        TraceThoughtRow(
+                            partId = entry.partId,
+                            text = part?.text ?: entry.text,
+                            tree = part?.md,
+                            last = false,
+                            whole = whole,
+                            scope = scope,
                         )
                     }
-                is WakeEntry.Subagent -> key(entry.partId) { TraceSubagentRow(entry = entry, word = word) }
+                is WakeEntry.Tool ->
+                    key(entry.partId) {
+                        val part = parts[entry.partId] as? ChatPart.Tool
+                        if (part == null) WakeCallLine(entry, scope) else TraceCallRow(part, scope, entry)
+                    }
+                is WakeEntry.Subagent ->
+                    key(entry.partId) {
+                        TraceSubagentRow(entry.sessionId, entry.name, entry.task, entry.state, scope)
+                    }
                 WakeEntry.Unknown, is WakeEntry.Unrecognised -> Unit
             }
         }
     }
 }
 
-// A call's line in a wake, as its own row draws it: its icon and word in the colour of what it did, what it was
-// about, then the kind of tool it was and how long it took.
+// One call as a line, opening onto what it has to show. A wake says it in the core's words for it; elsewhere it goes
+// by its own.
 @Composable
-private fun TraceCallLine(
-    icon: ImageVector,
-    tint: Color,
-    said: String,
-    word: Dp,
-    kind: String?,
-    time: String?,
-    modifier: Modifier = Modifier,
-    about: @Composable RowScope.() -> Unit,
+private fun TraceCallRow(
+    part: ChatPart.Tool,
+    scope: TraceScope,
+    wake: WakeEntry.Tool? = null,
 ) {
     val palette = SikemuxTheme.palette
-    val typography = SikemuxTheme.typography
-    Row(
-        horizontalArrangement = Arrangement.spacedBy(ENTRY_GAP),
-        verticalAlignment = Alignment.CenterVertically,
-        modifier = modifier.fillMaxWidth().heightIn(min = 22.dp),
-    ) {
-        Box(contentAlignment = Alignment.CenterStart, modifier = Modifier.width(ICON_WIDTH)) {
-            BrandMark(vector = icon, size = 12.dp, tint = tint)
-        }
-        Text(
-            text = said,
-            style = typography.mono(11.5f),
-            color = tint,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.width(word),
-        )
-        about()
-        if (kind != null) {
-            Text(text = kind, style = typography.mono(10.5f), color = palette.tertiary, maxLines = 1)
-        }
-        Text(
-            text = time.orEmpty(),
-            style = typography.mono(10.5f),
-            color = palette.tertiary,
-            textAlign = TextAlign.End,
-            maxLines = 1,
-            modifier = Modifier.widthIn(min = TRACE_TOOK_WIDTH),
-        )
-    }
-}
-
-@Composable
-private fun RowScope.TraceAbout(text: String) {
-    Text(
-        text = text,
-        style = SikemuxTheme.typography.mono(11.5f),
-        color = SikemuxTheme.palette.secondary,
-        maxLines = 1,
-        overflow = TextOverflow.Ellipsis,
-        modifier = Modifier.weight(1f),
-    )
-}
-
-@Composable
-private fun TraceSubagentRow(
-    entry: WakeEntry.Subagent,
-    word: Dp,
-) {
-    TraceCallLine(
-        icon = PhoneIcons.Agent,
-        tint = SikemuxTheme.palette.tertiary,
-        said = "agent",
-        word = word,
-        kind = null,
-        time = subagentStatusWord(entry.state),
-    ) {
-        TraceAbout(text = "${ChatWords.formatHandle(entry.name)} ${entry.task}".trim())
-    }
-}
-
-// A thought has no icon: its kind starts where a call's icon does, and its words where what a call was about does.
-@Composable
-private fun TraceThoughtRow(
-    entry: WakeEntry.Thought,
-    word: Dp,
-    whole: Boolean,
-    ctx: TranscriptRowContext,
-) {
-    val palette = SikemuxTheme.palette
-    val typography = SikemuxTheme.typography
-    val foldKey = FoldKeys.more(entry.partId)
-    val open = whole || ctx.isFoldOpen(foldKey, false)
-    var overflows by remember(entry.text) { mutableStateOf(false) }
-    val toggles = !whole && (open || overflows)
-    val tap =
-        if (toggles) {
-            Modifier.clickable(interactionSource = null, indication = null, role = Role.Button) {
-                Haptics.treeFold(!open)
-                ctx.setFold(foldKey, !open)
-            }
-        } else {
-            Modifier
-        }
-    Row(
-        horizontalArrangement = Arrangement.spacedBy(ENTRY_GAP),
-        modifier = tap.fillMaxWidth().padding(vertical = 2.dp),
-    ) {
-        Text(
-            text = "thought",
-            style = typography.mono(10.5f),
-            color = palette.tertiary,
-            maxLines = 1,
-            modifier = Modifier.width(ICON_WIDTH + ENTRY_GAP + word).alignByBaseline(),
-        )
-        Text(
-            text = entry.text,
-            style = typography.traceValue(),
-            color = palette.tertiary,
-            maxLines = if (open) Int.MAX_VALUE else 2,
-            overflow = TextOverflow.Ellipsis,
-            onTextLayout = { layout -> if (!open) overflows = layout.hasVisualOverflow },
-            modifier = Modifier.weight(1f).alignByBaseline(),
-        )
-        if (toggles) {
-            Text(
-                text = if (open) "less" else "more",
-                style = typography.traceValue(sizeSp = 11.5f, weight = FontWeight.Medium),
-                color = palette.secondary,
-                maxLines = 1,
-                modifier = Modifier.align(Alignment.Bottom).padding(start = 6.dp),
-            )
-        }
-    }
-}
-
-@Composable
-private fun TraceToolRow(
-    entry: WakeEntry.Tool,
-    part: ChatPart.Tool?,
-    word: Dp,
-    ctx: TranscriptRowContext,
-    callbacks: MessageRowCallbacks,
-) {
-    val palette = SikemuxTheme.palette
-    val foldKey = FoldKeys.call(entry.toolCallId)
-    val canOpen = entry.hasDetail == true && part?.hasDetail == true
-    val open = canOpen && ctx.isFoldOpen(foldKey, false)
+    val ctx = scope.ctx
+    val tool = part.tool
+    val row = tool.row
+    val foldKey = FoldKeys.call(tool.toolCallId)
+    val open = part.hasDetail && ctx.isFoldOpen(foldKey, false)
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
-    val (icon, tint) = part?.let { toolVisual(it.tool, palette) } ?: (PhoneIcons.Agent to palette.tertiary)
-    val kind =
-        remember(entry.times, entry.category) {
-            listOfNotNull(entry.times?.takeIf { it > 1L }?.let { "×$it" }, entry.category).joinToString(" ")
+    val (icon, tint) = toolVisual(tool, palette)
+    val stopped = tool.status == ToolStatus.CANCELLED
+    val verb = wake?.verb ?: ChatWords.toolKind(tool)
+    val time = if (stopped) "stopped" else took(wake?.took ?: part.tookMs())
+    val said =
+        remember(tool, verb, time) {
+            val kind = wake?.category ?: row.family?.wire ?: row.plugin ?: row.server
+            val end = if (tool.status == ToolStatus.FAILED) "failed" else time
+            listOfNotNull(kind, "$verb ${row.target}".trim(), end).joinToString(", ")
         }
     val tap =
-        if (canOpen) {
+        if (part.hasDetail) {
             Modifier
                 .pressFill(pressed, palette.active, radius = 5.dp)
                 .clickable(interactionSource = interaction, indication = null, role = Role.Button) {
                     Haptics.treeFold(!open)
                     ctx.setFold(foldKey, !open)
                 }
+                .semantics { stateDescription = if (open) "expanded" else "collapsed" }
         } else {
             Modifier
         }
-    Column(modifier = Modifier.fillMaxWidth()) {
-        TraceCallLine(
-            icon = icon,
-            tint = tint,
-            said = entry.verb,
-            word = word,
-            kind = kind,
-            time = entry.took?.let { ChatWords.duration(it.toDouble()) },
-            modifier = tap,
-        ) {
-            if (part != null) {
-                ToolRowTarget(
-                    row = part.tool.row,
-                    running = part.tool.isRunning,
-                    provider = ctx.provider,
-                    crew = ctx.crew,
-                    onOpenAgent = callbacks.onOpenAgent,
-                    modifier = Modifier.weight(1f),
-                )
-            } else {
-                TraceAbout(text = listOfNotNull(entry.target, entry.detail).joinToString(" "))
-            }
+    Column(modifier = Modifier.fillMaxWidth().alpha(if (stopped) 0.6f else 1f)) {
+        TraceCallLine(icon = icon, tint = tint, verb = verb, width = scope.verb, said = said, modifier = tap, end = {
+            part.diff?.let { DiffCountsText(adds = it.adds, dels = it.dels) }
+            TraceTimes(times = wake?.times ?: row.times)
+            TraceTime(time = time, runningSince = part.startedAt.takeIf { tool.isRunning })
+        }) {
+            ToolRowTarget(
+                row = row,
+                running = tool.isRunning,
+                provider = ctx.provider,
+                crew = scope.crew,
+                onOpenAgent = scope.callbacks.onOpenAgent,
+                modifier = Modifier.weight(1f),
+            )
         }
         if (open) {
-            // Under what the call was about, past its icon and word.
             ToolDetailSection(
                 part = part,
-                command = part.shellCommand?.takeIf { it != part.tool.row.target },
+                command = part.shellCommand?.takeIf { it != row.target },
                 group = foldKey,
                 isFoldOpen = ctx.isFoldOpen,
                 setFold = ctx.setFold,
                 loadDetail = ctx.loadToolDetail,
-                onOpenImage = callbacks.onOpenImage,
-                modifier = Modifier.padding(start = ICON_WIDTH + word + ENTRY_GAP * 2, top = 3.dp, bottom = 5.dp),
+                onOpenImage = scope.callbacks.onOpenImage,
+                modifier = Modifier.padding(start = TRACE_WORDS_START, top = 3.dp, bottom = 5.dp),
             )
         }
     }
 }
+
+// A wake's call whose own row this phone has not been sent: its words, with nothing to open.
+@Composable
+private fun WakeCallLine(
+    entry: WakeEntry.Tool,
+    scope: TraceScope,
+) {
+    val palette = SikemuxTheme.palette
+    val about = listOfNotNull(entry.target, entry.detail).joinToString(" ")
+    val time = took(entry.took)
+    TraceCallLine(
+        icon = PhoneIcons.Agent,
+        tint = palette.tertiary,
+        verb = entry.verb,
+        width = scope.verb,
+        said = listOfNotNull(entry.category, "${entry.verb} $about", time).joinToString(", "),
+        end = {
+            TraceTimes(times = entry.times)
+            TraceTime(time = time, runningSince = null)
+        },
+    ) {
+        Text(
+            text = about,
+            style = SikemuxTheme.typography.mono(11.5f),
+            color = palette.secondary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+    }
+}
+
+@Composable
+private fun TraceCallLine(
+    icon: ImageVector,
+    tint: Color,
+    verb: String,
+    width: Dp,
+    said: String,
+    modifier: Modifier = Modifier,
+    end: @Composable RowScope.() -> Unit,
+    about: @Composable RowScope.() -> Unit,
+) {
+    Row(
+        horizontalArrangement = Arrangement.spacedBy(TRACE_GAP),
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = modifier.fillMaxWidth().heightIn(min = TRACE_ROW_HEIGHT),
+    ) {
+        Box(
+            contentAlignment = Alignment.CenterStart,
+            modifier = Modifier.width(TRACE_ICON_WIDTH).semantics { contentDescription = said },
+        ) {
+            BrandMark(vector = icon, size = 13.dp, tint = tint)
+        }
+        Text(
+            text = verb,
+            style = SikemuxTheme.typography.mono(11.5f),
+            color = tint,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.width(width).clearAndSetSemantics {},
+        )
+        about()
+        end()
+    }
+}
+
+@Composable
+private fun TraceTimes(times: Long?) {
+    if (times == null || times <= 1L) return
+    Text(
+        text = "×$times",
+        style = SikemuxTheme.typography.mono(10.5f),
+        color = SikemuxTheme.palette.tertiary,
+        maxLines = 1,
+    )
+}
+
+@Composable
+private fun TraceTime(
+    time: String?,
+    runningSince: Long?,
+) {
+    val style = SikemuxTheme.typography.mono(10.5f)
+    val ink = SikemuxTheme.palette.tertiary
+    Box(contentAlignment = Alignment.CenterEnd, modifier = Modifier.widthIn(min = TRACE_TOOK_WIDTH)) {
+        if (runningSince != null) {
+            LiveElapsedSeconds(sinceMs = runningSince, color = ink, style = style)
+        } else if (time != null) {
+            Text(text = time, style = style, color = ink, textAlign = TextAlign.End, maxLines = 1)
+        }
+    }
+}
+
+private fun ChatPart.Tool.tookMs(): Long? = startedAt?.let { start -> endedAt?.let { it - start } }
+
+private fun took(ms: Long?): String? = ms?.takeIf { it >= SHORTEST_TIME_MS }?.let { ChatWords.duration(it.toDouble()) }

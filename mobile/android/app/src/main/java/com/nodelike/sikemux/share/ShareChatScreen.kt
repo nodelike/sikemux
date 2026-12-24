@@ -17,6 +17,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -34,19 +35,21 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.nodelike.sikemux.chat.transcript.ActivityStatusLine
 import com.nodelike.sikemux.chat.transcript.AgentMarkIcon
+import com.nodelike.sikemux.chat.transcript.ChatDetailFolding
 import com.nodelike.sikemux.chat.transcript.ChatWords
 import com.nodelike.sikemux.chat.transcript.FoldKeys
 import com.nodelike.sikemux.chat.transcript.ImageViewerDialog
 import com.nodelike.sikemux.chat.transcript.MessageRowCallbacks
 import com.nodelike.sikemux.chat.transcript.ShownRows
+import com.nodelike.sikemux.chat.transcript.SubagentChat
 import com.nodelike.sikemux.chat.transcript.TranscriptCrew
 import com.nodelike.sikemux.chat.transcript.TranscriptList
 import com.nodelike.sikemux.chat.transcript.TranscriptRowContext
 import com.nodelike.sikemux.chat.transcript.ViewerPicture
+import com.nodelike.sikemux.chat.transcript.findSubagentCard
 import com.nodelike.sikemux.core.AppConfig
 import com.nodelike.sikemux.core.ChatDetail
 import com.nodelike.sikemux.core.ChatDetailStore
-import com.nodelike.sikemux.core.ChatPart
 import com.nodelike.sikemux.core.normalized
 import com.nodelike.sikemux.design.BrandMark
 import com.nodelike.sikemux.design.Hairline
@@ -142,6 +145,9 @@ private fun WatchingShareScreen(
     val state by session.state.collectAsState()
     val openedAtMs = remember(link.id) { System.currentTimeMillis() }
     var viewerPicture by remember { mutableStateOf<ViewerPicture?>(null) }
+    var liveOpen by remember(session) { mutableStateOf(false) }
+    var openSubagent by remember(session) { mutableStateOf<String?>(null) }
+    LaunchedEffect(state.rows.running, detail) { liveOpen = false }
 
     DisposableEffect(session) {
         session.start()
@@ -151,8 +157,16 @@ private fun WatchingShareScreen(
     val problem = remember(state.status, state.endedBecause) { resolveShareProblem(state) }
     val footerText =
         remember(state.status, state.hostOnline, state.expiresAtMs, problem) { resolveFooter(state, problem) }
+    val doing = ChatWords.doing(state.rows.head.activity)
+    val live =
+        remember(state.rows, state.status, detail, liveOpen) {
+            if (state.status != ShareStatus.Live) return@remember null
+            ChatDetailFolding.liveLine(state.rows, detail, doing, openedAtMs, liveOpen)
+        }
     val entries =
-        remember(state.rows, state.folds, detail) { ShownRows.buildEntries(state.rows, state::isFoldOpen, detail) }
+        remember(state.rows, state.folds, detail, live) {
+            ShownRows.buildEntries(state.rows, state::isFoldOpen, detail, live)
+        }
 
     val rowContext =
         TranscriptRowContext(
@@ -165,12 +179,7 @@ private fun WatchingShareScreen(
             crew = TranscriptCrew.Empty,
             finding = null,
             subagentRows = state.rows.subagentRows,
-            subagentLookup = { sid ->
-                state.rows.messages.asReversed().firstNotNullOfOrNull { row ->
-                    row.parts.filterIsInstance<ChatPart.Subagent>()
-                        .firstOrNull { it.subagent.sessionId == sid }?.subagent
-                }
-            },
+            subagentLookup = { findSubagentCard(state.rows, it) },
             leftOutRestored = emptyMap(),
             watchedParts = emptySet(),
             isFoldOpen = state::isFoldOpen,
@@ -184,6 +193,8 @@ private fun WatchingShareScreen(
         remember(session, onOpenUrl, detail) {
             val teamDefaultOpen = detail == ChatDetail.FULL
             MessageRowCallbacks(
+                onToggleLive = { liveOpen = !liveOpen },
+                onOpenSubagent = { openSubagent = it },
                 onToggleWork = {
                     val key = FoldKeys.work(it)
                     session.setFold(key, !session.state.value.isFoldOpen(key, false))
@@ -249,15 +260,8 @@ private fun WatchingShareScreen(
                                         modifier = Modifier.padding(top = 10.dp),
                                     )
                                 }
-                                if (state.status == ShareStatus.Live) {
-                                    ChatWords.doing(state.rows.head.activity)?.let { doing ->
-                                        ActivityStatusLine(
-                                            provider = state.provider,
-                                            chief = false,
-                                            doing = doing,
-                                            sinceMs = openedAtMs,
-                                        )
-                                    }
+                                if (state.status == ShareStatus.Live && live == null && doing != null) {
+                                    ActivityStatusLine(doing = doing, sinceMs = openedAtMs)
                                 }
                                 state.rows.head.error?.let { err ->
                                     Text(
@@ -296,6 +300,9 @@ private fun WatchingShareScreen(
         }
     }
 
+    openSubagent?.let { id ->
+        SubagentChat(id, state.rows, rowContext, callbacks, onClose = { openSubagent = null })
+    }
     viewerPicture?.let { pic ->
         ImageViewerDialog(
             picture = pic,

@@ -12,7 +12,7 @@ sealed interface PartGroup {
     val id: String
 
     @Immutable
-    data class Tools(override val id: String, val parts: List<ChatPart.Tool>) : PartGroup
+    data class Trace(override val id: String, val parts: List<ChatPart>, val tucked: Boolean) : PartGroup
 
     @Immutable
     data class Pages(override val id: String, val pages: List<PageRef>) : PartGroup
@@ -29,9 +29,10 @@ sealed interface PartGroup {
         fun of(
             parts: List<ChatPart>,
             apart: Set<String> = emptySet(),
+            tucked: Set<String> = emptySet(),
         ): List<PartGroup> {
             val groups = ArrayList<PartGroup>()
-            for (part in parts) appendPart(groups, part, apart)
+            for (part in parts) appendPart(groups, part, apart, tucked)
             return groups
         }
 
@@ -39,6 +40,7 @@ sealed interface PartGroup {
             groups: MutableList<PartGroup>,
             part: ChatPart,
             apart: Set<String>,
+            tucked: Set<String>,
         ) {
             val last = groups.lastOrNull()
             when {
@@ -50,13 +52,28 @@ sealed interface PartGroup {
                     }
                 part is ChatPart.Tool && part.deliverables != null && part.deliverables.items.isNotEmpty() ->
                     groups.add(Deliverables(part.id, part.deliverables))
-                part is ChatPart.Tool && part.gif == null && (part.sent == null || part.id !in apart) ->
-                    if (last is Tools) {
-                        groups[groups.lastIndex] = last.copy(parts = last.parts + part)
-                    } else {
-                        groups.add(Tools(part.id, listOf(part)))
-                    }
+                part.partId in tucked -> appendTraced(groups, part, tucked = true)
+                part is ChatPart.Thought || part is ChatPart.Subagent || isCall(part, apart) ->
+                    appendTraced(groups, part, tucked = false)
                 else -> groups.add(Single(part))
+            }
+        }
+
+        private fun isCall(
+            part: ChatPart,
+            apart: Set<String>,
+        ): Boolean = part is ChatPart.Tool && part.gif == null && (part.sent == null || part.id !in apart)
+
+        private fun appendTraced(
+            groups: MutableList<PartGroup>,
+            part: ChatPart,
+            tucked: Boolean,
+        ) {
+            val last = groups.lastOrNull()
+            if (last is Trace && last.tucked == tucked) {
+                groups[groups.lastIndex] = last.copy(parts = last.parts + part)
+            } else {
+                groups.add(Trace(part.partId, listOf(part), tucked))
             }
         }
     }
