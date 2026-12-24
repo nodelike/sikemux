@@ -49,10 +49,11 @@ made for other apps.
   surface, nothing is boxed inside it, and the answer is said once.
 - Voice lives in the surfaces already there, never in a box of its own inside one. Dictation
   writes into the composer's text area (heard words in tertiary ink until kept) and the
-  composer's one row becomes discard, the level strip, the timer, keep and send, the strip as
-  wide as the room between; its hints sit outside the box. A live call is one small floating card around an orb of fine luminous grains
-  on Chladni lines, with no disc or hard edge behind it; minimized, it is a one-line bar under
-  the pane's header. The orb and the level bars are one shader each and stop when out of sight.
+  composer's one row becomes discard, the level strip, the timer, keep and send, the strip in
+  `--text-secondary` and as wide as the room between; its hints sit outside the box. A live
+  call is one small floating card around an orb of fine luminous grains on Chladni lines, with
+  no disc or hard edge behind it; minimized, it is a one-line bar under the pane's header. The
+  orb and the level bars are one shader each and stop when out of sight.
 - The composer's primary control (Send, Stop, Speak) is `--text-primary` with dark ink, never
   the accent; `--live` marks only a call that is on.
 - Sizes under 11px in the rails and lists are deliberate; don't round them up.

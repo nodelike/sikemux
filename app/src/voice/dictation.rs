@@ -265,7 +265,7 @@ impl Render for Listening {
             .flex()
             .items_center()
             .gap(SPACE_1H)
-            .child(speech_strip(&self.speech, t.text_primary.opacity(0.85), cx))
+            .child(speech_strip(&self.speech, t.text_secondary, cx))
             .child(
                 div()
                     .flex_none()
