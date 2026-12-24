@@ -13,7 +13,9 @@ use serde_json::Value;
 use sikemux_wire::protocol::PermissionMode;
 
 use super::{check_agent, dress, is_chat_provider, Kept, ListPlace, Saved};
-use sikemux_view::workspace::{CodeHostChoice, PinnedChat, ProjectInfo, SpaceInfo, WorkspaceAgent};
+use sikemux_view::workspace::{
+    AttachedRepo, CodeHostChoice, PinnedChat, ProjectInfo, SpaceInfo, WorkspaceAgent,
+};
 use sikemux_wire::protocol::ChatAccount;
 
 #[derive(Default, Deserialize)]
@@ -124,6 +126,45 @@ pub fn unsettle_by_core(saved: &mut Saved, read: &Value) {
     }
 }
 
+/// Populates `ProjectInfo::repos` for legacy pre-v8 single-path projects: if the project's
+/// folder is a Git repository on disk, attaches it as the project's primary repository; plain
+/// non-Git folders and Space homes stay 0-repo projects with all existing state preserved.
+pub fn populate_project_repos(saved: &mut Saved) {
+    for project in &mut saved.projects {
+        if project.space_home || !project.repos.is_empty() {
+            continue;
+        }
+        if !crate::git::is_git_repo(&project.path) {
+            continue;
+        }
+        let repo_name = project
+            .path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| project.name.clone());
+        let repo_name = sikemux_view::workspace::canonical_project_name(
+            &repo_name,
+            &project.path,
+            project.identity.as_deref(),
+        );
+        let repo_identity = project
+            .identity
+            .as_deref()
+            .filter(|id| !sikemux_view::workspace::is_workspace_identity(id))
+            .map(str::to_owned);
+        project.repos.push(AttachedRepo {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: repo_name,
+            path: project.path.clone(),
+            primary: true,
+            identity: repo_identity,
+            git: None,
+            code_host: None,
+        });
+    }
+}
+
 fn text(value: &Value, key: &str) -> Option<String> {
     value
         .get(key)
@@ -190,6 +231,7 @@ fn from_app(saved: &mut Saved, app: &Value, earlier: &Earlier) {
                 identity: None,
                 copies: Vec::new(),
                 git: None,
+                repos: Vec::new(),
                 launcher: None,
                 code_host: None,
                 worktree_default: false,

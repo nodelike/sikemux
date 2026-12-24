@@ -61,21 +61,21 @@ pub(super) fn reads(method: &str) -> bool {
     row(method).is_some_and(|row| matches!(row.program, Program::Anyone))
 }
 
-/// Refuses a device a repository outside the workspace's projects.
+/// Refuses a device a repository outside the workspace's projects or attached repos.
 async fn confine(core: &Core, peer: &Peer, repo: &str) -> CoreResult<()> {
     if !matches!(peer, Peer::Device { .. }) {
         return Ok(());
     }
-    let (asked, projects) = (PathBuf::from(repo), core.workspaces().project_paths());
+    let (asked, projects) = (PathBuf::from(repo), core.workspaces().tracked_paths());
     if !blocking(move || Ok(of_a_project(&asked, &projects))).await? {
         return Err("a device may only look at the workspace's projects".into());
     }
     Ok(())
 }
 
-/// Whether a project or an agent here works inside `path`.
+/// Whether a project, attached repo, or agent here works inside `path`.
 fn lived_in(core: &Core, path: &Path) -> bool {
-    let projects = core.workspaces().project_paths();
+    let projects = core.workspaces().tracked_paths();
     projects.iter().any(|project| project.starts_with(path))
         || core
             .workspaces()
@@ -97,7 +97,10 @@ pub(super) async fn pull_request_url(
 }
 
 /// The repository of `project`, preferring the one the person picked for it.
-async fn project_repo(core: &Core, project: String) -> Result<status::ProjectRepo, String> {
+pub(crate) async fn project_repo(
+    core: &Core,
+    project: String,
+) -> Result<status::ProjectRepo, String> {
     if core.clones().holds(Path::new(&project)) {
         return Ok(status::ProjectRepo {
             repo: None,
@@ -110,6 +113,71 @@ async fn project_repo(core: &Core, project: String) -> Result<status::ProjectRep
         .default_git_repos
         .get(&project)
         .cloned();
+    if let Some(info) = core.workspaces().project_by_path_or_id(&project) {
+        if info.repos.is_empty() {
+            return Ok(status::ProjectRepo {
+                repo: None,
+                repos: Some(Vec::new()),
+            });
+        }
+        if let [only] = info.repos.as_slice() {
+            let only_path = only.path.to_string_lossy().into_owned();
+            if only.path == info.path {
+                return Ok(status::ProjectRepo {
+                    repo: Some(only_path),
+                    repos: None,
+                });
+            }
+            let (_, chip) = core.git().shown(&only_path);
+            let entry = status::DiscoveredRepo {
+                path: only_path.clone(),
+                name: only.name.clone(),
+                branch: chip.as_ref().map(|c| c.branch.clone()).unwrap_or_default(),
+                ahead: chip.as_ref().map_or(0, |c| c.ahead as i32),
+                behind: chip.as_ref().map_or(0, |c| c.behind as i32),
+                changes: chip.as_ref().map_or(0, |c| c.files as usize),
+            };
+            return Ok(status::ProjectRepo {
+                repo: Some(only_path),
+                repos: Some(vec![entry]),
+            });
+        }
+        let mut repos = Vec::with_capacity(info.repos.len());
+        for attached in &info.repos {
+            let path = attached.path.to_string_lossy().into_owned();
+            let (_, chip) = core.git().shown(&path);
+            let (branch, ahead, behind, changes) = match chip {
+                Some(chip) => (
+                    chip.branch,
+                    chip.ahead as i32,
+                    chip.behind as i32,
+                    chip.files as usize,
+                ),
+                None => match status::git_status(path.clone()).await {
+                    Ok(st) => (st.branch, st.ahead, st.behind, st.files.len()),
+                    Err(_) => (String::new(), 0, 0, 0),
+                },
+            };
+            repos.push(status::DiscoveredRepo {
+                path,
+                name: attached.name.clone(),
+                branch,
+                ahead,
+                behind,
+                changes,
+            });
+        }
+        let resolved = chosen
+            .filter(|picked| repos.iter().any(|repo| &repo.path == picked))
+            .or_else(|| {
+                info.primary_repo()
+                    .map(|primary| primary.path.to_string_lossy().into_owned())
+            });
+        return Ok(status::ProjectRepo {
+            repo: resolved,
+            repos: Some(repos),
+        });
+    }
     status::git_project_repo(project, chosen).await
 }
 
@@ -175,7 +243,7 @@ fn read_chips(core: &Arc<Core>, folders: Vec<String>) {
         }
         let projects: HashSet<String> = core
             .workspaces()
-            .project_paths()
+            .tracked_paths()
             .iter()
             .map(|path| path.to_string_lossy().into_owned())
             .collect();
@@ -310,7 +378,7 @@ pub(crate) fn read_hosts(core: &Arc<Core>, folders: Vec<String>) {
         }
         let projects: HashSet<String> = core
             .workspaces()
-            .project_paths()
+            .tracked_paths()
             .iter()
             .map(|path| path.to_string_lossy().into_owned())
             .collect();
@@ -482,40 +550,74 @@ pub(crate) fn follow_projects(core: &Core) {
         move || {
             core.git()
                 .watches
-                .follow(|| core.workspaces().project_paths(), &changed);
-            if !set_identities(&core, identities_of(core.workspaces().project_paths())) {
+                .follow(|| core.workspaces().tracked_paths(), &changed);
+            if !set_identities(&core, identities_of(core.workspaces().tracked_paths())) {
                 super::shares::schedule_auto_connect(&core);
             }
         },
     );
 }
 
-/// Keeps what each project is known by, and moves what the person keeps by a project's identity
-/// (the copy in front, the space of a project held elsewhere, the order) to its new identity.
+fn canonical_same_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    sikemux_process::files::real_path(a)
+        .ok()
+        .zip(sikemux_process::files::real_path(b).ok())
+        .is_some_and(|(ra, rb)| ra == rb)
+}
+
+/// Keeps what each project and attached repository is known by, and moves what the person keeps
+/// by a project's identity (the copy in front, the space of a project held elsewhere, the order)
+/// to its new identity.
 fn set_identities(
     core: &Core,
     discovered: Vec<(PathBuf, Option<crate::git::remote::ProjectIdentities>)>,
 ) -> bool {
     use crate::git::remote::ProjectIdentities;
     let existing_projects = core.workspaces().projects();
-    let identities: Vec<(PathBuf, Option<String>)> = discovered
+    let repo_identities: Vec<(PathBuf, Option<String>)> = discovered
         .iter()
         .map(|(path, found)| {
-            let existing = existing_projects
-                .iter()
-                .find(|project| &project.path == path);
-            if let Some(project) = existing.filter(|project| project.space_home) {
-                let id = project
-                    .space
-                    .as_deref()
-                    .map(sikemux_view::workspace::space_home_identity)
-                    .or_else(|| project.identity.clone());
-                return (path.clone(), id);
-            }
             let single = match found {
                 Some(ProjectIdentities::Single(id)) => Some(id.clone()),
-                _ => existing
-                    .and_then(|project| project.identity.as_deref())
+                _ => None,
+            };
+            (path.clone(), single)
+        })
+        .collect();
+    let mut project_identities: Vec<(PathBuf, Option<String>)> = Vec::new();
+    for project in &existing_projects {
+        let found = discovered
+            .iter()
+            .find(|(path, _)| path == &project.path)
+            .map(|(_, found)| found);
+        if found.is_none() && project.identity.is_some() {
+            continue;
+        }
+        if project.space_home {
+            let id = project
+                .space
+                .as_deref()
+                .map(sikemux_view::workspace::space_home_identity)
+                .or_else(|| project.identity.clone());
+            project_identities.push((project.path.clone(), id));
+            continue;
+        }
+        // Classic 1-repo projects whose sole attached repo IS the project folder keep their git
+        // identity for cross-host continuity. 0-repo, multi-repo, and external-repo projects
+        // preserve their existing identity so attaching/detaching repos never orphans project state.
+        let classic_single_repo = matches!(
+            project.repos.as_slice(),
+            [only] if canonical_same_path(&only.path, &project.path)
+        );
+        let next = if classic_single_repo {
+            match found.and_then(|f| f.as_ref()) {
+                Some(ProjectIdentities::Single(id)) => Some(id.clone()),
+                _ => project
+                    .identity
+                    .as_deref()
                     .filter(|id| sikemux_view::workspace::is_workspace_identity(id))
                     .map(str::to_owned)
                     .or_else(|| {
@@ -523,14 +625,22 @@ fn set_identities(
                             &uuid::Uuid::new_v4().to_string(),
                         ))
                     }),
-            };
-            (path.clone(), single)
-        })
-        .collect();
+            }
+        } else {
+            project.identity.clone().or_else(|| {
+                Some(sikemux_view::workspace::new_workspace_identity(
+                    &uuid::Uuid::new_v4().to_string(),
+                ))
+            })
+        };
+        project_identities.push((project.path.clone(), next));
+    }
     let renamed: Vec<(String, String)> = (existing_projects.into_iter())
         .filter_map(|project| {
             let old = project.identity?;
-            let (_, new) = identities.iter().find(|(path, _)| *path == project.path)?;
+            let (_, new) = project_identities
+                .iter()
+                .find(|(path, _)| *path == project.path)?;
             let new = new.clone()?;
             (old != new).then_some((old, new))
         })
@@ -552,7 +662,8 @@ fn set_identities(
     if !all_renamed.is_empty() {
         super::shares::renamed(core, &all_renamed);
     }
-    core.workspaces().set_identities(identities);
+    core.workspaces()
+        .set_project_and_repo_identities(project_identities, repo_identities);
     super::board::rekey(core);
     super::memory::rekey(core, &renamed);
     if identities_changed {
@@ -622,7 +733,7 @@ fn refresh_identities(core: &Arc<Core>, paths: Vec<PathBuf>) {
         sikemux_process::lanes::Lane::Git,
         "git.refresh_identities",
         move || {
-            let known = core.workspaces().project_paths();
+            let known = core.workspaces().tracked_paths();
             let paths = paths
                 .into_iter()
                 .filter(|path| known.contains(path))

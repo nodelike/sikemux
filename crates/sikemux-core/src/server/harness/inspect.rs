@@ -29,6 +29,29 @@ pub(super) async fn inspect(core: &Arc<Core>, request: HarnessRequest) -> Result
     if let Some(object) = value.as_object_mut() {
         object.insert("project".into(), project.clone().into());
         object.insert("agentId".into(), agent_id.into());
+        if let Some(info) = core.workspaces().project_by_path_or_id(&project) {
+            let repos: Vec<Value> = info
+                .repos
+                .iter()
+                .map(|repo| {
+                    let path_str = repo.path.to_string_lossy();
+                    let (_, git) = core.git().shown(&path_str);
+                    let mut entry = json!({
+                        "id": repo.id,
+                        "name": repo.name,
+                        "path": path_str,
+                        "primary": repo.primary,
+                    });
+                    if let Some(branch) = git.map(|g| g.branch).filter(|b| !b.is_empty()) {
+                        if let Some(map) = entry.as_object_mut() {
+                            map.insert("branch".into(), branch.into());
+                        }
+                    }
+                    entry
+                })
+                .collect();
+            object.insert("repos".into(), repos.into());
+        }
         if let Some(shared) = super::super::shares::effective_shared_org(core, &project) {
             let mut org = json!({ "id": shared.org, "name": shared.name });
             if super::super::shares::paused(core, &project) {

@@ -137,6 +137,10 @@ crate::calls! {
     "removeProject" RemoveProject (crate::workspace::RemoveProjectParams) -> ();
     "updateProject" UpdateProject (crate::workspace::UpdateProjectParams) -> sikemux_view::workspace::ProjectInfo;
     "moveProject" MoveProject (crate::workspace::MoveProjectParams) -> ();
+    "projectRepos" ProjectRepos (crate::workspace::ProjectReposParams) -> Vec<sikemux_view::workspace::AttachedRepo>;
+    "attachProjectRepo" AttachProjectRepo (crate::workspace::AttachProjectRepoParams) -> sikemux_view::workspace::ProjectInfo;
+    "detachProjectRepo" DetachProjectRepo (crate::workspace::DetachProjectRepoParams) -> sikemux_view::workspace::ProjectInfo;
+    "setPrimaryProjectRepo" SetPrimaryProjectRepo (crate::workspace::SetPrimaryProjectRepoParams) -> sikemux_view::workspace::ProjectInfo;
     "setSpaces" SetSpaces (crate::workspace::SpacesParams) -> ();
     "pinChat" PinChat (crate::workspace::PinChatParams) -> ();
     "snoozePresets" SnoozePresets (crate::params::NoParams) -> Vec<crate::settling::SnoozePreset>;

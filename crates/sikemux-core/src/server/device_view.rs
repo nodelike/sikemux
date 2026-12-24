@@ -361,7 +361,15 @@ impl DeviceViewCore for Core {
             if fresh && preferred.is_some() {
                 project.launcher.clone_from(&preferred);
             }
-            (project.code_host, project.git) = self.git().shown(&folder);
+            for repo in &mut project.repos {
+                let repo_folder = repo.path.to_string_lossy();
+                (repo.code_host, repo.git) = self.git().shown(&repo_folder);
+            }
+            let (code_host, git) = project.primary_repo().map_or((None, None), |primary| {
+                (primary.code_host.clone(), primary.git.clone())
+            });
+            project.code_host = code_host;
+            project.git = git;
             project.cloning = self.clones().of(&project.id);
         }
         (self.workspaces().reaches).follow(&mut workspace.projects);

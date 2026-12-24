@@ -986,6 +986,7 @@ mod tests {
             space_unassigned: false,
             code_hosts: BTreeMap::new(),
             identity: Some(identity.into()),
+            repos: Vec::new(),
             copies: Vec::new(),
             git: None,
             launcher: None,

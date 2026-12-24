@@ -209,10 +209,13 @@ pub async fn call(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, S
             crate::server::worktree::snapshot::in_git(dir)
                 || crate::server::worktree::snapshot::holds_checkouts(dir)
         };
+        let project_has_attached_repos =
+            project_info_for(&core, &agent_id, &project).is_some_and(|info| info.has_repos());
         let (dir, named) = match checkout_for(&core, &agent_id, &project, &named) {
             Ok(found) => found,
             Err(_)
                 if !has_git_worktree
+                    && !project_has_attached_repos
                     && !in_or_holds_git(&agent_dir)
                     && !in_or_holds_git(&project)
                     && !workspace_root.as_deref().is_some_and(in_or_holds_git) =>
@@ -568,6 +571,20 @@ fn git_worktree_of(core: &Core, agent_id: &str) -> Option<PathBuf> {
         .map(|top| sikemux_process::files::real_path(&top).unwrap_or(top))
 }
 
+fn project_info_for(
+    core: &Core,
+    agent_id: &str,
+    project: &Path,
+) -> Option<sikemux_view::workspace::ProjectInfo> {
+    core.workspaces()
+        .agent(agent_id)
+        .and_then(|agent| core.workspaces().project_info(&agent.project))
+        .or_else(|| {
+            core.workspaces()
+                .project_by_path_or_id(&project.to_string_lossy())
+        })
+}
+
 fn workspace_project_root(core: &Core, agent_id: &str) -> Option<PathBuf> {
     let from_workspace = core
         .workspaces()
@@ -600,6 +617,11 @@ pub fn checkout_for(
         .agent(agent_id)
         .map_or_else(|| project.to_owned(), |agent| agent.cwd);
     let worktree = git_worktree_of(core, agent_id);
+    let project_info = project_info_for(core, agent_id, project);
+    let attached_repos: Vec<PathBuf> = project_info
+        .as_ref()
+        .map(|info| info.repos.iter().map(|repo| repo.path.clone()).collect())
+        .unwrap_or_default();
     let workspace_root =
         workspace_project_root(core, agent_id).filter(|root| root != project && root.is_dir());
     let mut edited: Option<HashSet<String>> = None;
@@ -609,19 +631,16 @@ pub fn checkout_for(
             .clone()
     };
     let mut holding: Option<Vec<PathBuf>> = None;
+    let placement = Placement {
+        own: &own,
+        worktree: worktree.as_deref(),
+        project,
+        workspace_root: workspace_root.as_deref(),
+        attached_repos: &attached_repos,
+    };
     let named: Vec<String> = named
         .iter()
-        .map(|path| {
-            placed(
-                path,
-                &own,
-                worktree.as_deref(),
-                project,
-                workspace_root.as_deref(),
-                &mut changed,
-                &mut holding,
-            )
-        })
+        .map(|path| placed(path, &placement, &mut changed, &mut holding))
         .collect();
     let mut tops = BTreeSet::new();
     let mut found = Vec::with_capacity(named.len());
@@ -666,10 +685,27 @@ pub fn checkout_for(
             let mut holding = holding.unwrap_or_else(|| uncommitted_in(&changed()));
             match holding.len() {
                 1 => Ok((holding.pop().unwrap_or_default(), found)),
-                0 => Err(format!(
-                    "{} is not in a git checkout, and nothing you changed waits to be committed in one; name the paths to commit, inside the repository that holds them",
-                    own.display()
-                )),
+                0 => {
+                    if let [only] = attached_repos.as_slice() {
+                        if git(only, &["rev-parse", "--show-toplevel"]).is_ok() {
+                            let real = sikemux_process::files::real_path(only)
+                                .unwrap_or_else(|_| only.clone());
+                            return Ok((real, found));
+                        }
+                    }
+                    if let Some(info) = project_info.as_ref().filter(|info| info.repos.len() > 1) {
+                        return Err(format!(
+                            "Nothing was committed: project \"{}\" has {} attached repositories ({}). Name the paths to commit inside the repository that holds them.",
+                            info.name,
+                            info.repos.len(),
+                            info.repo_names_summary()
+                        ));
+                    }
+                    Err(format!(
+                        "{} is not in a git checkout, and nothing you changed waits to be committed in one; name the paths to commit, inside the repository that holds them",
+                        own.display()
+                    ))
+                }
                 _ => Err(format!(
                     "Nothing was committed: what you changed lies in {} checkouts ({}). Commit each checkout's paths in a call of its own.",
                     holding.len(),
@@ -754,6 +790,14 @@ fn exact_in_root(folder: &Path, given: &Path) -> Option<PathBuf> {
     in_git_tree_or_index(top, &super::git_path(inside)).then_some(candidate)
 }
 
+struct Placement<'a> {
+    own: &'a Path,
+    worktree: Option<&'a Path>,
+    project: &'a Path,
+    workspace_root: Option<&'a Path>,
+    attached_repos: &'a [PathBuf],
+}
+
 /// Where the relative `path` an agent in `own` named lies: in its folder (or
 /// its git worktree first when `own` is outside git), then the project's
 /// (matching both on-disk files and git HEAD/index paths such as deletions
@@ -762,13 +806,17 @@ fn exact_in_root(folder: &Path, given: &Path) -> Option<PathBuf> {
 /// paths stay as they are.
 fn placed(
     path: &str,
-    own: &Path,
-    worktree: Option<&Path>,
-    project: &Path,
-    workspace_root: Option<&Path>,
+    scope: &Placement<'_>,
     changed: &mut impl FnMut() -> HashSet<String>,
     holding: &mut Option<Vec<PathBuf>>,
 ) -> String {
+    let Placement {
+        own,
+        worktree,
+        project,
+        workspace_root,
+        attached_repos,
+    } = *scope;
     let given = Path::new(path);
     if given.is_absolute() {
         return path.to_owned();
@@ -797,6 +845,12 @@ fn placed(
             if let Some(found) = exact_in_root(top, given) {
                 return found.to_string_lossy().into_owned();
             }
+        }
+        let mut attached_matches = attached_repos
+            .iter()
+            .filter_map(|repo| exact_in_root(repo, given));
+        if let (Some(found), None) = (attached_matches.next(), attached_matches.next()) {
+            return found.to_string_lossy().into_owned();
         }
         for parent in [Some(project), workspace_root].into_iter().flatten() {
             match repo_below(parent, given) {

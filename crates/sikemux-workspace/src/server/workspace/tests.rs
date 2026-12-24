@@ -51,6 +51,7 @@ fn project() -> ProjectInfo {
         space_unassigned: false,
         code_hosts: Default::default(),
         identity: None,
+        repos: Vec::new(),
         copies: Vec::new(),
         git: None,
         launcher: None,
@@ -1296,4 +1297,296 @@ fn cold_antigravity_launcher_info_offers_catalog_thought_levels() {
         .expect("cold antigravity should still expose catalog effort levels");
     assert_eq!(effort.id, "thought_level");
     assert_eq!(effort.choices.len(), 4);
+}
+
+#[test]
+fn v7_to_v8_migration_populates_repos_and_preserves_workspace_state() {
+    let data = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let root_path = sikemux_process::files::real_path(root.path()).unwrap();
+
+    let git_dir = root_path.join("alpha");
+    let plain_dir = root_path.join("legal-ops");
+    let space_dir = root_path.join("space-home");
+    std::fs::create_dir_all(&git_dir).unwrap();
+    std::fs::create_dir_all(&plain_dir).unwrap();
+    std::fs::create_dir_all(&space_dir).unwrap();
+    crate::git::Git::quick(&git_dir)
+        .trimmed(&["init", "-q", "-b", "main"])
+        .unwrap();
+
+    let persisted = serde_json::json!({
+        "version": 7,
+        "spaces": [{ "id": "space-eng", "name": "Engineering" }],
+        "projects": [
+            {
+                "id": "proj-alpha",
+                "name": "Alpha",
+                "path": git_dir,
+                "pinned": true,
+                "addedAt": 100,
+                "space": "space-eng",
+                "identity": "github.com/acme/alpha",
+                "chief": "agent-chief",
+                "chiefCount": 3
+            },
+            {
+                "id": "proj-legal",
+                "name": "Legal Ops",
+                "path": plain_dir,
+                "pinned": false,
+                "addedAt": 200,
+                "identity": "ws:legal-123"
+            },
+            {
+                "id": "proj-space",
+                "name": "Engineering",
+                "path": space_dir,
+                "pinned": false,
+                "addedAt": 300,
+                "space": "space-eng",
+                "spaceHome": true,
+                "identity": "space:space-eng"
+            }
+        ],
+        "agents": [
+            {
+                "id": "agent-chief",
+                "provider": "claude",
+                "project": "proj-alpha",
+                "cwd": git_dir,
+                "title": "Chief",
+                "permissionMode": "bypass",
+                "createdAt": 10
+            },
+            {
+                "id": "agent-legal",
+                "provider": "claude",
+                "project": "proj-legal",
+                "cwd": plain_dir,
+                "title": "Contract review",
+                "permissionMode": "bypass",
+                "createdAt": 20
+            }
+        ],
+        "pinned": [
+            {
+                "provider": "claude",
+                "sessionId": "sess-chief",
+                "title": "Chief",
+                "project": git_dir
+            }
+        ]
+    });
+    std::fs::write(
+        data.path().join("workspace.json"),
+        serde_json::to_vec(&persisted).unwrap(),
+    )
+    .unwrap();
+
+    let workspaces = Workspaces::new(Some(data.path()), None);
+    let alpha = workspaces.project_info("proj-alpha").unwrap();
+    assert_eq!(alpha.repos.len(), 1);
+    assert!(alpha.repos[0].primary);
+    assert_eq!(alpha.repos[0].path, git_dir);
+    assert_eq!(
+        alpha.repos[0].identity.as_deref(),
+        Some("github.com/acme/alpha")
+    );
+    assert_eq!(alpha.identity.as_deref(), Some("github.com/acme/alpha"));
+    assert_eq!(alpha.chief.as_deref(), Some("agent-chief"));
+    assert_eq!(alpha.chief_count, 3);
+    assert_eq!(alpha.space.as_deref(), Some("space-eng"));
+
+    let legal = workspaces.project_info("proj-legal").unwrap();
+    assert!(legal.repos.is_empty());
+    assert_eq!(legal.identity.as_deref(), Some("ws:legal-123"));
+
+    let space_home = workspaces.project_info("proj-space").unwrap();
+    assert!(space_home.repos.is_empty());
+    assert!(space_home.space_home);
+
+    assert_eq!(
+        workspaces.agent("agent-chief").unwrap().project,
+        "proj-alpha"
+    );
+    assert_eq!(
+        workspaces.agent("agent-legal").unwrap().project,
+        "proj-legal"
+    );
+    assert_eq!(workspaces.view().pinned.len(), 1);
+    assert_eq!(workspaces.view().pinned[0].session_id, "sess-chief");
+
+    // Detaching alpha's sole repo persists at v8 and does NOT get re-attached on reload.
+    let detached = workspaces
+        .detach_project_repo("proj-alpha", &alpha.repos[0].id)
+        .unwrap();
+    assert!(detached.repos.is_empty());
+    workspaces.file.flush();
+    let on_disk: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(data.path().join("workspace.json")).unwrap())
+            .unwrap();
+    assert_eq!(on_disk["version"], 8);
+    drop(workspaces);
+
+    let reloaded = Workspaces::new(Some(data.path()), None);
+    let alpha_reloaded = reloaded.project_info("proj-alpha").unwrap();
+    assert!(
+        alpha_reloaded.repos.is_empty(),
+        "detached 0-repo project must stay 0-repo across v8 reload"
+    );
+    assert_eq!(
+        alpha_reloaded.identity.as_deref(),
+        Some("github.com/acme/alpha")
+    );
+}
+
+#[test]
+fn zero_and_multi_repo_attach_detach_primary_rename_and_lookup() {
+    let root = tempfile::tempdir().unwrap();
+    let root_path = sikemux_process::files::real_path(root.path()).unwrap();
+    let workspace_dir = root_path.join("launch-ops");
+    let inner_repo = workspace_dir.join("docs-repo");
+    let external_api = root_path.join("external-api");
+    let external_web = root_path.join("external-web");
+    for dir in [&workspace_dir, &inner_repo, &external_api, &external_web] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    for repo in [&inner_repo, &external_api, &external_web] {
+        crate::git::Git::quick(repo)
+            .trimmed(&["init", "-q", "-b", "main"])
+            .unwrap();
+    }
+
+    let workspaces = Workspaces::new(None, None);
+    let created = workspaces
+        .add_project(
+            workspace_dir.clone(),
+            Some("Launch Ops".into()),
+            Some("proj-ops".into()),
+            None,
+        )
+        .unwrap();
+    assert!(created.repos.is_empty(), "plain folder starts with 0 repos");
+
+    // Attach first repo -> automatically becomes primary even if primary=false.
+    let p1 = workspaces
+        .attach_project_repo("proj-ops", external_api.clone(), Some("API".into()), false)
+        .unwrap();
+    assert_eq!(p1.repos.len(), 1);
+    assert!(p1.repos[0].primary);
+    assert_eq!(p1.repos[0].name, "API");
+
+    // Attach second and third repos.
+    let p2 = workspaces
+        .attach_project_repo("proj-ops", external_web.clone(), Some("Web".into()), false)
+        .unwrap();
+    let p3 = workspaces
+        .attach_project_repo("proj-ops", inner_repo.clone(), None, false)
+        .unwrap();
+    assert_eq!(p3.repos.len(), 3);
+    assert_eq!(p3.primary_repo().unwrap().path, external_api);
+
+    // Re-attaching an existing canonical path is idempotent and updates primary/name.
+    let web_id = p2.repos[1].id.clone();
+    let p_idem = workspaces
+        .attach_project_repo(
+            "proj-ops",
+            external_web.clone(),
+            Some("Frontend".into()),
+            true,
+        )
+        .unwrap();
+    assert_eq!(p_idem.repos.len(), 3);
+    assert_eq!(p_idem.primary_repo().unwrap().id, web_id);
+    assert_eq!(p_idem.primary_repo().unwrap().name, "Frontend");
+
+    // tracked_paths includes workspace folder + all attached repos.
+    let tracked = workspaces.tracked_paths();
+    assert!(tracked.contains(&workspace_dir));
+    assert!(tracked.contains(&external_api));
+    assert!(tracked.contains(&external_web));
+    assert!(tracked.contains(&inner_repo));
+
+    // project_of resolves files inside an external attached repo back to the project.
+    assert_eq!(
+        workspaces.project_of(&external_web.join("src/index.ts")),
+        workspace_dir.to_string_lossy()
+    );
+
+    // Renaming the workspace folder rebases inner_repo while leaving external repos untouched.
+    let renamed_dir = root_path.join("launch-ops-v2");
+    let old_worktrees = root_path.join("launch-ops.worktrees");
+    let new_worktrees = root_path.join("launch-ops-v2.worktrees");
+    workspaces
+        .rename_project(
+            "proj-ops",
+            &workspace_dir,
+            &renamed_dir,
+            &old_worktrees,
+            &new_worktrees,
+            &std::collections::HashSet::new(),
+        )
+        .unwrap();
+    let after_rename = workspaces.project_info("proj-ops").unwrap();
+    assert_eq!(after_rename.path, renamed_dir);
+    assert!(after_rename.repos.iter().any(|r| r.path == external_api));
+    assert!(after_rename.repos.iter().any(|r| r.path == external_web));
+    assert!(after_rename
+        .repos
+        .iter()
+        .any(|r| r.path == renamed_dir.join("docs-repo")));
+
+    // set_primary_project_repo switches primary cleanly.
+    let api_id = after_rename
+        .repos
+        .iter()
+        .find(|r| r.path == external_api)
+        .unwrap()
+        .id
+        .clone();
+    let switched = workspaces
+        .set_primary_project_repo("proj-ops", &api_id)
+        .unwrap();
+    assert_eq!(switched.primary_repo().unwrap().id, api_id);
+    assert_eq!(switched.repos.iter().filter(|r| r.primary).count(), 1);
+
+    // Detaching primary promotes the first remaining repo; detaching all returns cleanly to 0 repos.
+    let after_detach_primary = workspaces.detach_project_repo("proj-ops", &api_id).unwrap();
+    assert_eq!(after_detach_primary.repos.len(), 2);
+    assert!(after_detach_primary.repos[0].primary);
+    assert_eq!(
+        after_detach_primary
+            .repos
+            .iter()
+            .filter(|r| r.primary)
+            .count(),
+        1
+    );
+
+    let mut remaining = after_detach_primary;
+    for repo in remaining.repos.clone() {
+        remaining = workspaces
+            .detach_project_repo("proj-ops", &repo.id)
+            .unwrap();
+    }
+    assert!(remaining.repos.is_empty());
+    assert_eq!(remaining.primary_repo(), None);
+
+    // Space home projects cannot attach repos.
+    workspaces
+        .set_spaces(vec![SpaceInfo {
+            id: "space-ops".into(),
+            name: "Ops".into(),
+            icon: String::new(),
+            browser_profile: None,
+            org_id: None,
+            chief: None,
+            overlap_spaces: Vec::new(),
+        }])
+        .unwrap();
+    let home = workspaces.ensure_space_home("space-ops").unwrap();
+    assert!(workspaces
+        .attach_project_repo(&home.id, external_api, None, false)
+        .is_err());
 }

@@ -23,6 +23,7 @@ mod endpoint;
 pub mod git_credential;
 mod open;
 mod org_catalog;
+mod project;
 mod safety;
 mod shed;
 mod triage;
@@ -76,6 +77,7 @@ fn run_inner() -> Result<i32, String> {
         "tool" => return execute_tool(rest),
         "chat" => return chat::chat(rest),
         "worktree" => return worktree::worktree(rest),
+        "project" => return project::project(rest),
         "org-catalog" => return org_catalog::org_catalog(rest),
         "git-credential" => return git_credential::git_credential(rest),
         "doctor" => return doctor(),
@@ -121,6 +123,8 @@ Files and projects
                (the same as `sikemux <path>`)
   worktree     Sync parallel worker worktrees in a project
                [sync-all]
+  project      Manage attached git repositories on a project
+               [repos|attach-repo|detach-repo|primary-repo]
   org-catalog  List org projects, clone catalog repos and inspect RBAC
                [list|clone|break-glass|rbac-settings]
   git-credential
@@ -170,6 +174,7 @@ fn command_help(command: &str) -> Option<&'static str> {
         "doctor" => "Usage: sikemux doctor\n\nShows the latest reports Sikemux wrote when its window stopped answering or a\nprocess panicked, and where the rest of them are. It reads them from disk, so it\nworks while the app is stuck or gone.\n",
         "bug" => "Usage: sikemux bug diagnose [--previous]\n       sikemux bug pending\n       sikemux bug submit (--approval ID | --title TEXT --body TEXT) [--area AREA] [--no-diagnostics] [--credit HANDLE]\n       sikemux bug cancel ID [--reason TEXT]\n\nCollects pre-scrubbed Sikemux diagnostics or manages pending bug reports.\n",
         "worktree" => "Usage: sikemux worktree sync-all [PROJECT] [--skip-dirty] [--include-busy] [--fetch]\n\nSyncs all active worker worktrees in a project onto the latest base branch or snapshot source.\n",
+        "project" => "Usage: sikemux project repos [--project DIR]\n       sikemux project attach-repo PATH [--project DIR] [--name NAME] [--primary]\n       sikemux project detach-repo REPO [--project DIR]\n       sikemux project primary-repo REPO [--project DIR]\n\nLists, attaches, detaches, or promotes the primary git repository on a project.\n",
         "org-catalog" => "Usage: sikemux org-catalog list --org ORG_ID\n       sikemux org-catalog clone --org ORG_ID --project PROJECT_ID [--repo ALIAS | --repo-id ID] [--space SPACE] [--dir PATH]\n       sikemux org-catalog break-glass --org ORG_ID --project PROJECT_ID --reason TEXT\n       sikemux org-catalog rbac-settings --org ORG_ID [--project-creation POLICY] [--bitbucket-local-mode MODE]\n\nLists your org's project catalog, clones repo-backed projects with automatic\nshort-lived Git credentials, performs audited break-glass joins, or inspects and\nupdates org RBAC settings.\n",
         "git-credential" => "Usage: sikemux git-credential [--org ORG_ID] [--project PROJECT_ID] [--repo ALIAS | --repo-id ID] [--delivery-path local|shed] [--device-id ID] [get|store|erase]\n\nGit credential helper for Sikemux org catalog repositories. Reads Git's\ncredential request from stdin and emits a short-lived, repo-scoped HTTPS token\nwithout storing secrets on disk. Also works when invoked as git-credential-sikemux.\n",
         "safety" => "Usage: sikemux safety status\n       sikemux safety freeze [--local-only] [--keep-queued] [--reason TEXT]\n       sikemux safety unfreeze [--local-only] [--reset-spend] [--raise-limit USD]\n       sikemux safety config [--max-workers N] [--warn USD] [--limit USD]\n       sikemux safety force QUEUED_ID\n       sikemux safety cancel QUEUED_ID\n\nInspects the RAM spawn governor and live burn rate, freezes or resumes all\nrunning agents across projects and linked hosts, and adjusts safety caps.\n",

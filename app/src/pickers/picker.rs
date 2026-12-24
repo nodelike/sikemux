@@ -669,6 +669,9 @@ impl Workbench {
                 .request_typed::<call::NewProject>(NewProjectParams {
                     name: name.to_owned(),
                     space,
+                    folder: None,
+                    init_git: true,
+                    repos: Vec::new(),
                 });
             self.made_project(made, then, window, cx);
         } else if let Some(url) = key.strip_prefix(CLONE) {
