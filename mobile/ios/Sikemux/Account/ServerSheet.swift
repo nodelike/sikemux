@@ -232,7 +232,8 @@ private struct SignOutOfServer: View {
                 if !registry.hasSignedInServer { Router.shared.root() }
             } catch {
                 Haptics.warning()
-                unconfirmed = problem(error)
+                let unreachable = !server.isCloud && (error as? ApiProblem)?.unreachable == true
+                unconfirmed = unreachable ? String(localized: "Can't reach \(server.displayName)") : problem(error)
             }
         }
     }
