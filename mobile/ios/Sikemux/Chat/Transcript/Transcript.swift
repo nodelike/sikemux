@@ -15,6 +15,8 @@ struct Transcript<Footer: View>: View {
     let touched: () -> Touched
     let context: TranscriptContext
     let scroll: TranscriptScroll
+    /// What the running turn's line says, over its work in `Quiet`; the footer says it otherwise.
+    var live: LiveLine?
     var hasEarlier = false
     var earlier = Feed.Earlier.idle
     var loadEarlier: () -> Void = {}
@@ -45,6 +47,17 @@ struct Transcript<Footer: View>: View {
         )
         .environment(\.openURL, OpenURLAction { url in opened(url) })
         .sheet(item: Bindable(context).picture) { picture in ImageViewer(picture: picture) }
+        .liftedSheet(shown: Bindable(context).showsSubagent, tall: true, scrolls: false) {
+            if let id = context.subagentShown {
+                SubagentSheet(sessionId: id)
+                    .environment(context)
+                    .environment(\.crew, crew)
+                    .environment(\.openURL, OpenURLAction { url in opened(url) })
+            }
+        }
+        .onChange(of: ObjectIdentifier(context), initial: true) { [scroll] in
+            context.actions.stay = { scroll.stay() }
+        }
         .failureAlert($failure)
         .liftedSheet(shown: $naming) { PathSheet(path: named) { naming = false } }
     }
@@ -76,6 +89,8 @@ struct Transcript<Footer: View>: View {
         }
         let stretches = ShownRows.stretches(messages)
         let liveStart = ChatDetailFolding.liveTurnStart(messages, running: rows.running)
+        let headed = detail == .quiet && ChatDetailFolding.hasLiveWork(messages, running: rows.running)
+        let verbs = ShownRows.verbs(messages)
         let liveId = rows.running ? messages.last?.id : nil
         var order: [String] = []
         order.reserveCapacity(messages.count)
@@ -90,15 +105,20 @@ struct Transcript<Footer: View>: View {
                 { folds.isOpen(Folds.work($0), false) }, run)
             let showTeamHead = run?.head != nil
             // A folded row that draws nothing stays out of the list, so it costs nothing to measure.
-            guard !fold.hidden || fold.summary != nil || showTeamHead else { continue }
+            let headline = headed && index == liveStart ? live : nil
+            guard !fold.hidden || fold.summary != nil || headline != nil || showTeamHead else { continue }
             var look = RowLook()
             look.detail = detail
-            look.liveTucked = liveTuck
             look.live = message.id == liveId
             look.kept = fold.kept
             look.hidden = fold.hidden
             look.summary = fold.summary
-            look.workOpen = fold.summary.map { folds.isOpen(Folds.work($0.id), false) } ?? false
+            look.workOpen = fold.summary.map { folds.isOpen(Folds.work($0.id), false) } ?? (headline != nil && liveOpen)
+            look.headline = headline
+            look.verb = verbs[message.id] ?? 0
+            if detail == .quiet, fold.kept == nil {
+                look.beside = ShownRows.beside(message, live: liveStart.map { index >= $0 } ?? false)
+            }
             look.hasResumed = rows.running || index + 1 < messages.count
             if showTeamHead, let run, let head = run.head {
                 look.team = head

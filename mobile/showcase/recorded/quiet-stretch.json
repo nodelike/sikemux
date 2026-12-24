@@ -247,6 +247,24 @@
      "endedAt": 1795488875000,
      "took": 124000,
      "calls": 7,
+     "did": [
+      {
+       "kind": "edited",
+       "count": 1
+      },
+      {
+       "kind": "ran",
+       "count": 1
+      },
+      {
+       "kind": "browsed",
+       "count": 2
+      },
+      {
+       "kind": "other",
+       "count": 3
+      }
+     ],
      "messages": 3,
      "replied": true,
      "wakes": [

@@ -77,7 +77,7 @@ struct TaskNoticeOrCard: View {
 
     var body: some View {
         if let session = notice.subagent, let card = context.subagent(session) {
-            SubagentRow(subagent: card)
+            SubagentRow(card: card)
         } else {
             TaskNoticeView(id: id, notice: notice)
         }
@@ -443,119 +443,6 @@ struct HostPicture: View {
     }
 }
 
-/// A subagent as a strip: who, its task, what it is doing now or how it ended, and what it cost; it opens onto its work.
-struct SubagentRow: View {
-    @Environment(\.palette) private var palette
-    @Environment(TranscriptContext.self) private var context
-    let subagent: SubagentCard
-
-    var body: some View {
-        let open = context.folds.isOpen("subagent/\(subagent.sessionId)", false)
-        let cost = Self.cost(subagent)
-        let running = subagent.state == .running
-        let row = subagent.lastTool?.row
-        let doing = running ? row.map { $0.activity ?? $0.subject ?? $0.target } : nil
-        VStack(alignment: .leading, spacing: 0) {
-            Button {
-                context.folds.set("subagent/\(subagent.sessionId)", !open)
-            } label: {
-                HStack(spacing: 8) {
-                    AgentMark(provider: context.provider, size: 16)
-                    Text(subagent.name).font(Theme.ui(12.5, .semibold)).foregroundStyle(palette.ink).lineLimit(1)
-                        .frame(maxWidth: 120, alignment: .leading).fixedSize()
-                    Text(subagent.headline).font(Theme.ui(12.5)).foregroundStyle(palette.inkDim).lineLimit(1)
-                        .layoutPriority(-1)
-                    if let doing {
-                        Shimmer(text: doing, font: Theme.ui(12.5), color: palette.secondary).layoutPriority(-1)
-                    } else {
-                        SubagentEnd(state: subagent.state).fixedSize()
-                    }
-                    Spacer(minLength: 0)
-                    if let cost {
-                        Text(cost).font(Theme.ui(12)).monospacedDigit().foregroundStyle(palette.inkFaint).lineLimit(1)
-                            .fixedSize()
-                    }
-                    IconView(icon: Icons.chevron, size: 11).foregroundStyle(palette.inkDim)
-                        .rotationEffect(.degrees(open ? 90 : 0))
-                }
-                .padding(.horizontal, 12)
-                .frame(height: 34)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(ActiveFill(radius: 10))
-            .accessibilityLabel(
-                String(localized: "Subagent \(subagent.name), \(doing ?? ChatWords.subagent(subagent.state))")
-                    + (cost.map { ", \($0)" } ?? "")
-            )
-            .accessibilityValue(open ? "expanded" : "collapsed")
-            if open {
-                SubagentWork(subagent: subagent, running: running)
-                    .padding(.leading, 25)
-                    .padding(.trailing, 10)
-                    .padding(.top, 2)
-                    .padding(.bottom, 8)
-            }
-        }
-        .background(palette.raised.opacity(0.55), in: RoundedRectangle(cornerRadius: 10))
-        .padding(.vertical, 4)
-    }
-
-    static func cost(_ subagent: SubagentCard) -> String? {
-        var pieces: [String] = subagent.model.map { [modelName($0)] } ?? []
-        if let tokens = subagent.tokens, tokens > 0 {
-            pieces.append(String(localized: "\(Format.tokens(tokens)) tokens"))
-        }
-        if subagent.calls > 0 { pieces.append(ChatWords.callCount(subagent.calls)) }
-        return pieces.isEmpty ? nil : pieces.joined(separator: " · ")
-    }
-}
-
-/// What an opened subagent strip holds: the subagent's own rows, read only while it is open.
-private struct SubagentWork: View {
-    @Environment(\.palette) private var palette
-    @Environment(TranscriptContext.self) private var context
-    let subagent: SubagentCard
-    let running: Bool
-
-    var body: some View {
-        let parts = (context.subagentRows[subagent.sessionId] ?? []).flatMap(\.parts)
-        if parts.isEmpty {
-            Text("No output yet.").font(Theme.ui(12.5)).foregroundStyle(palette.inkFaint).padding(.vertical, 6)
-        } else {
-            Parts(id: "subagent/\(subagent.sessionId)", parts: parts, live: running)
-        }
-    }
-}
-
-/// A subagent's mark and word once it is not doing anything: done, failed, lost or stopped.
-private struct SubagentEnd: View {
-    @Environment(\.palette) private var palette
-    let state: SubagentState
-
-    var body: some View {
-        let loud = state == .failed || state == .disconnected
-        let tint =
-            switch state {
-            case .completed: palette.live.mixed(with: palette.inkFaint, 0.58)
-            case .failed, .disconnected: palette.danger
-            case .running: palette.accent.mixed(with: palette.inkFaint, 0.62)
-            default: palette.inkFaint
-            }
-        let icon =
-            switch state {
-            case .running: Icons.hourglass
-            case .completed: Icons.check
-            case .failed: Icons.warning
-            case .disconnected: Icons.plug
-            default: Icons.close
-            }
-        HStack(spacing: 6) {
-            IconView(icon: icon, size: 12).foregroundStyle(tint)
-            Text(ChatWords.subagent(state)).font(Theme.ui(12.5)).foregroundStyle(loud ? tint : palette.inkDim)
-        }
-    }
-}
-
 /// A trigger that came due: a webhook trigger renders as an event card with the sender's mark,
 /// its summary, and Prompt/Payload folds; a scheduled trigger folds to a line with its name.
 struct FiredTrigger: View {
@@ -778,19 +665,6 @@ private struct WebhookEventCard: View {
         let bytes = body.utf8.count
         if bytes < 1024 { return "\(bytes) B" }
         return String(format: "%.1f KB", Double(bytes) / 1024.0)
-    }
-}
-
-/// The line under the last row: Option A living matrix + shimmer activity bar.
-struct ActivityLine: View {
-    let provider: String
-    let doing: Doing
-    let since: Date
-    var agentId: String?
-    var chief = false
-
-    var body: some View {
-        LivingActivityLine(doing: doing, since: since)
     }
 }
 

@@ -300,7 +300,25 @@
     "shown": [],
     "calls": 10,
     "took": 5272,
-    "thought": false
+    "thought": false,
+    "did": [
+     {
+      "kind": "edited",
+      "count": 2
+     },
+     {
+      "kind": "ran",
+      "count": 4
+     },
+     {
+      "kind": "read",
+      "count": 3
+     },
+     {
+      "kind": "searched",
+      "count": 1
+     }
+    ]
    },
    "fromEvent": 3
   },
@@ -538,7 +556,25 @@
     ],
     "calls": 10,
     "took": 5272,
-    "thought": false
+    "thought": false,
+    "did": [
+     {
+      "kind": "edited",
+      "count": 2
+     },
+     {
+      "kind": "ran",
+      "count": 4
+     },
+     {
+      "kind": "read",
+      "count": 3
+     },
+     {
+      "kind": "searched",
+      "count": 1
+     }
+    ]
    },
    "fromEvent": 14
   },
@@ -586,7 +622,25 @@
     ],
     "calls": 10,
     "took": 5272,
-    "thought": false
+    "thought": false,
+    "did": [
+     {
+      "kind": "edited",
+      "count": 2
+     },
+     {
+      "kind": "ran",
+      "count": 4
+     },
+     {
+      "kind": "read",
+      "count": 3
+     },
+     {
+      "kind": "searched",
+      "count": 1
+     }
+    ]
    },
    "fromEvent": 25
   }
@@ -702,7 +756,7 @@
   },
   "toolu-01a1c9c0-f042-711d-9d40-d28139e45d04-8": {
    "output": {
-    "text": "FAIL src/auth/login.test.ts\n  \u25cf login form \u203a keeps its width on desktop\n\n    expect(received).toBe(expected)\n\n    Expected: \"480px\"\n    Received: \"100%\"\n\n      14 |   const form = render(<LoginForm />);\n    > 15 |   expect(width(form)).toBe('480px');\n\nTests: 1 failed, 11 passed, 12 total",
+    "text": "FAIL src/auth/login.test.ts\n  ● login form › keeps its width on desktop\n\n    expect(received).toBe(expected)\n\n    Expected: \"480px\"\n    Received: \"100%\"\n\n      14 |   const form = render(<LoginForm />);\n    > 15 |   expect(width(form)).toBe('480px');\n\nTests: 1 failed, 11 passed, 12 total",
     "cut": false
    }
   },
@@ -763,7 +817,7 @@
   },
   "toolu-01a1c9c0-f042-711d-9d40-d28139e45d04-10": {
    "output": {
-    "text": " PASS src/auth/login.test.ts\n  \u2713 login form \u203a case 1 (4ms)\n  \u2713 login form \u203a case 2 (5ms)\n  \u2713 login form \u203a case 3 (6ms)\n  \u2713 login form \u203a case 4 (7ms)\n  \u2713 login form \u203a case 5 (8ms)\n  \u2713 login form \u203a case 6 (9ms)\n  \u2713 login form \u203a case 7 (10ms)\n  \u2713 login form \u203a case 8 (11ms)\n  \u2713 login form \u203a case 9 (12ms)\n  \u2713 login form \u203a case 10 (13ms)\n  \u2713 login form \u203a case 11 (14ms)\n  \u2713 login form \u203a case 12 (15ms)\n\nTests: 12 passed, 12 total\nTime:  1.84 s",
+    "text": " PASS src/auth/login.test.ts\n  ✓ login form › case 1 (4ms)\n  ✓ login form › case 2 (5ms)\n  ✓ login form › case 3 (6ms)\n  ✓ login form › case 4 (7ms)\n  ✓ login form › case 5 (8ms)\n  ✓ login form › case 6 (9ms)\n  ✓ login form › case 7 (10ms)\n  ✓ login form › case 8 (11ms)\n  ✓ login form › case 9 (12ms)\n  ✓ login form › case 10 (13ms)\n  ✓ login form › case 11 (14ms)\n  ✓ login form › case 12 (15ms)\n\nTests: 12 passed, 12 total\nTime:  1.84 s",
     "cut": false
    }
   },

@@ -14,7 +14,6 @@ enum ChatDetailFolding {
         return start < messages.count ? start : nil
     }
 
-    /// Whether a part in the trailing live turn tucks behind the live activity bar while `Quiet` is collapsed.
     /// Whether a transcript part is a failed tool call (never tucked behind `Worked for Ns`).
     static func isToolFailure(_ part: ChatPart) -> Bool {
         guard case .tool(let tool) = part else { return false }
@@ -41,13 +40,17 @@ enum ChatDetailFolding {
         return messages[start...].contains { row in row.parts.contains(where: partTuckedWhileLive) }
     }
 
-    /// Latest non-empty thought in the trailing live turn, collapsed to one preview line.
+    /// The live turn's latest thought as one preview line, until the agent writes something after it.
     static func liveThoughtPeek(_ messages: [ChatMessage], running: Bool) -> String? {
         guard let start = liveTurnStart(messages, running: running) else { return nil }
         for row in messages[start...].reversed() {
             for part in row.parts.reversed() {
-                if case .thought(let thought) = part, let peek = thoughtPreview(thought.text) {
-                    return peek
+                switch part {
+                case .thought(let thought):
+                    if let peek = thoughtPreview(thought.text) { return peek }
+                case .text(let text):
+                    if thoughtPreview(text.text) != nil { return nil }
+                default: continue
                 }
             }
         }

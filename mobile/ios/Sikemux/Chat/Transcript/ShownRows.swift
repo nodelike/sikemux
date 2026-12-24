@@ -63,6 +63,27 @@ enum ShownRows {
         return found
     }
 
+    /// How wide the calls' verbs are in each of the agent's rows, the same down everything it did in one go.
+    static func verbs(_ rows: [ChatMessage]) -> [String: CGFloat] {
+        var found: [String: CGFloat] = [:]
+        for run in rows.split(whereSeparator: { $0.role != .assistant }) {
+            let width = TraceColumns.verb(run.flatMap(\.parts))
+            for row in run { found[row.id] = width }
+        }
+        return found
+    }
+
+    /// The parts of a row whose work is open that its line would fold, which stand beside the spine.
+    static func beside(_ row: ChatMessage, live: Bool) -> Set<String> {
+        if let fold = row.fold {
+            return Set(row.parts.enumerated().filter { !fold.shown.contains($0.offset) }.map(\.element.id))
+        }
+        guard live else { return [] }
+        return Set(
+            row.parts.filter { ChatDetailFolding.partTuckedWhileLive($0) || ChatDetailFolding.isToolFailure($0) }
+                .map(\.id))
+    }
+
     static func fold(
         _ row: ChatMessage, detail: ChatDetail = .quiet, liveTuck: Bool = false, stretches: Set<String> = [],
         _ open: (String) -> Bool, _ run: TeamRow?

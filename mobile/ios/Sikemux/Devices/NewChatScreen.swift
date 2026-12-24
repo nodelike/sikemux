@@ -156,13 +156,12 @@ private struct NewChatContent: View {
                         IconButton(icon: Icons.moreVertical, label: "Chat settings") { sheet = .settings }
                     }
                 })
-            if let sending, let launcher, let context {
+            if let sending, launcher != nil, let context {
                 VStack(alignment: .leading, spacing: 12) {
                     Spacer()
                     TranscriptMessage(message: sending.message, look: RowLook(unsent: Unsent(state: .sending)))
-                    ActivityLine(
-                        provider: launcher.provider, doing: Doing(step ?? String(localized: "Starting")),
-                        since: sending.since)
+                    LiveTurnLine(
+                        live: LiveLine(doing: Doing(step ?? String(localized: "Starting")), since: sending.since))
                 }
                 .environment(context)
                 .padding(.horizontal, 18)

@@ -9,10 +9,10 @@ struct StretchTrace: View {
     let detail: ChatDetail
 
     var body: some View {
-        let word = TraceColumns.word(stretch.wakes ?? [])
+        let verb = TraceColumns.verb(stretch.wakes ?? [])
         VStack(alignment: .leading, spacing: 9) {
             ForEach(stretch.wakes ?? [], id: \.id) { wake in
-                WakeView(wake: wake, detail: detail, word: word)
+                WakeView(wake: wake, detail: detail, verb: verb)
             }
         }
         .padding(.top, 4)
@@ -20,8 +20,7 @@ struct StretchTrace: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .backgroundPreferenceValue(SpineNodes.self) { nodes in
             GeometryReader { size in
-                // Down the middle of the marks, on whole pixels so it stays one crisp line.
-                Spine(nodes: nodes.map { size[$0] }, x: ((WakeNode.width - 1) / 2 * scale).rounded() / scale)
+                Spine(nodes: nodes.map { size[$0] }, x: TraceColumns.spine(scale: scale))
                     .fill(palette.borderStrong)
             }
         }
@@ -59,7 +58,7 @@ private struct WakeView: View {
     @Environment(TranscriptContext.self) private var context
     let wake: WorkWake
     let detail: ChatDetail
-    let word: CGFloat
+    let verb: CGFloat
 
     var body: some View {
         let entries = (wake.entries ?? []).filter(\.draws)
@@ -70,7 +69,7 @@ private struct WakeView: View {
             if detail == .compact, !entries.isEmpty {
                 Button {
                     Haptics.select()
-                    context.folds.set(key, !open)
+                    context.fold(key, !open)
                 } label: {
                     head.padding(.horizontal, 6).contentShape(Rectangle())
                 }
@@ -81,18 +80,18 @@ private struct WakeView: View {
                 head
             }
             if open, !entries.isEmpty {
-                WakeEntries(entries: entries, whole: detail == .full, word: word)
-                    .padding(.leading, WakeNode.width + 8)
+                WakeEntries(entries: entries, verb: verb)
+                    .padding(.leading, TraceColumns.inset)
             }
         }
     }
 
-    /// A line for each thing that woke the agent, the last one carrying how the wake went.
+    /// A line for each thing that woke the agent, the last one saying whether it replied and when it woke.
     private var head: some View {
         let causes: [WakeCause?] = wake.causes.flatMap { $0.isEmpty ? nil : $0 } ?? [nil]
         return VStack(alignment: .leading, spacing: 3) {
             ForEach(Array(causes.enumerated()), id: \.offset) { at, cause in
-                HStack(spacing: 8) {
+                HStack(spacing: TraceColumns.gap) {
                     WakeNode(cause: cause)
                     WakeTitle(cause: cause).frame(maxWidth: .infinity, alignment: .leading)
                     if at == causes.count - 1 { meta }
@@ -104,16 +103,13 @@ private struct WakeView: View {
     }
 
     private var meta: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: TraceColumns.gap) {
             if wake.replied == true {
                 Text("replied").font(Theme.ui(11.5, .medium)).foregroundStyle(palette.secondary)
             }
             if let at = wake.at {
                 Text(ChatWords.timeOfDay(at)).font(Theme.mono(10.5)).foregroundStyle(palette.inkFaint)
-            }
-            if let took = wake.took {
-                Text(ChatWords.duration(ms: Double(took))).font(Theme.mono(10.5)).foregroundStyle(palette.tertiary)
-                    .frame(minWidth: TraceColumns.took, alignment: .trailing)
+                    .frame(minWidth: TraceColumns.time, alignment: .trailing)
             }
         }
         .lineLimit(1)
@@ -124,9 +120,6 @@ private struct WakeView: View {
 /// What woke the agent, as its mark on the hairline: a trigger's timer, the sender's own mark, Sikemux's S, or a dot
 /// for a cause this build does not know.
 private struct WakeNode: View {
-    /// As wide as the mark on the line a stretch folds behind, so the hairline drops from it.
-    static let width: CGFloat = 17
-
     @Environment(\.palette) private var palette
     @Environment(\.crew) private var crew
     let cause: WakeCause?
@@ -135,7 +128,7 @@ private struct WakeNode: View {
         Group {
             switch cause?.kind {
             case .trigger:
-                IconView(icon: Icons.timer, size: 12.5).foregroundStyle(palette.cmd)
+                IconView(icon: Icons.timer, size: 12.5).foregroundStyle(palette.inkDim)
             case .mail:
                 AgentFaceView(
                     agentId: cause?.agentId, provider: cause?.cli ?? crew?.agent(cause?.agentId)?.provider ?? "",
@@ -146,7 +139,7 @@ private struct WakeNode: View {
                 Circle().fill(palette.inkFaint).frame(width: 5, height: 5)
             }
         }
-        .frame(width: Self.width, height: 18)
+        .frame(width: TraceColumns.slot, height: 18)
         .anchorPreference(key: SpineNodes.self, value: .bounds) { [$0] }
         .accessibilityHidden(true)
     }
@@ -166,14 +159,14 @@ private struct WakeTitle: View {
                 Text(sender).font(Theme.ui(12.5)).foregroundStyle(palette.tertiary).layoutPriority(1)
             }
             Text(known?.title ?? String(localized: "Background wake"))
-                .font(Theme.ui(12.5, .medium)).foregroundStyle(palette.secondary)
+                .font(Theme.ui(12.5, .medium)).foregroundStyle(palette.ink)
         }
         .lineLimit(1)
     }
 }
 
 extension Folds {
-    /// What a quiet stretch's trace opens: a wake's entries in `Compact`, a long thought, and what a call did.
+    /// What opened work opens in turn: a wake's entries in `Compact`, a long thought, and what a call did.
     static func wake(_ id: String) -> String { "wake:\(id)" }
     static func more(_ part: String) -> String { "more:\(part)" }
     static func call(_ id: String) -> String { "call:\(id)" }

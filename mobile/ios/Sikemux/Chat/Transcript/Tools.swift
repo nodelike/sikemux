@@ -2,17 +2,18 @@ import SwiftUI
 
 typealias ToolPart = ChatPart.Tool
 
-/// Groups a message's parts: consecutive calls share one group, and so do consecutive pages the agent showed.
+/// What a message draws, in order: a call is a row of its own, and pages the agent showed one after another share a card.
 /// A page, a GIF or a message in `apart` draws in its call's place and is part of the reply.
 enum PartGroup: Identifiable {
-    case tools(String, [ToolPart])
+    case call(ToolPart)
     case pages(String, [PageRef])
     case deliverables(String, DeliverableSet)
     case part(ChatPart)
 
     var id: String {
         switch self {
-        case .tools(let id, _), .pages(let id, _), .deliverables(let id, _): id
+        case .call(let part): part.id
+        case .pages(let id, _), .deliverables(let id, _): id
         case .part(let part): part.id
         }
     }
@@ -29,11 +30,7 @@ enum PartGroup: Identifiable {
             } else if case .tool(let tool) = part, let set = tool.deliverables, !set.items.isEmpty {
                 groups.append(.deliverables(tool.id, set))
             } else if case .tool(let tool) = part, tool.gif == nil, tool.sent == nil || !apart.contains(tool.id) {
-                if case .tools(let id, let tools) = groups.last {
-                    groups[groups.count - 1] = .tools(id, tools + [tool])
-                } else {
-                    groups.append(.tools(tool.id, [tool]))
-                }
+                groups.append(.call(tool))
             } else {
                 groups.append(.part(part))
             }
@@ -98,181 +95,21 @@ func toolLook(_ tool: ToolCall, _ palette: Palette) -> (IconDef, Color) {
 /// Counts up in whole seconds, so the tick redraws this label and nothing around it.
 struct LiveSeconds: View {
     let since: Date
-    var spent: Double = 0
     let font: Font
     let color: Color
 
     var body: some View {
         TimelineView(.periodic(from: since, by: 1)) { context in
-            Text(
-                ChatWords.elapsed(
-                    seconds: max(0, Int((spent / 1000 + context.date.timeIntervalSince(since)).rounded(.down))))
-            )
-            .font(font)
-            .foregroundStyle(color)
-            .monospacedDigit()
+            Text(ChatWords.elapsed(seconds: max(0, Int(context.date.timeIntervalSince(since)))))
+                .font(font)
+                .foregroundStyle(color)
+                .monospacedDigit()
         }
     }
 }
 
 extension ToolPart {
     var startDate: Date? { startedAt.map { Format.date(millis: $0) } }
-
-    /// A call the turn cut off has a duration, but printing it would read as a call that ran that long and then
-    /// finished, so it says why it stopped.
-    var elapsed: String? {
-        if tool.status == .cancelled { return String(localized: "stopped") }
-        guard let startedAt, let endedAt else { return nil }
-        return ChatWords.duration(ms: Double(endedAt - startedAt))
-    }
-}
-
-/// A run of calls stays open while the agent is still adding to it, as on the Mac, and folds once something follows
-/// it or the turn ends. While a call runs, the header says what the agent said it is for.
-struct ToolGroup: View {
-    @Environment(\.palette) private var palette
-    @Environment(TranscriptContext.self) private var context
-    let id: String
-    let parts: [ToolPart]
-    let live: Bool
-
-    var body: some View {
-        let current = parts.first { $0.tool.running }
-        let said = current?.tool.description
-        let spent = parts.reduce(0.0) { total, part in
-            guard let startedAt = part.startedAt, let endedAt = part.endedAt else { return total }
-            return total + Double(endedAt - startedAt)
-        }
-        let kindWidth = CGFloat(min(16, max(4, parts.map { ChatWords.toolKind($0.tool).count }.max() ?? 4))) * 6.9 + 1
-        let hasFailure = parts.contains(where: ChatDetailFolding.isToolFailure)
-        let defaultOpen: Bool =
-            switch context.detail.normalized {
-            case .full: true
-            case .compact: hasFailure
-            case .quiet, .unknown: live || current != nil || hasFailure
-            }
-        let open = context.folds.isOpen(id, defaultOpen)
-        let total = parts.reduce(0) { $0 + ($1.tool.row.times ?? 1) }
-        let calls = ChatWords.calls(total)
-        VStack(alignment: .leading, spacing: 0) {
-            Button {
-                context.folds.set(id, !open)
-            } label: {
-                HStack(spacing: 8) {
-                    if current != nil {
-                        Shimmer(
-                            text: said ?? calls, font: Theme.ui(12.5),
-                            color: said != nil ? palette.secondary : palette.inkDim)
-                    } else {
-                        Text(calls).font(Theme.ui(12.5)).foregroundStyle(palette.inkDim).lineLimit(1)
-                    }
-                    if said != nil, total > 1 {
-                        Text(ChatWords.callCount(total)).font(Theme.mono(11)).foregroundStyle(palette.inkDim)
-                    }
-                    if let current {
-                        LiveSeconds(
-                            since: current.startDate ?? Date(), spent: spent, font: Theme.mono(11),
-                            color: palette.inkDim
-                        )
-                        .id(current.id)
-                    } else if spent > 0 {
-                        Text(ChatWords.duration(ms: spent)).font(Theme.mono(11)).foregroundStyle(palette.inkDim)
-                    }
-                    IconView(icon: Icons.chevron, size: 11)
-                        .foregroundStyle(palette.inkDim)
-                        .opacity(0.7)
-                        .rotationEffect(.degrees(open ? 90 : 0))
-                }
-                .frame(minHeight: 24)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(current != nil ? String(localized: "\(said ?? calls), running") : said ?? calls)
-            .accessibilityValue(open ? "expanded" : "collapsed")
-            if open {
-                VStack(alignment: .leading, spacing: 0) {
-                    ForEach(Array(parts.enumerated()), id: \.element.id) { index, part in
-                        ToolRowView(part: part, last: index == parts.count - 1, group: id, kindWidth: kindWidth)
-                    }
-                }
-                .padding(.leading, 6)
-            }
-        }
-        .padding(.vertical, 6)
-    }
-}
-
-private struct ToolRowView: View {
-    @Environment(\.palette) private var palette
-    @Environment(TranscriptContext.self) private var context
-    let part: ToolPart
-    let last: Bool
-    let group: String
-    let kindWidth: CGFloat
-
-    var body: some View {
-        let tool = part.tool
-        let (icon, color) = toolLook(tool, palette)
-        let running = tool.running
-        let command = part.command
-        let opens = part.opens
-        let open = context.folds.isOpen("\(group)/\(part.id)", false)
-        VStack(alignment: .leading, spacing: 0) {
-            Button {
-                if opens { context.folds.set("\(group)/\(part.id)", !open) }
-            } label: {
-                HStack(spacing: 8) {
-                    Rectangle().fill(palette.treeTick).frame(width: 10, height: 1).opacity(last ? 0 : 1)
-                    IconView(icon: icon, size: 12).foregroundStyle(color)
-                    Text(ChatWords.toolKind(tool)).font(Theme.mono(11.5)).foregroundStyle(color).lineLimit(1)
-                        .frame(minWidth: kindWidth, alignment: .leading)
-                    ToolAbout(tool: tool)
-                    HStack(spacing: 6) {
-                        if let diff = part.diff {
-                            DiffText.counts(adds: diff.adds, dels: diff.dels, palette)
-                                .font(Theme.mono(10.5))
-                        }
-                        if let times = part.tool.row.times {
-                            Text("×\(times)").font(Theme.mono(10.5)).foregroundStyle(palette.inkDim)
-                        }
-                        if running {
-                            LiveSeconds(since: part.startDate ?? Date(), font: Theme.mono(10.5), color: palette.inkDim)
-                        } else if let elapsed = part.elapsed {
-                            Text(elapsed).font(Theme.mono(10.5)).foregroundStyle(palette.inkDim)
-                        }
-                        if opens {
-                            IconView(icon: Icons.chevron, size: 10)
-                                .foregroundStyle(palette.inkDim)
-                                .opacity(open ? 1 : 0.55)
-                                .rotationEffect(.degrees(open ? 90 : 0))
-                        }
-                    }
-                }
-                .frame(minHeight: 22)
-                .background(alignment: .leading) { Spine(last: last) }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .allowsHitTesting(opens || !(tool.row.agents ?? []).isEmpty)
-            .accessibilityLabel(
-                tool.status == .failed
-                    ? String(localized: "\(ChatWords.toolKind(tool)) \(tool.row.target), failed")
-                    : running
-                        ? String(localized: "\(ChatWords.toolKind(tool)) \(tool.row.target), running")
-                        : "\(ChatWords.toolKind(tool)) \(tool.row.target)"
-            )
-            if open {
-                ToolDetailView(part: part, command: command, group: group)
-                    .padding(.leading, 18)
-                    .padding(.top, 2)
-                    .padding(.bottom, 6)
-                    .background(alignment: .leading) {
-                        if !last { Rectangle().fill(palette.treeSpine).frame(width: 1) }
-                    }
-            }
-        }
-        .opacity(tool.status == .cancelled ? 0.6 : 1)
-    }
 }
 
 /// What a call was about, on one line as wide as its row leaves it: the agents it reached, or its target with a path
@@ -409,27 +246,4 @@ func modelName(_ model: String) -> String {
         }
     }
     return bare
-}
-
-/// The line down a run of calls; the last row's bends into its tick, ending on the row's middle like the Mac's.
-private struct Spine: View {
-    @Environment(\.palette) private var palette
-    let last: Bool
-
-    var body: some View {
-        GeometryReader { size in
-            if last {
-                Path { path in
-                    path.move(to: CGPoint(x: 0.5, y: 0))
-                    path.addLine(to: CGPoint(x: 0.5, y: size.size.height / 2 - 4))
-                    path.addQuadCurve(
-                        to: CGPoint(x: 4.5, y: size.size.height / 2), control: CGPoint(x: 0.5, y: size.size.height / 2))
-                    path.addLine(to: CGPoint(x: 10, y: size.size.height / 2))
-                }
-                .stroke(palette.treeSpine, lineWidth: 1)
-            } else {
-                Rectangle().fill(palette.treeSpine).frame(width: 1)
-            }
-        }
-    }
 }

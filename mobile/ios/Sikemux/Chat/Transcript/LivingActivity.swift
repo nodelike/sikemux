@@ -40,152 +40,170 @@ struct LivingMatrix: View {
     }
 }
 
-/// Live activity bar under the last transcript row (Option A: Living Matrix + Shimmer + fading thought peek).
-struct LivingActivityLine: View {
+/// The one line work folds behind, the same shape while it runs and once it settled: a mark, what it says, a chevron
+/// right after the words, and a hairline as wide as the column. The turn's end changes the words and nothing moves.
+private struct FoldLine<Mark: View, Words: View>: View {
     @Environment(\.palette) private var palette
-    let doing: Doing
-    let since: Date
-    var expandable = false
-    var open = false
-    var thoughtPeek: String?
-    var onToggle: (() -> Void)?
+    let open: Bool
+    let label: String
+    /// Nil where the line has nothing to open.
+    let onToggle: (() -> Void)?
+    @ViewBuilder let mark: Mark
+    @ViewBuilder let words: Words
 
     var body: some View {
-        let content = VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 9) {
-                LivingMatrix()
-                Shimmer(text: doing.verb, font: Theme.ui(13, .medium), color: palette.ink).fixedSize()
-                if let what = doing.what {
-                    Text(what)
-                        .font(doing.typed ? Theme.mono(12) : Theme.ui(12.5))
-                        .foregroundStyle(palette.secondary)
-                        .lineLimit(1)
-                        .layoutPriority(-1)
-                }
-                TimelineView(.periodic(from: since, by: 1)) { timeline in
-                    let seconds = Int(timeline.date.timeIntervalSince(since).rounded())
-                    if seconds > 0 {
-                        Text("· \(ChatWords.duration(ms: Double(seconds) * 1000))")
-                            .font(Theme.mono(11))
-                            .monospacedDigit()
-                            .foregroundStyle(palette.inkFaint)
-                            .fixedSize()
-                    }
-                }
-                if expandable {
-                    Spacer(minLength: 4)
-                    IconView(icon: Icons.chevron, size: 10)
-                        .foregroundStyle(palette.tertiary)
-                        .rotationEffect(.degrees(open ? 90 : 0))
-                }
-            }
-            if !open, let peek = thoughtPeek, !peek.isEmpty {
-                Text(peek)
-                    .font(Theme.ui(12))
-                    .foregroundStyle(palette.tertiary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .padding(.leading, 20)
-                    .transition(.opacity)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.vertical, 6)
-        .padding(.horizontal, expandable ? 6 : 0)
-        .contentShape(Rectangle())
-
-        Group {
-            if expandable, let onToggle {
+        VStack(alignment: .leading, spacing: 0) {
+            if let onToggle {
                 Button {
                     Haptics.select()
                     onToggle()
                 } label: {
-                    content
+                    line
                 }
                 .buttonStyle(ActiveFill(radius: 8))
                 .padding(.horizontal, -6)
+                .accessibilityLabel(label)
                 .accessibilityValue(open ? "expanded" : "collapsed")
             } else {
-                content
+                line.padding(.horizontal, -6)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(label)
+            }
+            Rectangle().fill(palette.ink.opacity(0.14)).frame(height: 1).padding(.bottom, open ? 0 : 8)
+        }
+    }
+
+    private var line: some View {
+        HStack(spacing: TraceColumns.gap) {
+            mark.frame(width: TraceColumns.slot, height: TraceColumns.slot)
+            words
+            if onToggle != nil {
+                IconView(icon: Icons.chevron, size: 10).opacity(0.7).rotationEffect(.degrees(open ? 90 : 0))
             }
         }
-        .padding(.top, 10)
-        .padding(.bottom, 4)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(doing.what.map { "\(doing.verb) \($0)" } ?? doing.verb)
+        .font(Theme.ui(12.5, .medium))
+        .foregroundStyle(palette.ink.mixed(with: palette.inkDim, 0.6))
+        .lineLimit(1)
+        .frame(maxWidth: .infinity, minHeight: 24, alignment: .leading)
+        .padding(.top, 13)
+        .padding(.bottom, 7)
+        .padding(.horizontal, 6)
+        .contentShape(Rectangle())
     }
 }
 
-/// A finished answer's work, folded to one line above what it left in view in `Quiet` mode, as on the Mac: the agent's
-/// mark, how long it worked and with how many tool calls, over a hairline. A quiet stretch also counts its background
-/// wakes and the messages among them. A tap opens it where it is.
-struct WorkSummary: View {
+/// What a running turn's line says.
+struct LiveLine: Equatable {
+    /// Nil while nothing names it, as when the agent writes its reply.
+    var doing: Doing?
+    /// When the turn began.
+    var since: Date
+    /// The start of its newest thought, until its reply begins.
+    var peek: String?
+}
+
+extension LiveLine {
+    /// What a running turn's line says, or nil while no turn runs or its own named step is said instead.
+    @MainActor
+    static func of(_ rows: ChatRows, detail: ChatDetail, stopping: Bool = false, asked: Bool = false, since: Date)
+        -> LiveLine?
+    {
+        guard rows.running || stopping else { return nil }
+        let quiet = detail.normalized == .quiet
+        if stopping { return LiveLine(doing: Doing(String(localized: "Stopping")), since: since) }
+        if !quiet, rows.head.turn?.on != nil { return nil }
+        return LiveLine(
+            doing: asked ? nil : ChatWords.doing(rows.head.activity), since: since,
+            peek: quiet ? ChatDetailFolding.liveThoughtPeek(rows.messages, running: rows.running) : nil)
+    }
+}
+
+/// A running turn's line: the moving mark, what the agent is doing and how long the turn has run.
+struct LiveTurnLine: View {
     @Environment(\.palette) private var palette
+    let live: LiveLine
+    var open = false
+    var onToggle: (() -> Void)?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            FoldLine(
+                open: open, label: live.doing.map { [$0.verb, $0.what ?? ""].joined(separator: " ") } ?? "Working",
+                onToggle: onToggle
+            ) {
+                LivingMatrix()
+            } words: {
+                TimelineView(.periodic(from: live.since, by: 1)) { timeline in
+                    words(seconds: Int(timeline.date.timeIntervalSince(live.since)))
+                }
+            }
+            if !open, let peek = live.peek {
+                Text(peek)
+                    .font(Theme.ui(12))
+                    .foregroundStyle(palette.tertiary)
+                    .lineLimit(1)
+                    .padding(.leading, TraceColumns.inset)
+                    .padding(.bottom, 8)
+            }
+        }
+    }
+
+    private func words(seconds: Int) -> some View {
+        let quiet = palette.ink.mixed(with: palette.inkDim, 0.6)
+        let spent = seconds > 0 ? ChatWords.elapsed(seconds: seconds) : nil
+        return HStack(spacing: 4) {
+            if let doing = live.doing {
+                Shimmer(text: doing.verb, font: Theme.ui(12.5, .medium), color: quiet).fixedSize()
+                if let what = doing.what {
+                    Text(what).font(doing.typed ? Theme.mono(11.5) : Theme.ui(12.5, .medium)).layoutPriority(-1)
+                }
+                if let spent { Text(verbatim: "· \(spent)").monospacedDigit().fixedSize() }
+            } else {
+                Shimmer(
+                    text: spent.map { String(localized: "Working for \($0)") } ?? String(localized: "Working"),
+                    font: Theme.ui(12.5, .medium).monospacedDigit(), color: quiet)
+            }
+        }
+    }
+}
+
+/// A finished turn's work, or a quiet stretch's, folded to one line above what it left in view in `Quiet`: the agent's
+/// mark, how long it took and what it did. A tap opens it where it is.
+struct WorkSummary: View {
     @Environment(TranscriptContext.self) private var context
     let fold: WorkFold
     let open: Bool
     let onToggle: () -> Void
 
     var body: some View {
-        let said = said(tight: 0)
-        VStack(alignment: .leading, spacing: 0) {
-            Button {
-                Haptics.select()
-                onToggle()
-            } label: {
-                HStack(spacing: 8) {
-                    OwnMark(agentId: context.agentId, provider: context.provider, chief: context.chief, size: 17)
-                    // A phone too narrow for the whole line says less of it, a step at a time.
-                    ViewThatFits(in: .horizontal) {
-                        line(said)
-                        line(self.said(tight: 1))
-                        line(self.said(tight: 2))
-                        line(self.said(tight: 3))
-                    }
-                    IconView(icon: Icons.chevron, size: 10).opacity(0.7).rotationEffect(.degrees(open ? 90 : 0))
-                }
-                .font(Theme.ui(12.5))
-                .foregroundStyle(palette.ink.mixed(with: palette.inkDim, 0.6))
-                .frame(height: 24)
-                .padding(.horizontal, 6)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(ActiveFill(radius: 6))
-            .padding(.leading, -6)
-            .accessibilityLabel(said.joined(separator: ", "))
-            .accessibilityValue(open ? "expanded" : "collapsed")
-            Rectangle().fill(palette.ink.opacity(0.14)).frame(height: 1).padding(.top, 4)
-        }
-        .padding(.top, 8)
-        .padding(.bottom, 4)
-    }
-
-    private func line(_ said: [String]) -> some View {
-        HStack(spacing: 8) {
-            ForEach(Array(said.enumerated()), id: \.offset) { at, word in
-                if at > 0 { Text(verbatim: "·").padding(.horizontal, -2) }
-                // Where nothing fits, the last words give way first.
-                Text(word).layoutPriority(Double(said.count - at))
+        FoldLine(open: open, label: said(tight: 0).joined(separator: ", "), onToggle: onToggle) {
+            OwnMark(
+                agentId: context.agentId, provider: context.provider, chief: context.chief, size: TraceColumns.slot)
+        } words: {
+            // A phone too narrow for the whole line says less of it, a step at a time, and never cuts a word.
+            ViewThatFits(in: .horizontal) {
+                ForEach(0..<6) { tight in Text(verbatim: said(tight: tight).joined(separator: " · ")) }
             }
         }
-        .lineLimit(1)
     }
 
-    /// What the line says. A stretch counts its wakes, its tool calls and the messages among what woke it; each
-    /// step of `tight` says less: `wakes` alone, then `calls` alone, then no messages.
+    /// What the line says. Each step of `tight` says less: no `N more`, one kind of work, `wakes` alone, no messages,
+    /// then only how long it took.
     private func said(tight: Int) -> [String] {
-        guard let stretch = fold.stretch else {
-            let worked = ChatWords.worked(fold.took, thought: fold.thought)
-            return fold.calls > 0 ? [worked, ChatWords.calls(fold.calls)] : [worked]
-        }
-        let wakes = stretch.wakes?.count ?? 0
-        let messages = stretch.messages ?? 0
-        let calls = tight > 1 ? ChatWords.callCount(stretch.calls) : ChatWords.calls(stretch.calls)
+        let stretch = fold.stretch
+        let wakes = stretch?.wakes?.count ?? 0
+        let messages = stretch?.messages ?? 0
         return [
-            ChatWords.worked(stretch.took, thought: false),
-            wakes > 0 ? ChatWords.wakes(wakes, short: tight > 0) : nil,
-            stretch.calls > 0 ? calls : nil,
-            messages > 0 && tight < 3 ? ChatWords.messages(messages) : nil,
+            ChatWords.settled(
+                stretch.map(\.took) ?? fold.took, thought: stretch == nil && fold.thought, stopped: fold.stopped == true
+            ),
+            wakes > 0 ? ChatWords.wakes(wakes, short: tight > 2) : nil,
+            tight < 5
+                ? ChatWords.did(
+                    stretch.map { $0.did ?? [] } ?? fold.did ?? [], calls: stretch?.calls ?? fold.calls,
+                    phrases: tight < 2 ? 2 : 1, rest: tight < 1)
+                : nil,
+            messages > 0 && tight < 4 ? ChatWords.messages(messages) : nil,
         ]
         .compactMap { $0 }
     }
