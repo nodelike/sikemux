@@ -76,12 +76,16 @@ internal class Router(
     }
 
     fun resetToHome(tab: HomeTab = HomeTab.Agents) {
+        closeSheets()
+        _activeTab.value = tab
+        _stack.value = listOf(Route.Home)
+    }
+
+    private fun closeSheets() {
         _accountSheetOpen.value = false
         _notifySheetOpen.value = false
         _stashSheetOpen.value = false
         _playbookSheetCore.value = null
-        _activeTab.value = tab
-        _stack.value = listOf(Route.Home)
     }
 
     fun openPlaybookSheet(core: String) {
@@ -161,11 +165,9 @@ internal class Router(
                 _notifySheetOpen.value = false
                 _stashSheetOpen.value = true
             }
-            is DeepLinkTarget.OpenServerInvite -> {
-                onServerInvite(target.invite)
-                _accountSheetOpen.value = true
-            }
+            is DeepLinkTarget.OpenServerInvite -> onServerInvite(target.invite)
             is DeepLinkTarget.OpenRoute -> {
+                closeSheets()
                 target.selectCore?.let { selectHost(ActiveHostSelection.Single(it)) }
                 target.selectTab?.let { _activeTab.value = it }
                 if (target.route == Route.Home) {

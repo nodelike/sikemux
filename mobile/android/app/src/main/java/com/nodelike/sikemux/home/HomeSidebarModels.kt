@@ -9,15 +9,12 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
@@ -25,10 +22,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.nodelike.sikemux.core.AgentGroup
 import com.nodelike.sikemux.core.HostKind
-import com.nodelike.sikemux.core.LocalOrgLogos
 import com.nodelike.sikemux.core.ProjectInfo
 import com.nodelike.sikemux.core.SharedOrg
 import com.nodelike.sikemux.core.TurnState
+import com.nodelike.sikemux.core.orgLogo
 import com.nodelike.sikemux.design.BrandMark
 import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxTheme
@@ -150,6 +147,7 @@ data class HomeSidebarData(
     val allArtifactsCount: Int = 0,
     val totalAsksCount: Int = 0,
     val projects: List<SidebarProject> = emptyList(),
+    val orgs: List<SidebarOrg> = emptyList(),
     val selectedProjectKey: String? = null,
     val hosts: List<SidebarHost> = emptyList(),
     val singleHost: Boolean = true,
@@ -198,15 +196,6 @@ fun ProjectGlyph(
     } else {
         BrandMark(vector = PhoneIcons.Folder, size = size, tint = palette.live, modifier = modifier)
     }
-}
-
-@Composable
-private fun orgLogo(logo: String?): ImageBitmap? {
-    val logos = LocalOrgLogos.current ?: return null
-    if (logo.isNullOrBlank()) return null
-    LaunchedEffect(logo) { logos.want(logo) }
-    val loaded by logos.logos.collectAsState()
-    return loaded[logo]
 }
 
 private fun orgHueDegrees(orgId: String): Float {

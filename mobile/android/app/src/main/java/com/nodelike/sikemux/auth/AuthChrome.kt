@@ -33,6 +33,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.TextStyle
@@ -189,11 +190,19 @@ fun AuthField(
     autoFocus: Boolean = false,
     secret: Boolean = false,
     textStyle: TextStyle = SikemuxTheme.typography.body,
+    roomy: Boolean = false,
 ) {
     val palette = SikemuxTheme.palette
     val focus = remember { FocusRequester() }
+    var focused by remember { mutableStateOf(false) }
     var shown by rememberSaveable { mutableStateOf(false) }
-    val shape = RoundedCornerShape(SikemuxRadius.row)
+    val shape = RoundedCornerShape(if (roomy) 13.dp else SikemuxRadius.row)
+    val border =
+        when {
+            !roomy -> palette.border
+            focused -> palette.accent
+            else -> palette.borderStrong
+        }
     if (autoFocus) LaunchedEffect(Unit) { focus.requestFocus() }
     BasicTextField(
         value = value,
@@ -205,16 +214,16 @@ fun AuthField(
         keyboardOptions = keyboard,
         keyboardActions = KeyboardActions { onDone() },
         visualTransformation = if (secret && !shown) PasswordVisualTransformation() else VisualTransformation.None,
-        modifier = modifier.fillMaxWidth().focusRequester(focus),
+        modifier = modifier.fillMaxWidth().focusRequester(focus).onFocusChanged { focused = it.isFocused },
         decorationBox = { field ->
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s2h),
                 modifier =
                     Modifier
-                        .heightIn(min = 50.dp)
+                        .heightIn(min = if (roomy) 52.dp else 50.dp)
                         .background(palette.raised, shape)
-                        .border(1.dp, palette.border, shape)
+                        .border(1.dp, border, shape)
                         .padding(horizontal = SikemuxSpace.s3h),
             ) {
                 icon?.let {

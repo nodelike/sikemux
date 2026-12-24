@@ -5,6 +5,7 @@ import androidx.compose.runtime.Stable
 import com.nodelike.sikemux.core.AuthMode
 import com.nodelike.sikemux.core.RevokeReason
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -15,24 +16,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
-import kotlinx.serialization.Serializable
-import kotlinx.serialization.SerializationException
 import okhttp3.OkHttpClient
 import kotlin.random.Random
-
-@Serializable
-private data class Saved(
-    val sessionId: String,
-    val user: ClerkUser,
-    val signedInWith: String? = null,
-)
-
-private fun decodeSaved(raw: String): Saved? =
-    try {
-        accountJson.decodeFromString(Saved.serializer(), raw)
-    } catch (ignored: SerializationException) {
-        null
-    }
 
 @Stable
 class AccountStore(
@@ -121,7 +106,16 @@ class AccountStore(
         prompt: String? = null,
     ) {
         val oidc = oidcClient ?: throw AccountProblem(null, "oidc_unconfigured", "OIDC is not configured.")
-        activateOidc(oidc.signIn(activity, prompt))
+        val before = oidc.savedSession()?.user?.id
+        val session = oidc.signIn(activity, prompt)
+        if (before != null && before != session.user.id) {
+            retry?.cancel()
+            live.forget()
+            cleanup.forgetServerData()
+            signer.rotate()
+            mutableState.value = AccountState.Loading
+        }
+        activateOidc(session)
     }
 
     fun activateOidc(session: OidcSession) {
@@ -133,23 +127,27 @@ class AccountStore(
     }
 
     suspend fun token(fresh: Boolean = false): String? {
+        if (state.value is AccountState.Expired) return null
         val oidc = oidcClient
-        val fetcher: suspend () -> String =
-            if (oidc != null) {
-                if (oidcUser == null && oidc.savedSession() == null) return null
-                suspend { oidc.token(fresh) }
-            } else {
-                val session = sessionId ?: return null
-                suspend { clerk.token(session, fresh) }
-            }
+        if (oidc != null && oidcUser == null && oidc.savedSession() == null) return null
         return try {
-            fetcher()
+            if (oidc != null) oidc.token(fresh) else sessionId?.let { clerk.token(it, fresh) }
         } catch (problem: AccountProblem) {
-            if (problem.status == AccountProblem.UNAUTHORIZED || problem.status == AccountProblem.NOT_FOUND) {
-                signOutHere(confirmed = false)
+            val refused = problem.status == AccountProblem.UNAUTHORIZED
+            when {
+                oidc != null -> if (refused) expire()
+                refused || problem.status == AccountProblem.NOT_FOUND -> signOutHere(confirmed = false)
             }
             throw problem
         }
+    }
+
+    private fun expire() {
+        val profile = currentProfile ?: return
+        retry?.cancel()
+        live.stop()
+        oidcUser = null
+        mutableState.update { AccountState.Expired(profile, signedInHostsOf(it)) }
     }
 
     suspend fun signOut() {
@@ -170,13 +168,14 @@ class AccountStore(
         if (!leaving.tryLock()) return
         try {
             retry?.cancel()
-            live.stop()
-            live.forgetCursor()
-            cleanup.forgetAccountData()
+            live.forget()
+            // Giving up on a first sign-in is not signing out, so the rest of the phone stays as it was.
+            if (state.value.hasAccount) cleanup.forgetAccountData()
             if (!confirmed) signer.rotate()
             val oidc = oidcClient
             if (oidc != null) {
-                oidc.logout()
+                // Forgets the session before this returns; only telling the server is left to finish later.
+                scope.launch(start = CoroutineStart.UNDISPATCHED) { oidc.logout() }
             } else {
                 sessionId?.let { runCatching { clerk.removeSession(it) } }
                 clerk.forget()
@@ -244,7 +243,7 @@ class AccountStore(
 
     fun foreground() {
         inFront = true
-        if (registered) live.start() else retryRegistration()
+        if (registered) live.start() else retryRegistration(quiet = true)
     }
 
     fun background() {
@@ -254,14 +253,18 @@ class AccountStore(
     }
 
     fun networkBack() {
-        if (!registered) return retryRegistration()
-        live.nudge()
-        hosts.retry()
+        if (registered) {
+            live.nudge()
+            hosts.retry()
+        } else {
+            retryRegistration(quiet = true)
+        }
     }
 
-    fun retryRegistration() {
+    fun retryRegistration(quiet: Boolean = false) {
         if (currentUserId == null || registered) return
         retry?.cancel()
+        if (!quiet) attempt = 0
         scope.launch { register() }
     }
 
@@ -282,7 +285,7 @@ class AccountStore(
         user = signedIn
         oidcUser = null
         signedInWith = provider
-        secrets.write(savedKey, accountJson.encodeToString(Saved.serializer(), Saved(session, signedIn, provider)))
+        secrets.write(savedKey, SavedAccount(session, signedIn, provider).encoded())
         scope.launch { follow(signedIn) }
     }
 
@@ -300,17 +303,9 @@ class AccountStore(
         sessionId = active.id
         user = signedIn
         val via = signedInWith
-        secrets.write(savedKey, accountJson.encodeToString(Saved.serializer(), Saved(active.id, signedIn, via)))
+        secrets.write(savedKey, SavedAccount(active.id, signedIn, via).encoded())
         val refreshed = AccountProfile.of(signedIn, via)
-        mutableState.update { current ->
-            when (current) {
-                is AccountState.SignedIn -> current.copy(profile = refreshed)
-                is AccountState.Confirming -> current.copy(profile = refreshed)
-                is AccountState.Folding -> current.copy(profile = refreshed)
-                is AccountState.Deleted -> current.copy(profile = refreshed)
-                else -> current
-            }
-        }
+        mutableState.update { it.withProfile(refreshed) }
     }
 
     private val follow: suspend (ClerkUser) -> Unit = { signedIn ->
@@ -345,6 +340,7 @@ class AccountStore(
                     fold = fold,
                     signer = signer,
                     mutableState = mutableState,
+                    quiet = attempt > 0,
                 )
         ) {
             is RegisterOutcome.Registered -> {
@@ -387,6 +383,8 @@ class AccountStore(
         }
 
         override fun ready() = hosts.retry()
+
+        override fun lost() = hosts.read()
 
         override fun gone(reason: RevokeReason) {
             scope.launch { signOutHere(FarewellReason.of(reason), confirmed = true) }

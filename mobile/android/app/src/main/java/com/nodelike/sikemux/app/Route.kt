@@ -57,7 +57,11 @@ sealed interface Route {
 
     data object DeleteAccount : Route
 
-    data object SignIn : Route
+    data class SignIn(
+        val email: String? = null,
+    ) : Route
+
+    data object Servers : Route
 }
 
 @Immutable
@@ -112,15 +116,16 @@ internal object DeepLinkParser {
                 DeepLinkTarget.OpenRoute(
                     Route.HostSignIn(
                         code = uri.getQueryParameter("code"),
-                        serverOrigin = ServerInviteUri.extractServerOrigin(uri.toString()),
+                        serverOrigin = ServerInviteUri.extractServerOrigin(uri.encodedQuery),
                     ),
                 )
             "delete-account" -> DeepLinkTarget.OpenRoute(Route.DeleteAccount)
-            "sign-in" -> DeepLinkTarget.OpenRoute(Route.SignIn)
+            "sign-in", "signin" -> DeepLinkTarget.OpenRoute(Route.SignIn(uri.getQueryParameter("email")))
+            "servers" -> DeepLinkTarget.OpenRoute(Route.Servers)
             "share" -> {
                 val id = segments.firstOrNull()?.takeIf { it.isNotBlank() } ?: return null
                 val key = uri.fragment?.takeIf { it.isNotBlank() } ?: uri.getQueryParameter("key")
-                val origin = ServerInviteUri.extractServerOrigin(uri.toString())
+                val origin = ServerInviteUri.extractServerOrigin(uri.encodedQuery)
                 DeepLinkTarget.OpenRoute(Route.ShareChat(shareId = id, key = key, serverOrigin = origin))
             }
             "device" -> parseDeviceLink(segments, uri)

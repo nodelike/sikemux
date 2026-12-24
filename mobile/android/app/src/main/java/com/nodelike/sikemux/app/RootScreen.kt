@@ -19,10 +19,10 @@ import androidx.compose.ui.semantics.clearAndSetSemantics
 import com.nodelike.sikemux.artifacts.ArtifactHosts
 import com.nodelike.sikemux.artifacts.ArtifactsTab
 import com.nodelike.sikemux.asks.CallsTab
-import com.nodelike.sikemux.auth.AccountProfile
-import com.nodelike.sikemux.auth.AccountState
-import com.nodelike.sikemux.auth.Registration
+import com.nodelike.sikemux.auth.ServerSummary
 import com.nodelike.sikemux.auth.WireDevice
+import com.nodelike.sikemux.auth.anySignedIn
+import com.nodelike.sikemux.auth.rememberServerSignIn
 import com.nodelike.sikemux.core.problemOf
 import com.nodelike.sikemux.design.LocalAnimationsActive
 import com.nodelike.sikemux.design.PauseBackdropEffect
@@ -33,7 +33,6 @@ import com.nodelike.sikemux.home.HomeTab
 import com.nodelike.sikemux.home.SidebarArtifactRef
 import com.nodelike.sikemux.lock.LockCover
 import com.nodelike.sikemux.notify.NotifySettingsSheet
-import com.nodelike.sikemux.settings.AccountSheet
 import com.nodelike.sikemux.settings.PlaybookSheet
 import com.nodelike.sikemux.share.ShareChatScreen
 import com.nodelike.sikemux.stash.StashAdd
@@ -54,33 +53,36 @@ internal fun RootScreen(
 ) {
     val updateRequired by container.relayDirectory.updateRequired.collectAsState()
     val updateState by container.updateController.state.collectAsState()
-    val accountState by container.accountStore.state.collectAsState()
-    val hasSignedInServer by container.serverRegistry.hasSignedInServer.collectAsState()
+    val servers by container.servers.all.collectAsState()
     val showcaseMode by container.showcaseMode.collectAsState()
     val stack by container.router.stack.collectAsState()
     val currentRoute = stack.lastOrNull() ?: Route.Home
     val resumed = rememberLifecycleResumed()
 
     CompositionLocalProvider(LocalAnimationsActive provides resumed, LocalVoiceStore provides container.voiceStore) {
-        when {
-            updateRequired != null && !showcaseMode ->
-                UpdateRequiredScreen(updateRequired!!, updateState) {
-                    container.updateController.startDownloadOrInstall(activity)
-                }
-            currentRoute is Route.ShareChat -> ShareChatRoute(currentRoute, container)
-            !showcaseMode && !hasSignedInServer -> AccountGate(accountState, container)
-            else ->
-                LockCover(store = container.lockStore) {
-                    AuthenticatedApp(
-                        container = container,
-                        activity = activity,
-                        signedIn = accountState as? AccountState.SignedIn,
-                        showcaseMode = showcaseMode,
-                        currentRoute = currentRoute,
-                        updateState = updateState,
-                        onCallSecure = onCallSecure,
-                    )
-                }
+        Box(Modifier.fillMaxSize()) {
+            when {
+                updateRequired != null && !showcaseMode ->
+                    UpdateRequiredScreen(updateRequired!!, updateState) {
+                        container.updateController.startDownloadOrInstall(activity)
+                    }
+                currentRoute is Route.ShareChat -> ShareChatRoute(currentRoute, container)
+                !servers.anySignedIn() -> AccountGate(servers, currentRoute, container)
+                else ->
+                    LockCover(store = container.lockStore) {
+                        AuthenticatedApp(
+                            container = container,
+                            activity = activity,
+                            servers = servers,
+                            showcaseMode = showcaseMode,
+                            currentRoute = currentRoute,
+                            updateState = updateState,
+                            onCallSecure = onCallSecure,
+                        )
+                    }
+            }
+            if (updateRequired == null) ServerInviteHost(servers, showcaseMode, container)
+            container.toast.Host()
         }
     }
 }
@@ -111,7 +113,7 @@ internal fun ShareChatRoute(
 private fun AuthenticatedApp(
     container: AppContainer,
     activity: Activity,
-    signedIn: AccountState.SignedIn?,
+    servers: List<ServerSummary>,
     showcaseMode: Boolean,
     currentRoute: Route,
     updateState: UpdateState,
@@ -131,7 +133,7 @@ private fun AuthenticatedApp(
             anySheetOpen = anySheetOpen,
             container = container,
             activity = activity,
-            signedIn = signedIn,
+            servers = servers,
             showcaseMode = showcaseMode,
             activeTab = activeTab,
             updateState = updateState,
@@ -141,7 +143,6 @@ private fun AuthenticatedApp(
     AppOverlays(
         container = container,
         activity = activity,
-        signedIn = signedIn,
         accountSheetOpen = accountSheetOpen,
         notifySheetOpen = notifySheetOpen,
         stashSheetOpen = stashSheetOpen,
@@ -155,14 +156,14 @@ private fun RouteContent(
     anySheetOpen: Boolean,
     container: AppContainer,
     activity: Activity,
-    signedIn: AccountState.SignedIn?,
+    servers: List<ServerSummary>,
     showcaseMode: Boolean,
     activeTab: HomeTab,
     updateState: UpdateState,
     onCallSecure: (Boolean) -> Unit,
 ) {
     val goBack: () -> Unit = remember(container) { { container.router.pop() } }
-    val overlay = currentRoute != Route.Home && currentRoute != Route.SignIn
+    val overlay = currentRoute != Route.Home
     val parentAnimations = LocalAnimationsActive.current
     PauseBackdropEffect(active = overlay)
     Box(Modifier.fillMaxSize()) {
@@ -171,7 +172,7 @@ private fun RouteContent(
                 HomeRoute(
                     container = container,
                     activity = activity,
-                    signedIn = signedIn,
+                    servers = servers,
                     showcaseMode = showcaseMode,
                     activeTab = activeTab,
                     updateState = updateState,
@@ -194,7 +195,6 @@ private fun RouteContent(
 private fun AppOverlays(
     container: AppContainer,
     activity: Activity,
-    signedIn: AccountState.SignedIn?,
     accountSheetOpen: Boolean,
     notifySheetOpen: Boolean,
     stashSheetOpen: Boolean,
@@ -211,28 +211,7 @@ private fun AppOverlays(
     }
 
     if (accountSheetOpen) {
-        val profile = signedIn?.profile ?: AccountProfile("showcase", "Demo User", null, "Showcase", false)
-        AccountSheet(
-            profile = profile,
-            registration = signedIn?.registration ?: Registration.Registered,
-            actions = container.accountActions,
-            lock = container.lockStore,
-            updates = container.updateController.state,
-            haptics = container.hapticsPref,
-            crashReports = container.crashReports,
-            onNotifications = container.router::openNotifySheet,
-            onPlaybook = attentionCore?.let { core -> { container.router.openPlaybookSheet(core) } },
-            chatDetail = container.chatDetailStore,
-            voice = container.voiceStore,
-            onCheckUpdates = container.updateController::checkNow,
-            onUpdate = { container.updateController.startDownloadOrInstall(activity) },
-            onDelete = {
-                container.router.closeAccountSheet()
-                container.router.push(Route.DeleteAccount)
-            },
-            onClose = container.router::closeAccountSheet,
-            onOpened = container.updateController::onAccountSheetOpened,
-        )
+        AccountSheetHost(container, activity, attentionCore)
     }
     if (playbookCore != null) {
         PlaybookSheet(container.hub, playbookCore, null, container.router::closePlaybookSheet)
@@ -285,20 +264,17 @@ private fun AppOverlays(
 private fun HomeRoute(
     container: AppContainer,
     activity: Activity,
-    signedIn: AccountState.SignedIn?,
+    servers: List<ServerSummary>,
     showcaseMode: Boolean,
     activeTab: HomeTab,
     updateState: UpdateState,
     backEnabled: Boolean,
 ) {
-    val allHosts by container.serverRegistry.allHosts.collectAsState()
-    val accountHostsState =
-        remember(allHosts, signedIn, showcaseMode) {
-            buildAccountHostsState(allHosts, signedIn, showcaseMode)
-        }
+    val accountHostsState = remember(servers) { buildAccountHostsState(servers) }
     val dismissedUpdateVersionCode by container.updateController.dismissedVersionCode.collectAsState()
+    val serverSignIn = rememberServerSignIn(container.servers)
     val callbacks =
-        remember(container, activity) {
+        remember(container, activity, serverSignIn) {
             HomeCallbacks(
                 onOpenChat = { core, agentId, find -> container.router.push(Route.Chat(core, agentId, find)) },
                 onOpenTerminal = { core, session, title ->
@@ -311,6 +287,7 @@ private fun HomeRoute(
                 onOpenPairing = { core -> container.router.push(Route.Pairing(core)) },
                 onOpenHostSignIn = { code -> container.router.push(Route.HostSignIn(code)) },
                 onRetryAccountHosts = container.serverRegistry::retryAllHosts,
+                onServerSignIn = { server -> serverSignIn.again(server, activity) },
                 onUpdateAction = { container.updateController.startDownloadOrInstall(activity) },
                 onUpdateDismiss = container.updateController::dismissBanner,
             )

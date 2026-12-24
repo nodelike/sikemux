@@ -28,11 +28,9 @@ class AccountActions(
     private val account: AccountStore,
     private val identity: DeviceIdentityStore,
     private val pushTokens: PushTokens,
+    private val serverName: String = "Sikemux",
 ) {
-    suspend fun phone(): ThisPhone {
-        val id = identity.deviceIdentity().id()
-        return ThisPhone(identity.deviceName(), id, CoreId(id).short)
-    }
+    suspend fun phone(deviceKey: String) = ThisPhone(identity.deviceName(), deviceKey, CoreId(deviceKey).short)
 
     suspend fun staff(): Boolean =
         try {
@@ -52,7 +50,7 @@ class AccountActions(
             pushTokens.stop()
             account.api.removeDevice(identity.deviceIdentity().id())
         } catch (problem: AccountProblem) {
-            return if (problem.unreachable) "Can't reach Sikemux" else problem.message
+            return if (problem.unreachable) "Can't reach $serverName" else problem.message
         }
         pushTokens.forget()
         account.signOutHere(confirmed = true)

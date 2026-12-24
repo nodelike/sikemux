@@ -16,6 +16,7 @@ import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.lifecycleScope
 import com.nodelike.sikemux.core.LocalOrgLogos
+import com.nodelike.sikemux.design.LocalToast
 import com.nodelike.sikemux.design.SikemuxTheme
 import com.nodelike.sikemux.haptics.Haptics
 import com.nodelike.sikemux.haptics.LocalHaptics
@@ -52,6 +53,7 @@ class MainActivity : FragmentActivity() {
             CompositionLocalProvider(
                 LocalHaptics provides Haptics.current(),
                 LocalOrgLogos provides container.orgLogos,
+                LocalToast provides container.toast,
                 LocalVoiceStage provides voiceStage,
             ) {
                 SikemuxTheme {

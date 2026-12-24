@@ -76,29 +76,12 @@ internal fun HomeSidebarNormalBody(
             )
         }
 
-        data.projects.forEach { project ->
-            val selected = data.selectedProjectKey == project.key
-            SidebarProjectRow(
-                project = project,
-                selected = selected,
-                onClick = {
-                    haptics.tabSwitch()
-                    if (selected) actions.onOpenChange(false) else actions.onSelectProject(project.key)
-                },
-            )
-            if (selected) {
-                SidebarTreeChildren(
-                    activeTab = activeTab,
-                    agentsCount = project.agentCount,
-                    asksCount = project.asksCount,
-                    artifactsCount = project.artifactsCount,
-                    onSelectTab = { tab ->
-                        haptics.tabSwitch()
-                        actions.onSelectTab(tab)
-                        actions.onOpenChange(false)
-                    },
-                )
-            }
+        if (data.orgs.isEmpty()) {
+            data.projects.forEach { SidebarProjectBranch(it, under = null, activeTab, data, actions) }
+        }
+        data.orgs.forEach { org ->
+            SidebarOrgHeading(org)
+            org.projects.forEach { SidebarProjectBranch(it, under = org, activeTab, data, actions) }
         }
 
         if (data.hosts.isNotEmpty()) {
@@ -132,6 +115,40 @@ internal fun HomeSidebarNormalBody(
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun SidebarProjectBranch(
+    project: SidebarProject,
+    under: SidebarOrg?,
+    activeTab: HomeTab,
+    data: HomeSidebarData,
+    actions: HomeSidebarActions,
+) {
+    val haptics = LocalHaptics.current
+    val selected = data.selectedProjectKey == project.key
+    SidebarProjectRow(
+        project = project,
+        under = under,
+        selected = selected,
+        onClick = {
+            haptics.tabSwitch()
+            if (selected) actions.onOpenChange(false) else actions.onSelectProject(project.key)
+        },
+    )
+    if (selected) {
+        SidebarTreeChildren(
+            activeTab = activeTab,
+            agentsCount = project.agentCount,
+            asksCount = project.asksCount,
+            artifactsCount = project.artifactsCount,
+            onSelectTab = { tab ->
+                haptics.tabSwitch()
+                actions.onSelectTab(tab)
+                actions.onOpenChange(false)
+            },
+        )
     }
 }
 

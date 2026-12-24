@@ -7,6 +7,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.IOException
@@ -108,6 +109,17 @@ data class OidcAuthConfig(
         resolveEndpointUrl(refreshUrl, apiOrigin, "/v1/auth/oidc/refresh")
 
     fun resolvedLogoutUrl(apiOrigin: String): String = resolveEndpointUrl(logoutUrl, apiOrigin, "/v1/auth/oidc/logout")
+
+    /** Whether every step of signing in, and every token, stays with the server that asked for it. */
+    fun staysOn(apiOrigin: String): Boolean =
+        listOf(
+            resolvedAuthorizeUrl(apiOrigin),
+            resolvedMobileExchangeUrl(apiOrigin),
+            resolvedRefreshUrl(apiOrigin),
+            resolvedLogoutUrl(apiOrigin),
+        ).all { url ->
+            url.toHttpUrlOrNull()?.resolve("/")?.let { ServerId.canonicalOrigin(it.toString()) } == apiOrigin
+        }
 }
 
 @Immutable
@@ -170,6 +182,8 @@ data class DiscoveredServer(
 class ServerDiscoveryException(
     override val message: String,
     val statusCode: Int? = null,
+    /** The server answered, but what it says about itself is not safe to follow. */
+    val refused: Boolean = false,
     cause: Throwable? = null,
 ) : Exception(message, cause)
 
@@ -231,6 +245,19 @@ class AuthConfigDiscovery(
         val canonical =
             ServerId.canonicalOrigin(rawOrigin)
                 ?: fail("Invalid server URL: must be HTTPS (or localhost).")
+        val asked = readServerConfig(canonical)
+        // Only a server itself may say how to sign in to it, so the address it names has to agree.
+        val found = if (asked.origin == canonical) asked else readServerConfig(asked.origin)
+        if (found.origin != asked.origin) {
+            refuse("${addressOf(canonical)} gives a different address for itself. Ask your admin for the right one.")
+        }
+        if (found.config.oidc?.staysOn(found.origin) == false) {
+            refuse("${addressOf(found.origin)} sends sign-in to another address, so it isn't safe to use.")
+        }
+        return found
+    }
+
+    private suspend fun readServerConfig(canonical: String): DiscoveredServer {
         val body = executeGet("$canonical/v1/auth/config", "Could not reach Sikemux server at $canonical.")
         val config =
             try {
@@ -249,6 +276,8 @@ class AuthConfigDiscovery(
         message: String,
         cause: Throwable? = null,
     ): Nothing = throw ServerDiscoveryException(message, cause = cause)
+
+    private fun refuse(message: String): Nothing = throw ServerDiscoveryException(message, refused = true)
 
     private suspend fun executeGet(
         url: String,
@@ -296,6 +325,8 @@ class AuthConfigDiscovery(
         }
     }
 }
+
+private fun addressOf(origin: String): String = origin.substringAfter("://")
 
 private fun resolveEndpointUrl(
     configured: String?,

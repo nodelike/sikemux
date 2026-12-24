@@ -6,6 +6,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
@@ -29,10 +30,21 @@ data class ShowcaseWorld(
     val chats: Map<String, String> = emptyMap(),
     val toolDetails: Map<String, Map<String, String>> = emptyMap(),
     val files: Map<String, String> = emptyMap(),
+    /** Hosts that can't be reached and only have the view they last sent. */
+    val offline: Set<String> = emptySet(),
 ) {
     fun viewFor(core: String): String = viewsByCore[core] ?: viewsByCore.values.firstOrNull() ?: EMPTY_VIEW_JSON
 
     fun hostFor(core: String): String = hostJsonByCore[core] ?: hostJsonByCore.values.firstOrNull() ?: DEFAULT_HOST_JSON
+
+    /** What an offline host is still drawn from, as a real one is from its kept view. */
+    suspend fun lastViewOf(
+        core: String,
+        decodeOn: CoroutineDispatcher,
+    ): DeviceView? {
+        if (core !in offline) return null
+        return withContext(decodeOn) { WireJson.decodeFromString<DeviceView>(viewFor(core)) }
+    }
 
     companion object {
         const val SHOWCASE_EXTRA_PATH = "sikemux_showcase_path"

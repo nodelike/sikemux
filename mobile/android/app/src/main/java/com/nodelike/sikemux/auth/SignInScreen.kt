@@ -1,14 +1,13 @@
 package com.nodelike.sikemux.auth
 
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material3.Text
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -17,29 +16,33 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import com.nodelike.sikemux.core.ServerId
 import com.nodelike.sikemux.design.ActionButton
 import com.nodelike.sikemux.design.ButtonKind
 import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxSpace
-import com.nodelike.sikemux.design.SikemuxTheme
+import com.nodelike.sikemux.design.SikemuxTile
 import com.nodelike.sikemux.haptics.LocalHaptics
 import kotlinx.coroutines.launch
 
+/**
+ * Signs in with an email address: at the company server it belongs to, else to Sikemux Cloud in `store` with a password
+ * or a code. `startEmail` is an address already typed somewhere else.
+ */
 @Composable
 fun SignInScreen(
     store: AccountStore,
+    servers: Servers,
+    startEmail: String,
+    onJoined: (ServerId) -> Unit,
     onLeave: () -> Unit,
 ) {
     val flow = remember(store) { EmailSignIn(store) }
     val haptics = LocalHaptics.current
     val scope = rememberCoroutineScope()
     var step by remember { mutableStateOf<SignInStep>(SignInStep.Email) }
-    var email by remember { mutableStateOf("") }
+    var email by remember { mutableStateOf(startEmail) }
     var password by remember { mutableStateOf("") }
     var code by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
@@ -73,7 +76,7 @@ fun SignInScreen(
     }
 
     fun submit() {
-        if (!busy) submitting(flow, step, email, password)?.let { run(work = it) }
+        if (!busy) submitting(flow, step, password)?.let { run(work = it) }
     }
 
     fun back() {
@@ -84,7 +87,14 @@ fun SignInScreen(
 
     val current = step
     AuthScreen(onBack = ::back) {
-        Prompt(PhoneIcons.Logo, titleOf(current), detailOf(current, email.trim())) {
+        if (current == SignInStep.Email) {
+            EmailStep(servers, email, onJoined) { address ->
+                email = address
+                go(flow.submitEmail(address))
+            }
+            return@AuthScreen
+        }
+        Prompt(PhoneIcons.Logo, titleOf(current), detailOf(current, email)) {
             if (current is SignInStep.Code) {
                 CodeStep(code, busy, problem) { typed ->
                     code = typed
@@ -99,8 +109,6 @@ fun SignInScreen(
         if (current !is SignInStep.Code) {
             SignInForm(
                 step = current,
-                email = email,
-                onEmail = { email = it },
                 password = password,
                 onPassword = { password = it },
                 busy = busy,
@@ -113,18 +121,36 @@ fun SignInScreen(
     }
 }
 
+@Composable
+private fun ColumnScope.EmailStep(
+    servers: Servers,
+    email: String,
+    onJoined: (ServerId) -> Unit,
+    onCloud: suspend (String) -> Unit,
+) {
+    Column(
+        Modifier
+            .weight(1f)
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 22.dp)
+            .padding(top = 28.dp, bottom = SikemuxSpace.s6),
+    ) {
+        ServerForm(servers, onCloud, onJoined, startEmail = email) {
+            FormHeading("Sign in to Sikemux") { SikemuxTile(72.dp) }
+        }
+    }
+}
+
 private fun submitting(
     flow: EmailSignIn,
     step: SignInStep,
-    email: String,
     password: String,
 ): (suspend () -> SignInStep?)? =
     when (step) {
-        SignInStep.Email -> if (email.isBlank()) null else ({ flow.submitEmail(email) })
         SignInStep.Password -> ({ flow.submitPassword(password) })
         SignInStep.Create -> ({ flow.submitNewAccount(password) })
         SignInStep.NewPassword -> ({ flow.submitNewPassword(password) })
-        is SignInStep.Code -> null
+        SignInStep.Email, is SignInStep.Code -> null
     }
 
 @Composable
@@ -147,8 +173,6 @@ private fun CodeStep(
 @Composable
 private fun SignInForm(
     step: SignInStep,
-    email: String,
-    onEmail: (String) -> Unit,
     password: String,
     onPassword: (String) -> Unit,
     busy: Boolean,
@@ -160,59 +184,34 @@ private fun SignInForm(
         verticalArrangement = Arrangement.spacedBy(SikemuxSpace.s3),
         modifier = Modifier.fillMaxWidth().padding(horizontal = SikemuxSpace.s6).padding(top = SikemuxSpace.s6),
     ) {
-        if (step == SignInStep.Email) {
-            AuthField(
-                value = email,
-                onValueChange = onEmail,
-                placeholder = "you@example.com",
-                icon = PhoneIcons.Mail,
-                keyboard = KeyboardOptions(keyboardType = KeyboardType.Email, imeAction = ImeAction.Next),
-                onDone = onSubmit,
-                autoFocus = true,
-            )
-        } else {
-            key(step) { PasswordField(password, onPassword, onSubmit, enabled = !busy) }
-        }
+        key(step) { PasswordField(password, onPassword, onSubmit, enabled = !busy) }
         problem?.let { ProblemLine(it) }
         ActionButton(
             title = buttonOf(step),
             onClick = onSubmit,
             kind = ButtonKind.Primary,
             busy = busy,
-            enabled = if (step == SignInStep.Email) email.isNotBlank() else password.isNotEmpty(),
+            enabled = password.isNotEmpty(),
         )
         if (step == SignInStep.Password) {
-            Text(
-                "Forgot your password?",
-                style = SikemuxTheme.typography.ui(15f, FontWeight.Medium),
-                color = SikemuxTheme.palette.secondary,
-                textAlign = TextAlign.Center,
-                modifier =
-                    Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 44.dp)
-                        .clickable(enabled = !busy, onClick = onForgot)
-                        .padding(top = 12.dp),
-            )
+            WordButton("Forgot your password?", onForgot, enabled = !busy)
         }
     }
 }
 
 private fun titleOf(step: SignInStep): String =
     when (step) {
-        SignInStep.Email -> "Continue with email"
         SignInStep.Password -> "Enter your password"
         SignInStep.Create -> "Choose a password"
         is SignInStep.Code -> "Check your email"
-        SignInStep.NewPassword -> "Choose a new password"
+        else -> "Choose a new password"
     }
 
 private fun detailOf(
     step: SignInStep,
     email: String,
-): String? =
+): String =
     when (step) {
-        SignInStep.Email -> null
         is SignInStep.Code -> "Sikemux sent a code to $email."
         SignInStep.Create -> "At least 15 characters."
         else -> email
@@ -220,7 +219,6 @@ private fun detailOf(
 
 private fun buttonOf(step: SignInStep): String =
     when (step) {
-        SignInStep.Email -> "Continue"
         SignInStep.Password -> "Sign in"
         SignInStep.Create -> "Create account"
         else -> "Save password"

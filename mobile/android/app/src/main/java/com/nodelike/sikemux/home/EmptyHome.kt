@@ -15,13 +15,22 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import com.nodelike.sikemux.auth.Prompt
+import com.nodelike.sikemux.auth.ServerReach
+import com.nodelike.sikemux.auth.ServerSummary
+import com.nodelike.sikemux.auth.listed
+import com.nodelike.sikemux.auth.needsSomeone
+import com.nodelike.sikemux.auth.reach
 import com.nodelike.sikemux.core.HostJoins
+import com.nodelike.sikemux.design.ActionButton
 import com.nodelike.sikemux.design.BrandMark
+import com.nodelike.sikemux.design.ButtonKind
 import com.nodelike.sikemux.design.IconActionButton
 import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxChip
@@ -31,10 +40,20 @@ import com.nodelike.sikemux.design.WorkingSquares
 import com.nodelike.sikemux.haptics.LocalHaptics
 import com.nodelike.sikemux.updates.UpdatePill
 import com.nodelike.sikemux.updates.UpdateState
+import kotlinx.coroutines.launch
+
+/** The company standing between the person and their hosts, when no other server could list any. */
+private val List<ServerSummary>.keptOutBy: ServerSummary?
+    get() {
+        val joined = listed().filter { it.reach != ServerReach.SignedOut }
+        if (joined.any { it.isCloud || !it.needsSomeone }) return null
+        return joined.firstOrNull { it.reach == ServerReach.AuthExpired } ?: joined.firstOrNull()
+    }
 
 @Composable
 fun EmptyHome(
     unpaired: List<AccountHostInfo>,
+    servers: List<ServerSummary>,
     loaded: Boolean,
     problem: String?,
     accountLabel: String?,
@@ -50,6 +69,7 @@ fun EmptyHome(
     var addingAt by remember { mutableStateOf<Int?>(null) }
     val adding = addingAt == unpaired.size
     val empty = unpaired.isEmpty() && loaded
+    val keptOutBy = servers.keptOutBy.takeIf { unpaired.isEmpty() }
 
     Column(
         modifier =
@@ -115,10 +135,11 @@ fun EmptyHome(
                     .padding(horizontal = SikemuxSpace.s4, vertical = SikemuxSpace.s2),
         ) {
             unpaired.forEach { host -> AccountHostCard(host = host, hostJoins = hostJoins) }
-            if (unpaired.isEmpty() && !loaded) {
+            if (keptOutBy != null) {
+                KeptOut(server = keptOutBy, onSignIn = callbacks.onServerSignIn)
+            } else if (unpaired.isEmpty() && !loaded) {
                 AccountNote(problem = problem, onRetry = callbacks.onRetryAccountHosts)
-            }
-            if (empty || adding) {
+            } else if (empty || adding) {
                 HostSlot(onDismiss = if (adding && unpaired.isNotEmpty()) ({ addingAt = null }) else null)
                 BringItIn(accountLabel = accountLabel, onCode = { callbacks.onOpenHostSignIn(null) })
             }
@@ -155,5 +176,41 @@ fun AccountNote(
             textAlign = TextAlign.Center,
         )
         if (problem != null) SikemuxChip(title = "Try again", onClick = onRetry)
+    }
+}
+
+@Composable
+private fun KeptOut(
+    server: ServerSummary,
+    onSignIn: suspend (ServerSummary) -> Unit,
+) {
+    if (server.reach == ServerReach.PendingApproval) {
+        Prompt(
+            icon = PhoneIcons.Hourglass,
+            title = "Waiting for an admin to approve you",
+            detail = "${server.displayName} lets you in once an admin says yes.",
+        )
+        return
+    }
+    val scope = rememberCoroutineScope()
+    var signingIn by remember { mutableStateOf(false) }
+    Prompt(
+        icon = PhoneIcons.Lock,
+        title = "Your sign-in to ${server.displayName} expired",
+        detail = "Sign in again to see its hosts.",
+    ) {
+        ActionButton(
+            title = "Sign in",
+            onClick = {
+                signingIn = true
+                scope.launch {
+                    onSignIn(server)
+                    signingIn = false
+                }
+            },
+            kind = ButtonKind.Primary,
+            busy = signingIn,
+            modifier = Modifier.padding(top = SikemuxSpace.s6),
+        )
     }
 }

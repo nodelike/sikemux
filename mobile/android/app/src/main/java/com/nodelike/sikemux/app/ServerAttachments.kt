@@ -4,12 +4,14 @@ import android.content.Context
 import com.nodelike.sikemux.auth.AccountState
 import com.nodelike.sikemux.auth.JoinTicket
 import com.nodelike.sikemux.auth.Registration
-import com.nodelike.sikemux.auth.ServerHostEntry
 import com.nodelike.sikemux.auth.ServerPlane
 import com.nodelike.sikemux.auth.ServerRegistry
+import com.nodelike.sikemux.auth.ServerSummary
 import com.nodelike.sikemux.auth.accountJson
+import com.nodelike.sikemux.auth.hosts
+import com.nodelike.sikemux.auth.keptProfile
+import com.nodelike.sikemux.auth.listed
 import com.nodelike.sikemux.core.AccountHostDescriptor
-import com.nodelike.sikemux.core.Hub
 import com.nodelike.sikemux.core.ServerId
 import com.nodelike.sikemux.home.AccountHostInfo
 import com.nodelike.sikemux.home.AccountHostsState
@@ -58,14 +60,6 @@ internal class ServerAttachments(
 
     fun stashApiFor(serverId: ServerId): StashApi = stashApis[serverId] ?: stashApis.getValue(ServerId.CLOUD)
 
-    fun stashApiForHost(
-        core: String?,
-        hub: Hub,
-    ): StashApi {
-        val serverId = core?.let { hub.device(it)?.owningServerId } ?: ServerId.CLOUD
-        return stashApiFor(serverId)
-    }
-
     fun pushTokensFor(serverId: ServerId): PushTokens? = pushTokenMap[serverId]
 
     fun requirePushTokens(serverId: ServerId): PushTokens = pushTokenMap.getValue(serverId)
@@ -75,27 +69,23 @@ internal class ServerAttachments(
     }
 }
 
-internal fun buildAccountHostsState(
-    allHosts: List<ServerHostEntry>,
-    signedIn: AccountState.SignedIn?,
-    showcaseMode: Boolean,
-): AccountHostsState {
-    if (signedIn == null && allHosts.isEmpty()) {
-        return AccountHostsState(loaded = showcaseMode, accountLabel = if (showcaseMode) "Demo" else null)
-    }
+internal fun buildAccountHostsState(servers: List<ServerSummary>): AccountHostsState {
+    val listed = servers.listed()
+    val profile = listed.firstNotNullOfOrNull { it.accountState.keptProfile }
     return AccountHostsState(
         hosts =
-            allHosts.map { entry ->
+            listed.flatMap { it.hosts.hosts }.distinctBy { it.key }.map { host ->
                 AccountHostInfo(
-                    key = entry.device.key,
-                    name = entry.device.name?.takeIf(String::isNotBlank) ?: entry.device.key.take(8),
-                    platform = entry.device.platform,
+                    key = host.key,
+                    name = host.name?.takeIf(String::isNotBlank) ?: host.key.take(8),
+                    platform = host.platform,
                 )
             },
-        loaded = signedIn?.hosts?.loaded ?: allHosts.isNotEmpty(),
-        problem = signedIn?.hosts?.problem,
-        accountLabel = signedIn?.profile?.name,
-        accountImageUrl = signedIn?.profile?.imageUrl,
+        loaded = listed.any { it.hosts.loaded },
+        problem = listed.firstNotNullOfOrNull { it.hosts.problem },
+        accountLabel = profile?.name,
+        accountImageUrl = profile?.imageUrl,
+        servers = servers,
     )
 }
 

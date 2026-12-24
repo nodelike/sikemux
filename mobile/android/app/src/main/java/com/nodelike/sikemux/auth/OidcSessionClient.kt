@@ -118,24 +118,29 @@ class OidcSessionClient(
         return when (result) {
             is OidcCallbackResult.Success -> exchangeCode(result.code, pkce.verifier, config.oidcCallback)
             is OidcCallbackResult.Error ->
-                throw AccountProblem(
-                    status = null,
-                    code = result.code,
-                    message = result.description ?: "Sign-in failed (${result.code}).",
-                )
+                refuse(result.code, result.description ?: "Sign-in failed (${result.code}).")
             OidcCallbackResult.StateMismatch ->
-                throw AccountProblem(null, "oidc_state_mismatch", "Sign-in response did not match this request.")
+                refuse("oidc_state_mismatch", "Sign-in response did not match this request.")
+            OidcCallbackResult.OtherServer ->
+                refuse("oidc_other_server", "This sign-in came back from a different server. Try again.")
         }
     }
+
+    private fun refuse(
+        code: String,
+        message: String,
+    ): Nothing = throw AccountProblem(null, code, message)
 
     private fun requireOidcConfig(): OidcAuthConfig =
         config.oidc ?: throw AccountProblem(null, "oidc_unconfigured", "OIDC is not configured.")
 
     fun handBack(uri: Uri): Boolean {
         val pending = pendingCallback ?: return false
-        val parsed = OidcPkce.parseCallback(uri.toString(), config.scheme, pending.pkce.state) ?: return false
+        val callback = uri.toString()
+        val parsed = OidcPkce.parseCallback(callback, config.scheme, pending.pkce.state) ?: return false
+        val stranger = parsed is OidcCallbackResult.Success && !OidcPkce.cameFrom(callback, config.apiUrl)
         pendingCallback = null
-        pending.deferred.complete(parsed)
+        pending.deferred.complete(if (stranger) OidcCallbackResult.OtherServer else parsed)
         return true
     }
 
@@ -176,22 +181,19 @@ class OidcSessionClient(
             refreshLocked(current, refreshToken)
         }
 
+    /** Forgets the session at once, then tells the server, which may be out of reach. */
     suspend fun logout() {
-        val current = savedSession()
-        val refreshToken = current?.refreshToken?.takeIf { it.isNotBlank() }
-        val oidc = config.oidc
-        if (refreshToken != null && oidc != null) {
-            runCatching {
-                val payload = buildJsonObject { put("refreshToken", refreshToken) }
-                postJson(oidc.resolvedLogoutUrl(config.apiUrl), payload, includeAuthHeader = true)
-            }
-        }
-        forget()
-    }
-
-    fun forget() {
+        val refreshToken = savedSession()?.refreshToken?.takeIf { it.isNotBlank() }
         cached = null
         secrets.write(sessionKey, null)
+        val oidc = config.oidc
+        if (refreshToken == null || oidc == null) return
+        try {
+            val payload = buildJsonObject { put("refreshToken", refreshToken) }
+            postJson(oidc.resolvedLogoutUrl(config.apiUrl), payload, includeAuthHeader = true)
+        } catch (ignored: AccountProblem) {
+            Unit
+        }
     }
 
     private suspend fun refreshLocked(
@@ -204,9 +206,8 @@ class OidcSessionClient(
             try {
                 postJson(oidc.resolvedRefreshUrl(config.apiUrl), payload, includeAuthHeader = true)
             } catch (problem: AccountProblem) {
-                if (problem.status == AccountProblem.UNAUTHORIZED || problem.status == HTTP_FORBIDDEN) {
-                    throw AccountProblem.signInAgain(problem)
-                }
+                // A lapsed licence answers 402 or 403, and so do proxies, while the session is still good.
+                if (problem.status == AccountProblem.UNAUTHORIZED) throw AccountProblem.signInAgain(problem)
                 throw problem
             }
         val refreshed =
@@ -217,7 +218,8 @@ class OidcSessionClient(
                 nowMs = now(),
                 fallbackRefreshToken = refreshToken,
             )
-        persist(refreshed)
+        // Someone may have signed out, or in as someone else, while this was on its way.
+        if (savedSession() == current) persist(refreshed)
         return refreshed.accessToken
     }
 
@@ -261,7 +263,6 @@ class OidcSessionClient(
         private const val REFRESH_MARGIN_MS = 30_000L
         private const val HTTP_OK_FIRST = 200
         private const val HTTP_OK_LAST = 299
-        private const val HTTP_FORBIDDEN = 403
         private const val MILLIS_PER_SECOND = 1_000L
         private const val UNIX_SECONDS_THRESHOLD = 10_000_000_000L
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()

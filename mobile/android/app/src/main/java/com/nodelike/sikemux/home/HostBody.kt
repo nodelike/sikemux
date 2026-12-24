@@ -133,6 +133,7 @@ private fun HostBodyLoaded(
     fun triggerRefresh() {
         refreshing = true
         hub.retry(entry.core)
+        callbacks.onRetryAccountHosts()
         scope.launch {
             hub.reloadDevices()
             refreshing = false

@@ -16,6 +16,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.nodelike.sikemux.auth.ServerSummary
 import com.nodelike.sikemux.core.ActiveHostSelection
 import com.nodelike.sikemux.core.HostJoinState
 import com.nodelike.sikemux.core.HostJoins
@@ -47,6 +48,7 @@ internal data class ResolvedSidebarState(
 internal fun rememberHomeSidebarData(
     hostEntries: List<UnifiedHostEntry>,
     activeEntry: UnifiedHostEntry?,
+    servers: List<ServerSummary>,
     unpaired: List<AccountHostInfo>,
     joinStates: Map<String, HostJoinState>,
     selectedCore: String?,
@@ -59,6 +61,7 @@ internal fun rememberHomeSidebarData(
         remember(hostEntries, activeEntry, artifactRefs, snoozeTick) {
             buildSidebarProjects(hostEntries, activeEntry, artifactRefs)
         }
+    val orgs = remember(projects, hostEntries, servers) { buildSidebarOrgs(projects, hostEntries, servers) }
     val selectedProjectKey =
         if (activeEntry != null) {
             activeEntry.device.project?.takeIf { id -> projects.any { it.key == id } }
@@ -94,6 +97,7 @@ internal fun rememberHomeSidebarData(
             allAsksCount,
             allArtifactsCount,
             projects,
+            orgs,
             selectedProjectKey,
             hosts,
             singleHost,
@@ -106,6 +110,7 @@ internal fun rememberHomeSidebarData(
                 allArtifactsCount = allArtifactsCount,
                 totalAsksCount = allAsksCount,
                 projects = projects,
+                orgs = orgs,
                 selectedProjectKey = selectedProjectKey,
                 hosts = hosts,
                 singleHost = singleHost,

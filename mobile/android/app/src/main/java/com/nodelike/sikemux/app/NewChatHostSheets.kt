@@ -29,7 +29,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.nodelike.sikemux.auth.AccountState
+import com.nodelike.sikemux.auth.ServerSummary
+import com.nodelike.sikemux.auth.hosts
 import com.nodelike.sikemux.chat.composer.AttachSheet
 import com.nodelike.sikemux.chat.composer.Attachment
 import com.nodelike.sikemux.chat.composer.AttachmentKind
@@ -75,14 +76,9 @@ internal data class NewChatHostOption(
 internal fun buildNewChatHostOptions(
     devices: List<PairedDevice>,
     snapshots: Map<String, HostSnapshot>,
-    accountState: AccountState,
+    servers: List<ServerSummary>,
 ): List<NewChatHostOption> {
-    val accountByKey =
-        (accountState as? AccountState.SignedIn)
-            ?.hosts
-            ?.hosts
-            .orEmpty()
-            .associateBy { it.key }
+    val accountByKey = servers.flatMap { it.hosts.hosts }.associateBy { it.key }
     return devices
         .filter { it.access == DeviceAccess.FULL }
         .map { device ->

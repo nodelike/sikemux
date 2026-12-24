@@ -7,26 +7,21 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.nodelike.sikemux.core.TurnPhase
 import com.nodelike.sikemux.core.TurnState
@@ -37,29 +32,13 @@ import com.nodelike.sikemux.design.BrandMark
 import com.nodelike.sikemux.design.LocalAnimationsActive
 import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxTheme
+import com.nodelike.sikemux.design.StatusDot
 import com.nodelike.sikemux.design.WorkingSquares
 import kotlin.math.ceil
 import kotlin.math.max
 import kotlin.math.min
 
 private const val MINUTE_MS = 60_000L
-
-@Composable
-fun StatusDot(
-    color: Color,
-    modifier: Modifier = Modifier,
-    size: Dp = 7.dp,
-    hollow: Boolean = false,
-) {
-    val shape = CircleShape
-    Box(
-        modifier =
-            modifier
-                .size(size)
-                .clip(shape)
-                .then(if (hollow) Modifier.border(1.5.dp, color, shape) else Modifier.background(color)),
-    )
-}
 
 @Composable
 fun NeedsYouDot(modifier: Modifier = Modifier) {

@@ -14,6 +14,7 @@ import java.io.File
 
 internal data class ShowcaseLaunch(
     val world: ShowcaseWorld,
+    val servers: ShowcaseServers,
     val initialRoute: Route,
     val initialTab: HomeTab = HomeTab.Agents,
     val openSettings: Boolean = false,
@@ -24,6 +25,7 @@ internal data class ShowcaseLaunch(
 internal object ShowcaseHarness {
     const val EXTRA_SHOWCASE = "showcase"
     const val EXTRA_SCENE = "showcase_scene"
+    const val EXTRA_SERVERS = "sikemux_showcase_servers"
 
     const val CHAT_CHIEF = "showcase-chief"
     const val CHAT_ADAPTER_HUNT = "showcase-adapter-hunt"
@@ -54,15 +56,19 @@ internal object ShowcaseHarness {
                 intent.getBooleanExtra(ShowcaseWorld.SHOWCASE_EXTRA_DEMO, false)
         val scene = intent.getStringExtra(EXTRA_SCENE)?.trim()?.lowercase()
         val openRaw = intent.getStringExtra(ShowcaseWorld.SHOWCASE_EXTRA_OPEN)?.takeIf { it.isNotBlank() }
-        if (!demo && path == null && scene == null) return null
+        val serversPath = intent.getStringExtra(EXTRA_SERVERS)?.takeIf { it.isNotBlank() }
+        if (!demo && listOfNotNull(path, scene, serversPath).isEmpty()) return null
 
-        val world = path?.let { ShowcaseWorld.fromFile(File(it)) } ?: buildBundledWorld(context)
+        val main = path?.let { ShowcaseWorld.fromFile(File(it)) } ?: buildBundledWorld(context)
+        val file = serversPath?.let(ShowcaseServerFile::read) ?: ShowcaseServerFile.cloudOnly
+        val world = file.addTo(main)
         val openUrl = openRaw?.let(Uri::parse)
         val core = world.paired.firstOrNull()?.core ?: ShowcaseWorld.STUDIO_CORE
         val (route, tab, settings) = resolveScene(core, scene)
         val chat = openUrl?.pathSegments?.takeIf { "chat" in it }?.last() ?: (route as? Route.Chat)?.agentId
         val voice = chat?.let { ShowcaseVoice.scene(scene, core, it) }
-        return ShowcaseLaunch(world, route, tab, settings, openUrl, voice)
+        val servers = ShowcaseServers(file, main.paired)
+        return ShowcaseLaunch(world, servers, route, tab, settings, openUrl, voice)
     }
 
     private fun resolveScene(

@@ -162,16 +162,7 @@ internal fun OverlayRoute(
     goBack: () -> Unit,
     onCallSecure: (Boolean) -> Unit,
 ) {
-    val hostCore =
-        when (currentRoute) {
-            is Route.Chat -> currentRoute.core
-            is Route.Terminal -> currentRoute.core
-            is Route.Call -> currentRoute.core
-            is Route.Artifact -> currentRoute.core
-            is Route.Pairing -> currentRoute.core
-            else -> null
-        }
-    HostScopedTheme(container, hostCore) {
+    HostScopedTheme(container, hostCoreOf(currentRoute)) {
         key(routeKey(currentRoute)) {
             when (currentRoute) {
                 is Route.Chat -> ChatHostScreen(currentRoute, container, goBack)
@@ -228,11 +219,23 @@ internal fun OverlayRoute(
                     )
                 Route.DeleteAccount -> DeleteAccountScreen(container.accountStore, goBack)
                 is Route.ShareChat -> ShareChatRoute(currentRoute, container)
-                Route.Home, Route.SignIn -> Unit
+                is Route.SignIn -> SignInRoute(currentRoute, container, goBack)
+                Route.Servers -> ServersRoute(container, goBack)
+                Route.Home -> Unit
             }
         }
     }
 }
+
+private fun hostCoreOf(route: Route): String? =
+    when (route) {
+        is Route.Chat -> route.core
+        is Route.Terminal -> route.core
+        is Route.Call -> route.core
+        is Route.Artifact -> route.core
+        is Route.Pairing -> route.core
+        else -> null
+    }
 
 internal fun routeKey(route: Route): Any =
     when (route) {
@@ -244,7 +247,7 @@ internal fun routeKey(route: Route): Any =
         is Route.NewChat ->
             "new-chat:${route.core.orEmpty()}:${route.projectId.orEmpty()}:${route.launcherId.orEmpty()}"
         is Route.ShareChat -> "share:${route.shareId}"
-        Route.Home, Route.SignIn, is Route.HostSignIn, Route.DeleteAccount -> route
+        Route.Home, Route.Servers, is Route.SignIn, is Route.HostSignIn, Route.DeleteAccount -> route
     }
 
 @Composable
