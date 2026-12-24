@@ -31,6 +31,7 @@ internal object ShowcaseHarness {
     const val CHAT_QUIET_STRETCH = "showcase-quiet-stretch"
     const val CHAT_LOGIN_FIX = "showcase-login-fix"
     const val CHAT_SIGNUP_CHECK = "showcase-signup-check"
+    const val CHAT_ASK_ANSWERED = "showcase-ask-answered"
     const val CALL_DB_MIGRATION = "showcase-call-1"
     const val CALL_PROD_SECRET = "showcase-call-2"
     const val PAGE_PERF_REPORT = "showcase-page-1"
@@ -75,6 +76,7 @@ internal object ShowcaseHarness {
             "live_turn" -> Triple(Route.Chat(core = core, agentId = CHAT_SIGNUP_CHECK), HomeTab.Agents, false)
             "dictation", "voice_call", "voice_call_minimized" ->
                 Triple(Route.Chat(core = core, agentId = CHAT_LOGIN_FIX), HomeTab.Agents, false)
+            "answered_ask" -> Triple(Route.Chat(core = core, agentId = CHAT_ASK_ANSWERED), HomeTab.Agents, false)
             "call", "ask" -> Triple(Route.Call(core = core, callId = CALL_DB_MIGRATION), HomeTab.Asks, false)
             "secret_call" -> Triple(Route.Call(core = core, callId = CALL_PROD_SECRET), HomeTab.Asks, false)
             "artifact", "page" ->
@@ -96,6 +98,7 @@ internal object ShowcaseHarness {
             CHAT_QUIET_STRETCH to "showcase/quiet-stretch.json",
             CHAT_LOGIN_FIX to "showcase/login-fix.json",
             CHAT_SIGNUP_CHECK to "showcase/signup-check.json",
+            CHAT_ASK_ANSWERED to "showcase/ask-answered.json",
         )
 
     private fun buildBundledWorld(context: Context): ShowcaseWorld {
@@ -125,6 +128,7 @@ internal object ShowcaseHarness {
                 ),
             chats = chats,
             toolDetails = chats.mapValues { (_, chat) -> recordedToolDetails(chat) },
+            files = chats.values.fold(emptyMap()) { files, chat -> files + recordedFiles(chat) },
             calls =
                 mapOf(
                     "agentCatalog" to ShowcaseFixtures.CATALOG_JSON,
@@ -158,6 +162,9 @@ internal object ShowcaseHarness {
         val details = runCatching { WireJson.parseToJsonElement(chatJson).jsonObject["details"] }.getOrNull()
         return (details as? JsonObject)?.mapValues { (_, detail) -> detail.toString() }.orEmpty()
     }
+
+    private fun recordedFiles(chatJson: String): Map<String, String> =
+        runCatching { ShowcaseWorld.filesIn(WireJson.parseToJsonElement(chatJson).jsonObject) }.getOrDefault(emptyMap())
 
     private fun readAsset(
         context: Context,

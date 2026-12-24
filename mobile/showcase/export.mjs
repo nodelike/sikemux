@@ -79,8 +79,9 @@ try {
   calls.browserStreamStart = frame(page);
   calls.browserStreamNext = frame();
   const details = Object.fromEntries(RECORDED.map((chat) => [chat.agentId, chat.recorded.details]));
+  const files = Object.assign({}, ...RECORDED.map((chat) => chat.recorded.files));
   const paired = JSON.parse(globalThis.sikemuxTestFiles.get('file:///document/paired-devices.json'));
-  writeFileSync(out, JSON.stringify({ view, host: JSON.parse(await connection.host()), calls, chats, details, paired }));
+  writeFileSync(out, JSON.stringify({ view, host: JSON.parse(await connection.host()), calls, chats, details, files, paired }));
   console.error(`wrote ${out}`);
 } finally {
   parser.kill();

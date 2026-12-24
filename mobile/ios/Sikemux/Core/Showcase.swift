@@ -11,6 +11,8 @@
         let calls: [String: String]
         let chats: [String: String]
         let details: [String: [String: String]]
+        /// The pictures the chats' messages carry, in base64 by their path on the pretend Mac.
+        let files: [String: String]
         let paired: [PairedDevice]
 
         static let current: Showcase? = argument("-SikemuxShowcase").flatMap(read)
@@ -45,7 +47,8 @@
             return Showcase(
                 view: text(world["view"]), host: text(world["host"]), calls: texts(world["calls"]),
                 chats: texts(world["chats"]),
-                details: ((world["details"] as? [String: Any]) ?? [:]).mapValues(texts), paired: paired)
+                details: ((world["details"] as? [String: Any]) ?? [:]).mapValues(texts),
+                files: (world["files"] as? [String: String]) ?? [:], paired: paired)
         }
     }
 
@@ -117,7 +120,14 @@
         }
         override func callToFile(method: String, paramsJson: String, field: String, path: String) async throws
             -> String
-        { throw unknown(method) }
+        {
+            let params = (try? JSONSerialization.jsonObject(with: Data(paramsJson.utf8))) as? [String: Any]
+            guard let asked = params?["path"] as? String,
+                let data = world.files[asked].flatMap({ Data(base64Encoded: $0) })
+            else { throw unknown(method) }
+            try data.write(to: URL(fileURLWithPath: path))
+            return "{}"
+        }
         override func cancel(agentId: String) async throws {}
         override func chatHistory(agentId: String, feed: String, before: UInt64, turns: UInt32) async throws -> String {
             throw unknown("chat history")
