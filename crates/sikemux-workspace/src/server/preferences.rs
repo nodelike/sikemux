@@ -446,3 +446,21 @@ pub fn set_worktree_default(core: &Core, params: WorktreeDefaultParams) -> CoreR
     set(core, PreferenceChange::AgentWorktreeDefaults(defaults))?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefs_defaults_chief_rotation_true_and_honors_explicit_false_in_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let fresh = Prefs::new(Some(dir.path()), false);
+        assert!(fresh.get().chief_rotation);
+        assert!(fresh.starting().chief_rotation);
+
+        std::fs::write(dir.path().join(FILE), r#"{"chiefRotation":false}"#).unwrap();
+        let opted_out = Prefs::new(Some(dir.path()), false);
+        assert!(!opted_out.get().chief_rotation);
+        assert!(opted_out.starting().chief_rotation);
+    }
+}
