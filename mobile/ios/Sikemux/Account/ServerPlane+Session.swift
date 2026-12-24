@@ -1,0 +1,204 @@
+import Foundation
+import OSLog
+
+extension ServerPlane {
+    func readHosts() {
+        if isCloud {
+            AccountHosts.shared.read()
+            return
+        }
+        guard currentUserId != nil else { return }
+        hostsReading += 1
+        let current = hostsReading
+        Task {
+            do {
+                let found = try await api.hosts()
+                guard current == hostsReading else { return }
+                selfHostedHosts = found
+                selfHostedHostsLoaded = true
+                selfHostedHostsProblem = nil
+                onChange?()
+                HostJoins.shared.joinNew()
+            } catch {
+                guard current == hostsReading else { return }
+                selfHostedHostsProblem = Sikemux.problem(error)
+                onChange?()
+            }
+        }
+    }
+
+    func retryHosts() {
+        if isCloud {
+            AccountHosts.shared.retry()
+            return
+        }
+        if !selfHostedHostsLoaded || selfHostedHostsProblem != nil { readHosts() }
+    }
+
+    func removeDevice(_ device: WireDevice) {
+        if isCloud {
+            AccountSession.shared.remove(device)
+            return
+        }
+        Task {
+            do {
+                try await api.removeDevice(device.key)
+                readHosts()
+            } catch {
+                removeProblem = Sikemux.problem(error)
+            }
+        }
+    }
+
+    /// Takes this phone off the self-hosted server cleanly, then clears local state.
+    func signOut() async throws {
+        if isCloud {
+            try await Leave.signOut()
+            return
+        }
+        try await Notify.shared.stopPush(for: serverId)
+        try await api.removePhone(identity: identity)
+        await signOutHere(confirmed: true)
+    }
+
+    /// Clears local session, paired hosts, live cursor, and credentials for this server plane only.
+    func signOutHere(confirmed: Bool) async {
+        if isCloud {
+            await Leave.signOutHere(confirmed: confirmed)
+            return
+        }
+        follow(nil)
+        await Notify.shared.forget(serverId: serverId)
+        HostJoins.shared.forgetServer(serverId)
+        await withTaskGroup(of: Void.self) { group in
+            for device in Hub.shared.devices where device.owningServerId == serverId {
+                group.addTask { await Hub.shared.forget(device.core) }
+            }
+        }
+        LiveAccount.forgetCursor(for: serverId)
+        if !confirmed { await identity.rotateKey() }
+        await oidc?.signOut()
+        onChange?()
+    }
+
+    /// Tears down and wipes all persisted credentials, identity keys, cursors, and cached relays for removal.
+    func tearDownAndClear() async {
+        guard !isCloud else { return }
+        follow(nil)
+        await Notify.shared.forget(serverId: serverId)
+        HostJoins.shared.forgetServer(serverId)
+        await withTaskGroup(of: Void.self) { group in
+            for device in Hub.shared.devices where device.owningServerId == serverId {
+                group.addTask { await Hub.shared.forget(device.core) }
+            }
+        }
+        LiveAccount.forgetCursor(for: serverId)
+        oidc?.forget()
+        network.clearCache()
+        await identity.clearServerIdentity()
+        onChange?()
+    }
+
+    func follow(_ nextUserId: String?) {
+        guard !isCloud, nextUserId != currentUserId else { return }
+        endSession()
+        currentUserId = nextUserId
+        HostJoins.shared.follow(serverId: serverId, account: nextUserId)
+        guard nextUserId != nil else {
+            onChange?()
+            return
+        }
+        live = LiveAccount(
+            handlers: .init(
+                hostsChanged: { [weak self] in self?.readHosts() },
+                stashChanged: { StashStore.shared.changed() },
+                deviceAdded: { [weak self] key in Task { await self?.askAbout(key) } },
+                ready: { [weak self] in self?.retryHosts() },
+                gone: { [weak self] _ in
+                    Task { await self?.signOutHere(confirmed: true) }
+                }
+            ),
+            serverId: serverId,
+            apiUrl: origin,
+            identity: identity,
+            tokenProvider: { [weak self] in
+                guard let self else { throw OidcAuthError.signedOut }
+                return try await self.token(fresh: false)
+            },
+            isSignedInProvider: { [weak self] in self?.isSignedIn ?? false }
+        )
+        readHosts()
+        register()
+    }
+
+    func endSession() {
+        retrying?.cancel()
+        retrying = nil
+        live?.stop()
+        live = nil
+        registered = false
+        registering = false
+        attempt = 0
+        selfHostedStatus = nil
+        newDevice = nil
+        hostsReading += 1
+        selfHostedHosts = []
+        selfHostedHostsLoaded = false
+        selfHostedHostsProblem = nil
+    }
+
+    func register() {
+        guard !isCloud, let userId = currentUserId, !registering else { return }
+        retrying?.cancel()
+        registering = true
+        selfHostedStatus = .registering
+        onChange?()
+        Task {
+            do {
+                let phone = try await api.registerPhone(userId: userId, identity: identity)
+                registering = false
+                guard self.currentUserId == userId else { return }
+                registered = true
+                selfHostedStatus = .registered
+                if front { live?.start() }
+                onChange?()
+                if pushEnabled {
+                    await Notify.shared.phoneAdded(at: phone.createdAt, serverId: serverId)
+                }
+            } catch {
+                registering = false
+                guard self.currentUserId == userId else { return }
+                if let deleting = error as? AccountDeleting {
+                    selfHostedStatus = .deleting(deletesAt: deleting.deletesAt)
+                    onChange?()
+                    return
+                }
+                let problem = error as? ApiProblem
+                if problem?.code == .devicePendingApproval {
+                    selfHostedStatus = .pendingApproval(message: problem!.message)
+                    onChange?()
+                    return
+                }
+                let retryable = problem == nil || problem!.unreachable || problem!.status == 429
+                selfHostedStatus = .failed(problem: Sikemux.problem(error), retrying: retryable)
+                onChange?()
+                guard retryable, front else { return }
+                let wait = AccountSession.backoff(attempt)
+                attempt += 1
+                retrying = Task {
+                    try? await Task.sleep(for: .seconds(wait))
+                    if !Task.isCancelled { self.register() }
+                }
+            }
+        }
+    }
+
+    private func askAbout(_ key: String) async {
+        do {
+            newDevice = try await api.device(key)
+        } catch {
+            serverRegistryLog.error(
+                "could not read new device on \(self.serverId.rawValue, privacy: .public): \(error, privacy: .public)")
+        }
+    }
+}

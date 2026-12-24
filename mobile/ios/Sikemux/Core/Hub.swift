@@ -57,7 +57,7 @@ final class HostLive {
     /// When the current stretch of trying to reach this host began.
     @ObservationIgnored fileprivate var tryingSince: Date?
     /// True while a liveness probe is in flight on this host's open connection.
-    @ObservationIgnored fileprivate var probing = false
+    @ObservationIgnored var probing = false
     @ObservationIgnored fileprivate var failure: String?
     @ObservationIgnored fileprivate var current: ListenerBox?
     @ObservationIgnored fileprivate var retrying: Task<Void, Never>?
@@ -87,15 +87,6 @@ struct ViewOverlay {
 struct HostOverlayHandle {
     let settle: @MainActor () -> Void
     let rollback: @MainActor () -> Void
-}
-
-/// Resolves per-server device identity and relay directory planes for `Hub` without coupling Core to Account.
-@MainActor
-protocol ServerDeviceResolver: AnyObject {
-    func identity(for serverId: ServerId) -> Identity
-    func network(for serverId: ServerId) -> Network
-    var allIdentities: [Identity] { get }
-    var allNetworks: [Network] { get }
 }
 
 /// The paired hosts and a live connection to each one a screen is watching. The core pushes its `DeviceView`
@@ -129,27 +120,9 @@ final class Hub {
     private(set) var devices: [PairedDevice] = []
     private(set) var loaded = false
     private(set) var problem: String?
-    /// Multi-server device & relay resolver; nil falls back to Cloud (`Identity.shared` / `Network.shared`).
     @ObservationIgnored var deviceResolver: (any ServerDeviceResolver)?
 
-    private func serverId(for core: String) -> ServerId {
-        device(core)?.owningServerId ?? .cloud
-    }
-
-    private func identity(for core: String) -> Identity {
-        let id = serverId(for: core)
-        return deviceResolver?.identity(for: id) ?? Identity.shared
-    }
-
-    private var allIdentities: [Identity] {
-        deviceResolver?.allIdentities ?? [Identity.shared]
-    }
-
-    private var allNetworks: [Network] {
-        deviceResolver?.allNetworks ?? [Network.shared]
-    }
-
-    private var hosts: [String: HostLive] = [:]
+    var hosts: [String: HostLive] = [:]
     private var nextOverlayId = 0
     /// Hosts left for good; a screen still open on one must not reconnect to it.
     private var forgotten: Set<String> = []
@@ -347,15 +320,6 @@ final class Hub {
         }
     }
 
-    /// The server's endpoint may only be torn down when no host on that same server plane is live or probing.
-    private func canRefreshEndpoint(for serverId: ServerId, excluding: Set<String> = []) -> Bool {
-        !hosts.values.contains {
-            !excluding.contains($0.core)
-                && self.serverId(for: $0.core) == serverId
-                && ($0.status == .open || $0.probing)
-        }
-    }
-
     /// Gives up any try under way and starts a fresh one now.
     func retry(_ core: String) {
         let found = live(core)
@@ -438,10 +402,7 @@ final class Hub {
             guard let self, found.current === box, found.connection == nil else { return }
             Self.log.info("host \(String(found.core.prefix(8)), privacy: .public) dial stalled")
             drop(found, reason: String(localized: "The host did not answer in time."))
-            let owner = serverId(for: found.core)
-            if canRefreshEndpoint(for: owner, excluding: [found.core]) {
-                identity(for: found.core).refreshDevice()
-            }
+            refreshIdleEndpoint(for: found.core)
         }
         Task { [weak self] in await self?.connect(found, box) }
     }
@@ -641,10 +602,7 @@ final class Hub {
     /// Drops a connection that may be dead and makes a new one now, as on a fresh start.
     private func reconnect(_ found: HostLive, reason: String) {
         close(found, reason: reason)
-        let owner = serverId(for: found.core)
-        if canRefreshEndpoint(for: owner, excluding: [found.core]) {
-            identity(for: found.core).refreshDevice()
-        }
+        refreshIdleEndpoint(for: found.core)
         found.attempt = 0
         found.tryingSince = Date()
         open(found.core, again: true)
@@ -711,12 +669,10 @@ final class Hub {
             if case .closed(_, .unpaired) = found.status { continue }
             toOpen.append(found)
         }
-        let excluded = Set(toOpen.map(\.core))
-        for server in Set(toOpen.filter { $0.current != nil }.map { serverId(for: $0.core) }) {
-            if canRefreshEndpoint(for: server, excluding: excluded) {
-                (deviceResolver?.identity(for: server) ?? Identity.shared).refreshDevice()
-            }
-        }
+        refreshIdleEndpoints(
+            for: toOpen.filter { $0.current != nil }.map(\.core),
+            excluding: Set(toOpen.map(\.core))
+        )
         for found in toOpen {
             found.attempt = 0
             found.tryingSince = Date()
@@ -737,12 +693,7 @@ final class Hub {
                 toOpen.append(found)
             }
         }
-        let excluded = Set(toOpen.map(\.core))
-        for server in Set(toOpen.map { serverId(for: $0.core) }) {
-            if canRefreshEndpoint(for: server, excluding: excluded) {
-                (deviceResolver?.identity(for: server) ?? Identity.shared).refreshDevice()
-            }
-        }
+        refreshIdleEndpoints(for: toOpen.map(\.core), excluding: Set(toOpen.map(\.core)))
         for found in toOpen {
             found.attempt = 0
             open(found.core, again: true)
