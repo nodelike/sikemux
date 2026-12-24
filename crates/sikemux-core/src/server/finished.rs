@@ -272,13 +272,25 @@ pub(super) fn worktree_issue(tree: &AgentWorktree) -> Option<WorktreeIssue> {
     if !clean {
         return Some(WorktreeIssue::Uncommitted);
     }
-    let base = tree
-        .base
+    let current = Git::quick(&tree.path)
+        .trimmed(&["symbolic-ref", "--short", "-q", "HEAD"])
+        .ok()
+        .filter(|branch| !branch.is_empty());
+    if let Some(remote) = current
         .as_deref()
-        .filter(|base| !base.is_empty())
-        .unwrap_or(&tree.start_sha);
-    if !base.is_empty() && commits_ahead(&tree.path, base) {
-        return Some(WorktreeIssue::Unlanded);
+        .and_then(|branch| super::turn_state::own_remote_ref(&tree.path, branch))
+    {
+        if super::turn_state::commit_on_ref(&tree.path, "HEAD", &remote) {
+            return None;
+        }
+    }
+    if let Some(base) = tree.base.as_deref().filter(|base| !base.is_empty()) {
+        if super::turn_state::on_branch_or_remote(&tree.path, &tree.repo, base, "HEAD") {
+            return None;
+        }
+        if super::turn_state::existing_branch_ref(&tree.repo, base).is_some() {
+            return Some(WorktreeIssue::Unlanded);
+        }
     }
     if !tree.start_sha.is_empty() && commits_ahead(&tree.path, &tree.start_sha) {
         return Some(WorktreeIssue::Unlanded);
@@ -314,6 +326,11 @@ pub(super) fn work_left(core: &Core, agent: &WorkspaceAgent, turn: &TurnState) -
         None => core.workspaces().project_path(&agent.project).ok()?,
     };
     let repo = repo.as_path();
+    if let Some(base) = super::turn_state::non_default_base(repo, agent.worktree.as_ref()) {
+        if super::turn_state::on_branch_or_remote(&agent.cwd, repo, base, "HEAD") {
+            return Some(Left::Landed);
+        }
+    }
     let branch = super::landing::project_branch(repo)?;
     let local = format!("refs/heads/{branch}");
     let Some(remote) = super::landing::remote_of(repo, &branch) else {

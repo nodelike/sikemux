@@ -321,7 +321,11 @@ pub async fn call(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, S
                     {
                         tree.path
                     }
-                    Some(tree) => tree.repo,
+                    Some(tree) => tree
+                        .base
+                        .as_deref()
+                        .and_then(|base| super::land::checked_out_at(&tree.repo, base))
+                        .unwrap_or(tree.repo),
                     None => dir,
                 };
                 match push_or_tell(&core, from, &agent_id, force) {

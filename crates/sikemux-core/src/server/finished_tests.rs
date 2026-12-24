@@ -565,3 +565,104 @@ async fn board_webhook_noop_agent_auto_closes_and_releases_worktree_unless_prote
         "human-interacted agent's worktree must remain untouched"
     );
 }
+
+#[test]
+fn worktree_issue_clears_once_landed_onto_base_or_pushed_to_origin() {
+    let root = tempfile::tempdir().unwrap();
+    let origin = root.path().join("origin.git");
+    std::fs::create_dir_all(&origin).unwrap();
+    Git::quick(&origin)
+        .text(&["init", "--bare", "-q"])
+        .expect("bare origin");
+
+    let repo = root.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    Git::quick(&repo)
+        .text(&["init", "-q", "-b", "main"])
+        .expect("init");
+    Git::quick(&repo)
+        .text(&["config", "user.name", "Test"])
+        .expect("name");
+    Git::quick(&repo)
+        .text(&["config", "user.email", "test@example.com"])
+        .expect("email");
+    std::fs::write(repo.join("a.txt"), "one\n").unwrap();
+    Git::quick(&repo).text(&["add", "."]).expect("add");
+    Git::quick(&repo)
+        .text(&["commit", "-q", "-m", "init"])
+        .expect("commit");
+    Git::quick(&repo)
+        .text(&["remote", "add", "origin", origin.to_str().unwrap()])
+        .expect("remote");
+    Git::quick(&repo)
+        .text(&["push", "-q", "-u", "origin", "main"])
+        .expect("push main");
+
+    let lead_tree = root.path().join("lead");
+    Git::quick(&repo)
+        .text(&[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feat/pr-457",
+            lead_tree.to_str().unwrap(),
+            "main",
+        ])
+        .expect("lead worktree");
+
+    let worker_tree_path = root.path().join("worker");
+    Git::quick(&repo)
+        .text(&[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feat/worker",
+            worker_tree_path.to_str().unwrap(),
+            "feat/pr-457",
+        ])
+        .expect("worker worktree");
+    let start_sha = Git::quick(&worker_tree_path)
+        .trimmed(&["rev-parse", "HEAD"])
+        .expect("start sha");
+    let tree: AgentWorktree = serde_json::from_value(json!({
+        "repo": repo,
+        "path": worker_tree_path,
+        "branch": "feat/worker",
+        "base": "feat/pr-457",
+        "startSha": start_sha,
+    }))
+    .unwrap();
+
+    // Unlanded & unpushed commit -> Unlanded.
+    std::fs::write(worker_tree_path.join("b.txt"), "two\n").unwrap();
+    Git::quick(&worker_tree_path)
+        .text(&["add", "b.txt"])
+        .expect("add b");
+    Git::quick(&worker_tree_path)
+        .text(&["commit", "-q", "-m", "worker commit"])
+        .expect("commit b");
+    assert_eq!(worktree_issue(&tree), Some(WorktreeIssue::Unlanded));
+
+    // Landing into base clears worktree_issue even though HEAD is ahead of start_sha.
+    Git::quick(&lead_tree)
+        .text(&["merge", "-q", "--ff-only", "feat/worker"])
+        .expect("ff base");
+    assert_eq!(worktree_issue(&tree), None);
+
+    // Another commit on worker branch is unlanded until pushed to origin/feat/worker.
+    std::fs::write(worker_tree_path.join("c.txt"), "three\n").unwrap();
+    Git::quick(&worker_tree_path)
+        .text(&["add", "c.txt"])
+        .expect("add c");
+    Git::quick(&worker_tree_path)
+        .text(&["commit", "-q", "-m", "worker commit 2"])
+        .expect("commit c");
+    assert_eq!(worktree_issue(&tree), Some(WorktreeIssue::Unlanded));
+
+    Git::quick(&worker_tree_path)
+        .text(&["push", "-q", "-u", "origin", "feat/worker"])
+        .expect("push worker");
+    assert_eq!(worktree_issue(&tree), None);
+}

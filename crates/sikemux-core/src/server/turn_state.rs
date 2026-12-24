@@ -785,9 +785,10 @@ fn work_in_checkouts(core: &Core, project: &str, agent_id: &str, cwd: &Path) -> 
     }
 }
 
-/// Whether `head` has landed on the project's branch, as the project counts landing: on that
-/// branch once committed, else on its remote. A side branch, pushed or not, has not landed,
-/// unless every one of its commits is on the branch as the same change, as a rebased land is.
+/// Whether `head` has landed on the branch it lands on: its worktree's non-default base branch
+/// (such as a lead's PR branch) when one is set, or the project's branch as the project counts
+/// landing (on that branch once committed, else on its remote). A side branch, pushed or not,
+/// has not landed unless every one of its commits is on the target branch as the same change.
 pub(crate) fn landed(
     core: &Core,
     project: &str,
@@ -795,28 +796,91 @@ pub(crate) fn landed(
     head: &str,
 ) -> bool {
     let repo = worktree.map_or(Path::new(project), |worktree| worktree.repo.as_path());
+    if let Some(base) = non_default_base(repo, worktree) {
+        if on_branch_or_remote(repo, repo, base, head) {
+            return true;
+        }
+    }
     landed_in(core, project, repo, head)
 }
 
 fn landed_in(core: &Core, project: &str, repo: &Path, head: &str) -> bool {
-    landing_tip(core, project, repo).is_some_and(|tip| {
-        let on_tip = Git::quick(repo)
-            .output(&["merge-base", "--is-ancestor", head, &tip])
-            .is_ok_and(|output| output.status.success());
-        on_tip
-            || Git::quick(repo)
-                .text(&[
-                    "log",
-                    "--cherry-pick",
-                    "--right-only",
-                    "--no-merges",
-                    "-n",
-                    "1",
-                    "--format=%H",
-                    &format!("{tip}...{head}"),
-                ])
-                .is_ok_and(|left| left.trim().is_empty())
-    })
+    landing_tip(core, project, repo).is_some_and(|tip| commit_on_ref(repo, head, &tip))
+}
+
+/// Whether `rev` is an ancestor of `target` or every non-merge commit of `rev` already appears
+/// on `target` as the same patch (as after a rebased land).
+pub(crate) fn commit_on_ref(repo: &Path, rev: &str, target: &str) -> bool {
+    let on_tip = Git::quick(repo)
+        .output(&["merge-base", "--is-ancestor", rev, target])
+        .is_ok_and(|output| output.status.success());
+    on_tip
+        || Git::quick(repo)
+            .text(&[
+                "log",
+                "--cherry-pick",
+                "--right-only",
+                "--no-merges",
+                "-n",
+                "1",
+                "--format=%H",
+                &format!("{target}...{rev}"),
+            ])
+            .is_ok_and(|left| left.trim().is_empty())
+}
+
+pub(crate) fn non_default_base<'a>(
+    repo: &Path,
+    worktree: Option<&'a AgentWorktree>,
+) -> Option<&'a str> {
+    let base = worktree?.base.as_deref().filter(|base| !base.is_empty())?;
+    let default = super::landing::project_branch(repo);
+    (default.as_deref() != Some(base)).then_some(base)
+}
+
+pub(crate) fn existing_branch_ref(repo: &Path, branch: &str) -> Option<String> {
+    let local = format!("refs/heads/{branch}");
+    if Git::quick(repo)
+        .output(&["rev-parse", "--verify", "-q", &local])
+        .is_ok_and(|output| output.status.success())
+    {
+        return Some(local);
+    }
+    super::landing::remote_of(repo, branch)
+}
+
+pub(crate) fn on_branch_or_remote(cwd: &Path, repo: &Path, branch: &str, rev: &str) -> bool {
+    let local = format!("refs/heads/{branch}");
+    if Git::quick(repo)
+        .output(&["rev-parse", "--verify", "-q", &local])
+        .is_ok_and(|output| output.status.success())
+        && commit_on_ref(cwd, rev, &local)
+    {
+        return true;
+    }
+    super::landing::remote_of(repo, branch).is_some_and(|remote| commit_on_ref(cwd, rev, &remote))
+}
+
+/// The remote tracking ref for `branch` itself (ignoring upstream refs pointing at a different
+/// branch such as `origin/main` from `git worktree add -b feat ... origin/main`).
+pub(crate) fn own_remote_ref(cwd: &Path, branch: &str) -> Option<String> {
+    let suffix = format!("/{branch}");
+    if let Ok(upstream) = Git::quick(cwd).trimmed(&[
+        "rev-parse",
+        "--verify",
+        "-q",
+        "--symbolic-full-name",
+        "@{upstream}",
+    ]) {
+        if upstream.ends_with(&suffix) {
+            return Some(upstream);
+        }
+    }
+    let origin = format!("refs/remotes/origin/{branch}");
+    Git::quick(cwd)
+        .output(&["rev-parse", "--verify", "-q", &origin])
+        .is_ok_and(|output| output.status.success())
+        .then_some(origin)
 }
 
 /// The branch of the project at `path` moved: the idle agents of it whose work stood committed

@@ -230,15 +230,23 @@ struct StepEntry {
 /// What moving the project's checkout to new commits does to each file, and
 /// whether someone had changed it there.
 #[derive(Default)]
-pub struct Steps(Vec<StepEntry>);
+pub struct Steps {
+    checkout: PathBuf,
+    entries: Vec<StepEntry>,
+}
 
-/// Carries out `steps` in the project's checkout at `repo`, which its branch
-/// just moved from `before` to `after`, and brings its index along. The files
+/// Carries out `steps` in the checkout that holds the moved branch (which
+/// just moved from `before` to `after`), and brings its index along. The files
 /// someone had changed, which took the new lines merged in.
 pub fn apply(repo: &Path, steps: Steps, before: &str, after: &str) -> Vec<String> {
+    let checkout = if steps.checkout.as_os_str().is_empty() {
+        repo
+    } else {
+        steps.checkout.as_path()
+    };
     let mut merged_paths = Vec::new();
-    for entry in steps.0 {
-        let file = repo.join(&entry.path);
+    for entry in steps.entries {
+        let file = checkout.join(&entry.path);
         let (done, was_merged) = match entry.snap.verify(&file) {
             Ok(()) => {
                 let done = match entry.step {
@@ -261,7 +269,7 @@ pub fn apply(repo: &Path, steps: Steps, before: &str, after: &str) -> Vec<String
                     entry.old_blob.as_deref(),
                     entry.new_blob.as_deref(),
                 ) {
-                    match merged(repo, now, old_blob, new_blob) {
+                    match merged(checkout, now, old_blob, new_blob) {
                         Ok(Some(bytes)) => (write(&file, &bytes, &entry.new_mode), true),
                         _ => {
                             eprintln!(
@@ -290,7 +298,7 @@ pub fn apply(repo: &Path, steps: Steps, before: &str, after: &str) -> Vec<String
             merged_paths.push(entry.path);
         }
     }
-    share_index(repo, before, after);
+    share_index(checkout, before, after);
     merged_paths
 }
 
@@ -833,18 +841,74 @@ pub fn put(repo: &Path, base: &str, from: &str, to: &str) -> Result<Vec<String>,
     })
 }
 
-/// What moving `base` from `from` to `to` does to the project's checkout at
-/// `repo`, none when it does not have `base` out. A clash with what someone
-/// changed there refuses it.
-pub fn planned(repo: &Path, base: &str, from: &str, to: &str) -> Result<Option<Steps>, NotPut> {
-    let target = format!("refs/heads/{base}");
-    if !git(repo, &["symbolic-ref", "-q", "HEAD"]).is_ok_and(|head| head.trim() == target) {
-        return Ok(None);
+/// The live checkout (main or linked worktree) that currently has `branch`
+/// checked out as `HEAD`, if any.
+pub(super) fn checked_out_at(repo: &Path, branch: &str) -> Option<PathBuf> {
+    let target = format!("refs/heads/{branch}");
+    if let Ok(raw) = run(repo, &["worktree", "list", "--porcelain", "-z"], None, None) {
+        let output = String::from_utf8_lossy(&raw);
+        let mut path: Option<PathBuf> = None;
+        let mut branch_ref: Option<&str> = None;
+        let mut bare = false;
+        let mut prunable = false;
+        let finish = |path: &mut Option<PathBuf>,
+                      branch_ref: &mut Option<&str>,
+                      bare: &mut bool,
+                      prunable: &mut bool| {
+            let p = path.take();
+            let b = branch_ref.take();
+            let is_bare = std::mem::take(bare);
+            let is_prunable = std::mem::take(prunable);
+            if !is_bare
+                && !is_prunable
+                && b == Some(target.as_str())
+                && p.as_ref().is_some_and(|dir| dir.exists())
+            {
+                p
+            } else {
+                None
+            }
+        };
+        for field in output.split('\0') {
+            if field.is_empty() {
+                if let Some(found) = finish(&mut path, &mut branch_ref, &mut bare, &mut prunable) {
+                    return Some(found);
+                }
+            } else if let Some(value) = field.strip_prefix("worktree ") {
+                path = Some(PathBuf::from(value));
+            } else if let Some(value) = field.strip_prefix("branch ") {
+                branch_ref = Some(value);
+            } else if field == "bare" {
+                bare = true;
+            } else if field == "prunable" || field.starts_with("prunable ") {
+                prunable = true;
+            }
+        }
+        return finish(&mut path, &mut branch_ref, &mut bare, &mut prunable);
     }
-    let (steps, clashes) = plan(repo, from, to).map_err(NotPut::Failed)?;
+    git(repo, &["symbolic-ref", "-q", "HEAD"])
+        .is_ok_and(|head| head.trim() == target)
+        .then(|| repo.to_path_buf())
+}
+
+/// What moving `base` from `from` to `to` does to whichever live checkout
+/// (main or linked worktree) currently has `base` checked out, or none when
+/// no live checkout has `base` out. A clash with uncommitted changes there
+/// refuses it before the ref moves.
+pub fn planned(repo: &Path, base: &str, from: &str, to: &str) -> Result<Option<Steps>, NotPut> {
+    let Some(checkout) = checked_out_at(repo, base) else {
+        return Ok(None);
+    };
+    if in_progress_git_op(&checkout) {
+        return Err(NotPut::Failed(format!(
+            "the checkout on {base} ({}) has a git rebase or merge in progress; finish it before landing",
+            checkout.display()
+        )));
+    }
+    let (steps, clashes) = plan(&checkout, from, to).map_err(NotPut::Failed)?;
     if !clashes.is_empty() {
         return Err(NotPut::Clash(
-            clashes.iter().map(|path| repo.join(path)).collect(),
+            clashes.iter().map(|path| checkout.join(path)).collect(),
         ));
     }
     Ok(Some(steps))
@@ -963,7 +1027,13 @@ fn plan(repo: &Path, before: &str, after: &str) -> Result<(Steps, Vec<String>), 
             new_mode,
         });
     }
-    Ok((Steps(steps), clashes))
+    Ok((
+        Steps {
+            checkout: repo.to_path_buf(),
+            entries: steps,
+        },
+        clashes,
+    ))
 }
 
 /// What the checkout holds at `file`, in the terms a commit does: a link is

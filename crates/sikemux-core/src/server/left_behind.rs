@@ -100,12 +100,12 @@ pub(crate) fn read(
         let Some(to) = hears.agent().map(str::to_owned) else {
             continue;
         };
-        core.inbox().tell_left(&agent.id);
         let text = match changes {
             WorkAt::Committed => unlanded_text(core, &agent, &hears),
             _ => uncommitted_text(core, &agent, &hears),
         };
         if let Some(text) = text {
+            core.inbox().tell_left(&agent.id);
             left.push(Left {
                 agent: agent.id,
                 to,
@@ -392,11 +392,44 @@ fn uncommitted(core: &Core, agent: &WorkspaceAgent) -> Vec<String> {
     super::inbox::uncommitted_files(core, &named.project, &agent.id, &agent.cwd)
 }
 
-/// The agent's commits not on the branch it lands on, newest first, with that branch.
+/// The agent's commits not on the branch it lands on (or its own pushed remote branch),
+/// newest first, with that branch.
 fn commits_off(core: &Core, agent: &WorkspaceAgent) -> Option<(Vec<String>, String)> {
     let project = core.workspaces().project_path(&agent.project).ok()?;
     let repo: PathBuf = (agent.worktree.as_ref()).map_or(project.clone(), |tree| tree.repo.clone());
-    let tip = super::turn_state::landing_tip(core, &project.to_string_lossy(), &repo)?;
+    let project_str = project.to_string_lossy();
+
+    let non_default_base = super::turn_state::non_default_base(&repo, agent.worktree.as_ref());
+    if let Some(base) = non_default_base {
+        if super::turn_state::on_branch_or_remote(&agent.cwd, &repo, base, "HEAD") {
+            return None;
+        }
+    }
+
+    let landing_tip = super::turn_state::landing_tip(core, &project_str, &repo);
+    if let Some(tip) = landing_tip.as_deref() {
+        if super::turn_state::commit_on_ref(&agent.cwd, "HEAD", tip) {
+            return None;
+        }
+    }
+
+    let default_branch = super::landing::project_branch(&repo);
+    let own_remote = Git::quick(&agent.cwd)
+        .trimmed(&["symbolic-ref", "--short", "-q", "HEAD"])
+        .ok()
+        .filter(|branch| !branch.is_empty() && default_branch.as_deref() != Some(branch.as_str()))
+        .and_then(|branch| super::turn_state::own_remote_ref(&agent.cwd, &branch));
+    if let Some(remote) = own_remote.as_deref() {
+        if super::turn_state::commit_on_ref(&agent.cwd, "HEAD", remote) {
+            return None;
+        }
+    }
+
+    let tip = own_remote
+        .or_else(|| {
+            non_default_base.and_then(|base| super::turn_state::existing_branch_ref(&repo, base))
+        })
+        .or(landing_tip)?;
     let listed = Git::quick(&agent.cwd)
         .text(&[
             "log",
