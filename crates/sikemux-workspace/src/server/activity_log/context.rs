@@ -9,9 +9,33 @@ use std::sync::Arc;
 
 use rusqlite::{params, Connection};
 use sikemux_process::clock::epoch_ms;
+use sikemux_view::chat::RotationReason;
 
 use super::calibration::{self, CalibrationDelta};
 use super::{in_background, ActivityLog, DAY_MS};
+
+pub const TRIGGER_ROTATION_EXPIRED: &str = "rotation_expired";
+pub const TRIGGER_ROTATION_FULL: &str = "rotation_full";
+pub const TRIGGER_ROTATION_MODEL: &str = "rotation_model";
+pub const TRIGGER_ROTATION_ACCOUNT: &str = "rotation_account";
+pub const TRIGGER_ROTATION_OTHER: &str = "rotation_other";
+
+pub fn rotation_trigger(reason: RotationReason) -> &'static str {
+    match reason {
+        RotationReason::Away => TRIGGER_ROTATION_EXPIRED,
+        RotationReason::Full => TRIGGER_ROTATION_FULL,
+        RotationReason::Model => TRIGGER_ROTATION_MODEL,
+        RotationReason::Account => TRIGGER_ROTATION_ACCOUNT,
+        RotationReason::Unknown => TRIGGER_ROTATION_OTHER,
+    }
+}
+
+pub const ROTATION_COLUMNS: &[(&str, &str)] = &[
+    ("rotated_expired", "INTEGER NOT NULL DEFAULT 0"),
+    ("rotated_full", "INTEGER NOT NULL DEFAULT 0"),
+    ("rotated_other", "INTEGER NOT NULL DEFAULT 0"),
+    ("rotated_tokens", "INTEGER NOT NULL DEFAULT 0"),
+];
 
 pub const TABLES: &str = "CREATE TABLE model_calls (
          at_ms INTEGER NOT NULL,
@@ -54,7 +78,7 @@ pub const TABLES: &str = "CREATE TABLE model_calls (
          PRIMARY KEY (day, chat)
      );";
 
-/// One chat's model calls and compactions over a UTC day.
+/// One chat's model calls, compactions, and rotations over a UTC day.
 #[derive(Default)]
 struct Day {
     project: String,
@@ -64,17 +88,24 @@ struct Day {
     by_agent: u64,
     by_person: u64,
     idle: u64,
+    rotated_expired: u64,
+    rotated_full: u64,
+    rotated_other: u64,
     compacted_tokens: u64,
+    rotated_tokens: u64,
 }
 
-/// A day's model calls and compactions over every chat, for the usage report.
-#[derive(Default, Debug, PartialEq)]
+/// A day's model calls, compactions, and rotations over every chat, for the usage report.
+#[derive(Default, Debug, PartialEq, Eq)]
 pub struct ReportedModelUse {
     pub calls: i64,
     pub cold_rewrites: i64,
     pub compacted_by_agent: i64,
     pub compacted_by_person: i64,
     pub compacted_idle: i64,
+    pub rotated_expired: i64,
+    pub rotated_full: i64,
+    pub rotated_other: i64,
 }
 
 impl ActivityLog {
@@ -93,64 +124,103 @@ impl ActivityLog {
         let today = epoch_ms() as i64 / DAY_MS;
         let rolls = self.rolled_day.swap(today, Ordering::AcqRel) < today;
         in_background(move || {
-            let mut per_day: BTreeMap<i64, CalibrationDelta> = BTreeMap::new();
-            for call in &calls {
-                let turn_number = log.next_chat_turn(&chat);
-                let day = (call.at_ms as i64).div_euclid(DAY_MS);
-                per_day.entry(day).or_default().add_turn_tokens(
-                    turn_number,
-                    call.input,
-                    call.cache_read,
-                    call.cache_write,
-                    call.output,
-                );
+            log.record_session_used(&chat, &project, &calls, &compactions, rolls);
+        });
+    }
+
+    /// Records a session rotation under its distinct `rotation_*` trigger (`rotation_expired`,
+    /// `rotation_full`, etc.) so rotations stay separate from vendor `/compact` events.
+    #[allow(clippy::too_many_arguments)]
+    pub fn session_rotated(
+        self: &Arc<Self>,
+        chat: &str,
+        project: &str,
+        reason: RotationReason,
+        at_ms: u64,
+        before: u64,
+        after: u64,
+        ms: u64,
+    ) {
+        self.session_used(
+            chat,
+            project,
+            Vec::new(),
+            vec![Compaction {
+                at_ms,
+                trigger: rotation_trigger(reason).to_owned(),
+                before,
+                after,
+                ms,
+                cost: None,
+            }],
+        );
+    }
+
+    pub(super) fn record_session_used(
+        &self,
+        chat: &str,
+        project: &str,
+        calls: &[ModelCall],
+        compactions: &[Compaction],
+        rolls: bool,
+    ) {
+        let mut per_day: BTreeMap<i64, CalibrationDelta> = BTreeMap::new();
+        for call in calls {
+            let turn_number = self.next_chat_turn(chat);
+            let day = (call.at_ms as i64).div_euclid(DAY_MS);
+            per_day.entry(day).or_default().add_turn_tokens(
+                turn_number,
+                call.input,
+                call.cache_read,
+                call.cache_write,
+                call.output,
+            );
+        }
+        self.with_database_write(|db| {
+            let saving = db.unchecked_transaction()?;
+            for call in calls {
+                saving.execute(
+                    "INSERT INTO model_calls (at_ms, chat, project, input, cache_read, cache_write, output)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        call.at_ms as i64,
+                        chat,
+                        project,
+                        call.input as i64,
+                        call.cache_read as i64,
+                        call.cache_write as i64,
+                        call.output as i64
+                    ],
+                )?;
             }
-            log.with_database_write(|db| {
-                let saving = db.unchecked_transaction()?;
-                for call in &calls {
-                    saving.execute(
-                        "INSERT INTO model_calls (at_ms, chat, project, input, cache_read, cache_write, output)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                        params![
-                            call.at_ms as i64,
-                            chat,
-                            project,
-                            call.input as i64,
-                            call.cache_read as i64,
-                            call.cache_write as i64,
-                            call.output as i64
-                        ],
-                    )?;
-                }
-                for (day, delta) in &per_day {
-                    calibration::upsert(&saving, *day, "claude", delta)?;
-                }
-                for compaction in &compactions {
-                    let cost = compaction.cost.as_ref();
-                    let part = |part: fn(&ModelCall) -> u64| cost.map(|cost| part(cost) as i64);
-                    saving.execute(
-                        "INSERT INTO compactions (at_ms, chat, project, trigger, before, after, ms, input, cache_read, cache_write, output)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                        params![
-                            compaction.at_ms as i64,
-                            chat,
-                            project,
-                            compaction.trigger,
-                            compaction.before as i64,
-                            compaction.after as i64,
-                            compaction.ms as i64,
-                            part(|cost| cost.input),
-                            part(|cost| cost.cache_read),
-                            part(|cost| cost.cache_write),
-                            part(|cost| cost.output)
-                        ],
-                    )?;
-                }
-                if rolls {
-                    roll_up(&saving)?;
-                }
-                saving.commit()
-            });
+            for (day, delta) in &per_day {
+                calibration::upsert(&saving, *day, "claude", delta)?;
+            }
+            for compaction in compactions {
+                let cost = compaction.cost.as_ref();
+                let part = |part: fn(&ModelCall) -> u64| cost.map(|cost| part(cost) as i64);
+                saving.execute(
+                    "INSERT INTO compactions (at_ms, chat, project, trigger, before, after, ms, input, cache_read, cache_write, output)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                    params![
+                        compaction.at_ms as i64,
+                        chat,
+                        project,
+                        compaction.trigger,
+                        compaction.before as i64,
+                        compaction.after as i64,
+                        compaction.ms as i64,
+                        part(|cost| cost.input),
+                        part(|cost| cost.cache_read),
+                        part(|cost| cost.cache_write),
+                        part(|cost| cost.output)
+                    ],
+                )?;
+            }
+            if rolls {
+                roll_up(&saving)?;
+            }
+            saving.commit()
         });
     }
 }
@@ -200,12 +270,33 @@ pub fn roll_up(db: &Connection) -> rusqlite::Result<()> {
             .entry((row.get::<_, i64>(0)? / DAY_MS, row.get(1)?))
             .or_default();
         day.project = row.get(2)?;
+        let reclaimed = (row.get::<_, i64>(4)? - row.get::<_, i64>(5)?).max(0) as u64;
         match row.get::<_, String>(3)?.as_str() {
-            "idle" => day.idle += 1,
-            "manual" => day.by_person += 1,
-            _ => day.by_agent += 1,
+            "idle" => {
+                day.idle += 1;
+                day.compacted_tokens += reclaimed;
+            }
+            "manual" => {
+                day.by_person += 1;
+                day.compacted_tokens += reclaimed;
+            }
+            TRIGGER_ROTATION_EXPIRED => {
+                day.rotated_expired += 1;
+                day.rotated_tokens += reclaimed;
+            }
+            TRIGGER_ROTATION_FULL => {
+                day.rotated_full += 1;
+                day.rotated_tokens += reclaimed;
+            }
+            TRIGGER_ROTATION_MODEL | TRIGGER_ROTATION_ACCOUNT | TRIGGER_ROTATION_OTHER => {
+                day.rotated_other += 1;
+                day.rotated_tokens += reclaimed;
+            }
+            _ => {
+                day.by_agent += 1;
+                day.compacted_tokens += reclaimed;
+            }
         }
-        day.compacted_tokens += (row.get::<_, i64>(4)? - row.get::<_, i64>(5)?).max(0) as u64;
     }
     for ((day, chat), mut counted) in days {
         counted.contexts.sort_unstable();
@@ -219,8 +310,9 @@ pub fn roll_up(db: &Connection) -> rusqlite::Result<()> {
         };
         db.execute(
             "INSERT INTO session_days (day, chat, project, calls, context_median, context_p90, context_max,
-                 cold_rewrites, cold_tokens, compacted_by_agent, compacted_by_person, compacted_idle, compacted_tokens)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                 cold_rewrites, cold_tokens, compacted_by_agent, compacted_by_person, compacted_idle, compacted_tokens,
+                 rotated_expired, rotated_full, rotated_other, rotated_tokens)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
              ON CONFLICT(day, chat) DO UPDATE SET
                  context_median = CASE WHEN excluded.calls > calls THEN excluded.context_median ELSE context_median END,
                  context_p90 = CASE WHEN excluded.calls > calls THEN excluded.context_p90 ELSE context_p90 END,
@@ -231,7 +323,11 @@ pub fn roll_up(db: &Connection) -> rusqlite::Result<()> {
                  compacted_by_agent = compacted_by_agent + excluded.compacted_by_agent,
                  compacted_by_person = compacted_by_person + excluded.compacted_by_person,
                  compacted_idle = compacted_idle + excluded.compacted_idle,
-                 compacted_tokens = compacted_tokens + excluded.compacted_tokens",
+                 compacted_tokens = compacted_tokens + excluded.compacted_tokens,
+                 rotated_expired = rotated_expired + excluded.rotated_expired,
+                 rotated_full = rotated_full + excluded.rotated_full,
+                 rotated_other = rotated_other + excluded.rotated_other,
+                 rotated_tokens = rotated_tokens + excluded.rotated_tokens",
             params![
                 day,
                 chat,
@@ -245,7 +341,11 @@ pub fn roll_up(db: &Connection) -> rusqlite::Result<()> {
                 counted.by_agent as i64,
                 counted.by_person as i64,
                 counted.idle as i64,
-                counted.compacted_tokens as i64
+                counted.compacted_tokens as i64,
+                counted.rotated_expired as i64,
+                counted.rotated_full as i64,
+                counted.rotated_other as i64,
+                counted.rotated_tokens as i64
             ],
         )?;
     }
@@ -254,7 +354,7 @@ pub fn roll_up(db: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// Each day's calls and compactions over every chat, by UTC day.
+/// Each day's calls, compactions, and rotations over every chat, by UTC day.
 pub fn reported(
     db: &Connection,
     first: i64,
@@ -262,7 +362,7 @@ pub fn reported(
 ) -> rusqlite::Result<Vec<(i64, ReportedModelUse)>> {
     let mut statement = db.prepare(
         "SELECT day, SUM(calls), SUM(cold_rewrites), SUM(compacted_by_agent), SUM(compacted_by_person),
-             SUM(compacted_idle)
+             SUM(compacted_idle), SUM(rotated_expired), SUM(rotated_full), SUM(rotated_other)
          FROM session_days WHERE day >= ?1 AND day < ?2 GROUP BY day",
     )?;
     let rows = statement.query_map(params![first, end], |row| {
@@ -274,6 +374,9 @@ pub fn reported(
                 compacted_by_agent: row.get(3)?,
                 compacted_by_person: row.get(4)?,
                 compacted_idle: row.get(5)?,
+                rotated_expired: row.get(6)?,
+                rotated_full: row.get(7)?,
+                rotated_other: row.get(8)?,
             },
         ))
     })?;

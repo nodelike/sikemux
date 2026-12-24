@@ -1159,6 +1159,8 @@ impl<B: Backend> Running<'_, B> {
         let Some(reason) = rotation::due(&core, &self.chat, &self.footing()) else {
             return;
         };
+        let started_at = sikemux_process::clock::epoch_ms();
+        let before_tokens = self.chat.meter.context();
         let moved = (reason == RotationReason::Model).then(|| {
             let side = |model: Option<String>| {
                 handoff::side(Some(&self.chat.feed), self.provider, model.as_deref())
@@ -1223,6 +1225,16 @@ impl<B: Backend> Running<'_, B> {
         // Until the fresh session has answered, a restart takes the old one up again.
         rotation::rotated(&self.chat, from.clone(), self.footing());
         let at = sikemux_process::clock::epoch_ms();
+        let project = core.workspaces().project_of(&self.chat.launch.cwd);
+        core.activity_log().session_rotated(
+            self.chat.agent_id(),
+            &project,
+            reason,
+            at,
+            before_tokens,
+            brief.whole.tokens,
+            at.saturating_sub(started_at),
+        );
         rotation::keep(&core, self.chat.agent_id(), at, &brief.whole);
         if let Some((from, to)) = moved {
             self.handed_off(from, to);

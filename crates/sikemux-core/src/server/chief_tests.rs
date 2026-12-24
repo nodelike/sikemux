@@ -281,8 +281,8 @@ async fn rotation_and_cap_invariants_across_standing_hire_and_antigravity() {
 
     let core = super::Core::new(Default::default(), None).unwrap();
     assert!(
-        !core.preferences().get().chief_rotation,
-        "PR 1.1 must keep chief_rotation default false"
+        core.preferences().get().chief_rotation,
+        "PR 1.3 flips chief_rotation default to true"
     );
 
     let root = tempfile::tempdir().unwrap();
@@ -303,8 +303,9 @@ async fn rotation_and_cap_invariants_across_standing_hire_and_antigravity() {
         fallbacks: Vec::new(),
     };
 
-    // 1. Non-chief persistent Antigravity seat: with chief_rotation=false (default), fallback
-    // compact_over_cap fires at 140K; with chief_rotation=true, rotation preempts it cleanly.
+    // 1. Non-chief persistent Antigravity seat: with chief_rotation=true (default), rotation
+    // preempts compact_over_cap; with explicit chief_rotation=false opt-out, fallback
+    // compact_over_cap fires at 140K.
     let agy_inserted = core
         .chats()
         .insert(
@@ -339,17 +340,20 @@ async fn rotation_and_cap_invariants_across_standing_hire_and_antigravity() {
     agy.meter
         .take_up(kept_meter(now.saturating_sub(10_000), 140_000, 200_000));
     assert!(
+        !cap::compact_over_cap(&core, &agy, now),
+        "rotation::may must preempt Antigravity compact_over_cap when rotation is on by default"
+    );
+
+    core.preferences()
+        .change(PreferenceChange::ChiefRotation(false));
+    assert!(
         cap::compact_over_cap(&core, &agy, now),
-        "Antigravity fallback cap must trigger at 140K when rotation is off"
+        "Antigravity fallback cap must trigger at 140K when rotation is explicitly disabled"
     );
 
     agy.meter.compaction_failed();
     core.preferences()
         .change(PreferenceChange::ChiefRotation(true));
-    assert!(
-        !cap::compact_over_cap(&core, &agy, now),
-        "rotation::may must preempt Antigravity compact_over_cap when rotation is on"
-    );
 
     // 2. Standing hire (role set) rotates on Away past provider cache_ms ONLY when
     // context >= 55K (never deadlocking on standing-hire exclusion, never rotating light chats).
@@ -432,8 +436,8 @@ async fn lean_carryover_composes_working_state_open_work_assets_and_verbatim_exc
     let dir = tempfile::tempdir().unwrap();
     let core = super::Core::new(Default::default(), Some(dir.path())).unwrap();
     assert!(
-        !core.preferences().get().chief_rotation,
-        "PR 1.2 must keep chief_rotation default false"
+        core.preferences().get().chief_rotation,
+        "PR 1.3 flips chief_rotation default to true"
     );
 
     let proj_dir = dir.path().join("proj-carryover");
@@ -819,12 +823,10 @@ async fn eoq_warm_caps_trigger_full_at_85k_standard_and_100k_million_with_55k_aw
     use sikemux_chat::server::chat_state::ChatParts;
     use sikemux_process::clock::epoch_ms;
     use sikemux_view::chat::RotationReason;
-    use sikemux_view::prefs::PreferenceChange;
     use sikemux_wire::protocol::{ChatLaunch, ChatStart, PermissionMode};
 
     let core = super::Core::new(Default::default(), None).unwrap();
-    core.preferences()
-        .change(PreferenceChange::ChiefRotation(true));
+    assert!(core.preferences().get().chief_rotation);
 
     let root = tempfile::tempdir().unwrap();
     let launch_for = |agent_id: &str, provider: &str, model: Option<&str>| ChatLaunch {

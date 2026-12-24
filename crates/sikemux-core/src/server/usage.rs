@@ -536,6 +536,11 @@ fn activity_events(
                 "by_person": day.model_use.compacted_by_person,
                 "idle": day.model_use.compacted_idle,
             },
+            "rotations": {
+                "expired": day.model_use.rotated_expired,
+                "full": day.model_use.rotated_full,
+                "other": day.model_use.rotated_other,
+            },
             "cost_usd": priced.iter().sum::<f64>(),
         }),
     )];
@@ -789,5 +794,43 @@ mod tests {
         assert_eq!(properties["$process_person_profile"], false);
         assert_eq!(properties["user"], account_hash("user-1"));
         assert!(!properties["user"].as_str().unwrap().contains("user-1"));
+    }
+
+    #[test]
+    fn activity_day_reports_rotations_separately_from_compactions() {
+        let platform = Platform {
+            os: "macos",
+            os_version: Some("15.0".into()),
+            distro: None,
+            arch: "aarch64",
+        };
+        let active = Active {
+            install: Install::App,
+            version: "0.6.8",
+            channel: BuildChannel::Nightly,
+            account: None,
+            staff: false,
+        };
+        let mut day = ReportedDay {
+            day: 20_400,
+            ..ReportedDay::default()
+        };
+        day.model_use.compacted_by_agent = 2;
+        day.model_use.compacted_by_person = 1;
+        day.model_use.compacted_idle = 1;
+        day.model_use.rotated_expired = 3;
+        day.model_use.rotated_full = 4;
+        day.model_use.rotated_other = 1;
+
+        let events = activity_events("install-1", &active, &platform, &day);
+        let props = &events[0]["properties"];
+        assert_eq!(
+            props["compactions"],
+            json!({ "by_agent": 2, "by_person": 1, "idle": 1 })
+        );
+        assert_eq!(
+            props["rotations"],
+            json!({ "expired": 3, "full": 4, "other": 1 })
+        );
     }
 }

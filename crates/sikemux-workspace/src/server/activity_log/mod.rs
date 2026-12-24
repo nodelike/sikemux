@@ -16,7 +16,10 @@ pub use calibration::{
     CalibrationDelta, CalibrationKpis, ReportedCalibration, CACHE_CLIFF_MIN_CONTEXT,
     COLD_REWRITE_MIN_CONTEXT,
 };
-pub use context::{Compaction, ModelCall};
+pub use context::{
+    rotation_trigger, Compaction, ModelCall, TRIGGER_ROTATION_ACCOUNT, TRIGGER_ROTATION_EXPIRED,
+    TRIGGER_ROTATION_FULL, TRIGGER_ROTATION_MODEL, TRIGGER_ROTATION_OTHER,
+};
 pub use features::Counted;
 
 use super::changed::Topic;
@@ -649,6 +652,26 @@ fn migrate(connection: &Connection) -> rusqlite::Result<()> {
             "BEGIN; {step} PRAGMA user_version = {}; COMMIT;",
             index + 1
         ))?;
+    }
+    let rotation_version = (MIGRATIONS.len() + 1) as i64;
+    if done < rotation_version {
+        let mut stmt = connection.prepare("PRAGMA table_info(session_days)")?;
+        let existing: std::collections::HashSet<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<rusqlite::Result<_>>()?;
+        drop(stmt);
+        let mut sql = String::from("BEGIN; ");
+        for (column, def) in context::ROTATION_COLUMNS {
+            if !existing.contains(*column) {
+                sql.push_str(&format!(
+                    "ALTER TABLE session_days ADD COLUMN {column} {def}; "
+                ));
+            }
+        }
+        sql.push_str(&format!(
+            "PRAGMA user_version = {rotation_version}; COMMIT;"
+        ));
+        connection.execute_batch(&sql)?;
     }
     Ok(())
 }
