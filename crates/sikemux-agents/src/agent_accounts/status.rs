@@ -505,7 +505,7 @@ pub(crate) async fn empryo_sign_in(
             }),
         }
     } else if any_no_key {
-        AgentStatus::SignedOut
+        AgentStatus::signed_out()
     } else {
         AgentStatus::Unknown
     }
