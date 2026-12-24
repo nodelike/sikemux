@@ -1,0 +1,892 @@
+//! Org Project Catalog, Org RBAC settings, Break-Glass Join, and automatic Git repo access.
+//!
+//! Calls `nodelike/sikemux-ee` `/ee/v1/orgs/:orgId/...` routes as this host, keeps tokens
+//! redacted from logs/argv/URLs, and configures local checkouts with `sikemux git-credential`.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use reqwest::Method;
+use serde_json::{json, Value};
+use sikemux_calls::org_catalog::{
+    GitDeliveryPath, GitDeliveryRequestPath, OrgCatalogBreakGlassParams,
+    OrgCatalogBreakGlassResult, OrgCatalogCloneRepoParams, OrgCatalogCloneRepoResult,
+    OrgCatalogGitTokenParams, OrgCatalogGitTokenResponse, OrgCatalogListParams,
+    OrgCatalogRbacSettingsParams, OrgCatalogResponse, OrgRbacSettings, OrgRbacSettingsUpdated,
+    UpdateOrgRbacSettingsParams,
+};
+use sikemux_git::git_command;
+use sikemux_workspace::server::workspace::AddProjectParamsExt;
+use time::format_description::well_known::Rfc3339;
+use time::OffsetDateTime;
+
+use crate::server::remote_state::RemoteParts;
+
+use super::account::api::as_host;
+use super::connection::blocking;
+use super::new_project::{claim_folder, folder_name, projects_folder, repo_name};
+use super::workspace::{add_project, AddProjectParams};
+use super::{Core, CoreError, CoreResult};
+
+const CLONE_USER_ENV: &str = "SIKEMUX_CLONE_GIT_USER";
+const CLONE_PASS_ENV: &str = "SIKEMUX_CLONE_GIT_PASS";
+
+/// Parsed `key=value` lines read from Git's credential helper stdin protocol.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GitCredentialInput {
+    pub protocol: Option<String>,
+    pub host: Option<String>,
+    pub path: Option<String>,
+    pub username: Option<String>,
+    pub url: Option<String>,
+}
+
+/// Org/project/repo target parsed from an EE Smart-HTTP Git Proxy path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProxyUrlTarget {
+    pub org_id: String,
+    pub project_id: String,
+    pub repo_id: String,
+}
+
+fn validate_path_segment(name: &str, value: &str) -> CoreResult<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::from(format!("{name} is required")));
+    }
+    if trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+        || trimmed
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return Err(CoreError::from(format!(
+            "{name} contains invalid characters"
+        )));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn contains_line_break_or_nul(value: &str) -> bool {
+    value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+}
+
+fn validate_clone_url(url: &str) -> CoreResult<String> {
+    let trimmed = url.trim();
+    if contains_line_break_or_nul(trimmed) {
+        return Err(CoreError::from(
+            "repository clone URL contains control characters",
+        ));
+    }
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return Err(CoreError::from(
+            "org catalog clone URL must use http:// or https://",
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Parses Git credential helper stdin (`key=value` lines ending at EOF or a blank line).
+pub fn parse_credential_input(stdin: &str) -> GitCredentialInput {
+    let mut input = GitCredentialInput::default();
+    for raw_line in stdin.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.is_empty() {
+            break;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let value = value.to_owned();
+        match key {
+            "protocol" => input.protocol = Some(value),
+            "host" => input.host = Some(value),
+            "path" => input.path = Some(value),
+            "username" => input.username = Some(value),
+            "url" => input.url = Some(value),
+            _ => {}
+        }
+    }
+    input
+}
+
+/// Extracts `(org_id, project_id, repo_id)` from an EE Smart-HTTP Git Proxy path or URL:
+/// `/ee/v1/git-proxy/<orgId>/<projectId>/<repoId>[.git][/...]`
+pub fn parse_proxy_url_target(input: &GitCredentialInput) -> Option<ProxyUrlTarget> {
+    if let Some(path) = input.path.as_deref() {
+        if let Some(target) = parse_proxy_path(path) {
+            return Some(target);
+        }
+    }
+    if let Some(raw_url) = input.url.as_deref() {
+        if let Ok(parsed) = url::Url::parse(raw_url) {
+            return parse_proxy_path(parsed.path());
+        }
+    }
+    None
+}
+
+fn parse_proxy_path(path: &str) -> Option<ProxyUrlTarget> {
+    let trimmed = path.trim_start_matches('/');
+    let rest = trimmed.strip_prefix("ee/v1/git-proxy/")?;
+    let mut parts = rest.split('/');
+    let org_id = parts.next()?.trim();
+    let project_id = parts.next()?.trim();
+    let repo_raw = parts.next()?.trim();
+    let repo_id = repo_raw.strip_suffix(".git").unwrap_or(repo_raw);
+    if org_id.is_empty() || project_id.is_empty() || repo_id.is_empty() {
+        return None;
+    }
+    Some(ProxyUrlTarget {
+        org_id: org_id.to_owned(),
+        project_id: project_id.to_owned(),
+        repo_id: repo_id.to_owned(),
+    })
+}
+
+/// Converts an RFC 3339 timestamp string into whole Unix epoch seconds.
+pub fn parse_rfc3339_epoch_secs(iso: &str) -> Option<i64> {
+    OffsetDateTime::parse(iso.trim(), &Rfc3339)
+        .ok()
+        .map(OffsetDateTime::unix_timestamp)
+}
+
+/// Formats a Git credential helper `get` response (`username=...`, `password=...`,
+/// optional `password_expiry_utc=...`) while rejecting protocol-injection characters.
+pub fn format_credential_output(
+    username: &str,
+    password: &str,
+    expires_at: Option<&str>,
+) -> Result<String, String> {
+    if username.is_empty() || password.is_empty() {
+        return Err("git credential response is missing username or password".into());
+    }
+    if contains_line_break_or_nul(username) || contains_line_break_or_nul(password) {
+        return Err("git credential value contains forbidden control characters".into());
+    }
+    let mut out = format!("username={username}\npassword={password}\n");
+    if let Some(secs) = expires_at
+        .and_then(parse_rfc3339_epoch_secs)
+        .filter(|secs| *secs > 0)
+    {
+        out.push_str(&format!("password_expiry_utc={secs}\n"));
+    }
+    out.push('\n');
+    Ok(out)
+}
+
+fn posix_single_quote(value: &str) -> String {
+    let escaped = value.replace('\'', "'\\''");
+    format!("'{escaped}'")
+}
+
+/// Formats a Git `credential.<url>.helper` command string invoking `sikemux git-credential`.
+pub fn format_credential_helper_command(
+    sikemux_bin: &str,
+    org_id: &str,
+    project_id: &str,
+    repo_alias: Option<&str>,
+    repo_id: Option<&str>,
+    delivery_path: GitDeliveryRequestPath,
+) -> Result<String, String> {
+    if sikemux_bin.trim().is_empty() || contains_line_break_or_nul(sikemux_bin) {
+        return Err("invalid sikemux executable path for git credential helper".into());
+    }
+    if org_id.trim().is_empty()
+        || project_id.trim().is_empty()
+        || contains_line_break_or_nul(org_id)
+        || contains_line_break_or_nul(project_id)
+    {
+        return Err("invalid org or project id for git credential helper".into());
+    }
+
+    let mut parts = vec![
+        posix_single_quote(sikemux_bin),
+        posix_single_quote("git-credential"),
+        posix_single_quote("--org"),
+        posix_single_quote(org_id),
+        posix_single_quote("--project"),
+        posix_single_quote(project_id),
+    ];
+    if let Some(alias) = repo_alias.filter(|s| !s.trim().is_empty()) {
+        if contains_line_break_or_nul(alias) {
+            return Err("invalid repo alias for git credential helper".into());
+        }
+        parts.push(posix_single_quote("--repo"));
+        parts.push(posix_single_quote(alias));
+    } else if let Some(id) = repo_id.filter(|s| !s.trim().is_empty()) {
+        if contains_line_break_or_nul(id) {
+            return Err("invalid repo id for git credential helper".into());
+        }
+        parts.push(posix_single_quote("--repo-id"));
+        parts.push(posix_single_quote(id));
+    }
+    parts.push(posix_single_quote("--delivery-path"));
+    parts.push(posix_single_quote(delivery_path.as_str()));
+
+    Ok(format!("!{}", parts.join(" ")))
+}
+
+/// Fetches `GET /ee/v1/orgs/:orgId/catalog` for the signed-in account.
+pub async fn list(core: &Core, params: OrgCatalogListParams) -> CoreResult<OrgCatalogResponse> {
+    let org_id = validate_path_segment("orgId", &params.org_id)?;
+    let path = format!("/ee/v1/orgs/{org_id}/catalog");
+    let mut catalog: OrgCatalogResponse = as_host(core, Method::GET, &path, None).await?;
+    catalog.normalize();
+    Ok(catalog)
+}
+
+/// Mints a short-lived repo-scoped Git credential via `POST /ee/v1/orgs/:orgId/projects/:projectId/git-token`.
+pub async fn git_token(
+    core: &Core,
+    params: OrgCatalogGitTokenParams,
+) -> CoreResult<OrgCatalogGitTokenResponse> {
+    let org_id = validate_path_segment("orgId", &params.org_id)?;
+    let project_id = validate_path_segment("projectId", &params.project_id)?;
+    let path = format!("/ee/v1/orgs/{org_id}/projects/{project_id}/git-token");
+
+    let host_key = params.host_key.or_else(|| {
+        core.remote()
+            .host_key()
+            .map(|secret| secret.public().to_string())
+    });
+    let device_id = params.device_id.or_else(|| host_key.clone());
+
+    let mut body = serde_json::Map::new();
+    if let Some(repo_id) = params.repo_id.filter(|s| !s.trim().is_empty()) {
+        body.insert("repoId".into(), Value::String(repo_id));
+    }
+    if let Some(repo_alias) = params.repo_alias.filter(|s| !s.trim().is_empty()) {
+        body.insert("repoAlias".into(), Value::String(repo_alias));
+    }
+    if let Some(permission) = params.permission {
+        body.insert("permission".into(), json!(permission));
+    }
+    if let Some(delivery_path) = params.delivery_path {
+        body.insert("deliveryPath".into(), json!(delivery_path));
+    }
+    if let Some(host_key) = host_key.filter(|s| !s.trim().is_empty()) {
+        body.insert("hostKey".into(), Value::String(host_key));
+    }
+    if let Some(device_id) = device_id.filter(|s| !s.trim().is_empty()) {
+        body.insert("deviceId".into(), Value::String(device_id));
+    }
+
+    as_host(core, Method::POST, &path, Some(Value::Object(body))).await
+}
+
+/// Performs an audited break-glass join on a restricted org project.
+pub async fn break_glass(
+    core: &Core,
+    params: OrgCatalogBreakGlassParams,
+) -> CoreResult<OrgCatalogBreakGlassResult> {
+    let org_id = validate_path_segment("orgId", &params.org_id)?;
+    let project_id = validate_path_segment("projectId", &params.project_id)?;
+    let reason = params.reason.trim();
+    if reason.len() < 5 {
+        return Err(CoreError::from(
+            "break-glass join requires a reason of at least 5 characters",
+        ));
+    }
+    let path = format!("/ee/v1/orgs/{org_id}/projects/{project_id}/break-glass");
+    as_host(core, Method::POST, &path, Some(json!({ "reason": reason }))).await
+}
+
+/// Reads org-level RBAC settings via `GET /ee/v1/orgs/:orgId/catalog`.
+pub async fn rbac_settings(
+    core: &Core,
+    params: OrgCatalogRbacSettingsParams,
+) -> CoreResult<OrgRbacSettings> {
+    let catalog = list(
+        core,
+        OrgCatalogListParams {
+            org_id: params.org_id,
+        },
+    )
+    .await?;
+    Ok(OrgRbacSettings {
+        org_id: catalog.org_id,
+        org_role: catalog.org_role,
+        project_creation: catalog.project_creation,
+        can_create_projects: catalog.can_create_projects,
+        revocation_epoch: catalog.revocation_epoch,
+        bitbucket_local_mode: catalog.bitbucket_local_mode,
+    })
+}
+
+/// Updates org-level RBAC settings via `PATCH /ee/v1/orgs/:orgId/rbac/settings`.
+pub async fn update_rbac_settings(
+    core: &Core,
+    params: UpdateOrgRbacSettingsParams,
+) -> CoreResult<OrgRbacSettingsUpdated> {
+    let org_id = validate_path_segment("orgId", &params.org_id)?;
+    let mut body = serde_json::Map::new();
+    if let Some(policy) = params.project_creation {
+        body.insert("projectCreation".into(), json!(policy));
+    }
+    if let Some(mode) = params.bitbucket_local_mode {
+        body.insert("bitbucketLocalMode".into(), json!(mode));
+    }
+    if body.is_empty() {
+        return Err(CoreError::from(
+            "at least one RBAC setting (projectCreation or bitbucketLocalMode) is required",
+        ));
+    }
+    let path = format!("/ee/v1/orgs/{org_id}/rbac/settings");
+    as_host(core, Method::PATCH, &path, Some(Value::Object(body))).await
+}
+
+/// Mints a short-lived local Git credential for a catalog repo, clones it cleanly without
+/// exposing tokens on argv/URLs/logs, persists `credential.<url>.helper` and commit author
+/// identity in repo-local `.git/config`, and registers the checkout as a Sikemux project.
+pub async fn clone_repo(
+    core: &Arc<Core>,
+    params: OrgCatalogCloneRepoParams,
+) -> CoreResult<OrgCatalogCloneRepoResult> {
+    let org_id = validate_path_segment("orgId", &params.org_id)?;
+    let project_id = validate_path_segment("projectId", &params.project_id)?;
+
+    let minted = git_token(
+        core,
+        OrgCatalogGitTokenParams {
+            org_id: org_id.clone(),
+            project_id: project_id.clone(),
+            repo_id: params.repo_id.clone(),
+            repo_alias: params.repo_alias.clone(),
+            permission: None,
+            delivery_path: Some(GitDeliveryRequestPath::Local),
+            device_id: None,
+            host_key: None,
+        },
+    )
+    .await?;
+
+    let clone_url = validate_clone_url(&minted.clone_url)?;
+    let repo_label = if !minted.repo_alias.trim().is_empty() {
+        minted.repo_alias.trim().to_owned()
+    } else {
+        repo_name(&minted.remote_url).unwrap_or_else(|| folder_name(&minted.repo_slug))
+    };
+
+    let dir = resolve_clone_dir(core, params.target_dir.as_deref(), &repo_label).await?;
+    let sikemux_bin = resolve_sikemux_binary();
+    let persistent_helper = if minted.delivery_path == GitDeliveryPath::LocalOauth3lo {
+        None
+    } else {
+        Some(
+            format_credential_helper_command(
+                &sikemux_bin,
+                &org_id,
+                &project_id,
+                Some(&minted.repo_alias),
+                Some(&minted.repo_id),
+                GitDeliveryRequestPath::Local,
+            )
+            .map_err(CoreError::from)?,
+        )
+    };
+
+    let account = core.account().shown();
+    let author_name = minted
+        .author
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !contains_line_break_or_nul(s))
+        .map(str::to_owned)
+        .or_else(|| {
+            account
+                .as_ref()
+                .and_then(|info| info.name.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !contains_line_break_or_nul(s))
+                .map(str::to_owned)
+        });
+    let author_email = minted
+        .author
+        .email
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !contains_line_break_or_nul(s))
+        .map(str::to_owned)
+        .or_else(|| {
+            account
+                .as_ref()
+                .and_then(|info| info.email.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !contains_line_break_or_nul(s))
+                .map(str::to_owned)
+        });
+
+    let clone_dir = dir.clone();
+    let clone_url_for_git = clone_url.clone();
+    let oneshot_user = minted.username.clone();
+    let oneshot_token = minted.token.clone();
+    let helper_for_config = persistent_helper.clone();
+    let clone_result = blocking(move || {
+        run_git_clone_and_configure(
+            &clone_dir,
+            &clone_url_for_git,
+            oneshot_user.as_deref(),
+            oneshot_token.as_deref(),
+            helper_for_config.as_deref(),
+            author_name.as_deref(),
+            author_email.as_deref(),
+        )
+    })
+    .await;
+
+    if let Err(error) = clone_result {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(error);
+    }
+
+    let project = match add_project(
+        core,
+        AddProjectParams {
+            space: params.space,
+            ..AddProjectParams::named(dir.clone(), repo_label)
+        },
+    )
+    .await
+    {
+        Ok(project) => project,
+        Err(error) => {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(error);
+        }
+    };
+
+    Ok(OrgCatalogCloneRepoResult {
+        project,
+        org_id,
+        org_project_id: project_id,
+        repo_id: minted.repo_id,
+        repo_alias: minted.repo_alias,
+        clone_url,
+        remote_url: minted.remote_url,
+        delivery_path: minted.delivery_path,
+        permission: minted.permission,
+    })
+}
+
+fn resolve_sikemux_binary() -> String {
+    std::env::current_exe()
+        .ok()
+        .and_then(|path| {
+            let file_name = path.file_name()?.to_string_lossy();
+            if file_name.starts_with("sikemux") {
+                Some(path.to_string_lossy().into_owned())
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| "sikemux".to_owned())
+}
+
+async fn resolve_clone_dir(
+    core: &Core,
+    target_dir: Option<&str>,
+    repo_label: &str,
+) -> CoreResult<PathBuf> {
+    if let Some(raw) = target_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        let expanded = sikemux_process::paths::expand_home(raw);
+        return blocking(move || {
+            if expanded.exists() {
+                let mut entries = std::fs::read_dir(&expanded).map_err(|error| {
+                    CoreError::from(format!("could not read {}: {error}", expanded.display()))
+                })?;
+                if entries.next().is_some() {
+                    return Err(CoreError::from(format!(
+                        "{} already exists and is not empty",
+                        expanded.display()
+                    )));
+                }
+            } else {
+                std::fs::create_dir_all(&expanded).map_err(|error| {
+                    CoreError::from(format!("could not create {}: {error}", expanded.display()))
+                })?;
+            }
+            Ok(expanded)
+        })
+        .await;
+    }
+
+    let parent = projects_folder(core).ok_or_else(|| {
+        CoreError::from("this host has no folder outside a git repository for it")
+    })?;
+    let folder = folder_name(repo_label);
+    blocking(move || claim_folder(&parent, &folder).map_err(CoreError::from)).await
+}
+
+fn run_git_clone_and_configure(
+    dir: &Path,
+    clone_url: &str,
+    oneshot_user: Option<&str>,
+    oneshot_token: Option<&str>,
+    persistent_helper: Option<&str>,
+    author_name: Option<&str>,
+    author_email: Option<&str>,
+) -> CoreResult<()> {
+    let mut command = git_command(dir);
+    command.env("GIT_TERMINAL_PROMPT", "0");
+
+    // Feed the already-minted short-lived token strictly via child-process env vars
+    // so it never appears in argv, clone URLs, or on disk.
+    if let (Some(user), Some(token)) = (oneshot_user, oneshot_token) {
+        if contains_line_break_or_nul(user) || contains_line_break_or_nul(token) {
+            return Err(CoreError::from(
+                "brokered git credential contains forbidden control characters",
+            ));
+        }
+        command.arg("-c").arg("credential.helper=");
+        command.arg("-c").arg(format!(
+            "credential.helper=!f() {{ if [ \"$1\" = \"get\" ]; then printf 'username=%s\\npassword=%s\\n\\n' \"${CLONE_USER_ENV}\" \"${CLONE_PASS_ENV}\"; fi; }}; f"
+        ));
+        command.env(CLONE_USER_ENV, user);
+        command.env(CLONE_PASS_ENV, token);
+    }
+
+    command.args(["clone", "--", clone_url, "."]);
+    let output = command
+        .output()
+        .map_err(|error| CoreError::from(format!("git clone could not start: {error}")))?;
+    if !output.status.success() {
+        let mut stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        if let Some(token) = oneshot_token.filter(|t| !t.is_empty()) {
+            stderr = stderr.replace(token, "[REDACTED]");
+        }
+        let message = if stderr.is_empty() {
+            "git clone failed".to_owned()
+        } else {
+            stderr
+        };
+        return Err(CoreError::from(message));
+    }
+
+    if let Some(helper) = persistent_helper {
+        let key = format!("credential.{clone_url}.helper");
+        run_git_config(dir, &["config", "--local", "--replace-all", &key, ""])?;
+        run_git_config(dir, &["config", "--local", "--add", &key, helper])?;
+    }
+
+    if let Some(name) = author_name {
+        run_git_config(dir, &["config", "--local", "user.name", name])?;
+    }
+    if let Some(email) = author_email {
+        run_git_config(dir, &["config", "--local", "user.email", email])?;
+    }
+
+    Ok(())
+}
+
+fn run_git_config(dir: &Path, args: &[&str]) -> CoreResult<()> {
+    let output = git_command(dir)
+        .args(args)
+        .output()
+        .map_err(|error| CoreError::from(format!("git config could not start: {error}")))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(CoreError::from(if stderr.is_empty() {
+            "git config failed".to_owned()
+        } else {
+            stderr
+        }));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sikemux_calls::org_catalog::{
+        BitbucketLocalMode, GitPermission, GitProvider, OrgProjectStatus, ProjectAccessSource,
+        ProjectCreationPolicy, ProjectDefaultAccess, ProjectExecutionPolicy, ProjectRole,
+    };
+    use sikemux_view::device::OrgRole;
+
+    #[test]
+    fn parses_git_credential_stdin_and_proxy_path() {
+        let stdin = "protocol=https\nhost=api.sikemux.com\npath=ee/v1/git-proxy/org-1/proj-2/repo-3.git/info/refs\n\nignored=1\n";
+        let input = parse_credential_input(stdin);
+        assert_eq!(input.protocol.as_deref(), Some("https"));
+        assert_eq!(input.host.as_deref(), Some("api.sikemux.com"));
+        assert_eq!(
+            parse_proxy_url_target(&input),
+            Some(ProxyUrlTarget {
+                org_id: "org-1".into(),
+                project_id: "proj-2".into(),
+                repo_id: "repo-3".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn parses_proxy_target_from_full_url() {
+        let input = GitCredentialInput {
+            url: Some("https://ee.example.com/ee/v1/git-proxy/org_a/proj_b/repo_c.git".into()),
+            ..GitCredentialInput::default()
+        };
+        assert_eq!(
+            parse_proxy_url_target(&input),
+            Some(ProxyUrlTarget {
+                org_id: "org_a".into(),
+                project_id: "proj_b".into(),
+                repo_id: "repo_c".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn formats_credential_output_with_expiry_and_rejects_crlf() {
+        let formatted = format_credential_output(
+            "x-access-token",
+            "ghs_short_lived_secret",
+            Some("2026-12-24T12:00:00Z"),
+        );
+        assert_eq!(
+            formatted,
+            Ok(
+                "username=x-access-token\npassword=ghs_short_lived_secret\npassword_expiry_utc=1798113600\n\n"
+                    .into()
+            )
+        );
+
+        assert!(format_credential_output("user\ninjected=1", "secret", None).is_err());
+        assert!(format_credential_output("user", "secret\r\nfoo=bar", None).is_err());
+    }
+
+    #[test]
+    fn formats_shell_quoted_credential_helper_command() {
+        let helper = format_credential_helper_command(
+            "/Applications/Sikemux.app/Contents/MacOS/sikemux",
+            "org-123",
+            "proj-456",
+            Some("payments-api"),
+            Some("repo-789"),
+            GitDeliveryRequestPath::Local,
+        );
+        assert_eq!(
+            helper,
+            Ok("!'/Applications/Sikemux.app/Contents/MacOS/sikemux' 'git-credential' '--org' 'org-123' '--project' 'proj-456' '--repo' 'payments-api' '--delivery-path' 'local'".into())
+        );
+    }
+
+    #[test]
+    fn deserializes_catalog_response_with_zero_and_multi_repos_and_break_glass() {
+        let payload = serde_json::json!({
+            "orgId": "org-1",
+            "orgRole": "project_manager",
+            "projectCreation": "managers_and_admins",
+            "canCreateProjects": true,
+            "revocationEpoch": 3,
+            "bitbucketLocalMode": "proxy",
+            "projects": [
+                {
+                    "id": "proj-ops",
+                    "orgId": "org-1",
+                    "slug": "q1-launch",
+                    "name": "Q1 Launch",
+                    "description": "Zero-repo operational project",
+                    "defaultAccess": "all_members",
+                    "defaultProjectRole": "contributor",
+                    "executionPolicy": "any",
+                    "productionApprovalQuorum": 1,
+                    "status": "active",
+                    "createdBy": "user-1",
+                    "createdAt": "2026-12-20T00:00:00Z",
+                    "updatedAt": "2026-12-20T00:00:00Z",
+                    "repos": [],
+                    "effectiveRole": "contributor",
+                    "canWrite": true,
+                    "canManage": false,
+                    "canApproveProduction": false,
+                    "gitPermission": "write",
+                    "accessSource": "default_access",
+                    "vaultEpoch": 1
+                },
+                {
+                    "id": "proj-core",
+                    "orgId": "org-1",
+                    "slug": "core-platform",
+                    "name": "Core Platform",
+                    "description": "Multi-repo platform",
+                    "defaultAccess": "assigned_only",
+                    "defaultProjectRole": "viewer",
+                    "executionPolicy": "shed_preferred",
+                    "productionApprovalQuorum": 2,
+                    "status": "active",
+                    "createdBy": "user-1",
+                    "createdAt": "2026-12-20T00:00:00Z",
+                    "updatedAt": "2026-12-21T00:00:00Z",
+                    "repos": [
+                        {
+                            "id": "repo-1",
+                            "alias": "api",
+                            "provider": "github",
+                            "remoteUrl": "https://github.com/acme/api",
+                            "repoSlug": "acme/api",
+                            "defaultBranch": "main",
+                            "createdAt": "2026-12-20T00:00:00Z"
+                        },
+                        {
+                            "id": "repo-2",
+                            "alias": "ledger",
+                            "provider": "bitbucket_cloud",
+                            "remoteUrl": "https://bitbucket.org/acme/ledger",
+                            "repoSlug": "acme/ledger",
+                            "createdAt": "2026-12-20T00:00:00Z"
+                        }
+                    ],
+                    "effectiveRole": "lead",
+                    "canWrite": true,
+                    "canManage": true,
+                    "canApproveProduction": true,
+                    "gitPermission": "write",
+                    "accessSource": "break_glass",
+                    "vaultEpoch": 4
+                }
+            ]
+        });
+
+        let mut parsed: OrgCatalogResponse = match serde_json::from_value(payload) {
+            Ok(value) => value,
+            Err(error) => {
+                assert!(
+                    error.to_string().is_empty(),
+                    "failed to parse catalog: {error}"
+                );
+                return;
+            }
+        };
+        parsed.normalize();
+
+        assert_eq!(parsed.org_role, OrgRole::ProjectManager);
+        assert_eq!(
+            parsed.project_creation,
+            ProjectCreationPolicy::ManagersAndAdmins
+        );
+        assert!(parsed.can_create_projects);
+        assert_eq!(parsed.bitbucket_local_mode, BitbucketLocalMode::Proxy);
+        assert_eq!(parsed.projects.len(), 2);
+
+        let ops = parsed.projects.first();
+        assert!(ops.is_some());
+        if let Some(ops) = ops {
+            assert!(ops.repos.is_empty());
+            assert!(!ops.via_break_glass);
+            assert_eq!(ops.default_access, ProjectDefaultAccess::AllMembers);
+            assert_eq!(ops.execution_policy, ProjectExecutionPolicy::Any);
+            assert_eq!(ops.status, OrgProjectStatus::Active);
+        }
+
+        let core_proj = parsed.projects.get(1);
+        assert!(core_proj.is_some());
+        if let Some(core_proj) = core_proj {
+            assert_eq!(core_proj.repos.len(), 2);
+            assert_eq!(core_proj.effective_role, ProjectRole::Lead);
+            assert!(core_proj.can_approve_production);
+            assert_eq!(core_proj.access_source, ProjectAccessSource::BreakGlass);
+            assert!(core_proj.via_break_glass);
+            assert_eq!(core_proj.git_permission, GitPermission::Write);
+            assert_eq!(
+                core_proj.repos.first().map(|r| r.provider),
+                Some(GitProvider::Github)
+            );
+            assert_eq!(
+                core_proj.repos.get(1).map(|r| r.provider),
+                Some(GitProvider::BitbucketCloud)
+            );
+        }
+    }
+
+    #[test]
+    fn git_token_debug_redacts_secret_token() {
+        let response = OrgCatalogGitTokenResponse {
+            provider: GitProvider::Github,
+            repo_id: "r1".into(),
+            repo_alias: "api".into(),
+            repo_slug: "acme/api".into(),
+            permission: GitPermission::Write,
+            delivery_path: GitDeliveryPath::LocalDirect,
+            token: Some("ghs_super_secret_token_12345".into()),
+            token_jti: Some("jti-1".into()),
+            username: Some("x-access-token".into()),
+            clone_url: "https://github.com/acme/api.git".into(),
+            remote_url: "https://github.com/acme/api".into(),
+            expires_at: Some("2026-12-24T12:00:00Z".into()),
+            author: Default::default(),
+        };
+        let rendered = format!("{response:?}");
+        assert!(!rendered.contains("ghs_super_secret_token_12345"));
+        assert!(rendered.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn clone_and_configure_sets_local_helper_and_author_on_real_git_repo() {
+        let temp = match tempfile::tempdir() {
+            Ok(dir) => dir,
+            Err(error) => {
+                assert!(error.to_string().is_empty(), "tempdir failed: {error}");
+                return;
+            }
+        };
+        let bare = temp.path().join("origin.git");
+        let work = temp.path().join("checkout");
+        assert!(std::fs::create_dir_all(&bare).is_ok());
+        assert!(std::fs::create_dir_all(&work).is_ok());
+
+        let init = git_command(&bare).args(["init", "--bare"]).output();
+        assert!(init.is_ok_and(|out| out.status.success()));
+
+        let helper = "!'sikemux' 'git-credential' '--org' 'org-1' '--project' 'proj-1' '--repo' 'api' '--delivery-path' 'local'";
+        let result = run_git_clone_and_configure(
+            &work,
+            &bare.to_string_lossy(),
+            None,
+            None,
+            Some(helper),
+            Some("Ada Lovelace"),
+            Some("ada@example.com"),
+        );
+        assert!(result.is_ok(), "clone_and_configure failed: {result:?}");
+
+        let name = git_command(&work)
+            .args(["config", "--local", "--get", "user.name"])
+            .output();
+        assert_eq!(
+            name.ok()
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned()),
+            Some("Ada Lovelace".into())
+        );
+
+        let email = git_command(&work)
+            .args(["config", "--local", "--get", "user.email"])
+            .output();
+        assert_eq!(
+            email
+                .ok()
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned()),
+            Some("ada@example.com".into())
+        );
+
+        let helper_key = format!("credential.{}.helper", bare.to_string_lossy());
+        let helpers = git_command(&work)
+            .args(["config", "--local", "--get-all", &helper_key])
+            .output();
+        let helper_lines: Vec<String> = helpers
+            .ok()
+            .map(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert_eq!(helper_lines, vec![String::new(), helper.to_owned()]);
+    }
+}

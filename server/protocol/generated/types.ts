@@ -1557,7 +1557,7 @@ export interface OrgMember {
   id: OrgMemberId;
   role: OrgRole;
   name: string | null;
-  /** The verified work or invite address bound to this org seat; shown to org owners and admins, and to the member on their own row. */
+  /** Deprecated: omitted by servers that never expose member email addresses in org views. */
   seatEmail?: string;
   imageUrl: string | null;
   /** What their picture is drawn from when they have no imageUrl: a short hash of their account, the same in every org and for everyone who sees them. */
@@ -1699,9 +1699,17 @@ export interface OrgRepoRuleList {
 /** A Git org prefix (such as github.com/acme) or single repository URL or slug entered by an admin. */
 export type OrgRepoRuleTarget = string;
 
-/** What a member may do. owner: everything, and alone billing, ownership and deleting the org. admin: rename the org, invite people and manage admins and users. user: see the org and its members. An org always keeps at least one owner. */
-export type OrgRole = "owner" | "admin" | "user";
-export const orgRoleValues: readonly OrgRole[] = ["owner", "admin", "user"];
+/** What a member may do. owner: everything, and alone billing, ownership and deleting the org. admin: rename the org, invite people and manage roles and rules. project_manager: create and manage org projects when delegated by org policy. member: standard org member (legacy alias: user). guest: restricted external contractor with access only to explicitly granted projects and never org-wide vaults. An org always keeps at least one owner. */
+export type OrgRole =
+  "owner" | "admin" | "project_manager" | "member" | "guest" | "user";
+export const orgRoleValues: readonly OrgRole[] = [
+  "owner",
+  "admin",
+  "project_manager",
+  "member",
+  "guest",
+  "user",
+];
 
 export interface OrgRoleChange {
   role: OrgRole;
@@ -1847,7 +1855,7 @@ export interface OrgVaultEntryRead {
 /** A member's computer that holds the org's key and would seal it for the asking host. */
 export interface OrgVaultHolder {
   hostKey: DeviceKey;
-  /** The computer's name, as its account named it. */
+  /** The computer's name for the asking host's own account, or a generic label (e.g. "Org host") for other members' hosts. */
   computer: string;
   /** The name of the member it is on, as their sign-in names them. Null when the name cannot be told. Never an email address. */
   member: string | null;
@@ -1865,7 +1873,7 @@ export interface OrgVaultHolder {
 export interface OrgVaultHost {
   hostKey: DeviceKey;
   member: OrgMemberId;
-  /** The computer's name, as its account named it. Only for the asking host's own account's, and for every host to an owner's or admin's. */
+  /** The computer's name, as its account named it. Only for the asking host's own account; omitted for other members' hosts. */
   computer?: string;
   /** The host's ML-KEM-768 encapsulation key for Envelope v3 wrapping, when published. */
   pqKey?: VaultPqKey;

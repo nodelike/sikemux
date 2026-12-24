@@ -18,6 +18,9 @@ const LAST_KEY = "sikemux.org";
 export const ROLE_WORDS: Record<OrgRole, string> = {
   owner: "Owner",
   admin: "Admin",
+  project_manager: "Project manager",
+  member: "Member",
+  guest: "Guest",
   user: "Member",
 };
 

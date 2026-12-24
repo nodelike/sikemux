@@ -126,6 +126,7 @@ mod notch;
 mod now;
 pub(crate) use sikemux_remote::server::notify;
 pub use sikemux_workspace::server::open_files;
+pub mod org_catalog;
 mod outbound_budget;
 pub mod outside;
 pub(crate) use sikemux_repo::server::overlap;

@@ -1,0 +1,394 @@
+//! Org Project Catalog, Org RBAC settings, Break-Glass Join, and Git Credential Broker RPC types.
+//!
+//! Wire shapes mirror the `nodelike/sikemux-ee` `/ee/v1/orgs/:orgId/...` contracts so
+//! desktop, mobile, and CLI clients share one typed contract with zero duplicated schemas.
+
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+use sikemux_view::device::OrgRole;
+use sikemux_view::workspace::ProjectInfo;
+
+/// Who may create new projects inside an organization.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectCreationPolicy {
+    EveryMember,
+    ManagersAndAdmins,
+    AdminsOnly,
+}
+
+/// How Bitbucket Cloud local checkouts authenticate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BitbucketLocalMode {
+    Proxy,
+    Oauth3lo,
+}
+
+/// Default project visibility across the organization.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectDefaultAccess {
+    AllMembers,
+    AssignedOnly,
+}
+
+/// Effective or assigned role within a single org project.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectRole {
+    Lead,
+    Contributor,
+    Viewer,
+}
+
+/// Where work in an org project is allowed to execute.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectExecutionPolicy {
+    Any,
+    ShedPreferred,
+    ShedOnly,
+}
+
+/// Lifecycle state of an org project.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrgProjectStatus {
+    Active,
+    Archived,
+}
+
+/// Supported Git hosting providers for repo-backed org projects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitProvider {
+    Github,
+    BitbucketCloud,
+    BitbucketDc,
+    Gitlab,
+}
+
+/// Effective repository permission granted to the member.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitPermission {
+    Read,
+    Write,
+}
+
+/// How the member obtained access to an org project.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectAccessSource {
+    Direct,
+    Team,
+    DefaultAccess,
+    BreakGlass,
+}
+
+/// Caller-requested delivery path when minting a short-lived Git credential.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitDeliveryRequestPath {
+    Local,
+    Shed,
+}
+
+impl GitDeliveryRequestPath {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Shed => "shed",
+        }
+    }
+}
+
+/// Server-resolved delivery path returned by `POST /ee/v1/orgs/:orgId/projects/:projectId/git-token`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitDeliveryPath {
+    Shed,
+    LocalDirect,
+    LocalProxy,
+    LocalOauth3lo,
+}
+
+/// A Git repository attached to an org project (projects may have 0, 1, or N repos).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgCatalogRepo {
+    pub id: String,
+    pub alias: String,
+    pub provider: GitProvider,
+    pub remote_url: String,
+    pub repo_slug: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_hash: Option<String>,
+    #[serde(default)]
+    pub created_at: String,
+}
+
+/// One org project visible to the signed-in member in the catalog.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgCatalogProject {
+    pub id: String,
+    pub org_id: String,
+    pub slug: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub default_access: ProjectDefaultAccess,
+    pub default_project_role: ProjectRole,
+    pub execution_policy: ProjectExecutionPolicy,
+    pub production_approval_quorum: u32,
+    pub status: OrgProjectStatus,
+    pub created_by: String,
+    pub created_at: String,
+    pub updated_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_at: Option<String>,
+    #[serde(default)]
+    pub repos: Vec<OrgCatalogRepo>,
+    pub effective_role: ProjectRole,
+    pub can_write: bool,
+    pub can_manage: bool,
+    pub can_approve_production: bool,
+    pub git_permission: GitPermission,
+    pub access_source: ProjectAccessSource,
+    #[serde(default)]
+    pub via_break_glass: bool,
+    pub vault_epoch: u64,
+}
+
+impl OrgCatalogProject {
+    /// Populate derived convenience flags after deserializing from the EE API.
+    pub fn normalize(&mut self) {
+        self.via_break_glass = self.access_source == ProjectAccessSource::BreakGlass;
+    }
+}
+
+/// Params for `org_catalog.list`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgCatalogListParams {
+    pub org_id: String,
+}
+
+/// Answer for `org_catalog.list` (`GET /ee/v1/orgs/:orgId/catalog`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgCatalogResponse {
+    pub org_id: String,
+    pub org_role: OrgRole,
+    pub project_creation: ProjectCreationPolicy,
+    #[serde(alias = "canCreateProject")]
+    pub can_create_projects: bool,
+    pub revocation_epoch: u64,
+    pub bitbucket_local_mode: BitbucketLocalMode,
+    #[serde(default)]
+    pub projects: Vec<OrgCatalogProject>,
+}
+
+impl OrgCatalogResponse {
+    pub fn normalize(&mut self) {
+        for project in &mut self.projects {
+            project.normalize();
+        }
+    }
+}
+
+/// Params for `org_catalog.git_token`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgCatalogGitTokenParams {
+    pub org_id: String,
+    pub project_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_alias: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission: Option<GitPermission>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_path: Option<GitDeliveryRequestPath>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_key: Option<String>,
+}
+
+/// Commit author attribution returned by the Git broker.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitTokenAuthor {
+    #[serde(default)]
+    pub user_id: String,
+    #[serde(default)]
+    pub member_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+}
+
+/// Answer for `org_catalog.git_token` (`POST /ee/v1/orgs/:orgId/projects/:projectId/git-token`).
+///
+/// Custom `Debug` always redacts `token` so credentials never leak into logs or stderr.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgCatalogGitTokenResponse {
+    pub provider: GitProvider,
+    pub repo_id: String,
+    pub repo_alias: String,
+    pub repo_slug: String,
+    pub permission: GitPermission,
+    pub delivery_path: GitDeliveryPath,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_jti: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    pub clone_url: String,
+    pub remote_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+    #[serde(default)]
+    pub author: GitTokenAuthor,
+}
+
+impl fmt::Debug for OrgCatalogGitTokenResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OrgCatalogGitTokenResponse")
+            .field("provider", &self.provider)
+            .field("repo_id", &self.repo_id)
+            .field("repo_alias", &self.repo_alias)
+            .field("repo_slug", &self.repo_slug)
+            .field("permission", &self.permission)
+            .field("delivery_path", &self.delivery_path)
+            .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
+            .field("token_jti", &self.token_jti)
+            .field("username", &self.username)
+            .field("clone_url", &self.clone_url)
+            .field("remote_url", &self.remote_url)
+            .field("expires_at", &self.expires_at)
+            .field("author", &self.author)
+            .finish()
+    }
+}
+
+/// Params for `org_catalog.clone_repo`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgCatalogCloneRepoParams {
+    pub org_id: String,
+    pub project_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_alias: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_dir: Option<String>,
+}
+
+/// Answer for `org_catalog.clone_repo`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgCatalogCloneRepoResult {
+    pub project: ProjectInfo,
+    pub org_id: String,
+    pub org_project_id: String,
+    pub repo_id: String,
+    pub repo_alias: String,
+    pub clone_url: String,
+    pub remote_url: String,
+    pub delivery_path: GitDeliveryPath,
+    pub permission: GitPermission,
+}
+
+/// Params for `org_catalog.break_glass`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgCatalogBreakGlassParams {
+    pub org_id: String,
+    pub project_id: String,
+    pub reason: String,
+}
+
+/// Audit record returned by `POST /ee/v1/orgs/:orgId/projects/:projectId/break-glass`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BreakGlassAuditEntry {
+    pub id: String,
+    pub project_id: String,
+    pub actor_user_id: String,
+    pub actor_role: OrgRole,
+    pub reason: String,
+    pub granted_role: ProjectRole,
+    pub created_at: String,
+}
+
+/// Project grant summary returned alongside a break-glass audit entry.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BreakGlassGrantSummary {
+    pub id: String,
+    pub role: ProjectRole,
+    pub source: ProjectAccessSource,
+    pub can_approve_production: bool,
+}
+
+/// Answer for `org_catalog.break_glass`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgCatalogBreakGlassResult {
+    pub audit: BreakGlassAuditEntry,
+    pub grant: BreakGlassGrantSummary,
+}
+
+/// Params for `org_catalog.rbac_settings`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgCatalogRbacSettingsParams {
+    pub org_id: String,
+}
+
+/// Org-level RBAC settings summary returned by `org_catalog.rbac_settings`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgRbacSettings {
+    pub org_id: String,
+    pub org_role: OrgRole,
+    pub project_creation: ProjectCreationPolicy,
+    pub can_create_projects: bool,
+    pub revocation_epoch: u64,
+    pub bitbucket_local_mode: BitbucketLocalMode,
+}
+
+/// Params for `org_catalog.update_rbac_settings`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateOrgRbacSettingsParams {
+    pub org_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_creation: Option<ProjectCreationPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bitbucket_local_mode: Option<BitbucketLocalMode>,
+}
+
+/// Answer for `org_catalog.update_rbac_settings` (`PATCH /ee/v1/orgs/:orgId/rbac/settings`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgRbacSettingsUpdated {
+    pub org_id: String,
+    pub project_creation: ProjectCreationPolicy,
+    pub revocation_epoch: u64,
+    pub bitbucket_local_mode: BitbucketLocalMode,
+}

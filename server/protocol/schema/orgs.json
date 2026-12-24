@@ -8,9 +8,9 @@
       "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
     },
     "OrgRole": {
-      "description": "What a member may do. owner: everything, and alone billing, ownership and deleting the org. admin: rename the org, invite people and manage admins and users. user: see the org and its members. An org always keeps at least one owner.",
+      "description": "What a member may do. owner: everything, and alone billing, ownership and deleting the org. admin: rename the org, invite people and manage roles and rules. project_manager: create and manage org projects when delegated by org policy. member: standard org member (legacy alias: user). guest: restricted external contractor with access only to explicitly granted projects and never org-wide vaults. An org always keeps at least one owner.",
       "type": "string",
-      "enum": ["owner", "admin", "user"]
+      "enum": ["owner", "admin", "project_manager", "member", "guest", "user"]
     },
     "OrgName": {
       "description": "What the org is called, as its members see it.",
@@ -187,7 +187,7 @@
           "maxLength": 256
         },
         "seatEmail": {
-          "description": "The verified work or invite address bound to this org seat; shown to org owners and admins, and to the member on their own row.",
+          "description": "Deprecated: omitted by servers that never expose member email addresses in org views.",
           "type": "string",
           "minLength": 3,
           "maxLength": 320

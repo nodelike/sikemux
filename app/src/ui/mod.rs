@@ -378,7 +378,9 @@ pub fn org_role_name(role: sikemux_view::device::OrgRole) -> &'static str {
     match role {
         sikemux_view::device::OrgRole::Owner => t!("Owner"),
         sikemux_view::device::OrgRole::Admin => t!("Admin"),
-        sikemux_view::device::OrgRole::User => t!("Member"),
+        sikemux_view::device::OrgRole::ProjectManager => t!("Project manager"),
+        sikemux_view::device::OrgRole::Member => t!("Member"),
+        sikemux_view::device::OrgRole::Guest => t!("Guest"),
     }
 }
 

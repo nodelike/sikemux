@@ -46,6 +46,9 @@ fn main() {
     if let Some(code) = sikemux_core::git_guard::shim::run_if_git() {
         std::process::exit(code);
     }
+    if let Some(code) = cli_client::git_credential::run_if_git_credential_helper() {
+        std::process::exit(code);
+    }
     if core {
         let code = core_mode::run();
         sikemux_host::crash_reports::stop();

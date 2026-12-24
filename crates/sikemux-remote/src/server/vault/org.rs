@@ -1588,9 +1588,13 @@ pub(super) async fn let_in_to(
         .into());
     }
     let answer = OrgLetInAnswer {
-        computer: (vault.hosts.iter().flatten())
-            .find(|listed| listed.host_key == host)
-            .and_then(|listed| listed.computer.clone()),
+        computer: if mine {
+            (vault.hosts.iter().flatten())
+                .find(|listed| listed.host_key == host)
+                .and_then(|listed| listed.computer.clone())
+        } else {
+            None
+        },
         member: match mine {
             true => None,
             false => member_name(core, &org.id, member).await,
@@ -1885,9 +1889,16 @@ pub async fn remake(core: &Arc<Core>, params: OrgParams) -> CoreResult<()> {
         .into());
     };
     if let Some(opener) = openers.iter().find(|opener| opener.online) {
+        let host_label = if opener.yours {
+            opener.computer.clone()
+        } else if let Some(member) = opener.member.as_deref() {
+            format!("A host of {member}'s")
+        } else {
+            "Another org host".to_owned()
+        };
         return Err(format!(
-            "{} holds {}'s key and is online now. Paste this computer's code there; make the vault again only once no computer that holds it is left",
-            opener.computer, org.name
+            "{host_label} holds {}'s key and is online now. Paste this computer's code there; make the vault again only once no computer that holds it is left",
+            org.name
         )
         .into());
     }
@@ -1974,7 +1985,11 @@ pub fn shown(core: &Core) -> Vec<ShownOrgVault> {
             let openers: Vec<ShownOrgOpener> = (held.openers.iter().flatten())
                 .filter(|_| held.status == OrgVaultStatus::Waiting)
                 .map(|opener| ShownOrgOpener {
-                    host: opener.computer.clone(),
+                    host: if opener.yours {
+                        opener.computer.clone()
+                    } else {
+                        "Org host".to_owned()
+                    },
                     whose: opener.member.clone().filter(|_| !opener.yours),
                     yours: opener.yours,
                     owner: opener.role == crate::accounts::protocol::OrgRole::Owner,
