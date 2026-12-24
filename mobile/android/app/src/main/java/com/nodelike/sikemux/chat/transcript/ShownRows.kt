@@ -50,6 +50,9 @@ data class RowLook(
     val summary: WorkFold? = null,
     val workOpen: Boolean = false,
     val stretchRows: List<ChatMessage> = emptyList(),
+    val liveLine: LiveLine? = null,
+    val underLine: Boolean = false,
+    val verbChars: Int = VERB_CHARS_MIN,
     val hasResumed: Boolean = false,
     val team: TeamLine? = null,
     val teamId: String? = null,
@@ -81,11 +84,7 @@ object FoldKeys {
 
     fun sent(id: String): String = "sent/$id"
 
-    fun subagent(sessionId: String): String = "subagent/$sessionId"
-
     fun notice(id: String): String = "notice/$id"
-
-    fun thought(id: String): String = "thought/$id"
 
     fun answer(id: String): String = "answer/$id"
 
@@ -192,7 +191,7 @@ object ShownRows {
         rows: ChatRows,
         isOpen: (String, Boolean) -> Boolean,
         detail: ChatDetail = ChatDetail.QUIET,
-        liveOpen: Boolean = false,
+        live: LiveLine? = null,
         decorate: (ChatMessage, RowLook) -> RowLook = { _, look -> look },
     ): List<ShownRowEntry> {
         val clean = detail.normalized()
@@ -207,14 +206,18 @@ object ShownRows {
                 }
             }
         val stretchIds = rows.stretchIds
-        val liveStart = if (clean == ChatDetail.QUIET && !liveOpen) ChatDetailFolding.liveTurnStart(rows) else null
+        val running = if (clean == ChatDetail.QUIET) live?.start ?: ChatDetailFolding.liveTurnStart(rows) else null
+        val liveStart = running.takeIf { live?.open != true }
+        val verbs = verbColumns(messages)
         val liveId = if (rows.running) messages.lastOrNull()?.id else null
         val out = ArrayList<ShownRowEntry>(messages.size)
         for ((index, message) in messages.withIndex()) {
             val run = runs[message.id]
             val liveTuck = liveStart != null && index >= liveStart
             val fold = fold(message, { isOpen(FoldKeys.work(it), false) }, run, clean, liveTuck, stretchIds)
-            if (!fold.hidden || fold.summary != null || run?.head != null) {
+            val liveLine = live?.takeIf { running != null && it.start == index }
+            val heads = fold.summary != null || run?.head != null || liveLine != null
+            if (heads || !fold.hidden) {
                 val baseLook =
                     entryLook(
                         messages,
@@ -229,10 +232,24 @@ object ShownRows {
                         liveStart,
                         stretchIds,
                     )
-                out.add(ShownRowEntry(message = message, look = decorate(message, baseLook)))
+                val opened =
+                    clean == ChatDetail.QUIET && run == null && underOpenLine(message, index, live, stretchIds, isOpen)
+                val look = baseLook.copy(liveLine = liveLine, underLine = opened, verbChars = verbs[index])
+                out.add(ShownRowEntry(message = message, look = decorate(message, look)))
             }
         }
         return out
+    }
+
+    private fun underOpenLine(
+        message: ChatMessage,
+        index: Int,
+        live: LiveLine?,
+        stretchIds: Set<String>,
+        isOpen: (String, Boolean) -> Boolean,
+    ): Boolean {
+        val work = message.fold ?: return live?.open == true && index >= live.start
+        return work.id !in stretchIds && isOpen(FoldKeys.work(work.id), false)
     }
 
     private fun entryLook(

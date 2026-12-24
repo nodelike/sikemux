@@ -20,17 +20,12 @@ import kotlin.math.roundToInt
 data class DoingLine(
     val verb: String,
     val what: String? = null,
-    val typed: Boolean = false,
 ) {
     companion object {
         fun of(
             verb: String,
             what: String? = null,
-            typed: Boolean = false,
-        ): DoingLine {
-            val clean = what?.trim()?.takeIf { it.isNotEmpty() }
-            return DoingLine(verb = verb, what = clean, typed = clean != null && typed)
-        }
+        ): DoingLine = DoingLine(verb = verb, what = what?.trim()?.takeIf { it.isNotEmpty() })
     }
 }
 
@@ -90,15 +85,6 @@ object ChatWords {
     fun calls(count: Int): String = if (count == 1) "1 tool call" else "$count tool calls"
 
     fun callCount(count: Int): String = if (count == 1) "1 call" else "$count calls"
-
-    fun worked(
-        tookMs: Long?,
-        thought: Boolean,
-    ): String {
-        if (tookMs == null) return if (thought) "Thought" else "Worked"
-        val spent = duration(tookMs.toDouble())
-        return if (thought) "Thought for $spent" else "Worked for $spent"
-    }
 
     fun rate(rate: Double): String =
         if (rate < 10.0) "~%.1f tok/s".format(Locale.US, rate) else "~${rate.roundToInt()} tok/s"
@@ -198,7 +184,7 @@ object ChatWords {
         return when (row.intent) {
             ToolIntent.RUN, ToolIntent.TEST, ToolIntent.BUILD, ToolIntent.GIT, ToolIntent.COMMIT ->
                 when {
-                    family == ToolFamily.SHELL -> DoingLine.of("Running", target, typed = true)
+                    family == ToolFamily.SHELL -> DoingLine.of("Running", target)
                     row.intent == ToolIntent.COMMIT -> DoingLine.of("Committing", target)
                     else -> null
                 }
@@ -229,7 +215,7 @@ object ChatWords {
                 if (family == ToolFamily.WEB) {
                     DoingLine.of("Searching the web for", subject)
                 } else {
-                    DoingLine.of("Searching for", subject, typed = true)
+                    DoingLine.of("Searching for", subject)
                 }
             ToolIntent.LIST -> DoingLine.of("Listing", subject)
             ToolIntent.OPEN -> DoingLine.of("Opening", target)

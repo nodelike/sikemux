@@ -136,8 +136,6 @@ internal fun ChatScreenBody(
     rowContext: TranscriptRowContext,
     rowCallbacks: MessageRowCallbacks,
     scrollToLatestTick: Int = 0,
-    liveOpen: Boolean = false,
-    onToggleLiveOpen: (() -> Unit)? = null,
 ) {
     val placed = state.rows.head.placed
     Box(modifier = Modifier.fillMaxSize()) {
@@ -178,7 +176,6 @@ internal fun ChatScreenBody(
                         TranscriptFooterBody(
                             state = state,
                             provider = header.provider,
-                            chief = header.isChief,
                             hostName = header.hostName,
                             canAct = !header.watchOnly && state.attached == ChatAttached.Live && isHostOpen,
                             loadAccounts = session::loadAccounts,
@@ -188,11 +185,7 @@ internal fun ChatScreenBody(
                             onHandOff = session::handOff,
                             crew = header.crew,
                             onOpenAgent = rowCallbacks.onOpenAgent,
-                            face = header.face,
-                            faceMotion = header.faceMotion,
                             detail = rowContext.detail,
-                            liveOpen = liveOpen,
-                            onToggleLiveOpen = onToggleLiveOpen,
                         )
                     },
                 )

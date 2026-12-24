@@ -15,8 +15,6 @@ import com.nodelike.sikemux.core.ChatMessage
 import com.nodelike.sikemux.core.ChatPart
 import com.nodelike.sikemux.core.ChatRole
 import com.nodelike.sikemux.core.PartTree
-import com.nodelike.sikemux.core.SubagentCard
-import com.nodelike.sikemux.core.SubagentState
 import com.nodelike.sikemux.core.WhyChip
 import com.nodelike.sikemux.core.normalized
 import com.nodelike.sikemux.design.SikemuxTheme
@@ -88,6 +86,7 @@ private fun AssistantMessageRow(
                 message.parts.mapIndexedNotNull { idx, p -> if (idx in shownIdx) p.partId else null }.toHashSet()
             }
         }
+    val tucked = remember(message.parts, message.fold, look.underLine) { tuckedParts(message, look.underLine) }
     val whyChips = remember(message.chips, ctx.agentId) { WhyLink.forChat(message.chips.orEmpty(), ctx.agentId) }
     val rowCrew = remember(ctx.crew, message.named) { ctx.crew.naming(message.named.orEmpty()) }
     val restoredMap = ctx.leftOutRestored[message.id]
@@ -102,9 +101,10 @@ private fun AssistantMessageRow(
                 },
     ) {
         MessagePartsColumn(
-            id = message.id,
             parts = shownParts,
             apart = apart,
+            tucked = tucked,
+            verbChars = look.verbChars,
             live = look.live,
             restored = restoredMap,
             rowCrew = rowCrew,
@@ -126,11 +126,28 @@ private fun AssistantMessageRow(
     }
 }
 
+// The parts of a row that hang off its work's line where the line is open: what it would fold, and the calls that
+// failed among them.
+private fun tuckedParts(
+    message: ChatMessage,
+    underLine: Boolean,
+): Set<String> {
+    if (!underLine) return emptySet()
+    val shown = message.fold?.shown?.mapTo(HashSet()) { it.toInt() }
+    return message.parts
+        .filterIndexed { index, part ->
+            val folds = if (shown == null) ChatDetailFolding.partTuckedWhileLive(part) else index !in shown
+            folds || (part is ChatPart.Tool && ChatDetailFolding.isToolFailure(part))
+        }
+        .mapTo(HashSet()) { it.partId }
+}
+
 @Composable
-fun MessagePartsColumn(
-    id: String,
+private fun MessagePartsColumn(
     parts: List<ChatPart>,
     apart: Set<String>,
+    tucked: Set<String>,
+    verbChars: Int,
     live: Boolean,
     restored: Map<String, PartTree>?,
     rowCrew: TranscriptCrew,
@@ -139,32 +156,24 @@ fun MessagePartsColumn(
     callbacks: MessageRowCallbacks,
 ) {
     val groups =
-        remember(parts, apart, restored) {
-            PartGroup.of(parts, apart).filter { group ->
-                group !is PartGroup.Single || partHasVisibleContent(group.part, restored)
-            }
+        remember(parts, apart, tucked, restored) {
+            PartGroup.of(parts.filter { partHasVisibleContent(it, restored) }, apart, tucked)
         }
     val mdCallbacks =
         remember(callbacks, ctx.core, ctx.fileCache) { callbacks.markdownCallbacks(ctx) }
+    val scope =
+        remember(ctx, callbacks, mdCallbacks, rowCrew, whyChips, verbChars) {
+            TraceScope(ctx, callbacks, mdCallbacks, rowCrew, whyChips, verbWidth(verbChars))
+        }
 
     Column(modifier = Modifier.fillMaxWidth()) {
         groups.forEachIndexed { index, group ->
             val isLast = live && index == groups.lastIndex
             when (group) {
-                is PartGroup.Tools ->
-                    ToolGroupView(
-                        id = "$id/${group.id}",
-                        parts = group.parts,
-                        live = isLast,
-                        provider = ctx.provider,
-                        crew = rowCrew,
-                        isFoldOpen = ctx.isFoldOpen,
-                        setFold = ctx.setFold,
-                        loadDetail = ctx.loadToolDetail,
-                        onOpenAgent = callbacks.onOpenAgent,
-                        onOpenImage = callbacks.onOpenImage,
-                        detail = ctx.detail,
-                    )
+                is PartGroup.Trace ->
+                    TraceGroup(group = group, live = isLast, scope = scope) { part ->
+                        SinglePartView(part = part, last = false, restored = restored, scope = scope)
+                    }
                 is PartGroup.Pages -> PageCardView(group.pages, callbacks.onOpenArtifact, ctx.core, ctx.fileCache)
                 is PartGroup.Deliverables -> DeliverableCardView(group.id, group.set, ctx, callbacks)
                 is PartGroup.Single -> {
@@ -174,11 +183,7 @@ fun MessagePartsColumn(
                         part = group.part,
                         last = isLast,
                         restored = restored,
-                        rowCrew = rowCrew,
-                        whyChips = whyChips,
-                        ctx = ctx,
-                        mdCallbacks = mdCallbacks,
-                        callbacks = callbacks,
+                        scope = scope,
                         modifier = Modifier.padding(top = topPad),
                     )
                 }
@@ -192,50 +197,34 @@ private fun SinglePartView(
     part: ChatPart,
     last: Boolean,
     restored: Map<String, PartTree>?,
-    rowCrew: TranscriptCrew,
-    whyChips: List<WhyChip>,
-    ctx: TranscriptRowContext,
-    mdCallbacks: MarkdownCallbacks,
-    callbacks: MessageRowCallbacks,
+    scope: TraceScope,
     modifier: Modifier = Modifier,
 ) {
+    val ctx = scope.ctx
     val palette = SikemuxTheme.palette
     Box(modifier = modifier.fillMaxWidth()) {
         when (part) {
             is ChatPart.Text ->
-                if (partHasVisibleContent(part, restored)) {
-                    ProsePartView(
-                        partId = part.id,
-                        text = part.text,
-                        tree = restored?.get(part.id) ?: part.md,
-                        last = last,
-                        style = ProseStyle.reply(palette),
-                        rowCrew = rowCrew,
-                        whyChips = whyChips,
-                        ctx = ctx,
-                        mdCallbacks = mdCallbacks,
-                    )
-                }
-            is ChatPart.Thought ->
-                ThoughtPartRow(
+                ProsePartView(
                     partId = part.id,
                     text = part.text,
-                    tree = part.md,
+                    tree = restored?.get(part.id) ?: part.md,
                     last = last,
-                    rowCrew = rowCrew,
-                    whyChips = whyChips,
+                    style = ProseStyle.reply(palette),
+                    rowCrew = scope.crew,
+                    whyChips = scope.whyChips,
                     ctx = ctx,
-                    mdCallbacks = mdCallbacks,
+                    mdCallbacks = scope.mdCallbacks,
                 )
-            is ChatPart.Subagent -> SubagentPartItem(part.subagent, rowCrew, ctx, callbacks)
-            is ChatPart.Notice -> NoticeOrSubagentPart(part, rowCrew, ctx, callbacks)
+            is ChatPart.Notice -> NoticeOrSubagentPart(part, scope)
             is ChatPart.Tasks -> EndedTasksRow(tasks = part.tasks)
-            is ChatPart.Content -> ContentBlockView(part.content, ctx.core, ctx.fileCache, callbacks.onOpenImage)
+            is ChatPart.Content -> ContentBlockView(part.content, ctx.core, ctx.fileCache, scope.callbacks.onOpenImage)
             is ChatPart.AgentNotice -> AgentNoticeRow(part.notice, ctx)
             is ChatPart.Account -> AccountMoveRow(part.move)
             is ChatPart.ContextHandoff -> ContextHandoffRow(part.handoff)
-            is ChatPart.Tool -> part.gif?.let { GifPartView(it) } ?: SentToolPartView(part, rowCrew, ctx, mdCallbacks)
-            is ChatPart.Rotation, is ChatPart.Unknown -> Unit
+            is ChatPart.Tool ->
+                part.gif?.let { GifPartView(it) } ?: SentToolPartView(part, scope.crew, ctx, scope.mdCallbacks)
+            is ChatPart.Thought, is ChatPart.Subagent, is ChatPart.Rotation, is ChatPart.Unknown -> Unit
         }
     }
 }
@@ -244,6 +233,7 @@ private fun partHasVisibleContent(
     part: ChatPart,
     restored: Map<String, PartTree>?,
 ): Boolean {
+    if (part is ChatPart.Thought) return part.text.isNotBlank()
     if (part !is ChatPart.Text) return true
     val tree = restored?.get(part.id) ?: part.md
     return tree?.blocks?.isNotEmpty() ?: part.text.isNotBlank()
@@ -285,13 +275,12 @@ private fun ProsePartView(
 @Composable
 private fun NoticeOrSubagentPart(
     part: ChatPart.Notice,
-    rowCrew: TranscriptCrew,
-    ctx: TranscriptRowContext,
-    callbacks: MessageRowCallbacks,
+    scope: TraceScope,
 ) {
+    val ctx = scope.ctx
     val card = part.notice.subagent?.let { ctx.subagentLookup(it) }
     if (card != null) {
-        SubagentPartItem(card, rowCrew, ctx, callbacks)
+        TraceSubagentRow(card = card, scope = scope)
     } else {
         val key = FoldKeys.notice(part.id)
         val open = ctx.isFoldOpen(key, ctx.detail.normalized() == ChatDetail.FULL)
@@ -317,38 +306,5 @@ private fun SentToolPartView(
         open = open,
         onToggle = { ctx.setFold(key, !open) },
         mdCallbacks = mdCallbacks,
-    )
-}
-
-@Composable
-private fun SubagentPartItem(
-    card: SubagentCard,
-    rowCrew: TranscriptCrew,
-    ctx: TranscriptRowContext,
-    callbacks: MessageRowCallbacks,
-) {
-    val key = FoldKeys.subagent(card.sessionId)
-    val open = ctx.isFoldOpen(key, false)
-    SubagentCardRow(
-        subagent = card,
-        provider = ctx.provider,
-        subagentRows = ctx.subagentRows[card.sessionId].orEmpty(),
-        open = open,
-        onToggle = { ctx.setFold(key, !open) },
-        onOpenSubagentChat = callbacks.onOpenSubagent,
-        expandedContent = { rows ->
-            val flattened = remember(rows) { rows.flatMap { it.parts } }
-            MessagePartsColumn(
-                id = "subagent/${card.sessionId}",
-                parts = flattened,
-                apart = emptySet(),
-                live = card.state == SubagentState.RUNNING,
-                restored = null,
-                rowCrew = rowCrew,
-                whyChips = emptyList(),
-                ctx = ctx,
-                callbacks = callbacks,
-            )
-        },
     )
 }

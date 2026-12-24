@@ -22,11 +22,9 @@ import com.nodelike.sikemux.browser.BrowserTakeoverSheet
 import com.nodelike.sikemux.browser.rememberBrowserTabs
 import com.nodelike.sikemux.core.ChatConnection
 import com.nodelike.sikemux.core.ChatDetail
-import com.nodelike.sikemux.core.ChatRole
 import com.nodelike.sikemux.core.HostFiles
 import com.nodelike.sikemux.core.HostPhase
 import com.nodelike.sikemux.core.Hub
-import com.nodelike.sikemux.core.SubagentCard
 import com.nodelike.sikemux.core.normalized
 import com.nodelike.sikemux.design.Hairline
 import com.nodelike.sikemux.design.LocalAnimationsActive
@@ -64,6 +62,7 @@ fun ChatScreen(
     var findOpen by remember { mutableStateOf(false) }
     var revealRowId by remember { mutableStateOf<String?>(null) }
     var liveOpen by remember(session) { mutableStateOf(false) }
+    var openSubagent by remember(session) { mutableStateOf<String?>(null) }
     val normalizedDetail = detail.normalized()
     var lastDetail by remember(session) { mutableStateOf(normalizedDetail) }
     LaunchedEffect(session, normalizedDetail) {
@@ -102,7 +101,15 @@ fun ChatScreen(
     val rowContext =
         buildRowContext(session, header, state, if (findOpen) findState.finding else null, fileCache, normalizedDetail)
     val rowCallbacks =
-        rememberRowCallbacks(session, navigation, outbox.onRetryUnsent, normalizedDetail) { revealRowId = it }
+        rememberRowCallbacks(
+            session = session,
+            navigation = navigation,
+            onRetryUnsent = outbox.onRetryUnsent,
+            detail = normalizedDetail,
+            onRevealRow = { revealRowId = it },
+            onToggleLive = { liveOpen = !liveOpen },
+            onOpenSubagent = { openSubagent = it },
+        )
 
     Column(
         modifier =
@@ -146,8 +153,6 @@ fun ChatScreen(
                 rowContext = rowContext,
                 rowCallbacks = rowCallbacks,
                 scrollToLatestTick = scrollToLatestTick,
-                liveOpen = liveOpen,
-                onToggleLiveOpen = { liveOpen = !liveOpen },
             )
         }
 
@@ -191,6 +196,9 @@ fun ChatScreen(
         onDismissLive = { liveSheetOpen = false },
         onDismissRecent = { recentSheetOpen = false },
     )
+    openSubagent?.let { id ->
+        SubagentChat(id, state.rows, rowContext, rowCallbacks, onClose = { openSubagent = null })
+    }
     if (browserOpen) {
         BrowserTakeoverSheet(hub = hub, core = session.core, agentId = session.agentId, onClose = {
             browserOpen = false
@@ -237,152 +245,3 @@ private fun canEditMessages(
         state.rows.head.connection == ChatConnection.READY &&
         !state.rows.running &&
         state.attached == ChatAttached.Live
-
-@Composable
-private fun rememberShownEntries(
-    state: ChatSessionState,
-    outbox: ChatOutboxOverlay,
-    canEdit: Boolean,
-    detail: ChatDetail,
-    liveOpen: Boolean,
-): List<ShownRowEntry> =
-    remember(
-        state.rows,
-        outbox.rows,
-        outbox.unsent,
-        outbox.sending,
-        state.folds,
-        state.openStripRowId,
-        state.editingRowId,
-        canEdit,
-        detail,
-        liveOpen,
-    ) {
-        val mergedRows =
-            if (outbox.rows.isEmpty() && !outbox.sending) {
-                state.rows
-            } else {
-                val heldIds = state.rows.messages.mapTo(HashSet(state.rows.messages.size)) { it.id }
-                val extra = outbox.rows.filter { it.id !in heldIds }
-                state.rows.copy(
-                    head = state.rows.head.copy(running = state.rows.running || outbox.sending),
-                    messages = state.rows.messages + extra,
-                )
-            }
-        val msgs = mergedRows.messages
-        ShownRows.buildEntries(
-            rows = mergedRows,
-            isOpen = state::isFoldOpen,
-            detail = detail,
-            liveOpen = liveOpen,
-            decorate = { message, look ->
-                val unsent = outbox.unsent[message.id]
-                val strip = if (message.id == state.openStripRowId) StripHelper.of(msgs, message.id) else null
-                val editable =
-                    canEdit && unsent == null && message.role == ChatRole.USER && message.promptId != null &&
-                        message.context.isNullOrEmpty()
-                look.copy(
-                    strip = strip,
-                    editable = editable,
-                    editing = editable && message.id == state.editingRowId,
-                    unsent = unsent,
-                )
-            },
-        )
-    }
-
-@Composable
-private fun buildRowContext(
-    session: ChatSession,
-    header: ChatScreenHeaderInfo,
-    state: ChatSessionState,
-    finding: Finding?,
-    fileCache: HostFiles?,
-    detail: ChatDetail,
-): TranscriptRowContext {
-    val subagentLookup: (String) -> SubagentCard? =
-        remember(state.rows) { { sessionId -> findSubagentCard(state.rows, sessionId) } }
-    val agentName = header.handle ?: header.heading
-    return remember(
-        session,
-        header.provider,
-        header.isChief,
-        header.watchOnly,
-        header.face,
-        header.crew,
-        agentName,
-        detail,
-        finding,
-        state.rows.subagentRows,
-        subagentLookup,
-        state.leftOut,
-        state.watchedParts,
-        state.folds,
-        fileCache,
-    ) {
-        TranscriptRowContext(
-            core = session.core,
-            agentId = session.agentId,
-            provider = header.provider,
-            chief = header.isChief,
-            agentName = agentName,
-            detail = detail,
-            face = header.face,
-            crew = header.crew,
-            finding = finding,
-            subagentRows = state.rows.subagentRows,
-            subagentLookup = subagentLookup,
-            leftOutRestored = state.leftOut,
-            watchedParts = state.watchedParts,
-            isFoldOpen = state::isFoldOpen,
-            setFold = session::setFold,
-            markWatched = session::markWatched,
-            loadToolDetail = session::toolDetail,
-            fileCache = fileCache,
-            canAct = !header.watchOnly,
-            onOverruleDecision = session::overruleDecision,
-            onUndoOverrule = session::undoOverrule,
-            onReopenCard = session::reopenCard,
-            loadDeliverableInfo = session::loadDeliverableInfo,
-            shareDeliverable = session::shareDeliverable,
-            stopDeliverableShare = session::stopDeliverableShare,
-            onReportNotice = session::reportNotice,
-        )
-    }
-}
-
-@Composable
-private fun rememberRowCallbacks(
-    session: ChatSession,
-    navigation: ChatScreenNavigation,
-    onRetryUnsent: (String) -> Unit,
-    detail: ChatDetail,
-    onRevealRow: (String) -> Unit,
-): MessageRowCallbacks =
-    remember(session, navigation, onRetryUnsent, detail) {
-        val teamDefaultOpen = detail.normalized() == ChatDetail.FULL
-        MessageRowCallbacks(
-            onTapMessage = { session.toggleStrip(it.id) },
-            onRetryUnsent = onRetryUnsent,
-            onStartEdit = {
-                session.startEdit(it.id)
-                onRevealRow(it.id)
-            },
-            onCancelEdit = session::cancelEdit,
-            onSendEdit = session::editMessage,
-            onToggleWork = { session.toggleFold(FoldKeys.work(it), false) },
-            onToggleTeam = {
-                val key = FoldKeys.team(it)
-                session.setFold(key, !session.state.value.isFoldOpen(key, teamDefaultOpen))
-                session.setFold(FoldKeys.teamAll(it), false)
-            },
-            onShowTeamAll = { session.setFold(FoldKeys.teamAll(it), true) },
-            onToggleLeftOut = session::toggleLeftOut,
-            onOpenUrl = navigation.onOpenUrl,
-            onOpenAgent = navigation.onOpenAgent,
-            onOpenSubagent = navigation.onOpenAgent,
-            onOpenArtifact = navigation.onOpenArtifact,
-            onOpenImage = session::openPicture,
-            onOpenHostImage = session::openHostPicture,
-        )
-    }

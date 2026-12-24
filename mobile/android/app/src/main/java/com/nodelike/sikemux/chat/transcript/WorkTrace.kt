@@ -60,7 +60,10 @@ internal fun WorkTrace(
 ) {
     val spine = SikemuxTheme.palette.borderStrong
     val detail = ctx.detail.normalized()
-    val word = remember(stretch) { traceWordWidth(stretch) }
+    val scope =
+        remember(stretch, ctx, callbacks) {
+            TraceScope(ctx, callbacks, callbacks.markdownCallbacks(ctx), ctx.crew, emptyList(), stretch.verbWidth())
+        }
     Column(
         verticalArrangement = Arrangement.spacedBy(9.dp),
         modifier =
@@ -83,7 +86,7 @@ internal fun WorkTrace(
     ) {
         stretch.wakes.orEmpty().forEach { wake ->
             key(wake.id) {
-                WakeBlock(wake = wake, rows = rows, word = word, detail = detail, ctx = ctx, callbacks = callbacks)
+                WakeBlock(wake = wake, rows = rows, detail = detail, scope = scope)
             }
         }
     }
@@ -93,11 +96,10 @@ internal fun WorkTrace(
 private fun WakeBlock(
     wake: WorkWake,
     rows: List<ChatMessage>,
-    word: Dp,
     detail: ChatDetail,
-    ctx: TranscriptRowContext,
-    callbacks: MessageRowCallbacks,
+    scope: TraceScope,
 ) {
+    val ctx = scope.ctx
     val foldKey = FoldKeys.wake(wake.id)
     val folds = detail == ChatDetail.COMPACT
     val open = !folds || ctx.isFoldOpen(foldKey, false)
@@ -121,11 +123,9 @@ private fun WakeBlock(
             WakeBody(
                 entries = entries,
                 rows = rows,
-                word = word,
                 whole = detail == ChatDetail.FULL,
-                ctx = ctx,
-                callbacks = callbacks,
-                modifier = Modifier.padding(start = TRACE_NODE_WIDTH + 8.dp),
+                scope = scope,
+                modifier = Modifier.padding(start = TRACE_NODE_WIDTH + TRACE_RAIL_GAP),
             )
         }
     }
@@ -201,7 +201,7 @@ private fun WakeCauseLine(
             Text(
                 text = known?.title?.takeIf { it.isNotBlank() } ?: "Background wake",
                 style = typography.ui(12.5f, FontWeight.Medium),
-                color = palette.secondary,
+                color = palette.ink,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f, fill = false),
@@ -218,7 +218,7 @@ private fun WakeMark(
 ) {
     when (cause.kind) {
         WakeCauseKind.TRIGGER ->
-            BrandMark(vector = PhoneIcons.Timer, size = 12.5.dp, tint = SikemuxTheme.palette.cmd)
+            BrandMark(vector = PhoneIcons.Timer, size = 12.5.dp, tint = SikemuxTheme.palette.tertiary)
         WakeCauseKind.MAIL -> {
             val sender = crew.agent(cause.agentId)
             AgentMarkIcon(
@@ -253,25 +253,20 @@ private fun WakeMeta(wake: WorkWake) {
                 maxLines = 1,
             )
         }
-        wake.at?.let { at ->
-            Text(
-                text = ChatWords.timeOfDay(at),
-                style = typography.mono(10.5f),
-                color = palette.inkFaint,
-                maxLines = 1,
-            )
-        }
-        wake.took?.let { took ->
-            Text(
-                text = ChatWords.duration(took.toDouble()),
-                style = typography.mono(10.5f),
-                color = palette.tertiary,
-                textAlign = TextAlign.End,
-                maxLines = 1,
-                modifier = Modifier.widthIn(min = TRACE_TOOK_WIDTH),
-            )
-        }
+        Text(
+            text = wake.at?.let(ChatWords::timeOfDay).orEmpty(),
+            style = typography.mono(10.5f),
+            color = palette.tertiary,
+            textAlign = TextAlign.End,
+            maxLines = 1,
+            modifier = Modifier.widthIn(min = TRACE_TOOK_WIDTH),
+        )
     }
+}
+
+private fun WorkStretch.verbWidth(): Dp {
+    val verbs = wakes.orEmpty().flatMap { it.entries.orEmpty() }.filterIsInstance<WakeEntry.Tool>()
+    return verbWidth(verbs.maxOfOrNull { it.verb.length } ?: 0)
 }
 
 internal fun WorkStretch.wakeHolding(partId: String): WorkWake? =

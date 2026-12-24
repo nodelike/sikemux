@@ -36,7 +36,8 @@ data class ProseStyle(
 
         fun reply(palette: SikemuxPalette): ProseStyle = ProseStyle(lineHeightSp = 24.5f, color = palette.ink)
 
-        fun thought(palette: SikemuxPalette): ProseStyle = ProseStyle(lineHeightSp = 24.5f, color = palette.secondary)
+        fun thought(palette: SikemuxPalette): ProseStyle =
+            ProseStyle(sizeSp = 12f, lineHeightSp = 18f, color = palette.tertiary)
     }
 }
 
