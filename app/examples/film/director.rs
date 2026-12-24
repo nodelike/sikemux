@@ -1219,9 +1219,9 @@ impl Director {
                     .collect();
                 let bench = self.bench.clone().ok_or_else(|| anyhow!("no workbench"))?;
                 self.cx
-                    .update_window(self.window, |_, _, cx| {
+                    .update_window(self.window, |_, window, cx| {
                         bench.update(cx, |bench, cx| {
-                            sikemux_gpui::drive::stage_voice(bench, &words, cx)
+                            sikemux_gpui::drive::stage_voice(bench, &words, window, cx)
                         })
                     })
                     .map_err(|error| anyhow!("{error}"))?

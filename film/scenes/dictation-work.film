@@ -1,0 +1,42 @@
+# Dictating to the agent of a piece of work from its memo: at rest, while the words are heard,
+# and while they are cleaned up. The box keeps its place throughout.
+stage 1440 900
+window 1440 900
+prefer themeId aura-noir
+prefer starAsked true
+prefer keptRunningNoticeShown true
+replies work-v2.json
+project storefront shop-site
+chat Rimuru
+title "Receipt rounding"
+say "Some receipts are a cent off, fix the receipt rounding"
+settle 3
+core openChief {"project":"storefront"}
+settle 5
+front Chief
+settle 2
+key cmd-alt-7
+settle 10
+key cmd-k
+settle 3
+click "Receipt rounding on multi-currency orders"
+settle 3
+click 760,800
+settle 1
+snap dictation-work-idle-dark
+voice dictate "Keep the euro stores as they are and round the totals on the receipt only"
+hold 1
+snap dictation-work-listening-dark
+voice cleaning
+hold 1
+snap dictation-work-cleaning-dark
+voice off
+prefer themeId aura-day
+settle 3
+snap dictation-work-idle-light
+voice dictate "Keep the euro stores as they are and round the totals on the receipt only"
+hold 1
+snap dictation-work-listening-light
+voice off
+prefer themeId aura-noir
+settle 3
