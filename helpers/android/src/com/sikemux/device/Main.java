@@ -40,12 +40,15 @@ import java.util.concurrent.LinkedBlockingQueue;
 public final class Main {
     private static final int MAX_DEPTH = 128;
     private static final int PREFETCH_STRATEGY =
-            AccessibilityNodeInfo.FLAG_PREFETCH_DESCENDANTS_BREADTH_FIRST
+            AccessibilityNodeInfo.FLAG_PREFETCH_DESCENDANTS_DEPTH_FIRST
                     | AccessibilityNodeInfo.FLAG_PREFETCH_UNINTERRUPTIBLE;
 
     private final UiAutomation automation;
     private final PrintStream out;
     private long touchDown;
+    private boolean cacheLookupTried;
+    private Object interactionClient;
+    private Method clearInteractionCache;
     private boolean displayLookupTried;
     private Object displayManager;
     private Method getDisplayInfo;
@@ -149,7 +152,7 @@ public final class Main {
     private JSONObject handle(JSONObject request) throws Exception {
         switch (request.getString("type")) {
             case "tree":
-                return tree(request.optBoolean("refresh", false));
+                return tree();
             case "gesture":
                 gesture(request.getJSONArray("frames"));
                 return new JSONObject();
@@ -186,13 +189,29 @@ public final class Main {
         }
     }
 
-    private void clearCache() {
+    private boolean clearCache() {
         if (Build.VERSION.SDK_INT >= 33) {
             try {
                 automation.clearCache();
+                return true;
             } catch (Throwable ignored) {
+                return false;
             }
         }
+        try {
+            if (!cacheLookupTried) {
+                cacheLookupTried = true;
+                Class<?> clientClass = Class.forName("android.view.accessibility.AccessibilityInteractionClient");
+                interactionClient = clientClass.getMethod("getInstance").invoke(null);
+                clearInteractionCache = clientClass.getMethod("clearCache");
+            }
+            if (interactionClient != null && clearInteractionCache != null) {
+                clearInteractionCache.invoke(interactionClient);
+                return true;
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
     }
 
     private static String packageOf(AccessibilityNodeInfo node) {
@@ -230,7 +249,7 @@ public final class Main {
         return node.getChild(index);
     }
 
-    private WindowTree fallbackWindowTree(String preferredPkg) {
+    private WindowTree fallbackWindowTree(String preferredPkg, boolean refreshNodes) {
         try {
             List<AccessibilityWindowInfo> windows = automation.getWindows();
             if (windows == null || windows.isEmpty()) {
@@ -251,11 +270,8 @@ public final class Main {
                 if (candidate == null) {
                     continue;
                 }
-                if (Build.VERSION.SDK_INT < 33) {
-                    candidate.refresh();
-                }
                 JSONArray candidateNodes = new JSONArray();
-                if (!walk(candidate, candidateNodes, 0)) {
+                if (!walk(candidate, candidateNodes, 0, refreshNodes)) {
                     continue;
                 }
                 if (preferredPkg.isEmpty() || preferredPkg.equals(packageOf(candidate))) {
@@ -271,48 +287,23 @@ public final class Main {
         }
     }
 
-    private JSONObject tree(boolean refresh) throws Exception {
-        if (refresh) {
-            clearCache();
-        }
+    private JSONObject tree() throws Exception {
+        // Compose skips content-changed events without an enabled accessibility service,
+        // so clear the in-process node cache before every read.
+        boolean refreshNodes = !clearCache();
         AccessibilityNodeInfo root = activeRoot();
         for (int tries = 0; root == null && tries < 30; tries++) {
-            if (tries == 0) {
-                clearCache();
-            }
             Thread.sleep(50);
+            refreshNodes = !clearCache();
             root = activeRoot();
         }
-        if (refresh && root != null && Build.VERSION.SDK_INT < 33) {
-            root.refresh();
-        }
         JSONArray nodes = new JSONArray();
-        boolean useful = root != null && walk(root, nodes, 0);
+        boolean useful = root != null && walk(root, nodes, 0, refreshNodes);
         if (!useful) {
-            if (!refresh) {
-                clearCache();
-                AccessibilityNodeInfo fresh = activeRoot();
-                if (fresh != null) {
-                    if (Build.VERSION.SDK_INT < 33) {
-                        fresh.refresh();
-                    }
-                    JSONArray freshNodes = new JSONArray();
-                    if (walk(fresh, freshNodes, 0)) {
-                        root = fresh;
-                        nodes = freshNodes;
-                        useful = true;
-                    } else if (root == null) {
-                        root = fresh;
-                        nodes = freshNodes;
-                    }
-                }
-            }
-            if (!useful) {
-                WindowTree fallback = fallbackWindowTree(packageOf(root));
-                if (fallback != null) {
-                    root = fallback.root;
-                    nodes = fallback.nodes;
-                }
+            WindowTree fallback = fallbackWindowTree(packageOf(root), refreshNodes);
+            if (fallback != null) {
+                root = fallback.root;
+                nodes = fallback.nodes;
             }
         }
         JSONObject reply = new JSONObject();
@@ -378,9 +369,12 @@ public final class Main {
                 .put("rotation", info[3]);
     }
 
-    private boolean walk(AccessibilityNodeInfo node, JSONArray nodes, int depth) throws Exception {
+    private boolean walk(AccessibilityNodeInfo node, JSONArray nodes, int depth, boolean refreshNodes) throws Exception {
         if (node == null || depth > MAX_DEPTH) {
             return false;
+        }
+        if (refreshNodes) {
+            node.refresh();
         }
         boolean useful = false;
         if (node.isVisibleToUser()) {
@@ -419,7 +413,7 @@ public final class Main {
             }
         }
         for (int i = 0; i < node.getChildCount(); i++) {
-            if (walk(childOf(node, i), nodes, depth + 1)) {
+            if (walk(childOf(node, i), nodes, depth + 1, refreshNodes)) {
                 useful = true;
             }
         }
@@ -575,6 +569,7 @@ public final class Main {
             }
             return new JSONObject();
         }
+        clearCache();
         AccessibilityNodeInfo root = automation.getRootInActiveWindow();
         AccessibilityNodeInfo field = root == null ? null : root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
         if (field == null || !field.isEditable()) {
