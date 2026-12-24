@@ -2,7 +2,7 @@ use serde_json::json;
 use sikemux_view::chat::{
     ChatActivity, ChatChange, ChatView, DecidedLine, DiffLine, DiffSummary, EndedTask, OutputImage,
     OutputSummary, PageRef, PlanEntry, PlanPriority, PlanStatus, RowMeta, SentChip, SentChipKind,
-    StopReason, ToolCall, ToolOutput, ToolStatus, WakeCauseKind, WakeEntry,
+    StopReason, ToolCall, ToolFamily, ToolIntent, ToolOutput, ToolStatus, WakeCauseKind, WakeEntry,
 };
 
 use super::*;
@@ -5961,4 +5961,150 @@ fn work_a_message_began_and_another_cut_off_folds_while_the_turn_runs_on() {
     assert!(chat.head().running);
     let last = rows.last().expect("the run still at work");
     assert_eq!(bare_work(&rows), [last.id.as_str()]);
+}
+
+#[test]
+fn sikemux_non_file_tools_never_classify_as_files() {
+    let mut chat = Chat::new();
+    let cases = [
+        (
+            "c1",
+            "mcp__sikemux-tools__memory_add",
+            "edit",
+            json!({ "text": "Always check worktree refs" }),
+            ToolFamily::Other,
+            ToolIntent::Edit,
+        ),
+        (
+            "c2",
+            "mcp__sikemux-tools__memory_update",
+            "edit",
+            json!({ "id": 12, "text": "Updated note" }),
+            ToolFamily::Other,
+            ToolIntent::Edit,
+        ),
+        (
+            "c3",
+            "mcp__sikemux-tools__memory_list",
+            "read",
+            json!({ "query": "worktree" }),
+            ToolFamily::Other,
+            ToolIntent::Read,
+        ),
+        (
+            "c4",
+            "mcp__sikemux-tools__decide",
+            "edit",
+            json!({ "text": "Fix all three dogfood bugs" }),
+            ToolFamily::Other,
+            ToolIntent::Edit,
+        ),
+        (
+            "c5",
+            "mcp__sikemux-tools__task_update",
+            "edit",
+            json!({ "task": 42, "status": "done" }),
+            ToolFamily::Trackers,
+            ToolIntent::Edit,
+        ),
+        (
+            "c6",
+            "mcp__sikemux-tools__task",
+            "edit",
+            json!({ "action": "add", "title": "Follow up" }),
+            ToolFamily::Trackers,
+            ToolIntent::Edit,
+        ),
+        (
+            "c7",
+            "mcp__sikemux-tools__task",
+            "read",
+            json!({ "action": "list" }),
+            ToolFamily::Trackers,
+            ToolIntent::Read,
+        ),
+        (
+            "c8",
+            "mcp_sikemux-tools_call",
+            "edit",
+            json!({ "name": "memory_add", "arguments": { "text": "Remember via gateway" } }),
+            ToolFamily::Other,
+            ToolIntent::Edit,
+        ),
+        (
+            "c9",
+            "mcp__sikemux-tools__trigger",
+            "edit",
+            json!({ "action": "add", "title": "CI watch" }),
+            ToolFamily::Other,
+            ToolIntent::Edit,
+        ),
+        (
+            "c10",
+            "mcp__sikemux-tools__vault_list",
+            "read",
+            json!({}),
+            ToolFamily::Other,
+            ToolIntent::Read,
+        ),
+        (
+            "c11",
+            "memory_add",
+            "edit",
+            json!({ "text": "Bare memory_add call" }),
+            ToolFamily::Other,
+            ToolIntent::Edit,
+        ),
+        (
+            "c12",
+            "Read",
+            "read",
+            json!({ "file_path": "/repo/src/lib.rs" }),
+            ToolFamily::Files,
+            ToolIntent::Read,
+        ),
+        (
+            "c13",
+            "Edit",
+            "edit",
+            json!({ "file_path": "/repo/src/lib.rs" }),
+            ToolFamily::Files,
+            ToolIntent::Edit,
+        ),
+    ];
+
+    for (id, title, kind, input, _, _) in &cases {
+        chat.update(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": id,
+            "title": title,
+            "kind": kind,
+            "status": "completed",
+            "rawInput": input,
+        }));
+    }
+
+    let rows = chat.rows();
+    let calls: Vec<&ToolCall> = rows
+        .iter()
+        .flat_map(|row| row.parts.iter())
+        .filter_map(|part| match part {
+            ChatPart::Tool { tool, .. } => Some(tool),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(calls.len(), cases.len());
+
+    for (call, (_, title, _, _, expected_family, expected_intent)) in calls.iter().zip(&cases) {
+        assert_eq!(
+            call.row.family, *expected_family,
+            "{title} got unexpected family {:?}",
+            call.row.family
+        );
+        assert_eq!(
+            call.row.intent, *expected_intent,
+            "{title} got unexpected intent {:?}",
+            call.row.intent
+        );
+    }
 }
