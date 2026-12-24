@@ -23,4 +23,7 @@ interface DeviceSigner {
 
 interface SignedOutCleanup {
     suspend fun forgetAccountData()
+
+    /** Someone else is signing in to the same server, so only what came from that server goes. */
+    suspend fun forgetServerData() = forgetAccountData()
 }

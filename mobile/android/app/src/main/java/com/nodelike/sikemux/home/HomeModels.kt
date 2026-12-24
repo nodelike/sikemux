@@ -3,6 +3,7 @@ package com.nodelike.sikemux.home
 import androidx.compose.runtime.Immutable
 import com.nodelike.sikemux.asks.isWaiting
 import com.nodelike.sikemux.auth.DevicePlatform
+import com.nodelike.sikemux.auth.ServerSummary
 import com.nodelike.sikemux.core.BuildChannel
 import com.nodelike.sikemux.core.DeviceView
 import com.nodelike.sikemux.core.FoundLine
@@ -62,6 +63,7 @@ data class AccountHostsState(
     val problem: String? = null,
     val accountLabel: String? = null,
     val accountImageUrl: String? = null,
+    val servers: List<ServerSummary> = emptyList(),
 )
 
 @Immutable
@@ -75,6 +77,7 @@ data class HomeCallbacks(
     val onOpenPairing: (core: String) -> Unit = {},
     val onOpenHostSignIn: (code: String?) -> Unit = {},
     val onRetryAccountHosts: () -> Unit = {},
+    val onServerSignIn: suspend (ServerSummary) -> Unit = {},
     val onUpdateAction: () -> Unit = {},
     val onUpdateDismiss: () -> Unit = {},
 )

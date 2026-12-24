@@ -25,8 +25,15 @@ internal suspend fun performDeviceRegistration(
     fold: FoldGate,
     signer: DeviceSigner,
     mutableState: MutableStateFlow<AccountState>,
+    quiet: Boolean,
 ): RegisterOutcome {
-    mutableState.update { AccountState.SignedIn(profile, Registration.Registering, signedInHostsOf(it)) }
+    mutableState.update {
+        if (quiet && it is AccountState.SignedIn) {
+            it
+        } else {
+            AccountState.SignedIn(profile, Registration.Registering, signedInHostsOf(it))
+        }
+    }
     return try {
         if (!isOidc) {
             when (val decision = fold.beforeJoining(signer.key)) {
@@ -70,6 +77,7 @@ private fun classifyRegisterProblem(
     problem: AccountProblem,
     mutableState: MutableStateFlow<AccountState>,
 ): RegisterOutcome {
+    if (mutableState.value !is AccountState.SignedIn) return RegisterOutcome.Stop
     if (problem.code == ApiCode.ADDRESS_PROVEN) return RegisterOutcome.AskAgainLater
     if (problem.code == ApiCode.DEVICE_PENDING_APPROVAL) {
         mutableState.update {
@@ -85,7 +93,11 @@ private fun classifyRegisterProblem(
 }
 
 internal fun signedInHostsOf(state: AccountState): AccountHosts =
-    (state as? AccountState.SignedIn)?.hosts ?: AccountHosts()
+    when (state) {
+        is AccountState.SignedIn -> state.hosts
+        is AccountState.Expired -> state.hosts
+        else -> AccountHosts()
+    }
 
 internal fun caughtStateOf(
     profile: AccountProfile,

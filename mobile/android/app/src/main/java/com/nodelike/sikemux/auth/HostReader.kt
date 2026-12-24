@@ -25,7 +25,8 @@ class HostReader internal constructor(
             if (mine != generation) return@launch
             state.update { current ->
                 if (current is AccountState.SignedIn) {
-                    current.copy(hosts = if (read.loaded) read else current.hosts.copy(problem = read.problem))
+                    val kept = current.hosts.copy(problem = read.problem, retrying = false)
+                    current.copy(hosts = if (read.loaded) read else kept)
                 } else {
                     current
                 }
@@ -35,6 +36,8 @@ class HostReader internal constructor(
 
     fun retry() {
         val hosts = (state.value as? AccountState.SignedIn)?.hosts ?: return
-        if (!hosts.loaded || hosts.problem != null) read()
+        if (hosts.loaded && hosts.problem == null) return
+        state.update { if (it is AccountState.SignedIn) it.copy(hosts = it.hosts.copy(retrying = true)) else it }
+        read()
     }
 }

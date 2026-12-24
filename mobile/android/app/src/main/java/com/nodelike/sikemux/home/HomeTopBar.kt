@@ -40,6 +40,7 @@ import com.nodelike.sikemux.design.LocalAnimationsActive
 import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.design.SikemuxTheme
+import com.nodelike.sikemux.design.StatusDot
 import com.nodelike.sikemux.haptics.LocalHaptics
 
 private val SCOPE_CHIP_SHAPE = RoundedCornerShape(10.dp)

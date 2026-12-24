@@ -56,6 +56,7 @@ import com.nodelike.sikemux.design.SikemuxPalette
 import com.nodelike.sikemux.design.SikemuxRadius
 import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.design.SikemuxTheme
+import com.nodelike.sikemux.design.StatusDot
 import com.nodelike.sikemux.haptics.LocalHaptics
 import kotlin.math.max
 import kotlin.math.roundToInt

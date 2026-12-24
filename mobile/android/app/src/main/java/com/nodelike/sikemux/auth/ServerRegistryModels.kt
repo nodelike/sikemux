@@ -49,13 +49,6 @@ data class ServerSummary(
     val pushEnabled: Boolean,
 )
 
-@Immutable
-data class ServerHostEntry(
-    val serverId: ServerId,
-    val serverName: String,
-    val device: WireDevice,
-)
-
 @Stable
 class ServerPlane(
     val serverId: ServerId,
@@ -76,7 +69,6 @@ class ServerPlane(
         get() = authConfig.effectivePush.enabled
 
     fun toSummary(state: AccountState = accountStore.state.value): ServerSummary {
-        val signedIn = state as? AccountState.SignedIn
         return ServerSummary(
             id = serverId,
             origin = origin,
@@ -85,8 +77,8 @@ class ServerPlane(
             authMode = authConfig.effectiveAuthMode,
             authConfig = authConfig,
             accountState = state,
-            registration = signedIn?.registration,
-            hostCount = signedIn?.hosts?.hosts?.size ?: 0,
+            registration = (state as? AccountState.SignedIn)?.registration,
+            hostCount = signedInHostsOf(state).hosts.size,
             isCloud = serverId.isCloud,
             pushEnabled = pushEnabled,
         )

@@ -64,12 +64,6 @@ class ServerRegistry(
     private val _activeServerId = MutableStateFlow(ServerId.CLOUD)
     val activeServerId: StateFlow<ServerId> = _activeServerId.asStateFlow()
 
-    private val _allHosts = MutableStateFlow<List<ServerHostEntry>>(emptyList())
-    val allHosts: StateFlow<List<ServerHostEntry>> = _allHosts.asStateFlow()
-
-    private val _hasSignedInServer = MutableStateFlow(false)
-    val hasSignedInServer: StateFlow<Boolean> = _hasSignedInServer.asStateFlow()
-
     private val _pendingInvite = MutableStateFlow<ServerInvite?>(null)
     val pendingInvite: StateFlow<ServerInvite?> = _pendingInvite.asStateFlow()
 
@@ -85,8 +79,14 @@ class ServerRegistry(
     val cloudPlane: ServerPlane
         get() = synchronized(planesMap) { planesMap.getValue(ServerId.CLOUD) }
 
+    /** The server last chosen, or one the person is signed in to once they have left that. */
     val activePlane: ServerPlane
-        get() = synchronized(planesMap) { planesMap[_activeServerId.value] ?: planesMap.getValue(ServerId.CLOUD) }
+        get() {
+            val chosen = plane(_activeServerId.value) ?: cloudPlane
+            val reach = chosen.toSummary().reach
+            if (reach != ServerReach.SignedOut && reach != ServerReach.AuthExpired) return chosen
+            return planes.firstOrNull { it.accountStore.state.value is AccountState.SignedIn } ?: chosen
+        }
 
     init {
         val persisted = ServerRegistryPersistence.read(registryFile)
@@ -99,13 +99,13 @@ class ServerRegistry(
                 onPlaneAdded(plane)
                 planeJobs[plane.serverId] =
                     subscribePlane(plane, scope, _stashChanges, _newDevices, _phoneRegistered) {
-                        publishRegistryState(planes, _servers, _allHosts, _hasSignedInServer)
+                        _servers.value = planes.map { it.toSummary() }
                     }
             }
         }
         val active = ServerId(persisted.activeServerId)
         _activeServerId.value = if (planesMap.containsKey(active)) active else ServerId.CLOUD
-        publishRegistryState(planes, _servers, _allHosts, _hasSignedInServer)
+        _servers.value = planes.map { it.toSummary() }
     }
 
     override fun identityStoreFor(serverId: ServerId): DeviceIdentityStore =
@@ -171,13 +171,13 @@ class ServerRegistry(
             onPlaneAdded(created)
             planeJobs[created.serverId] =
                 subscribePlane(created, scope, _stashChanges, _newDevices, _phoneRegistered) {
-                    publishRegistryState(planes, _servers, _allHosts, _hasSignedInServer)
+                    _servers.value = planes.map { it.toSummary() }
                 }
         }
         created.accountStore.load()
         _activeServerId.value = created.serverId
         ServerRegistryPersistence.write(registryFile, _activeServerId.value, planes)
-        publishRegistryState(planes, _servers, _allHosts, _hasSignedInServer)
+        _servers.value = planes.map { it.toSummary() }
         return created
     }
 
@@ -199,7 +199,7 @@ class ServerRegistry(
         onPlaneRemoved(serverId)
         if (_activeServerId.value == serverId) _activeServerId.value = ServerId.CLOUD
         ServerRegistryPersistence.write(registryFile, _activeServerId.value, planes)
-        publishRegistryState(planes, _servers, _allHosts, _hasSignedInServer)
+        _servers.value = planes.map { it.toSummary() }
         return true
     }
 
@@ -210,7 +210,7 @@ class ServerRegistry(
         }
         _activeServerId.value = ServerId.CLOUD
         ServerRegistryPersistence.write(registryFile, _activeServerId.value, planes)
-        publishRegistryState(planes, _servers, _allHosts, _hasSignedInServer)
+        _servers.value = planes.map { it.toSummary() }
     }
 
     suspend fun signInOidc(
@@ -251,8 +251,8 @@ class ServerRegistry(
     val signedInAccountsByServer: Map<ServerId, String>
         get() =
             planes.mapNotNull { plane ->
-                val signedIn = plane.accountStore.state.value as? AccountState.SignedIn ?: return@mapNotNull null
-                plane.serverId to signedIn.profile.userId
+                val profile = plane.accountStore.state.value.keptProfile ?: return@mapNotNull null
+                plane.serverId to profile.userId
             }.toMap()
 
     private fun newServerPlane(
@@ -282,17 +282,6 @@ class ServerRegistry(
         )
 }
 
-private fun publishRegistryState(
-    snapshot: List<ServerPlane>,
-    servers: MutableStateFlow<List<ServerSummary>>,
-    allHosts: MutableStateFlow<List<ServerHostEntry>>,
-    hasSignedInServer: MutableStateFlow<Boolean>,
-) {
-    servers.value = snapshot.map { it.toSummary() }
-    allHosts.value = collectServerHosts(snapshot)
-    hasSignedInServer.value = snapshot.any { it.accountStore.state.value is AccountState.SignedIn }
-}
-
 private fun subscribePlane(
     plane: ServerPlane,
     scope: CoroutineScope,
@@ -307,11 +296,3 @@ private fun subscribePlane(
         scope.launch { plane.accountStore.newDevices.collect { newDevices.tryEmit(plane.serverId to it) } },
         scope.launch { plane.accountStore.phoneRegistered.collect { phoneRegistered.tryEmit(plane.serverId to it) } },
     )
-
-private fun collectServerHosts(snapshot: List<ServerPlane>): List<ServerHostEntry> =
-    snapshot.flatMap { plane ->
-        val signedIn = plane.accountStore.state.value as? AccountState.SignedIn ?: return@flatMap emptyList()
-        signedIn.hosts.hosts.map { host ->
-            ServerHostEntry(serverId = plane.serverId, serverName = plane.displayName, device = host)
-        }
-    }

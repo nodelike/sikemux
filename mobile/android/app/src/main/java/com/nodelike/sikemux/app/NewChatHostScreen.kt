@@ -97,10 +97,10 @@ internal fun NewChatHostScreen(
     val lastHostStore = remember(context) { LastNewChatHostStore(context) }
     val paired by container.hub.paired.collectAsState()
     val snapshots by container.hub.snapshots.collectAsState()
-    val accountState by container.accountStore.state.collectAsState()
+    val servers by container.servers.all.collectAsState()
     val hostOptions =
-        remember(paired.devices, snapshots, accountState) {
-            buildNewChatHostOptions(paired.devices, snapshots, accountState)
+        remember(paired.devices, snapshots, servers) {
+            buildNewChatHostOptions(paired.devices, snapshots, servers)
         }
     val initialCore =
         remember(route.core, paired.devices) {

@@ -83,6 +83,7 @@ data class AccountHosts(
     val hosts: List<WireDevice> = emptyList(),
     val loaded: Boolean = false,
     val problem: String? = null,
+    val retrying: Boolean = false,
 )
 
 @Immutable
@@ -116,4 +117,32 @@ sealed interface AccountState {
         val registration: Registration,
         val hosts: AccountHosts,
     ) : AccountState
+
+    /** The server refused the kept session. Its hosts stay listed until the person signs in again or out. */
+    data class Expired(
+        val profile: AccountProfile,
+        val hosts: AccountHosts,
+    ) : AccountState
 }
+
+/** Who this phone is signed in as, also while the server wants them to sign in again. */
+val AccountState.keptProfile: AccountProfile?
+    get() =
+        when (this) {
+            is AccountState.SignedIn -> profile
+            is AccountState.Expired -> profile
+            else -> null
+        }
+
+/** Whether there is an account here to sign out of. */
+internal val AccountState.hasAccount: Boolean
+    get() = this != AccountState.Loading && this !is AccountState.SignedOut && this !is AccountState.Farewell
+
+internal fun AccountState.withProfile(profile: AccountProfile): AccountState =
+    when (this) {
+        is AccountState.SignedIn -> copy(profile = profile)
+        is AccountState.Confirming -> copy(profile = profile)
+        is AccountState.Folding -> copy(profile = profile)
+        is AccountState.Deleted -> copy(profile = profile)
+        else -> this
+    }

@@ -3,6 +3,9 @@ package com.nodelike.sikemux.app
 import android.app.Activity
 import android.content.Context
 import androidx.compose.runtime.Stable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import com.nodelike.sikemux.BuildConfig
 import com.nodelike.sikemux.artifacts.ArtifactChunkCache
 import com.nodelike.sikemux.artifacts.ArtifactStore
@@ -12,6 +15,7 @@ import com.nodelike.sikemux.auth.AccountStore
 import com.nodelike.sikemux.auth.KeystoreSecretStore
 import com.nodelike.sikemux.auth.ProviderSignIn
 import com.nodelike.sikemux.auth.ServerRegistry
+import com.nodelike.sikemux.auth.Servers
 import com.nodelike.sikemux.auth.SignedOutCleanup
 import com.nodelike.sikemux.auth.accountHttpClient
 import com.nodelike.sikemux.chat.composer.DraftStore
@@ -35,6 +39,7 @@ import com.nodelike.sikemux.core.RelayDirectory
 import com.nodelike.sikemux.core.ServerId
 import com.nodelike.sikemux.core.resolveAndroidDeviceName
 import com.nodelike.sikemux.core.resolveAndroidInstallationId
+import com.nodelike.sikemux.design.ToastState
 import com.nodelike.sikemux.lock.LockStore
 import com.nodelike.sikemux.notify.AnswerFailures
 import com.nodelike.sikemux.notify.NotifyHooks
@@ -101,6 +106,8 @@ internal class AppContainer(
                     override suspend fun forgetAccountData() {
                         onServerSignOutCleanup?.invoke(serverId)
                     }
+
+                    override suspend fun forgetServerData() = forgetServer(serverId)
                 }
             },
             onPlaneAdded = serverAttachments::attach,
@@ -110,15 +117,21 @@ internal class AppContainer(
             },
         )
 
+    var servers: Servers by mutableStateOf(LiveServers(serverRegistry, serverAttachments))
+        private set
+    val toast = ToastState()
+
     val relayDirectory: RelayDirectory get() = serverRegistry.cloudPlane.relayDirectory
     val identityStore: DeviceIdentityStore get() = serverRegistry.cloudPlane.identityStore
     val accountStore: AccountStore get() = serverRegistry.cloudPlane.accountStore
     val providerSignIn: ProviderSignIn get() = serverRegistry.cloudPlane.providerSignIn
     val pushTokens: PushTokens get() = serverAttachments.requirePushTokens(ServerId.CLOUD)
-    val stashApi: StashApi
-        get() = serverAttachments.stashApiFor(serverRegistry.activeServerId.value)
+    val stashApi: StashApi get() = serverAttachments.stashApiFor(serverRegistry.activePlane.serverId)
 
-    fun stashApiForHost(hostKey: String?): StashApi = serverAttachments.stashApiForHost(hostKey, hub)
+    fun stashApiForHost(hostKey: String?): StashApi {
+        val owner = hostKey?.let(hub::device)?.owningServerId?.takeIf { it in serverRegistry.signedInAccountsByServer }
+        return owner?.let(serverAttachments::stashApiFor) ?: stashApi
+    }
 
     private val latestViews = ConcurrentHashMap<String, DeviceView>()
     private var limitsRefresher: (() -> Unit)? = null
@@ -213,11 +226,11 @@ internal class AppContainer(
     val chatDetailStore = ChatDetailStore(context, hub, appScope)
     val voiceStore = VoiceStore(context, hub, appScope)
 
-    val notifySwitch = NotifySwitch(context, hub, notifyHooks, notifyPrefs, pushTokens)
+    val notifySwitch = NotifySwitch(context, hub, notifyHooks, notifyPrefs, serverAttachments::syncAllPushTokens)
 
     val stashStore =
         StashStore(
-            server = stashApi,
+            server = ActiveStash { stashApi },
             file = File(context.filesDir, "stash/kept.json"),
             downloads = File(context.cacheDir, "stash"),
             scope = appScope,
@@ -257,7 +270,7 @@ internal class AppContainer(
         notifySwitch.adoptSystemPermissionIfUnset()
         identityStore.warmUpNativeCore()
         hub.startObservingPlatform()
-        stashStore.follow(accountStore.stashChanges)
+        appScope.followActiveStash(serverRegistry, stashStore, showing = { !_showcaseMode.value })
         observeAccountLifecycle()
         observeNetworkAndLock()
         appScope.launch {
@@ -273,7 +286,6 @@ internal class AppContainer(
     fun syncNotifications() {
         appScope.launch {
             notifySwitch.syncWithSystem()
-            serverAttachments.syncAllPushTokens()
         }
     }
 
@@ -294,6 +306,7 @@ internal class AppContainer(
     fun enterShowcase(launch: ShowcaseLaunch) {
         if (!BuildConfig.DEBUG && !BuildConfig.IS_DEV) return
         _showcaseMode.value = true
+        servers = launch.servers
         updateController.disableForShowcase()
         lockStore.bypassForShowcase()
         router.setLocked(false)
@@ -306,17 +319,7 @@ internal class AppContainer(
         }
     }
 
-    fun agentNameFor(agentId: String): String {
-        latestViews.values.forEach { view ->
-            view.inbox.agents.firstOrNull { it.agentId == agentId }?.let { agent ->
-                return agent.name?.let { "@$it" } ?: agent.title.ifBlank { agentId }
-            }
-            view.chats.firstOrNull { it.agentId == agentId }?.let { chat ->
-                return chat.name?.let { "@$it" } ?: chat.title?.ifBlank { agentId } ?: agentId
-            }
-        }
-        return agentId
-    }
+    fun agentNameFor(agentId: String): String = agentNameIn(latestViews.values, agentId)
 
     private fun observeAccountLifecycle() {
         appScope.launch {
@@ -335,7 +338,6 @@ internal class AppContainer(
                     hostJoins.followAccounts(accounts)
                     if (accounts.isNotEmpty()) {
                         serverAttachments.syncAllPushTokens()
-                        if (accounts.containsKey(ServerId.CLOUD)) appScope.launch { stashStore.refresh() }
                     }
                 }
                 val descriptors = registeredHostDescriptors(serverRegistry)
@@ -362,6 +364,11 @@ internal class AppContainer(
         }
     }
 
+    private suspend fun forgetServer(serverId: ServerId) {
+        serverAttachments.pushTokensFor(serverId)?.forget()
+        forgetHostsForServer(serverId)
+    }
+
     private suspend fun forgetHostsForServer(serverId: ServerId) {
         hostJoins.forgetServer(serverId)
         hub.paired.value.devices
@@ -370,11 +377,11 @@ internal class AppContainer(
     }
 
     private suspend fun performSignedOutCleanup(serverId: ServerId) {
-        serverAttachments.pushTokensFor(serverId)?.forget()
-        forgetHostsForServer(serverId)
-        if (serverId.isCloud) stashStore.forget()
+        forgetServer(serverId)
         val remaining = serverRegistry.signedInAccountsByServer - serverId
         if (remaining.isEmpty()) {
+            stashStore.forget()
+            pushTokens.forget()
             answerFailures.clearAll()
             hostFiles.trimMemory()
             limitsStore.forget()

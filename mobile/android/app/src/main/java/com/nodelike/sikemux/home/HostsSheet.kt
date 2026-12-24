@@ -34,9 +34,12 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
+import com.nodelike.sikemux.auth.ServerSummary
+import com.nodelike.sikemux.auth.hosts
 import com.nodelike.sikemux.core.DeviceAccess
 import com.nodelike.sikemux.core.HostJoins
 import com.nodelike.sikemux.core.Hub
+import com.nodelike.sikemux.core.ServerId
 import com.nodelike.sikemux.design.BrandMark
 import com.nodelike.sikemux.design.Hairline
 import com.nodelike.sikemux.design.IconActionButton
@@ -74,7 +77,6 @@ fun HostsSheet(
             if (initialManageCore != null) HostsSheetMode.ManageHost(initialManageCore) else HostsSheetMode.ListMode,
         )
     }
-    val listed = accountState.loaded && accountState.problem == null
     val unpaired =
         remember(accountState.hosts, hosts) {
             val pairedKeys = hosts.mapTo(HashSet()) { it.core }
@@ -122,7 +124,7 @@ fun HostsSheet(
                     hosts = hosts,
                     unpaired = unpaired,
                     accountKeys = accountState.hosts.mapTo(HashSet()) { it.key },
-                    listed = listed,
+                    servers = accountState.servers,
                     selectedCore = selectedCore,
                     hostJoins = hostJoins,
                     onSelectHost = { core ->
@@ -141,12 +143,16 @@ fun HostsSheet(
     }
 }
 
+/** Whether a server has said which hosts it knows, since until then a host it leaves out means nothing. */
+private fun List<ServerSummary>.haveListed(owner: ServerId): Boolean =
+    any { it.id == owner && it.hosts.loaded && it.hosts.problem == null }
+
 @Composable
 private fun HostsListBody(
     hosts: List<UnifiedHostEntry>,
     unpaired: List<AccountHostInfo>,
     accountKeys: Set<String>,
-    listed: Boolean,
+    servers: List<ServerSummary>,
     selectedCore: String?,
     hostJoins: HostJoins?,
     onSelectHost: (String) -> Unit,
@@ -191,7 +197,7 @@ private fun HostsListBody(
                         if (index > 0) Hairline()
                         HostSheetRow(
                             entry = entry,
-                            offAccount = listed && entry.core !in accountKeys,
+                            offAccount = entry.core !in accountKeys && servers.haveListed(entry.device.owningServerId),
                             selected = hosts.size + unpaired.size > 1 && selectedCore == entry.core,
                             onSelect = {
                                 haptics.hostPill()

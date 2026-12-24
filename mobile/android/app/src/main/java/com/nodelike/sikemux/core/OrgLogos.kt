@@ -2,6 +2,10 @@ package com.nodelike.sikemux.core
 
 import android.graphics.BitmapFactory
 import android.util.Base64
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
@@ -17,6 +21,16 @@ import uniffi.sikemux_mobile.ConnectionInterface
 import uniffi.sikemux_mobile.MobileException
 
 val LocalOrgLogos = staticCompositionLocalOf<OrgLogos?> { null }
+
+/** An org's logo once a host has sent it. */
+@Composable
+fun orgLogo(logo: String?): ImageBitmap? {
+    val logos = LocalOrgLogos.current ?: return null
+    if (logo.isNullOrBlank()) return null
+    LaunchedEffect(logo) { logos.want(logo) }
+    val loaded by logos.logos.collectAsState()
+    return loaded[logo]
+}
 
 /** Org logos by the id the core names them with, fetched once from whichever host has them. */
 class OrgLogos(

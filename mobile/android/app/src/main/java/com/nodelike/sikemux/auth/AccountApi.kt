@@ -51,12 +51,7 @@ class AccountApi(
         send(method, path, JsonElement.serializer(), body)
     }
 
-    private suspend fun bearer(): String =
-        try {
-            token(false) ?: throw AccountProblem.signInAgain()
-        } catch (error: AccountProblem) {
-            throw AccountProblem.signInAgain(error)
-        }
+    private suspend fun bearer(): String = token(false) ?: throw AccountProblem.signInAgain()
 
     private suspend fun deletingSince(): String? =
         try {

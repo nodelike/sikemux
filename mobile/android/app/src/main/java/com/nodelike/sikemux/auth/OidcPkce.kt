@@ -1,6 +1,7 @@
 package com.nodelike.sikemux.auth
 
 import com.nodelike.sikemux.core.OidcAuthConfig
+import com.nodelike.sikemux.core.ServerId
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.net.URI
 import java.net.URLDecoder
@@ -53,6 +54,8 @@ sealed interface OidcCallbackResult {
     ) : OidcCallbackResult
 
     data object StateMismatch : OidcCallbackResult
+
+    data object OtherServer : OidcCallbackResult
 }
 
 object OidcPkce {
@@ -114,6 +117,16 @@ object OidcPkce {
             params["code"]?.takeIf { it.isNotBlank() }
                 ?: return OidcCallbackResult.Error("missing_code", "Authorization code was missing.")
         return OidcCallbackResult.Success(code = code, state = state)
+    }
+
+    /** Whether the server that sent the person back names itself as the one they went to (RFC 9207). */
+    fun cameFrom(
+        uriString: String,
+        apiOrigin: String,
+    ): Boolean {
+        val rawQuery = runCatching { URI(uriString).rawQuery }.getOrNull().orEmpty()
+        val issuer = parseQueryParams(rawQuery)["iss"]?.let(ServerId::canonicalOrigin)
+        return issuer != null && issuer == ServerId.canonicalOrigin(apiOrigin)
     }
 
     private fun parseQueryParams(rawQuery: String): Map<String, String> {

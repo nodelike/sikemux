@@ -25,9 +25,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.nodelike.sikemux.BuildConfig
-import com.nodelike.sikemux.auth.AccountProfile
-import com.nodelike.sikemux.auth.Registration
+import com.nodelike.sikemux.auth.Servers
+import com.nodelike.sikemux.auth.othersSignedIn
 import com.nodelike.sikemux.core.ChatDetailStore
+import com.nodelike.sikemux.core.ServerId
 import com.nodelike.sikemux.design.BrandMark
 import com.nodelike.sikemux.design.InsetActionRow
 import com.nodelike.sikemux.design.InsetCard
@@ -62,14 +63,14 @@ private sealed interface Leaving {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AccountSheet(
-    profile: AccountProfile,
-    registration: Registration,
+    servers: Servers,
     actions: AccountActions,
     lock: LockStore,
     updates: StateFlow<UpdateState>,
     haptics: HapticsPref,
     crashReports: CrashReports,
     onNotifications: () -> Unit,
+    onServers: () -> Unit,
     onCheckUpdates: () -> Unit,
     onUpdate: () -> Unit,
     onDelete: () -> Unit,
@@ -81,8 +82,10 @@ fun AccountSheet(
 ) {
     val engine = LocalHaptics.current
     val scope = rememberCoroutineScope()
-    val phone by produceState<ThisPhone?>(null, actions) { value = actions.phone() }
-    val staff by produceState(false, actions) { value = actions.staff() }
+    val all by servers.all.collectAsState()
+    val me = remember(all) { SignedInAs.of(all) }
+    val phone by produceState<ThisPhone?>(null, me.server) { value = actions.phone(servers.deviceKey(me.server)) }
+    val staff by produceState(false, me.server) { value = me.company == null && actions.staff() }
     val update by updates.collectAsState()
     val hapticsOn by haptics.on.collectAsState()
     val sharing by crashReports.shared.collectAsState()
@@ -92,16 +95,15 @@ fun AccountSheet(
 
     fun signOut() {
         leaving = Leaving.Going
-        scope.launch { leaving = actions.signOut()?.let(Leaving::Unconfirmed) ?: Leaving.Here }
+        scope.launch { leaving = servers.signOut(ServerId.CLOUD)?.let(Leaving::Unconfirmed) ?: Leaving.Here }
     }
 
     SikemuxSheet(
         onDismissRequest = onClose,
         header = {
             AccountProfileHeader(
-                profile = profile,
+                me = me,
                 phone = phone,
-                registration = registration,
                 onRetryRegistration = actions::retryRegistration,
             )
         },
@@ -176,30 +178,42 @@ fun AccountSheet(
 
             InsetSectionLabel(text = "Account")
             InsetCard {
-                SignOutRow(
-                    leaving = leaving,
-                    onSignOut = {
-                        engine.askDeny()
-                        signOut()
-                    },
-                    onSignOutAnyway = {
-                        engine.askDeny()
-                        leaving = Leaving.Going
-                        scope.launch { actions.signOutAnyway() }
-                    },
-                )
-                InsetDivider()
-                InsetActionRow(
-                    title = "Delete account…",
-                    titleColor = SikemuxTheme.palette.secondary,
-                    enabled = leaving != Leaving.Going,
-                    onClick = {
-                        engine.select()
-                        onDelete()
-                    },
-                    icon = { BrandMark(PhoneIcons.Trash, size = 18.dp, tint = SikemuxTheme.palette.tertiary) },
-                    end = { BrandMark(PhoneIcons.Chevron, size = 14.dp, tint = SikemuxTheme.palette.tertiary) },
-                )
+                ServersRow(all) {
+                    engine.tabSwitch()
+                    onServers()
+                }
+                if (all.cloudSignedIn) {
+                    InsetDivider()
+                    val alone = all.othersSignedIn(besides = ServerId.CLOUD).isEmpty()
+                    SignOutRow(
+                        title = if (alone) "Sign out" else "Sign out of Sikemux Cloud",
+                        leaving = leaving,
+                        onSignOut = {
+                            engine.askDeny()
+                            signOut()
+                        },
+                        onSignOutAnyway = {
+                            engine.askDeny()
+                            leaving = Leaving.Going
+                            scope.launch {
+                                servers.signOutAnyway(ServerId.CLOUD)
+                                leaving = Leaving.Here
+                            }
+                        },
+                    )
+                    InsetDivider()
+                    InsetActionRow(
+                        title = "Delete account…",
+                        titleColor = SikemuxTheme.palette.secondary,
+                        enabled = leaving != Leaving.Going,
+                        onClick = {
+                            engine.select()
+                            onDelete()
+                        },
+                        icon = { BrandMark(PhoneIcons.Trash, size = 18.dp, tint = SikemuxTheme.palette.tertiary) },
+                        end = { BrandMark(PhoneIcons.Chevron, size = 14.dp, tint = SikemuxTheme.palette.tertiary) },
+                    )
+                }
             }
 
             Footer(staff)
@@ -210,6 +224,7 @@ fun AccountSheet(
 
 @Composable
 private fun SignOutRow(
+    title: String,
     leaving: Leaving,
     onSignOut: () -> Unit,
     onSignOutAnyway: () -> Unit,
@@ -219,7 +234,7 @@ private fun SignOutRow(
     if (leaving !is Leaving.Unconfirmed) {
         val busy = leaving == Leaving.Going
         InsetActionRow(
-            title = if (busy) "Signing out…" else "Sign out",
+            title = if (busy) "Signing out…" else title,
             titleColor = mutedRose,
             enabled = !busy,
             onClick = onSignOut,

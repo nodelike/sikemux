@@ -24,18 +24,16 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.nodelike.sikemux.auth.AccountProfile
 import com.nodelike.sikemux.auth.Registration
+import com.nodelike.sikemux.auth.ServerLogo
 import com.nodelike.sikemux.design.AccountAvatar
 import com.nodelike.sikemux.design.BrandMark
-import com.nodelike.sikemux.design.BrandMarks
 import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxChip
 import com.nodelike.sikemux.design.SikemuxSpace
@@ -45,14 +43,12 @@ import kotlinx.coroutines.delay
 
 @Composable
 internal fun AccountProfileHeader(
-    profile: AccountProfile,
+    me: SignedInAs,
     phone: ThisPhone?,
-    registration: Registration,
     onRetryRegistration: () -> Unit,
 ) {
     val palette = SikemuxTheme.palette
     val typography = SikemuxTheme.typography
-    val providerIcon = providerBrandVector(profile.providerName)
 
     Column(
         verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -63,13 +59,14 @@ internal fun AccountProfileHeader(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier.fillMaxWidth(),
         ) {
-            AccountAvatar(name = profile.name, imageUrl = profile.imageUrl, size = 44.dp)
+            me.company?.let { ServerLogo(it, size = 44.dp) }
+                ?: AccountAvatar(name = me.name, imageUrl = me.imageUrl, size = 44.dp)
             Column(
                 verticalArrangement = Arrangement.spacedBy(2.dp),
                 modifier = Modifier.weight(1f),
             ) {
                 Text(
-                    text = profile.name ?: "Your account",
+                    text = me.name ?: "Your account",
                     style = typography.ui(16f, FontWeight.SemiBold).copy(letterSpacing = (-0.3).sp),
                     color = palette.ink,
                     maxLines = 1,
@@ -79,11 +76,9 @@ internal fun AccountProfileHeader(
                     horizontalArrangement = Arrangement.spacedBy(5.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    if (providerIcon != null) {
-                        BrandMark(vector = providerIcon, size = 12.dp, tint = palette.tertiary)
-                    }
+                    me.providerMark?.let { BrandMark(vector = it, size = 12.dp, tint = palette.tertiary) }
                     Text(
-                        text = profile.providerName?.let { "Signed in with $it" } ?: "Signed in with email",
+                        text = me.line,
                         style = typography.ui(12f),
                         color = palette.tertiary,
                         maxLines = 1,
@@ -95,7 +90,7 @@ internal fun AccountProfileHeader(
 
         DeviceChip(phone = phone)
 
-        val failed = registration as? Registration.Failed
+        val failed = me.registration as? Registration.Failed
         if (failed != null) {
             Row(
                 horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s2),
@@ -187,14 +182,5 @@ private fun DeviceChip(phone: ThisPhone?) {
         }
     }
 }
-
-private fun providerBrandVector(providerName: String?): ImageVector? =
-    when (providerName?.lowercase()) {
-        "google" -> BrandMarks.google
-        "github" -> BrandMarks.github
-        "apple" -> BrandMarks.apple
-        "microsoft" -> BrandMarks.microsoft
-        else -> null
-    }
 
 private const val COPY_CONFIRM_MS = 1_500L

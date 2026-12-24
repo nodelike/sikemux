@@ -13,6 +13,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import uniffi.sikemux_mobile.ConnectionInterface
 import uniffi.sikemux_mobile.CoreListener
+import uniffi.sikemux_mobile.MobileException
 import java.io.Closeable
 import java.util.UUID
 
@@ -80,6 +81,7 @@ class Hub(
             ): ConnectionInterface {
                 val activeShowcase = showcaseWorld
                 return if (activeShowcase != null) {
+                    if (core in activeShowcase.offline) throw MobileException.Connection("This host can't be reached.")
                     ShowcaseConnection(activeShowcase, core, listener, scope, defaultDispatcher)
                 } else {
                     val serverId = device(core)?.owningServerId ?: ServerId.CLOUD
@@ -214,7 +216,7 @@ class Hub(
         hosts[core] = created
         publishSnapshots()
         scope.launch(mainDispatcher) {
-            val cached = keptView.loadView(core)
+            val cached = showcaseWorld?.lastViewOf(core, defaultDispatcher) ?: keptView.loadView(core)
             if (cached != null && !forgotten.contains(core) && hosts[core] === created) {
                 created.hydrateCachedView(cached)
             }
