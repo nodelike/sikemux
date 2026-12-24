@@ -1,0 +1,31 @@
+# A chat's two goals are taken off it in turn: one stops, the other starts, then that stops too.
+stage 1440 900
+window 1440 900
+prefer themeId aura-noir
+prefer paneImage null
+prefer starAsked true
+replies goal-lines.json
+project storefront shop
+project checkout checkout-shop
+chat Flint
+title "Plan the checkout work"
+say "Write down the checkout work."
+settle 6
+chat Wren
+title "Checkout fixes"
+say "Take both checkout tasks."
+settle 8
+core boardUpdate "{\"project\":\"$project\",\"id\":3,\"status\":\"open\"}"
+settle 2
+core boardUpdate "{\"project\":\"$project\",\"id\":2,\"status\":\"open\"}"
+settle 2
+front Wren
+settle 3
+snap goal-lines
+prefer themeId aura-day
+settle 3
+snap goal-lines-day
+prefer themeId aura-noir
+say "Where are we with it?"
+settle 6
+snap goal-lines-followed
