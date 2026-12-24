@@ -156,7 +156,13 @@ async fn install_trims_caches_then_uninstalls_only_on_insufficient_storage() {
     let log_dir = tempfile::tempdir().unwrap();
     let log = log_dir.path().join("adb.log");
     let state = log_dir.path().join("storage-mode");
+    let df_mode = log_dir.path().join("df-mode");
+    let apk = log_dir.path().join("app-debug.apk");
+    let apk_file = std::fs::File::create(&apk).unwrap();
+    apk_file.set_len(80 * 1024 * 1024).unwrap();
+    let apk_path = apk.to_string_lossy().into_owned();
     std::fs::write(&state, "need-uninstall").unwrap();
+    std::fs::write(&df_mode, "fits-after-uninstall").unwrap();
     let script = format!(
         r#"#!/bin/sh
 printf '%s\n' "$*" >> '{log}'
@@ -166,6 +172,25 @@ case "$1" in
   shell)
     shift
     case "$*" in
+      "df -k /data")
+        case "$(cat '{df_mode}')" in
+          fits-after-uninstall)
+            printf 'Filesystem      1K-blocks    Used Available Use%% Mounted on\n'
+            printf '/dev/block/dm-5   6082144 5482144    400000  93%% /data/user/0\n'
+            ;;
+          too-full)
+            printf 'Filesystem      1K-blocks    Used Available Use%% Mounted on\n'
+            printf '/dev/block/dm-5   6082144 5537104    152576  98%% /data/user/0\n'
+            ;;
+          df-fail)
+            exit 1
+            ;;
+        esac
+        ;;
+      *"pm list packages -3 -f"*)
+        printf '262144 com.example.academy\n'
+        printf '104820 com.example.other\n'
+        ;;
       "pm trim-caches 1G")
         if [ "$(cat '{state}')" = "trim-fixes" ]; then
           printf 'ok' > '{state}'
@@ -196,14 +221,15 @@ esac
 "#,
         log = log.display(),
         state = state.display(),
+        df_mode = df_mode.display(),
     );
     let (_sdk, android) = fake_sdk(&script);
 
-    // Case 1: overwrite fails twice even after trim-caches -> uninstalls installed pkg & reinstalls cleanly.
+    // Case 1: overwrite fails twice even after trim-caches, and /data + existing package fits new APK -> uninstalls & reinstalls cleanly.
     let reinstalled = android
         .request(
             "install",
-            fields(json!({ "udid": "adb:pixel", "path": "/tmp/app-debug.apk" })),
+            fields(json!({ "udid": "adb:pixel", "path": apk_path })),
             Duration::from_secs(10),
         )
         .await
@@ -218,13 +244,61 @@ esac
         "{reinstalled}"
     );
 
+    // Case 1b: /data is too full even after removing existing package -> refuses to uninstall, leaves existing app intact.
+    std::fs::write(&log, "").unwrap();
+    std::fs::write(&state, "need-uninstall").unwrap();
+    std::fs::write(&df_mode, "too-full").unwrap();
+    let refused = android
+        .request(
+            "install",
+            fields(json!({ "udid": "adb:pixel", "path": apk_path })),
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        refused.contains("INSTALL_FAILED_INSUFFICIENT_STORAGE")
+            && refused.contains("refused to uninstall existing com.example.academy")
+            && refused.contains("149 MB free")
+            && refused.contains("537 MB free")
+            && refused.contains("left intact")
+            && refused.contains("sim uninstall <bundleId>"),
+        "{refused}"
+    );
+    assert!(
+        !std::fs::read_to_string(&log).unwrap().contains("uninstall"),
+        "must not uninstall existing app when new APK will not fit"
+    );
+
+    // Case 1c: df -k /data fails -> refuses to uninstall blindly.
+    std::fs::write(&log, "").unwrap();
+    std::fs::write(&state, "need-uninstall").unwrap();
+    std::fs::write(&df_mode, "df-fail").unwrap();
+    let unverified = android
+        .request(
+            "install",
+            fields(json!({ "udid": "adb:pixel", "path": apk_path })),
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        unverified.contains("could not be verified") && unverified.contains("left intact"),
+        "{unverified}"
+    );
+    assert!(
+        !std::fs::read_to_string(&log).unwrap().contains("uninstall"),
+        "must not uninstall existing app when free space cannot be verified"
+    );
+
     // Case 2: trim-caches alone frees enough space -> overwrite succeeds without uninstalling.
     std::fs::write(&log, "").unwrap();
     std::fs::write(&state, "trim-fixes").unwrap();
+    std::fs::write(&df_mode, "fits-after-uninstall").unwrap();
     let preserved = android
         .request(
             "install",
-            fields(json!({ "udid": "adb:pixel", "path": "/tmp/app-debug.apk" })),
+            fields(json!({ "udid": "adb:pixel", "path": apk_path })),
             Duration::from_secs(10),
         )
         .await
@@ -240,7 +314,7 @@ esac
     let full = android
         .request(
             "install",
-            fields(json!({ "udid": "adb:pixel", "path": "/tmp/app-debug.apk" })),
+            fields(json!({ "udid": "adb:pixel", "path": apk_path })),
             Duration::from_secs(10),
         )
         .await
@@ -269,6 +343,68 @@ esac
         "{}",
         std::fs::read_to_string(&log).unwrap()
     );
+}
+
+#[test]
+fn reinstall_space_check_guards_low_storage_and_reports_free_vs_required() {
+    let avd_6gb_low = DataSpace {
+        total_kb: 6_082_144,
+        used_kb: 5_537_104,
+        available_kb: 152_576, // 149 MB free
+        used_percent: 98,
+    };
+    let apk_80mb_kb = 80 * 1024;
+    let existing_256mb_kb = 256 * 1024;
+
+    // 149 MB free + 256 MB existing = 405 MB < 537 MB (240 MB unpacked + 297 MB 5% reserve).
+    let low_check = ReinstallSpaceCheck::evaluate(avd_6gb_low, apk_80mb_kb, existing_256mb_kb);
+    assert!(!low_check.fits());
+    assert_eq!(low_check.available_mb(), 149);
+    assert_eq!(low_check.projected_free_mb(), 405);
+    assert_eq!(low_check.required_mb(), 537);
+
+    let msg = reinstall_refused_storage_error(
+        "Failure [INSTALL_FAILED_INSUFFICIENT_STORAGE]",
+        "com.nodelike.sikemux.mobile.dev",
+        Some(avd_6gb_low),
+        Some(low_check),
+        &[("com.nodelike.sikemux.mobile.dev".into(), existing_256mb_kb)],
+    );
+    assert!(
+        msg.contains("149 MB free")
+            && msg.contains("~405 MB after uninstall")
+            && msg.contains("80 MB APK")
+            && msg.contains("~537 MB free")
+            && msg.contains("existing com.nodelike.sikemux.mobile.dev was left intact"),
+        "{msg}"
+    );
+
+    // 390 MB free + 256 MB existing = 646 MB >= 537 MB -> safe to uninstall and reinstall.
+    let avd_6gb_ok = DataSpace {
+        available_kb: 400_000,
+        ..avd_6gb_low
+    };
+    assert!(ReinstallSpaceCheck::evaluate(avd_6gb_ok, apk_80mb_kb, existing_256mb_kb).fits());
+
+    // Reserve clamps to 64 MB minimum on tiny 1 GB partitions and 500 MB max on 64 GB phones.
+    let tiny_1gb = DataSpace {
+        total_kb: 1_048_576,
+        used_kb: 900_000,
+        available_kb: 100_000,
+        used_percent: 86,
+    };
+    let tiny_check = ReinstallSpaceCheck::evaluate(tiny_1gb, 10 * 1024, 0);
+    assert_eq!(tiny_check.required_kb, 30 * 1024 + MIN_INSTALL_RESERVE_KB);
+
+    let phone_64gb = DataSpace {
+        total_kb: 64 * 1024 * 1024,
+        used_kb: 63 * 1024 * 1024,
+        available_kb: 400 * 1024,
+        used_percent: 99,
+    };
+    let phone_check = ReinstallSpaceCheck::evaluate(phone_64gb, 50 * 1024, 0);
+    assert_eq!(phone_check.required_kb, 150 * 1024 + MAX_INSTALL_RESERVE_KB);
+    assert!(!phone_check.fits());
 }
 
 #[tokio::test]
