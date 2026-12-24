@@ -75,6 +75,10 @@ pub enum Reason {
     Offline,
     /// The speech model could not be fetched or loaded.
     Models,
+    /// Microphone permission was denied or revoked.
+    Microphone,
+    /// Audio input capture failed to start or run.
+    Audio,
     /// Something went wrong with one recording, and dictation still works.
     #[serde(other)]
     Other,

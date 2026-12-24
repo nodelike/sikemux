@@ -495,6 +495,7 @@ pub(crate) fn duet_update(
     core: &Core,
     params: VoiceDuetUpdateParams,
 ) -> CoreResult<Option<VoiceCallSnapshot>> {
+    let mut recorded_turn: Option<(String, String, String)> = None;
     let updated = {
         let mut active = core.voice().active_call.locked();
         let Some(call) = active.as_mut() else {
@@ -503,6 +504,9 @@ pub(crate) fn duet_update(
         if !params.session_id.is_empty() && call.session_id != params.session_id {
             return Ok(Some(call.clone()));
         }
+        let prev_phase = call.phase;
+        let prev_caption = call.caption_now.clone();
+        let prev_speaker = call.speaker_now.clone();
         if let Some(muted) = params.muted {
             call.muted = muted;
             if muted {
@@ -530,8 +534,28 @@ pub(crate) fn duet_update(
         if let Some(speaker) = params.speaker_now {
             call.speaker_now = (!speaker.trim().is_empty()).then_some(speaker);
         }
+        if matches!(
+            params.phase,
+            Some(VoiceCallPhase::Thinking | VoiceCallPhase::Speaking)
+        ) {
+            if let (Some(speaker), Some(text)) =
+                (call.speaker_now.as_ref(), call.caption_now.as_ref())
+            {
+                let phase_entered = prev_phase != call.phase;
+                let text_changed = prev_caption.as_deref() != Some(text.as_str())
+                    || prev_speaker.as_deref() != Some(speaker.as_str());
+                if phase_entered || text_changed {
+                    recorded_turn = Some((call.session_id.clone(), speaker.clone(), text.clone()));
+                }
+            }
+        }
         Some(call.clone())
     };
+    if let Some((session_id, speaker, text)) = recorded_turn {
+        if let Some(session) = core.voice().duet.locked().get_mut(&session_id) {
+            session.record_turn(speaker, text, None, bridge::now_ms());
+        }
+    }
     core.device_view().mark_due();
     Ok(updated)
 }
@@ -999,6 +1023,83 @@ mod tests {
         )
         .expect("duet stop");
         assert!(duet_done.stopped);
+    }
+
+    #[test]
+    fn duet_update_counts_finalized_turns_and_ignores_partials() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).expect("data dir");
+        let core = Core::new(
+            sikemux_wire::protocol::BuildIdentity::default(),
+            Some(&data),
+        )
+        .expect("core");
+
+        let duet = duet_start(&core, Some(VoiceDuetStartParams::default())).expect("duet start");
+
+        // Streaming partial in Listening must not increment turns_completed.
+        duet_update(
+            &core,
+            VoiceDuetUpdateParams {
+                session_id: duet.session_id.clone(),
+                caption_now: Some("check ci".to_owned()),
+                speaker_now: Some("You".to_owned()),
+                ..Default::default()
+            },
+        )
+        .expect("partial update");
+
+        // Finalizing the user turn into Thinking counts once even if text matched the last partial.
+        duet_update(
+            &core,
+            VoiceDuetUpdateParams {
+                session_id: duet.session_id.clone(),
+                phase: Some(VoiceCallPhase::Thinking),
+                status_text: Some("@Chief thinking…".to_owned()),
+                caption_now: Some("check ci".to_owned()),
+                speaker_now: Some("You".to_owned()),
+                ..Default::default()
+            },
+        )
+        .expect("user turn update");
+
+        // Progress status updates while Thinking must not double-count the user turn.
+        duet_update(
+            &core,
+            VoiceDuetUpdateParams {
+                session_id: duet.session_id.clone(),
+                phase: Some(VoiceCallPhase::Thinking),
+                status_text: Some("Reading logs…".to_owned()),
+                ..Default::default()
+            },
+        )
+        .expect("thinking status update");
+
+        // Speaking turn from @Chief counts as the second turn.
+        duet_update(
+            &core,
+            VoiceDuetUpdateParams {
+                session_id: duet.session_id.clone(),
+                phase: Some(VoiceCallPhase::Speaking),
+                caption_prev: Some("check ci".to_owned()),
+                caption_now: Some("CI is green.".to_owned()),
+                speaker_now: Some("@Chief".to_owned()),
+                ..Default::default()
+            },
+        )
+        .expect("speaking turn update");
+
+        let stopped = duet_stop(
+            &core,
+            VoiceDuetStopParams {
+                session_id: duet.session_id,
+                reason: Some("ended_by_user".to_owned()),
+            },
+        )
+        .expect("duet stop");
+        assert!(stopped.stopped);
+        assert_eq!(stopped.turns_completed, 2);
     }
 
     #[test]

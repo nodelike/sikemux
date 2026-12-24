@@ -381,3 +381,145 @@ pub struct VoiceDuetStopResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
 }
+
+/// Formats agent or tool text for natural speech: strips markdown, code fences, inline backticks,
+/// bare URLs, and em dashes, and caps at `max_words` while preserving a trailing question verbatim.
+pub fn format_spoken_reply(raw: &str, max_words: usize) -> String {
+    let cleaned = strip_markdown_and_urls(raw);
+    let cleaned = cleaned.trim();
+    if cleaned.is_empty() {
+        return String::new();
+    }
+    let words: Vec<&str> = cleaned.split_whitespace().collect();
+    if words.len() <= max_words {
+        return words.join(" ");
+    }
+
+    if let Some((body, question)) = split_trailing_question(cleaned) {
+        let q_words: Vec<&str> = question.split_whitespace().collect();
+        if q_words.len() >= max_words {
+            return q_words.join(" ");
+        }
+        let body_budget = max_words.saturating_sub(q_words.len());
+        let clipped_body = truncate_words(body, body_budget);
+        if clipped_body.is_empty() {
+            return q_words.join(" ");
+        }
+        let sep = if clipped_body.ends_with(['.', '!', '?']) {
+            " "
+        } else {
+            ". "
+        };
+        return format!("{clipped_body}{sep}{}", q_words.join(" "));
+    }
+
+    let clipped = truncate_words(cleaned, max_words);
+    if clipped.ends_with(['.', '!', '?']) {
+        clipped
+    } else {
+        format!("{clipped}.")
+    }
+}
+
+fn split_trailing_question(text: &str) -> Option<(&str, &str)> {
+    let trimmed = text.trim();
+    let prefix = trimmed.strip_suffix('?')?;
+    let boundary = prefix.rfind(['.', '!', '\n']).map_or(0, |pos| pos + 1);
+    let (body, question) = trimmed.split_at_checked(boundary)?;
+    let body = body.trim();
+    let question = question.trim();
+    if question.is_empty() {
+        None
+    } else {
+        Some((body, question))
+    }
+}
+
+pub fn strip_markdown_and_urls(input: &str) -> String {
+    let mut in_code_fence = false;
+    let mut lines = Vec::new();
+    for raw_line in input.lines() {
+        let line = raw_line.trim();
+        if line.starts_with("```") {
+            in_code_fence = !in_code_fence;
+            continue;
+        }
+        if in_code_fence || line.is_empty() {
+            continue;
+        }
+        let stripped = line
+            .trim_start_matches('#')
+            .trim_start_matches('>')
+            .trim_start_matches("- ")
+            .trim_start_matches("* ")
+            .trim();
+        if !stripped.is_empty() {
+            lines.push(strip_inline_markdown(stripped));
+        }
+    }
+    let joined = lines.join(" ");
+    let no_urls = joined
+        .split_whitespace()
+        .filter(|tok| {
+            let lower = tok.to_lowercase();
+            !(lower.starts_with("http://")
+                || lower.starts_with("https://")
+                || lower.starts_with("sikemux://")
+                || lower.starts_with("file://"))
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    no_urls
+        .replace(" — ", ", ")
+        .replace('—', ", ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn strip_inline_markdown(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let chars: Vec<char> = line.chars().collect();
+    let mut i = 0;
+    while let Some(&ch) = chars.get(i) {
+        if ch == '[' {
+            if let Some(close_rel) = chars
+                .get(i + 1..)
+                .and_then(|rest| rest.iter().position(|&c| c == ']'))
+            {
+                let close_bracket = i + 1 + close_rel;
+                if chars.get(close_bracket + 1) == Some(&'(') {
+                    if let Some(close_paren) = chars
+                        .get(close_bracket + 2..)
+                        .and_then(|rest| rest.iter().position(|&c| c == ')'))
+                    {
+                        if let Some(label) = chars.get(i + 1..close_bracket) {
+                            for &label_ch in label {
+                                if !matches!(label_ch, '`' | '*' | '_') {
+                                    out.push(label_ch);
+                                }
+                            }
+                        }
+                        i = close_bracket + 2 + close_paren + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        if !matches!(ch, '`' | '*') {
+            out.push(ch);
+        }
+        i += 1;
+    }
+    out
+}
+
+pub fn truncate_words(text: &str, max_words: usize) -> String {
+    if max_words == 0 {
+        return String::new();
+    }
+    text.split_whitespace()
+        .take(max_words)
+        .collect::<Vec<_>>()
+        .join(" ")
+}

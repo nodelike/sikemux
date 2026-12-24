@@ -3,6 +3,8 @@
 //! rail `Live` badge.
 
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::base::Button as BaseButton;
@@ -14,8 +16,13 @@ use gpui_kit::{
     StatefulInteractiveElement, Styled, StyledText, Subscription, WeakEntity, Window,
 };
 use sikemux_calls::call;
-use sikemux_calls::voice::{VoiceDuetStartParams, VoiceDuetStopParams, VoiceDuetUpdateParams};
-use sikemux_view::voice::{VoiceCallPhase, VoiceCallSnapshot};
+use sikemux_calls::chat::PromptChatParams;
+use sikemux_calls::chief::OpenChiefParams;
+use sikemux_calls::voice::{
+    VoiceDictationStopParams, VoiceDuetStartParams, VoiceDuetStopParams, VoiceDuetUpdateParams,
+};
+use sikemux_view::prefs::PreferenceChange;
+use sikemux_view::voice::{format_spoken_reply, VoiceCallPhase, VoiceCallSnapshot, VoiceTone};
 
 use crate::core::Target;
 use crate::icons::Icon;
@@ -25,8 +32,10 @@ use crate::theme::{
 };
 use crate::ui::{self, clock, Clicks, IconButton};
 use crate::voice::orb::{self, format_elapsed_ms, waveform_bars, Orb, Speech};
-use crate::voice::Dictation;
+use crate::voice::{Dictation, LiveStart};
 use crate::workbench::Workbench;
+
+const DEFAULT_MAX_SPOKEN_WORDS: usize = 90;
 
 pub type Act = Rc<dyn Fn(&mut Window, &mut App)>;
 
@@ -61,6 +70,108 @@ pub struct ActiveCall {
     pub caption_now: Option<String>,
     pub speaker_now: Option<String>,
     pub turns: u32,
+    pub max_spoken_words: usize,
+    streaming_user_caption: bool,
+    awaiting_reply: bool,
+    saw_agent_running: bool,
+    baseline_loaded: bool,
+    last_user_text: Option<String>,
+    baseline_reply_id: Option<String>,
+    last_spoken_reply_id: Option<String>,
+}
+
+/// Manages macOS native speech playback for live call replies with instant barge-in cancellation.
+#[derive(Default)]
+struct SpeechPlayer {
+    active_pid: Arc<AtomicU32>,
+    generation: Arc<AtomicU64>,
+}
+
+impl SpeechPlayer {
+    fn stop(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        let pid = self.active_pid.swap(0, Ordering::SeqCst);
+        if pid != 0 {
+            sikemux_process::terminate_tree(pid, true);
+        }
+    }
+
+    fn rate_for_tone(tone: VoiceTone) -> &'static str {
+        match tone {
+            VoiceTone::Calm => "175",
+            VoiceTone::Warm => "185",
+            VoiceTone::Bright => "200",
+        }
+    }
+
+    fn speak(
+        &self,
+        text: String,
+        tone: VoiceTone,
+        cx: &mut Context<LiveCall>,
+        on_done: impl FnOnce(&mut LiveCall, &mut Context<LiveCall>) + 'static,
+    ) {
+        self.stop();
+        let epoch = self.generation.load(Ordering::SeqCst);
+        let active_pid = Arc::clone(&self.active_pid);
+        let generation = Arc::clone(&self.generation);
+        let rate = Self::rate_for_tone(tone);
+        cx.spawn(async move |this, cx| {
+            #[cfg(target_os = "macos")]
+            {
+                let active_pid = Arc::clone(&active_pid);
+                let generation = Arc::clone(&generation);
+                cx.background_executor()
+                    .spawn(async move {
+                        use std::io::Write as _;
+
+                        if generation.load(Ordering::SeqCst) != epoch {
+                            return;
+                        }
+                        let spawned = sikemux_process::user_environment::command("/usr/bin/say")
+                            .args(["-r", rate, "-f", "-"])
+                            .stdin(sikemux_process::command::Stdio::piped())
+                            .stdout(sikemux_process::command::Stdio::null())
+                            .stderr(sikemux_process::command::Stdio::null())
+                            .spawn();
+                        let Ok(mut child) = spawned else {
+                            return;
+                        };
+                        let pid = child.id();
+                        active_pid.store(pid, Ordering::SeqCst);
+                        if generation.load(Ordering::SeqCst) != epoch {
+                            active_pid
+                                .compare_exchange(pid, 0, Ordering::SeqCst, Ordering::SeqCst)
+                                .ok();
+                            sikemux_process::terminate_tree(pid, true);
+                            let _ = child.wait();
+                            return;
+                        }
+                        if let Some(mut stdin) = child.stdin.take() {
+                            let _ = stdin.write_all(text.as_bytes());
+                        }
+                        let _ = child.wait();
+                        active_pid
+                            .compare_exchange(pid, 0, Ordering::SeqCst, Ordering::SeqCst)
+                            .ok();
+                    })
+                    .await;
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = (text, rate, active_pid);
+
+            if generation.load(Ordering::SeqCst) == epoch {
+                let _ = this.update(cx, |call, cx| on_done(call, cx));
+            }
+        })
+        .detach();
+    }
+}
+
+impl Drop for SpeechPlayer {
+    fn drop(&mut self) {
+        self.stop();
+    }
 }
 
 /// The live call, if one is on. What moves in it is drawn by `voice::orb` from the time alone,
@@ -68,6 +179,7 @@ pub struct ActiveCall {
 #[derive(Default)]
 pub struct LiveCall {
     active: Option<ActiveCall>,
+    player: SpeechPlayer,
 }
 
 impl EventEmitter<CallEvent> for LiveCall {}
@@ -79,6 +191,10 @@ impl LiveCall {
 
     pub fn is_active(&self) -> bool {
         self.active.is_some()
+    }
+
+    pub fn stop_speech(&self) {
+        self.player.stop();
     }
 
     pub fn matches_agent(&self, agent_id: &str, is_chief: bool) -> bool {
@@ -100,8 +216,11 @@ impl LiveCall {
         project: Option<String>,
         captions_on: bool,
         save_to_chat: bool,
+        baseline_reply_id: Option<String>,
+        max_spoken_words: usize,
         cx: &mut Context<Self>,
     ) {
+        self.player.stop();
         let agent_name = normalize_handle(&agent_name);
         self.active = Some(ActiveCall {
             session_id,
@@ -120,14 +239,52 @@ impl LiveCall {
             caption_now: None,
             speaker_now: None,
             turns: 0,
+            max_spoken_words: max_spoken_words.max(10),
+            streaming_user_caption: false,
+            awaiting_reply: false,
+            saw_agent_running: false,
+            baseline_loaded: baseline_reply_id.is_some(),
+            last_user_text: None,
+            baseline_reply_id,
+            last_spoken_reply_id: None,
         });
         cx.notify();
     }
 
-    pub fn set_session_id(&mut self, session_id: String, cx: &mut Context<Self>) {
+    pub fn set_session(
+        &mut self,
+        session_id: String,
+        resolved_agent_id: Option<String>,
+        max_spoken_words: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(call) = &mut self.active {
             call.session_id = session_id;
+            if call.agent_id.is_none() {
+                call.agent_id = resolved_agent_id;
+            }
+            if let Some(words) = max_spoken_words.filter(|w| *w >= 10) {
+                call.max_spoken_words = words;
+            }
             cx.notify();
+        }
+    }
+
+    pub fn set_agent_id(&mut self, agent_id: String, baseline_reply_id: Option<String>) {
+        if let Some(call) = &mut self.active {
+            call.agent_id = Some(agent_id);
+            if call.baseline_reply_id.is_none() && !call.awaiting_reply {
+                call.baseline_reply_id = baseline_reply_id;
+            }
+        }
+    }
+
+    pub fn set_baseline_reply_id(&mut self, reply_id: Option<String>, loaded: bool) {
+        if let Some(call) = &mut self.active {
+            if !call.awaiting_reply {
+                call.baseline_reply_id = reply_id;
+                call.baseline_loaded = loaded;
+            }
         }
     }
 
@@ -139,10 +296,16 @@ impl LiveCall {
                 let mut changed = false;
                 if call.muted != remote.muted {
                     call.muted = remote.muted;
+                    if call.muted {
+                        self.player.stop();
+                    }
                     changed = true;
                 }
                 if call.phase != remote.phase {
                     call.phase = remote.phase;
+                    if call.phase != VoiceCallPhase::Speaking {
+                        self.player.stop();
+                    }
                     changed = true;
                 }
                 if call.status_text != remote.status_text {
@@ -167,6 +330,7 @@ impl LiveCall {
             }
             (Some(call), None) if !call.session_id.starts_with("pending-") => {
                 // Ended from Notch or another client.
+                self.player.stop();
                 if let Some(ended) = self.active.take() {
                     cx.emit(CallEvent::Ended {
                         agent_id: ended.agent_id,
@@ -200,6 +364,14 @@ impl LiveCall {
                     caption_now: remote.caption_now.clone(),
                     speaker_now: remote.speaker_now.clone(),
                     turns: 0,
+                    max_spoken_words: DEFAULT_MAX_SPOKEN_WORDS,
+                    streaming_user_caption: false,
+                    awaiting_reply: false,
+                    saw_agent_running: false,
+                    baseline_loaded: false,
+                    last_user_text: None,
+                    baseline_reply_id: None,
+                    last_spoken_reply_id: None,
                 });
                 cx.notify();
             }
@@ -210,11 +382,13 @@ impl LiveCall {
     pub fn toggle_mute(&mut self, cx: &mut Context<Self>) -> Option<VoiceDuetUpdateParams> {
         let call = self.active.as_mut()?;
         call.muted = !call.muted;
-        call.phase = if call.muted {
-            VoiceCallPhase::Muted
+        if call.muted {
+            self.player.stop();
+            call.streaming_user_caption = false;
+            call.phase = VoiceCallPhase::Muted;
         } else {
-            VoiceCallPhase::Listening
-        };
+            call.phase = VoiceCallPhase::Listening;
+        }
         let params = VoiceDuetUpdateParams {
             session_id: call.session_id.clone(),
             phase: Some(call.phase),
@@ -244,6 +418,7 @@ impl LiveCall {
     /// Triggers barge-in when the agent is speaking, or lets the user cycle/resume listening.
     pub fn barge_in(&mut self, cx: &mut Context<Self>) -> Option<VoiceDuetUpdateParams> {
         let call = self.active.as_mut()?;
+        self.player.stop();
         if call.muted {
             call.muted = false;
             call.phase = VoiceCallPhase::Listening;
@@ -265,15 +440,65 @@ impl LiveCall {
         Some(params)
     }
 
-    /// Records a spoken user turn into the live captions and moves the call to Thinking.
-    pub fn record_user_turn(
+    /// Updates live captions in place as the user speaks before the turn commits.
+    pub fn record_live_partial(
         &mut self,
         text: String,
         cx: &mut Context<Self>,
     ) -> Option<VoiceDuetUpdateParams> {
         let call = self.active.as_mut()?;
+        if call.muted
+            || !matches!(
+                call.phase,
+                VoiceCallPhase::Listening | VoiceCallPhase::BargeIn
+            )
+        {
+            return None;
+        }
+        if call.caption_now.as_deref() == Some(text.as_str())
+            && call.speaker_now.as_deref() == Some("You")
+        {
+            return None;
+        }
+        if !call.streaming_user_caption {
+            call.caption_prev = call.caption_now.take();
+            call.streaming_user_caption = true;
+        }
+        call.phase = VoiceCallPhase::Listening;
+        call.caption_now = Some(text.clone());
+        call.speaker_now = Some("You".to_owned());
+        call.status_text = None;
+        let params = VoiceDuetUpdateParams {
+            session_id: call.session_id.clone(),
+            caption_prev: call.caption_prev.clone(),
+            caption_now: Some(text),
+            speaker_now: Some("You".to_owned()),
+            ..Default::default()
+        };
+        cx.notify();
+        Some(params)
+    }
+
+    /// Records a spoken user turn into the live captions and moves the call to Thinking.
+    pub fn record_user_turn(
+        &mut self,
+        text: String,
+        baseline_reply_id: Option<String>,
+        baseline_loaded: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<VoiceDuetUpdateParams> {
+        let call = self.active.as_mut()?;
+        self.player.stop();
         call.turns = call.turns.saturating_add(1);
-        call.caption_prev = call.caption_now.take();
+        if !call.streaming_user_caption {
+            call.caption_prev = call.caption_now.take();
+        }
+        call.streaming_user_caption = false;
+        call.awaiting_reply = true;
+        call.saw_agent_running = false;
+        call.baseline_loaded = baseline_loaded;
+        call.last_user_text = Some(text.clone());
+        call.baseline_reply_id = baseline_reply_id;
         call.caption_now = Some(text.clone());
         call.speaker_now = Some("You".to_owned());
         call.phase = VoiceCallPhase::Thinking;
@@ -292,59 +517,152 @@ impl LiveCall {
         Some(params)
     }
 
+    /// Moves the call back to Listening (e.g. after TTS ends, an empty turn, or a send error).
+    pub fn return_to_listening(&mut self, cx: &mut Context<Self>) -> Option<VoiceDuetUpdateParams> {
+        let call = self.active.as_mut()?;
+        if call.muted {
+            return None;
+        }
+        call.streaming_user_caption = false;
+        call.awaiting_reply = false;
+        call.saw_agent_running = false;
+        call.phase = VoiceCallPhase::Listening;
+        call.status_text = None;
+        let params = VoiceDuetUpdateParams {
+            session_id: call.session_id.clone(),
+            phase: Some(call.phase),
+            status_text: Some(String::new()),
+            ..Default::default()
+        };
+        cx.notify();
+        Some(params)
+    }
+
     /// Updates live call captions and phase from agent activity (running / replied).
+    /// Returns `(duet_update, spoken_reply_to_play, should_resume_listening)`.
     pub fn record_agent_state(
         &mut self,
         agent_id: &str,
         running: bool,
-        reply_excerpt: Option<String>,
+        step_text: Option<String>,
+        latest_user_text: Option<String>,
+        reply: Option<(String, String)>,
         cx: &mut Context<Self>,
-    ) -> Option<VoiceDuetUpdateParams> {
-        let call = self.active.as_mut()?;
-        if call.agent_id.as_deref() != Some(agent_id) {
-            return None;
-        }
-        if call.muted {
-            return None;
+    ) -> (Option<VoiceDuetUpdateParams>, Option<String>, bool) {
+        let Some(call) = self.active.as_mut() else {
+            return (None, None, false);
+        };
+        if call.agent_id.as_deref() != Some(agent_id) || call.muted {
+            return (None, None, false);
         }
         if running {
-            if call.phase == VoiceCallPhase::Thinking {
-                return None;
+            call.saw_agent_running = true;
+            call.baseline_loaded = true;
+            if call.phase != VoiceCallPhase::Thinking && !call.awaiting_reply {
+                return (None, None, false);
+            }
+            let status = step_text
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| format!("{} working…", call.agent_name));
+            if call.phase == VoiceCallPhase::Thinking
+                && call.status_text.as_deref() == Some(&status)
+            {
+                return (None, None, false);
             }
             call.phase = VoiceCallPhase::Thinking;
-            let status = format!("{} working…", call.agent_name);
             call.status_text = Some(status.clone());
             cx.notify();
-            return Some(VoiceDuetUpdateParams {
-                session_id: call.session_id.clone(),
-                phase: Some(call.phase),
-                status_text: Some(status),
-                ..Default::default()
-            });
+            return (
+                Some(VoiceDuetUpdateParams {
+                    session_id: call.session_id.clone(),
+                    phase: Some(call.phase),
+                    status_text: Some(status),
+                    ..Default::default()
+                }),
+                None,
+                false,
+            );
         }
-        if let Some(excerpt) = reply_excerpt {
-            if call.caption_now.as_deref() != Some(excerpt.as_str()) {
+
+        if !(call.awaiting_reply || call.saw_agent_running) {
+            call.baseline_loaded = true;
+            if let Some((reply_id, _)) = reply {
+                call.baseline_reply_id = Some(reply_id);
+            }
+            return (None, None, false);
+        }
+
+        // If the chat hadn't received its initial history snapshot before this turn was sent,
+        // treat the first idle snapshot whose latest user message isn't our turn as pre-call
+        // baseline history rather than speaking an old reply.
+        if !call.baseline_loaded && !call.saw_agent_running {
+            call.baseline_loaded = true;
+            let matches_sent_turn = call
+                .last_user_text
+                .as_deref()
+                .is_some_and(|sent| latest_user_text.as_deref() == Some(sent));
+            if !matches_sent_turn {
+                if let Some((reply_id, _)) = reply {
+                    call.baseline_reply_id = Some(reply_id);
+                }
+                return (None, None, false);
+            }
+        }
+
+        if let Some((reply_id, raw_reply)) = reply {
+            let is_baseline = call.baseline_reply_id.as_deref() == Some(reply_id.as_str());
+            let already_spoken = call.last_spoken_reply_id.as_deref() == Some(reply_id.as_str());
+            if !is_baseline && !already_spoken {
+                let spoken = format_spoken_reply(&raw_reply, call.max_spoken_words);
+                call.awaiting_reply = false;
+                call.saw_agent_running = false;
+                call.streaming_user_caption = false;
+                call.last_spoken_reply_id = Some(reply_id);
+                if spoken.is_empty() {
+                    let params = self.return_to_listening(cx);
+                    return (params, None, true);
+                }
                 call.caption_prev = call.caption_now.take();
-                call.caption_now = Some(excerpt.clone());
+                call.caption_now = Some(spoken.clone());
                 call.speaker_now = Some(call.agent_name.clone());
                 call.phase = VoiceCallPhase::Speaking;
                 call.status_text = None;
-                cx.notify();
-                return Some(VoiceDuetUpdateParams {
+                let params = VoiceDuetUpdateParams {
                     session_id: call.session_id.clone(),
                     phase: Some(call.phase),
                     status_text: Some(String::new()),
                     caption_prev: call.caption_prev.clone(),
-                    caption_now: Some(excerpt),
+                    caption_now: Some(spoken.clone()),
                     speaker_now: Some(call.agent_name.clone()),
                     ..Default::default()
-                });
+                };
+                cx.notify();
+                return (Some(params), Some(spoken), false);
             }
         }
-        None
+
+        // Turn finished running with no speakable assistant text; return to Listening instead of
+        // sticking on Thinking forever.
+        if call.saw_agent_running {
+            let params = self.return_to_listening(cx);
+            return (params, None, true);
+        }
+
+        (None, None, false)
+    }
+
+    pub fn speak_reply(
+        &mut self,
+        text: String,
+        tone: VoiceTone,
+        cx: &mut Context<Self>,
+        on_done: impl FnOnce(&mut LiveCall, &mut Context<Self>) + 'static,
+    ) {
+        self.player.speak(text, tone, cx, on_done);
     }
 
     pub fn end(&mut self, cx: &mut Context<Self>) -> Option<(String, ActiveCall)> {
+        self.player.stop();
         let ended = self.active.take()?;
         let session_id = ended.session_id.clone();
         cx.emit(CallEvent::Ended {
@@ -356,6 +674,13 @@ impl LiveCall {
         });
         cx.notify();
         Some((session_id, ended))
+    }
+
+    pub fn end_silently(&mut self, cx: &mut Context<Self>) -> Option<String> {
+        self.player.stop();
+        let ended = self.active.take()?;
+        cx.notify();
+        Some(ended.session_id)
     }
 }
 
@@ -391,6 +716,8 @@ impl LiveCall {
                 None,
                 true,
                 true,
+                None,
+                DEFAULT_MAX_SPOKEN_WORDS,
                 cx,
             );
             if let Some(call) = &mut self.active {
@@ -486,8 +813,14 @@ impl LiveCallOverlay {
             cx.observe(voice, |card, voice, cx| {
                 let spoke = (card.call.read(cx).active())
                     .filter(|call| !call.minimized)
-                    .and_then(|call| call.agent_id.as_deref())
-                    .and_then(|agent| voice.read(cx).speech_into(agent))
+                    .and_then(|call| {
+                        let voice = voice.read(cx);
+                        voice.live_call_speech().or_else(|| {
+                            call.agent_id
+                                .as_deref()
+                                .and_then(|agent| voice.speech_into(agent))
+                        })
+                    })
                     .and_then(Speech::last);
                 if spoke.is_some() && spoke != card.spoke {
                     (card.spoke, card.heard) = (spoke, spoke);
@@ -989,7 +1322,7 @@ impl Workbench {
         agent_id: Option<String>,
         agent_name: String,
         project: Option<String>,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if let Some(active) = self.live_call.read(cx).active() {
@@ -998,6 +1331,12 @@ impl Workbench {
             }
             return;
         }
+        let resolved_agent_id = agent_id.or_else(|| self.find_chief_agent_id(project.as_deref()));
+        let baseline_reply_id = resolved_agent_id
+            .as_deref()
+            .and_then(|id| self.chats.open.get(id))
+            .and_then(|chat| chat.latest_assistant_reply(cx))
+            .map(|(reply_id, _)| reply_id);
         let pending_id = format!("pending-{}", crate::ui::time::now_ms());
         let captions_on = self
             .voice_config
@@ -1007,31 +1346,74 @@ impl Workbench {
             .voice_config
             .as_ref()
             .is_none_or(|cfg| cfg.save_calls_to_chat);
+        let max_spoken_words = self
+            .voice_config
+            .as_ref()
+            .map_or(DEFAULT_MAX_SPOKEN_WORDS, |cfg| cfg.duet_max_words as usize);
         self.live_call.update(cx, |call, cx| {
             call.start_local(
                 pending_id,
-                agent_id.clone(),
+                resolved_agent_id.clone(),
                 agent_name.clone(),
                 project.clone(),
                 captions_on,
                 save_to_chat,
+                baseline_reply_id,
+                max_spoken_words,
                 cx,
             );
         });
+        if let Some(id) = resolved_agent_id.as_deref() {
+            self.ensure_live_call_chat_attached(id, cx);
+        }
+        if !self.begin_live_call_listening(Some(window), cx) {
+            return;
+        }
         let target = Target::here(&self.asks);
         let params = VoiceDuetStartParams {
             project,
-            agent_id,
+            agent_id: resolved_agent_id,
             agent_name: Some(agent_name),
             ..Default::default()
         };
         let req = target.request_typed::<call::VoiceDuetStart>(Some(params));
-        cx.spawn(async move |this, cx| {
-            if let Ok(session) = req.await {
+        cx.spawn(async move |this, cx| match req.await {
+            Ok(session) => {
                 let _ = this.update(cx, |bench, cx| {
-                    bench
-                        .live_call
-                        .update(cx, |call, cx| call.set_session_id(session.session_id, cx));
+                    let resolved = session.chief_agent_id.clone();
+                    let max_words = Some(session.max_spoken_words as usize);
+                    bench.live_call.update(cx, |call, cx| {
+                        call.set_session(session.session_id, resolved.clone(), max_words, cx);
+                    });
+                    if let Some(id) = resolved.as_deref() {
+                        bench.ensure_live_call_chat_attached(id, cx);
+                        let (baseline, loaded) =
+                            bench.chats.open.get(id).map_or((None, false), |chat| {
+                                (
+                                    chat.latest_assistant_reply(cx)
+                                        .map(|(reply_id, _)| reply_id),
+                                    chat.has_snapshot(),
+                                )
+                            });
+                        bench
+                            .live_call
+                            .update(cx, |call, _| call.set_baseline_reply_id(baseline, loaded));
+                    }
+                });
+            }
+            Err(error) => {
+                let _ = this.update(cx, |bench, cx| {
+                    bench.stop_live_call_capture(cx);
+                    bench.live_call.update(cx, |call, cx| call.end_silently(cx));
+                    bench.live_call.update(cx, |_, cx| {
+                        cx.emit(CallEvent::Notice(
+                            t!("Could not start live call: {error}", error = error).into(),
+                        ));
+                    });
+                    bench.parts.redraw_set(
+                        crate::workbench::PartSet::AGENTS | crate::workbench::PartSet::STAGE,
+                        cx,
+                    );
                 });
             }
         })
@@ -1042,10 +1424,427 @@ impl Workbench {
         );
     }
 
-    pub fn toggle_live_call_mute(&mut self, cx: &mut Context<Self>) {
-        if let Some(params) = self.live_call.update(cx, |call, cx| call.toggle_mute(cx)) {
+    fn find_chief_agent_id(&self, project: Option<&str>) -> Option<String> {
+        let view = self.shown()?;
+        if let Some(folder) = project {
+            if let Some(agent) = view
+                .inbox
+                .agents
+                .iter()
+                .find(|agent| agent.chief && agent.project.as_deref() == Some(folder))
+            {
+                return Some(agent.agent_id.clone());
+            }
+        }
+        view.inbox
+            .agents
+            .iter()
+            .find(|agent| agent.chief)
+            .map(|agent| agent.agent_id.clone())
+    }
+
+    /// Starts or resumes hands-free mic capture for the active Live Call. Returns `false` if a
+    /// fatal error ended the call.
+    fn begin_live_call_listening(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(active) = self.live_call.read(cx).active().cloned() else {
+            return false;
+        };
+        if active.muted
+            || !matches!(
+                active.phase,
+                VoiceCallPhase::Listening | VoiceCallPhase::BargeIn
+            )
+        {
+            return true;
+        }
+        match self.voice.update(cx, |voice, cx| {
+            voice.start_live_call(active.agent_id.clone(), cx)
+        }) {
+            LiveStart::Started => true,
+            LiveStart::NeedsEnable => {
+                crate::settings::set(self, PreferenceChange::VoiceDictation(true));
+                self.voice.update(cx, |voice, cx| voice.follow(true, cx));
+                let note: SharedString = t!(
+                    "Turning on local voice capture. Live call will start listening once the speech model is ready."
+                )
+                .into();
+                if let Some(window) = window {
+                    window.push_notification(note, cx);
+                } else {
+                    self.live_call
+                        .update(cx, |_, cx| cx.emit(CallEvent::Notice(note)));
+                }
+                true
+            }
+            LiveStart::Preparing(note) => {
+                if let Some(window) = window {
+                    window.push_notification(note, cx);
+                } else {
+                    self.live_call
+                        .update(cx, |_, cx| cx.emit(CallEvent::Notice(note)));
+                }
+                true
+            }
+            LiveStart::Failed(reason) => {
+                self.abort_live_call_with_error(reason, window, cx);
+                false
+            }
+        }
+    }
+
+    fn stop_live_call_capture(&mut self, cx: &mut Context<Self>) {
+        self.voice.update(cx, |voice, cx| voice.stop_live_call(cx));
+    }
+
+    fn abort_live_call_with_error(
+        &mut self,
+        reason: SharedString,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.stop_live_call_capture(cx);
+        if let Some(session_id) = self.live_call.update(cx, |call, cx| call.end_silently(cx)) {
+            if !session_id.starts_with("pending-") {
+                Target::here(&self.asks).call_quietly::<call::VoiceDuetStop>(VoiceDuetStopParams {
+                    session_id,
+                    reason: Some("capture_error".to_owned()),
+                });
+            }
+        }
+        if let Some(window) = window {
+            window.push_notification(reason, cx);
+        } else {
+            self.live_call
+                .update(cx, |_, cx| cx.emit(CallEvent::Notice(reason)));
+        }
+        self.parts.redraw_set(
+            crate::workbench::PartSet::AGENTS | crate::workbench::PartSet::STAGE,
+            cx,
+        );
+    }
+
+    pub(crate) fn on_live_call_partial(&mut self, text: String, cx: &mut Context<Self>) {
+        if let Some(params) = self
+            .live_call
+            .update(cx, |call, cx| call.record_live_partial(text, cx))
+        {
             if !params.session_id.starts_with("pending-") {
                 Target::here(&self.asks).call_quietly::<call::VoiceDuetUpdate>(params);
+            }
+        }
+    }
+
+    pub(crate) fn on_live_call_turn(
+        &mut self,
+        agent_id: Option<String>,
+        raw_text: String,
+        core_session_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(active) = self.live_call.read(cx).active().cloned() else {
+            if let Some(session_id) = core_session_id {
+                Target::here(&self.asks).call_quietly::<call::VoiceDictationStop>(
+                    VoiceDictationStopParams {
+                        session_id,
+                        cancel: true,
+                        polish: Some(false),
+                        draft_context: None,
+                        transcript_override: None,
+                    },
+                );
+            }
+            return;
+        };
+        if active.muted {
+            if let Some(session_id) = core_session_id {
+                Target::here(&self.asks).call_quietly::<call::VoiceDictationStop>(
+                    VoiceDictationStopParams {
+                        session_id,
+                        cancel: true,
+                        polish: Some(false),
+                        draft_context: None,
+                        transcript_override: None,
+                    },
+                );
+            }
+            return;
+        }
+        if raw_text.trim().is_empty() {
+            if let Some(session_id) = core_session_id {
+                Target::here(&self.asks).call_quietly::<call::VoiceDictationStop>(
+                    VoiceDictationStopParams {
+                        session_id,
+                        cancel: true,
+                        polish: Some(false),
+                        draft_context: None,
+                        transcript_override: None,
+                    },
+                );
+            }
+            if let Some(params) = self
+                .live_call
+                .update(cx, |call, cx| call.return_to_listening(cx))
+            {
+                if !params.session_id.starts_with("pending-") {
+                    Target::here(&self.asks).call_quietly::<call::VoiceDuetUpdate>(params);
+                }
+            }
+            self.begin_live_call_listening(Some(window), cx);
+            return;
+        }
+        let target_agent = active.agent_id.or(agent_id);
+        if let Some(session_id) = core_session_id {
+            let req = Target::here(&self.asks).request_typed::<call::VoiceDictationStop>(
+                VoiceDictationStopParams {
+                    session_id,
+                    cancel: false,
+                    polish: None,
+                    draft_context: None,
+                    transcript_override: Some(raw_text.clone()),
+                },
+            );
+            cx.spawn_in(window, async move |this, cx| {
+                let final_text = match req.await {
+                    Ok(result) if !result.polished_text.trim().is_empty() => result.polished_text,
+                    _ => raw_text,
+                };
+                let _ = this.update_in(cx, |bench, window, cx| {
+                    bench.commit_live_call_user_turn(target_agent, final_text, window, cx);
+                });
+            })
+            .detach();
+        } else {
+            self.commit_live_call_user_turn(target_agent, raw_text, window, cx);
+        }
+    }
+
+    fn commit_live_call_user_turn(
+        &mut self,
+        hinted_agent_id: Option<String>,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = text.trim().to_owned();
+        if trimmed.is_empty() {
+            self.begin_live_call_listening(Some(window), cx);
+            return;
+        }
+        let Some(active) = self.live_call.read(cx).active().cloned() else {
+            return;
+        };
+        if active.muted {
+            return;
+        }
+        let resolved = active
+            .agent_id
+            .clone()
+            .or(hinted_agent_id)
+            .or_else(|| self.find_chief_agent_id(active.project.as_deref()));
+
+        let Some(agent_id) = resolved else {
+            if let Some(project) = active.project.clone() {
+                let req = Target::here(&self.asks)
+                    .request_typed::<call::OpenChief>(OpenChiefParams { project });
+                cx.spawn_in(window, async move |this, cx| match req.await {
+                    Ok(opened) => {
+                        let _ = this.update_in(cx, |bench, window, cx| {
+                            bench.live_call.update(cx, |call, _| {
+                                call.set_agent_id(opened.agent_id.clone(), None)
+                            });
+                            bench.commit_live_call_user_turn(
+                                Some(opened.agent_id),
+                                trimmed,
+                                window,
+                                cx,
+                            );
+                        });
+                    }
+                    Err(error) => {
+                        let _ = this.update_in(cx, |bench, window, cx| {
+                            window.push_notification(
+                                t!("Could not connect to @Chief: {error}", error = error),
+                                cx,
+                            );
+                            if let Some(params) = bench
+                                .live_call
+                                .update(cx, |call, cx| call.return_to_listening(cx))
+                            {
+                                if !params.session_id.starts_with("pending-") {
+                                    Target::here(&bench.asks)
+                                        .call_quietly::<call::VoiceDuetUpdate>(params);
+                                }
+                            }
+                            bench.begin_live_call_listening(Some(window), cx);
+                        });
+                    }
+                })
+                .detach();
+                return;
+            }
+            window.push_notification(t!("No active agent is connected for this live call."), cx);
+            if let Some(params) = self
+                .live_call
+                .update(cx, |call, cx| call.return_to_listening(cx))
+            {
+                if !params.session_id.starts_with("pending-") {
+                    Target::here(&self.asks).call_quietly::<call::VoiceDuetUpdate>(params);
+                }
+            }
+            self.begin_live_call_listening(Some(window), cx);
+            return;
+        };
+
+        self.ensure_live_call_chat_attached(&agent_id, cx);
+        let (baseline_reply_id, baseline_loaded) =
+            self.chats
+                .open
+                .get(&agent_id)
+                .map_or((None, false), |chat| {
+                    (
+                        chat.latest_assistant_reply(cx)
+                            .map(|(reply_id, _)| reply_id),
+                        chat.has_snapshot(),
+                    )
+                });
+        self.live_call.update(cx, |call, _| {
+            call.set_agent_id(agent_id.clone(), baseline_reply_id.clone())
+        });
+        if let Some(params) = self.live_call.update(cx, |call, cx| {
+            call.record_user_turn(trimmed.clone(), baseline_reply_id, baseline_loaded, cx)
+        }) {
+            if !params.session_id.starts_with("pending-") {
+                Target::here(&self.asks).call_quietly::<call::VoiceDuetUpdate>(params);
+            }
+        }
+
+        let steer = self
+            .chats
+            .open
+            .get(&agent_id)
+            .is_some_and(crate::chat::Chat::steers);
+        let mut prompt = PromptChatParams::new(agent_id.clone(), trimmed);
+        prompt.steer = steer;
+        let req = self
+            .chat_target(&agent_id)
+            .request_typed::<call::PromptChat>(prompt);
+        cx.spawn_in(window, async move |this, cx| {
+            if let Err(error) = req.await {
+                let _ = this.update_in(cx, |bench, window, cx| {
+                    window.push_notification(
+                        t!("Could not send voice message: {error}", error = error),
+                        cx,
+                    );
+                    if let Some(params) = bench
+                        .live_call
+                        .update(cx, |call, cx| call.return_to_listening(cx))
+                    {
+                        if !params.session_id.starts_with("pending-") {
+                            Target::here(&bench.asks).call_quietly::<call::VoiceDuetUpdate>(params);
+                        }
+                    }
+                    bench.begin_live_call_listening(Some(window), cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn on_live_call_voice_ready(&mut self, cx: &mut Context<Self>) {
+        self.begin_live_call_listening(None, cx);
+    }
+
+    pub(crate) fn on_live_call_voice_failed(
+        &mut self,
+        fatal: bool,
+        message: SharedString,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.live_call.read(cx).is_active() {
+            window.push_notification(message, cx);
+            return;
+        }
+        if fatal {
+            self.abort_live_call_with_error(message, Some(window), cx);
+        } else {
+            window.push_notification(message, cx);
+            self.begin_live_call_listening(Some(window), cx);
+        }
+    }
+
+    /// Feeds agent turn status and finished assistant replies into the active Live Call, speaking
+    /// new replies aloud and resuming mic capture once playback ends.
+    pub(crate) fn sync_live_call_with_chat(&mut self, agent_id: &str, cx: &mut Context<Self>) {
+        let matches = self
+            .live_call
+            .read(cx)
+            .active()
+            .is_some_and(|call| call.agent_id.as_deref() == Some(agent_id) && !call.muted);
+        if !matches {
+            return;
+        }
+        let Some((running, step_text, latest_user, reply)) =
+            self.chats.open.get(agent_id).map(|chat| {
+                (
+                    chat.running(),
+                    chat.activity_step(),
+                    chat.latest_user_text(cx),
+                    chat.latest_assistant_reply(cx),
+                )
+            })
+        else {
+            return;
+        };
+        let (update, spoken, resume_listening) = self.live_call.update(cx, |call, cx| {
+            call.record_agent_state(agent_id, running, step_text, latest_user, reply, cx)
+        });
+        if let Some(params) = update {
+            if !params.session_id.starts_with("pending-") {
+                Target::here(&self.asks).call_quietly::<call::VoiceDuetUpdate>(params);
+            }
+        }
+        if let Some(spoken_text) = spoken {
+            self.stop_live_call_capture(cx);
+            let tone = self
+                .voice_config
+                .as_ref()
+                .map_or(VoiceTone::Calm, |cfg| cfg.speaking_voice);
+            let bench_weak = cx.weak_entity();
+            self.live_call.update(cx, |call, cx| {
+                call.speak_reply(spoken_text, tone, cx, move |call, cx| {
+                    let params = call.return_to_listening(cx);
+                    let _ = bench_weak.update(cx, |bench, cx| {
+                        if let Some(params) = params {
+                            if !params.session_id.starts_with("pending-") {
+                                Target::here(&bench.asks)
+                                    .call_quietly::<call::VoiceDuetUpdate>(params);
+                            }
+                        }
+                        bench.begin_live_call_listening(None, cx);
+                    });
+                });
+            });
+        } else if resume_listening {
+            self.begin_live_call_listening(None, cx);
+        }
+    }
+
+    pub fn toggle_live_call_mute(&mut self, cx: &mut Context<Self>) {
+        if let Some(params) = self.live_call.update(cx, |call, cx| call.toggle_mute(cx)) {
+            let muted = params.muted.unwrap_or(false);
+            if !params.session_id.starts_with("pending-") {
+                Target::here(&self.asks).call_quietly::<call::VoiceDuetUpdate>(params);
+            }
+            if muted {
+                self.stop_live_call_capture(cx);
+            } else {
+                self.begin_live_call_listening(None, cx);
             }
         }
     }
@@ -1062,14 +1861,30 @@ impl Workbench {
     }
 
     pub fn barge_in_live_call(&mut self, cx: &mut Context<Self>) {
+        let was_listening = self.live_call.read(cx).active().is_some_and(|call| {
+            !call.muted
+                && matches!(
+                    call.phase,
+                    VoiceCallPhase::Listening | VoiceCallPhase::BargeIn
+                )
+        });
+        if was_listening
+            && self
+                .voice
+                .update(cx, |voice, cx| voice.commit_live_turn(cx))
+        {
+            return;
+        }
         if let Some(params) = self.live_call.update(cx, |call, cx| call.barge_in(cx)) {
             if !params.session_id.starts_with("pending-") {
                 Target::here(&self.asks).call_quietly::<call::VoiceDuetUpdate>(params);
             }
+            self.begin_live_call_listening(None, cx);
         }
     }
 
     pub fn end_live_call(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.stop_live_call_capture(cx);
         if let Some((session_id, _)) = self.live_call.update(cx, |call, cx| call.end(cx)) {
             if !session_id.starts_with("pending-") {
                 Target::here(&self.asks).call_quietly::<call::VoiceDuetStop>(VoiceDuetStopParams {
@@ -1095,11 +1910,12 @@ impl Workbench {
             CallEvent::Ended {
                 agent_name,
                 duration_ms,
+                turns,
                 save_to_chat,
                 ..
             } => {
                 let elapsed = format_elapsed_ms(*duration_ms);
-                let note: SharedString = if *save_to_chat && *duration_ms >= 2_000 {
+                let note: SharedString = if *save_to_chat && *turns > 0 {
                     t!(
                         "Call with {agent} ended ({elapsed}). Saved to chat.",
                         agent = agent_name,
@@ -1131,15 +1947,208 @@ impl Workbench {
         snapshot: Option<&VoiceCallSnapshot>,
         cx: &mut Context<Self>,
     ) {
-        let was_active = self.live_call.read(cx).is_active();
+        let prev = self
+            .live_call
+            .read(cx)
+            .active()
+            .map(|call| (call.muted, call.phase));
         self.live_call
             .update(cx, |call, cx| call.sync_from_core(snapshot, cx));
-        let now_active = self.live_call.read(cx).is_active();
-        if was_active != now_active {
+        let next = self
+            .live_call
+            .read(cx)
+            .active()
+            .map(|call| (call.muted, call.phase));
+        if prev.is_none() {
+            if let Some(id) = self
+                .live_call
+                .read(cx)
+                .active()
+                .and_then(|call| call.agent_id.clone())
+            {
+                self.ensure_live_call_chat_attached(&id, cx);
+            }
+        }
+        let was_capturing = matches!(
+            prev,
+            Some((false, VoiceCallPhase::Listening | VoiceCallPhase::BargeIn))
+        );
+        let should_capture = matches!(
+            next,
+            Some((false, VoiceCallPhase::Listening | VoiceCallPhase::BargeIn))
+        );
+        if next.is_none() || (was_capturing && !should_capture) {
+            self.stop_live_call_capture(cx);
+        } else if !was_capturing && should_capture {
+            self.begin_live_call_listening(None, cx);
+        }
+        if prev.is_some() != next.is_some() {
             self.parts.redraw_set(
                 crate::workbench::PartSet::AGENTS | crate::workbench::PartSet::STAGE,
                 cx,
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::TestAppContext;
+    use gpui_kit::AppContext;
+
+    use super::*;
+
+    #[gpui::test]
+    fn live_call_turn_lifecycle_speaks_only_new_replies_and_deduplicates(cx: &mut TestAppContext) {
+        let call = cx.new(|_| LiveCall::default());
+
+        call.update(cx, |call, cx| {
+            call.start_local(
+                "vduet-1".into(),
+                Some("chief-1".into()),
+                "Chief".into(),
+                Some("/tmp/repo".into()),
+                true,
+                true,
+                Some("old-msg:p1:9".into()),
+                90,
+                cx,
+            );
+
+            // Streaming partials update caption_now in place without duplicating caption_prev.
+            assert!(call.record_live_partial("hello".into(), cx).is_some());
+            assert!(call.record_live_partial("hello chief".into(), cx).is_some());
+            let active = call.active().expect("active");
+            assert_eq!(active.caption_prev, None);
+            assert_eq!(active.caption_now.as_deref(), Some("hello chief"));
+            assert_eq!(active.speaker_now.as_deref(), Some("You"));
+
+            // Committing the turn moves to Thinking and preserves clean caption_prev.
+            let update = call
+                .record_user_turn("hello chief".into(), Some("old-msg:p1:9".into()), true, cx)
+                .expect("user turn update");
+            assert_eq!(update.phase, Some(VoiceCallPhase::Thinking));
+            assert_eq!(call.active().unwrap().turns, 1);
+
+            // Baseline reply from before the turn must never be spoken.
+            let (upd, spoken, resume) = call.record_agent_state(
+                "chief-1",
+                false,
+                None,
+                Some("older prompt".into()),
+                Some(("old-msg:p1:9".into(), "Old reply".into())),
+                cx,
+            );
+            assert!(upd.is_none());
+            assert!(spoken.is_none());
+            assert!(!resume);
+
+            // Agent running updates the Thinking status.
+            let (upd, spoken, resume) = call.record_agent_state(
+                "chief-1",
+                true,
+                Some("Checking CI…".into()),
+                Some("hello chief".into()),
+                None,
+                cx,
+            );
+            assert_eq!(
+                upd.as_ref().and_then(|u| u.status_text.as_deref()),
+                Some("Checking CI…")
+            );
+            assert!(spoken.is_none());
+            assert!(!resume);
+
+            // New assistant reply transitions to Speaking with markdown stripped.
+            let (upd, spoken, resume) = call.record_agent_state(
+                "chief-1",
+                false,
+                None,
+                Some("hello chief".into()),
+                Some((
+                    "new-msg:p1:39".into(),
+                    "All **checks** passed — ready to ship?".into(),
+                )),
+                cx,
+            );
+            assert_eq!(upd.unwrap().phase, Some(VoiceCallPhase::Speaking));
+            assert_eq!(spoken.as_deref(), Some("All checks passed, ready to ship?"));
+            assert!(!resume);
+            let active = call.active().expect("active");
+            assert_eq!(active.caption_prev.as_deref(), Some("hello chief"));
+            assert_eq!(active.speaker_now.as_deref(), Some("@Chief"));
+
+            // Repeating the same finished snapshot must not re-speak.
+            let (upd, spoken, resume) = call.record_agent_state(
+                "chief-1",
+                false,
+                None,
+                Some("hello chief".into()),
+                Some((
+                    "new-msg:p1:39".into(),
+                    "All **checks** passed — ready to ship?".into(),
+                )),
+                cx,
+            );
+            assert!(upd.is_none());
+            assert!(spoken.is_none());
+            assert!(!resume);
+        });
+    }
+
+    #[gpui::test]
+    fn late_loaded_chat_baseline_and_empty_turn_return_to_listening(cx: &mut TestAppContext) {
+        let call = cx.new(|_| LiveCall::default());
+
+        call.update(cx, |call, cx| {
+            call.start_local(
+                "vduet-2".into(),
+                Some("chief-1".into()),
+                "@Chief".into(),
+                None,
+                true,
+                true,
+                None,
+                90,
+                cx,
+            );
+
+            // Chat had not loaded its snapshot yet when the user turn was sent.
+            call.record_user_turn("what is the status?".into(), None, false, cx);
+
+            // First idle snapshot contains pre-call history; must be recorded as baseline, not spoken.
+            let (upd, spoken, resume) = call.record_agent_state(
+                "chief-1",
+                false,
+                None,
+                Some("old prompt from yesterday".into()),
+                Some(("old-9:p1:18".into(), "Yesterday's answer".into())),
+                cx,
+            );
+            assert!(upd.is_none());
+            assert!(spoken.is_none());
+            assert!(!resume);
+
+            // Agent runs and finishes without producing any new speakable text.
+            call.record_agent_state(
+                "chief-1",
+                true,
+                None,
+                Some("what is the status?".into()),
+                None,
+                cx,
+            );
+            let (upd, spoken, resume) = call.record_agent_state(
+                "chief-1",
+                false,
+                None,
+                Some("what is the status?".into()),
+                None,
+                cx,
+            );
+            assert_eq!(upd.unwrap().phase, Some(VoiceCallPhase::Listening));
+            assert!(spoken.is_none());
+            assert!(resume);
+        });
     }
 }
