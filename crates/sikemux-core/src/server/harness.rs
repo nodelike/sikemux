@@ -23,10 +23,10 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 
 use crate::cli::protocol::{
-    validate_harness, HarnessRequest, COMMIT_FOOTER_METHOD, COMMIT_MADE_METHOD, CORE_REPLY_TIMEOUT,
-    GH_MERGE_METHOD, GH_RUN_METHOD, GIT_CREDENTIAL_METHOD, GIT_GUARD_METHOD, GIT_OUTBOX_METHOD,
-    OUTSIDE_CALL_METHOD, OUTSIDE_SIGN_IN_METHOD, OUTSIDE_SIGN_IN_WAIT_METHOD,
-    PLUGINS_CHANGED_METHOD, TOOLS_MANIFEST_METHOD,
+    validate_harness, HarnessRequest, ADVISOR_OFFERED_METHOD, COMMIT_FOOTER_METHOD,
+    COMMIT_MADE_METHOD, CORE_REPLY_TIMEOUT, GH_MERGE_METHOD, GH_RUN_METHOD, GIT_CREDENTIAL_METHOD,
+    GIT_GUARD_METHOD, GIT_OUTBOX_METHOD, OUTSIDE_CALL_METHOD, OUTSIDE_SIGN_IN_METHOD,
+    OUTSIDE_SIGN_IN_WAIT_METHOD, PLUGINS_CHANGED_METHOD, TOOLS_MANIFEST_METHOD,
 };
 use crate::harness::command::{command_cwd, command_label, command_task_id, COMMAND_TASK_PREFIX};
 #[cfg(unix)]
@@ -190,6 +190,7 @@ pub(crate) struct Harness {
     pub(crate) spawning: spawn::Spawning,
     pub(crate) page_index: Arc<page_index::PageIndex>,
     pub(crate) page_shares: pages::PageShares,
+    pub(crate) advisor: super::advisor::AdvisorTracker,
 }
 
 impl Harness {
@@ -212,6 +213,7 @@ impl Harness {
             spawning: spawn::Spawning::default(),
             page_index: Arc::new(page_index::PageIndex::new(data_dir)),
             page_shares: pages::PageShares::default(),
+            advisor: super::advisor::AdvisorTracker::default(),
         }
     }
 
@@ -1072,6 +1074,12 @@ async fn dispatch(
             set_param(&mut request.params, "_rosterNames", json!(roster));
             DispatchOutcome::Pending(Box::pin(forward(core, request)))
         }
+        ADVISOR_OFFERED_METHOD => {
+            DispatchOutcome::Ready(super::advisor::tool_offered(core, &request))
+        }
+        "advisor.consult" => DispatchOutcome::Pending(Box::pin(async move {
+            super::advisor::tool_consult(core, &request).await
+        })),
         "sikemux.drive" => {
             DispatchOutcome::Pending(Box::pin(
                 async move { code_mode::run(core, &request).await },
@@ -1123,9 +1131,35 @@ async fn dispatch(
                 map.remove("_driveTaint");
             }
         }
-    } else if let Err(error) = &outcome {
+    } else if let Err(error) = &mut outcome {
         core.bug_reports()
             .record_tool_failure(&method_for_taint, error);
+        if let Some(agent_id) = agent_for_taint.as_deref() {
+            let offered = super::advisor::offered_for_agent(core, agent_id);
+            let key = super::advisor::budget_key_for_agent(core, agent_id);
+            if let Some(nudge) = core.harness().advisor.observe_tool_outcome(
+                &key,
+                &method_for_taint,
+                false,
+                Some(error.as_str()),
+                offered,
+            ) {
+                error.push('\n');
+                error.push_str(&nudge);
+            }
+        }
+    }
+    if outcome.is_ok() {
+        if let Some(agent_id) = agent_for_taint.as_deref() {
+            let key = super::advisor::budget_key_for_agent(core, agent_id);
+            let _ = core.harness().advisor.observe_tool_outcome(
+                &key,
+                &method_for_taint,
+                true,
+                None,
+                false,
+            );
+        }
     }
     outcome
 }

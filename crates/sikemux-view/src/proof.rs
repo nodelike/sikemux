@@ -180,9 +180,186 @@ pub struct ProofBadge {
     pub receipt_id: Option<u64>,
 }
 
+/// Outcome of an independent `WorkGrader` pass over a Work deliverable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GradeVerdict {
+    Pass,
+    Revise,
+    EscalateHuman,
+    #[serde(other)]
+    Unknown,
+}
+
+impl GradeVerdict {
+    pub const fn label(self) -> &'static str {
+        match self {
+            GradeVerdict::Pass => "Passed",
+            GradeVerdict::Revise => "Needs revision",
+            GradeVerdict::EscalateHuman => "Needs review",
+            GradeVerdict::Unknown => "Graded",
+        }
+    }
+}
+
+/// Severity of an individual rubric criterion finding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CriterionSeverity {
+    Nit,
+    Concern,
+    Blocker,
+    #[serde(other)]
+    Unknown,
+}
+
+/// Evaluation of one acceptance or quality rubric criterion on a Work deliverable.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CriterionResult {
+    pub name: String,
+    pub passed: bool,
+    pub severity: CriterionSeverity,
+    pub evidence: String,
+}
+
+/// Signed receipt emitted by the independent domain-agnostic `WorkGrader`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GradeReceipt {
+    pub id: u64,
+    pub work_id: u64,
+    pub grader_model: String,
+    pub verdict: GradeVerdict,
+    pub confidence: f32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub criteria: Vec<CriterionResult>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layer1_receipt_ids: Vec<u64>,
+    pub signature: String,
+    pub ran_at: u64,
+}
+
+impl GradeReceipt {
+    pub fn summary(&self) -> GradeReceiptSummary {
+        let mut passed_criteria = 0u32;
+        let mut failed_criteria = 0u32;
+        let mut blocker_count = 0u32;
+        for criterion in &self.criteria {
+            if criterion.passed {
+                passed_criteria = passed_criteria.saturating_add(1);
+            } else {
+                failed_criteria = failed_criteria.saturating_add(1);
+                if criterion.severity == CriterionSeverity::Blocker {
+                    blocker_count = blocker_count.saturating_add(1);
+                }
+            }
+        }
+        let confidence_pct = if self.confidence.is_finite() {
+            (self.confidence.clamp(0.0, 1.0) * 100.0).round() as u8
+        } else {
+            0
+        };
+        GradeReceiptSummary {
+            id: self.id,
+            grader_model: self.grader_model.clone(),
+            verdict: self.verdict,
+            confidence_pct,
+            passed_criteria,
+            failed_criteria,
+            blocker_count,
+            ran_at: self.ran_at,
+        }
+    }
+
+    pub fn format_summary(&self) -> String {
+        self.summary().format_summary()
+    }
+}
+
+/// Compact `Eq`-compatible grade summary embedded on Work list projections without repeating full
+/// criterion evidence text on every list refresh.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GradeReceiptSummary {
+    pub id: u64,
+    pub grader_model: String,
+    pub verdict: GradeVerdict,
+    pub confidence_pct: u8,
+    #[serde(default)]
+    pub passed_criteria: u32,
+    #[serde(default)]
+    pub failed_criteria: u32,
+    #[serde(default)]
+    pub blocker_count: u32,
+    pub ran_at: u64,
+}
+
+impl GradeReceiptSummary {
+    pub fn format_summary(&self) -> String {
+        let total = self.passed_criteria.saturating_add(self.failed_criteria);
+        if total > 0 {
+            format!(
+                "Grader: {} ({}/{} criteria)",
+                self.verdict.label(),
+                self.passed_criteria,
+                total
+            )
+        } else {
+            format!("Grader: {}", self.verdict.label())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grade_receipt_roundtrips_across_domains_and_unknown_variants() {
+        let receipt = GradeReceipt {
+            id: 7,
+            work_id: 42,
+            grader_model: "claude-opus-4-6".to_owned(),
+            verdict: GradeVerdict::Revise,
+            confidence: 0.91,
+            criteria: vec![
+                CriterionResult {
+                    name: "Balance sheet reconciles".to_owned(),
+                    passed: false,
+                    severity: CriterionSeverity::Blocker,
+                    evidence: "Q4 operating cash flow total is off by $4,200".to_owned(),
+                },
+                CriterionResult {
+                    name: "Formatting polish".to_owned(),
+                    passed: false,
+                    severity: CriterionSeverity::Nit,
+                    evidence: "Column header casing differs".to_owned(),
+                },
+            ],
+            layer1_receipt_ids: vec![1, 2],
+            signature: "abc123".to_owned(),
+            ran_at: 1_700_000_000_000,
+        };
+        let encoded = serde_json::to_string(&receipt).unwrap();
+        let decoded: GradeReceipt = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, receipt);
+        let summary = decoded.summary();
+        assert_eq!(summary.confidence_pct, 91);
+        assert_eq!(summary.passed_criteria, 0);
+        assert_eq!(summary.failed_criteria, 2);
+        assert_eq!(summary.blocker_count, 1);
+        assert_eq!(
+            summary.format_summary(),
+            "Grader: Needs revision (0/2 criteria)"
+        );
+
+        let future_verdict: GradeVerdict = serde_json::from_str("\"future_verdict\"").unwrap();
+        assert_eq!(future_verdict, GradeVerdict::Unknown);
+        let future_severity: CriterionSeverity =
+            serde_json::from_str("\"future_severity\"").unwrap();
+        assert_eq!(future_severity, CriterionSeverity::Unknown);
+    }
 
     #[test]
     fn built_in_defaults_are_generic_and_custom_globs_elevate_repo_paths() {

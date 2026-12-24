@@ -708,6 +708,7 @@ pub(super) fn board_above() -> BoardAbove {
             finished::moved(core);
         },
         card_done: |core, project, id, result| {
+            super::advisor::maybe_grade_completed_card(core, project, id, result);
             super::peer_work::on_task_done(core, project, id, result);
             finished::moved(core);
         },

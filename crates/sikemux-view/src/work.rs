@@ -473,6 +473,8 @@ pub struct WorkStreamItem {
     pub quick_actions: Vec<WorkQuickAction>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proof_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grade: Option<crate::proof::GradeReceiptSummary>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub artifact_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -594,6 +596,7 @@ mod tests {
         assert!(!encoded.contains("\"executionHost\""));
         assert!(!encoded.contains("\"details\""));
         assert!(!encoded.contains("\"externalUrl\""));
+        assert!(!encoded.contains("\"grade\""));
 
         let mut with_host = item;
         with_host.execution_host = Some(WorkExecutionHost {
@@ -602,8 +605,19 @@ mod tests {
             is_shed: true,
             org_name: Some("Acme".to_owned()),
         });
+        with_host.grade = Some(crate::proof::GradeReceiptSummary {
+            id: 3,
+            grader_model: "gemini-4-neon".to_owned(),
+            verdict: crate::proof::GradeVerdict::Pass,
+            confidence_pct: 96,
+            passed_criteria: 4,
+            failed_criteria: 0,
+            blocker_count: 0,
+            ran_at: 1_700_000_000_123,
+        });
         let round_tripped: WorkStreamItem =
             serde_json::from_str(&serde_json::to_string(&with_host).unwrap()).unwrap();
         assert_eq!(round_tripped.execution_host, with_host.execution_host);
+        assert_eq!(round_tripped.grade, with_host.grade);
     }
 }

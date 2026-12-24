@@ -3,7 +3,9 @@ use sha2::{Digest, Sha256};
 use sikemux_calls::board::{CardCommit, CardPull, CardStatus};
 use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;
-use sikemux_view::proof::{ProofBadge, ProofKind, ProofState, RiskTier};
+use sikemux_view::proof::{
+    GradeReceipt, GradeVerdict, ProofBadge, ProofKind, ProofState, RiskTier,
+};
 
 use crate::server::board_state::BoardParts;
 use crate::server::changed::{ChangedCore, What};
@@ -13,9 +15,18 @@ use crate::text::clipped;
 use super::{Board, Card};
 
 const MAX_RECEIPTS: usize = 64;
+const MAX_GRADE_RECEIPTS: usize = 32;
 const MAX_PROJECT_RECEIPTS: usize = 256;
 const MAX_STEPPING_STONES: usize = 64;
 const MAX_EXCERPT_CHARS: usize = 800;
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
+fn is_zero_f64(v: &f64) -> bool {
+    *v == 0.0
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -30,6 +41,16 @@ pub struct GoalBudget {
     pub spent_usd: f64,
     #[serde(default)]
     pub attempts_used: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_advisor_uses: Option<u32>,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub advisor_uses: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advisor_budget_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub advisor_spent_usd: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_advisor_turn: Option<u64>,
 }
 
 impl GoalBudget {
@@ -303,17 +324,24 @@ pub struct GoalLedger {
     next_receipt: u64,
     #[serde(default)]
     next_stone: u64,
+    #[serde(default)]
+    next_grade: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget: Option<GoalBudget>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub receipts: Vec<VerifierReceipt>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stepping_stones: Vec<SteppingStone>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub grade_receipts: Vec<GradeReceipt>,
 }
 
 impl GoalLedger {
     pub fn is_empty(&self) -> bool {
-        self.budget.is_none() && self.receipts.is_empty() && self.stepping_stones.is_empty()
+        self.budget.is_none()
+            && self.receipts.is_empty()
+            && self.stepping_stones.is_empty()
+            && self.grade_receipts.is_empty()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -407,6 +435,41 @@ impl GoalLedger {
         stone
     }
 
+    pub fn push_grade_receipt(&mut self, mut receipt: GradeReceipt) -> GradeReceipt {
+        self.next_grade = self.next_grade.saturating_add(1);
+        receipt.id = self.next_grade;
+        receipt.signature = super::grader::sign_grade_receipt(
+            receipt.id,
+            receipt.work_id,
+            &receipt.grader_model,
+            receipt.verdict,
+            receipt.confidence,
+            &receipt.criteria,
+            &receipt.layer1_receipt_ids,
+            receipt.ran_at,
+        );
+        self.grade_receipts.push(receipt.clone());
+        let over = self.grade_receipts.len().saturating_sub(MAX_GRADE_RECEIPTS);
+        if over > 0 {
+            self.grade_receipts.drain(..over);
+        }
+        receipt
+    }
+
+    pub fn latest_grade_for_work(&self, work_id: u64) -> Option<&GradeReceipt> {
+        self.grade_receipts
+            .iter()
+            .rev()
+            .find(|receipt| receipt.work_id == work_id)
+    }
+
+    pub fn revision_count_for_work(&self, work_id: u64) -> u32 {
+        self.grade_receipts
+            .iter()
+            .filter(|receipt| receipt.work_id == work_id && receipt.verdict == GradeVerdict::Revise)
+            .count() as u32
+    }
+
     pub fn merge(&mut self, other: GoalLedger) {
         if self.budget.is_none() {
             self.budget = other.budget;
@@ -436,6 +499,20 @@ impl GoalLedger {
         }
         while self.stepping_stones.len() > MAX_STEPPING_STONES {
             self.stepping_stones.remove(0);
+        }
+        for grade in other.grade_receipts {
+            if !self
+                .grade_receipts
+                .iter()
+                .any(|own| own.signature == grade.signature)
+            {
+                self.next_grade = self.next_grade.max(grade.id);
+                self.grade_receipts.push(grade);
+            }
+        }
+        let over = self.grade_receipts.len().saturating_sub(MAX_GRADE_RECEIPTS);
+        if over > 0 {
+            self.grade_receipts.drain(..over);
         }
     }
 }

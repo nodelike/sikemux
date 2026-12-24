@@ -67,6 +67,7 @@ pub mod briefing;
 pub mod chat_goal;
 pub mod failing;
 pub mod goal;
+pub mod grader;
 pub mod hand_off;
 mod handlers;
 mod key;

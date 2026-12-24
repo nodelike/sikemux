@@ -25,6 +25,16 @@
       "id": "calibration_daily_kpis",
       "crate": "sikemux-workspace",
       "filter": "server::activity_log::tests::calibration_daily"
+    },
+    {
+      "id": "advisor_restraint",
+      "crate": "sikemux-core",
+      "filter": "server::advisor::tests::advisor_restraint"
+    },
+    {
+      "id": "grader_fidelity",
+      "crate": "sikemux-board",
+      "filter": "server::board::grader::tests::grader_fidelity"
     }
   ],
   "kpis": {

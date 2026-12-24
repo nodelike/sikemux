@@ -1153,6 +1153,17 @@ pub(super) const SPECS: &[(&str, Spec)] = &[
         },
     ),
     (
+        "consult",
+        Spec {
+            verb: "consult",
+            kind: "read",
+            icon: "eye",
+            target: &["{mode}", "{question}"],
+            detail: &[],
+            plugin: None,
+        },
+    ),
+    (
         "aws_profiles",
         Spec {
             verb: "list",

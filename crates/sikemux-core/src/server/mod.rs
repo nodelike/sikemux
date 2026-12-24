@@ -5,6 +5,7 @@ pub use sikemux_remote::server::registry;
 pub(crate) use sikemux_serve::server::above;
 pub(crate) use sikemux_serve::server::access;
 mod activity;
+pub mod advisor;
 pub(crate) use sikemux_serve::server::agent;
 pub use sikemux_workspace::server::activity_log;
 pub mod agent_accounts;

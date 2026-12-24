@@ -1944,6 +1944,23 @@
       },
       "required": ["script"],
       "gatewayOnly": true
+    },
+    {
+      "name": "consult",
+      "row": {"verb": "consult", "kind": "read", "icon": "eye", "target": ["{mode}", "{question}"]},
+      "method": "advisor.consult",
+      "offered": "advisor",
+      "description": "Ask a frontier advisor for one short turn of strategic guidance (no tools; <=3 uses/task).",
+      "properties": {
+        "question": {"type": "string", "minLength": 1, "maxLength": 800},
+        "evidencePaths": {
+          "type": "array",
+          "maxItems": 4,
+          "items": {"type": "string", "minLength": 1, "maxLength": 512}
+        },
+        "mode": {"type": "string", "enum": ["unblock", "plan_check", "second_opinion"]}
+      },
+      "required": ["question"]
     }
   ]
 }
