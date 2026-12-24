@@ -37,6 +37,7 @@ move 1300,820 0.2
 settle 3
 snap work-fold-light
 click "edited 2 files, ran 2 commands, 2 more"
+move 1300,820 0.2
 prefer themeId aura-noir
 settle 2
 say "Check the signup form for the same width problem."
