@@ -27,6 +27,8 @@ internal object ShowcaseHarness {
     const val CHAT_ADAPTER_HUNT = "showcase-adapter-hunt"
     const val CHAT_PAGE_SHOWN = "showcase-page-shown"
     const val CHAT_QUIET_STRETCH = "showcase-quiet-stretch"
+    const val CHAT_LOGIN_FIX = "showcase-login-fix"
+    const val CHAT_SIGNUP_CHECK = "showcase-signup-check"
     const val CALL_DB_MIGRATION = "showcase-call-1"
     const val CALL_PROD_SECRET = "showcase-call-2"
     const val PAGE_PERF_REPORT = "showcase-page-1"
@@ -60,6 +62,8 @@ internal object ShowcaseHarness {
         when (scene) {
             "chat" -> Triple(Route.Chat(core = core, agentId = CHAT_ADAPTER_HUNT), HomeTab.Agents, false)
             "quiet_stretch" -> Triple(Route.Chat(core = core, agentId = CHAT_QUIET_STRETCH), HomeTab.Agents, false)
+            "settled_turn" -> Triple(Route.Chat(core = core, agentId = CHAT_LOGIN_FIX), HomeTab.Agents, false)
+            "live_turn" -> Triple(Route.Chat(core = core, agentId = CHAT_SIGNUP_CHECK), HomeTab.Agents, false)
             "call", "ask" -> Triple(Route.Call(core = core, callId = CALL_DB_MIGRATION), HomeTab.Asks, false)
             "secret_call" -> Triple(Route.Call(core = core, callId = CALL_PROD_SECRET), HomeTab.Asks, false)
             "artifact", "page" ->
@@ -76,23 +80,31 @@ internal object ShowcaseHarness {
             else -> Triple(Route.Home, HomeTab.Agents, false)
         }
 
+    private val sceneAssets =
+        mapOf(
+            CHAT_QUIET_STRETCH to "showcase/quiet-stretch.json",
+            CHAT_LOGIN_FIX to "showcase/login-fix.json",
+            CHAT_SIGNUP_CHECK to "showcase/signup-check.json",
+        )
+
     private fun buildBundledWorld(context: Context): ShowcaseWorld {
         val adapterChat = readAsset(context, "showcase/adapter-hunt.json") ?: ShowcaseFixtures.fallbackChatJson()
         val pageChat = readAsset(context, "showcase/page-shown.json") ?: ShowcaseFixtures.fallbackChatJson()
-        val stretchChat = readAsset(context, "showcase/quiet-stretch.json")
-        return buildWorld(adapterChat, pageChat, System.currentTimeMillis(), stretchChat)
+        val sceneChats =
+            sceneAssets.mapNotNull { (chat, asset) -> readAsset(context, asset)?.let { chat to it } }.toMap()
+        return buildWorld(adapterChat, pageChat, System.currentTimeMillis(), sceneChats)
     }
 
     internal fun buildWorld(
         adapterChat: String = ShowcaseFixtures.fallbackChatJson(),
         pageChat: String = ShowcaseFixtures.fallbackChatJson(),
         now: Long = System.currentTimeMillis(),
-        stretchChat: String? = null,
+        sceneChats: Map<String, String> = emptyMap(),
     ): ShowcaseWorld {
         val base = ShowcaseWorld.defaultMultiHost()
         val chats =
             mapOf(CHAT_CHIEF to adapterChat, CHAT_ADAPTER_HUNT to adapterChat, CHAT_PAGE_SHOWN to pageChat) +
-                listOfNotNull(stretchChat?.let { CHAT_QUIET_STRETCH to it })
+                sceneChats
         return base.copy(
             viewsByCore =
                 mapOf(
