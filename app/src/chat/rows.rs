@@ -155,14 +155,12 @@ pub(super) fn row(
     // says what the agent is doing, until the reader opens it.
     let live = live_from(rows, looks.reading.running.get())
         .filter(|from| quiet && team.is_none() && ix >= *from);
-    let live_open = (live.and_then(|from| rows.get(from)))
-        .is_some_and(|first| looks.reading.live_open.as_ref() == Some(&first.message.id));
     let folded = quiet
         && match fold {
             Some(fold) => !looks.reading.opened.contains(&fold.id),
-            None => live.is_some() && !live_open,
+            None => live.is_some() && !looks.reading.live_open,
         };
-    let live_head = (quiet && looks.reading.live_work.as_ref() == Some(&message.id))
+    let live_head = (live == Some(ix) && looks.reading.live_work.is_some())
         .then(|| looks.reading.live_head.clone())
         .flatten();
     let opens = fold.filter(|fold| {

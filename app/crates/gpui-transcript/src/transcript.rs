@@ -203,6 +203,9 @@ const MOST_CHASE_STEPS: u8 = 8;
 
 /// How often a selection dragged past the top or bottom scrolls the view.
 const EDGE_TICK: Duration = Duration::from_millis(16);
+/// Rows held past which a view they don't fill, as rows can draw nothing, loads more only as the
+/// reader scrolls.
+const MOST_TO_FILL: usize = 400;
 /// Room kept above a place brought into view, under the find bar drawn over the rows, and below.
 const ROOM_ABOVE: Pixels = px(96.);
 const ROOM_BELOW: Pixels = px(40.);
@@ -331,6 +334,11 @@ impl<R: Row> Transcript<R> {
     /// The reader scrolled up from the latest rows, so they no longer follow as rows arrive.
     pub fn away(&self) -> bool {
         self.away && !self.rows.is_empty()
+    }
+
+    /// The rows last drawn, which hold every row in view.
+    pub fn drawn(&self) -> Option<Range<usize>> {
+        self.drawn.clone()
     }
 
     /// Keeps the rows in view where they are while rows below the top of the view change height,
@@ -811,7 +819,10 @@ impl<R: Row> Transcript<R> {
 
     /// Rows too few to fill the view can't scroll, so nothing else would ever ask for those above.
     fn ask_earlier_when_short(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.asked_earlier || self.drawn.as_ref().is_none_or(|drawn| drawn.start > 0) {
+        if self.asked_earlier
+            || self.rows.len() > MOST_TO_FILL
+            || self.drawn.as_ref().is_none_or(|drawn| drawn.start > 0)
+        {
             return;
         }
         let top = self.list.viewport_bounds().top();

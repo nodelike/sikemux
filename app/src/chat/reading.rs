@@ -98,9 +98,9 @@ pub(super) struct Reading {
     pub(super) folds: HashMap<String, bool>,
     /// The first row of the work the running turn folds away in `Quiet`, when it has any.
     pub(super) live_work: Option<String>,
-    /// That row once the reader opened the work, which folds again once the work is over or
-    /// another message takes over from it.
-    pub(super) live_open: Option<String>,
+    /// Whether the reader opened that work, which folds again once it is over or another
+    /// message takes over from it.
+    pub(super) live_open: bool,
     /// The line that heads the running turn's work, saying what the agent is doing.
     pub(super) live_head: Option<AnyView>,
     pub(super) tools: tools::Opened,
@@ -183,7 +183,7 @@ impl Reading {
         self.opened.clear();
         self.folds.clear();
         self.teams.clear();
-        self.live_open = None;
+        self.live_open = false;
     }
 }
 

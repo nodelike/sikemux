@@ -69,7 +69,7 @@ impl Render for Working {
         };
         let looks = self.looks.borrow().clone();
         let reader = looks.reader.clone();
-        let open = reader.read(cx).live_open.as_ref() == Some(&live.from);
+        let open = reader.read(cx).live_open;
         let after = |time: String| format!("· {time}").into_any_element();
         let (slot, says): (AnyElement, Vec<AnyElement>) = match self.waits {
             // Nothing runs while the agent waits, so its mark stands still and so does the time.
@@ -109,12 +109,11 @@ impl Render for Working {
             }
         };
         let aria = (self.said.whole()).unwrap_or_else(|| t!("Working").into());
-        let from = live.from.clone();
         let says = [line_slot(slot)].into_iter().chain(says).collect();
         let line = fold_line(&format!("live:{}", live.from), open, says, &looks)
             .clicks(move |_, _, cx| {
                 reader.update(cx, |reading, cx| {
-                    reading.live_open = (!open).then(|| from.clone());
+                    reading.live_open = !open;
                     cx.notify();
                 })
             })

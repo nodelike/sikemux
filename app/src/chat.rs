@@ -544,9 +544,9 @@ impl Chat {
         let from = live.as_ref().map(|live| live.from.clone());
         let (was_work, was_open) = {
             let reading = self.reader.read(cx);
-            (reading.live_work.clone(), reading.live_open.clone())
+            (reading.live_work.clone(), reading.live_open)
         };
-        let open = was_open.clone().filter(|open| Some(open) == from.as_ref());
+        let open = was_open && self.same_work(was_work.as_deref(), from.as_deref(), cx);
         if (&from, &open) != (&was_work, &was_open) {
             self.reader.update(cx, |reading, cx| {
                 (reading.live_work, reading.live_open) = (from.clone(), open);
@@ -577,6 +577,17 @@ impl Chat {
                 cx.notify();
             }
         });
+    }
+
+    /// Whether the work that starts at row `now` is what started at row `was`. Older rows loaded
+    /// or let go move where the rows held of it start.
+    fn same_work(&self, was: Option<&str>, now: Option<&str>, cx: &App) -> bool {
+        let (Some(was), Some(now)) = (was, now) else {
+            return false;
+        };
+        let rows = self.transcript.read(cx).rows();
+        let at = |id: &str| rows.iter().position(|row| row.message.id == id);
+        was == now || at(was).is_none_or(|was| at(now).is_some_and(|now| now < was))
     }
 
     /// The work `Quiet` folds away while the turn runs, when it has any: its first row, when
