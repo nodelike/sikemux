@@ -569,7 +569,7 @@ async fn note_registry_emits_boards_topic_when_a_new_member_joins() {
     bg.abort();
 }
 
-async fn setup_swishx_polyrepo_with_vikas(
+async fn setup_fernhill_polyrepo_with_vikas(
     parent_name: &str,
 ) -> (
     Arc<Core>,
@@ -607,7 +607,7 @@ async fn setup_swishx_polyrepo_with_vikas(
                 "remote",
                 "add",
                 "origin",
-                &format!("https://bitbucket.org/swishx/{slug}.git"),
+                &format!("https://bitbucket.org/fernhill/{slug}.git"),
             ])
             .current_dir(repo_dir)
             .status()
@@ -616,7 +616,7 @@ async fn setup_swishx_polyrepo_with_vikas(
     }
 
     let core = Core::new(Default::default(), Some(&data_dir)).unwrap();
-    let org_id = "org-swishx".to_owned();
+    let org_id = "org-fernhill".to_owned();
     core.account().stand_in(AccountInfo {
         name: Some("Kishore Gunalan".into()),
         email: None,
@@ -629,7 +629,7 @@ async fn setup_swishx_polyrepo_with_vikas(
         pending_approval_reason: None,
         orgs: vec![AccountOrg {
             id: org_id.clone(),
-            name: "SwishX".into(),
+            name: "Fernhill".into(),
             role: OrgRole::Owner,
             active: true,
             preview: false,
@@ -643,9 +643,9 @@ async fn setup_swishx_polyrepo_with_vikas(
             .await
             .unwrap();
     let folder = project.path.to_string_lossy().into_owned();
-    let sales_id = "bitbucket.org/swishx/sales-academy-web".to_owned();
-    let ai_id = "bitbucket.org/swishx/ai-service".to_owned();
-    let miq_id = "bitbucket.org/swishx/marketingiq-web".to_owned();
+    let sales_id = "bitbucket.org/fernhill/sales-academy-web".to_owned();
+    let ai_id = "bitbucket.org/fernhill/ai-service".to_owned();
+    let miq_id = "bitbucket.org/fernhill/marketingiq-web".to_owned();
     let sales_key = shares::key(&sales_id);
     let ai_key = shares::key(&ai_id);
     let miq_key = shares::key(&miq_id);
@@ -758,7 +758,7 @@ fn attach_mock_session(
 #[tokio::test(flavor = "multi_thread")]
 async fn bare_teammate_ask_prefers_matching_workspace_project_over_earlier_unrelated_copy() {
     let (core, _dir, folder, _pid, org_id, sales_key, ai_key, miq_key) =
-        setup_swishx_polyrepo_with_vikas("marketingiq").await;
+        setup_fernhill_polyrepo_with_vikas("marketingiq").await;
 
     // Even before any cached board arrives, bare "Vikas" from workspace "marketingiq"
     // must pick "marketingiq-web", not the lexicographically smallest SHA-256 key.
@@ -855,7 +855,7 @@ async fn bare_teammate_ask_prefers_matching_workspace_project_over_earlier_unrel
     // In a generic parent workspace whose name matches no child repo, prefer an active
     // project with @Chief over an earlier idle copy.
     let (core2, _dir2, folder2, _pid2, org2, sales2, ai2, _miq2) =
-        setup_swishx_polyrepo_with_vikas("swishx-all").await;
+        setup_fernhill_polyrepo_with_vikas("fernhill-all").await;
     let vikas2 = Teammate {
         member: "member-vikas".into(),
         name: "Vikas".into(),
@@ -904,7 +904,7 @@ async fn bare_teammate_ask_prefers_matching_workspace_project_over_earlier_unrel
 #[tokio::test(flavor = "multi_thread")]
 async fn focused_teammate_ask_keeps_target_and_board_aligned_without_cross_project_fallback() {
     let (core, _dir, folder, _pid, org_id, sales_key, ai_key, miq_key) =
-        setup_swishx_polyrepo_with_vikas("marketingiq").await;
+        setup_fernhill_polyrepo_with_vikas("marketingiq").await;
 
     let vikas = Teammate {
         member: "member-vikas".into(),
@@ -1008,7 +1008,7 @@ async fn focused_teammate_ask_keeps_target_and_board_aligned_without_cross_proje
     let sales_child = ChildRepo {
         name: "sales-academy-web".into(),
         rel_path: "sales-academy-web".into(),
-        identity: "bitbucket.org/swishx/sales-academy-web".into(),
+        identity: "bitbucket.org/fernhill/sales-academy-web".into(),
     };
     let answered = crate::server::teammate_asks::answer_board_for_test(
         &core,
@@ -1081,7 +1081,7 @@ async fn teammate_task_holder_stays_consistent_between_agent_list_and_agent_read
     use crate::server::workspace_state::WorkspaceParts;
 
     let (core, _dir, folder, project_id, org_id, sales_key, _ai_key, _miq_key) =
-        setup_swishx_polyrepo_with_vikas("marketingiq").await;
+        setup_fernhill_polyrepo_with_vikas("marketingiq").await;
 
     let shizuru_id = "agent-shizuru";
     let draft = json!({
@@ -1264,7 +1264,7 @@ async fn teammate_task_holder_stays_consistent_between_agent_list_and_agent_read
 #[tokio::test]
 async fn shared_board_carries_safe_task_details_and_scrubs_secrets() {
     let (core, _dir, folder, _project_id, org_id, sales_key, _ai_key, _miq_key) =
-        setup_swishx_polyrepo_with_vikas("marketingiq").await;
+        setup_fernhill_polyrepo_with_vikas("marketingiq").await;
 
     let (safe_id, _) = board::add_card(
         &core,
@@ -1287,7 +1287,7 @@ async fn shared_board_carries_safe_task_details_and_scrubs_secrets() {
         sikemux_calls::board::CardPull {
             number: 77,
             title: "Implement Clone Step 1".into(),
-            url: "https://github.com/swishx/marketingiq/pull/77".into(),
+            url: "https://github.com/fernhill/marketingiq/pull/77".into(),
             state: sikemux_calls::board::PullState::Open,
             checks: Some(sikemux_view::workspace::PullChecks::Passing),
             at: epoch_ms(),
@@ -1333,7 +1333,7 @@ async fn shared_board_carries_safe_task_details_and_scrubs_secrets() {
     assert_eq!(safe_row.stage.as_deref(), Some("In review"));
     assert_eq!(
         safe_row.external_url.as_deref(),
-        Some("https://github.com/swishx/marketingiq/pull/77")
+        Some("https://github.com/fernhill/marketingiq/pull/77")
     );
 
     let secret_row = shared

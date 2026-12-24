@@ -10,9 +10,9 @@ fn sample_oidc_auth_config(api_origin: &str, app_origin: &str) -> AuthConfig {
         "provider": "oidc",
         "apiOrigin": api_origin,
         "appOrigin": app_origin,
-        "serverName": "SwishX Enterprise",
-        "iconUrl": "https://sikemux.swishx.example/icon.png",
-        "allowedDomains": ["swishx.example"],
+        "serverName": "Fernhill Enterprise",
+        "iconUrl": "https://sikemux.fernhill.example/icon.png",
+        "allowedDomains": ["fernhill.example"],
         "oidc": {
             "issuer": "https://login.microsoftonline.com/tenant-123/v2.0",
             "authorizeUrl": "https://login.microsoftonline.com/tenant-123/oauth2/v2.0/authorize",
@@ -42,8 +42,8 @@ fn simultaneous_cloud_clerk_and_self_hosted_oidc_planes_are_isolated() {
     assert!(cloud.is_cloud());
     assert_eq!(cloud.entry().auth_mode, "clerk");
 
-    let ee_api = "https://sikemux.swishx.example";
-    let ee_app = "https://app.swishx.example";
+    let ee_api = "https://sikemux.fernhill.example";
+    let ee_app = "https://app.fernhill.example";
     let oidc_cfg = sample_oidc_auth_config(ee_api, ee_app);
     let ee_entry = ServerEntry::from_origin(ee_api, None, Some(&oidc_cfg), false).unwrap();
     let ee = registry.add_or_update(ee_entry, false).unwrap();
@@ -110,13 +110,13 @@ fn simultaneous_cloud_clerk_and_self_hosted_oidc_planes_are_isolated() {
     let ee_custom_relays = network::usable_relays_for_server(
         &ee.server_id,
         vec![Relay {
-            url: "https://relay.swishx.example/".into(),
+            url: "https://relay.fernhill.example/".into(),
             region: "eu-internal".into(),
             quic_port: None,
         }],
     );
     assert_eq!(ee_custom_relays.len(), 1);
-    assert_eq!(ee_custom_relays[0].url, "https://relay.swishx.example/");
+    assert_eq!(ee_custom_relays[0].url, "https://relay.fernhill.example/");
     assert!(!ee_custom_relays
         .iter()
         .any(|r| r.url.contains("relay.sikemux.com")));
@@ -136,7 +136,7 @@ fn legacy_single_server_account_and_remote_migrate_losslessly() {
     std::fs::create_dir_all(&legacy_account).unwrap();
     std::fs::write(
         legacy_account.join("server.json"),
-        r#"{"apiUrl":"https://api.swishx.internal","appOrigin":"https://app.swishx.internal","provider":"oidc","providerKind":"okta","providerLabel":"Okta"}"#,
+        r#"{"apiUrl":"https://api.fernhill.example","appOrigin":"https://app.fernhill.example","provider":"oidc","providerKind":"okta","providerLabel":"Okta"}"#,
     )
     .unwrap();
     std::fs::write(
@@ -156,11 +156,11 @@ fn legacy_single_server_account_and_remote_migrate_losslessly() {
 
     let registry = ServerRegistry::new(Some(dir.path()), None);
     let primary = registry.primary();
-    let expected_id = ServerId::from_origin("https://api.swishx.internal").unwrap();
+    let expected_id = ServerId::from_origin("https://api.fernhill.example").unwrap();
     assert_eq!(primary.server_id, expected_id);
     assert_eq!(primary.entry().auth_mode, "oidc");
     assert_eq!(primary.entry().provider_kind.as_deref(), Some("okta"));
-    assert_eq!(primary.app_origin(), "https://app.swishx.internal");
+    assert_eq!(primary.app_origin(), "https://app.fernhill.example");
 
     // Migrated files exist in the new per-server folder while legacy files remain intact.
     let migrated_account = primary.account_dir.as_ref().unwrap();
@@ -186,7 +186,7 @@ fn org_routing_never_leaks_across_servers_and_views_omit_pii() {
     let cloud = registry.primary();
 
     let ee_entry =
-        ServerEntry::from_origin("https://sikemux.swishx.example", None, None, false).unwrap();
+        ServerEntry::from_origin("https://sikemux.fernhill.example", None, None, false).unwrap();
     let ee = registry.add_or_update(ee_entry, false).unwrap();
 
     // Same raw org ID "org_eng" on Cloud vs Self-Hosted produces distinct canonical keys.

@@ -288,9 +288,10 @@ mod tests {
 
         let cloud = core.servers().primary();
         let ee_entry =
-            ServerEntry::from_origin("https://sikemux.swishx.example", None, None, false).unwrap();
+            ServerEntry::from_origin("https://sikemux.fernhill.example", None, None, false)
+                .unwrap();
         let ee = core.servers().add_or_update(ee_entry, false).unwrap();
-        let ee_org = ee.canonical_org_id("org_swishx");
+        let ee_org = ee.canonical_org_id("org_fernhill");
 
         workspace::set_spaces(
             &core,
@@ -307,7 +308,7 @@ mod tests {
                     },
                     SpaceInfo {
                         id: "sp-ee".into(),
-                        name: "SwishX".into(),
+                        name: "Fernhill".into(),
                         icon: "building".into(),
                         browser_profile: None,
                         org_id: Some(ee_org),

@@ -1700,7 +1700,7 @@ mod tests {
             "moodboard-studio",
             "academy-mobile",
             "marketingiq",
-            "swishx",
+            "fernhill",
         ];
         let mut nameable: Vec<(String, AgentRow)> = projects
             .iter()
@@ -1717,7 +1717,7 @@ mod tests {
             "moodboard-studio",
             "academy-mobile",
             "marketingiq",
-            "swishx",
+            "fernhill",
         ] {
             assert!(
                 found

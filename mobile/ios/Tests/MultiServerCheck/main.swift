@@ -18,44 +18,44 @@ struct MultiServerCheck {
 
     private static func checkServerIdAndInvites() throws {
         expect(
-            ServerId.canonicalOrigin("HTTPS://SIKEMUX.SWISHX.COM:443/") == "https://sikemux.swishx.com",
+            ServerId.canonicalOrigin("HTTPS://SIKEMUX.FERNHILL.EXAMPLE:443/") == "https://sikemux.fernhill.example",
             "canonicalOrigin normalizes uppercase, default port, and trailing slash"
         )
         expect(
-            ServerId.canonicalOrigin("https://sikemux.swishx.com:8443/") == "https://sikemux.swishx.com:8443",
+            ServerId.canonicalOrigin("https://sikemux.fernhill.example:8443/") == "https://sikemux.fernhill.example:8443",
             "canonicalOrigin keeps custom port"
         )
         expect(
             ServerId.canonicalOrigin("http://localhost:8787/") == "http://localhost:8787",
             "canonicalOrigin allows loopback http"
         )
-        expect(ServerId.canonicalOrigin("http://sikemux.swishx.com") == nil, "rejects non-loopback http")
+        expect(ServerId.canonicalOrigin("http://sikemux.fernhill.example") == nil, "rejects non-loopback http")
         expect(ServerId.canonicalOrigin("javascript:alert(1)") == nil, "rejects javascript scheme")
         expect(ServerId.canonicalOrigin("file:///etc/passwd") == nil, "rejects file scheme")
-        expect(ServerId.canonicalOrigin("https://u:p@sikemux.swishx.com") == nil, "rejects credentials")
-        expect(ServerId.canonicalOrigin("https://sikemux.swishx.com/path") == nil, "rejects paths")
+        expect(ServerId.canonicalOrigin("https://u:p@sikemux.fernhill.example") == nil, "rejects credentials")
+        expect(ServerId.canonicalOrigin("https://sikemux.fernhill.example/path") == nil, "rejects paths")
 
         expect(ServerId.fromOrigin("https://api.sikemux.com") == .cloud, "default origin maps to .cloud")
-        let swishx = ServerId.fromOrigin("https://sikemux.swishx.com")
-        expect(swishx != nil && !swishx!.isCloud, "self-hosted origin is non-cloud")
+        let fernhill = ServerId.fromOrigin("https://sikemux.fernhill.example")
+        expect(fernhill != nil && !fernhill!.isCloud, "self-hosted origin is non-cloud")
         expect(
-            swishx!.rawValue.hasPrefix("srv_") && swishx!.rawValue.count == 20, "self-hosted ServerId is srv_<16hex>")
-        expect(swishx == ServerId.fromOrigin("HTTPS://SIKEMUX.SWISHX.COM/"), "ServerId is deterministic")
+            fernhill!.rawValue.hasPrefix("srv_") && fernhill!.rawValue.count == 20, "self-hosted ServerId is srv_<16hex>")
+        expect(fernhill == ServerId.fromOrigin("HTTPS://SIKEMUX.FERNHILL.EXAMPLE/"), "ServerId is deterministic")
 
         let invite = ServerInviteLink.parse(
-            "sikemux://server?url=https%3A%2F%2Fsikemux.swishx.com%2F&name=SwishX%20EE"
+            "sikemux://server?url=https%3A%2F%2Fsikemux.fernhill.example%2F&name=Fernhill%20EE"
         )
-        expect(invite?.origin == "https://sikemux.swishx.com", "invite parses origin")
-        expect(invite?.suggestedName == "SwishX EE", "invite parses name")
-        expect(invite?.serverId == swishx, "invite derives matching ServerId")
+        expect(invite?.origin == "https://sikemux.fernhill.example", "invite parses origin")
+        expect(invite?.suggestedName == "Fernhill EE", "invite parses name")
+        expect(invite?.serverId == fernhill, "invite derives matching ServerId")
         expect(ServerInviteLink.parse("sikemux://server?url=javascript%3Aalert(1)") == nil, "invite rejects js")
         expect(
-            ServerInviteLink.parse("sikemux://server?url=http%3A%2F%2Fsikemux.swishx.com") == nil, "invite rejects http"
+            ServerInviteLink.parse("sikemux://server?url=http%3A%2F%2Fsikemux.fernhill.example") == nil, "invite rejects http"
         )
 
-        let shareURL = URL(string: "sikemux://share/abc?server=https%3A%2F%2Fsikemux.swishx.com%2F")!
+        let shareURL = URL(string: "sikemux://share/abc?server=https%3A%2F%2Fsikemux.fernhill.example%2F")!
         expect(
-            ServerInviteLink.extractServerOrigin(from: shareURL) == "https://sikemux.swishx.com",
+            ServerInviteLink.extractServerOrigin(from: shareURL) == "https://sikemux.fernhill.example",
             "extractServerOrigin reads valid ?server="
         )
     }
@@ -90,12 +90,12 @@ struct MultiServerCheck {
         let oidcJSON = """
             {
               "schemaVersion": 1,
-              "serverName": "SwishX",
+              "serverName": "Fernhill",
               "provider": "oidc",
               "authMode": "oidc",
-              "apiOrigin": "https://sikemux.swishx.com",
-              "appOrigin": "https://sikemux.swishx.com",
-              "allowedDomains": ["swishx.com"],
+              "apiOrigin": "https://sikemux.fernhill.example",
+              "appOrigin": "https://sikemux.fernhill.example",
+              "allowedDomains": ["fernhill.example"],
               "oidc": {
                 "providerKind": "microsoft",
                 "label": "Microsoft Entra ID",
@@ -112,7 +112,7 @@ struct MultiServerCheck {
                 "logoutUrl": "/v1/auth/oidc/logout",
                 "pkceRequired": true
               },
-              "network": {"relays": [{"url": "https://relay.swishx.internal", "location": "blr"}]},
+              "network": {"relays": [{"url": "https://relay.fernhill.example", "location": "blr"}]},
               "push": {"mode": "none", "relayAllowed": false},
               "features": ["oidc", "zero_egress"]
             }
@@ -122,11 +122,11 @@ struct MultiServerCheck {
         expect(oidcConfig.oidc?.providerKind == .microsoft, "decodes microsoft providerKind")
         expect(oidcConfig.effectivePush.mode == .none && !oidcConfig.effectivePush.enabled, "decodes push none")
         expect(
-            oidcConfig.oidc?.resolvedMobileExchangeUrl(apiOrigin: "https://sikemux.swishx.com")
-                == "https://sikemux.swishx.com/v1/auth/oidc/mobile/exchange",
+            oidcConfig.oidc?.resolvedMobileExchangeUrl(apiOrigin: "https://sikemux.fernhill.example")
+                == "https://sikemux.fernhill.example/v1/auth/oidc/mobile/exchange",
             "resolves relative mobileExchangeUrl"
         )
-        expect(AuthConfigDiscovery.extractEmailDomain("kishore@SwishX.com") == "swishx.com", "extracts email domain")
+        expect(AuthConfigDiscovery.extractEmailDomain("alex@Fernhill.example") == "fernhill.example", "extracts email domain")
     }
 
     private static func checkOidcPkceAndSessionDecoder() throws {
@@ -147,7 +147,7 @@ struct MultiServerCheck {
         )
         let authorizeURL = OidcPkce.buildAuthorizeURL(
             oidc: oidc,
-            apiOrigin: URL(string: "https://sikemux.swishx.com")!,
+            apiOrigin: URL(string: "https://sikemux.fernhill.example")!,
             redirectUri: OidcPkce.redirectUri(scheme: "sikemux"),
             challenge: OidcPkce.Challenge(verifier: "v1", challenge: "ch1", state: "st-9"),
             prompt: "login"
@@ -184,9 +184,9 @@ struct MultiServerCheck {
               "sessionCreatedAt": "2026-12-24T00:00:00Z",
               "user": {
                 "id": "usr_1",
-                "name": "Kishore",
-                "email": "k@swishx.com",
-                "avatarUrl": "https://sikemux.swishx.com/avatar.png"
+                "name": "Alex",
+                "email": "alex@fernhill.example",
+                "avatarUrl": "https://sikemux.fernhill.example/avatar.png"
               }
             }
             """
@@ -203,8 +203,8 @@ struct MultiServerCheck {
         expect(!session.isFresh(nowEpochSeconds: 1_765_000_580), "stale inside 30s margin")
         expect(
             session.user.id == "usr_1"
-                && session.user.displayName == "Kishore"
-                && session.user.imageUrl == "https://sikemux.swishx.com/avatar.png",
+                && session.user.displayName == "Alex"
+                && session.user.imageUrl == "https://sikemux.fernhill.example/avatar.png",
             "decodes user including avatarUrl"
         )
     }

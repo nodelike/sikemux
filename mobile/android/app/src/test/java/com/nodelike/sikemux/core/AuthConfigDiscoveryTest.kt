@@ -62,13 +62,13 @@ class AuthConfigDiscoveryTest {
                 """
                 {
                   "schemaVersion": 1,
-                  "serverName": "SwishX",
-                  "iconUrl": "https://sikemux.swishx.com/icon.png",
+                  "serverName": "Fernhill",
+                  "iconUrl": "https://sikemux.fernhill.example/icon.png",
                   "provider": "oidc",
                   "authMode": "oidc",
-                  "apiOrigin": "https://sikemux.swishx.com",
-                  "appOrigin": "https://sikemux.swishx.com",
-                  "allowedDomains": ["swishx.com"],
+                  "apiOrigin": "https://sikemux.fernhill.example",
+                  "appOrigin": "https://sikemux.fernhill.example",
+                  "allowedDomains": ["fernhill.example"],
                   "oidc": {
                     "providerKind": "microsoft",
                     "label": "Microsoft Entra ID",
@@ -86,17 +86,17 @@ class AuthConfigDiscoveryTest {
                     "pkceRequired": true
                   },
                   "network": {
-                    "relays": [{"url": "https://relay.swishx.com", "region": "in-blr"}]
+                    "relays": [{"url": "https://relay.fernhill.example", "region": "in-blr"}]
                   },
                   "push": {"mode": "none", "relayAllowed": false},
                   "features": ["oidc", "zero_egress"]
                 }
                 """.trimIndent()
-            val client = stubClient(mapOf("https://sikemux.swishx.com/v1/auth/config" to (200 to payload)))
-            val discovered = AuthConfigDiscovery(client).discover("https://sikemux.swishx.com/")
+            val client = stubClient(mapOf("https://sikemux.fernhill.example/v1/auth/config" to (200 to payload)))
+            val discovered = AuthConfigDiscovery(client).discover("https://sikemux.fernhill.example/")
 
             assertFalse(discovered.serverId.isCloud)
-            assertEquals("SwishX", discovered.config.displayName(discovered.origin))
+            assertEquals("Fernhill", discovered.config.displayName(discovered.origin))
             assertEquals(AuthMode.Oidc, discovered.config.effectiveAuthMode)
             assertEquals(PushMode.None, discovered.config.effectivePush.mode)
             assertFalse(discovered.config.effectivePush.enabled)
@@ -104,19 +104,19 @@ class AuthConfigDiscoveryTest {
             assertEquals(OidcProviderKind.Microsoft, oidc.providerKind)
             assertEquals("Microsoft Entra ID", oidc.label)
             assertEquals(
-                "https://sikemux.swishx.com/v1/auth/oidc/start",
+                "https://sikemux.fernhill.example/v1/auth/oidc/start",
                 oidc.resolvedAuthorizeUrl(discovered.origin),
             )
             assertEquals(
-                "https://sikemux.swishx.com/v1/auth/oidc/mobile/exchange",
+                "https://sikemux.fernhill.example/v1/auth/oidc/mobile/exchange",
                 oidc.resolvedMobileExchangeUrl(discovered.origin),
             )
             assertEquals(
-                "https://sikemux.swishx.com/v1/auth/oidc/refresh",
+                "https://sikemux.fernhill.example/v1/auth/oidc/refresh",
                 oidc.resolvedRefreshUrl(discovered.origin),
             )
             assertEquals(
-                "https://sikemux.swishx.com/v1/auth/oidc/logout",
+                "https://sikemux.fernhill.example/v1/auth/oidc/logout",
                 oidc.resolvedLogoutUrl(discovered.origin),
             )
         }
@@ -124,27 +124,27 @@ class AuthConfigDiscoveryTest {
     @Test
     fun discoversServerViaEmailDomainWellKnownRecord() =
         runBlocking {
-            val wellKnown = """{"apiOrigin":"https://sikemux.swishx.com","serverName":"SwishX"}"""
+            val wellKnown = """{"apiOrigin":"https://sikemux.fernhill.example","serverName":"Fernhill"}"""
             val authConfig =
                 """
                 {
                   "provider": "oidc",
-                  "apiOrigin": "https://sikemux.swishx.com",
-                  "appOrigin": "https://sikemux.swishx.com",
-                  "serverName": "SwishX"
+                  "apiOrigin": "https://sikemux.fernhill.example",
+                  "appOrigin": "https://sikemux.fernhill.example",
+                  "serverName": "Fernhill"
                 }
                 """.trimIndent()
             val client =
                 stubClient(
                     mapOf(
-                        "https://swishx.com/.well-known/sikemux-server.json" to (200 to wellKnown),
-                        "https://sikemux.swishx.com/v1/auth/config" to (200 to authConfig),
+                        "https://fernhill.example/.well-known/sikemux-server.json" to (200 to wellKnown),
+                        "https://sikemux.fernhill.example/v1/auth/config" to (200 to authConfig),
                     ),
                 )
-            val discovered = AuthConfigDiscovery(client).discover("kishore@swishx.com")
-            assertEquals("https://sikemux.swishx.com", discovered.origin)
+            val discovered = AuthConfigDiscovery(client).discover("alex@fernhill.example")
+            assertEquals("https://sikemux.fernhill.example", discovered.origin)
             assertEquals(AuthMode.Oidc, discovered.config.effectiveAuthMode)
-            assertEquals("SwishX", discovered.config.serverName)
+            assertEquals("Fernhill", discovered.config.serverName)
         }
 
     @Test

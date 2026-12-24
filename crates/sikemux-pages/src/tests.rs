@@ -565,13 +565,13 @@ fn markdown_mermaid_multiple_diagrams_scope_svg_ids() {
 }
 
 #[test]
-fn publish_and_overwrite_md_renders_exact_swishx_flowchart_without_raw_fallback() {
+fn publish_and_overwrite_md_renders_exact_workflow_flowchart_without_raw_fallback() {
     let dir = tempfile::tempdir().unwrap();
     let pages_dir = dir.path().join("pages");
-    let src_v1 = dir.path().join("swishx-v1.md");
-    let src_v2 = dir.path().join("swishx-v2.md");
+    let src_v1 = dir.path().join("fernhill-v1.md");
+    let src_v2 = dir.path().join("fernhill-v2.md");
 
-    let exact_v1 = r#"# SwishX Workflow and Group Approvals
+    let exact_v1 = r#"# Fernhill Workflow and Group Approvals
 
 ```mermaid
 flowchart LR
@@ -584,7 +584,7 @@ flowchart LR
     Work -.->|"Done + Proof"| Done["Requester Ping"]
 ```
 "#;
-    let exact_v2 = r#"# SwishX Workflow and Group Approvals
+    let exact_v2 = r#"# Fernhill Workflow and Group Approvals
 
 ```mermaid
 flowchart LR
@@ -600,7 +600,7 @@ flowchart LR
     std::fs::write(&src_v1, exact_v1).unwrap();
     std::fs::write(&src_v2, exact_v2).unwrap();
 
-    let kept = publish(&pages_dir, &src_v1, "SwishX Workflow").unwrap();
+    let kept = publish(&pages_dir, &src_v1, "Fernhill Workflow").unwrap();
     let html_v1 = read_html(&pages_dir, &kept.id).unwrap();
     assert!(html_v1.contains("<svg "), "{html_v1}");
     assert!(!html_v1.contains("<figcaption>Mermaid diagram</figcaption>"));
@@ -608,8 +608,8 @@ flowchart LR
     assert!(html_v1.contains("@Chief + Subagents (Research / Prototypes / Build + Test)"));
 
     let (title, changed) =
-        overwrite(&pages_dir, &kept.id, &src_v2, Some("SwishX Updated")).unwrap();
-    assert_eq!(title, "SwishX Updated");
+        overwrite(&pages_dir, &kept.id, &src_v2, Some("Fernhill Updated")).unwrap();
+    assert_eq!(title, "Fernhill Updated");
     assert!(changed);
     let html_v2 = read_html(&pages_dir, &kept.id).unwrap();
     assert!(html_v2.contains("<svg "), "{html_v2}");

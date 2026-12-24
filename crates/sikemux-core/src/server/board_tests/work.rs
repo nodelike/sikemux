@@ -2613,7 +2613,7 @@ fn teammate_task_id_never_collides_with_local_board_task_id() {
     let share_key = format!("folder:{project}");
     core.peer().keep_board_for_test(
         None,
-        "org-swishx".to_owned(),
+        "org-fernhill".to_owned(),
         teammate_task.person.clone(),
         share_key,
         DAY_100,
@@ -2716,7 +2716,7 @@ fn teammate_task_surfaces_rich_holder_facts_details_result_and_proof() {
             result: None,
             group: Some("Workspace".into()),
             stage: Some("In review".into()),
-            external_url: Some("https://github.com/swishx/marketingiq/pull/42".into()),
+            external_url: Some("https://github.com/fernhill/analytics-web/pull/42".into()),
         },
     };
 
@@ -2837,7 +2837,7 @@ fn teammate_task_surfaces_rich_holder_facts_details_result_and_proof() {
     assert_eq!(active.stage.as_deref(), Some("In review"));
     assert_eq!(
         active.external_url.as_deref(),
-        Some("https://github.com/swishx/marketingiq/pull/42")
+        Some("https://github.com/fernhill/analytics-web/pull/42")
     );
     assert_eq!(
         active.proof_summary.as_deref(),
