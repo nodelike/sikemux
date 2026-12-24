@@ -43,6 +43,8 @@ pub struct Keyboard {
     pub(crate) focus: FocusHandle,
     /// What the person just opened, which takes the keyboard once it shows.
     pending: Cell<Option<PendingKeys>>,
+    /// A view filling its tab has the keys of the one in focus, which it hides.
+    lent: Cell<bool>,
     /// Give the view in front the keyboard whenever nothing else holds it: once a view in
     /// focus stops being drawn, the window comes forward or the workbench itself is given it.
     _settle: [Subscription; 3],
@@ -56,6 +58,7 @@ impl Keyboard {
         let focus = cx.focus_handle();
         Self {
             pending: Cell::new(None),
+            lent: Cell::new(false),
             _settle: [
                 cx.on_focus_lost(window, |bench, window, cx| bench.settle_keys(window, cx)),
                 cx.observe_window_activation(window, |bench, window, cx| {
@@ -125,14 +128,21 @@ impl Workbench {
         }
     }
 
+    /// Whether the view in front should be given the keys: nothing holds them, or the view that
+    /// filled the tab is back beside the one it had them from.
+    pub(crate) fn wants_keys(&self, window: &Window, cx: &App) -> bool {
+        self.keys(window, cx) != Keys::Held || (self.keys.lent.get() && self.panes.zoomed.is_none())
+    }
+
     /// Gives the keyboard to the view in front, its terminal or its chat's draft, when nothing
     /// with keys of its own holds it: nothing, a view no longer drawn, the workbench itself or a
     /// button of its chrome. The workbench keeps it over Settings, a palette or a question, and
     /// while a view waits to take it; Swarm and Devices take it while they cover the stage.
     pub(crate) fn settle_keys(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.keys(window, cx) == Keys::Held {
+        if !self.wants_keys(window, cx) {
             return;
         }
+        self.keys.lent.set(false);
         let held = window.focused(cx);
         let kept = self.settings.read(cx).is_open()
             || self.overlays.take_keys()
@@ -148,7 +158,10 @@ impl Workbench {
         if let Some(screen) = self.screen_focus(cx) {
             return screen.focus(window, cx);
         }
-        if let Some(view) = self.focused_view() {
+        let focused = self.focused_view();
+        let filling = self.filling_view().or_else(|| focused.clone());
+        self.keys.lent.set(filling != focused);
+        if let Some(view) = filling {
             self.focus_view(&view, window, cx);
         }
         if window.focused(cx) == held {

@@ -1045,7 +1045,8 @@ impl Parts {
                 |bench, window, cx| {
                     bench.settle_front(window, cx);
                     // The frame being drawn is not done, so a view not drawn yet may still show in it.
-                    if bench.keys(window, cx) == crate::keyboard::Keys::Loose {
+                    let gone = bench.keys(window, cx) == crate::keyboard::Keys::Gone;
+                    if !gone && bench.wants_keys(window, cx) {
                         cx.defer_in(window, |bench, window, cx| bench.settle_keys(window, cx));
                     }
                     let frame = bench.stage_frame.clone();

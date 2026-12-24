@@ -792,6 +792,12 @@ impl Workbench {
             .or_else(|| views(&tab.pane).next().map(|view| view.id.clone()))
     }
 
+    /// The view that fills the tab in front for now, hiding its others.
+    pub(crate) fn filling_view(&self) -> Option<String> {
+        let tab = self.tab()?;
+        (self.panes.zoomed.clone()).filter(|id| view_in(&tab.pane, id).is_some())
+    }
+
     /// What the view in focus in the tab in front shows, else its first.
     pub fn focused_kind(&self) -> Option<PaneKind> {
         let tab = self.tab()?;
