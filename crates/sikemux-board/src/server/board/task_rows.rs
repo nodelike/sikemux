@@ -29,6 +29,38 @@ fn row(core: &Core, board: &Board, card: &Card) -> TaskRow {
     let title = (asked.and_then(|asked| asked.name.clone()))
         .or_else(|| display_title(core, board, card))
         .unwrap_or_else(|| card.title.clone());
+    let summary = {
+        let text = one_line(&card.details);
+        (!text.is_empty()).then(|| clipped(&text, LISTED_TEXT_CHARS))
+    };
+    let result = card
+        .result
+        .as_deref()
+        .map(one_line)
+        .filter(|text| !text.is_empty())
+        .map(|text| clipped(&text, LISTED_TEXT_CHARS));
+    let group = card
+        .group
+        .as_deref()
+        .map(one_line)
+        .filter(|text| !text.is_empty());
+    let stage = card
+        .stage
+        .as_deref()
+        .map(one_line)
+        .filter(|text| !text.is_empty());
+    let external_url = (card.pulls.iter().rev())
+        .find(|pull| pull.state == PullState::Open)
+        .or_else(|| card.pulls.last())
+        .map(|pull| pull.url.as_str())
+        .or_else(|| {
+            card.ticket
+                .as_ref()
+                .and_then(|ticket| ticket.url.as_deref())
+        })
+        .map(str::trim)
+        .filter(|url| url.starts_with("https://") || url.starts_with("http://"))
+        .map(str::to_owned);
     TaskRow {
         of: TaskOf::Task { id: card.id },
         section,
@@ -60,6 +92,11 @@ fn row(core: &Core, board: &Board, card: &Card) -> TaskRow {
         trigger_count,
         rule_count,
         suggested_rule_count,
+        summary,
+        result,
+        group,
+        stage,
+        external_url,
     }
 }
 

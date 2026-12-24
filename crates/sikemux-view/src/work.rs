@@ -446,6 +446,12 @@ pub struct WorkStreamItem {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub done_today: bool,
     pub one_line_summary: String,
+    /// Optional longer summary/context for the detail view (e.g. scrubbed teammate task details).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<String>,
+    /// Optional openable external link (e.g. PR or ticket URL) for items without a local source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -581,9 +587,13 @@ mod tests {
         assert_eq!(item.id, "#42");
         assert_eq!(item.state, WorkState::NeedsYou);
         assert_eq!(item.execution_host, None);
+        assert_eq!(item.details, None);
+        assert_eq!(item.external_url, None);
 
         let encoded = serde_json::to_string(&item).unwrap();
         assert!(!encoded.contains("\"executionHost\""));
+        assert!(!encoded.contains("\"details\""));
+        assert!(!encoded.contains("\"externalUrl\""));
 
         let mut with_host = item;
         with_host.execution_host = Some(WorkExecutionHost {

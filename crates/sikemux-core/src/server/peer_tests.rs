@@ -257,6 +257,11 @@ async fn agent_read_resolves_teammate_first_name_at_prefix_case_and_ambiguity() 
                 trigger_count: 0,
                 rule_count: 0,
                 suggested_rule_count: 0,
+                summary: None,
+                result: None,
+                group: None,
+                stage: None,
+                external_url: None,
             }],
             decisions: vec![],
             active: vec![SharedAgentIntent {
@@ -1254,4 +1259,89 @@ async fn teammate_task_holder_stays_consistent_between_agent_list_and_agent_read
             .unwrap()
             .contains("Nobody holds this task now."));
     }
+}
+
+#[tokio::test]
+async fn shared_board_carries_safe_task_details_and_scrubs_secrets() {
+    let (core, _dir, folder, _project_id, org_id, sales_key, _ai_key, _miq_key) =
+        setup_swishx_polyrepo_with_vikas("marketingiq").await;
+
+    let (safe_id, _) = board::add_card(
+        &core,
+        &folder,
+        &board::By::Person,
+        board::Adding {
+            title: "Implement Clone Step 1 Option A-Lazy".into(),
+            details: "Lazy-load clone manifest before checking out worktree".into(),
+            group: Some("Workspace".into()),
+            stage: Some("In review".into()),
+            ..board::Adding::default()
+        },
+        None,
+    )
+    .unwrap();
+    board::pull_seen(
+        &core,
+        &folder,
+        safe_id,
+        sikemux_calls::board::CardPull {
+            number: 77,
+            title: "Implement Clone Step 1".into(),
+            url: "https://github.com/swishx/marketingiq/pull/77".into(),
+            state: sikemux_calls::board::PullState::Open,
+            checks: Some(sikemux_view::workspace::PullChecks::Passing),
+            at: epoch_ms(),
+        },
+    );
+
+    let (secret_id, _) = board::add_card(
+        &core,
+        &folder,
+        &board::By::Person,
+        board::Adding {
+            title: "Rotate deploy webhook".into(),
+            details: "Use token sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789".into(),
+            group: Some("Ops".into()),
+            ..board::Adding::default()
+        },
+        None,
+    )
+    .unwrap();
+    let _ = board::change_card(
+        &core,
+        &folder,
+        &board::By::Person,
+        secret_id,
+        board::Changes {
+            result: Some("Rotated with ghp_1234567890abcdefghijklmnopqrstuvwxyz".into()),
+            ..board::Changes::default()
+        },
+    );
+
+    let shared =
+        serve::shared_board_for_test(&core, &org_id, "member-kishore", &sales_key).unwrap();
+    let safe_row = shared
+        .tasks
+        .iter()
+        .find(|row| row.of == TaskOf::Task { id: safe_id })
+        .expect("safe row shared");
+    assert_eq!(
+        safe_row.summary.as_deref(),
+        Some("Lazy-load clone manifest before checking out worktree")
+    );
+    assert_eq!(safe_row.group.as_deref(), Some("Workspace"));
+    assert_eq!(safe_row.stage.as_deref(), Some("In review"));
+    assert_eq!(
+        safe_row.external_url.as_deref(),
+        Some("https://github.com/swishx/marketingiq/pull/77")
+    );
+
+    let secret_row = shared
+        .tasks
+        .iter()
+        .find(|row| row.of == TaskOf::Task { id: secret_id })
+        .expect("secret row title is safe, body scrubbed");
+    assert_eq!(secret_row.summary, None, "secret details must be scrubbed");
+    assert_eq!(secret_row.result, None, "secret result must be scrubbed");
+    assert_eq!(secret_row.group.as_deref(), Some("Ops"));
 }

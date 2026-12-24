@@ -255,6 +255,11 @@ fn folds_all_five_work_states_baton_order_and_quiet_radar_counts() {
             trigger_count: 0,
             rule_count: 0,
             suggested_rule_count: 0,
+            summary: None,
+            result: None,
+            group: None,
+            stage: None,
+            external_url: None,
         },
     };
 
@@ -286,6 +291,11 @@ fn folds_all_five_work_states_baton_order_and_quiet_radar_counts() {
             trigger_count: 0,
             rule_count: 0,
             suggested_rule_count: 0,
+            summary: None,
+            result: None,
+            group: None,
+            stage: None,
+            external_url: None,
         },
     };
 
@@ -2458,4 +2468,431 @@ fn migrate_v9_to_v10_dedups_persisted_asked_duplicates_without_losing_commits() 
     // #3490 & #3491 have distinct commits -> both preserved.
     assert!(board.card(3490).is_ok());
     assert!(board.card(3491).is_ok());
+}
+
+#[test]
+fn teammate_task_id_never_collides_with_local_board_task_id() {
+    use crate::server::board_state::BoardParts;
+    use crate::server::parts::Parts;
+
+    let dir = tempfile::tempdir().unwrap();
+    let project_dir = dir.path().join("marketingiq");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let project_dir = sikemux_process::files::real_path(&project_dir).unwrap();
+    let project = project_dir.to_string_lossy().into_owned();
+
+    // Seed a local board containing local task #1312.
+    let boards_dir = dir.path().join("boards");
+    std::fs::create_dir_all(&boards_dir).unwrap();
+    let board_json = json!({
+        "version": 10,
+        "project": project,
+        "next": 1313,
+        "cards": [
+            {
+                "id": 1312,
+                "title": "Revert PR #3465 Need your input accordion focus order",
+                "details": "",
+                "status": "progress",
+                "at": DAY_100 - 10_000,
+                "updatedAt": DAY_100 - 5_000,
+                "actedAt": DAY_100 - 5_000
+            }
+        ]
+    });
+    std::fs::write(
+        boards_dir.join("marketingiq.json"),
+        serde_json::to_vec_pretty(&board_json).unwrap(),
+    )
+    .unwrap();
+
+    let core = Core::new(Default::default(), Some(dir.path())).unwrap();
+    let teammate_task = TeammateTask {
+        person: Teammate {
+            member: "mem-sujal".to_owned(),
+            name: "Sujal rajput".to_owned(),
+            picture: None,
+            you: false,
+        },
+        heard: DAY_100 - 1_000,
+        row: TaskRow {
+            of: TaskOf::Task { id: 1312 },
+            section: TaskSection::Moving,
+            title: "Implement Clone Step 1 Option A-Lazy".to_owned(),
+            fact: None,
+            holder: None,
+            since: DAY_100 - 4_000,
+            dropped: None,
+            asked: true,
+            proof: None,
+            task_id: Some(1312),
+            work_id: Some("#1312".to_owned()),
+            ask_ids: Vec::new(),
+            needs_you: false,
+            lifecycle: sikemux_view::work::WorkLifecycle::Finite,
+            standing: None,
+            trigger_count: 0,
+            rule_count: 0,
+            suggested_rule_count: 0,
+            summary: None,
+            result: None,
+            group: None,
+            stage: None,
+            external_url: None,
+        },
+    };
+    let teammate_call = TeammateTask {
+        person: Teammate {
+            member: "mem-sujal".to_owned(),
+            name: "Sujal rajput".to_owned(),
+            picture: None,
+            you: false,
+        },
+        heard: DAY_100 - 1_000,
+        row: TaskRow {
+            of: TaskOf::Call {
+                id: "call-1312".to_owned(),
+            },
+            section: TaskSection::ForYou,
+            title: "Approve remote schema change".to_owned(),
+            fact: None,
+            holder: None,
+            since: DAY_100 - 3_000,
+            dropped: None,
+            asked: false,
+            proof: None,
+            task_id: Some(1312),
+            work_id: Some("#1312".to_owned()),
+            ask_ids: vec!["call-1312".to_owned()],
+            needs_you: true,
+            lifecycle: sikemux_view::work::WorkLifecycle::Finite,
+            standing: None,
+            trigger_count: 0,
+            rule_count: 0,
+            suggested_rule_count: 0,
+            summary: None,
+            result: None,
+            group: None,
+            stage: None,
+            external_url: None,
+        },
+    };
+
+    let view = work_stream(
+        &core,
+        &project,
+        WorkFoldContext {
+            now_ms: DAY_100,
+            teammate_tasks: vec![teammate_task.clone(), teammate_call],
+            ..WorkFoldContext::default()
+        },
+    );
+
+    let local = view.find("task:1312").expect("local #1312 present");
+    assert_eq!(local.task_id, Some(1312));
+    assert_eq!(
+        local.title,
+        "Revert PR #3465 Need your input accordion focus order"
+    );
+
+    let remote_task = view
+        .find("teammate:mem-sujal:task:1312")
+        .expect("teammate #1312 present");
+    assert_eq!(remote_task.task_id, None);
+    assert_eq!(remote_task.ask_id, None);
+    assert_eq!(remote_task.title, "Implement Clone Step 1 Option A-Lazy");
+
+    let remote_call = view
+        .find("teammate:mem-sujal:call:call-1312")
+        .expect("teammate call present");
+    assert_eq!(remote_call.task_id, None);
+    assert_eq!(remote_call.ask_id, None);
+
+    // Even when a project has NO local #1312, detail_sync(work_id: 1312) must not return
+    // the teammate's remote #1312.
+    let share_key = format!("folder:{project}");
+    core.peer().keep_board_for_test(
+        None,
+        "org-swishx".to_owned(),
+        teammate_task.person.clone(),
+        share_key,
+        DAY_100,
+        sikemux_accounts::peer::SharedBoard {
+            tasks: vec![teammate_task.row],
+            ..Default::default()
+        },
+    );
+    let detail_local = crate::server::work::detail_sync(
+        &core,
+        sikemux_calls::work::WorkDetailParams {
+            project: project.clone(),
+            work_id: 1312,
+            run_limit: None,
+        },
+    )
+    .expect("resolves local #1312");
+    assert_eq!(detail_local.item.id, "task:1312");
+    assert_eq!(
+        detail_local.item.title,
+        "Revert PR #3465 Need your input accordion focus order"
+    );
+
+    // Remove local #1312 and ensure detail_sync does not fall back to teammate's #1312.
+    {
+        let mut state = core.boards().state.locked();
+        if let Some(board) = state.of_mut(&project) {
+            board.cards.clear();
+        }
+    }
+    let detail_missing = crate::server::work::detail_sync(
+        &core,
+        sikemux_calls::work::WorkDetailParams {
+            project,
+            work_id: 1312,
+            run_limit: None,
+        },
+    );
+    assert!(
+        detail_missing.is_err(),
+        "teammate #1312 must never resolve as local work #1312"
+    );
+}
+
+#[test]
+fn teammate_task_surfaces_rich_holder_facts_details_result_and_proof() {
+    use sikemux_view::task_list::{TaskFact, TaskHolder};
+    use sikemux_view::workspace::PullChecks;
+
+    let core = Core::new(Default::default(), None).unwrap();
+    let sujal = Teammate {
+        member: "mem-sujal".to_owned(),
+        name: "Sujal rajput".to_owned(),
+        picture: None,
+        you: false,
+    };
+
+    // 1. Active teammate task with agent holder + CLI, PR fact, proof, details, group/stage, URL.
+    let active_rich = TeammateTask {
+        person: sujal.clone(),
+        heard: DAY_100 - 1_000,
+        row: TaskRow {
+            of: TaskOf::Task { id: 1312 },
+            section: TaskSection::Moving,
+            title: "Implement Clone Step 1 Option A-Lazy".to_owned(),
+            fact: Some(TaskFact::Pull {
+                number: 42,
+                checks: Some(PullChecks::Passing),
+            }),
+            holder: Some(TaskHolder {
+                agent_id: "agent-shizuru".to_owned(),
+                name: "Shizuru".to_owned(),
+                cli: Some("claude".to_owned()),
+                face: None,
+            }),
+            since: DAY_100 - 20_000,
+            dropped: None,
+            asked: false,
+            proof: Some(ProofBadge {
+                state: ProofState::Verified,
+                tier: RiskTier::Standard,
+                kind: ProofKind::ProjectCheck,
+                label: "14/14 clone tests passed".to_owned(),
+                passed: 14,
+                failed: 0,
+                ran_at: DAY_100 - 5_000,
+                commit: Some("abc1234".to_owned()),
+                receipt_id: None,
+            }),
+            task_id: Some(1312),
+            work_id: Some("#1312".to_owned()),
+            ask_ids: Vec::new(),
+            needs_you: false,
+            lifecycle: sikemux_view::work::WorkLifecycle::Finite,
+            standing: None,
+            trigger_count: 0,
+            rule_count: 0,
+            suggested_rule_count: 0,
+            summary: Some("Lazy-load workspace clone metadata before materializing files".into()),
+            result: None,
+            group: Some("Workspace".into()),
+            stage: Some("In review".into()),
+            external_url: Some("https://github.com/swishx/marketingiq/pull/42".into()),
+        },
+    };
+
+    // 2. Completed teammate task with result, landed commit fact, proof, and details.
+    let done_rich = TeammateTask {
+        person: sujal.clone(),
+        heard: DAY_100 - 500,
+        row: TaskRow {
+            of: TaskOf::Task { id: 1313 },
+            section: TaskSection::Finished,
+            title: "Optimize clone indexing".to_owned(),
+            fact: Some(TaskFact::Landed {
+                sha: "deadbeef123456".to_owned(),
+                checks: Some(PullChecks::Passing),
+            }),
+            holder: None,
+            since: DAY_100 - 2_000,
+            dropped: None,
+            asked: false,
+            proof: Some(ProofBadge {
+                state: ProofState::Verified,
+                tier: RiskTier::Standard,
+                kind: ProofKind::ProjectCheck,
+                label: "Benchmarks 3x faster".to_owned(),
+                passed: 3,
+                failed: 0,
+                ran_at: DAY_100 - 1_500,
+                commit: Some("deadbeef".to_owned()),
+                receipt_id: None,
+            }),
+            task_id: Some(1313),
+            work_id: Some("#1313".to_owned()),
+            ask_ids: Vec::new(),
+            needs_you: false,
+            lifecycle: sikemux_view::work::WorkLifecycle::Finite,
+            standing: None,
+            trigger_count: 0,
+            rule_count: 0,
+            suggested_rule_count: 0,
+            summary: Some("Switch clone indexer to incremental scan".into()),
+            result: Some("Merged lazy indexer with 3x speedup".into()),
+            group: None,
+            stage: None,
+            external_url: None,
+        },
+    };
+
+    // 3. Queued teammate task (unassigned) + legacy JSON row deserialized without new fields.
+    let legacy_row: TaskRow = serde_json::from_value(json!({
+        "of": { "kind": "task", "id": 1314 },
+        "section": "queued",
+        "title": "Audit retry backoff",
+        "fact": { "kind": "nobodySince", "at": DAY_100 - 10_000 },
+        "since": DAY_100 - 10_000
+    }))
+    .expect("legacy TaskRow JSON deserializes cleanly");
+    let queued_legacy = TeammateTask {
+        person: sujal.clone(),
+        heard: DAY_100 - 500,
+        row: legacy_row,
+    };
+
+    // 4. Waiting on teammate's input (ForYou / needs_you).
+    let waiting_input = TeammateTask {
+        person: sujal,
+        heard: DAY_100 - 500,
+        row: TaskRow {
+            of: TaskOf::Task { id: 1315 },
+            section: TaskSection::ForYou,
+            title: "Pick cache eviction policy".to_owned(),
+            fact: Some(TaskFact::Call {
+                choices: 2,
+                page: false,
+                pictures: 0,
+            }),
+            holder: Some(TaskHolder {
+                agent_id: "agent-chief".to_owned(),
+                name: "Chief".to_owned(),
+                cli: Some("claude".to_owned()),
+                face: None,
+            }),
+            since: DAY_100 - 6_000,
+            dropped: None,
+            asked: false,
+            proof: None,
+            task_id: Some(1315),
+            work_id: Some("#1315".to_owned()),
+            ask_ids: vec!["call-9".to_owned()],
+            needs_you: true,
+            lifecycle: sikemux_view::work::WorkLifecycle::Finite,
+            standing: None,
+            trigger_count: 0,
+            rule_count: 0,
+            suggested_rule_count: 0,
+            summary: None,
+            result: None,
+            group: None,
+            stage: None,
+            external_url: None,
+        },
+    };
+
+    let view = work_stream(
+        &core,
+        PROJECT,
+        WorkFoldContext {
+            now_ms: DAY_100,
+            teammate_tasks: vec![active_rich, done_rich, queued_legacy, waiting_input],
+            ..WorkFoldContext::default()
+        },
+    );
+
+    let active = view.find("teammate:mem-sujal:task:1312").unwrap();
+    assert_eq!(active.task_id, None);
+    assert_eq!(active.state, WorkState::WithOthers);
+    assert_eq!(active.owner.as_deref(), Some("Sujal rajput"));
+    assert_eq!(active.group.as_deref(), Some("Workspace"));
+    assert_eq!(active.stage.as_deref(), Some("In review"));
+    assert_eq!(
+        active.external_url.as_deref(),
+        Some("https://github.com/swishx/marketingiq/pull/42")
+    );
+    assert_eq!(
+        active.proof_summary.as_deref(),
+        Some("14/14 clone tests passed")
+    );
+    assert_eq!(
+        active.details.as_deref(),
+        Some("Lazy-load workspace clone metadata before materializing files")
+    );
+    assert!(active.one_line_summary.contains("@Shizuru (claude)"));
+    assert!(active.one_line_summary.contains("PR #42 (checks passing)"));
+    assert_ne!(active.one_line_summary, "With Sujal rajput");
+    assert!(active
+        .baton_history
+        .iter()
+        .all(|hop| hop.summary != "Working on item" && !hop.agent));
+    assert!(active.baton_history.iter().any(|hop| {
+        hop.summary.contains("@Shizuru (claude)") && hop.summary.contains("PR #42 (checks passing)")
+    }));
+    assert!(active
+        .baton_history
+        .iter()
+        .any(|hop| hop.summary.contains("Lazy-load workspace clone metadata")));
+
+    let done = view.find("teammate:mem-sujal:task:1313").unwrap();
+    assert_eq!(done.task_id, None);
+    assert_eq!(done.state, WorkState::Done);
+    assert!(done
+        .one_line_summary
+        .contains("Merged lazy indexer with 3x speedup"));
+    assert!(done
+        .one_line_summary
+        .contains("Landed deadbee (checks passing)"));
+    assert_eq!(
+        done.details.as_deref(),
+        Some("Switch clone indexer to incremental scan")
+    );
+    assert!(done
+        .baton_history
+        .iter()
+        .any(|hop| hop.summary.contains("Merged lazy indexer with 3x speedup")));
+
+    let queued = view.find("teammate:mem-sujal:task:1314").unwrap();
+    assert_eq!(queued.task_id, None);
+    assert!(queued.one_line_summary.contains("Queued (unassigned)"));
+    assert!(queued
+        .baton_history
+        .iter()
+        .all(|hop| hop.summary != "Working on item"));
+
+    let waiting = view.find("teammate:mem-sujal:task:1315").unwrap();
+    assert_eq!(waiting.task_id, None);
+    assert!(waiting.one_line_summary.contains("Waiting on Sujal rajput"));
+    assert!(waiting.one_line_summary.contains("@Chief (claude)"));
+    assert!(waiting
+        .one_line_summary
+        .contains("Needs decision (2 options)"));
 }

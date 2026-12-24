@@ -86,6 +86,11 @@ fn call_row(call: &PersonCall) -> TaskRow {
         trigger_count: 0,
         rule_count: 0,
         suggested_rule_count: 0,
+        summary: None,
+        result: None,
+        group: None,
+        stage: None,
+        external_url: None,
     }
 }
 
