@@ -23,12 +23,13 @@ use crate::server::changed::ChangedCore;
 use crate::server::changed::What;
 use crate::server::remote_state::RemoteParts;
 use crate::server::workspace_state::WorkspaceParts;
-pub use allowance::refresh as refresh_allowance;
-pub use code::sign_in_by_code;
+pub use allowance::{refresh as refresh_allowance, refresh_on as refresh_allowance_on};
+pub use code::{sign_in_by_code, sign_in_by_code_on};
 pub use orgs::{
     autonomy_policy, autonomy_policy_verified, canonical_policy_payload, policy as org_policy,
-    refresh as refresh_orgs, verify_policy_record, OrgAutonomyPolicyRecord, OrgPolicy,
-    PolicySigningKeys, PolicyVerification, DEFAULT_OFFLINE_GRACE_SECS,
+    refresh as refresh_orgs, refresh_on as refresh_orgs_on, verify_policy_record,
+    OrgAutonomyPolicyRecord, OrgPolicy, PolicySigningKeys, PolicyVerification,
+    DEFAULT_OFFLINE_GRACE_SECS,
 };
 pub use server_config::{
     get as server_config, load_and_apply as load_server_config, set as set_server_config,
@@ -37,7 +38,7 @@ pub use sikemux_calls::account::AccountPictureParams;
 pub use sikemux_calls::account::{JoinedOrg, SeatFoldLink, SignInCode, SignInPage};
 use std::collections::HashMap;
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -57,10 +58,11 @@ use crate::accounts::protocol::{
 use sikemux_view::device::{AccountInfo, AccountOrg};
 use sikemux_wire::protocol::HostRegistration;
 
-use self::api::as_host;
+use self::api::as_host_on;
 use super::access::Peer;
 use super::changed::Topic;
 use super::join::NAME_LIMIT;
+use super::registry::ServerContext;
 use super::remote_image::PictureData;
 use super::{remote, Core, CoreError, CoreResult};
 use crate::accounts::feature_name;
@@ -89,15 +91,6 @@ pub(super) const FOLDER: &str = "account";
 const KEY_SERVICE: &str = "sikemux-account";
 #[cfg(any(test, feature = "testing"))]
 const KEY_SERVICE: &str = "sikemux-account-test";
-
-/// Dev builds keep their own account entry, as they run their own core.
-fn key_account() -> &'static str {
-    if cfg!(debug_assertions) {
-        "dev"
-    } else {
-        "default"
-    }
-}
 
 /// Who signed this host in from the browser.
 #[derive(Clone, Serialize, Deserialize)]
@@ -249,33 +242,38 @@ fn decode_saved(text: &str) -> Option<Saved> {
     serde_json::from_slice(&URL_SAFE_NO_PAD.decode(text.trim()).ok()?).ok()
 }
 
-async fn saved(core: &Core) -> Option<Saved> {
-    if let Some(saved) = core.account().saved.locked().clone() {
+async fn saved_on(server: &ServerContext) -> Option<Saved> {
+    if let Some(saved) = server.account.saved.locked().clone() {
         return saved;
     }
-    let read = tokio::task::spawn_blocking(|| sikemux_keychain::read(KEY_SERVICE, key_account()))
+    let key_acct = server.keychain_account();
+    let read = tokio::task::spawn_blocking(move || sikemux_keychain::read(KEY_SERVICE, &key_acct))
         .await
         .ok()
         .and_then(Result::ok)
         .flatten()
         .and_then(|text| decode_saved(&text));
-    *core.account().saved.locked() = Some(read.clone());
+    *server.account.saved.locked() = Some(read.clone());
     read
 }
 
-async fn keep_saved(core: &Core, saved: Option<Saved>) -> CoreResult<()> {
+async fn keep_saved_on(server: &ServerContext, saved: Option<Saved>) -> CoreResult<()> {
     if saved.is_none() {
-        eprintln!("sikemux core: deleting the saved sign-in from the keychain");
+        eprintln!(
+            "sikemux core: deleting the saved sign-in from the keychain for {}",
+            server.server_id
+        );
     }
     let text = saved.as_ref().map(encode_saved).transpose()?;
+    let key_acct = server.keychain_account();
     tokio::task::spawn_blocking(move || match text {
-        Some(text) => sikemux_keychain::write(KEY_SERVICE, key_account(), &text),
-        None => sikemux_keychain::delete(KEY_SERVICE, key_account()),
+        Some(text) => sikemux_keychain::write(KEY_SERVICE, &key_acct, &text),
+        None => sikemux_keychain::delete(KEY_SERVICE, &key_acct),
     })
     .await
     .map_err(|error| CoreError::from(error.to_string()))?
     .map_err(|error| CoreError::from(error.to_string()))?;
-    *core.account().saved.locked() = Some(saved);
+    *server.account.saved.locked() = Some(saved);
     Ok(())
 }
 
@@ -285,45 +283,62 @@ fn released(owner: Option<&str>, has_key: bool, user_id: &str) -> bool {
     has_key && owner != Some(user_id)
 }
 
-fn folder(core: &Core) -> Option<PathBuf> {
-    Some(core.data_dir().as_ref()?.join(FOLDER))
+pub(crate) fn folder(core: &Core) -> Option<PathBuf> {
+    folder_for(core, &core.servers().primary())
 }
 
-async fn forget(core: &Core) -> CoreResult<()> {
-    keep_saved(core, None).await?;
-    if let Some(folder) = folder(core) {
+pub(crate) fn folder_for(core: &Core, server: &ServerContext) -> Option<PathBuf> {
+    if let Some(dir) = &server.account_dir {
+        return Some(dir.clone());
+    }
+    server
+        .is_primary()
+        .then(|| core.data_dir().as_ref().map(|dir| dir.join(FOLDER)))
+        .flatten()
+}
+
+pub async fn forget_on(core: &Core, server: &ServerContext) -> CoreResult<()> {
+    keep_saved_on(server, None).await?;
+    if let Some(folder) = folder_for(core, server) {
         profile::forget(&folder).await?;
     }
     Ok(())
 }
 
-/// Works out what clients show of the account again, and tells them when it
+/// Works out what clients show of the primary account again, and tells them when it
+/// changed.
+pub async fn show(core: &Core) {
+    show_on(core, &core.servers().primary()).await;
+}
+
+/// Works out what clients show of `server`'s account again, and tells them when it
 /// changed. A sign-in the account let go of while the host was not looking
 /// is forgotten here.
-pub async fn show(core: &Core) {
-    let owner = core.remote().owner();
-    let mut saved = saved(core).await;
-    let has_key = core.remote().host_key().is_some();
+pub async fn show_on(core: &Core, server: &ServerContext) {
+    let owner = server.remote.owner();
+    let mut saved = saved_on(server).await;
+    let has_key = server.remote.host_key().is_some();
     if saved
         .as_ref()
         .is_some_and(|saved| released(owner.as_deref(), has_key, &saved.user_id))
     {
         eprintln!(
-            "sikemux core: the account no longer owns this host, so its saved sign-in is forgotten"
+            "sikemux core: the account on {} no longer owns this host, so its saved sign-in is forgotten",
+            server.server_id
         );
-        if let Err(error) = forget(core).await {
+        if let Err(error) = forget_on(core, server).await {
             eprintln!("sikemux core: could not forget the account: {error}");
         }
         saved = None;
     }
     if owner.is_none() {
-        *core.account().last_fold_id.locked() = None;
+        *server.account.last_fold_id.locked() = None;
     }
-    let last_fold_id = core.account().last_fold_id.locked().clone();
-    let pending_approval_reason = core.account().pending_approval_reason();
+    let last_fold_id = server.account.last_fold_id.locked().clone();
+    let pending_approval_reason = server.account.pending_approval_reason();
     let pending_approval = pending_approval_reason.is_some();
     let mut orgs_heard = false;
-    let shown = match (owner, folder(core)) {
+    let shown = match (owner, folder_for(core, server)) {
         (None, _) => None,
         (Some(owner), Some(folder)) => {
             let profile = profile::read(&folder)
@@ -342,14 +357,14 @@ pub async fn show(core: &Core) {
                 None => (None, saved_email, false),
             };
             let allowance = allowance::read(&folder, &owner).await;
-            let orgs = orgs::read(&folder, &owner).await;
+            let orgs = orgs::read_for(server, &folder, &owner).await;
             orgs_heard = orgs.is_some();
             Some(AccountInfo {
                 name,
                 email,
                 picture_hash,
                 staff,
-                flags: flags::resolve(staff, &core.remote().flags_off()),
+                flags: flags::resolve(staff, &server.remote.flags_off()),
                 features: allowance
                     .map(|allowance| allowance.features.into_iter().map(feature_name).collect()),
                 orgs: orgs.unwrap_or_default(),
@@ -372,10 +387,10 @@ pub async fn show(core: &Core) {
         }),
     };
     let changed = {
-        let mut kept = core.account().shown.locked();
+        let mut kept = server.account.shown.locked();
         let changed = *kept != shown;
         *kept = shown;
-        (core.account().orgs_heard).store(orgs_heard, Ordering::Release);
+        (server.account.orgs_heard).store(orgs_heard, Ordering::Release);
         changed
     };
     if changed {
@@ -385,7 +400,7 @@ pub async fn show(core: &Core) {
     }
 }
 
-/// Shows the account once the core is up, then asks the account service for
+/// Shows the accounts once the core is up, then asks each signed-in server for
 /// the name and picture again whenever the cached ones are a few hours old.
 pub fn start(core: &Arc<Core>) {
     let core = Arc::downgrade(core);
@@ -395,16 +410,18 @@ pub fn start(core: &Arc<Core>) {
             let Some(alive) = core.upgrade() else {
                 return;
             };
-            refresh_profile(&alive).await;
-            devices::keep_name_current(&alive).await;
+            for server in alive.servers().list() {
+                refresh_profile_on(&alive, &server).await;
+                devices::keep_name_current_on(&alive, &server).await;
+            }
             drop(alive);
             tokio::time::sleep(PROFILE_RETRY).await;
         }
     });
 }
 
-/// Passes the computer's new name on soon after the person renames it: to the account, which
-/// tells the other devices and hosts, and to the devices paired here.
+/// Passes the computer's new name on soon after the person renames it: to every signed-in server,
+/// which tells the other devices and hosts, and to the devices paired here.
 fn follow_renames(core: std::sync::Weak<Core>) {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(RENAME_CHECK);
@@ -415,54 +432,71 @@ fn follow_renames(core: std::sync::Weak<Core>) {
                 return;
             };
             if let Ok(Some(_)) = tokio::task::spawn_blocking(super::host::renamed).await {
-                devices::keep_name_current(&alive).await;
+                for server in alive.servers().list() {
+                    devices::keep_name_current_on(&alive, &server).await;
+                }
                 remote::announce(&alive);
             }
         }
     });
 }
 
-async fn refresh_profile(core: &Core) {
-    let (Some(owner), Some(folder)) = (core.remote().owner(), folder(core)) else {
-        show(core).await;
+async fn refresh_profile_on(core: &Core, server: &ServerContext) {
+    let (Some(owner), Some(folder)) = (server.remote.owner(), folder_for(core, server)) else {
+        show_on(core, server).await;
         return;
     };
     let stale = profile::read(&folder)
         .await
         .filter(|profile| profile.user_id == owner)
         .is_none_or(|profile| profile.is_stale(profile::now()));
-    let tried_lately = core
-        .account()
+    let tried_lately = server
+        .account
         .profile_tried
         .locked()
         .is_some_and(|at| at.elapsed() < PROFILE_RETRY);
     if stale && !tried_lately {
-        *core.account().profile_tried.locked() = Some(Instant::now());
+        *server.account.profile_tried.locked() = Some(Instant::now());
         if let Ok(account) =
-            as_host::<AccountProfile>(core, Method::GET, "/v1/account/profile", None).await
+            as_host_on::<AccountProfile>(core, server, Method::GET, "/v1/account/profile", None)
+                .await
         {
             let fresh = profile::from_account(account, owner, profile::now());
             let _ = profile::save(&folder, &fresh).await;
         }
     }
-    show(core).await;
+    show_on(core, server).await;
 }
 
-/// The account's picture, while `hash` names the one cached.
+/// The account's picture, while `hash` names the one cached on any configured server.
 pub async fn picture(core: &Core, hash: &str) -> Option<PictureData> {
-    let (mime, bytes) = profile::picture(&folder(core)?, hash).await?;
-    Some(PictureData {
-        mime: mime.to_string(),
-        data: STANDARD.encode(bytes),
-    })
+    for server in core.servers().list() {
+        let Some(dir) = folder_for(core, &server) else {
+            continue;
+        };
+        if let Some((mime, bytes)) = profile::picture(&dir, hash).await {
+            return Some(PictureData {
+                mime: mime.to_string(),
+                data: STANDARD.encode(bytes),
+            });
+        }
+    }
+    None
 }
 
 pub async fn org_logo(core: &Core, id: &str) -> Option<PictureData> {
-    let (mime, bytes) = orgs::logo(&folder(core)?, id).await?;
-    Some(PictureData {
-        mime: mime.to_string(),
-        data: STANDARD.encode(bytes),
-    })
+    for server in core.servers().list() {
+        let Some(dir) = folder_for(core, &server) else {
+            continue;
+        };
+        if let Some((mime, bytes)) = orgs::logo(&dir, id).await {
+            return Some(PictureData {
+                mime: mime.to_string(),
+                data: STANDARD.encode(bytes),
+            });
+        }
+    }
+    None
 }
 
 fn authorize_url(redirect: &str, state: &str, challenge: &str) -> String {
@@ -478,21 +512,41 @@ fn authorize_url(redirect: &str, state: &str, challenge: &str) -> String {
     format!("{CLERK}/oauth/authorize?{query}")
 }
 
-/// Starts a browser sign-in, in place of any under way, and answers with the
-/// address the person signs in at, which the client opens in their browser.
-/// The browser must run on this host, since it hands back to a listener here.
+/// Starts a browser sign-in on the primary server, in place of any under way, and answers with
+/// the address the person signs in at, which the client opens in their browser.
 pub async fn sign_in(core: &Arc<Core>, peer: Peer) -> CoreResult<SignInPage> {
-    sikemux_keychain::ready().map_err(|error| CoreError::from(error.to_string()))?;
-    core.account().clear_pending_approval();
+    let server = core.servers().primary();
+    sign_in_on(core, &server, peer).await
+}
 
-    let api_base = crate::accounts::api_base();
-    let discovered = match crate::accounts::auth_config::fetch_auth_config(&api_base).await {
+/// Starts a browser sign-in (Clerk or OIDC PKCE) on a specific `server`.
+/// Multiple servers can sign in concurrently using independent loopback listeners and auth modes.
+pub async fn sign_in_on(
+    core: &Arc<Core>,
+    server: &Arc<ServerContext>,
+    peer: Peer,
+) -> CoreResult<SignInPage> {
+    sikemux_keychain::ready().map_err(|error| CoreError::from(error.to_string()))?;
+    server.account.clear_pending_approval();
+
+    let api_base = server.api_origin();
+    let ca_path = server.extra_ca_certs();
+    let discovered = match crate::accounts::auth_config::fetch_auth_config_for(
+        &api_base,
+        ca_path.as_deref().map(Path::new),
+    )
+    .await
+    {
         Ok(config) => {
-            server_config::record_discovery(core, &config).await;
+            server.update_from_auth_config(&config);
+            let _ = core.servers().persist();
+            if server.is_primary() {
+                server_config::record_discovery(core, &config).await;
+            }
             Some(config)
         }
         Err(error) => {
-            if api_base != crate::accounts::default_api_base() {
+            if !server.is_cloud() || api_base != crate::accounts::default_api_base() {
                 return Err(CoreError::from(error));
             }
             None
@@ -500,7 +554,7 @@ pub async fn sign_in(core: &Arc<Core>, peer: Peer) -> CoreResult<SignInPage> {
     };
 
     let refused = |error: LoopbackError| CoreError::from(error.0);
-    let signed_in = format!("{}/signed-in", crate::accounts::app_base());
+    let signed_in = format!("{}/signed-in", server.app_origin().trim_end_matches('/'));
     let callback = Callback::bind_any(
         "/callback",
         Finish::Redirect {
@@ -526,21 +580,30 @@ pub async fn sign_in(core: &Arc<Core>, peer: Peer) -> CoreResult<SignInPage> {
         None => authorize_url(callback.redirect_uri(), &state, &challenge(&verifier)),
     };
     let signing = core.clone();
-    take_off(core, async move {
-        finish(&signing, &peer, &callback, &state, &verifier).await
+    let server_signing = server.clone();
+    take_off_on(server, async move {
+        finish_on(
+            &signing,
+            &server_signing,
+            &peer,
+            &callback,
+            &state,
+            &verifier,
+        )
+        .await
     });
     Ok(SignInPage { url })
 }
 
-/// Runs `signing` as the sign-in under way, in place of any other, until it ends, is
+/// Runs `signing` as the sign-in under way on `server`, in place of any other, until it ends, is
 /// cancelled or runs out of time.
-fn take_off(
-    core: &Arc<Core>,
+fn take_off_on(
+    server: &ServerContext,
     signing: impl Future<Output = Result<AccountInfo, String>> + Send + 'static,
 ) {
     let (cancel, cancelled) = oneshot::channel();
     let (done, finished) = watch::channel(None);
-    if let Some(previous) = core.account().flight.locked().replace(Flight {
+    if let Some(previous) = server.account.flight.locked().replace(Flight {
         cancel,
         done: finished,
     }) {
@@ -556,10 +619,16 @@ fn take_off(
     });
 }
 
-/// Waits for the sign-in under way, and answers with the account it signed in to.
+/// Waits for the sign-in under way on the primary server, and answers with the account it signed
+/// in to.
 pub async fn sign_in_finished(core: &Core) -> CoreResult<AccountInfo> {
-    let mut done = core
-        .account()
+    sign_in_finished_on(&core.servers().primary()).await
+}
+
+/// Waits for the sign-in under way on `server`.
+pub async fn sign_in_finished_on(server: &ServerContext) -> CoreResult<AccountInfo> {
+    let mut done = server
+        .account
         .flight
         .locked()
         .as_ref()
@@ -577,40 +646,59 @@ pub async fn sign_in_finished(core: &Core) -> CoreResult<AccountInfo> {
 }
 
 pub fn cancel_sign_in(core: &Core) {
-    if let Some(flight) = core.account().flight.locked().take() {
+    cancel_sign_in_on(&core.servers().primary());
+}
+
+pub fn cancel_sign_in_on(server: &ServerContext) {
+    if let Some(flight) = server.account.flight.locked().take() {
         let _ = flight.cancel.send(());
     }
 }
 
-/// Takes this host off the account and turns remote access off, then forgets
-/// the account here. The core tells the account, now or once it is back
-/// online. Paired devices stay: they are the host's own list, approved one by
-/// one.
+/// Takes this host off the primary account and turns remote access off, then forgets
+/// the account here.
 pub async fn sign_out(core: &Arc<Core>, peer: &Peer) -> CoreResult<()> {
-    *core.account().last_fold_id.locked() = None;
-    core.account().clear_pending_approval();
-    core.account().set_autonomy_policies(HashMap::new());
-    core.account().set_orgs_policy_reachable(true);
-    core.account().set_orgs_policy_corrupt(false);
-    core.account().max_policy_versions.locked().clear();
-    remote::set_owner(core, None, peer).await?;
-    forget(core).await?;
-    show(core).await;
+    let server = core.servers().primary();
+    sign_out_on(core, &server, peer).await
+}
+
+/// Takes this host off `server`'s account without disturbing any other server's plane.
+pub async fn sign_out_on(
+    core: &Arc<Core>,
+    server: &Arc<ServerContext>,
+    peer: &Peer,
+) -> CoreResult<()> {
+    cancel_sign_in_on(server);
+    *server.account.last_fold_id.locked() = None;
+    server.account.clear_pending_approval();
+    server.account.set_autonomy_policies(HashMap::new());
+    server.account.set_orgs_policy_reachable(true);
+    server.account.set_orgs_policy_corrupt(false);
+    server.account.max_policy_versions.locked().clear();
+    remote::set_owner_on(core, server, None, peer).await?;
+    forget_on(core, server).await?;
+    show_on(core, server).await;
     Ok(())
 }
 
 pub async fn note_fold_done(core: &Core, fold_id: String) {
-    *core.account().last_fold_id.locked() = Some(fold_id);
-    show(core).await;
+    note_fold_done_on(core, &core.servers().primary(), fold_id).await;
+}
+
+pub async fn note_fold_done_on(core: &Core, server: &ServerContext, fold_id: String) {
+    *server.account.last_fold_id.locked() = Some(fold_id);
+    show_on(core, server).await;
 }
 
 pub async fn start_seat_fold(core: &Core) -> CoreResult<SeatFoldLink> {
+    let server = core.servers().primary();
     let body = serde_json::to_value(FoldStart {
         why: FoldWhy::Seat,
         invite_token: None,
     })?;
-    let intent: FoldIntent = as_host(core, Method::POST, "/v1/account/folds", Some(body)).await?;
-    let base = crate::accounts::app_base();
+    let intent: FoldIntent =
+        as_host_on(core, &server, Method::POST, "/v1/account/folds", Some(body)).await?;
+    let base = server.app_origin();
     let url = format!(
         "{}/folds/{}#{}",
         base.trim_end_matches('/'),
@@ -625,18 +713,20 @@ pub async fn start_seat_fold(core: &Core) -> CoreResult<SeatFoldLink> {
 }
 
 pub async fn join_org(core: &Core, token: String) -> CoreResult<JoinedOrg> {
+    let server = core.servers().primary();
     let body = serde_json::to_value(OrgJoin { token })?;
-    let org: Org = as_host(core, Method::POST, "/v1/orgs/join", Some(body)).await?;
-    orgs::refresh(core).await;
-    allowance::refresh(core).await;
+    let org: Org = as_host_on(core, &server, Method::POST, "/v1/orgs/join", Some(body)).await?;
+    orgs::refresh_on(core, &server).await;
+    allowance::refresh_on(core, &server).await;
     Ok(JoinedOrg {
-        id: org.id,
+        id: server.canonical_org_id(&org.id),
         name: org.name,
     })
 }
 
-async fn finish(
+async fn finish_on(
     core: &Arc<Core>,
+    server: &Arc<ServerContext>,
     peer: &Peer,
     callback: &Callback,
     state: &str,
@@ -647,24 +737,25 @@ async fn finish(
         .await
         .map_err(|error| format!("sign-in was not finished: {}", error.0))?;
     let code = landed.code().to_owned();
-    let joined = join(core, peer, code, callback.redirect_uri(), verifier).await;
+    let joined = join_on(core, server, peer, code, callback.redirect_uri(), verifier).await;
     landed
         .answer(joined.as_ref().map(drop).map_err(String::clone))
         .await;
     joined
 }
 
-/// Joins this host to the account whose sign-in gave `code`.
-async fn join(
+/// Joins this host to the account whose sign-in gave `code` on `server`.
+async fn join_on(
     core: &Arc<Core>,
+    server: &Arc<ServerContext>,
     peer: &Peer,
     code: String,
     redirect_uri: &str,
     verifier: &str,
 ) -> Result<AccountInfo, String> {
-    let user_id = register_host(core, peer, code, redirect_uri, verifier).await?;
-    keep_saved(
-        core,
+    let user_id = register_host_on(core, server, peer, code, redirect_uri, verifier).await?;
+    keep_saved_on(
+        server,
         Some(Saved {
             user_id: user_id.clone(),
             email: None,
@@ -672,49 +763,54 @@ async fn join(
     )
     .await
     .map_err(|error| error.to_string())?;
-    if let Err(error) = remote::set_owner(core, Some(user_id.clone()), peer).await {
-        let _ = keep_saved(core, None).await;
+    if let Err(error) = remote::set_owner_on(core, server, Some(user_id.clone()), peer).await {
+        let _ = keep_saved_on(server, None).await;
         return Err(error.to_string());
     }
-    if let Some(email) = fetch_profile(core, &user_id).await {
-        keep_saved(core, Some(Saved { user_id, email }))
+    if let Some(email) = fetch_profile_on(core, server, &user_id).await {
+        keep_saved_on(server, Some(Saved { user_id, email }))
             .await
             .map_err(|error| error.to_string())?;
     }
-    signed_in(core).await
+    signed_in_on(core, server).await
 }
 
-/// Reads the name and picture of the account this host just signed in to, and answers
+/// Reads the name and picture of the account this host just signed in to on `server`, and answers
 /// with its email once the account answers.
-async fn fetch_profile(core: &Core, user_id: &str) -> Option<Option<String>> {
-    let folder = folder(core);
+async fn fetch_profile_on(
+    core: &Core,
+    server: &ServerContext,
+    user_id: &str,
+) -> Option<Option<String>> {
+    let folder = folder_for(core, server);
     if let Some(folder) = &folder {
         let _ = profile::forget(folder).await;
     }
-    let account = as_host::<AccountProfile>(core, Method::GET, "/v1/account/profile", None)
-        .await
-        .ok()?;
+    let account =
+        as_host_on::<AccountProfile>(core, server, Method::GET, "/v1/account/profile", None)
+            .await
+            .ok()?;
     let email = account.email.clone();
     if let Some(folder) = &folder {
         let fresh = profile::from_account(account, user_id.to_owned(), profile::now());
         let _ = profile::save(folder, &fresh).await;
     }
-    *core.account().profile_tried.locked() = Some(Instant::now());
+    *server.account.profile_tried.locked() = Some(Instant::now());
     Some(email)
 }
 
-async fn signed_in(core: &Core) -> Result<AccountInfo, String> {
-    show(core).await;
-    core.account()
+async fn signed_in_on(core: &Core, server: &ServerContext) -> Result<AccountInfo, String> {
+    show_on(core, server).await;
+    server
+        .account
         .shown()
         .ok_or_else(|| "the account let this host go as it signed in".to_owned())
 }
 
-/// Registers the core's key with the account the browser signed in to. The account trades
-/// the browser's code at Clerk itself, so this host never holds a sign-in token. Answers with
-/// the account.
-async fn register_host(
+/// Registers the core's per-server key with the account the browser signed in to on `server`.
+async fn register_host_on(
     core: &Core,
+    server: &ServerContext,
     peer: &Peer,
     code: String,
     redirect_uri: &str,
@@ -725,9 +821,9 @@ async fn register_host(
         code_verifier: verifier.to_owned(),
         redirect_uri: redirect_uri.to_owned(),
     };
-    let state: MacSignInState = code::post("/v1/mac-sign-ins", &sign_in).await?;
+    let state: MacSignInState = code::post_on(server, "/v1/mac-sign-ins", &sign_in).await?;
     sikemux_client::accounts::check_user_id(&state.account)?;
-    let host = host_registration(core, &state.nonce, &state.account, peer)
+    let host = host_registration_on(server, &state.nonce, &state.account, peer)
         .await
         .map_err(|error| error.to_string())?;
     let finish = MacSignInFinish {
@@ -738,21 +834,32 @@ async fn register_host(
         nonce: state.nonce,
         signature: host.signature,
     };
-    let _: Device = code::post_for_host(core, "/v1/mac-sign-ins/finish", &finish).await?;
-    core.account().clear_pending_approval();
+    let _: Device =
+        code::post_for_host_on(core, server, "/v1/mac-sign-ins/finish", &finish).await?;
+    server.account.clear_pending_approval();
     Ok(state.account)
 }
 
-/// This host as `user_id`'s account is to register it, signed for the challenge `nonce`, when
-/// the account may have it.
+/// This host as `user_id`'s account is to register it on the primary server.
 pub async fn host_registration(
     core: &Core,
     nonce: &str,
     user_id: &str,
     peer: &Peer,
 ) -> CoreResult<HostRegistration> {
-    core.remote().may_join(user_id, peer)?;
-    let (key, signature) = core.remote().sign_registration(nonce, user_id)?;
+    host_registration_on(&core.servers().primary(), nonce, user_id, peer).await
+}
+
+/// This host as `user_id`'s account is to register it on `server`, signed with `server`'s own
+/// isolated Ed25519 host key.
+pub async fn host_registration_on(
+    server: &ServerContext,
+    nonce: &str,
+    user_id: &str,
+    peer: &Peer,
+) -> CoreResult<HostRegistration> {
+    server.remote.may_join(user_id, peer)?;
+    let (key, signature) = server.remote.sign_registration(nonce, user_id)?;
     let (host, name) =
         super::connection::blocking(|| Ok((super::host::info(), super::host::name()))).await?;
     Ok(HostRegistration {

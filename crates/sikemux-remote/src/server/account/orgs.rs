@@ -14,9 +14,10 @@ use serde::{Deserialize, Serialize};
 use sikemux_corekit::join::{TrustedKeys, CLOCK_SKEW_SECS};
 use sikemux_view::device::{AccountOrg, OrgRole};
 
-use super::api::host_send_any;
-use super::{folder, kept, profile, server_config};
+use super::api::host_send_any_on;
+use super::{folder_for, kept, profile, server_config};
 use crate::accounts::protocol::{self, OrgMembership, OrgMemberships, OrgPlan, OrgRuleAdding};
+use crate::server::registry::ServerContext;
 use crate::server::remote_state::RemoteParts;
 use crate::server::Core;
 
@@ -362,9 +363,9 @@ fn load_env_signing_keys() -> Option<PolicySigningKeys> {
     configured.then_some(keys)
 }
 
-fn resolve_signing_keys(core: &Core) -> Option<PolicySigningKeys> {
-    let mut keys = core.account().policy_signing_keys().unwrap_or_default();
-    let mut has_any = core.account().policy_signing_keys().is_some();
+fn resolve_signing_keys_on(core: &Core, server: &ServerContext) -> Option<PolicySigningKeys> {
+    let mut keys = server.account.policy_signing_keys().unwrap_or_default();
+    let mut has_any = server.account.policy_signing_keys().is_some();
 
     if let Some(env_keys) = load_env_signing_keys() {
         if keys.default_key.is_none() {
@@ -379,7 +380,19 @@ fn resolve_signing_keys(core: &Core) -> Option<PolicySigningKeys> {
         has_any = true;
     }
 
-    if let Some(dir) = folder(core) {
+    if let Some((key_id, raw_key)) = server.policy_signing_key() {
+        if let Some(bytes) = decode_fixed_bytes::<32>(&raw_key) {
+            if let Some(id) = key_id.as_deref().map(str::trim).filter(|id| !id.is_empty()) {
+                keys.by_key_id.entry(id.to_owned()).or_insert(bytes);
+            }
+            if keys.default_key.is_none() {
+                keys.default_key = Some(bytes);
+            }
+            has_any = true;
+        }
+    }
+
+    if let Some(dir) = folder_for(core, server) {
         let stored = server_config::read_sync(&dir);
         if let Some(raw_key) = stored.policy_public_key.as_deref() {
             if let Some(bytes) = decode_fixed_bytes::<32>(raw_key) {
@@ -434,12 +447,17 @@ pub async fn logo(dir: &Path, id: &str) -> Option<(&'static str, Vec<u8>)> {
     Some((profile::image_type(&bytes)?, bytes))
 }
 
-/// `user_id`'s orgs as clients are sent them; None while the account has not said.
-pub async fn read(dir: &Path, user_id: &str) -> Option<Vec<AccountOrg>> {
+/// `user_id`'s orgs on `server` as clients are sent them (with canonical `OrgRef` IDs);
+/// None while the account has not said.
+pub async fn read_for(
+    server: &ServerContext,
+    dir: &Path,
+    user_id: &str,
+) -> Option<Vec<AccountOrg>> {
     let kept = kept::read::<OrgMemberships>(dir, FILE, user_id).await?;
     let orgs = (kept.orgs.into_iter())
         .map(|org| AccountOrg {
-            id: org.id,
+            id: server.canonical_org_id(&org.id),
             name: org.name,
             role: match org.role {
                 protocol::OrgRole::Owner => OrgRole::Owner,
@@ -479,8 +497,12 @@ impl Default for OrgPolicy {
 }
 
 /// `org_id`'s policy, or the default while this host has not heard it from the account.
+/// Routes strictly to the owning server via `ServerRegistry::for_org_str`.
 pub async fn policy(core: &Core, org_id: &str) -> OrgPolicy {
-    let (Some(owner), Some(dir)) = (core.remote().owner(), folder(core)) else {
+    let Some((server, raw_org_id)) = core.servers().for_org_str(org_id) else {
+        return OrgPolicy::default();
+    };
+    let (Some(owner), Some(dir)) = (server.remote.owner(), folder_for(core, &server)) else {
         return OrgPolicy::default();
     };
     let Some(kept) = kept::read::<OrgMemberships>(&dir, FILE, &owner).await else {
@@ -488,7 +510,7 @@ pub async fn policy(core: &Core, org_id: &str) -> OrgPolicy {
     };
     kept.orgs
         .into_iter()
-        .find(|org| org.id == org_id)
+        .find(|org| org.id == raw_org_id)
         .map_or_else(OrgPolicy::default, |org| OrgPolicy {
             admins_approve_rules: org.policy.rule_adding != OrgRuleAdding::EveryMember,
             asking: org.policy.asking,
@@ -496,7 +518,7 @@ pub async fn policy(core: &Core, org_id: &str) -> OrgPolicy {
         })
 }
 
-async fn sync_logos(core: &Core, dir: &Path, orgs: &[OrgMembership]) -> bool {
+async fn sync_logos_on(server: &ServerContext, dir: &Path, orgs: &[OrgMembership]) -> bool {
     let mut keep = HashSet::new();
     let mut changed = false;
     for org in orgs {
@@ -508,8 +530,8 @@ async fn sync_logos(core: &Core, dir: &Path, orgs: &[OrgMembership]) -> bool {
         if tokio::fs::metadata(&path).await.is_ok() {
             continue;
         }
-        let Ok(response) = host_send_any(
-            core,
+        let Ok(response) = host_send_any_on(
+            server,
             Method::GET,
             &format!("/v1/orgs/{}/logo", org.id),
             None,
@@ -746,29 +768,31 @@ fn read_autonomy_policies_sync(dir: &Path, user_id: &str) -> PolicyReadOutcome {
     PolicyReadOutcome::Loaded(map)
 }
 
-/// Returns the cached autonomy policy record for `org_id` and whether the last org policy fetch
-/// reached the server. Loads from `orgs-policy.json` synchronously on first access.
-pub fn autonomy_policy(core: &Core, org_id: &str) -> (Option<OrgAutonomyPolicyRecord>, bool) {
-    let reachable = core.account().orgs_policy_reachable();
-    if let Some(record) = core.account().cached_autonomy_policy(org_id) {
+fn autonomy_policy_on(
+    core: &Core,
+    server: &ServerContext,
+    raw_org_id: &str,
+) -> (Option<OrgAutonomyPolicyRecord>, bool) {
+    let reachable = server.account.orgs_policy_reachable();
+    if let Some(record) = server.account.cached_autonomy_policy(raw_org_id) {
         return (record, reachable);
     }
-    if let (Some(owner), Some(dir)) = (core.remote().owner(), folder(core)) {
+    if let (Some(owner), Some(dir)) = (server.remote.owner(), folder_for(core, server)) {
         match read_autonomy_policies_sync(&dir, &owner) {
             PolicyReadOutcome::Loaded(map) => {
-                let found = map.get(org_id).cloned();
-                core.account().set_orgs_policy_corrupt(false);
-                core.account().set_autonomy_policies(map);
+                let found = map.get(raw_org_id).cloned();
+                server.account.set_orgs_policy_corrupt(false);
+                server.account.set_autonomy_policies(map);
                 return (found, reachable);
             }
             PolicyReadOutcome::Missing => {
-                core.account().set_orgs_policy_corrupt(false);
-                core.account().set_autonomy_policies(HashMap::new());
+                server.account.set_orgs_policy_corrupt(false);
+                server.account.set_autonomy_policies(HashMap::new());
                 return (None, reachable);
             }
             PolicyReadOutcome::Corrupt => {
-                core.account().set_orgs_policy_corrupt(true);
-                core.account().set_autonomy_policies(HashMap::new());
+                server.account.set_orgs_policy_corrupt(true);
+                server.account.set_autonomy_policies(HashMap::new());
                 return (None, reachable);
             }
         }
@@ -776,14 +800,26 @@ pub fn autonomy_policy(core: &Core, org_id: &str) -> (Option<OrgAutonomyPolicyRe
     (None, reachable)
 }
 
-/// Returns the cached autonomy policy record for `org_id`, whether the policy server was reachable,
-/// and the Ed25519 signature + offline staleness verification result.
+/// Returns the cached autonomy policy record for `org_id` and whether the last org policy fetch
+/// reached the owning server. Loads from `orgs-policy.json` synchronously on first access.
+pub fn autonomy_policy(core: &Core, org_id: &str) -> (Option<OrgAutonomyPolicyRecord>, bool) {
+    let Some((server, raw_org_id)) = core.servers().for_org_str(org_id) else {
+        return (None, true);
+    };
+    autonomy_policy_on(core, &server, &raw_org_id)
+}
+
+/// Returns the cached autonomy policy record for `org_id`, whether the owning policy server was
+/// reachable, and the Ed25519 signature + offline staleness verification result.
 pub fn autonomy_policy_verified(
     core: &Core,
     org_id: &str,
 ) -> (Option<OrgAutonomyPolicyRecord>, bool, PolicyVerification) {
-    let (record, reachable) = autonomy_policy(core, org_id);
-    if core.account().orgs_policy_corrupt() {
+    let Some((server, raw_org_id)) = core.servers().for_org_str(org_id) else {
+        return (None, true, PolicyVerification::UnsignedAllowed);
+    };
+    let (record, reachable) = autonomy_policy_on(core, &server, &raw_org_id);
+    if server.account.orgs_policy_corrupt() {
         return (
             record,
             reachable,
@@ -795,16 +831,16 @@ pub fn autonomy_policy_verified(
     let Some(record) = record else {
         return (None, reachable, PolicyVerification::UnsignedAllowed);
     };
-    let keys = resolve_signing_keys(core);
+    let keys = resolve_signing_keys_on(core, &server);
     let verification = verify_policy_record(&record, keys.as_ref(), reachable, now_unix_secs());
     if matches!(
         verification,
         PolicyVerification::Valid | PolicyVerification::UnsignedAllowed
     ) {
         if let Some(version) = record.policy_version {
-            if let Err(previous) = core
-                .account()
-                .check_and_record_policy_version(org_id, version)
+            if let Err(previous) = server
+                .account
+                .check_and_record_policy_version(&raw_org_id, version)
             {
                 return (
                     Some(record),
@@ -821,14 +857,19 @@ pub fn autonomy_policy_verified(
     (Some(record), reachable, verification)
 }
 
-/// Reads them again, then the vaults of the orgs they name.
+/// Reads the primary server's orgs again, then the vaults of the orgs they name.
 pub async fn refresh(core: &Core) {
-    let (Some(user_id), Some(dir)) = (core.remote().owner(), folder(core)) else {
+    refresh_on(core, &core.servers().primary()).await;
+}
+
+/// Reads `server`'s orgs again, then wakes the org vaults sync.
+pub async fn refresh_on(core: &Core, server: &ServerContext) {
+    let (Some(user_id), Some(dir)) = (server.remote.owner(), folder_for(core, server)) else {
         core.vault().orgs().wake();
         return;
     };
-    let Ok(answer) = host_send_any(core, Method::GET, PATH, None).await else {
-        core.account().set_orgs_policy_reachable(false);
+    let Ok(answer) = host_send_any_on(server, Method::GET, PATH, None).await else {
+        server.account.set_orgs_policy_reachable(false);
         core.vault().orgs().wake();
         return;
     };
@@ -839,24 +880,24 @@ pub async fn refresh(core: &Core) {
         StatusCode::NOT_FOUND => {
             let _ = tokio::fs::remove_file(&kept_at).await;
             let _ = tokio::fs::remove_file(&policy_at).await;
-            core.account().set_autonomy_policies(HashMap::new());
-            core.account().set_orgs_policy_reachable(true);
-            core.account().set_orgs_policy_corrupt(false);
+            server.account.set_autonomy_policies(HashMap::new());
+            server.account.set_orgs_policy_reachable(true);
+            server.account.set_orgs_policy_corrupt(false);
             None
         }
         status if status.is_success() => {
             let Ok(bytes) = answer.bytes().await else {
-                core.account().set_orgs_policy_reachable(false);
+                server.account.set_orgs_policy_reachable(false);
                 core.vault().orgs().wake();
                 return;
             };
             let Ok(raw) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-                core.account().set_orgs_policy_reachable(false);
+                server.account.set_orgs_policy_reachable(false);
                 core.vault().orgs().wake();
                 return;
             };
             let Ok(parsed) = serde_json::from_value::<OrgMemberships>(raw.clone()) else {
-                core.account().set_orgs_policy_reachable(false);
+                server.account.set_orgs_policy_reachable(false);
                 core.vault().orgs().wake();
                 return;
             };
@@ -865,9 +906,9 @@ pub async fn refresh(core: &Core) {
                 .iter()
                 .map(|record| (record.org_id.clone(), record.clone()))
                 .collect();
-            core.account().set_autonomy_policies(policy_map);
-            core.account().set_orgs_policy_reachable(true);
-            core.account().set_orgs_policy_corrupt(false);
+            server.account.set_autonomy_policies(policy_map);
+            server.account.set_orgs_policy_reachable(true);
+            server.account.set_orgs_policy_corrupt(false);
 
             let orgs_bytes = serde_json::to_vec(&KeptOrgsFile {
                 user_id: user_id.clone(),
@@ -890,8 +931,8 @@ pub async fn refresh(core: &Core) {
             if let Err(error) = write_result {
                 eprintln!("sikemux core: could not keep the account's answer to {PATH}: {error}");
             }
-            if core.account().pending_approval_reason().is_some() {
-                core.account().clear_pending_approval();
+            if server.account.pending_approval_reason().is_some() {
+                server.account.clear_pending_approval();
             }
             Some(parsed)
         }
@@ -900,18 +941,18 @@ pub async fn refresh(core: &Core) {
             if let Some(reason) =
                 crate::accounts::auth_config::device_pending_approval_reason(status.as_u16(), &text)
             {
-                core.account().set_pending_approval(Some(reason));
-                super::show(core).await;
+                server.account.set_pending_approval(Some(reason));
+                super::show_on(core, server).await;
             }
-            core.account().set_orgs_policy_reachable(false);
+            server.account.set_orgs_policy_reachable(false);
             core.vault().orgs().wake();
             return;
         }
     };
-    super::show(core).await;
+    super::show_on(core, server).await;
     if let Some(fresh) = fresh {
-        if sync_logos(core, &dir, &fresh.orgs).await {
-            super::show(core).await;
+        if sync_logos_on(server, &dir, &fresh.orgs).await {
+            super::show_on(core, server).await;
         }
     }
     core.vault().orgs().wake();

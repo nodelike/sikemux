@@ -4,36 +4,97 @@
 
 use reqwest::{Method, StatusCode};
 
-use super::api::{as_host, host_request, host_send_any, Upload};
-use super::{folder, kept};
+use super::api::{as_host_on, host_request_on, host_send_any_on, Upload};
+use super::{folder_for, kept};
 use crate::accounts::protocol::{
     ApiError, OrgRepoRequest, OrgRepoRequestCreate, PeerTicket, PeerTicketRequest, ShareMove,
     ShareRegistration, ShareRegistry, ShareRemoval, ShareRename,
 };
+use crate::server::registry::ServerContext;
 use crate::server::remote_state::RemoteParts;
 use crate::server::{Core, CoreError, CoreResult};
 
 const FILE: &str = "shares.json";
 const PATH: &str = "/v1/account/shares";
 
-/// The registry as the account last answered; none while signed out or not answered yet.
+fn canonicalize_registry(server: &ServerContext, mut registry: ShareRegistry) -> ShareRegistry {
+    for list in &mut registry.orgs {
+        list.org = server.canonical_org_id(&list.org);
+    }
+    registry
+}
+
+/// The registry of a single `server` as it last answered (with canonical `OrgRef` IDs).
+pub async fn read_on(core: &Core, server: &ServerContext) -> Option<ShareRegistry> {
+    let (owner, dir) = (server.remote.owner()?, folder_for(core, server)?);
+    kept::read::<ShareRegistry>(&dir, FILE, &owner)
+        .await
+        .map(|registry| canonicalize_registry(server, registry))
+}
+
+/// Merged share registry across all configured servers; none while no server has answered.
+pub async fn read_all(core: &Core) -> Option<ShareRegistry> {
+    let mut merged = Vec::new();
+    let mut heard_any = false;
+    for server in core.servers().list() {
+        if let Some(registry) = read_on(core, &server).await {
+            heard_any = true;
+            merged.extend(registry.orgs);
+        }
+    }
+    heard_any.then_some(ShareRegistry { orgs: merged })
+}
+
+/// The unified registry across all connected servers; none while signed out or not answered yet.
 pub async fn read(core: &Core) -> Option<ShareRegistry> {
-    let (owner, dir) = (core.remote().owner()?, folder(core)?);
-    kept::read(&dir, FILE, &owner).await
+    read_all(core).await
 }
 
-/// Reads the registry again from the account, answering it only if the account answered.
+/// Reads the registry again from one `server`, answering it only if the server answered.
+pub async fn refresh_on(core: &Core, server: &ServerContext) -> Option<ShareRegistry> {
+    kept::refresh_on::<ShareRegistry>(core, server, PATH, FILE)
+        .await
+        .map(|registry| canonicalize_registry(server, registry))
+}
+
+/// Refreshes the share registry across all signed-in servers and returns the merged result.
+pub async fn refresh_all(core: &Core) -> Option<ShareRegistry> {
+    let mut merged = Vec::new();
+    let mut heard_any = false;
+    for server in core.servers().list() {
+        if server.remote.owner().is_none() {
+            continue;
+        }
+        if let Some(registry) = refresh_on(core, &server).await {
+            heard_any = true;
+            merged.extend(registry.orgs);
+        }
+    }
+    heard_any.then_some(ShareRegistry { orgs: merged })
+}
+
+/// Reads the registry again from all signed-in servers.
 pub async fn refresh(core: &Core) -> Option<ShareRegistry> {
-    kept::refresh(core, PATH, FILE).await
+    refresh_all(core).await
 }
 
-/// Shares `project` with `org` from `host`, or moves it there. A share another of the person's
-/// hosts made at the same moment is refused once, so it is asked again.
+/// Shares `project` with `org` from `host`, or moves it there. Routes strictly to the owning
+/// server for `registration.org` (zero cross-server fallback).
 pub async fn register(core: &Core, registration: &ShareRegistration) -> CoreResult<()> {
+    let (server, raw_org) = core
+        .servers()
+        .for_org_str(&registration.org)
+        .ok_or_else(|| CoreError::from("no connected server owns that organization"))?;
+    let outbound = ShareRegistration {
+        org: raw_org,
+        project: registration.project.clone(),
+        host: registration.host.clone(),
+        repo: registration.repo.clone(),
+    };
     let mut tries = 0;
     loop {
         tries += 1;
-        let response = send(core, Method::PUT, PATH, registration).await?;
+        let response = send_on(&server, Method::PUT, PATH, &outbound).await?;
         let status = response.status();
         if status.is_success() {
             return Ok(());
@@ -46,8 +107,24 @@ pub async fn register(core: &Core, registration: &ShareRegistration) -> CoreResu
 
 /// Moves a share to the project's home. The account refuses when the share is gone.
 pub async fn move_share(core: &Core, share: &ShareMove) -> CoreResult<()> {
-    let body = serde_json::to_value(share)?;
-    host_request(core, Method::POST, &format!("{PATH}/move"), Some(body)).await?;
+    let (server, raw_org) = core
+        .servers()
+        .for_org_str(&share.org)
+        .ok_or_else(|| CoreError::from("no connected server owns that organization"))?;
+    let outbound = ShareMove {
+        org: raw_org,
+        project: share.project.clone(),
+        host: share.host.clone(),
+    };
+    let body = serde_json::to_value(&outbound)?;
+    host_request_on(
+        core,
+        &server,
+        Method::POST,
+        &format!("{PATH}/move"),
+        Some(body),
+    )
+    .await?;
     Ok(())
 }
 
@@ -61,19 +138,35 @@ pub enum Renamed {
     HeldElsewhere,
 }
 
-/// Moves the account's share of a renamed project to its new name.
+/// Moves the account's share of a renamed project to its new name across signed-in servers.
 pub async fn rename_share(core: &Core, rename: &ShareRename) -> CoreResult<Renamed> {
-    let response = send(core, Method::POST, &format!("{PATH}/rename"), rename).await?;
-    match response.status() {
-        status if status.is_success() => Ok(Renamed::Moved),
-        StatusCode::CONFLICT => Ok(Renamed::Nothing),
-        StatusCode::FORBIDDEN => Ok(Renamed::HeldElsewhere),
-        _ => Err(refused(response).await),
+    let mut outcome = Renamed::Nothing;
+    let mut last_error: Option<CoreError> = None;
+    for server in core.servers().list() {
+        if server.remote.owner().is_none() {
+            continue;
+        }
+        match send_on(&server, Method::POST, &format!("{PATH}/rename"), rename).await {
+            Ok(response) => match response.status() {
+                status if status.is_success() => return Ok(Renamed::Moved),
+                StatusCode::CONFLICT => {}
+                StatusCode::FORBIDDEN => outcome = Renamed::HeldElsewhere,
+                _ => last_error = Some(refused(response).await),
+            },
+            Err(error) => last_error = Some(error),
+        }
     }
+    if outcome == Renamed::HeldElsewhere {
+        return Ok(Renamed::HeldElsewhere);
+    }
+    if let Some(error) = last_error {
+        return Err(error);
+    }
+    Ok(Renamed::Nothing)
 }
 
-async fn send(
-    core: &Core,
+async fn send_on(
+    server: &ServerContext,
     method: Method,
     path: &str,
     body: &impl serde::Serialize,
@@ -83,7 +176,7 @@ async fn send(
         content_type: "application/json".into(),
         headers: Vec::new(),
     };
-    host_send_any(core, method, path, Some(body)).await
+    host_send_any_on(server, method, path, Some(body)).await
 }
 
 async fn refused(response: reqwest::Response) -> CoreError {
@@ -101,11 +194,15 @@ pub async fn request_repo_approval(
     org: &str,
     target: &str,
 ) -> CoreResult<OrgRepoRequest> {
-    let path = format!("/v1/orgs/{org}/repo-requests");
+    let (server, raw_org) = core
+        .servers()
+        .for_org_str(org)
+        .ok_or_else(|| CoreError::from("no connected server owns that organization"))?;
+    let path = format!("/v1/orgs/{raw_org}/repo-requests");
     let body = OrgRepoRequestCreate {
         target: target.to_owned(),
     };
-    let response = send(core, Method::POST, &path, &body).await?;
+    let response = send_on(&server, Method::POST, &path, &body).await?;
     if !response.status().is_success() {
         return Err(refused(response).await);
     }
@@ -120,14 +217,53 @@ pub async fn request_repo_approval(
 
 /// Stops sharing `project` with `org`, whether or not it was shared.
 pub async fn remove(core: &Core, removal: &ShareRemoval) -> CoreResult<()> {
-    let body = serde_json::to_value(removal)?;
-    host_request(core, Method::POST, &format!("{PATH}/remove"), Some(body)).await?;
+    let (server, raw_org) = core
+        .servers()
+        .for_org_str(&removal.org)
+        .ok_or_else(|| CoreError::from("no connected server owns that organization"))?;
+    let outbound = ShareRemoval {
+        org: raw_org,
+        project: removal.project.clone(),
+    };
+    let body = serde_json::to_value(&outbound)?;
+    host_request_on(
+        core,
+        &server,
+        Method::POST,
+        &format!("{PATH}/remove"),
+        Some(body),
+    )
+    .await?;
     Ok(())
 }
 
 /// The server's word, good for a few minutes, that this host belongs to a member of the org, for
-/// the teammate's host that shares a project with it.
+/// the teammate's host that shares a project with it. Routes strictly to the owning server.
 pub async fn ticket(core: &Core, request: &PeerTicketRequest) -> CoreResult<PeerTicket> {
+    let (server, raw_org) = core
+        .servers()
+        .for_org_str(&request.org)
+        .ok_or_else(|| CoreError::from("no connected server owns that organization"))?;
+    let outbound = PeerTicketRequest {
+        org: raw_org,
+        host: request.host.clone(),
+    };
+    ticket_on(core, &server, &outbound).await
+}
+
+/// Fetches a peer ticket directly from `server` for a server-local `request`.
+pub async fn ticket_on(
+    core: &Core,
+    server: &ServerContext,
+    request: &PeerTicketRequest,
+) -> CoreResult<PeerTicket> {
     let body = serde_json::to_value(request)?;
-    as_host(core, Method::POST, "/v1/account/peer-tickets", Some(body)).await
+    as_host_on(
+        core,
+        server,
+        Method::POST,
+        "/v1/account/peer-tickets",
+        Some(body),
+    )
+    .await
 }

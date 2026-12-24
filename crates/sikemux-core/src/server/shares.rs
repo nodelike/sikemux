@@ -56,13 +56,44 @@ pub(crate) fn key(identity: &str) -> String {
 }
 
 fn orgs(core: &Core) -> Vec<AccountOrg> {
-    sikemux_accounts::orgs(core.account().shown().as_ref()).to_vec()
+    core.servers().all_orgs()
 }
 
 fn shown_orgs(core: &Core) -> Vec<AccountOrg> {
-    sikemux_accounts::shown_orgs(core.account().shown().as_ref())
-        .cloned()
-        .collect()
+    core.servers().shown_orgs()
+}
+
+/// Resolves the `ServerContext` owning `folder` (via its shared org or org-bound workspace space).
+/// If the folder belongs to an org, this NEVER falls back to Cloud or another server when that
+/// org's server is disconnected or missing. Personal/solo folders route to the primary server.
+pub(crate) fn server_for_project(
+    core: &Core,
+    folder: &Path,
+) -> crate::server::CoreResult<std::sync::Arc<crate::server::registry::ServerContext>> {
+    let folder_str = folder.to_string_lossy();
+    let org_id = effective_shared_with(core, &folder_str).or_else(|| {
+        let space_id = core
+            .workspaces()
+            .projects()
+            .into_iter()
+            .find(|project| project.path == folder)
+            .and_then(|project| project.space)?;
+        core.workspaces()
+            .spaces()
+            .into_iter()
+            .find(|space| space.id == space_id)
+            .and_then(|space| space.org_id)
+    });
+    match org_id {
+        Some(org) => core
+            .servers()
+            .for_org_str(&org)
+            .map(|(server, _)| server)
+            .ok_or_else(|| {
+                crate::server::CoreError::from("no connected server owns that organization")
+            }),
+        None => Ok(core.servers().primary()),
+    }
 }
 
 pub(crate) fn org_name(core: &Core, org: &str) -> Option<String> {
@@ -165,7 +196,12 @@ pub(crate) fn project_renamed(core: &Core, old_root: &Path, new_root: &Path) {
 }
 
 pub(crate) fn schedule_auto_connect(core: &Core) {
-    if core.remote().core_id().is_none() {
+    if !core
+        .servers()
+        .list()
+        .iter()
+        .any(|server| server.remote.core_id().is_some())
+    {
         return;
     }
     let Some(core) = core.arc() else {

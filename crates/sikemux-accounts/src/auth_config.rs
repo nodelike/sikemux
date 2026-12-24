@@ -1,9 +1,12 @@
 //! Runtime auth discovery (`GET /v1/auth/config`), API URL validation, and Mac PKCE authorize
 //! URL construction for both Clerk and self-hosted direct OIDC servers.
 
+use std::path::Path;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use sikemux_client::accounts::config::{PushConfig, ServerId};
+use sikemux_wire::accounts::protocol::Network;
 use url::Url;
 
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -38,14 +41,18 @@ impl OidcProviderKind {
 pub struct ClerkAuthConfig {
     #[serde(default)]
     pub issuer: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frontend_api: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub publishable_key: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sign_in_url: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mac_client_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authorize_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mac_authorize_url: Option<String>,
     #[serde(default)]
     pub scopes: Vec<String>,
 }
@@ -57,26 +64,30 @@ pub struct OidcAuthConfig {
     pub provider_kind: OidcProviderKind,
     #[serde(default = "default_oidc_label")]
     pub label: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub issuer: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authorization_endpoint: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_endpoint: Option<String>,
     #[serde(default)]
     pub scopes: Vec<String>,
     pub authorize_url: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exchange_url: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mac_exchange_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mobile_exchange_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refresh_url: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logout_url: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pkce_required: Option<bool>,
 }
 
@@ -88,8 +99,50 @@ fn default_oidc_label() -> String {
     "Single Sign-On".to_owned()
 }
 
-/// Response shape of `GET /v1/auth/config`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Optional metadata fields carried alongside `AuthConfig` variants.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthConfigMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_version: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_domains: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<Network>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub push: Option<PushConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub features: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AuthConfigWire {
+    #[serde(default)]
+    provider: Option<String>,
+    #[serde(default)]
+    auth_mode: Option<String>,
+    api_origin: String,
+    app_origin: String,
+    #[serde(default)]
+    clerk: Option<ClerkAuthConfig>,
+    #[serde(default)]
+    oidc: Option<OidcAuthConfig>,
+    #[serde(default)]
+    policy_public_key: Option<String>,
+    #[serde(default)]
+    policy_key_id: Option<String>,
+    #[serde(flatten)]
+    meta: AuthConfigMeta,
+}
+
+/// Response shape of `GET /v1/auth/config` supporting both legacy `provider`
+/// and Phase 1A `authMode` wire encodings.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "provider", rename_all = "lowercase")]
 pub enum AuthConfig {
     Clerk {
@@ -99,10 +152,20 @@ pub enum AuthConfig {
         app_origin: String,
         #[serde(default)]
         clerk: ClerkAuthConfig,
-        #[serde(default, rename = "policyPublicKey")]
+        #[serde(
+            default,
+            rename = "policyPublicKey",
+            skip_serializing_if = "Option::is_none"
+        )]
         policy_public_key: Option<String>,
-        #[serde(default, rename = "policyKeyId")]
+        #[serde(
+            default,
+            rename = "policyKeyId",
+            skip_serializing_if = "Option::is_none"
+        )]
         policy_key_id: Option<String>,
+        #[serde(flatten)]
+        meta: AuthConfigMeta,
     },
     Oidc {
         #[serde(rename = "apiOrigin")]
@@ -110,11 +173,59 @@ pub enum AuthConfig {
         #[serde(rename = "appOrigin")]
         app_origin: String,
         oidc: OidcAuthConfig,
-        #[serde(default, rename = "policyPublicKey")]
+        #[serde(
+            default,
+            rename = "policyPublicKey",
+            skip_serializing_if = "Option::is_none"
+        )]
         policy_public_key: Option<String>,
-        #[serde(default, rename = "policyKeyId")]
+        #[serde(
+            default,
+            rename = "policyKeyId",
+            skip_serializing_if = "Option::is_none"
+        )]
         policy_key_id: Option<String>,
+        #[serde(flatten)]
+        meta: AuthConfigMeta,
     },
+}
+
+impl<'de> Deserialize<'de> for AuthConfig {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = AuthConfigWire::deserialize(deserializer)?;
+        let mode = wire
+            .auth_mode
+            .as_deref()
+            .or(wire.provider.as_deref())
+            .map(|s| s.trim().to_ascii_lowercase());
+        match mode.as_deref() {
+            Some("clerk") => Ok(Self::Clerk {
+                api_origin: wire.api_origin,
+                app_origin: wire.app_origin,
+                clerk: wire.clerk.unwrap_or_default(),
+                policy_public_key: wire.policy_public_key,
+                policy_key_id: wire.policy_key_id,
+                meta: wire.meta,
+            }),
+            Some("oidc") => {
+                let oidc = wire
+                    .oidc
+                    .ok_or_else(|| serde::de::Error::missing_field("oidc"))?;
+                Ok(Self::Oidc {
+                    api_origin: wire.api_origin,
+                    app_origin: wire.app_origin,
+                    oidc,
+                    policy_public_key: wire.policy_public_key,
+                    policy_key_id: wire.policy_key_id,
+                    meta: wire.meta,
+                })
+            }
+            Some(other) => Err(serde::de::Error::custom(format!(
+                "unsupported auth mode: {other}"
+            ))),
+            None => Err(serde::de::Error::missing_field("authMode")),
+        }
+    }
 }
 
 impl AuthConfig {
@@ -135,6 +246,48 @@ impl AuthConfig {
         match self {
             Self::Clerk { app_origin, .. } | Self::Oidc { app_origin, .. } => app_origin,
         }
+    }
+
+    pub fn server_id(&self) -> Result<ServerId, String> {
+        ServerId::from_origin(self.api_origin()).map_err(|error| error.to_string())
+    }
+
+    pub fn meta(&self) -> &AuthConfigMeta {
+        match self {
+            Self::Clerk { meta, .. } | Self::Oidc { meta, .. } => meta,
+        }
+    }
+
+    pub fn server_name(&self) -> Option<&str> {
+        self.meta()
+            .server_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+    }
+
+    pub fn icon_url(&self) -> Option<&str> {
+        self.meta()
+            .icon_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+    }
+
+    pub fn allowed_domains(&self) -> &[String] {
+        &self.meta().allowed_domains
+    }
+
+    pub fn network(&self) -> Option<&Network> {
+        self.meta().network.as_ref()
+    }
+
+    pub fn push(&self) -> Option<&PushConfig> {
+        self.meta().push.as_ref()
+    }
+
+    pub fn features(&self) -> &[String] {
+        &self.meta().features
     }
 
     pub fn oidc_provider_kind(&self) -> Option<&'static str> {
@@ -217,8 +370,26 @@ pub fn validate_api_url(raw: &str) -> Result<String, String> {
 
 /// Fetches `GET <api_base>/v1/auth/config` from the configured accounts server.
 pub async fn fetch_auth_config(api_base: &str) -> Result<AuthConfig, String> {
+    let client = crate::client()?;
+    fetch_auth_config_with_client(api_base, &client).await
+}
+
+/// Fetches `GET <api_base>/v1/auth/config` using an optional per-server CA bundle.
+pub async fn fetch_auth_config_for(
+    api_base: &str,
+    extra_ca_certs: Option<&Path>,
+) -> Result<AuthConfig, String> {
+    let client = crate::client_for(extra_ca_certs)?;
+    fetch_auth_config_with_client(api_base, &client).await
+}
+
+/// Fetches `GET <api_base>/v1/auth/config` using the supplied HTTP client.
+pub async fn fetch_auth_config_with_client(
+    api_base: &str,
+    client: &reqwest::Client,
+) -> Result<AuthConfig, String> {
     let url = format!("{}/v1/auth/config", api_base.trim_end_matches('/'));
-    let response = crate::client()?
+    let response = client
         .get(&url)
         .header(reqwest::header::ACCEPT, "application/json")
         .timeout(DISCOVERY_TIMEOUT)
@@ -247,8 +418,9 @@ pub fn mac_authorize_url(
     match config {
         AuthConfig::Clerk { clerk, .. } => {
             let base = clerk
-                .authorize_url
+                .mac_authorize_url
                 .as_deref()
+                .or(clerk.authorize_url.as_deref())
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
                 .map(str::to_owned)

@@ -14,6 +14,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::rustls::pki_types::ServerName;
 
+use super::config::ServerId;
 use super::protocol::{ChannelVersions, Network, Relay};
 
 pub const DEFAULT_RELAY: &str = "https://relay.sikemux.com/";
@@ -67,6 +68,22 @@ pub fn usable_relays(network: &Network) -> Option<Vec<Relay>> {
     (!usable.is_empty()).then_some(usable)
 }
 
+/// Filters `relays` to valid URLs for `server_id`.
+///
+/// Sikemux Cloud falls back to [`default_relays`] when empty; non-Cloud servers
+/// NEVER fall back to Cloud relays (structural zero-egress guarantee).
+pub fn usable_relays_for_server(server_id: &ServerId, relays: Vec<Relay>) -> Vec<Relay> {
+    let valid: Vec<Relay> = relays
+        .into_iter()
+        .filter(|relay| relay.url.parse::<RelayUrl>().is_ok())
+        .collect();
+    if valid.is_empty() && server_id.is_cloud() {
+        default_relays()
+    } else {
+        valid
+    }
+}
+
 /// The oldest version allowed for `version`'s channel, when `version` is older
 /// than it. A version that does not parse is never too old, and a minimum of
 /// `0.0.0`, the server's default, allows every version.
@@ -84,14 +101,22 @@ pub fn too_old(version: &str, minimum: &ChannelVersions) -> Option<String> {
 /// Reads `/v1/network` from the accounts API at `base`, giving up after three
 /// seconds.
 pub async fn fetch(base: &str) -> Option<Network> {
+    fetch_with_tls(base, None).await
+}
+
+/// Reads `/v1/network` from `base` using an optional server-specific TLS config.
+pub async fn fetch_with_tls(
+    base: &str,
+    tls: Option<Arc<tokio_rustls::rustls::ClientConfig>>,
+) -> Option<Network> {
     let url = format!("{}/v1/network", base.trim_end_matches('/'));
-    let body = tokio::time::timeout(FETCH_TIMEOUT, get(&url))
+    let body = tokio::time::timeout(FETCH_TIMEOUT, get(&url, tls))
         .await
         .ok()??;
     serde_json::from_slice(&body).ok()
 }
 
-async fn get(url: &str) -> Option<Vec<u8>> {
+async fn get(url: &str, tls: Option<Arc<tokio_rustls::rustls::ClientConfig>>) -> Option<Vec<u8>> {
     let url = url::Url::parse(url).ok()?;
     let host = url.host_str()?.to_owned();
     let port = url.port_or_known_default()?;
@@ -109,7 +134,11 @@ async fn get(url: &str) -> Option<Vec<u8>> {
     match url.scheme() {
         "https" => {
             let name = ServerName::try_from(host).ok()?;
-            let connector = tokio_rustls::TlsConnector::from(super::tls_config()?);
+            let config = match tls {
+                Some(config) => config,
+                None => super::tls_config()?,
+            };
+            let connector = tokio_rustls::TlsConnector::from(config);
             let mut tls = connector.connect(name, tcp).await.ok()?;
             exchange(&mut tls, &request).await
         }

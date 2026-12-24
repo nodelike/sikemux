@@ -192,6 +192,14 @@ crate::calls! {
     "accountJoinOrg" AccountJoinOrg (crate::account::JoinOrgParams) -> crate::account::JoinedOrg;
     "accountServerGet" AccountServerGet (crate::params::NoParams) -> crate::account::AccountServerInfo;
     "accountServerSet" AccountServerSet (crate::account::AccountServerSetParams) -> crate::account::AccountServerInfo;
+    "servers.list" ServersList (crate::params::NoParams) -> Vec<sikemux_view::device::ServerAccountView>;
+    "servers.discover" ServersDiscover (crate::servers::ServersDiscoverParams) -> crate::servers::ServerDiscoveryPreview;
+    "servers.add" ServersAdd (crate::servers::ServersAddParams) -> sikemux_view::device::ServerAccountView;
+    "servers.sign_in" ServersSignIn (crate::servers::ServersSignInParams) -> crate::servers::ServerSignInPage;
+    "servers.sign_in_finish" ServersSignInFinish (crate::servers::ServerIdParams) -> sikemux_view::device::ServerAccountView;
+    "servers.sign_in_cancel" ServersSignInCancel (crate::servers::ServerIdParams) -> ();
+    "servers.sign_out" ServersSignOut (crate::servers::ServerIdParams) -> ();
+    "servers.remove" ServersRemove (crate::servers::ServerIdParams) -> ();
     "sshHosts" SshHosts (crate::params::NoParams) -> Vec<crate::ssh::SshHost>;
     "cancelResume" CancelResume (crate::agent_accounts::ChatAccountsParams) -> ();
     "forgetAgentStatus" ForgetAgentStatus (crate::agent_accounts::Forget) -> ();

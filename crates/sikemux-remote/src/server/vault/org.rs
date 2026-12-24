@@ -16,6 +16,7 @@ use reqwest::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use sikemux_accounts::ServerId;
 use sikemux_agents::launch::providers::{catalogue, OrgKey, ProviderOrg};
 use sikemux_calls::vault::{
     OrgEntryParams, OrgLetIn, OrgLetInAnswer, OrgModelKeyAdd, OrgParams, OrgVaultStatus,
@@ -33,7 +34,8 @@ use crate::accounts::orgvault::{
 };
 use crate::accounts::vault::VaultEntryReseal;
 
-use super::super::account::api::{host_request, host_send_any};
+use super::super::account::api::{host_request_on, host_send_any_on};
+use super::super::registry::ServerContext;
 use super::super::{connection::blocking, Core, CoreError, CoreResult};
 use super::floor;
 use super::seal::{self, Key, PqPublicKey};
@@ -55,8 +57,8 @@ const SERVICE: &str = if cfg!(debug_assertions) {
 } else {
     "sikemux-org-vaults"
 };
+#[cfg(test)]
 const ITEM: &str = "org-vaults";
-const ENTRIES_FOLDER: &str = "org-vault-entries";
 
 /// What a model-key entry holds.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -208,17 +210,15 @@ impl Copy {
     }
 }
 
-fn entries_file(data_dir: &Path, org: &str) -> PathBuf {
-    data_dir
-        .join(ENTRIES_FOLDER)
-        .join(URL_SAFE_NO_PAD.encode(org))
+fn entries_file_in(folder: &Path, org: &str) -> PathBuf {
+    folder.join(URL_SAFE_NO_PAD.encode(org))
 }
 
 fn entries_context(account: &str, org: &str, generation: i64) -> String {
     format!("sikemux org vault entries\n{account}\n{org}\n{generation}")
 }
 
-fn read_entries(data_dir: Option<&Path>, account: &str, org: &str, kept: &KeptKey) -> Held {
+fn read_entries_in(folder: Option<&Path>, account: &str, org: &str, kept: &KeptKey) -> Held {
     let Some(key) = kept.key else {
         return Held {
             generation: kept.generation,
@@ -228,8 +228,8 @@ fn read_entries(data_dir: Option<&Path>, account: &str, org: &str, kept: &KeptKe
             ..Held::default()
         };
     };
-    let (entries, ended) = data_dir
-        .and_then(|dir| std::fs::read(entries_file(dir, org)).ok())
+    let (entries, ended) = folder
+        .and_then(|dir| std::fs::read(entries_file_in(dir, org)).ok())
         .and_then(|sealed| {
             let context = entries_context(account, org, kept.generation);
             seal::open_bytes(&key, &context, &sealed)
@@ -255,11 +255,10 @@ fn read_entries(data_dir: Option<&Path>, account: &str, org: &str, kept: &KeptKe
 
 /// Writes the entries of each org in `now` that differ from `was`, and deletes the files of
 /// orgs whose key is no longer held.
-fn write_entries(data_dir: &Path, was: Option<&Copy>, now: Option<&Copy>) -> CoreResult<()> {
-    let folder = data_dir.join(ENTRIES_FOLDER);
+fn write_entries_in(folder: &Path, was: Option<&Copy>, now: Option<&Copy>) -> CoreResult<()> {
     let held = |copy: Option<&Copy>, org: &str| copy.and_then(|copy| copy.orgs.get(org)).cloned();
     if let Some(now) = now {
-        std::fs::create_dir_all(&folder)?;
+        std::fs::create_dir_all(folder)?;
         for (org, kept) in &now.orgs {
             let Some(key) = kept.key else {
                 continue;
@@ -272,13 +271,13 @@ fn write_entries(data_dir: &Path, was: Option<&Copy>, now: Option<&Copy>) -> Cor
             let context = entries_context(&now.account, org, kept.generation);
             let sealed = seal::seal_bytes(&key, &context, &plain)
                 .ok_or_else(|| CoreError::from("the org vault's entries could not be sealed"))?;
-            let path = entries_file(data_dir, org);
+            let path = entries_file_in(folder, org);
             let fresh = path.with_extension("new");
             std::fs::write(&fresh, sealed)?;
             std::fs::rename(&fresh, &path)?;
         }
     }
-    let Ok(files) = std::fs::read_dir(&folder) else {
+    let Ok(files) = std::fs::read_dir(folder) else {
         return Ok(());
     };
     for file in files.flatten() {
@@ -341,7 +340,7 @@ struct State {
 
 #[derive(Default)]
 pub struct OrgVaults {
-    state: Mutex<State>,
+    states: Mutex<HashMap<ServerId, State>>,
     wake: Arc<Notify>,
     /// Told when this host first hears an org's vault, and each time its key or entries change.
     pub changed: Arc<Notify>,
@@ -353,25 +352,66 @@ impl OrgVaults {
     /// Whether this host can open the org's vault, and the code it shows while it waits.
     #[cfg(any(test, feature = "testing"))]
     pub fn seen(&self, org: &str) -> (OrgVaultStatus, Option<String>) {
-        let state = self.state.locked();
-        (state.orgs.get(org)).map_or((OrgVaultStatus::Waiting, None), |org| {
-            (org.status, org.code.clone())
-        })
+        let states = self.states.locked();
+        if let Some(parsed) = sikemux_accounts::OrgRef::parse(org) {
+            if let Some(found) = states
+                .get(&parsed.server_id)
+                .and_then(|state| state.orgs.get(&parsed.org_id))
+            {
+                return (found.status, found.code.clone());
+            }
+            if !org.contains('/') && states.len() == 1 {
+                if let Some(found) = states
+                    .values()
+                    .next()
+                    .and_then(|state| state.orgs.get(&parsed.org_id))
+                {
+                    return (found.status, found.code.clone());
+                }
+            }
+        }
+        (OrgVaultStatus::Waiting, None)
     }
 
     pub fn wake(&self) {
         self.wake.notify_one();
     }
 
-    fn waits_on_openers(&self) -> bool {
-        (self.state.locked().orgs.values()).any(|org| {
-            org.status == OrgVaultStatus::Waiting
-                && org
-                    .openers
-                    .as_ref()
-                    .is_some_and(|openers| !openers.is_empty())
-        })
+    /// Drops in-memory org vault state for a removed server without touching any other server.
+    pub fn clear_server(&self, server_id: &ServerId) {
+        self.states.locked().remove(server_id);
     }
+
+    fn waits_on_openers(&self) -> bool {
+        (self.states.locked().values())
+            .flat_map(|state| state.orgs.values())
+            .any(|org| {
+                org.status == OrgVaultStatus::Waiting
+                    && org
+                        .openers
+                        .as_ref()
+                        .is_some_and(|openers| !openers.is_empty())
+            })
+    }
+}
+
+fn raw_org_id(server: &ServerContext, org_id: &str) -> String {
+    server
+        .raw_org_id(org_id)
+        .unwrap_or_else(|| org_id.to_owned())
+}
+
+fn resolve_org(core: &Core, org_id: &str) -> Option<(Arc<ServerContext>, String)> {
+    core.servers().for_org_str(org_id)
+}
+
+fn app_host(server: &ServerContext) -> String {
+    let origin = server.app_origin();
+    origin
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .trim_end_matches('/')
+        .to_owned()
 }
 
 /// What a sealed entry is bound to, so the server cannot move it to another org, entry or kind,
@@ -415,68 +455,94 @@ async fn run(core: Weak<Core>) {
     }
 }
 
-/// The account's orgs, or None while this host has not heard which.
-fn account_orgs(core: &Core) -> Option<Vec<AccountOrg>> {
-    core.account().orgs()
+/// The server's orgs, or None while this host has not heard which.
+fn server_orgs(server: &ServerContext) -> Option<Vec<AccountOrg>> {
+    server.account.orgs()
 }
 
 async fn round(core: &Arc<Core>) -> CoreResult<()> {
-    if !core.remote().loaded() {
+    let mut first_error: Option<CoreError> = None;
+    for server in core.servers().list() {
+        if let Err(error) = round_server(core, &server).await {
+            if first_error.is_none() {
+                first_error = Some(error);
+            }
+        }
+    }
+    hand_on_all(core);
+    if let Some(error) = first_error {
+        return Err(error);
+    }
+    Ok(())
+}
+
+async fn round_server(core: &Arc<Core>, server: &ServerContext) -> CoreResult<()> {
+    if !server.remote.loaded() {
         return Ok(());
     }
     let (Some(account), Some(host), true) = (
-        core.remote().owner(),
-        core.remote().host_key(),
-        core.remote().signed_in_api().is_some(),
+        server.remote.owner(),
+        server.remote.host_key(),
+        server.remote.signed_in_api().is_some(),
     ) else {
         {
-            let mut state = core.vault().orgs().state.locked();
-            let kept = state.kept.take();
-            *state = State {
+            let mut states = core.vault().orgs().states.locked();
+            let entry = states.entry(server.server_id.clone()).or_default();
+            let kept = entry.kept.take();
+            *entry = State {
                 kept,
                 ..State::default()
             };
         }
-        hand_on(core, &[]);
-        return keep(core, None).await;
+        return keep_on(core, server, None).await;
     };
-    load(core, &account).await?;
-    let Some(orgs) = account_orgs(core) else {
+    load_on(core, server, &account).await?;
+    let Some(orgs) = server_orgs(server) else {
         return Ok(());
     };
     let pq = super::ensure_host_pq_key(core, &host).await;
     let me = Me::with_pq(&host, pq);
-    leave_unlisted(core, &orgs).await;
+    leave_unlisted_on(core, server, &orgs).await;
     for org in &orgs {
-        if let Err(error) = sync_org(core, org, &me).await {
+        if let Err(error) = sync_org_on(core, server, org, &me).await {
+            let raw = raw_org_id(server, &org.id);
             core.vault()
                 .orgs()
-                .state
+                .states
                 .locked()
+                .entry(server.server_id.clone())
+                .or_default()
                 .orgs
-                .entry(org.id.clone())
+                .entry(raw)
                 .or_default()
                 .failed = Some(error.to_string());
             eprintln!("sikemux core: an org vault did not sync: {error}");
         }
     }
-    hand_on(core, &orgs);
-    keep(core, Some(&account)).await
+    keep_on(core, server, Some(&account)).await
 }
 
-/// Uses no vault of an org that `orgs` leaves out, and lets its key go once the accounts server
-/// also refuses the vault, so neither one wrong answer nor a lost list takes it away.
+/// Uses no vault of an org that `orgs` leaves out on the primary server.
+#[cfg(any(test, feature = "testing"))]
 pub(super) async fn leave_unlisted(core: &Core, orgs: &[AccountOrg]) {
-    let listed: BTreeSet<&str> = orgs.iter().map(|org| org.id.as_str()).collect();
+    let server = core.servers().primary();
+    leave_unlisted_on(core, &server, orgs).await;
+}
+
+/// Uses no vault of an org that `orgs` leaves out on `server`, and lets its key go once the
+/// server also refuses the vault, so neither one wrong answer nor a lost list takes it away.
+pub(super) async fn leave_unlisted_on(core: &Core, server: &ServerContext, orgs: &[AccountOrg]) {
+    let listed: BTreeSet<String> = orgs.iter().map(|org| raw_org_id(server, &org.id)).collect();
     let keyed: Vec<String> = {
-        let mut state = core.vault().orgs().state.locked();
+        let mut states = core.vault().orgs().states.locked();
+        let state = states.entry(server.server_id.clone()).or_default();
         state
             .orgs
-            .retain(|id, org| listed.contains(id.as_str()) || org.held.generation > 0);
-        state.heard.retain(|id| listed.contains(id.as_str()));
+            .retain(|id, org| listed.contains(id) || org.held.generation > 0);
+        state.heard.retain(|id| listed.contains(id));
         let mut unlisted = Vec::new();
         for (id, org) in &mut state.orgs {
-            if listed.contains(id.as_str()) {
+            if listed.contains(id) {
                 continue;
             }
             org.left = true;
@@ -489,10 +555,15 @@ pub(super) async fn leave_unlisted(core: &Core, orgs: &[AccountOrg]) {
         unlisted
     };
     for id in keyed {
-        match fetch(core, &id, None).await {
+        match fetch_on(server, &id, None).await {
             Ok(Fetched::Gone | Fetched::Refused(_)) => {
                 let orgs = core.vault().orgs();
-                if let Some(org) = orgs.state.locked().orgs.get_mut(&id) {
+                if let Some(org) = orgs
+                    .states
+                    .locked()
+                    .get_mut(&server.server_id)
+                    .and_then(|state| state.orgs.get_mut(&id))
+                {
                     org.held = std::mem::take(&mut org.held).let_go(0);
                     org.status = OrgVaultStatus::Waiting;
                     org.unreadable.clear();
@@ -507,15 +578,36 @@ pub(super) async fn leave_unlisted(core: &Core, orgs: &[AccountOrg]) {
     }
 }
 
-/// The secret store's item of the hosts `account` trusts in `org`.
+/// The secret store's item of the hosts `account` trusts in `org` on Cloud (legacy format).
 fn pins_item(account: &str, org: &str) -> String {
     let of = json!([account, org]).to_string();
     format!("org-hosts-{}", hex::encode(Sha256::digest(of.as_bytes())))
 }
 
+/// The secret store's item of the hosts `account` trusts in `org`, isolated per server.
+fn pins_item_for(server_id: Option<&ServerId>, account: &str, org: &str) -> String {
+    match server_id {
+        None => pins_item(account, org),
+        Some(sid) if sid.is_cloud() => pins_item(account, org),
+        Some(sid) => {
+            let of = json!([sid.as_str(), account, org]).to_string();
+            format!("org-hosts-{}", hex::encode(Sha256::digest(of.as_bytes())))
+        }
+    }
+}
+
+#[cfg(test)]
 fn read_keys(service: &str) -> CoreResult<Option<Keys>> {
+    read_keys_for(service, ITEM, None)
+}
+
+fn read_keys_for(
+    service: &str,
+    item: &str,
+    server_id: Option<&ServerId>,
+) -> CoreResult<Option<Keys>> {
     let failed = |error: sikemux_keychain::KeychainError| CoreError::from(error.to_string());
-    let mut keys: Option<Keys> = sikemux_keychain::read(service, ITEM)
+    let mut keys: Option<Keys> = sikemux_keychain::read(service, item)
         .map_err(failed)?
         .and_then(|text| URL_SAFE_NO_PAD.decode(text.trim()).ok())
         .and_then(|bytes| {
@@ -525,8 +617,8 @@ fn read_keys(service: &str) -> CoreResult<Option<Keys>> {
         });
     if let Some(keys) = &mut keys {
         for (org, key) in &mut keys.orgs {
-            let item = pins_item(&keys.account, org);
-            let pins = (sikemux_keychain::read(service, &item).map_err(failed)?)
+            let pin_key = pins_item_for(server_id, &keys.account, org);
+            let pins = (sikemux_keychain::read(service, &pin_key).map_err(failed)?)
                 .and_then(|text| Pins::read(&text));
             // Without the hosts it trusted, the key is read again only from a sealed copy.
             if pins.is_none() {
@@ -538,18 +630,31 @@ fn read_keys(service: &str) -> CoreResult<Option<Keys>> {
     Ok(keys)
 }
 
-/// Reads the secret store's copy once per account, dropping one another account left.
-async fn load(core: &Core, account: &str) -> CoreResult<()> {
-    if core.vault().orgs().state.locked().account.as_deref() == Some(account) {
+/// Reads the secret store's copy once per (server, account), dropping one another account left.
+async fn load_on(core: &Core, server: &ServerContext, account: &str) -> CoreResult<()> {
+    if core
+        .vault()
+        .orgs()
+        .states
+        .locked()
+        .get(&server.server_id)
+        .and_then(|state| state.account.as_deref())
+        == Some(account)
+    {
         return Ok(());
     }
-    let data_dir = core.data_dir().clone();
+    let item = server.org_vaults_keychain_item();
+    let server_id = server.server_id.clone();
+    let folder = core
+        .data_dir()
+        .as_deref()
+        .map(|dir| server.org_vault_entries_dir(dir));
     let copy = blocking(move || {
-        let keys = read_keys(SERVICE)?;
+        let keys = read_keys_for(SERVICE, &item, Some(&server_id))?;
         Ok(keys.map(|keys| Copy {
             orgs: (keys.orgs.iter())
                 .map(|(org, key)| {
-                    let held = read_entries(data_dir.as_deref(), &keys.account, org, key);
+                    let held = read_entries_in(folder.as_deref(), &keys.account, org, key);
                     (org.clone(), held)
                 })
                 .collect(),
@@ -557,7 +662,8 @@ async fn load(core: &Core, account: &str) -> CoreResult<()> {
         }))
     })
     .await?;
-    let mut state = core.vault().orgs().state.locked();
+    let mut states = core.vault().orgs().states.locked();
+    let state = states.entry(server.server_id.clone()).or_default();
     *state = State {
         account: Some(account.to_owned()),
         ..State::default()
@@ -587,100 +693,133 @@ async fn load(core: &Core, account: &str) -> CoreResult<()> {
     Ok(())
 }
 
-/// Writes what this host holds to the secret store when it changed, or deletes the copy when
-/// it holds nothing.
-async fn keep(core: &Core, account: Option<&str>) -> CoreResult<()> {
-    let copy = {
-        let state = core.vault().orgs().state.locked();
-        account.map(|account| Copy {
-            account: account.to_owned(),
-            orgs: state
-                .orgs
-                .iter()
-                .filter(|(_, org)| org.held.key.is_some() || org.held.generation > 0)
-                .map(|(id, org)| (id.clone(), org.held.clone()))
-                .collect(),
-        })
+/// Writes what this host holds for `server` to the secret store when it changed, or deletes the
+/// copy when it holds nothing.
+async fn keep_on(core: &Core, server: &ServerContext, account: Option<&str>) -> CoreResult<()> {
+    let (copy, unchanged, was) = {
+        let states = core.vault().orgs().states.locked();
+        let state = states.get(&server.server_id);
+        let copy = account
+            .map(|account| Copy {
+                account: account.to_owned(),
+                orgs: state
+                    .map(|state| {
+                        state
+                            .orgs
+                            .iter()
+                            .filter(|(_, org)| org.held.key.is_some() || org.held.generation > 0)
+                            .map(|(id, org)| (id.clone(), org.held.clone()))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            })
+            .filter(|copy| !copy.orgs.is_empty());
+        let unchanged = state.is_some_and(|state| state.kept.as_ref() == Some(&copy));
+        let was = state.and_then(|state| state.kept.clone()).flatten();
+        (copy, unchanged, was)
     };
-    let copy = copy.filter(|copy| !copy.orgs.is_empty());
-    if core.vault().orgs().state.locked().kept.as_ref() == Some(&copy) {
+    if unchanged {
         return Ok(());
     }
-    let was = core.vault().orgs().state.locked().kept.clone().flatten();
     let text = |copy: Option<&Copy>| {
         copy.map(|copy| serde_json::to_vec(&copy.keys()).map(|bytes| URL_SAFE_NO_PAD.encode(bytes)))
             .transpose()
     };
     let (text, kept_text) = (text(copy.as_ref())?, text(was.as_ref())?);
+    let server_id = server.server_id.clone();
     let pins = |copy: Option<&Copy>| -> serde_json::Result<BTreeMap<String, String>> {
         (copy.iter())
             .flat_map(|copy| copy.orgs.iter().map(move |org| (&copy.account, org)))
-            .map(|(account, (org, held))| Ok((pins_item(account, org), held.pins.text()?)))
+            .map(|(account, (org, held))| {
+                Ok((
+                    pins_item_for(Some(&server_id), account, org),
+                    held.pins.text()?,
+                ))
+            })
             .collect()
     };
     let (pins, kept_pins) = (pins(copy.as_ref())?, pins(was.as_ref())?);
-    let data_dir = core.data_dir().clone();
+    let item = server.org_vaults_keychain_item();
+    let folder = core
+        .data_dir()
+        .as_deref()
+        .map(|dir| server.org_vault_entries_dir(dir));
     let now = copy.clone();
     blocking(move || {
         let failed = |error: sikemux_keychain::KeychainError| CoreError::from(error.to_string());
-        for (item, text) in &pins {
-            if kept_pins.get(item) != Some(text) {
-                sikemux_keychain::write(SERVICE, item, text).map_err(failed)?;
+        for (pin_key, text) in &pins {
+            if kept_pins.get(pin_key) != Some(text) {
+                sikemux_keychain::write(SERVICE, pin_key, text).map_err(failed)?;
             }
         }
         if text != kept_text {
             match &text {
-                Some(text) => sikemux_keychain::write(SERVICE, ITEM, text),
-                None => sikemux_keychain::delete(SERVICE, ITEM),
+                Some(text) => sikemux_keychain::write(SERVICE, &item, text),
+                None => sikemux_keychain::delete(SERVICE, &item),
             }
             .map_err(failed)?;
         }
-        for item in kept_pins.keys().filter(|item| !pins.contains_key(*item)) {
-            sikemux_keychain::delete(SERVICE, item).map_err(failed)?;
+        for pin_key in kept_pins.keys().filter(|k| !pins.contains_key(*k)) {
+            sikemux_keychain::delete(SERVICE, pin_key).map_err(failed)?;
         }
-        let Some(data_dir) = data_dir else {
+        let Some(folder) = folder else {
             return Ok(());
         };
-        write_entries(&data_dir, was.as_ref(), now.as_ref())
+        write_entries_in(&folder, was.as_ref(), now.as_ref())
     })
     .await?;
-    core.vault().orgs().state.locked().kept = Some(copy);
+    core.vault()
+        .orgs()
+        .states
+        .locked()
+        .entry(server.server_id.clone())
+        .or_default()
+        .kept = Some(copy);
     Ok(())
 }
 
-/// Hands the model keys of the orgs whose plan is paid to the host's providers, which replace
-/// what they held. A lapsed org's keys stay held here and go to no agent.
-fn hand_on(core: &Arc<Core>, orgs: &[AccountOrg]) {
+/// Hands the model keys of active orgs across all connected servers to the host's providers.
+/// Each org key carries its canonical `ProviderOrg.id` so providers keep servers cleanly separated.
+fn hand_on_all(core: &Arc<Core>) {
     let Some(providers) = core.workspaces().providers() else {
         return;
     };
-    let me = core
-        .remote()
-        .host_key()
-        .map(|host| host.public().to_string());
     let keys: Vec<OrgKey> = {
-        let state = core.vault().orgs().state.locked();
-        orgs.iter()
-            .filter(|org| org.active)
-            .filter_map(|org| Some((org, state.orgs.get(&org.id).filter(|held| !held.left)?)))
-            .flat_map(|(org, held)| {
-                model_keys(&held.held)
-                    .filter(|(_, key)| {
-                        key.limited_to.as_ref().is_none_or(|hosts| {
-                            me.as_ref().is_some_and(|me| hosts.contains_key(me))
-                        })
-                    })
-                    .map(|(_, key)| OrgKey {
+        let states = core.vault().orgs().states.locked();
+        let mut all = Vec::new();
+        for server in core.servers().list() {
+            let Some(orgs) = server_orgs(&server) else {
+                continue;
+            };
+            let Some(state) = states.get(&server.server_id) else {
+                continue;
+            };
+            let me = server
+                .remote
+                .host_key()
+                .map(|host| host.public().to_string());
+            for org in orgs.iter().filter(|org| org.active) {
+                let raw = raw_org_id(&server, &org.id);
+                let Some(held) = state.orgs.get(&raw).filter(|held| !held.left) else {
+                    continue;
+                };
+                for (_, key) in model_keys(&held.held).filter(|(_, key)| {
+                    key.limited_to
+                        .as_ref()
+                        .is_none_or(|hosts| me.as_ref().is_some_and(|me| hosts.contains_key(me)))
+                }) {
+                    all.push(OrgKey {
                         org: ProviderOrg {
                             id: org.id.clone(),
                             name: org.name.clone(),
                         },
                         provider: key.provider,
                         key: key.key,
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .collect()
+                    });
+                }
+            }
+        }
+        all
     };
     providers.set_org_keys(&keys);
     (core.workspace_above().org_keys_changed)(core);
@@ -693,10 +832,31 @@ fn model_keys(held: &Held) -> impl Iterator<Item = (&String, ModelKey)> {
         .filter_map(|(id, entry)| Some((id, serde_json::from_value(entry.body.clone()).ok()?)))
 }
 
+#[cfg(any(test, feature = "testing"))]
 pub(super) async fn sync_org(core: &Core, org: &AccountOrg, me: &Me) -> CoreResult<()> {
-    take_in(core, org, me).await?;
+    let server = resolve_org(core, &org.id)
+        .map(|(server, _)| server)
+        .unwrap_or_else(|| core.servers().primary());
+    sync_org_on(core, &server, org, me).await
+}
+
+pub(super) async fn sync_org_on(
+    core: &Core,
+    server: &ServerContext,
+    org: &AccountOrg,
+    me: &Me,
+) -> CoreResult<()> {
+    take_in_on(core, server, org, me).await?;
+    let raw = raw_org_id(server, &org.id);
     let orgs = core.vault().orgs();
-    if (orgs.state.locked().heard).insert(org.id.clone()) {
+    if orgs
+        .states
+        .locked()
+        .entry(server.server_id.clone())
+        .or_default()
+        .heard
+        .insert(raw)
+    {
         orgs.changed.notify_one();
     }
     Ok(())
@@ -719,13 +879,17 @@ enum Fetched {
     Refused(String),
 }
 
-/// One org's vault from the accounts server, only what changed after `after` changes when given.
-async fn fetch(core: &Core, org: &str, after: Option<i64>) -> CoreResult<Fetched> {
+/// One org's vault from `server`, only what changed after `after` changes when given.
+async fn fetch_on(
+    server: &ServerContext,
+    raw_org: &str,
+    after: Option<i64>,
+) -> CoreResult<Fetched> {
     let path = match after {
-        Some(after) => format!("{}?after={after}", vault_path(org)),
-        None => vault_path(org),
+        Some(after) => format!("{}?after={after}", vault_path(raw_org)),
+        None => vault_path(raw_org),
     };
-    let answer = host_send_any(core, Method::GET, &path, None).await?;
+    let answer = host_send_any_on(server, Method::GET, &path, None).await?;
     if answer.status() == StatusCode::NOT_FOUND {
         return Ok(Fetched::Gone);
     }
@@ -749,8 +913,9 @@ async fn fetch(core: &Core, org: &str, after: Option<i64>) -> CoreResult<Fetched
 }
 
 /// All of one org's vault, or None when nobody made it yet.
-async fn fetch_whole(core: &Core, org: &AccountOrg) -> CoreResult<Option<Remote>> {
-    match fetch(core, &org.id, None).await? {
+async fn fetch_whole_on(server: &ServerContext, org: &AccountOrg) -> CoreResult<Option<Remote>> {
+    let raw = raw_org_id(server, &org.id);
+    match fetch_on(server, &raw, None).await? {
         Fetched::Vault(vault) => Ok(vault.map(|vault| *vault)),
         Fetched::Gone => Err(not_in(&org.name)),
         Fetched::Refused(why) => Err(why.into()),
@@ -761,15 +926,28 @@ fn not_in(org: &str) -> CoreError {
     format!("The accounts server says the account is not in {org}").into()
 }
 
-/// Reads one org's vault and takes in what it holds: the hosts trusted with its key and the key
-/// itself, sealed for each of them that waits and replaced when a host left, and every entry.
-async fn take_in(core: &Core, org: &AccountOrg, me: &Me) -> CoreResult<()> {
-    let before = (core.vault().orgs().state.locked().orgs.get(&org.id))
+/// Reads one org's vault on `server` and takes in what it holds: the hosts trusted with its key
+/// and the key itself, sealed for each of them that waits and replaced when a host left, and every
+/// entry.
+async fn take_in_on(
+    core: &Core,
+    server: &ServerContext,
+    org: &AccountOrg,
+    me: &Me,
+) -> CoreResult<()> {
+    let raw = raw_org_id(server, &org.id);
+    let before = core
+        .vault()
+        .orgs()
+        .states
+        .locked()
+        .get(&server.server_id)
+        .and_then(|state| state.orgs.get(&raw))
         .cloned()
         .unwrap_or_default();
     let mut held = before.held;
     let after = before.changes.filter(|_| held.key.is_some());
-    let mut read = fetch(core, &org.id, after).await?;
+    let mut read = fetch_on(server, &raw, after).await?;
     if let Fetched::Vault(Some(vault)) = &read {
         let needs_pq_upgrade = me.pq.is_some()
             && vault
@@ -777,16 +955,23 @@ async fn take_in(core: &Core, org: &AccountOrg, me: &Me) -> CoreResult<()> {
                 .as_deref()
                 .is_some_and(|w| !seal::is_v3_envelope(w));
         if vault.since.is_some() && replaces(org, vault, held.vetted, needs_pq_upgrade) {
-            read = fetch(core, &org.id, None).await?;
+            read = fetch_on(server, &raw, None).await?;
         }
     }
     let vault = match read {
         Fetched::Vault(vault) => vault,
         Fetched::Refused(why) => return Err(why.into()),
         Fetched::Gone => {
-            if let Some(org) = core.vault().orgs().state.locked().orgs.get_mut(&org.id) {
-                org.left = true;
-                org.changes = None;
+            if let Some(entry) = core
+                .vault()
+                .orgs()
+                .states
+                .locked()
+                .get_mut(&server.server_id)
+                .and_then(|state| state.orgs.get_mut(&raw))
+            {
+                entry.left = true;
+                entry.changes = None;
             }
             return Err(not_in(&org.name));
         }
@@ -797,7 +982,7 @@ async fn take_in(core: &Core, org: &AccountOrg, me: &Me) -> CoreResult<()> {
                 "the accounts server says the org has no vault, yet this host has read it".into(),
             );
         }
-        set(core, &org.id, Org::default());
+        set_on(core, &server.server_id, &raw, Org::default());
         return Ok(());
     };
     if !held.takes_generation(vault.generation) {
@@ -807,15 +992,15 @@ async fn take_in(core: &Core, org: &AccountOrg, me: &Me) -> CoreResult<()> {
         )
         .into());
     }
-    held.pins.refresh(&org.id, &me.key, &vault, now());
+    held.pins.refresh(&raw, &me.key, &vault, now());
     if let Some(secret) = &held.code {
-        held.pins.introduced(&org.id, me, &vault, secret, now());
-        held.pins.refresh(&org.id, &me.key, &vault, now());
+        held.pins.introduced(&raw, me, &vault, secret, now());
+        held.pins.refresh(&raw, &me.key, &vault, now());
     }
     let mut pq_keys = trust::pq_keys(&vault);
     let pq_ready = if let Some(pq) = me.pq.as_ref() {
         let advertised = trust::advertised_pq(&vault, &me.key);
-        let ok = super::publish_pq_key(core, &me.host, pq, advertised).await;
+        let ok = super::publish_pq_key_on(core, server, &me.host, pq, advertised).await;
         if ok {
             pq_keys.insert(me.key.clone(), pq.public().clone());
         }
@@ -828,7 +1013,7 @@ async fn take_in(core: &Core, org: &AccountOrg, me: &Me) -> CoreResult<()> {
             Some((key, held.vetted, held.proved))
         }
         (_, Some(wrapped)) => {
-            let opened = open_wrap(wrapped, &org.id, me, &vault, &held.pins);
+            let opened = open_wrap(wrapped, &raw, me, &vault, &held.pins);
             if opened.is_none() {
                 eprintln!(
                     "sikemux core: an org's key came from a computer this one was not let in by"
@@ -851,15 +1036,18 @@ async fn take_in(core: &Core, org: &AccountOrg, me: &Me) -> CoreResult<()> {
         (true, false) => "this one can let others in",
         (false, _) => "this one can be let in",
     };
-    let full = member.and_then(|member| no_place(org, me, &vault, (&me.key, member), then));
+    let host_label = app_host(server);
+    let full =
+        member.and_then(|member| no_place(org, me, &vault, (&me.key, member), &host_label, then));
     let Some((key, vetted, proved)) = key else {
         let held = held.let_go(vault.generation);
         let code = (held.code.as_ref())
             .filter(|_| full.is_none())
-            .and_then(|secret| Some(trust::code(&org.id, &me.key, member?, secret)));
-        set(
+            .and_then(|secret| Some(trust::code(&raw, &me.key, member?, secret)));
+        set_on(
             core,
-            &org.id,
+            &server.server_id,
+            &raw,
             Org {
                 held,
                 status: OrgVaultStatus::Waiting,
@@ -874,12 +1062,12 @@ async fn take_in(core: &Core, org: &AccountOrg, me: &Me) -> CoreResult<()> {
         return Ok(());
     };
     held.code = None;
-    held.proved = proved || opens_any(&key, &org.id, &vault);
-    keep_pins(core, &org.id, &held.pins);
+    held.proved = proved || opens_any(&key, &raw, &vault);
+    keep_pins_on(core, &server.server_id, &raw, &held.pins);
     // Past the most computers trusted, no other host takes this one's word or a key from it.
     let hands_on = full.is_none();
     if hands_on {
-        add_vouches(core, org, me, &vault, &held.pins).await;
+        add_vouches_on(core, server, org, &raw, me, &vault, &held.pins).await;
     }
     let sealable = sealable(&vault, &held.pins);
     // A rotation reseals every entry, so an answer at a new generation lists them all.
@@ -895,14 +1083,15 @@ async fn take_in(core: &Core, org: &AccountOrg, me: &Me) -> CoreResult<()> {
     let mut failed = full.clone().filter(|_| wants);
     if replaces {
         let change = Change {
-            org: &org.id,
+            org: &raw,
             me,
             vault: &vault,
             key: &key,
             held: &held,
         };
-        match rotate(
+        match rotate_on(
             core,
+            server,
             &change,
             &sealable,
             &pq_keys,
@@ -912,9 +1101,10 @@ async fn take_in(core: &Core, org: &AccountOrg, me: &Me) -> CoreResult<()> {
         .await
         {
             Ok(next) => {
-                set(
+                set_on(
                     core,
-                    &org.id,
+                    &server.server_id,
+                    &raw,
                     Org {
                         held: Held {
                             made: remade_at.clone(),
@@ -937,11 +1127,17 @@ async fn take_in(core: &Core, org: &AccountOrg, me: &Me) -> CoreResult<()> {
         }
     } else if vetted && hands_on {
         if needs_pq_upgrade {
-            if let Err(error) = upgrade_own_wrap(core, org, me, &vault, &key, &pq_keys).await {
+            if let Err(error) =
+                upgrade_own_wrap_on(core, server, &raw, me, &vault, &key, &pq_keys).await
+            {
                 eprintln!("sikemux core: an org vault's key wrap was not upgraded: {error}");
             }
         }
-        if let Err(error) = add_keys(core, org, me, &vault, &key, &sealable, &pq_keys).await {
+        if let Err(error) = add_keys_on(
+            core, server, org, &raw, me, &vault, &key, &sealable, &pq_keys,
+        )
+        .await
+        {
             eprintln!("sikemux core: an org vault's key was not handed on: {error}");
         }
     }
@@ -955,7 +1151,7 @@ async fn take_in(core: &Core, org: &AccountOrg, me: &Me) -> CoreResult<()> {
     }
     let shut = replaces && !(held.proved || vault.entries.is_empty());
     for entry in &vault.entries {
-        match open_current(&key, &org.id, &vault, &held, &ended, entry) {
+        match open_current(&key, &raw, &vault, &held, &ended, entry) {
             Some((_, body)) => {
                 unreadable.remove(&entry.id);
                 entries.insert(
@@ -990,9 +1186,10 @@ async fn take_in(core: &Core, org: &AccountOrg, me: &Me) -> CoreResult<()> {
         }
     }
     ended.retain(|id, _| !entries.contains_key(id));
-    set(
+    set_on(
         core,
-        &org.id,
+        &server.server_id,
+        &raw,
         Org {
             held: Held {
                 generation: vault.generation,
@@ -1025,19 +1222,21 @@ fn replaces(org: &AccountOrg, vault: &Remote, vetted: bool, needs_pq_upgrade: bo
     manages(org) && (vault.rotate || (org.active && (!vetted || needs_pq_upgrade)))
 }
 
-fn held(core: &Core, org: &str) -> Held {
+fn held_on(core: &Core, server_id: &ServerId, raw_org: &str) -> Held {
     core.vault()
         .orgs()
-        .state
+        .states
         .locked()
-        .orgs
-        .get(org)
+        .get(server_id)
+        .and_then(|state| state.orgs.get(raw_org))
         .map(|org| org.held.clone())
         .unwrap_or_default()
 }
 
 #[cfg(any(test, feature = "testing"))]
 pub(super) fn keep_from_before(core: &Core, org: &str, key: Key, generation: i64) {
+    let (server, raw) =
+        resolve_org(core, org).unwrap_or_else(|| (core.servers().primary(), org.to_owned()));
     let held = Held {
         generation,
         key: Some(key),
@@ -1048,18 +1247,33 @@ pub(super) fn keep_from_before(core: &Core, org: &str, key: Key, generation: i64
         status: OrgVaultStatus::Open,
         ..Org::default()
     };
-    set(core, org, org_vault);
+    set_on(core, &server.server_id, &raw, org_vault);
 }
 
 #[cfg(any(test, feature = "testing"))]
 pub(super) fn opened(core: &Core, org: &str) -> BTreeMap<String, (i64, Value)> {
-    (held(core, org).entries.into_iter())
+    let Some((server, raw)) = resolve_org(core, org) else {
+        return BTreeMap::new();
+    };
+    (held_on(core, &server.server_id, &raw).entries.into_iter())
         .map(|(id, entry)| (id, (entry.revision, entry.body)))
         .collect()
 }
 
+#[cfg(any(test, feature = "testing"))]
 pub(super) fn full(core: &Core, org: &str) -> Option<String> {
-    (core.vault().orgs().state.locked().orgs.get(org)).and_then(|org| org.full.clone())
+    let (server, raw) = resolve_org(core, org)?;
+    full_on(core, &server.server_id, &raw)
+}
+
+fn full_on(core: &Core, server_id: &ServerId, raw_org: &str) -> Option<String> {
+    core.vault()
+        .orgs()
+        .states
+        .locked()
+        .get(server_id)
+        .and_then(|state| state.orgs.get(raw_org))
+        .and_then(|org| org.full.clone())
 }
 
 /// Why `host` can't be let in, and what would change that, when it is past the most computers
@@ -1069,6 +1283,7 @@ fn no_place(
     me: &Me,
     vault: &Remote,
     (host, member): (&str, &str),
+    host_label: &str,
     then: &str,
 ) -> Option<String> {
     let placed = trust::placed(vault)?;
@@ -1094,7 +1309,7 @@ fn no_place(
         }
     };
     Some(format!(
-        "{name}'s vault opens on at most {most} computers of one account, and {why} at app.sikemux.com, {then}"
+        "{name}'s vault opens on at most {most} computers of one account, and {why} at {host_label}, {then}"
     ))
 }
 
@@ -1103,18 +1318,36 @@ fn now() -> i64 {
 }
 
 /// Keeps the hosts this host trusts with the org's key, before anything is sealed for them.
-fn keep_pins(core: &Core, org: &str, pins: &Pins) {
-    if let Some(org) = core.vault().orgs().state.locked().orgs.get_mut(org) {
+fn keep_pins_on(core: &Core, server_id: &ServerId, raw_org: &str, pins: &Pins) {
+    if let Some(org) = core
+        .vault()
+        .orgs()
+        .states
+        .locked()
+        .get_mut(server_id)
+        .and_then(|state| state.orgs.get_mut(raw_org))
+    {
         org.held.pins = pins.clone();
     }
 }
 
 /// The same, in the secret store too, so a core that stops halfway still knows.
-async fn store_pins(core: &Core, org: &str, pins: &Pins) -> CoreResult<()> {
-    keep_pins(core, org, pins);
-    let account = core.vault().orgs().state.locked().account.clone();
+async fn store_pins_on(
+    core: &Core,
+    server: &ServerContext,
+    raw_org: &str,
+    pins: &Pins,
+) -> CoreResult<()> {
+    keep_pins_on(core, &server.server_id, raw_org, pins);
+    let account = core
+        .vault()
+        .orgs()
+        .states
+        .locked()
+        .get(&server.server_id)
+        .and_then(|state| state.account.clone());
     match account {
-        Some(account) => keep(core, Some(&account)).await,
+        Some(account) => keep_on(core, server, Some(&account)).await,
         None => Ok(()),
     }
 }
@@ -1133,7 +1366,7 @@ fn open_wrap(wrapped: &str, org: &str, me: &Me, vault: &Remote, pins: &Pins) -> 
     seal::unwrap_from_holder(wrapped, &me.secret, &context, holders)
 }
 
-fn set(core: &Core, org: &str, value: Org) {
+fn set_on(core: &Core, server_id: &ServerId, raw_org: &str, value: Org) {
     let orgs = core.vault().orgs();
     let seen = |org: &Org| (org.held.key.is_some(), org.held.entries.clone());
     let shown = |org: &Org| {
@@ -1149,7 +1382,13 @@ fn set(core: &Core, org: &str, value: Org) {
         )
     };
     let (now, now_shown) = (seen(&value), shown(&value));
-    let before = orgs.state.locked().orgs.insert(org.to_owned(), value);
+    let before = orgs
+        .states
+        .locked()
+        .entry(server_id.clone())
+        .or_default()
+        .orgs
+        .insert(raw_org.to_owned(), value);
     if before.as_ref().map(seen) != Some(now) {
         orgs.changed.notify_one();
     }
@@ -1250,9 +1489,10 @@ fn wrap_for(
     })
 }
 
-async fn upgrade_own_wrap(
+async fn upgrade_own_wrap_on(
     core: &Core,
-    org: &AccountOrg,
+    server: &ServerContext,
+    raw_org: &str,
     me: &Me,
     vault: &Remote,
     key: &Key,
@@ -1261,7 +1501,7 @@ async fn upgrade_own_wrap(
     let Some(my_pq) = pq_keys.get(me.key.as_str()) else {
         return Ok(());
     };
-    let Some(wrap) = wrap_for(key, me, &org.id, vault.generation, &me.key, Some(my_pq)) else {
+    let Some(wrap) = wrap_for(key, me, raw_org, vault.generation, &me.key, Some(my_pq)) else {
         return Ok(());
     };
     let add = OrgVaultKeysAdd {
@@ -1270,8 +1510,8 @@ async fn upgrade_own_wrap(
         vouches: None,
         approved_only: Some(true),
     };
-    let path = format!("{}/keys", vault_path(&org.id));
-    host_request(core, Method::PUT, &path, Some(json!(add))).await?;
+    let path = format!("{}/keys", vault_path(raw_org));
+    host_request_on(core, server, Method::PUT, &path, Some(json!(add))).await?;
     Ok(())
 }
 
@@ -1284,17 +1524,25 @@ fn sealable(vault: &Remote, pins: &Pins) -> BTreeSet<String> {
 }
 
 /// Signs for the hosts this host trusts where the server holds no one's vouch that counts here.
-async fn add_vouches(core: &Core, org: &AccountOrg, me: &Me, vault: &Remote, pins: &Pins) {
+async fn add_vouches_on(
+    core: &Core,
+    server: &ServerContext,
+    org: &AccountOrg,
+    raw_org: &str,
+    me: &Me,
+    vault: &Remote,
+    pins: &Pins,
+) {
     if !org.active {
         return;
     }
-    let missing = pins.unvouched(&org.id, me, vault, manages(org), now());
-    let path = format!("{}/vouches", vault_path(&org.id));
+    let missing = pins.unvouched(raw_org, me, vault, manages(org), now());
+    let path = format!("{}/vouches", vault_path(raw_org));
     for vouches in missing.chunks(WRAPS) {
         let put = json!(OrgVaultVouches {
             vouches: vouches.to_vec(),
         });
-        if let Err(error) = host_request(core, Method::PUT, &path, Some(put)).await {
+        if let Err(error) = host_request_on(core, server, Method::PUT, &path, Some(put)).await {
             eprintln!(
                 "sikemux core: what this host says of an org's other hosts was not kept: {error}"
             );
@@ -1304,9 +1552,12 @@ async fn add_vouches(core: &Core, org: &AccountOrg, me: &Me, vault: &Remote, pin
 
 /// Seals the key for each waiting host in `sealable`. A member's host seals it only for its own
 /// account's hosts.
-async fn add_keys(
+#[allow(clippy::too_many_arguments)]
+async fn add_keys_on(
     core: &Core,
+    server: &ServerContext,
     org: &AccountOrg,
+    raw_org: &str,
     me: &Me,
     vault: &Remote,
     key: &Key,
@@ -1324,14 +1575,14 @@ async fn add_keys(
             wrap_for(
                 key,
                 me,
-                &org.id,
+                raw_org,
                 vault.generation,
                 host,
                 pq_keys.get(host.as_str()),
             )
         })
         .collect();
-    let path = format!("{}/keys", vault_path(&org.id));
+    let path = format!("{}/keys", vault_path(raw_org));
     for keys in keys.chunks(WRAPS) {
         let add = OrgVaultKeysAdd {
             generation: vault.generation,
@@ -1339,7 +1590,7 @@ async fn add_keys(
             vouches: None,
             approved_only: Some(true),
         };
-        host_request(core, Method::PUT, &path, Some(json!(add))).await?;
+        host_request_on(core, server, Method::PUT, &path, Some(json!(add))).await?;
     }
     Ok(())
 }
@@ -1359,8 +1610,9 @@ struct Change<'a> {
 /// host holds, or out of the vault when it holds none, so nobody who may write one can keep the
 /// key from being replaced. Where its key has opened nothing yet, it may not be the vault's, so it
 /// replaces nothing.
-async fn rotate(
+async fn rotate_on(
     core: &Core,
+    server: &ServerContext,
     change: &Change<'_>,
     sealable: &BTreeSet<String>,
     pq_keys: &HashMap<String, PqPublicKey>,
@@ -1454,7 +1706,7 @@ async fn rotate(
         vouches: Some(let_in).filter(|vouches| !vouches.is_empty()),
     };
     let path = format!("{}/rotate", vault_path(org));
-    host_request(core, Method::POST, &path, Some(json!(rotate))).await?;
+    host_request_on(core, server, Method::POST, &path, Some(json!(rotate))).await?;
     floor::end(&mut ended, gone);
     ended.retain(|id, _| !opened.contains_key(id));
     Ok(Held {
@@ -1470,26 +1722,29 @@ async fn rotate(
     })
 }
 
-/// The org and this host.
-async fn member_of(core: &Core, org_id: &str) -> CoreResult<(AccountOrg, Me)> {
-    let org = account_orgs(core)
+/// The owning server, org, and this host's identity on that server.
+async fn member_of(core: &Core, org_id: &str) -> CoreResult<(Arc<ServerContext>, AccountOrg, Me)> {
+    let (server, raw) = resolve_org(core, org_id)
+        .ok_or_else(|| CoreError::from("The account is not in that org"))?;
+    let canonical = server.canonical_org_id(&raw);
+    let org = server_orgs(&server)
         .unwrap_or_default()
         .into_iter()
-        .find(|org| org.id == org_id)
+        .find(|org| org.id == canonical || raw_org_id(&server, &org.id) == raw)
         .ok_or_else(|| CoreError::from("The account is not in that org"))?;
-    let host = core
-        .remote()
+    let host = server
+        .remote
         .host_key()
         .ok_or_else(|| CoreError::from("this host is not signed in"))?;
     let pq = super::ensure_host_pq_key(core, &host).await;
-    Ok((org, Me::with_pq(&host, pq)))
+    Ok((server, org, Me::with_pq(&host, pq)))
 }
 
 /// The same, while the org's plan is paid.
-async fn joined(core: &Core, org_id: &str) -> CoreResult<(AccountOrg, Me)> {
-    let (org, me) = member_of(core, org_id).await?;
+async fn joined(core: &Core, org_id: &str) -> CoreResult<(Arc<ServerContext>, AccountOrg, Me)> {
+    let (server, org, me) = member_of(core, org_id).await?;
     match org.active {
-        true => Ok((org, me)),
+        true => Ok((server, org, me)),
         false => Err(format!(
             "{}'s Team plan has lapsed, so its vault is frozen",
             org.name
@@ -1499,10 +1754,10 @@ async fn joined(core: &Core, org_id: &str) -> CoreResult<(AccountOrg, Me)> {
 }
 
 /// The same, when this host's account is an owner or admin there.
-async fn managed(core: &Core, org_id: &str) -> CoreResult<(AccountOrg, Me)> {
-    let (org, me) = joined(core, org_id).await?;
+async fn managed(core: &Core, org_id: &str) -> CoreResult<(Arc<ServerContext>, AccountOrg, Me)> {
+    let (server, org, me) = joined(core, org_id).await?;
     require_manager(&org)?;
-    Ok((org, me))
+    Ok((server, org, me))
 }
 
 fn require_manager(org: &AccountOrg) -> CoreResult<()> {
@@ -1515,36 +1770,57 @@ fn require_manager(org: &AccountOrg) -> CoreResult<()> {
 /// Lets in the host that shows `code`: seals the key for it, and vouches for it to every other.
 pub async fn let_in(core: &Arc<Core>, params: OrgLetIn) -> CoreResult<OrgLetInAnswer> {
     let _busy = core.vault().orgs().busy.lock().await;
-    let (org, me) = joined(core, &params.org).await?;
-    let answer = let_in_to(core, &org, &me, &params.code).await?;
+    let (server, org, me) = joined(core, &params.org).await?;
+    let answer = let_in_to_on(core, &server, &org, &me, &params.code).await?;
     if let Err(error) = settle(core).await {
         eprintln!("sikemux core: an org's vault was not read again: {error}");
     }
     Ok(answer)
 }
 
+#[cfg(any(test, feature = "testing"))]
 pub(super) async fn let_in_to(
     core: &Core,
     org: &AccountOrg,
     me: &Me,
     code: &str,
 ) -> CoreResult<OrgLetInAnswer> {
+    let server = resolve_org(core, &org.id)
+        .map(|(server, _)| server)
+        .unwrap_or_else(|| core.servers().primary());
+    let_in_to_on(core, &server, org, me, code).await
+}
+
+pub(super) async fn let_in_to_on(
+    core: &Core,
+    server: &ServerContext,
+    org: &AccountOrg,
+    me: &Me,
+    code: &str,
+) -> CoreResult<OrgLetInAnswer> {
+    let raw = raw_org_id(server, &org.id);
     let code = trust::Code::read(code)
         .ok_or_else(|| CoreError::from("That is not a whole code. Copy it again"))?;
-    sync_org(core, org, me).await?;
-    let mut held = held(core, &org.id);
-    let vault = fetch_whole(core, org).await?;
+    sync_org_on(core, server, org, me).await?;
+    let mut held = held_on(core, &server.server_id, &raw);
+    let vault = fetch_whole_on(server, org).await?;
     let (Some(key), Some(vault)) = (
         held.key,
         vault.filter(|vault| vault.generation == held.generation),
     ) else {
         return Err(format!("This computer does not hold {}'s key", org.name).into());
     };
-    if let Some(why) = full(core, &org.id) {
+    if let Some(why) = full_on(core, &server.server_id, &raw) {
         return Err(why.into());
     }
     if !held.vetted {
-        let why = (core.vault().orgs().state.locked().orgs.get(&org.id))
+        let why = core
+            .vault()
+            .orgs()
+            .states
+            .locked()
+            .get(&server.server_id)
+            .and_then(|state| state.orgs.get(&raw))
             .and_then(|org| org.failed.clone())
             .map_or_else(String::new, |why| format!(": {why}"));
         return Err(format!(
@@ -1553,12 +1829,12 @@ pub(super) async fn let_in_to(
         )
         .into());
     }
-    held.pins.refresh(&org.id, &me.key, &vault, now());
+    held.pins.refresh(&raw, &me.key, &vault, now());
     let listed = trust::listed(&vault).unwrap_or_default();
     let (host, member) = listed
         .iter()
         .map(|(host, member)| (*host, *member))
-        .find(|(host, member)| code.names(&org.id, host, member))
+        .find(|(host, member)| code.names(&raw, host, member))
         .ok_or_else(|| {
             CoreError::from(format!(
                 "No computer of {}'s members shows that code now. Copy it again",
@@ -1576,13 +1852,21 @@ pub(super) async fn let_in_to(
         )
         .into());
     }
-    if let Some(why) = no_place(org, me, &vault, (host, member), "paste the code again") {
+    let host_label = app_host(server);
+    if let Some(why) = no_place(
+        org,
+        me,
+        &vault,
+        (host, member),
+        &host_label,
+        "paste the code again",
+    ) {
         return Err(why.into());
     }
     let placed = trust::placed(&vault).unwrap_or_default();
     if placed.get(host) != Some(&member) || !held.pins.takes(host, member) {
         return Err(format!(
-            "{}'s vault is open on as many computers as it can be, of that account or in all. Once some that aren't used are removed at app.sikemux.com, paste the code again",
+            "{}'s vault is open on as many computers as it can be, of that account or in all. Once some that aren't used are removed at {host_label}, paste the code again",
             org.name
         )
         .into());
@@ -1593,14 +1877,14 @@ pub(super) async fn let_in_to(
             .and_then(|listed| listed.computer.clone()),
         member: match mine {
             true => None,
-            false => member_name(core, &org.id, member).await,
+            false => member_name_on(core, server, &raw, member).await,
         },
     };
     let sealed = vault.holders.iter().any(|holder| holder == host);
     let before = held.pins.clone();
     let at = held.pins.let_in(host, member, now());
     let introduction = trust::introduce(
-        &org.id,
+        &raw,
         me,
         &vault,
         &held.pins,
@@ -1609,29 +1893,51 @@ pub(super) async fn let_in_to(
         &code.secret,
     )
     .ok_or_else(|| CoreError::from("this host's word could not be signed"))?;
-    store_pins(core, &org.id, &held.pins).await?;
+    store_pins_on(core, server, &raw, &held.pins).await?;
     let waits = !sealed;
-    let sent = send_let_in(core, org, me, (&vault, &key, &held), introduction, waits).await;
+    let sent = send_let_in_on(
+        core,
+        server,
+        org,
+        &raw,
+        me,
+        (&vault, &key, &held),
+        introduction,
+        waits,
+    )
+    .await;
     if let Err(error) = sent {
-        store_pins(core, &org.id, &before).await?;
+        store_pins_on(core, server, &raw, &before).await?;
         return Err(error);
     }
     Ok(answer)
 }
 
 /// The org's member with that membership, by name.
-async fn member_name(core: &Core, org: &str, member: &str) -> Option<String> {
-    let registry = crate::server::account::shares::read(core).await?;
-    let list = registry.orgs.into_iter().find(|list| list.org == org)?;
+async fn member_name_on(
+    core: &Core,
+    server: &ServerContext,
+    raw_org: &str,
+    member: &str,
+) -> Option<String> {
+    let registry = crate::server::account::shares::read_on(core, server).await?;
+    let canonical = server.canonical_org_id(raw_org);
+    let list = registry
+        .orgs
+        .into_iter()
+        .find(|list| list.org == canonical || list.org == raw_org)?;
     let known = (list.members.into_iter()).find(|known| known.id == member)?;
     Some(known.name)
 }
 
 /// Hands the key to the host `introduction` lets in: sealed for it while it waits, else in a
 /// replacement, which takes the key back from any host that got it otherwise.
-async fn send_let_in(
+#[allow(clippy::too_many_arguments)]
+async fn send_let_in_on(
     core: &Core,
+    server: &ServerContext,
     org: &AccountOrg,
+    raw_org: &str,
     me: &Me,
     (vault, key, held): (&Remote, &Key, &Held),
     introduction: OrgVaultVouchPut,
@@ -1640,22 +1946,23 @@ async fn send_let_in(
     let mut pq_keys = trust::pq_keys(vault);
     if let Some(pq) = me.pq.as_ref() {
         let advertised = trust::advertised_pq(vault, &me.key);
-        if super::publish_pq_key(core, &me.host, pq, advertised).await {
+        if super::publish_pq_key_on(core, server, &me.host, pq, advertised).await {
             pq_keys.insert(me.key.clone(), pq.public().clone());
         }
     }
     if !waits && manages(org) {
         let sealable = sealable(vault, &held.pins);
         let change = Change {
-            org: &org.id,
+            org: raw_org,
             me,
             vault,
             key,
             held,
         };
         let ended = held.ended_after(vault, false);
-        let next = rotate(
+        let next = rotate_on(
             core,
+            server,
             &change,
             &sealable,
             &pq_keys,
@@ -1663,9 +1970,10 @@ async fn send_let_in(
             vec![introduction],
         )
         .await?;
-        set(
+        set_on(
             core,
-            &org.id,
+            &server.server_id,
+            raw_org,
             Org {
                 held: next,
                 status: OrgVaultStatus::Open,
@@ -1677,15 +1985,15 @@ async fn send_let_in(
         return Ok(());
     }
     if !waits {
-        let path = format!("{}/vouches", vault_path(&org.id));
+        let path = format!("{}/vouches", vault_path(raw_org));
         let put = json!(OrgVaultVouches {
             vouches: vec![introduction],
         });
-        host_request(core, Method::PUT, &path, Some(put)).await?;
+        host_request_on(core, server, Method::PUT, &path, Some(put)).await?;
         return Ok(());
     }
     let host = introduction.host_key.as_str();
-    let wrap = wrap_for(key, me, &org.id, vault.generation, host, pq_keys.get(host))
+    let wrap = wrap_for(key, me, raw_org, vault.generation, host, pq_keys.get(host))
         .ok_or_else(|| CoreError::from("the org's key could not be sealed for that computer"))?;
     let add = OrgVaultKeysAdd {
         generation: vault.generation,
@@ -1693,26 +2001,48 @@ async fn send_let_in(
         vouches: Some(vec![introduction]),
         approved_only: Some(true),
     };
-    let path = format!("{}/keys", vault_path(&org.id));
-    host_request(core, Method::PUT, &path, Some(json!(add))).await?;
+    let path = format!("{}/keys", vault_path(raw_org));
+    host_request_on(core, server, Method::PUT, &path, Some(json!(add))).await?;
     Ok(())
 }
 
 /// The org's vault open on this host, made first when it has none, for an owner or admin to
 /// write to.
-async fn writable(core: &Core, org_id: &str) -> CoreResult<(AccountOrg, Held)> {
-    let (org, me) = managed(core, org_id).await?;
-    sync_org(core, &org, &me).await?;
-    if org_status(core, org_id) == OrgVaultStatus::Unmade {
-        make_vault(core, org_id, &me).await?;
+async fn writable_on(
+    core: &Core,
+    org_id: &str,
+) -> CoreResult<(Arc<ServerContext>, AccountOrg, String, Held)> {
+    let (server, org, me) = managed(core, org_id).await?;
+    let raw = raw_org_id(&server, &org.id);
+    sync_org_on(core, &server, &org, &me).await?;
+    if org_status_on(core, &server.server_id, &raw) == OrgVaultStatus::Unmade {
+        make_vault_on(core, &server, &raw, &me).await?;
     }
-    let held = open_to_writes(core, &org)?;
-    Ok((org, held))
+    let held = open_to_writes_on(core, &server.server_id, &org, &raw)?;
+    Ok((server, org, raw, held))
 }
 
 /// The org's vault while it is open here and may be written to.
+#[cfg(any(test, feature = "testing"))]
 pub(super) fn open_to_writes(core: &Core, org: &AccountOrg) -> CoreResult<Held> {
-    let held = (core.vault().orgs().state.locked().orgs.get(&org.id))
+    let (server, raw) =
+        resolve_org(core, &org.id).unwrap_or_else(|| (core.servers().primary(), org.id.clone()));
+    open_to_writes_on(core, &server.server_id, org, &raw)
+}
+
+fn open_to_writes_on(
+    core: &Core,
+    server_id: &ServerId,
+    org: &AccountOrg,
+    raw_org: &str,
+) -> CoreResult<Held> {
+    let held = core
+        .vault()
+        .orgs()
+        .states
+        .locked()
+        .get(server_id)
+        .and_then(|state| state.orgs.get(raw_org))
         .filter(|held| held.status == OrgVaultStatus::Open)
         .cloned()
         .ok_or_else(|| {
@@ -1728,22 +2058,44 @@ pub(super) fn open_to_writes(core: &Core, org: &AccountOrg) -> CoreResult<Held> 
 }
 
 /// Makes the org's vault, its first key sealed for this host alone.
+#[cfg(any(test, feature = "testing"))]
 pub(super) async fn make_vault(core: &Core, org: &str, me: &Me) -> CoreResult<()> {
+    let (server, raw) =
+        resolve_org(core, org).unwrap_or_else(|| (core.servers().primary(), org.to_owned()));
+    make_vault_on(core, &server, &raw, me).await
+}
+
+pub(super) async fn make_vault_on(
+    core: &Core,
+    server: &ServerContext,
+    raw_org: &str,
+    me: &Me,
+) -> CoreResult<()> {
     let my_pq = match me.pq.as_ref() {
-        Some(pq) if super::publish_pq_key(core, &me.host, pq, None).await => Some(pq.public()),
+        Some(pq) if super::publish_pq_key_on(core, server, &me.host, pq, None).await => {
+            Some(pq.public())
+        }
         _ => None,
     };
     let key = seal::random_key().ok_or_else(|| CoreError::from("no randomness for the key"))?;
     let create = OrgVaultCreate {
-        key: wrap_for(&key, me, org, 1, &me.key, my_pq)
+        key: wrap_for(&key, me, raw_org, 1, &me.key, my_pq)
             .map(|wrap| wrap.wrapped)
             .ok_or_else(|| CoreError::from("the org's key could not be wrapped"))?,
         approved_only: Some(true),
     };
-    host_request(core, Method::POST, &vault_path(org), Some(json!(create))).await?;
-    set(
+    host_request_on(
         core,
-        org,
+        server,
+        Method::POST,
+        &vault_path(raw_org),
+        Some(json!(create)),
+    )
+    .await?;
+    set_on(
+        core,
+        &server.server_id,
+        raw_org,
         Org {
             held: Held {
                 generation: 1,
@@ -1760,13 +2112,13 @@ pub(super) async fn make_vault(core: &Core, org: &str, me: &Me) -> CoreResult<()
     Ok(())
 }
 
-fn org_status(core: &Core, org: &str) -> OrgVaultStatus {
+fn org_status_on(core: &Core, server_id: &ServerId, raw_org: &str) -> OrgVaultStatus {
     core.vault()
         .orgs()
-        .state
+        .states
         .locked()
-        .orgs
-        .get(org)
+        .get(server_id)
+        .and_then(|state| state.orgs.get(raw_org))
         .map(|held| held.status)
         .unwrap_or_default()
 }
@@ -1793,7 +2145,7 @@ pub async fn add_model_key(core: &Arc<Core>, params: OrgModelKeyAdd) -> CoreResu
         return Err(format!("Enter {}'s key", provider.label).into());
     }
     let _busy = core.vault().orgs().busy.lock().await;
-    let (org, held) = writable(core, &params.org).await?;
+    let (server, _org, raw, held) = writable_on(core, &params.org).await?;
     let vault_key = held
         .key
         .ok_or_else(|| CoreError::from("the org's key is not open"))?;
@@ -1819,7 +2171,7 @@ pub async fn add_model_key(core: &Arc<Core>, params: OrgModelKeyAdd) -> CoreResu
         generation: held.generation,
         sealed: seal_entry(
             &vault_key,
-            &org.id,
+            &raw,
             &id,
             MODEL_KEY,
             held.generation,
@@ -1829,26 +2181,27 @@ pub async fn add_model_key(core: &Arc<Core>, params: OrgModelKeyAdd) -> CoreResu
         revision,
         checked: None,
     };
-    let path = format!("{}/entries/{id}", vault_path(&org.id));
-    host_request(core, Method::PUT, &path, Some(json!(put))).await?;
+    let path = format!("{}/entries/{id}", vault_path(&raw));
+    host_request_on(core, &server, Method::PUT, &path, Some(json!(put))).await?;
     settle(core).await
 }
 
 pub async fn remove_entry(core: &Arc<Core>, params: OrgEntryParams) -> CoreResult<()> {
     let _busy = core.vault().orgs().busy.lock().await;
-    let (org, _) = member_of(core, &params.org).await?;
+    let (server, org, _) = member_of(core, &params.org).await?;
     require_manager(&org)?;
-    let vault = fetch_whole(core, &org).await?;
+    let raw = raw_org_id(&server, &org.id);
+    let vault = fetch_whole_on(&server, &org).await?;
     let entry = (vault.iter().flat_map(|vault| &vault.entries))
         .find(|entry| entry.id == params.id)
         .ok_or_else(|| CoreError::from("The org's vault has no such entry"))?;
     let path = format!(
         "{}/entries/{}?revision={}",
-        vault_path(&org.id),
+        vault_path(&raw),
         params.id,
         entry.revision
     );
-    host_request(core, Method::DELETE, &path, None).await?;
+    host_request_on(core, &server, Method::DELETE, &path, None).await?;
     settle(core).await
 }
 
@@ -1856,15 +2209,16 @@ pub async fn remove_entry(core: &Arc<Core>, params: OrgEntryParams) -> CoreResul
 /// can open it: none holds the key, or none that would let this one in is online.
 pub async fn remake(core: &Arc<Core>, params: OrgParams) -> CoreResult<()> {
     let _busy = core.vault().orgs().busy.lock().await;
-    let (org, me) = managed(core, &params.org).await?;
-    sync_org(core, &org, &me).await?;
+    let (server, org, me) = managed(core, &params.org).await?;
+    let raw = raw_org_id(&server, &org.id);
+    sync_org_on(core, &server, &org, &me).await?;
     let held = core
         .vault()
         .orgs()
-        .state
+        .states
         .locked()
-        .orgs
-        .get(&org.id)
+        .get(&server.server_id)
+        .and_then(|state| state.orgs.get(&raw))
         .cloned()
         .unwrap_or_default();
     if held.status != OrgVaultStatus::Waiting {
@@ -1892,22 +2246,24 @@ pub async fn remake(core: &Arc<Core>, params: OrgParams) -> CoreResult<()> {
         .into());
     }
     let my_pq = match me.pq.as_ref() {
-        Some(pq) if super::publish_pq_key(core, &me.host, pq, None).await => Some(pq.public()),
+        Some(pq) if super::publish_pq_key_on(core, &server, &me.host, pq, None).await => {
+            Some(pq.public())
+        }
         _ => None,
     };
     let key = seal::random_key().ok_or_else(|| CoreError::from("no randomness for the key"))?;
     let generation = held.held.generation + 1;
     let remake = OrgVaultRemake {
         from: held.held.generation,
-        key: wrap_for(&key, &me, &org.id, generation, &me.key, my_pq)
+        key: wrap_for(&key, &me, &raw, generation, &me.key, my_pq)
             .map(|wrap| wrap.wrapped)
             .ok_or_else(|| CoreError::from("the org's key could not be wrapped"))?,
         approved_only: Some(true),
     };
-    let path = format!("{}/remake", vault_path(&org.id));
+    let path = format!("{}/remake", vault_path(&raw));
     let pins = held.held.pins.cleared(now());
-    store_pins(core, &org.id, &pins).await?;
-    let answer = host_request(core, Method::POST, &path, Some(json!(remake))).await?;
+    store_pins_on(core, &server, &raw, &pins).await?;
+    let answer = host_request_on(core, &server, Method::POST, &path, Some(json!(remake))).await?;
     let made = (answer.bytes().await.ok())
         .and_then(|bytes| {
             serde_json::from_slice::<serde_json::Value>(&bytes)
@@ -1917,9 +2273,10 @@ pub async fn remake(core: &Arc<Core>, params: OrgParams) -> CoreResult<()> {
         .and_then(|state| state.vault)
         .and_then(|vault| vault.remade_at);
     if made.is_some() {
-        set(
+        set_on(
             core,
-            &org.id,
+            &server.server_id,
+            &raw,
             Org {
                 held: Held {
                     generation,
@@ -1940,12 +2297,17 @@ pub async fn remake(core: &Arc<Core>, params: OrgParams) -> CoreResult<()> {
 }
 
 pub fn shown(core: &Core) -> Vec<ShownOrgVault> {
-    let orgs = account_orgs(core).unwrap_or_default();
-    let state = core.vault().orgs().state.locked();
-    orgs.iter()
-        .filter(|org| !org.hidden)
-        .map(|org| {
-            let held = state.orgs.get(&org.id).cloned().unwrap_or_default();
+    let states = core.vault().orgs().states.locked();
+    let mut out = Vec::new();
+    for server in core.servers().list() {
+        let orgs = server_orgs(&server).unwrap_or_default();
+        let state = states.get(&server.server_id);
+        for org in orgs.iter().filter(|org| !org.hidden) {
+            let raw = raw_org_id(&server, &org.id);
+            let held = state
+                .and_then(|state| state.orgs.get(&raw))
+                .cloned()
+                .unwrap_or_default();
             let model_keys = model_keys(&held.held)
                 .filter(|_| !held.left)
                 .map(|(id, key)| {
@@ -1983,7 +2345,7 @@ pub fn shown(core: &Core) -> Vec<ShownOrgVault> {
                         .and_then(crate::accounts::live::parse_rfc3339),
                 })
                 .collect();
-            ShownOrgVault {
+            out.push(ShownOrgVault {
                 org: org.id.clone(),
                 name: org.name.clone(),
                 status: held.status,
@@ -2005,9 +2367,10 @@ pub fn shown(core: &Core) -> Vec<ShownOrgVault> {
                 remade_at: (held.remade_at.as_deref())
                     .and_then(crate::accounts::live::parse_rfc3339),
                 code: held.code,
-            }
-        })
-        .collect()
+            });
+        }
+    }
+    out
 }
 
 /// A project's store of rules and knowledge in an org's vault, which agents read.
@@ -2060,8 +2423,12 @@ pub struct Reading {
 
 /// Entry `id` of `org`'s vault: None while this host holds no key to it.
 pub fn read(core: &Core, org: &str, id: &str) -> Option<Reading> {
-    let state = core.vault().orgs().state.locked();
-    let org = (state.orgs.get(org)).filter(|org| org.held.key.is_some() && !org.left)?;
+    let (server, raw) = resolve_org(core, org)?;
+    let states = core.vault().orgs().states.locked();
+    let org = states
+        .get(&server.server_id)
+        .and_then(|state| state.orgs.get(&raw))
+        .filter(|org| org.held.key.is_some() && !org.left)?;
     Some(Reading {
         made: org.held.made.clone(),
         entry: org.held.entries.get(id).map(|entry| Read {
@@ -2075,35 +2442,50 @@ pub fn read(core: &Core, org: &str, id: &str) -> Option<Reading> {
 /// written; None while it holds one it may not use now, or holds none and the accounts server has
 /// not answered for the vault yet.
 pub fn holds_key(core: &Core, org: &str) -> Option<bool> {
-    let state = core.vault().orgs().state.locked();
-    match state.orgs.get(org).filter(|org| org.held.key.is_some()) {
+    let (server, raw) = resolve_org(core, org)?;
+    let states = core.vault().orgs().states.locked();
+    let state = states.get(&server.server_id)?;
+    match state.orgs.get(&raw).filter(|org| org.held.key.is_some()) {
         Some(held) => (!held.left).then_some(true),
-        None => state.heard.contains(org).then_some(false),
+        None => state.heard.contains(&raw).then_some(false),
     }
 }
 
 pub fn held_key(core: &Core, org: &str) -> Option<(i64, Key)> {
-    let state = core.vault().orgs().state.locked();
-    let org = state.orgs.get(org).filter(|org| !org.left)?;
+    let (server, raw) = resolve_org(core, org)?;
+    let states = core.vault().orgs().states.locked();
+    let org = states
+        .get(&server.server_id)
+        .and_then(|state| state.orgs.get(&raw))
+        .filter(|org| !org.left)?;
     Some((org.held.generation, org.held.key?))
 }
 
 /// Makes `org`'s vault when nobody has yet, from an owner's or admin's host.
 pub async fn make(core: &Arc<Core>, org: &str) -> CoreResult<()> {
-    if org_status(core, org) != OrgVaultStatus::Unmade {
+    let Some((server, raw)) = resolve_org(core, org) else {
+        return Err("The account is not in that org".into());
+    };
+    if org_status_on(core, &server.server_id, &raw) != OrgVaultStatus::Unmade {
         return Ok(());
     }
     let _busy = core.vault().orgs().busy.lock().await;
-    writable(core, org).await?;
+    writable_on(core, org).await?;
     settle(core).await
 }
 
-/// Whether this host's account manages `org`.
+/// Whether this host's account manages `org` on its owning server.
 pub fn manages_org(core: &Core, org: &str) -> bool {
-    account_orgs(core)
+    let Some((server, raw)) = resolve_org(core, org) else {
+        return false;
+    };
+    let canonical = server.canonical_org_id(&raw);
+    server_orgs(&server)
         .unwrap_or_default()
         .iter()
-        .any(|known| known.id == org && manages(known))
+        .any(|known| {
+            (known.id == canonical || raw_org_id(&server, &known.id) == raw) && manages(known)
+        })
 }
 
 pub enum Put {
@@ -2138,14 +2520,19 @@ pub async fn put_project(
     if !is_memory(kind) {
         return Err(format!("a store of rules is never of kind {kind}").into());
     }
+    let (server, raw) = resolve_org(core, org)
+        .ok_or_else(|| CoreError::from("this host holds no key to the org's vault"))?;
     let _busy = core.vault().orgs().busy.lock().await;
     let (generation, key, revision) = {
-        let state = core.vault().orgs().state.locked();
-        let org = (state.orgs.get(org)).filter(|org| !org.left);
-        if let Some(why) = org.and_then(Org::unwritable) {
+        let states = core.vault().orgs().states.locked();
+        let org_state = states
+            .get(&server.server_id)
+            .and_then(|state| state.orgs.get(&raw))
+            .filter(|org| !org.left);
+        if let Some(why) = org_state.and_then(Org::unwritable) {
             return Err(format!("the org's key has to be replaced first{why}").into());
         }
-        let held = org.map(|org| org.held.clone()).unwrap_or_default();
+        let held = org_state.map(|org| org.held.clone()).unwrap_or_default();
         if held.made != at.made {
             return Ok(Put::Stale);
         }
@@ -2164,7 +2551,7 @@ pub async fn put_project(
         generation,
         sealed: seal_entry(
             &key,
-            org,
+            &raw,
             id,
             kind,
             generation,
@@ -2181,24 +2568,29 @@ pub async fn put_project(
                 .collect()
         }),
     };
-    let path = format!("{}/entries/{id}", vault_path(org));
+    let path = format!("{}/entries/{id}", vault_path(&raw));
     let upload = super::super::account::api::Upload {
         bytes: serde_json::to_vec(&put)?,
         content_type: "application/json".into(),
         headers: Vec::new(),
     };
-    let answer = host_send_any(core, Method::PUT, &path, Some(upload)).await?;
+    let answer = host_send_any_on(&server, Method::PUT, &path, Some(upload)).await?;
     let status = answer.status();
     let outcome = if status == StatusCode::CONFLICT {
         Put::Stale
     } else if status.is_success() {
-        let raw = answer.bytes().await.map_err(|error| {
+        let raw_bytes = answer.bytes().await.map_err(|error| {
             CoreError::unreachable(&format!("the answer to {path} broke off"), &error)
         })?;
-        let written: OrgVaultEntry =
-            serde_json::from_slice::<serde_json::Value>(&raw).and_then(serde_json::from_value)?;
+        let written: OrgVaultEntry = serde_json::from_slice::<serde_json::Value>(&raw_bytes)
+            .and_then(serde_json::from_value)?;
         let orgs = core.vault().orgs();
-        if let Some(held) = orgs.state.locked().orgs.get_mut(org) {
+        if let Some(held) = orgs
+            .states
+            .locked()
+            .get_mut(&server.server_id)
+            .and_then(|state| state.orgs.get_mut(&raw))
+        {
             held.held.entries.insert(
                 id.to_owned(),
                 Opened {
@@ -2214,14 +2606,15 @@ pub async fn put_project(
     } else {
         return Err(format!("the accounts server answered {status}").into());
     };
-    if let Some(known) = account_orgs(core)
+    let canonical = server.canonical_org_id(&raw);
+    if let Some(known) = server_orgs(&server)
         .unwrap_or_default()
         .into_iter()
-        .find(|known| known.id == org)
+        .find(|known| known.id == canonical || raw_org_id(&server, &known.id) == raw)
     {
-        if let Some(host) = core.remote().host_key() {
+        if let Some(host) = server.remote.host_key() {
             let pq = super::ensure_host_pq_key(core, &host).await;
-            sync_org(core, &known, &Me::with_pq(&host, pq)).await?;
+            sync_org_on(core, &server, &known, &Me::with_pq(&host, pq)).await?;
         }
     }
     Ok(outcome)

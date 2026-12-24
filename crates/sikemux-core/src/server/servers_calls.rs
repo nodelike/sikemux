@@ -1,0 +1,369 @@
+//! Multi-server management RPC handlers (`servers.*`).
+//!
+//! Additive RPC surface layered over `ServerRegistry` so desktop UI and mobile clients can list,
+//! discover, add, sign into, sign out of, and remove `0..N` simultaneous Sikemux servers (Cloud +
+//! self-hosted Enterprise) without breaking legacy single-account RPCs.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use sikemux_accounts::auth_config::{fetch_auth_config_for, validate_api_url};
+use sikemux_accounts::discovery::{
+    discover_by_deep_link, discover_by_email, discover_by_url, DiscoverySource,
+};
+use sikemux_accounts::ServerId;
+use sikemux_calls::servers::{
+    ServerDiscoveryPreview, ServerIdParams, ServerSignInPage, ServersAddParams,
+    ServersDiscoverParams, ServersSignInParams,
+};
+use sikemux_view::device::ServerAccountView;
+
+use super::access::Peer;
+use super::account;
+use super::changed::{ChangedCore, Topic, What};
+use super::hooks;
+use super::registry::{ServerContext, ServerEntry};
+use super::remote;
+use super::remote_state::RemoteParts;
+use super::share;
+use super::{Core, CoreError, CoreResult};
+
+fn source_label(source: DiscoverySource) -> &'static str {
+    match source {
+        DiscoverySource::CloudDefault => "cloud_default",
+        DiscoverySource::DirectUrl => "direct_url",
+        DiscoverySource::DeepLink => "deep_link",
+        DiscoverySource::DnsTxt => "dns_txt",
+        DiscoverySource::WellKnown => "well_known",
+    }
+}
+
+fn non_empty_trimmed(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+fn resolve_server(core: &Core, server_id: &str) -> CoreResult<Arc<ServerContext>> {
+    let parsed = ServerId::parse_id(server_id)
+        .ok_or_else(|| CoreError::from(format!("invalid server_id: {server_id}")))?;
+    core.servers()
+        .get(&parsed)
+        .ok_or_else(|| CoreError::from(format!("server {server_id} is not configured")))
+}
+
+async fn ensure_runtime_started(core: &Arc<Core>, server: &Arc<ServerContext>) {
+    if server.remote.loaded() {
+        return;
+    }
+    let Some(rt) = core.servers().runtime() else {
+        return;
+    };
+    remote::start_server(
+        core,
+        server,
+        &rt.socket,
+        rt.direct_only,
+        rt.secret_store,
+        Some(server.api_origin()),
+    )
+    .await;
+}
+
+/// `servers.list`: returns PII-free `ServerAccountView` projections for every configured server.
+pub(crate) fn list(core: &Core) -> Vec<ServerAccountView> {
+    core.servers().views()
+}
+
+/// `servers.discover`: discovers a server by `deepLink`, `url`, or `email` (DNS TXT + `.well-known`)
+/// and returns its `/v1/auth/config` preview for user confirmation. Never mutates `ServerRegistry`.
+pub(crate) async fn discover(
+    core: &Core,
+    params: ServersDiscoverParams,
+) -> CoreResult<ServerDiscoveryPreview> {
+    let ca_path = non_empty_trimmed(params.extra_ca_certs.as_deref());
+    let ca_ref = ca_path.as_deref().map(Path::new);
+
+    let discovered = if let Some(deep_link) = non_empty_trimmed(params.deep_link.as_deref()) {
+        discover_by_deep_link(&deep_link, ca_ref)
+            .await
+            .map_err(CoreError::from)?
+    } else if let Some(url) = non_empty_trimmed(params.url.as_deref()) {
+        discover_by_url(&url, ca_ref)
+            .await
+            .map_err(CoreError::from)?
+    } else if let Some(email) = non_empty_trimmed(params.email.as_deref()) {
+        discover_by_email(&email, ca_ref)
+            .await
+            .map_err(CoreError::from)?
+    } else {
+        return Err(CoreError::from(
+            "servers.discover requires one of `deepLink`, `url`, or `email`",
+        ));
+    };
+
+    let server_name = discovered.server_name.clone().unwrap_or_else(|| {
+        if discovered.server_id.is_cloud() {
+            "Sikemux Cloud".to_owned()
+        } else {
+            url::Url::parse(&discovered.api_origin)
+                .ok()
+                .and_then(|parsed| parsed.host_str().map(str::to_owned))
+                .unwrap_or_else(|| discovered.server_id.as_str().to_owned())
+        }
+    });
+    let already_added = core.servers().get(&discovered.server_id).is_some();
+
+    Ok(ServerDiscoveryPreview {
+        server_id: discovered.server_id.as_str().to_owned(),
+        server_name,
+        api_origin: discovered.api_origin,
+        app_origin: discovered.app_origin,
+        icon_url: discovered.icon_url,
+        auth_mode: discovered.auth_config.provider_name().to_owned(),
+        provider_kind: discovered
+            .auth_config
+            .oidc_provider_kind()
+            .map(str::to_owned),
+        provider_label: discovered.auth_config.provider_label().map(str::to_owned),
+        allowed_domains: discovered.auth_config.allowed_domains().to_vec(),
+        already_added,
+        source: source_label(discovered.source).to_owned(),
+    })
+}
+
+/// `servers.add`: validates `url`, probes `GET <url>/v1/auth/config`, registers (or updates) an
+/// isolated `ServerContext` in `ServerRegistry`, initializes its runtime host key/plane if the core
+/// is already running, and returns its `ServerAccountView`.
+pub(crate) async fn add(
+    core: &Arc<Core>,
+    params: ServersAddParams,
+) -> CoreResult<ServerAccountView> {
+    let normalized = validate_api_url(&params.url).map_err(CoreError::from)?;
+    let ca_path = non_empty_trimmed(params.extra_ca_certs.as_deref());
+    let server_id =
+        ServerId::from_origin(&normalized).map_err(|error| CoreError::from(error.to_string()))?;
+
+    let auth_config =
+        match fetch_auth_config_for(&normalized, ca_path.as_deref().map(Path::new)).await {
+            Ok(config) => Some(config),
+            Err(error) => {
+                if !server_id.is_cloud() {
+                    return Err(CoreError::from(error));
+                }
+                None
+            }
+        };
+
+    let make_primary = params.make_primary.unwrap_or(false);
+    let entry = ServerEntry::from_origin(&normalized, ca_path, auth_config.as_ref(), make_primary)?;
+    let server = core.servers().add_or_update(entry, make_primary)?;
+    ensure_runtime_started(core, &server).await;
+    core.changed(What::Read(Topic::Account));
+    Ok(server.to_view())
+}
+
+/// `servers.sign_in`: initiates Clerk or OIDC PKCE loopback sign-in for `server_id` (or adds and
+/// signs into `url`). Multiple servers can run sign-in flows simultaneously.
+pub(crate) async fn sign_in(
+    core: &Arc<Core>,
+    params: ServersSignInParams,
+    peer: Peer,
+) -> CoreResult<ServerSignInPage> {
+    let server = if let Some(server_id) = non_empty_trimmed(params.server_id.as_deref()) {
+        resolve_server(core, &server_id)?
+    } else if let Some(url) = non_empty_trimmed(params.url.as_deref()) {
+        let view = add(
+            core,
+            ServersAddParams {
+                url,
+                extra_ca_certs: params.extra_ca_certs,
+                make_primary: Some(false),
+            },
+        )
+        .await?;
+        resolve_server(core, &view.server_id)?
+    } else {
+        core.servers().primary()
+    };
+
+    ensure_runtime_started(core, &server).await;
+    let page = account::sign_in_on(core, &server, peer).await?;
+    Ok(ServerSignInPage {
+        server_id: server.server_id.as_str().to_owned(),
+        url: page.url,
+    })
+}
+
+/// `servers.sign_in_finish`: waits for the in-flight browser sign-in on `server_id` to complete,
+/// connects its `/v1/hooks/live` plane, and returns its updated `ServerAccountView`.
+pub(crate) async fn sign_in_finish(
+    core: &Arc<Core>,
+    params: ServerIdParams,
+) -> CoreResult<ServerAccountView> {
+    let server = resolve_server(core, &params.server_id)?;
+    let _account = account::sign_in_finished_on(&server).await?;
+    hooks::connect_on(core, server.clone());
+    core.changed(What::Read(Topic::Account));
+    Ok(server.to_view())
+}
+
+/// `servers.sign_in_cancel`: cancels an in-flight sign-in on `server_id`.
+pub(crate) fn sign_in_cancel(core: &Core, params: ServerIdParams) -> CoreResult<()> {
+    let server = resolve_server(core, &params.server_id)?;
+    account::cancel_sign_in_on(&server);
+    Ok(())
+}
+
+/// `servers.sign_out`: signs this host out of `server_id`, disconnects its hooks and share sockets,
+/// and clears its cached Org Vault state without disturbing any other server.
+pub(crate) async fn sign_out(
+    core: &Arc<Core>,
+    params: ServerIdParams,
+    peer: &Peer,
+) -> CoreResult<()> {
+    let server = resolve_server(core, &params.server_id)?;
+    hooks::disconnect_server(core, &server.server_id);
+    share::stop_all_on(core, &server);
+    account::sign_out_on(core, &server, peer).await?;
+    core.vault().orgs().clear_server(&server.server_id);
+    core.changed(What::Read(Topic::Account));
+    Ok(())
+}
+
+/// `servers.remove`: cleanly tears down `server_id`'s entire isolated plane (`iroh::Endpoint`,
+/// `/v1/live`, `/v1/share`, `/v1/hooks/live`, Ed25519 host key, direct peer cache, Org Vault
+/// cache, and `<data_dir>/servers/<server_id>/` files) without touching any other server.
+pub(crate) async fn remove(
+    core: &Arc<Core>,
+    params: ServerIdParams,
+    peer: &Peer,
+) -> CoreResult<()> {
+    let server = resolve_server(core, &params.server_id)?;
+    let server_id = server.server_id.clone();
+
+    account::cancel_sign_in_on(&server);
+    hooks::disconnect_server(core, &server_id);
+    share::stop_all_on(core, &server);
+
+    // Best-effort server-side deregistration so removing an offline/decommissioned server still succeeds.
+    let _ = account::sign_out_on(core, &server, peer).await;
+
+    remote::teardown_server(core, &server).await;
+    core.vault().orgs().clear_server(&server_id);
+
+    if let Some(root_dir) = &server.root_dir {
+        let _ = tokio::fs::remove_dir_all(root_dir).await;
+    }
+
+    let _ = core.servers().remove(&server_id)?;
+    core.changed(What::Read(Topic::Account));
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::workspace::{self, AddProjectParamsExt};
+    use crate::server::ServerCore;
+    use sikemux_calls::workspace::{AddProjectParams, SpacesParams, UpdateProjectParams};
+    use sikemux_view::workspace::SpaceInfo;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn server_for_project_routes_strictly_by_org_server_with_zero_cloud_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let cloud_proj = dir.path().join("cloud-repo");
+        let ee_proj = dir.path().join("ee-repo");
+        let solo_proj = dir.path().join("solo-repo");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&cloud_proj).unwrap();
+        std::fs::create_dir_all(&ee_proj).unwrap();
+        std::fs::create_dir_all(&solo_proj).unwrap();
+
+        let core = Core::new(Default::default(), Some(&data)).unwrap();
+
+        let cloud = core.servers().primary();
+        let ee_entry =
+            ServerEntry::from_origin("https://sikemux.swishx.example", None, None, false).unwrap();
+        let ee = core.servers().add_or_update(ee_entry, false).unwrap();
+        let ee_org = ee.canonical_org_id("org_swishx");
+
+        workspace::set_spaces(
+            &core,
+            SpacesParams {
+                spaces: vec![
+                    SpaceInfo {
+                        id: "sp-cloud".into(),
+                        name: "Cloud Org".into(),
+                        icon: "building".into(),
+                        browser_profile: None,
+                        org_id: Some("org_cloud".into()),
+                        chief: None,
+                        overlap_spaces: Vec::new(),
+                    },
+                    SpaceInfo {
+                        id: "sp-ee".into(),
+                        name: "SwishX".into(),
+                        icon: "building".into(),
+                        browser_profile: None,
+                        org_id: Some(ee_org),
+                        chief: None,
+                        overlap_spaces: Vec::new(),
+                    },
+                ],
+            },
+        )
+        .unwrap();
+
+        let cloud_info = workspace::add_project(&core, AddProjectParams::at(cloud_proj.clone()))
+            .await
+            .unwrap();
+        workspace::update_project(
+            &core,
+            UpdateProjectParams::space(cloud_info.id, Some("sp-cloud".into())),
+        )
+        .unwrap();
+        let ee_info = workspace::add_project(&core, AddProjectParams::at(ee_proj.clone()))
+            .await
+            .unwrap();
+        workspace::update_project(
+            &core,
+            UpdateProjectParams::space(ee_info.id, Some("sp-ee".into())),
+        )
+        .unwrap();
+        let _solo_info = workspace::add_project(&core, AddProjectParams::at(solo_proj.clone()))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            crate::server::shares::server_for_project(&core, &cloud_proj)
+                .unwrap()
+                .server_id,
+            cloud.server_id
+        );
+        assert_eq!(
+            crate::server::shares::server_for_project(&core, &ee_proj)
+                .unwrap()
+                .server_id,
+            ee.server_id
+        );
+        assert_eq!(
+            crate::server::shares::server_for_project(&core, &solo_proj)
+                .unwrap()
+                .server_id,
+            cloud.server_id
+        );
+
+        // Removing the EE server MUST cause EE project routing to error — NEVER fall back to Cloud!
+        core.servers().remove(&ee.server_id).unwrap();
+        assert!(crate::server::shares::server_for_project(&core, &ee_proj).is_err());
+        assert_eq!(
+            crate::server::shares::server_for_project(&core, &cloud_proj)
+                .unwrap()
+                .server_id,
+            cloud.server_id
+        );
+    }
+}

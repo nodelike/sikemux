@@ -4,7 +4,7 @@
 //! snapshot, since the server may have lost what it held.
 
 use crate::server::chat_state::ChatParts;
-use crate::server::remote_state::RemoteParts;
+use crate::server::registry::ServerContext;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -15,7 +15,7 @@ use tokio::sync::mpsc;
 
 use super::super::Core;
 
-use super::{answer, published, save, take_snapshot, Running, ShareState, ToLink};
+use super::{answer_on, published_on, save_on, take_snapshot_on, Running, ShareState, ToLink};
 use crate::accounts::live::{rfc3339, socket_url};
 use crate::accounts::share::{
     ShareClientMessage, ShareClose, ShareCloseCode, ShareEndReason, ShareFrame, ShareHello,
@@ -37,19 +37,24 @@ enum Ended {
     },
 }
 
-pub async fn run(core: Weak<Core>, base: String, mut queue: mpsc::UnboundedReceiver<ToLink>) {
+pub async fn run(
+    core: Weak<Core>,
+    server: Arc<ServerContext>,
+    base: String,
+    mut queue: mpsc::UnboundedReceiver<ToLink>,
+) {
     let url = socket_url(&base, "/v1/share");
     let mut failures = Failures::default();
     loop {
         let ended = match core.upgrade() {
-            Some(core) => session(&core, &url, &mut queue).await,
+            Some(core) => session(&core, &server, &url, &mut queue).await,
             None => return,
         };
         let Some(alive) = core.upgrade() else {
             return;
         };
         {
-            let mut inner = alive.shares().inner.locked();
+            let mut inner = server.shares.inner.locked();
             for running in inner.running.values_mut() {
                 if running.state == ShareState::Open {
                     running.state = ShareState::Connecting;
@@ -111,9 +116,14 @@ async fn send(socket: &mut Socket, message: &ShareClientMessage) -> bool {
         .unwrap_or(false)
 }
 
-fn publish(core: &Core, id: &str, frame: &[u8]) -> Option<ShareClientMessage> {
-    let (plain, snapshot) = published(core, id, frame)?;
-    let mut inner = core.shares().inner.locked();
+fn publish(
+    core: &Core,
+    server: &ServerContext,
+    id: &str,
+    frame: &[u8],
+) -> Option<ShareClientMessage> {
+    let (plain, snapshot) = published_on(core, server, id, frame)?;
+    let mut inner = server.shares.inner.locked();
     numbered(inner.running.get_mut(id)?, &plain, snapshot)
 }
 
@@ -146,18 +156,18 @@ fn refusal_text(reason: ShareRefusal) -> &'static str {
 
 /// Ends shares past their time and sends a snapshot of each chat that
 /// started again since its last one.
-fn tick(core: &Arc<Core>) {
+fn tick(core: &Arc<Core>, server: &ServerContext) {
     let now = epoch_ms();
     let mut stale = Vec::new();
     {
-        let mut inner = core.shares().inner.locked();
+        let mut inner = server.shares.inner.locked();
         let before = inner.running.len();
         inner
             .running
             .retain(|_, running| running.stored.expires_at > now);
         inner.closing.retain(|stored| stored.expires_at > now);
         if inner.running.len() != before {
-            save(core, &inner);
+            save_on(core, server, &inner);
         }
         for running in inner.running.values() {
             if running.state != ShareState::Open {
@@ -173,17 +183,18 @@ fn tick(core: &Arc<Core>) {
         }
     }
     for id in stale {
-        take_snapshot(core, &id);
+        take_snapshot_on(core, server, &id);
     }
 }
 
 async fn session(
     core: &Arc<Core>,
+    server: &Arc<ServerContext>,
     url: &str,
     queue: &mut mpsc::UnboundedReceiver<ToLink>,
 ) -> Ended {
     let retry = |hint, was_open| Ended::Retry { hint, was_open };
-    let Some(mut socket) = socket::connect(url).await else {
+    let Some(mut socket) = socket::connect_with_tls(url, server.tls_config().ok()).await else {
         return retry(None, false);
     };
     let nonce = socket::challenge(&mut socket, |message| match message {
@@ -193,7 +204,7 @@ async fn session(
     let Some(nonce) = nonce.await else {
         return retry(None, false);
     };
-    let Some((key, signature)) = core.remote().sign_share(&nonce) else {
+    let Some((key, signature)) = server.remote.sign_share(&nonce) else {
         return retry(None, false);
     };
     let hello = ShareClientMessage::Hello(ShareHello {
@@ -240,16 +251,17 @@ async fn session(
                 }
                 let mut taken = None;
                 let outgoing = match heard {
-                    ToLink::Open(id) => core
-                        .shares()
-                        .inner.locked()
+                    ToLink::Open(id) => server
+                        .shares
+                        .inner
+                        .locked()
                         .running
                         .get(&id)
                         .map(open_message),
                     ToLink::Close(id) => Some(close_message(&id)),
                     ToLink::Heard(id, frame, took) => {
                         taken = Some(took);
-                        publish(core, &id, &frame)
+                        publish(core, server, &id, &frame)
                     }
                     ToLink::Send(message) => Some(message),
                     ToLink::Retry => None,
@@ -264,10 +276,10 @@ async fn session(
             }
             _ = ticker.tick() => {
                 if open {
-                    tick(core);
+                    tick(core, server);
                 }
                 let idle = {
-                    let inner = core.shares().inner.locked();
+                    let inner = server.shares.inner.locked();
                     inner.running.is_empty() && inner.closing.is_empty()
                 };
                 if idle {
@@ -282,7 +294,7 @@ async fn session(
                 open = true;
                 silence = socket::silence(ready.heartbeat_ms);
                 let (opening, closing): (Vec<_>, Vec<_>) = {
-                    let inner = core.shares().inner.locked();
+                    let inner = server.shares.inner.locked();
                     (
                         inner
                             .running
@@ -304,18 +316,18 @@ async fn session(
                 sent
             }
             ShareServerMessage::Opened(opened) => {
-                let mut inner = core.shares().inner.locked();
+                let mut inner = server.shares.inner.locked();
                 if let Some(running) = inner.running.get_mut(&opened.share) {
                     running.state = ShareState::Open;
                     running.problem = None;
                     drop(inner);
                     super::changed(core);
-                    take_snapshot(core, &opened.share);
+                    take_snapshot_on(core, server, &opened.share);
                 }
                 true
             }
             ShareServerMessage::Refused(refused) => {
-                let mut inner = core.shares().inner.locked();
+                let mut inner = server.shares.inner.locked();
                 if let Some(running) = inner.running.get_mut(&refused.share) {
                     running.state = ShareState::Refused;
                     running.problem = Some(refusal_text(refused.reason).to_owned());
@@ -326,7 +338,7 @@ async fn session(
                 true
             }
             ShareServerMessage::Viewers(viewers) => {
-                if let Some(running) = core.shares().inner.locked().running.get_mut(&viewers.share)
+                if let Some(running) = server.shares.inner.locked().running.get_mut(&viewers.share)
                 {
                     running.viewers = u32::try_from(viewers.count).unwrap_or(0);
                     super::changed(core);
@@ -335,9 +347,11 @@ async fn session(
             }
             ShareServerMessage::Ask(asked) => {
                 let core = core.clone();
+                let server = server.clone();
                 tokio::spawn(async move {
-                    if let Some(reply) = answer(
+                    if let Some(reply) = answer_on(
                         core.clone(),
+                        server.clone(),
                         asked.share,
                         asked.viewer,
                         asked.sealed,
@@ -345,18 +359,18 @@ async fn session(
                     )
                     .await
                     {
-                        let mut inner = core.shares().inner.locked();
-                        super::tell(&core, &mut inner, reply);
+                        let mut inner = server.shares.inner.locked();
+                        super::tell_on(&core, &server, &mut inner, reply);
                     }
                 });
                 true
             }
             ShareServerMessage::Snapshot(wanted) => {
-                take_snapshot(core, &wanted.share);
+                take_snapshot_on(core, server, &wanted.share);
                 true
             }
             ShareServerMessage::Ended(ended) => {
-                let mut inner = core.shares().inner.locked();
+                let mut inner = server.shares.inner.locked();
                 inner.closing.retain(|stored| stored.id != ended.share);
                 if let Some(running) = inner.running.remove(&ended.share) {
                     super::chat::detach(core, running.client.id, &running.stored.agent_id);
@@ -364,7 +378,7 @@ async fn session(
                         eprintln!("sikemux core: a shared chat's link expired");
                     }
                 }
-                save(core, &inner);
+                save_on(core, server, &inner);
                 true
             }
             ShareServerMessage::Ping(_) => {

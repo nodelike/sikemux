@@ -12,6 +12,13 @@ use sikemux_process::sync::Locked;
 
 const MAX_SOURCES: usize = 16;
 
+fn canonical_org_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    sikemux_accounts::OrgRef::parse(trimmed)
+        .map(|parsed| parsed.to_canonical())
+        .unwrap_or_else(|| trimmed.to_owned())
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct TaintState {
@@ -91,8 +98,8 @@ impl TaintRegistry {
         let mut sessions = self.sessions.locked();
         let entry = sessions.entry(agent_id.to_owned()).or_default();
         push_unique(&mut entry.read_spaces, space_id);
-        if let Some(org) = org_id {
-            push_unique(&mut entry.read_orgs, org);
+        if let Some(org) = org_id.map(canonical_org_key).filter(|org| !org.is_empty()) {
+            push_unique(&mut entry.read_orgs, &org);
         }
         entry.updated_at = epoch_ms();
         self.bump_epoch();
@@ -102,14 +109,18 @@ impl TaintRegistry {
         if agent_id.is_empty() || org_id.trim().is_empty() {
             return;
         }
+        let canonical = canonical_org_key(org_id);
         let mut sessions = self.sessions.locked();
         let entry = sessions.entry(agent_id.to_owned()).or_default();
-        push_unique(&mut entry.read_orgs, org_id);
+        push_unique(&mut entry.read_orgs, &canonical);
         entry.updated_at = epoch_ms();
         self.bump_epoch();
     }
 
-    /// Enforces airtight Home/Work and cross-space isolation on writes to Memory or Shared Space.
+    /// Enforces airtight Home/Work, cross-org, and cross-server isolation on writes to Memory or
+    /// Shared Space. Cloud orgs (`<org_id>`) and self-hosted orgs (`<server_id>/<org_id>`) are
+    /// compared in canonical `OrgRef` form so identical raw org IDs on different servers never
+    /// bleed across server boundaries.
     pub(crate) fn check_space_boundary_write(
         &self,
         agent_id: Option<&str>,
@@ -118,8 +129,16 @@ impl TaintRegistry {
         target: WriteTarget<'_>,
     ) -> Result<(), String> {
         let state = agent_id.map(|id| self.state(id)).unwrap_or_default();
-        let mut orgs: Vec<&str> = state.read_orgs.iter().map(String::as_str).collect();
-        if let Some(org) = caller_org_id.filter(|org| !org.is_empty()) {
+        let mut orgs: Vec<String> = state
+            .read_orgs
+            .iter()
+            .map(|org| canonical_org_key(org))
+            .filter(|org| !org.is_empty())
+            .collect();
+        if let Some(org) = caller_org_id
+            .map(canonical_org_key)
+            .filter(|org| !org.is_empty())
+        {
             if !orgs.contains(&org) {
                 orgs.push(org);
             }
@@ -141,7 +160,7 @@ impl TaintRegistry {
                             .into(),
                     );
                 }
-                match org_id {
+                match org_id.map(canonical_org_key).filter(|org| !org.is_empty()) {
                     None => {
                         if !orgs.is_empty() {
                             return Err(format!(
@@ -157,7 +176,7 @@ impl TaintRegistry {
                                 state.private_sources.join(", ")
                             ));
                         }
-                        if let Some(other_org) = orgs.iter().find(|org| **org != target_org) {
+                        if let Some(other_org) = orgs.iter().find(|org| *org != &target_org) {
                             return Err(format!(
                                 "Org boundary guard refused write to space '{space_id}' (org {target_org}) from session holding org {other_org} context."
                             ));
@@ -174,37 +193,40 @@ impl TaintRegistry {
                     ));
                 }
             }
-            WriteTarget::Project { org_id } => match org_id {
-                None => {
-                    if !state.read_orgs.is_empty() {
-                        return Err(format!(
+            WriteTarget::Project { org_id } => {
+                match org_id.map(canonical_org_key).filter(|org| !org.is_empty()) {
+                    None => {
+                        if !state.read_orgs.is_empty() {
+                            return Err(format!(
                             "Home/Work boundary guard refused write to non-org project: session read work org data ({}).",
                             state.read_orgs.join(", ")
                         ));
+                        }
                     }
-                }
-                Some(target_org) => {
-                    if has_personal_private {
-                        return Err(format!(
+                    Some(target_org) => {
+                        if has_personal_private {
+                            return Err(format!(
                             "Home/Work boundary guard refused write to org-shared project: session read private personal or vault data ({}). Ask the person to approve promoting it.",
                             state.private_sources.join(", ")
                         ));
-                    }
-                    if let Some(other_org) = orgs.iter().find(|org| **org != target_org) {
-                        return Err(format!(
+                        }
+                        if let Some(other_org) = orgs.iter().find(|org| *org != &target_org) {
+                            return Err(format!(
                             "Org boundary guard refused cross-org write into {target_org} from session holding {other_org} context."
                         ));
+                        }
                     }
                 }
-            },
-            WriteTarget::Org { org_id: target_org } => {
+            }
+            WriteTarget::Org { org_id } => {
+                let target_org = canonical_org_key(org_id);
                 if has_personal_private {
                     return Err(format!(
                         "Home/Work boundary guard refused write to org '{target_org}': session read private personal or vault data ({}). Ask the person to approve promoting it.",
                         state.private_sources.join(", ")
                     ));
                 }
-                if let Some(other_org) = orgs.iter().find(|org| **org != target_org) {
+                if let Some(other_org) = orgs.iter().find(|org| *org != &target_org) {
                     return Err(format!(
                         "Org boundary guard refused cross-org write into {target_org} from session holding {other_org} context."
                     ));

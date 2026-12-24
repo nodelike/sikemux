@@ -202,6 +202,7 @@ pub async fn set(core: &Core, params: AccountServerSetParams) -> CoreResult<Acco
     }
 
     let active_api = crate::accounts::api_base();
+    let mut discovered_config = None;
     if let Ok(config) = auth_config::fetch_auth_config(&active_api).await {
         crate::accounts::set_runtime_app_base(Some(config.app_origin().to_owned()));
         stored.app_origin = Some(config.app_origin().to_owned());
@@ -212,11 +213,31 @@ pub async fn set(core: &Core, params: AccountServerSetParams) -> CoreResult<Acco
             stored.policy_public_key = Some(key.to_owned());
             stored.policy_key_id = config.policy_key_id().map(str::to_owned);
         }
+        discovered_config = Some(config);
     }
 
     if let Some(dir) = super::folder(core) {
         save(&dir, &stored).await?;
     }
+
+    // Keep the primary ServerContext in ServerRegistry synchronized with legacy single-server settings.
+    let primary = core.servers().primary();
+    primary.update_entry(|entry| {
+        entry.api_origin = active_api.clone();
+        if !ca_env_locked {
+            entry.extra_ca_certs = stored.extra_ca_certs.clone();
+        }
+        if let Some(ref config) = discovered_config {
+            entry.apply_auth_config(config);
+        } else if url_changing {
+            entry.app_origin = crate::accounts::app_base();
+            entry.provider_kind = None;
+            entry.provider_label = None;
+            entry.policy_public_key = None;
+            entry.policy_key_id = None;
+        }
+    });
+    let _ = core.servers().persist();
 
     Ok(get(core).await)
 }

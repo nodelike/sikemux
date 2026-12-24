@@ -3,6 +3,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -21,8 +22,49 @@ use super::pages::{share_page, stop_page_share, stop_page_share_by_id};
 use crate::server::changed::{ChangedCore, Topic, What};
 use crate::server::connection::blocking;
 use crate::server::parts::Parts;
+use crate::server::registry::ServerContext;
+use crate::server::remote_state::RemoteParts;
 use crate::server::share::page::{PutError, Sharing};
+use crate::server::workspace_state::WorkspaceParts;
 use crate::server::{Core, CoreError, CoreResult};
+
+fn server_for_deliverable(
+    core: &Core,
+    path: Option<&str>,
+    items: &[ShareSource],
+) -> CoreResult<Arc<ServerContext>> {
+    let mut chosen: Option<Arc<ServerContext>> = None;
+    let mut consider_path = |raw: &str| -> CoreResult<()> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        let folder = core.workspaces().project_of(Path::new(trimmed));
+        if crate::server::shares::project_org(core, Path::new(&folder)).is_none() {
+            return Ok(());
+        }
+        let server = crate::server::shares::server_for_project(core, Path::new(&folder))?;
+        if let Some(prev) = &chosen {
+            if prev.server_id != server.server_id {
+                return Err(CoreError::from(
+                    "cannot combine deliverables from organizations on different servers into one share",
+                ));
+            }
+        } else {
+            chosen = Some(server);
+        }
+        Ok(())
+    };
+    if let Some(path) = path {
+        consider_path(path)?;
+    }
+    for item in items {
+        if let ShareSource::File { path, .. } = item {
+            consider_path(path)?;
+        }
+    }
+    Ok(chosen.unwrap_or_else(|| core.servers().primary()))
+}
 
 const MAX_DELIVERABLE_ITEMS: usize = 64;
 const MAX_INLINE_HTML_PREVIEW_BYTES: usize = 2 * 1024 * 1024;
@@ -765,7 +807,9 @@ pub(crate) async fn share_deliverable(
         }
     };
 
+    let server = server_for_deliverable(core, None, &params.items)?;
     let upload_once = |id: String, key: String| {
+        let server = server.clone();
         let title = bundle.title.clone();
         let kind = bundle.kind.clone();
         let html = bundle.primary_html.clone();
@@ -779,8 +823,8 @@ pub(crate) async fn share_deliverable(
                 kind: Some(kind.clone()),
             };
             if assets.is_empty() {
-                return crate::server::share::page::put_universal_inline(
-                    core,
+                return crate::server::share::page::put_universal_inline_on(
+                    &server,
                     at,
                     &title,
                     &kind,
@@ -791,8 +835,8 @@ pub(crate) async fn share_deliverable(
                 )
                 .await;
             }
-            match crate::server::share::page::put_universal_chunked(
-                core,
+            match crate::server::share::page::put_universal_chunked_on(
+                &server,
                 at,
                 &title,
                 &kind,
@@ -807,8 +851,8 @@ pub(crate) async fn share_deliverable(
             .await
             {
                 Err(PutError::DirectUnavailable) => {
-                    crate::server::share::page::put_universal_inline(
-                        core,
+                    crate::server::share::page::put_universal_inline_on(
+                        &server,
                         at,
                         &title,
                         &kind,
@@ -869,7 +913,8 @@ pub(crate) async fn share_deliverable(
         updated_at: now,
         problem: None,
     };
-    let share = stored_to_view(&stored);
+    let mut share = stored_to_view(&stored);
+    share.url = crate::server::share::page::url_on(&server, &stored.share_id, &stored.key);
     let index_save = core.harness().page_index.clone();
     blocking(move || {
         index_save
@@ -954,7 +999,8 @@ pub(crate) async fn stop_deliverable_share(
         }
     };
 
-    crate::server::share::page::delete(core, &share_id).await?;
+    let server = server_for_deliverable(core, None, &params.items)?;
+    crate::server::share::page::delete_on(&server, &share_id).await?;
     let index_del = core.harness().page_index.clone();
     let id_del = share_id.clone();
     blocking(move || {

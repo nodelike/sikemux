@@ -118,9 +118,31 @@ fn renaming(core: &Core) -> Vec<(String, String)> {
 }
 
 fn linked(core: &Core) -> Vec<String> {
-    (core.remote().links().into_iter())
-        .map(|link| link.id)
+    core.servers()
+        .list()
+        .into_iter()
+        .flat_map(|server| server.remote.links().into_iter().map(|link| link.id))
         .collect()
+}
+
+fn host_for_org(core: &Core, org: &str) -> Option<String> {
+    core.servers()
+        .for_org_str(org)
+        .and_then(|(server, _)| server.remote.core_id())
+}
+
+fn linked_for_org(core: &Core, org: &str) -> Vec<String> {
+    core.servers()
+        .for_org_str(org)
+        .map(|(server, _)| {
+            server
+                .remote
+                .links()
+                .into_iter()
+                .map(|link| link.id)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -234,11 +256,28 @@ pub(super) enum Step {
 }
 
 /// Plans registration moves and board share updates against the authoritative account registry.
+#[cfg(test)]
 pub(super) fn plan(
     held: &[Held],
     registry: &ShareRegistry,
     host: &str,
     linked: &[String],
+    renaming: &[(String, String)],
+) -> Vec<Step> {
+    plan_with(
+        held,
+        registry,
+        |_| Some(host.to_owned()),
+        |_| linked.to_vec(),
+        renaming,
+    )
+}
+
+fn plan_with(
+    held: &[Held],
+    registry: &ShareRegistry,
+    host_for: impl Fn(&str) -> Option<String>,
+    linked_for: impl Fn(&str) -> Vec<String>,
     renaming: &[(String, String)],
 ) -> Vec<Step> {
     let listed = |project: &str| -> Vec<(&str, &str)> {
@@ -269,12 +308,15 @@ pub(super) fn plan(
         );
         let now = match account(&listed(&item.project)) {
             Some((org, at)) => {
-                if at != host && takes_over(item.chief_here, &at, linked) {
-                    steps.push(Step::Move(ShareMove {
-                        org: org.clone(),
-                        project: item.project.clone(),
-                        host: host.to_owned(),
-                    }));
+                if let Some(host) = host_for(&org) {
+                    let linked = linked_for(&org);
+                    if at != host && takes_over(item.chief_here, &at, &linked) {
+                        steps.push(Step::Move(ShareMove {
+                            org: org.clone(),
+                            project: item.project.clone(),
+                            host,
+                        }));
+                    }
                 }
                 Some(org)
             }
@@ -297,12 +339,17 @@ pub(super) fn plan(
 }
 
 pub(super) async fn reconcile(core: &Arc<Core>, mut registry: ShareRegistry) {
-    let Some(host) = core.remote().core_id() else {
+    if !core
+        .servers()
+        .list()
+        .iter()
+        .any(|server| server.remote.core_id().is_some())
+    {
         return;
-    };
+    }
     let _running = core.peer().shares.running.lock().await;
     let linked = linked(core);
-    if move_renamed(core, &registry, &host, &linked).await {
+    if move_renamed(core, &registry, &linked).await {
         let Some(again) = shares::refresh(core).await else {
             return;
         };
@@ -310,7 +357,15 @@ pub(super) async fn reconcile(core: &Arc<Core>, mut registry: ShareRegistry) {
     }
     let held = held(core);
     *core.peer().shares.held.locked() = held.clone();
-    if plan(&held, &registry, &host, &linked, &renaming(core)).is_empty() {
+    if plan_with(
+        &held,
+        &registry,
+        |org| host_for_org(core, org),
+        |org| linked_for_org(core, org),
+        &renaming(core),
+    )
+    .is_empty()
+    {
         if auto_connect_inner(core, &registry).await {
             super::super::peer::changed(core);
             told(core);
@@ -322,7 +377,13 @@ pub(super) async fn reconcile(core: &Arc<Core>, mut registry: ShareRegistry) {
         return;
     };
     let mut followed = false;
-    for step in plan(&held, &registry, &host, &linked, &renaming(core)) {
+    for step in plan_with(
+        &held,
+        &registry,
+        |org| host_for_org(core, org),
+        |org| linked_for_org(core, org),
+        &renaming(core),
+    ) {
         match step {
             Step::Move(share) => {
                 if let Err(error) = shares::move_share(core, &share).await {
@@ -393,34 +454,40 @@ async fn follow_account(
     }
 }
 
+#[cfg(test)]
 pub(super) fn takes_before_rename(
     old: &str,
     takeover: &Takeover,
     registry: &ShareRegistry,
     host: &str,
 ) -> Vec<ShareMove> {
+    takes_before_rename_with(old, takeover, registry, |_| Some(host.to_owned()))
+}
+
+fn takes_before_rename_with(
+    old: &str,
+    takeover: &Takeover,
+    registry: &ShareRegistry,
+    host_for: impl Fn(&str) -> Option<String>,
+) -> Vec<ShareMove> {
     if !takeover.home {
         return Vec::new();
     }
     (registry.orgs.iter())
         .filter_map(|list| {
+            let host = host_for(&list.org)?;
             let mine = (list.mine.iter()).find(|mine| mine.project == old)?;
             let takes = takes_over(takeover.chief_here, &mine.host, &takeover.linked);
             (mine.host != host && takes).then(|| ShareMove {
                 org: list.org.clone(),
                 project: old.to_owned(),
-                host: host.to_owned(),
+                host,
             })
         })
         .collect()
 }
 
-async fn move_renamed(
-    core: &Arc<Core>,
-    registry: &ShareRegistry,
-    host: &str,
-    linked: &[String],
-) -> bool {
+async fn move_renamed(core: &Arc<Core>, registry: &ShareRegistry, linked: &[String]) -> bool {
     let shares = &core.peer().shares;
     let renames = shares.renames.locked().clone();
     (shares.held_elsewhere.locked()).retain(|rename, _| renames.contains(rename));
@@ -439,7 +506,9 @@ async fn move_renamed(
             project: key(&new),
         };
         if let Some(takeover) = &takeover {
-            for share in takes_before_rename(&rename.from, takeover, registry, host) {
+            for share in takes_before_rename_with(&rename.from, takeover, registry, |org| {
+                host_for_org(core, org)
+            }) {
                 if let Err(error) = shares::move_share(core, &share).await {
                     eprintln!("sikemux core: a renamed project's share did not move here: {error}");
                 }

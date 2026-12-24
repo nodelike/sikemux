@@ -57,12 +57,108 @@ impl ServerId {
         Ok(Self(format!("srv_{}", hex::encode(prefix))))
     }
 
+    /// Parses an already-derived server identifier (`"cloud"` or `"srv_<16 lowercase hex>"`).
+    pub fn parse_id(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed == CLOUD_SERVER_ID {
+            return Some(Self::cloud());
+        }
+        let hex_part = trimmed.strip_prefix("srv_")?;
+        if hex_part.len() == 16
+            && hex_part
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            Some(Self(trimmed.to_owned()))
+        } else {
+            None
+        }
+    }
+
     pub fn is_cloud(&self) -> bool {
         self.0 == CLOUD_SERVER_ID
     }
 
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+}
+
+impl std::str::FromStr for ServerId {
+    type Err = &'static str;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse_id(s).ok_or("invalid server id")
+    }
+}
+
+/// Server-scoped organization reference `(server_id, org_id)`.
+///
+/// Canonical string encoding keeps Sikemux Cloud org IDs bare (`"org_abc"`) for
+/// lossless compatibility with existing boards, spaces, and taint sets, while
+/// scoping non-Cloud orgs as `"<server_id>/<org_id>"`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgRef {
+    pub server_id: ServerId,
+    pub org_id: String,
+}
+
+impl OrgRef {
+    pub fn new(server_id: ServerId, org_id: impl Into<String>) -> Self {
+        Self {
+            server_id,
+            org_id: org_id.into(),
+        }
+    }
+
+    pub fn cloud(org_id: impl Into<String>) -> Self {
+        Self::new(ServerId::cloud(), org_id)
+    }
+
+    /// Canonical wire/storage key: bare `org_id` for Cloud, `"<server_id>/<org_id>"` otherwise.
+    pub fn to_canonical(&self) -> String {
+        if self.server_id.is_cloud() {
+            self.org_id.clone()
+        } else {
+            format!("{}/{}", self.server_id, self.org_id)
+        }
+    }
+
+    /// Parses either a canonical scoped key (`"srv_<16hex>/<org_id>"` or `"cloud/<org_id>"`)
+    /// or a legacy bare Cloud org ID (`"<org_id>"`).
+    pub fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some((prefix, rest)) = trimmed.split_once('/') {
+            let server_id = ServerId::parse_id(prefix)?;
+            let org_id = rest.trim();
+            if org_id.is_empty() || org_id.contains('/') {
+                return None;
+            }
+            Some(Self {
+                server_id,
+                org_id: org_id.to_owned(),
+            })
+        } else {
+            Some(Self::cloud(trimmed))
+        }
+    }
+}
+
+impl fmt::Display for OrgRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.to_canonical())
+    }
+}
+
+impl std::str::FromStr for OrgRef {
+    type Err = &'static str;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s).ok_or("invalid org ref")
     }
 }
 
@@ -382,6 +478,26 @@ mod tests {
                 relay_allowed: true,
             })
         );
+        Ok(())
+    }
+
+    #[test]
+    fn org_ref_scopes_self_hosted_and_preserves_bare_cloud_ids() -> Result<(), ServerIdError> {
+        let cloud_org = OrgRef::cloud("org_123");
+        assert_eq!(cloud_org.to_canonical(), "org_123");
+        assert_eq!(OrgRef::parse("org_123"), Some(cloud_org.clone()));
+        assert_eq!(OrgRef::parse("cloud/org_123"), Some(cloud_org.clone()));
+
+        let ee_server = ServerId::from_origin("https://sikemux.swishx.internal")?;
+        let ee_org = OrgRef::new(ee_server.clone(), "org_123");
+        assert_ne!(cloud_org, ee_org);
+        assert_eq!(ee_org.to_canonical(), format!("{ee_server}/org_123"));
+        assert_eq!(OrgRef::parse(&ee_org.to_canonical()), Some(ee_org));
+
+        assert_eq!(OrgRef::parse(""), None);
+        assert_eq!(OrgRef::parse("bad_prefix/org_123"), None);
+        assert_eq!(OrgRef::parse(&format!("{ee_server}/")), None);
+        assert_eq!(OrgRef::parse(&format!("{ee_server}/a/b")), None);
         Ok(())
     }
 }

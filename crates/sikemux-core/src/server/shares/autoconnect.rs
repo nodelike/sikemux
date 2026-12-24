@@ -302,9 +302,6 @@ async fn auto_connect_org(
 }
 
 pub(super) async fn auto_connect_inner(core: &Arc<Core>, registry: &ShareRegistry) -> bool {
-    let Some(host) = core.remote().core_id() else {
-        return false;
-    };
     let shown = shown_orgs(core);
     let detection = DetectionContext::build(core, Some(registry), &shown);
     if detection.allowed_repos.is_empty() {
@@ -314,6 +311,13 @@ pub(super) async fn auto_connect_inner(core: &Arc<Core>, registry: &ShareRegistr
     org_ids.sort();
     let mut connected_any = false;
     for org_id in org_ids {
+        let Some(host) = core
+            .servers()
+            .for_org_str(&org_id)
+            .and_then(|(server, _)| server.remote.core_id())
+        else {
+            continue;
+        };
         connected_any |= auto_connect_org(core, registry, &detection, &org_id, &host).await;
     }
     if connected_any {

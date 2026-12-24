@@ -159,6 +159,78 @@ pub struct AccountOrg {
     pub logo: Option<String>,
 }
 
+/// Reachability and authentication status of a single configured server plane (`ServerContext`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ServerReach {
+    Connected,
+    Connecting,
+    Unreachable,
+    AuthExpired,
+    #[default]
+    SignedOut,
+    PendingApproval,
+    Removed,
+    #[serde(other)]
+    Unknown,
+}
+
+/// An organization scoped to a specific server (`ServerContext`), carrying both its canonical
+/// cross-server identifier (`id`, e.g. `org_1` on Cloud or `srv_<hash>/org_1` on self-hosted) and
+/// its raw server-local `org_id`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerOrgView {
+    pub id: String,
+    pub org_id: String,
+    pub name: String,
+    pub role: OrgRole,
+    pub active: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub preview: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidden: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logo: Option<String>,
+    pub server_id: String,
+    pub server_name: String,
+    pub server_reach: ServerReach,
+}
+
+/// Public UI/mobile projection of one `ServerContext` in `ServerRegistry`.
+/// Deliberately excludes PII such as email addresses.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerAccountView {
+    pub server_id: String,
+    pub server_name: String,
+    pub server_url: String,
+    pub app_origin: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_url: Option<String>,
+    pub is_cloud: bool,
+    pub primary: bool,
+    pub auth_mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_label: Option<String>,
+    pub status: ServerReach,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_reason: Option<String>,
+    pub signed_in: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picture_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending_approval: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_approval_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub orgs: Vec<ServerOrgView>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum OrgRole {

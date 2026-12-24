@@ -3,7 +3,9 @@
 //! that runs while the host has a webhook and comes back whenever it drops.
 
 use crate::server::parts::Parts;
+use crate::server::registry::ServerContext;
 use crate::server::remote_state::RemoteParts;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -11,7 +13,9 @@ use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use reqwest::Method;
+use sikemux_accounts::ServerId;
 use sikemux_process::sync::Locked;
+use tokio::task::JoinHandle;
 
 use super::account::api::{as_host, host_request};
 use super::triggers::{self, HookDelivery};
@@ -31,7 +35,7 @@ pub(crate) struct AddedHook {
 
 #[derive(Default)]
 pub(crate) struct Hooks {
-    link: Mutex<LinkState>,
+    links: Mutex<HashMap<ServerId, LinkState>>,
 }
 
 #[derive(Default)]
@@ -39,6 +43,7 @@ struct LinkState {
     running: bool,
     /// Asked for while running, so a connection the server just closed as idle is made again.
     again: bool,
+    task: Option<JoinHandle<()>>,
 }
 
 pub(crate) async fn register_hook(core: &Arc<Core>) -> CoreResult<AddedHook> {
@@ -75,23 +80,38 @@ pub(crate) async fn remove_hook(core: &Core, hook_id: &str) -> CoreResult<()> {
     Ok(())
 }
 
-/// Makes sure the connection runs while this host is signed in. The server closes it at once
-/// when the host has no webhooks.
+/// Makes sure the connection runs while each signed-in server has this host connected.
 pub(crate) fn connect(core: &Arc<Core>) {
-    let Some(base) = core.remote().signed_in_api() else {
+    for server in core.servers().list() {
+        connect_on(core, server);
+    }
+}
+
+/// Makes sure the `/v1/hooks/live` connection runs for one specific `server`.
+pub(crate) fn connect_on(core: &Arc<Core>, server: Arc<ServerContext>) {
+    let Some(base) = server.remote.signed_in_api() else {
         return;
     };
-    let mut link = core.hooks().link.locked();
+    let mut links = core.hooks().links.locked();
+    let link = links.entry(server.server_id.clone()).or_default();
     if link.running {
         link.again = true;
         return;
     }
     link.running = true;
     link.again = false;
-    tokio::spawn(run(
-        Arc::downgrade(core),
-        socket_url(&base, "/v1/hooks/live"),
-    ));
+    let url = socket_url(&base, "/v1/hooks/live");
+    link.task = Some(tokio::spawn(run(Arc::downgrade(core), server, url)));
+}
+
+/// Tears down any active `/v1/hooks/live` socket for `server_id`.
+pub(crate) fn disconnect_server(core: &Core, server_id: &ServerId) {
+    let mut links = core.hooks().links.locked();
+    if let Some(mut link) = links.remove(server_id) {
+        if let Some(task) = link.task.take() {
+            task.abort();
+        }
+    }
 }
 
 enum Ended {
@@ -103,11 +123,11 @@ enum Ended {
     },
 }
 
-async fn run(core: Weak<Core>, url: String) {
+async fn run(core: Weak<Core>, server: Arc<ServerContext>, url: String) {
     let mut failures = Failures::default();
     loop {
         let ended = match core.upgrade() {
-            Some(core) => session(&core, &url).await,
+            Some(core) => session(&core, &server, &url).await,
             None => return,
         };
         match ended {
@@ -115,9 +135,13 @@ async fn run(core: Weak<Core>, url: String) {
                 let Some(core) = core.upgrade() else {
                     return;
                 };
-                let mut link = core.hooks().link.locked();
+                let mut links = core.hooks().links.locked();
+                let Some(link) = links.get_mut(&server.server_id) else {
+                    return;
+                };
                 if !link.again {
                     link.running = false;
+                    link.task = None;
                     return;
                 }
                 link.again = false;
@@ -193,9 +217,9 @@ fn handle(core: &Arc<Core>, received: Received) -> bool {
     }
 }
 
-async fn session(core: &Arc<Core>, url: &str) -> Ended {
+async fn session(core: &Arc<Core>, server: &ServerContext, url: &str) -> Ended {
     let retry = |hint, was_open| Ended::Retry { hint, was_open };
-    let Some(mut socket) = socket::connect(url).await else {
+    let Some(mut socket) = socket::connect_with_tls(url, server.tls_config().ok()).await else {
         return retry(None, false);
     };
     let nonce = socket::challenge(&mut socket, |message| match message {
@@ -205,7 +229,7 @@ async fn session(core: &Arc<Core>, url: &str) -> Ended {
     let Some(nonce) = nonce.await else {
         return retry(None, false);
     };
-    let Some((key, signature)) = core.remote().sign_hooks(&nonce) else {
+    let Some((key, signature)) = server.remote.sign_hooks(&nonce) else {
         return Ended::Done;
     };
     let hello = HookClientMessage::Hello(HookHello {

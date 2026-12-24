@@ -10,20 +10,31 @@ use serde::Serialize;
 use sikemux_calls::account::SignInCode;
 use sikemux_process::clock::epoch_ms;
 
-use super::{host_registration, remote, signed_in, take_off};
+use super::{host_registration_on, remote, signed_in_on, take_off_on};
 use crate::accounts::host::{
     HostSignIn, HostSignInFinish, HostSignInPoll, HostSignInStart, HostSignInState,
     HostSignInStatus,
 };
 use crate::accounts::protocol::Device;
 use crate::server::access::Peer;
+use crate::server::registry::ServerContext;
 use crate::server::remote_state::RemoteParts;
 use crate::server::{connection, host, Core, CoreError, CoreResult};
 
 /// Starts a sign-in by code, in place of any under way, and answers with the code and
 /// where the person enters it. `accountSignInFinish` waits for it to end.
 pub async fn sign_in_by_code(core: &Arc<Core>, peer: Peer) -> CoreResult<SignInCode> {
-    let key = core.remote().status().core_id;
+    let server = core.servers().primary();
+    sign_in_by_code_on(core, &server, peer).await
+}
+
+/// Starts a sign-in by code on a specific `server`.
+pub async fn sign_in_by_code_on(
+    core: &Arc<Core>,
+    server: &Arc<ServerContext>,
+    peer: Peer,
+) -> CoreResult<SignInCode> {
+    let key = server.remote.status().core_id;
     if key.is_empty() {
         return Err("the core's key has not loaded".into());
     }
@@ -34,7 +45,7 @@ pub async fn sign_in_by_code(core: &Arc<Core>, peer: Peer) -> CoreResult<SignInC
         platform: host::PLATFORM,
         channel: info.channel.into(),
     };
-    let signing: HostSignIn = post("/v1/host-sign-ins", &start)
+    let signing: HostSignIn = post_on(server, "/v1/host-sign-ins", &start)
         .await
         .map_err(CoreError::from)?;
     let shown = SignInCode {
@@ -42,21 +53,27 @@ pub async fn sign_in_by_code(core: &Arc<Core>, peer: Peer) -> CoreResult<SignInC
         code: signing.user_code.clone(),
     };
     let core_signing = core.clone();
-    take_off(core, async move {
-        let account = finish(&core_signing, &peer, signing).await?;
-        remote::set_owner(&core_signing, Some(account.clone()), &peer)
+    let server_signing = server.clone();
+    take_off_on(server, async move {
+        let account = finish_on(&core_signing, &server_signing, &peer, signing).await?;
+        remote::set_owner_on(&core_signing, &server_signing, Some(account.clone()), &peer)
             .await
             .map_err(|error| error.to_string())?;
-        super::fetch_profile(&core_signing, &account).await;
-        signed_in(&core_signing).await
+        super::fetch_profile_on(&core_signing, &server_signing, &account).await;
+        signed_in_on(&core_signing, &server_signing).await
     });
     Ok(shown)
 }
 
-async fn finish(core: &Core, peer: &Peer, signing: HostSignIn) -> Result<String, String> {
-    let (account, nonce) = wait_for_approval(&signing).await?;
+async fn finish_on(
+    core: &Core,
+    server: &ServerContext,
+    peer: &Peer,
+    signing: HostSignIn,
+) -> Result<String, String> {
+    let (account, nonce) = wait_for_approval_on(server, &signing).await?;
     sikemux_client::accounts::check_user_id(&account)?;
-    let registration = host_registration(core, &nonce, &account, peer)
+    let registration = host_registration_on(server, &nonce, &account, peer)
         .await
         .map_err(|error| error.to_string())?;
     let finish = HostSignInFinish {
@@ -64,15 +81,18 @@ async fn finish(core: &Core, peer: &Peer, signing: HostSignIn) -> Result<String,
         nonce,
         signature: registration.signature,
     };
-    let _: Device = post_for_host(core, "/v1/host-sign-ins/finish", &finish).await?;
-    core.account().clear_pending_approval();
+    let _: Device = post_for_host_on(core, server, "/v1/host-sign-ins/finish", &finish).await?;
+    server.account.clear_pending_approval();
     Ok(account)
 }
 
 /// Asks whether the person approved the code until they do or it expires,
 /// riding out a dropped network, a busy server and being asked to slow down.
 /// Answers with the account and the challenge to sign.
-async fn wait_for_approval(signing: &HostSignIn) -> Result<(String, String), String> {
+async fn wait_for_approval_on(
+    server: &ServerContext,
+    signing: &HostSignIn,
+) -> Result<(String, String), String> {
     let poll = HostSignInPoll {
         code: signing.code.clone(),
     };
@@ -86,7 +106,7 @@ async fn wait_for_approval(signing: &HostSignIn) -> Result<(String, String), Str
             return Err("the code expired before it was approved; try again".into());
         }
         wait = interval;
-        match send("/v1/host-sign-ins/poll", &poll).await {
+        match send_on(server, "/v1/host-sign-ins/poll", &poll).await {
             Ok(response) if response.status().is_success() => {
                 let state: HostSignInState = read_json(response).await?;
                 if let (HostSignInStatus::Approved, Some(account), Some(nonce)) =
@@ -122,9 +142,15 @@ fn retry_after(response: &Response) -> Option<Duration> {
     Some(Duration::from_secs(seconds))
 }
 
-async fn send_value(path: &str, body: serde_json::Value) -> Result<Response, String> {
-    let base = crate::accounts::api_base();
-    crate::accounts::client()?
+async fn send_value_on(
+    server: &ServerContext,
+    path: &str,
+    body: serde_json::Value,
+) -> Result<Response, String> {
+    let base = server.api_origin();
+    server
+        .http_client()
+        .map_err(|error| error.to_string())?
         .post(format!("{}{path}", base.trim_end_matches('/')))
         .json(&body)
         .send()
@@ -132,9 +158,13 @@ async fn send_value(path: &str, body: serde_json::Value) -> Result<Response, Str
         .map_err(|error| error.to_string())
 }
 
-async fn send(path: &str, body: &impl Serialize) -> Result<Response, String> {
+async fn send_on(
+    server: &ServerContext,
+    path: &str,
+    body: &impl Serialize,
+) -> Result<Response, String> {
     let body = serde_json::to_value(body).map_err(|error| error.to_string())?;
-    send_value(path, body).await
+    send_value_on(server, path, body).await
 }
 
 async fn read_json_value(response: Response) -> Result<serde_json::Value, String> {
@@ -147,33 +177,35 @@ async fn read_json<T: DeserializeOwned>(response: Response) -> Result<T, String>
     serde_json::from_value(value).map_err(|error| error.to_string())
 }
 
-pub(super) async fn post<T: DeserializeOwned>(
+pub(super) async fn post_on<T: DeserializeOwned>(
+    server: &ServerContext,
     path: &str,
     body: &impl Serialize,
 ) -> Result<T, String> {
-    let response = send(path, body).await?;
+    let response = send_on(server, path, body).await?;
     if !response.status().is_success() {
         return Err(crate::accounts::refusal(response).await);
     }
     read_json(response).await
 }
 
-/// Like [`post`], but records `device_pending_approval` on `core` when the server puts host
+/// Like [`post_on`], but records `device_pending_approval` on `server` when the server puts host
 /// registration into admin approval hold.
-pub(super) async fn post_for_host<T: DeserializeOwned>(
+pub(super) async fn post_for_host_on<T: DeserializeOwned>(
     core: &Core,
+    server: &ServerContext,
     path: &str,
     body: &impl Serialize,
 ) -> Result<T, String> {
-    let response = send(path, body).await?;
+    let response = send_on(server, path, body).await?;
     let status = response.status();
     if !status.is_success() {
         let text = response.text().await.unwrap_or_default();
         if let Some(reason) =
             crate::accounts::auth_config::device_pending_approval_reason(status.as_u16(), &text)
         {
-            core.account().set_pending_approval(Some(reason.clone()));
-            super::show(core).await;
+            server.account.set_pending_approval(Some(reason.clone()));
+            super::show_on(core, server).await;
             return Err(reason);
         }
         if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&text)
