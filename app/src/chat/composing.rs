@@ -586,10 +586,20 @@ pub fn drafting(
             Rc::new(attach::on_paste(owner, cx)),
             attach::chip(cx.weak_entity(), attach::numbers(owner, cx.weak_entity())),
         )
+        .lines(lines(owner))
         .dictation(composing.mic.clone())
         .inline_dictation(bench.voice.read(cx).inline_for(owner, acts))
         .menu(dock);
     Some((composer, offering))
+}
+
+/// How many lines tall `owner`'s draft is while it holds fewer: a chat's has room to write in,
+/// and a reply is one line until it is more.
+fn lines(owner: &str) -> usize {
+    match About::of(owner) {
+        None => 2,
+        Some(_) => 1,
+    }
 }
 
 /// Takes a SnapShot into `owner`'s draft.
@@ -1368,7 +1378,7 @@ impl Workbench {
         if !(self.chats.open.get(&agent)).is_some_and(|chat| chat.composer.is_none()) {
             return;
         }
-        let mut composing = self.new_composing(&agent, 2, window, cx);
+        let mut composing = self.new_composing(&agent, window, cx);
         let Some(chat) = self.chats.open.get_mut(&agent) else {
             return;
         };
@@ -1389,18 +1399,17 @@ impl Workbench {
         }
     }
 
-    /// A composer named `owner`, its draft at least `lines` tall, sending what it holds on
-    /// Return and keeping it as the person types.
+    /// A composer named `owner`, sending what it holds on Return and keeping it as the person
+    /// types.
     pub(crate) fn new_composing(
         &mut self,
         owner: &str,
-        lines: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Composing {
         let draft = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .auto_grow(lines, 12)
+                .auto_grow(lines(owner), 12)
                 .submit_on_enter(true)
         });
         let sending = {
