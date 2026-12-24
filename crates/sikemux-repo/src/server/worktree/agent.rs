@@ -326,6 +326,18 @@ pub fn linked_at(cwd: &Path) -> Option<AgentWorktree> {
     })
 }
 
+fn cwd_in_repo(cwd: &Path, repo_path: &Path) -> bool {
+    let real_cwd = sikemux_process::files::real_path(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let real_repo =
+        sikemux_process::files::real_path(repo_path).unwrap_or_else(|_| repo_path.to_path_buf());
+    if real_cwd.starts_with(&real_repo) {
+        return true;
+    }
+    main_checkout(&real_cwd)
+        .and_then(|main| sikemux_process::files::real_path(&main).ok().or(Some(main)))
+        .is_some_and(|main| main == real_repo)
+}
+
 /// Gives an agent a worktree of its own cut from where its checkout is now,
 /// moves it there, and starts it again there if it was running.
 pub async fn for_agent(
@@ -342,21 +354,57 @@ pub async fn for_agent(
     if agent.worktree.is_some() {
         return Err("that agent already works in a worktree of its own".into());
     }
+    let project_info = core.workspaces().project_info(&agent.project);
     let cwd = agent.cwd.clone();
-    let checkout = params.repo.unwrap_or_else(|| cwd.clone());
+    let checkout = match params.repo {
+        Some(spec) => {
+            if spec.is_absolute() && spec.is_dir() {
+                spec
+            } else if let Some(info) = project_info.as_ref().filter(|info| info.has_repos()) {
+                info.resolve_repo(&spec.to_string_lossy())?.path.clone()
+            } else {
+                spec
+            }
+        }
+        None => match project_info
+            .as_ref()
+            .map(|info| (info, info.repos.as_slice()))
+        {
+            Some((_, [only])) => {
+                if cwd_in_repo(&cwd, &only.path) {
+                    cwd.clone()
+                } else {
+                    only.path.clone()
+                }
+            }
+            Some((info, [_, _, ..])) => {
+                if info.repos.iter().any(|repo| cwd_in_repo(&cwd, &repo.path)) {
+                    cwd.clone()
+                } else {
+                    return Err(format!(
+                        "project \"{}\" has {} attached repositories ({}); pass repo to choose which repository to branch from",
+                        info.name,
+                        info.repos.len(),
+                        info.repo_names_summary()
+                    )
+                    .into());
+                }
+            }
+            _ => cwd.clone(),
+        },
+    };
     let branch = branch_for(&params.message);
     let (mut worktree, tree_cwd) =
         blocking(move || Ok(cut_or_snapshot(&checkout, &cwd, &branch)?)).await?;
     checkout::claim(core, &mut worktree);
     warm_up(&worktree);
-    let project = core
-        .workspaces()
-        .view()
-        .projects
-        .into_iter()
-        .find(|project| project.id == agent.project)
-        .map_or(agent.cwd, |project| project.path);
-    let setup_error = set_up(core, &project, &tree_cwd).await;
+    let project = project_info.map_or(agent.cwd, |project| project.path);
+    let setup_root = if worktree.repo.join("sikemux.json").exists() {
+        &worktree.repo
+    } else {
+        &project
+    };
+    let setup_error = set_up(core, setup_root, &tree_cwd).await;
     core.workspaces().edit_agent(&params.agent_id, |agent| {
         agent.worktree = Some(worktree.clone());
         agent.cwd = tree_cwd.clone();

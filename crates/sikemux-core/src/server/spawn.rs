@@ -789,4 +789,282 @@ mod tests {
             "fix/custom-name"
         );
     }
+
+    fn init_git_repo(dir: &Path) {
+        std::fs::create_dir_all(dir).expect("create repo dir");
+        for args in [
+            vec!["init", "-q", "-b", "main"],
+            vec![
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@localhost",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "init",
+            ],
+        ] {
+            crate::git::Git::at(dir).text(&args).expect("git init");
+        }
+    }
+
+    fn sample_project(
+        path: PathBuf,
+        repos: Vec<sikemux_view::workspace::AttachedRepo>,
+    ) -> sikemux_view::workspace::ProjectInfo {
+        let mut info: sikemux_view::workspace::ProjectInfo = serde_json::from_value(json!({
+            "id": "proj-test",
+            "name": "Test Project",
+            "path": path,
+            "identity": "ws:test",
+        }))
+        .expect("sample project");
+        info.repos = repos;
+        info
+    }
+
+    fn sample_repo(
+        id: &str,
+        name: &str,
+        path: PathBuf,
+        primary: bool,
+    ) -> sikemux_view::workspace::AttachedRepo {
+        sikemux_view::workspace::AttachedRepo {
+            id: id.into(),
+            name: name.into(),
+            path,
+            primary,
+            identity: None,
+            git: None,
+            code_host: None,
+        }
+    }
+
+    #[test]
+    fn resolve_spawn_repo_handles_zero_one_and_multi_repo_projects() {
+        let dir = tempfile::tempdir().unwrap();
+        let legal = dir.path().join("legal-ops");
+        std::fs::create_dir_all(&legal).unwrap();
+        std::fs::write(legal.join("policy.md"), "# Policy\n").unwrap();
+
+        let api = dir.path().join("api-repo");
+        let web = dir.path().join("web-repo");
+        init_git_repo(&api);
+        init_git_repo(&web);
+
+        // 0-repo project: shared and own checkouts both work cleanly without git errors.
+        let zero = sample_project(legal.clone(), Vec::new());
+        assert_eq!(
+            launch::resolve_spawn_repo(Some(&zero), &legal, None, false).unwrap(),
+            legal
+        );
+        let target = launch::resolve_spawn_repo(Some(&zero), &legal, None, true).unwrap();
+        assert_eq!(target, legal);
+        let (snap_tree, snap_cwd) = crate::server::worktree::agent::cut_or_snapshot_with(
+            &target,
+            &legal,
+            "feat/policy-update",
+            false,
+        )
+        .expect("0-repo own checkout should create folder snapshot cleanly");
+        assert!(snap_tree.branch.starts_with("snapshot/"));
+        assert!(snap_cwd.join("policy.md").is_file());
+        crate::server::worktree::remove(&snap_tree.repo, &snap_tree.path, &snap_tree.branch);
+
+        let err = launch::resolve_spawn_repo(Some(&zero), &legal, Some("api"), false).unwrap_err();
+        assert!(
+            err.contains("has no attached repositories"),
+            "unexpected 0-repo error: {err}"
+        );
+
+        // 1-repo project (attached external repo): own checkout auto-defaults to sole repo.
+        let one = sample_project(
+            legal.clone(),
+            vec![sample_repo("r1", "api", api.clone(), true)],
+        );
+        assert_eq!(
+            launch::resolve_spawn_repo(Some(&one), &legal, None, true).unwrap(),
+            api
+        );
+        assert_eq!(
+            launch::resolve_spawn_repo(Some(&one), &legal, Some("api"), false).unwrap(),
+            api
+        );
+
+        // Multi-repo project (N = 2): explicit `repo` works for both shared & own checkouts;
+        // omitting `repo` for `own` from project root reports ambiguity listing both repos;
+        // omitting `repo` when caller cwd is already inside `web` inherits `web`.
+        let multi = sample_project(
+            legal.clone(),
+            vec![
+                sample_repo("r1", "api", api.clone(), true),
+                sample_repo("r2", "web", web.clone(), false),
+            ],
+        );
+        assert_eq!(
+            launch::resolve_spawn_repo(Some(&multi), &legal, Some("web"), false).unwrap(),
+            web
+        );
+        assert_eq!(
+            launch::resolve_spawn_repo(Some(&multi), &legal, Some("api"), true).unwrap(),
+            api
+        );
+        let ambiguous = launch::resolve_spawn_repo(Some(&multi), &legal, None, true).unwrap_err();
+        assert!(
+            ambiguous.contains("api") && ambiguous.contains("web"),
+            "ambiguity error should list attached repos: {ambiguous}"
+        );
+        let web_sub = web.join("src");
+        std::fs::create_dir_all(&web_sub).unwrap();
+        assert_eq!(
+            launch::resolve_spawn_repo(Some(&multi), &web_sub, None, true).unwrap(),
+            web_sub
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn zero_repo_project_lifecycle_and_multi_repo_commit_resolution() {
+        use crate::server::ServerCore;
+        let core = Core::new(Default::default(), None).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let legal_dir = dir.path().join("legal-ops");
+        let code_dir = dir.path().join("code-proj");
+        let api_dir = dir.path().join("ext-api");
+        let web_dir = dir.path().join("ext-web");
+        init_git_repo(&api_dir);
+        init_git_repo(&web_dir);
+        std::fs::write(web_dir.join("web-only.txt"), "hello\n").unwrap();
+
+        // Create a 0-repo project (default init_git: false).
+        let legal = crate::server::new_project::create(
+            &core,
+            sikemux_calls::new_project::NewProjectParams {
+                name: "Legal Ops".into(),
+                space: None,
+                folder: Some(legal_dir.clone()),
+                init_git: false,
+                repos: Vec::new(),
+            },
+        )
+        .await
+        .expect("0-repo project create");
+        assert!(legal.path.is_dir());
+        assert!(
+            !legal.path.join(".git").exists(),
+            "0-repo project must not force git init"
+        );
+        assert!(legal.repos.is_empty());
+        let initial_identity = legal
+            .identity
+            .clone()
+            .expect("0-repo project gets stable workspace identity");
+        assert!(initial_identity.starts_with("ws:"));
+        assert!(crate::server::workspace::project_repos(
+            &core,
+            sikemux_calls::workspace::ProjectReposParams {
+                project_id: legal.id.clone(),
+            },
+        )
+        .unwrap()
+        .is_empty());
+
+        // `git::project_repo` returns cleanly empty for a 0-repo project.
+        let repo_view =
+            crate::server::git::project_repo(&core, legal.path.to_string_lossy().into_owned())
+                .await
+                .expect("project_repo on 0-repo project");
+        assert!(repo_view.repos.unwrap_or_default().is_empty());
+        assert!(repo_view.repo.is_none());
+
+        // Create a 1-repo project with init_git: true.
+        let code = crate::server::new_project::create(
+            &core,
+            sikemux_calls::new_project::NewProjectParams {
+                name: "Code Proj".into(),
+                space: None,
+                folder: Some(code_dir.clone()),
+                init_git: true,
+                repos: Vec::new(),
+            },
+        )
+        .await
+        .expect("1-repo project create");
+        assert!(code.path.join(".git").exists());
+        assert_eq!(code.repos.len(), 1);
+        assert!(code.repos[0].primary);
+
+        // Attach 1st external repo to Legal Ops -> identity remains stable and
+        // `edits::commit::checkout_for` auto-defaults to the sole attached repo.
+        let attached_api = crate::server::workspace::attach_project_repo(
+            &core,
+            sikemux_calls::workspace::AttachProjectRepoParams {
+                project_id: legal.id.clone(),
+                path: api_dir.clone(),
+                name: Some("api".into()),
+                primary: true,
+            },
+        )
+        .await
+        .expect("attach api repo");
+        assert_eq!(attached_api.repos.len(), 1);
+        assert_eq!(
+            attached_api.identity.as_deref(),
+            Some(initial_identity.as_str())
+        );
+
+        let api_real = sikemux_process::files::real_path(&api_dir).unwrap_or(api_dir.clone());
+        let (resolved_dir, _) =
+            crate::server::edits::commit::checkout_for(&core, "agent-legal", &legal.path, &[])
+                .expect("1 attached repo auto-defaults for git_commit");
+        assert_eq!(
+            sikemux_process::files::real_path(&resolved_dir).unwrap_or(resolved_dir),
+            api_real
+        );
+
+        // Attach 2nd external repo (`web`) -> empty paths is ambiguous and lists both repos,
+        // while a path belonging to `web` resolves cleanly to `web`.
+        let attached_both = crate::server::workspace::attach_project_repo(
+            &core,
+            sikemux_calls::workspace::AttachProjectRepoParams {
+                project_id: legal.id.clone(),
+                path: web_dir.clone(),
+                name: Some("web".into()),
+                primary: false,
+            },
+        )
+        .await
+        .expect("attach web repo");
+        assert_eq!(attached_both.repos.len(), 2);
+        assert_eq!(
+            attached_both.identity.as_deref(),
+            Some(initial_identity.as_str())
+        );
+
+        let ambiguous =
+            crate::server::edits::commit::checkout_for(&core, "agent-legal", &legal.path, &[])
+                .unwrap_err();
+        assert!(
+            ambiguous.contains("api") && ambiguous.contains("web"),
+            "commit checkout_for ambiguity should list both repos: {ambiguous}"
+        );
+
+        let web_real = sikemux_process::files::real_path(&web_dir).unwrap_or(web_dir.clone());
+        let (resolved_web, resolved_paths) = crate::server::edits::commit::checkout_for(
+            &core,
+            "agent-legal",
+            &legal.path,
+            &["web-only.txt".into()],
+        )
+        .expect("unique path inside attached web repo resolves cleanly");
+        assert_eq!(
+            sikemux_process::files::real_path(&resolved_web).unwrap_or(resolved_web),
+            web_real
+        );
+        assert_eq!(
+            resolved_paths,
+            vec![web_real.join("web-only.txt").to_string_lossy().into_owned()]
+        );
+    }
 }

@@ -12,8 +12,9 @@ use crate::server::workspace_state::WorkspaceParts;
 pub use sikemux_calls::workspace::AddProjectParams;
 pub use sikemux_calls::workspace::{AgentPatch, UpdateAgentParams};
 pub use sikemux_calls::workspace::{
-    CloseAgentsParams, DefaultsParams, MoveProjectParams, RemoveProjectParams, SpacesParams,
-    UpdateProjectParams,
+    AttachProjectRepoParams, CloseAgentsParams, DefaultsParams, DetachProjectRepoParams,
+    MoveProjectParams, ProjectReposParams, RemoveProjectParams, SetPrimaryProjectRepoParams,
+    SpacesParams, UpdateProjectParams,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -37,8 +38,8 @@ use crate::sessions::recent::{self as saved_chats, RecentProvider, RecentRequest
 use sikemux_view::device::RecentInfo;
 use sikemux_view::prefs::{PreferenceChange, ProjectSort};
 use sikemux_view::workspace::{
-    Backdrop, LauncherInfo, PinnedChat, ProjectInfo, RecentModel, SpaceInfo, Workspace,
-    WorkspaceAgent,
+    AttachedRepo, Backdrop, LauncherInfo, PinnedChat, ProjectInfo, RecentModel, SpaceInfo,
+    Workspace, WorkspaceAgent,
 };
 use sikemux_wire::protocol::{ChatAccount, ChatInfo, ChatLaunch, ChatState, SessionInfo};
 
@@ -69,8 +70,9 @@ pub use agents::{
 };
 use projects::*;
 pub use projects::{
-    add_project, is_managed_host_mirror, move_project, project_of, remove_project, set_defaults,
-    set_spaces, sort_projects, update_project, AddProjectParamsExt,
+    add_project, attach_project_repo, detach_project_repo, is_managed_host_mirror, move_project,
+    project_of, project_repos, remove_project, set_defaults, set_primary_project_repo, set_spaces,
+    sort_projects, update_project, AddProjectParamsExt,
 };
 
 pub use launchers::*;
@@ -79,8 +81,9 @@ pub use recent::*;
 
 /// Bumped by a change to what [`Saved`] holds that an earlier file needs
 /// carried over to.
-const VERSION: u32 = 7;
+const VERSION: u32 = 8;
 const MAX_PROJECTS: usize = 512;
+const MAX_PROJECT_REPOS: usize = 64;
 const MAX_SPACES: usize = 64;
 const MAX_PINNED: usize = 256;
 const MAX_LAUNCHERS: usize = 64;
@@ -408,6 +411,9 @@ impl Workspaces {
         }
         let pruned = prune_managed_host_mirrors(&mut saved);
         let reconciled = projects::reconcile_worktree_projects(&mut saved);
+        if saved.version < 8 {
+            migrate::populate_project_repos(&mut saved);
+        }
         saved.version = VERSION;
         let workspaces = Self {
             published: Mutex::new(Published {

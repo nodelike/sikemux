@@ -34,6 +34,8 @@ pub struct ProjectInfo {
     pub copies: Vec<ProjectCopy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git: Option<ProjectGit>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repos: Vec<AttachedRepo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launcher: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -66,6 +68,129 @@ pub struct ProjectInfo {
     pub execution_lease: Option<ExecutionLeaseSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_badge: Option<ProjectWorkBadge>,
+}
+
+/// A git repository attached to a project. A project may have 0, 1, or N attached repositories.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachedRepo {
+    pub id: String,
+    pub name: String,
+    pub path: PathBuf,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub primary: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git: Option<ProjectGit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_host: Option<ProjectCodeHost>,
+}
+
+impl ProjectInfo {
+    /// The primary attached repository, falling back to the first attached repository if none is
+    /// flagged primary. Returns `None` for 0-repo projects.
+    pub fn primary_repo(&self) -> Option<&AttachedRepo> {
+        self.repos
+            .iter()
+            .find(|repo| repo.primary)
+            .or_else(|| self.repos.first())
+    }
+
+    pub fn has_repos(&self) -> bool {
+        !self.repos.is_empty()
+    }
+
+    pub fn repo_count(&self) -> usize {
+        self.repos.len()
+    }
+
+    pub fn repo_by_id(&self, id: &str) -> Option<&AttachedRepo> {
+        self.repos.iter().find(|repo| repo.id == id)
+    }
+
+    pub fn repo_names_summary(&self) -> String {
+        self.repos
+            .iter()
+            .map(|repo| repo.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// Resolves a repository specifier (`id`, exact path, alias/name, or directory basename)
+    /// against this project's attached repositories.
+    pub fn resolve_repo(&self, query: &str) -> Result<&AttachedRepo, String> {
+        let query = query.trim();
+        if query.is_empty() {
+            return Err("repository name cannot be empty".into());
+        }
+        if self.repos.is_empty() {
+            return Err(format!(
+                "project \"{}\" has no attached repositories",
+                self.name
+            ));
+        }
+        if let Some(repo) = self.repos.iter().find(|repo| repo.id == query) {
+            return Ok(repo);
+        }
+        let query_path = std::path::Path::new(query);
+        if let Some(repo) = self
+            .repos
+            .iter()
+            .find(|repo| repo.path == query_path || repo.path.to_string_lossy() == query)
+        {
+            return Ok(repo);
+        }
+        let by_name: Vec<&AttachedRepo> = self
+            .repos
+            .iter()
+            .filter(|repo| repo.name.eq_ignore_ascii_case(query))
+            .collect();
+        match by_name.as_slice() {
+            [only] => return Ok(only),
+            many if many.len() > 1 => {
+                let choices = many
+                    .iter()
+                    .map(|repo| format!("{} ({})", repo.name, repo.path.display()))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(format!(
+                    "more than one repository in project \"{}\" matches \"{query}\": {choices}. Pass its id or path.",
+                    self.name
+                ));
+            }
+            _ => {}
+        }
+        let by_basename: Vec<&AttachedRepo> = self
+            .repos
+            .iter()
+            .filter(|repo| {
+                repo.path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.eq_ignore_ascii_case(query))
+            })
+            .collect();
+        match by_basename.as_slice() {
+            [only] => Ok(only),
+            many if many.len() > 1 => {
+                let choices = many
+                    .iter()
+                    .map(|repo| format!("{} ({})", repo.name, repo.path.display()))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                Err(format!(
+                    "more than one repository in project \"{}\" matches \"{query}\": {choices}. Pass its id or path.",
+                    self.name
+                ))
+            }
+            _ => Err(format!(
+                "repository \"{query}\" is not attached to project \"{}\". Attached repositories: {}",
+                self.name,
+                self.repo_names_summary()
+            )),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -645,10 +770,74 @@ mod tests {
         let info: ProjectInfo = serde_json::from_str(v18).unwrap();
         assert_eq!(info.execution_lease, None);
         assert_eq!(info.work_badge, None);
+        assert!(info.repos.is_empty());
+        assert!(!info.has_repos());
+        assert_eq!(info.primary_repo(), None);
 
         let wire = serde_json::to_string(&info).unwrap();
         assert!(!wire.contains("executionLease"));
         assert!(!wire.contains("workBadge"));
+        assert!(!wire.contains("\"repos\""));
+    }
+
+    #[test]
+    fn project_repos_wire_round_trip_and_resolution() {
+        let raw = r#"{
+            "id": "proj-multi",
+            "name": "Payments",
+            "path": "/org/payments",
+            "pinned": false,
+            "addedAt": 1700000000000,
+            "repos": [
+                {
+                    "id": "repo-api",
+                    "name": "API",
+                    "path": "/code/payments-api",
+                    "primary": true,
+                    "identity": "github.com/acme/payments-api"
+                },
+                {
+                    "id": "repo-web",
+                    "name": "Web",
+                    "path": "/code/payments-web"
+                }
+            ]
+        }"#;
+        let info: ProjectInfo = serde_json::from_str(raw).unwrap();
+        assert_eq!(info.repo_count(), 2);
+        assert!(info.has_repos());
+        assert_eq!(info.primary_repo().map(|r| r.id.as_str()), Some("repo-api"));
+
+        // Resolves by id, exact path, case-insensitive name, and folder basename.
+        assert_eq!(info.resolve_repo("repo-web").unwrap().name, "Web");
+        assert_eq!(
+            info.resolve_repo("/code/payments-api").unwrap().id,
+            "repo-api"
+        );
+        assert_eq!(info.resolve_repo("api").unwrap().id, "repo-api");
+        assert_eq!(info.resolve_repo("payments-web").unwrap().id, "repo-web");
+
+        // Unknown repo returns error listing attached repos.
+        let missing = info.resolve_repo("mobile").unwrap_err();
+        assert!(missing.contains("API"));
+        assert!(missing.contains("Web"));
+
+        // Wire JSON preserves camelCase and omits unset optional fields.
+        let encoded = serde_json::to_string(&info).unwrap();
+        assert!(encoded.contains("\"repos\""));
+        assert!(encoded.contains("\"primary\":true"));
+        assert!(!encoded.contains("\"codeHost\""));
+        let decoded: ProjectInfo = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.repos, info.repos);
+
+        // Ambiguous name/basename returns clear error.
+        let mut dup = info.clone();
+        dup.repos[1].name = "API".into();
+        let err = dup.resolve_repo("API").unwrap_err();
+        assert!(
+            err.contains("more than one repository"),
+            "unexpected ambiguity error: {err}"
+        );
     }
 
     #[test]

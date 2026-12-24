@@ -326,11 +326,11 @@ pub(super) fn start(
             "branch names the branch of an own checkout; pass checkout: \"own\" too".into(),
         );
     }
-    let repo = text_param(params, "repo", MAX_REPO_BYTES)?.map(str::trim);
-    if repo.is_some() && !own {
-        return Err(
-            "repo names the repository of an own checkout; pass checkout: \"own\" too".into(),
-        );
+    let repo = text_param(params, "repo", MAX_REPO_BYTES)?
+        .map(str::trim)
+        .filter(|repo| !repo.is_empty());
+    if repo.is_some() && resume.is_some() {
+        return Err("resume reopens a session where it ran; leave repo out".into());
     }
     let _one_at_a_time = core.harness().spawning.one_at_a_time();
     if let Some((agent_id, name)) =
@@ -352,15 +352,16 @@ pub(super) fn start(
     let cwd = resumed
         .as_ref()
         .map_or(target_cwd, |resumed| resumed.cwd.clone());
+    let project_info = core.workspaces().project_by_path_or_id(&target_project);
+    let target_repo = resolve_spawn_repo(project_info.as_ref(), &cwd, repo, own)?;
     let (mut checkout, cwd) = if own {
         let prompt = text_param(params, "prompt", MAX_PROMPT_BYTES)?.unwrap_or_default();
         let branch = checkout_branch(branch, Some(&task), prompt);
-        let from = repo.map_or_else(|| cwd.clone(), |repo| cwd.join(repo));
         let (checkout, tree_cwd) =
-            worktree::agent::cut_or_snapshot_with(&from, &cwd, &branch, uncommitted)?;
+            worktree::agent::cut_or_snapshot_with(&target_repo, &cwd, &branch, uncommitted)?;
         (Unclaimed(Some(checkout)), tree_cwd)
     } else {
-        (Unclaimed(None), cwd)
+        (Unclaimed(None), target_repo)
     };
     let helper = core.workspaces().helper().filter(|helper| {
         resume.is_none()
@@ -649,6 +650,105 @@ fn place_worker(
     rebuilt.permission_mode = launch.permission_mode;
     *launch = rebuilt;
     *launcher = Some(id);
+}
+
+fn cwd_matches_repo(cwd: &Path, repo_path: &Path) -> bool {
+    let real_cwd = sikemux_process::files::real_path(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let real_repo =
+        sikemux_process::files::real_path(repo_path).unwrap_or_else(|_| repo_path.to_path_buf());
+    if real_cwd.starts_with(&real_repo) {
+        return true;
+    }
+    crate::git::main_checkout(&real_cwd)
+        .and_then(|main| sikemux_process::files::real_path(&main).ok().or(Some(main)))
+        .is_some_and(|main| main == real_repo)
+}
+
+/// Resolves the working directory / repository root for `agent_spawn` under `0/1/N`-repo projects.
+///
+/// - When `repo` is given: resolves against `project.repos` (id, path, name, basename), with a
+///   fallback to `cwd.join(repo)` when that subfolder is a git repo. Errors clearly if a 0-repo
+///   project has no matching repo.
+/// - When `repo` is omitted and `own == true`:
+///   - `0 repos`: returns `cwd` so `cut_or_snapshot_with` creates a clean folder snapshot.
+///   - `1 repo`: targets that single attached repo (or `cwd` if already inside it).
+///   - `N > 1 repos`: targets `cwd` if already inside one of the attached repos, otherwise
+///     returns an ambiguity error listing every attached repository.
+/// - When `repo` is omitted and `own == false`: returns `cwd` directly with zero git assumptions.
+pub(crate) fn resolve_spawn_repo(
+    project: Option<&sikemux_view::workspace::ProjectInfo>,
+    cwd: &Path,
+    repo: Option<&str>,
+    own: bool,
+) -> Result<PathBuf, String> {
+    if let Some(spec) = repo {
+        if let Some(info) = project {
+            if info.has_repos() {
+                match info.resolve_repo(spec) {
+                    Ok(attached) => return Ok(attached.path.clone()),
+                    Err(err) => {
+                        let candidate = cwd.join(spec);
+                        if !Path::new(spec).is_absolute()
+                            && candidate.is_dir()
+                            && crate::git::is_git_repo(&candidate)
+                        {
+                            return Ok(candidate);
+                        }
+                        return Err(err);
+                    }
+                }
+            }
+            let candidate = cwd.join(spec);
+            if candidate.is_dir() && crate::git::is_git_repo(&candidate) {
+                return Ok(candidate);
+            }
+            return Err(format!(
+                "project \"{}\" has no attached repositories (requested repo \"{spec}\")",
+                info.name
+            ));
+        }
+        let candidate = cwd.join(spec);
+        if candidate.is_dir() && crate::git::is_git_repo(&candidate) {
+            return Ok(candidate);
+        }
+        return Err(format!(
+            "repository \"{spec}\" was not found in {}",
+            cwd.display()
+        ));
+    }
+
+    if !own {
+        return Ok(cwd.to_path_buf());
+    }
+
+    let Some(info) = project else {
+        return Ok(cwd.to_path_buf());
+    };
+    match info.repos.as_slice() {
+        [] => Ok(cwd.to_path_buf()),
+        [only] => {
+            if cwd_matches_repo(cwd, &only.path) {
+                Ok(cwd.to_path_buf())
+            } else {
+                Ok(only.path.clone())
+            }
+        }
+        many => {
+            if many
+                .iter()
+                .any(|attached| cwd_matches_repo(cwd, &attached.path))
+            {
+                Ok(cwd.to_path_buf())
+            } else {
+                Err(format!(
+                    "project \"{}\" has {} attached repositories ({}); pass repo: \"<name>\" to choose which repository to branch from",
+                    info.name,
+                    many.len(),
+                    info.repo_names_summary()
+                ))
+            }
+        }
+    }
 }
 
 pub(super) async fn hand_task(

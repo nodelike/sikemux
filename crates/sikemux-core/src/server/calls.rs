@@ -295,6 +295,10 @@ calls! { core, client, method, params;
     },
     "moveProject" = MoveProject: Owner => workspace::move_project(&core, params)?,
     "renameProject" = RenameProject: Owner, counted => super::rename_project::rename(&core, params).await?,
+    "projectRepos" = ProjectRepos: Watch, any_program => workspace::project_repos(&core, params)?,
+    "attachProjectRepo" = AttachProjectRepo: Owner, counted => workspace::attach_project_repo(&core, params).await?,
+    "detachProjectRepo" = DetachProjectRepo: Owner, counted => workspace::detach_project_repo(&core, params)?,
+    "setPrimaryProjectRepo" = SetPrimaryProjectRepo: Owner, counted => workspace::set_primary_project_repo(&core, params)?,
     "setSpaces" = SetSpaces: Owner, counted => {
         workspace::set_spaces(&core, params)?;
         super::org_spaces::link(&core);
