@@ -1711,6 +1711,7 @@ mod tests {
             face: None,
             pty_id: None,
             terminal: false,
+            group: None,
             created_at: 1,
         }
     }
