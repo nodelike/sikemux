@@ -354,9 +354,9 @@ impl Dictation {
                 }
             }
             // Late news of a dictation already discarded.
-            VoiceEvent::Listening
-            | VoiceEvent::Partial { .. }
-            | VoiceEvent::Transcript { .. } => return,
+            VoiceEvent::Listening | VoiceEvent::Partial { .. } | VoiceEvent::Transcript { .. } => {
+                return
+            }
         }
         cx.notify();
     }
@@ -426,7 +426,8 @@ impl Dictation {
     }
 
     fn deliver(&mut self, raw_text: String, cx: &mut Context<Self>) {
-        if let Some(Target::LiveCall(agent_id)) = self.target.take() {
+        if let Some(Target::LiveCall(agent_id)) = &self.target {
+            let agent_id = agent_id.clone();
             let core_session_id = self.core_session_id.take();
             self.settle(Phase::Ready, cx);
             cx.emit(Heard::LiveTurn {
