@@ -70,7 +70,7 @@ pub(crate) fn terminals_page(bench: &Workbench, cx: &mut Context<Workbench>) -> 
                         new_row(
                             "connect-ssh",
                             Icon::Server,
-                            t!("Connect…"),
+                            t!("New SSH terminal"),
                             actions::OpenHost::ID,
                             cx,
                         )
