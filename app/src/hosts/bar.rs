@@ -7,8 +7,9 @@ use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     div, px, Anchor, AnyElement, AppContext, Context, Hsla, InteractiveElement, IntoElement,
-    ParentElement, SharedString, Styled, WeakEntity,
+    ParentElement, Role, SharedString, Styled, WeakEntity,
 };
+use gpui_kit::{StatefulInteractiveElement as _, TestSupportExt as _};
 use sikemux_calls::hosts::{Found as HostFound, HostRow, Reach as HostReach};
 use sikemux_view::device::DeviceView;
 use sikemux_view::host_stats::{AlertLevel, HostAlert};
@@ -92,6 +93,9 @@ pub fn devices(workbench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement
     .into_any_element();
     div()
         .id("devices-gauge")
+        .role(Role::Button)
+        .aria_label(t!("Devices"))
+        .test_support()
         .relative()
         .when(alone, |gauge| {
             gauge.opacity(0.55).hover(|gauge| gauge.opacity(1.))

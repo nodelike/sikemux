@@ -16,6 +16,8 @@ core taskStart "{\"project\":\"$project\",\"taskId\":\"api\"}"
 settle 4
 front Wren
 settle 2
+click "Terminals"
+settle 2
 key cmd-shift-s
 settle 2
 snap ssh-picker
