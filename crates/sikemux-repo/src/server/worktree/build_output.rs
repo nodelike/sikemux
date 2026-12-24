@@ -1,14 +1,14 @@
-//! Removing the Cargo output of agent worktrees nothing builds in any more. A worktree's
+//! Removing the build outputs of agent worktrees nothing builds in any more. A worktree's
 //! `target` starts as a copy-on-write clone of the main checkout's and drifts from it with each
-//! build, and that disk comes back only when the whole folder goes. So it goes whole: once the
-//! worktree's agent has closed, once its agent has landed everything and gone to sleep, and,
-//! least recently built first, while free space is low. A worktree Sikemux made that no agent
-//! holds and whose work is all on its base branch goes whole, as its agent closes or on an hourly
-//! sweep; one with work left in it goes on the sweep once untouched for days, its work kept on a
-//! branch. One whose work is all on its base branch also goes on the sweep after days untouched
-//! when only agents that finished and slept for as long hold it, and waking one makes it again.
-//! The main checkout's is never touched,
-//! nor a worktree's while an agent is at work in it or any process runs from it. A worktree that
+//! build, and that disk comes back only when the whole folder goes. So it goes whole once its
+//! agent has closed, and (least recently built first) for closed, orphaned, or internal checkouts
+//! while free space is low. A worktree Sikemux made that no agent holds and whose work is all on
+//! its base branch goes whole, as its agent closes or on an hourly sweep; one with work left in it
+//! goes on the sweep once untouched for days, its work kept on a branch. One whose work is all on
+//! its base branch also goes on the sweep after days untouched when only agents that finished and
+//! slept for as long hold it, and waking one makes it again.
+//! The main checkout's is never touched, nor any worktree owned by a live (non-closed) agent,
+//! nor a checkout with an active build, process, or recent build activity. A worktree that
 //! settles, as its agent closes or has landed everything and gone to sleep, also runs the
 //! project's `worktree.onSettle`.
 
@@ -29,7 +29,7 @@ use sikemux_view::changed::Topic;
 use sikemux_view::host_stats::{ClearedFor, HostEventKind};
 
 use super::left::last_changed;
-use super::removal::{busy, rests, works_in, Work};
+use super::removal::{path_within, resolve_path, rests, works_in, works_in_resolved, Work};
 use super::warm::{hold_builds, ignored_folders, is_cargo_output, CLONING_PREFIX};
 use super::{own, worktrees_folder, AgentWorktree};
 use crate::git::{main_checkout, Git};
@@ -132,9 +132,36 @@ const ACTIVE_BUILD_TOOLS: [&str; 53] = [
     "pnpm",
     "npm",
 ];
-const ACTIVE_BUILD_TOOLS_EXTRA: [&str; 16] = [
-    "yarn", "bun", "tsc", "esbuild", "vite", "webpack", "rollup", "turbo", "astro", "next", "go",
-    "dotnet", "bazel", "buck2", "pytest", "jest",
+const ACTIVE_BUILD_TOOLS_EXTRA: [&str; 29] = [
+    "yarn",
+    "bun",
+    "tsc",
+    "esbuild",
+    "vite",
+    "webpack",
+    "rollup",
+    "turbo",
+    "astro",
+    "next",
+    "go",
+    "dotnet",
+    "bazel",
+    "buck2",
+    "pytest",
+    "jest",
+    "xcrun",
+    "sike-cargo",
+    "sccache",
+    "kache",
+    "uniffi-bindgen",
+    "xcode-select",
+    "simctl",
+    "pod",
+    "fastlane",
+    "cargo-fmt",
+    "rustfmt",
+    "protoc",
+    "adb",
 ];
 const ACTIVE_BUILD_TOOLS_TEST: [&str; 2] = ["vitest", "playwright"];
 const IDLE_DAEMON_NAMES: [&str; 6] = [
@@ -175,6 +202,9 @@ const SWEEP_LANDED_EVERY: Duration = Duration::from_secs(60 * 60);
 /// How long a landed worktree goes untouched before a sweep may take it, so one an agent is
 /// being given at that moment stays.
 const LANDED_UNTOUCHED_FOR: Duration = Duration::from_secs(60 * 60);
+/// How long a checkout with recent build output or uncommitted edits is spared under disk
+/// pressure, covering brief gaps between sequential build steps.
+pub const RECENT_BUILD_GRACE: Duration = Duration::from_secs(15 * 60);
 /// How long one with work left in it goes untouched before a sweep keeps that work on a branch
 /// and takes the folder, and how long a finished agent sleeps before its landed one goes.
 pub(super) const LEFT_UNTOUCHED_FOR: Duration = Duration::from_secs(3 * 24 * 60 * 60);
@@ -231,6 +261,9 @@ impl Keeper {
 
 pub fn slept(core: &Core, agent_id: &str) {
     let landed = core.build_outputs().landed.locked().remove(agent_id);
+    if !landed {
+        return;
+    }
     let Some(tree) = core
         .workspaces()
         .agent(agent_id)
@@ -243,11 +276,8 @@ pub fn slept(core: &Core, agent_id: &str) {
     }
     let runtime = tokio::runtime::Handle::try_current().ok();
     in_background(core, move |core| {
-        if landed && all_landed(&tree) {
-            clear_once_stopped(core, vec![tree.path.clone()], ClearedFor::Landed);
+        if all_landed(&tree) {
             settle(core, runtime, vec![tree], false);
-        } else {
-            clear_once_stopped(core, vec![tree.path.clone()], ClearedFor::Closed);
         }
     });
 }
@@ -261,13 +291,12 @@ pub fn closed(core: &Core, agent_ids: &[String], trees: Vec<AgentWorktree>) {
             landed.remove(agent_id);
         }
     }
-    let open: Vec<PathBuf> = (core.workspaces().agent_ids().into_iter())
-        .filter_map(|id| core.workspaces().agent(&id))
-        .map(|agent| agent.cwd)
-        .collect();
     let mut left: Vec<AgentWorktree> = trees
         .into_iter()
-        .filter(|tree| !open.iter().any(|cwd| cwd.starts_with(&tree.path)))
+        .filter(|tree| {
+            let real_tree = resolve_path(&tree.path);
+            live_agent_keeper(core, &tree.path, real_tree.as_deref()).is_none()
+        })
         .collect();
     left.sort_by(|a, b| a.path.cmp(&b.path));
     left.dedup_by(|a, b| a.path == b.path);
@@ -283,10 +312,11 @@ pub fn closed(core: &Core, agent_ids: &[String], trees: Vec<AgentWorktree>) {
 }
 
 fn used_by_others(core: &Core, tree: &Path, agent_id: &str) -> bool {
+    let real_tree = resolve_path(tree);
     (core.workspaces().agent_ids().into_iter())
         .filter(|id| id != agent_id)
         .filter_map(|id| core.workspaces().agent(&id))
-        .any(|other| other.cwd.starts_with(tree))
+        .any(|other| works_in_resolved(&other, tree, real_tree.as_deref()))
 }
 
 /// Runs the project's `worktree.onSettle` in each of `trees`, one tree after another, then with
@@ -379,17 +409,16 @@ fn trim_internal_checkouts(core: &Core) {
     }
 }
 
-fn reclaim_idle_outputs(core: &Core) {
+pub fn reclaim_idle_outputs(core: &Core) {
     let projects = core.workspaces().project_paths();
-    let active: Vec<PathBuf> = (core.workspaces().agent_ids().into_iter())
-        .filter_map(|id| core.workspaces().agent(&id))
-        .filter(|agent| !agent.asleep || busy(core, &agent.id))
-        .map(|agent| agent.cwd)
-        .collect();
     for tree in worktrees_of(&projects) {
-        if projects.iter().any(|project| project.starts_with(&tree))
-            || active.iter().any(|cwd| cwd.starts_with(&tree))
+        let real_tree = resolve_path(&tree);
+        if projects
+            .iter()
+            .any(|project| path_within(project, &tree, real_tree.as_deref()))
+            || live_agent_keeper(core, &tree, real_tree.as_deref()).is_some()
             || !untouched_for(&tree, LANDED_UNTOUCHED_FOR)
+            || last_built(&tree).is_some_and(|at| recently_active(&tree, at, LANDED_UNTOUCHED_FOR))
         {
             continue;
         }
@@ -421,7 +450,10 @@ pub fn left(core: &Core) -> Vec<(PathBuf, PathBuf, Work)> {
             if !own::made_here(&tree) {
                 continue;
             }
-            let in_use = projects.iter().any(|project| project.starts_with(&tree))
+            let real_tree = resolve_path(&tree);
+            let in_use = projects
+                .iter()
+                .any(|project| path_within(project, &tree, real_tree.as_deref()))
                 || holding.iter().any(|agent| works_in(agent, &tree))
                 || sikemux_process::files::real_path(&tree)
                     .map_or(true, |real| running_in(&places, &[&tree, &real]).is_some());
@@ -518,6 +550,48 @@ impl Drop for NextPass<'_> {
     }
 }
 
+fn recently_active(tree: &Path, built_at: SystemTime, grace: Duration) -> bool {
+    !grace.is_zero()
+        && (!ago(built_at, grace) || last_changed(tree).is_some_and(|at| !ago(at, grace)))
+}
+
+/// Filters and orders disk-pressure sweep candidates (oldest build first), skipping registered
+/// projects, worktrees held by any live (non-closed) agent, and checkouts with recent build or
+/// edit activity.
+pub fn filter_low_space_candidates(
+    core: &Core,
+    candidates: Vec<PathBuf>,
+    recent_grace: Duration,
+) -> (Vec<(SystemTime, PathBuf)>, usize, usize) {
+    let projects = core.workspaces().project_paths();
+    let mut by_agents = 0;
+    let mut by_recent = 0;
+    let mut trees = Vec::new();
+    for tree in candidates {
+        let real_tree = resolve_path(&tree);
+        if projects
+            .iter()
+            .any(|project| path_within(project, &tree, real_tree.as_deref()))
+        {
+            continue;
+        }
+        if live_agent_keeper(core, &tree, real_tree.as_deref()).is_some() {
+            by_agents += 1;
+            continue;
+        }
+        let Some(built_at) = last_built(&tree) else {
+            continue;
+        };
+        if recently_active(&tree, built_at, recent_grace) {
+            by_recent += 1;
+            continue;
+        }
+        trees.push((built_at, tree));
+    }
+    trees.sort();
+    (trees, by_agents, by_recent)
+}
+
 fn pass_at_making_room(core: &Core) {
     let Some(home) = sikemux_process::paths::home() else {
         return;
@@ -525,22 +599,14 @@ fn pass_at_making_room(core: &Core) {
     let mut removed_any = reclaim_orphan_worktrees(core);
     removed_any |= sweep_orphaned_derived_data(core);
     let projects = core.workspaces().project_paths();
-    let awake: Vec<PathBuf> = (core.workspaces().agent_ids().into_iter())
-        .filter_map(|id| core.workspaces().agent(&id))
-        .filter(|agent| !agent.asleep)
-        .map(|agent| agent.cwd)
-        .collect();
-    let (held, free): (Vec<PathBuf>, Vec<PathBuf>) = worktrees_of(&projects)
+    let candidates: Vec<PathBuf> = worktrees_of(&projects)
         .into_iter()
         .chain(internal_worktrees_of(&projects))
-        .filter(|tree| !projects.iter().any(|project| project.starts_with(tree)))
         .filter(|tree| same_disk(tree, &home))
-        .partition(|tree| awake.iter().any(|cwd| cwd.starts_with(tree)));
-    let mut trees: Vec<(SystemTime, PathBuf)> = (free.into_iter())
-        .filter_map(|tree| Some((last_built(&tree)?, tree)))
         .collect();
-    trees.sort();
-    let (mut by_agents, mut by_processes, mut unsure) = (held.len(), 0, 0);
+    let (trees, mut by_agents, by_recent) =
+        filter_low_space_candidates(core, candidates, RECENT_BUILD_GRACE);
+    let (mut by_processes, mut unsure) = (0, 0);
     for (_, tree) in trees {
         let Some(disk) = machine::disk(&home) else {
             return;
@@ -560,7 +626,7 @@ fn pass_at_making_room(core: &Core) {
         core.build_outputs().stuck.store(false, Ordering::Release);
     } else if !core.build_outputs().stuck.swap(true, Ordering::AcqRel) {
         eprintln!(
-            "sikemux core: free space is low and no worktree's build output could go: {by_agents} kept for an agent awake or at work in it, {by_processes} for a process running from it, {unsure} as what runs there could not be told"
+            "sikemux core: free space is low and no worktree's build output could go: {by_agents} kept for a live agent, {by_recent} built or changed recently, {by_processes} for a process running from it, {unsure} as what runs there could not be told"
         );
     }
 }
@@ -711,8 +777,14 @@ fn internal_worktrees_of(projects: &[PathBuf]) -> Vec<PathBuf> {
         .collect()
 }
 
+fn is_real_dir(folder: &Path) -> bool {
+    folder
+        .symlink_metadata()
+        .is_ok_and(|meta| meta.file_type().is_dir())
+}
+
 fn is_build_output_dir(folder: &Path) -> bool {
-    if folder.file_name().and_then(|name| name.to_str()) != Some("build") || !folder.is_dir() {
+    if folder.file_name().and_then(|name| name.to_str()) != Some("build") || !is_real_dir(folder) {
         return false;
     }
     let parent_marked = folder.parent().is_some_and(|parent| {
@@ -748,6 +820,9 @@ fn is_build_output_dir(folder: &Path) -> bool {
 }
 
 pub fn is_reclaimable_output(folder: &Path) -> bool {
+    if !is_real_dir(folder) {
+        return false;
+    }
     is_cargo_output(folder)
         || folder
             .file_name()
@@ -764,7 +839,11 @@ fn outputs(tree: &Path) -> Vec<PathBuf> {
 }
 
 fn last_built(tree: &Path) -> Option<SystemTime> {
-    let modified = |folder: &Path| folder.metadata().and_then(|meta| meta.modified()).ok();
+    let modified = |path: &Path| {
+        path.symlink_metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+    };
     let subfolders = |folder: &Path| -> Vec<PathBuf> {
         (std::fs::read_dir(folder).into_iter().flatten().flatten())
             .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
@@ -776,20 +855,32 @@ fn last_built(tree: &Path) -> Option<SystemTime> {
         .chain(derived_data_for_tree(tree))
         .flat_map(|output| {
             if is_cargo_output(&output) {
-                let profiles = subfolders(&output);
-                let inner: Vec<PathBuf> = profiles.iter().flat_map(|dir| subfolders(dir)).collect();
+                let depth1 = subfolders(&output);
+                let depth2: Vec<PathBuf> = depth1.iter().flat_map(|dir| subfolders(dir)).collect();
+                let depth3: Vec<PathBuf> = depth2.iter().flat_map(|dir| subfolders(dir)).collect();
+                let locks: Vec<PathBuf> = depth1
+                    .iter()
+                    .chain(depth2.iter())
+                    .map(|dir| dir.join(".cargo-lock"))
+                    .collect();
                 std::iter::once(output)
-                    .chain(profiles)
-                    .chain(inner)
+                    .chain(depth1)
+                    .chain(depth2)
+                    .chain(depth3)
+                    .chain(locks)
                     .collect::<Vec<_>>()
             } else if is_build_output_dir(&output) {
-                let children = subfolders(&output);
-                std::iter::once(output).chain(children).collect::<Vec<_>>()
+                let depth1 = subfolders(&output);
+                let depth2: Vec<PathBuf> = depth1.iter().flat_map(|dir| subfolders(dir)).collect();
+                std::iter::once(output)
+                    .chain(depth1)
+                    .chain(depth2)
+                    .collect::<Vec<_>>()
             } else {
                 vec![output]
             }
         })
-        .filter_map(|folder| modified(&folder))
+        .filter_map(|path| modified(&path))
         .max()
 }
 
@@ -997,7 +1088,7 @@ fn sweep_orphaned_derived_data(core: &Core) -> bool {
 }
 
 fn is_partial_cargo_target(folder: &Path) -> bool {
-    if folder.file_name().and_then(|name| name.to_str()) != Some("target") || !folder.is_dir() {
+    if folder.file_name().and_then(|name| name.to_str()) != Some("target") || !is_real_dir(folder) {
         return false;
     }
     if is_cargo_output(folder) || folder.join("CACHEDIR.TAG").is_file() {
@@ -1094,6 +1185,10 @@ pub fn reclaim_orphan_worktrees_in(
     places: &[Place],
     older_than: Duration,
 ) -> Vec<(PathBuf, u64)> {
+    let resolved_skip: Vec<(&Path, Option<PathBuf>)> = skip
+        .iter()
+        .map(|held| (held.as_path(), resolve_path(held)))
+        .collect();
     let mut removed = Vec::new();
     for folder in folders {
         for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
@@ -1107,23 +1202,25 @@ pub fn reclaim_orphan_worktrees_in(
             if path.join(".git").exists() || super::snapshot::is_snapshot(&path) {
                 continue;
             }
-            if skip
-                .iter()
-                .any(|held| held.starts_with(&path) || path.starts_with(held))
-            {
-                continue;
-            }
-            if !older_than.is_zero()
-                && !path
-                    .metadata()
-                    .and_then(|meta| meta.modified())
-                    .is_ok_and(|at| ago(at, older_than))
-            {
-                continue;
-            }
             let Ok(real) = sikemux_process::files::real_path(&path) else {
                 continue;
             };
+            if resolved_skip.iter().any(|(held, real_held)| {
+                path_within(held, &path, Some(&real))
+                    || path_within(&path, held, real_held.as_deref())
+            }) {
+                continue;
+            }
+            if !older_than.is_zero() {
+                let dir_old = path
+                    .metadata()
+                    .and_then(|meta| meta.modified())
+                    .is_ok_and(|at| ago(at, older_than));
+                let outputs_old = last_built(&path).is_none_or(|at| ago(at, older_than));
+                if !dir_old || !outputs_old {
+                    continue;
+                }
+            }
             if running_in(places, &[&path, &real]).is_some() {
                 continue;
             }
@@ -1261,12 +1358,26 @@ fn path_in_outputs(path: &Path, outputs: &[(PathBuf, Option<PathBuf>)]) -> bool 
     })
 }
 
-fn active_agent_keeper(core: &Core, tree: &Path) -> Option<Keeper> {
+fn live_agent_keeper(core: &Core, tree: &Path, real_tree: Option<&Path>) -> Option<Keeper> {
+    if core
+        .build_outputs()
+        .reopening
+        .locked()
+        .iter()
+        .any(|cwd| path_within(cwd, tree, real_tree))
+    {
+        return Some(Keeper::Agent("an agent is reopening in it".to_owned()));
+    }
     let agent = (core.workspaces().agent_ids().into_iter())
         .filter_map(|id| core.workspaces().agent(&id))
-        .find(|agent| agent.cwd.starts_with(tree) && (!agent.asleep || busy(core, &agent.id)))?;
+        .find(|agent| works_in_resolved(agent, tree, real_tree))?;
     let name = core.names().name(&agent.id).unwrap_or(agent.id);
-    Some(Keeper::Agent(format!("@{name} is awake in it")))
+    let state = if agent.asleep {
+        "owns it"
+    } else {
+        "is awake in it"
+    };
+    Some(Keeper::Agent(format!("@{name} {state}")))
 }
 
 fn worktree_process_blocker(
@@ -1353,6 +1464,15 @@ pub fn clear(core: &Core, tree: &Path, reason: ClearedFor, say_kept: bool) -> Ou
     if !tree.join(".git").is_file() {
         return Outcome::Nothing;
     }
+    let real_opt = resolve_path(tree);
+    if core
+        .workspaces()
+        .project_paths()
+        .iter()
+        .any(|project| path_within(project, tree, real_opt.as_deref()))
+    {
+        return Outcome::Nothing;
+    }
     let local_outputs = outputs(tree);
     let derived_outputs = derived_data_for_tree(tree);
     if local_outputs.is_empty() && derived_outputs.is_empty() {
@@ -1370,7 +1490,7 @@ pub fn clear(core: &Core, tree: &Path, reason: ClearedFor, say_kept: bool) -> Ou
         }
         Outcome::Kept(keeper)
     };
-    if let Some(keeper) = active_agent_keeper(core, tree) {
+    if let Some(keeper) = live_agent_keeper(core, tree, real_opt.as_deref()) {
         return keep(keeper);
     }
     let Ok(real) = sikemux_process::files::real_path(tree) else {
