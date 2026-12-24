@@ -868,12 +868,13 @@ impl Render for MicButton {
     }
 }
 
-/// A film's stand-in for the microphone and the Core: what dictation into the chat in front,
-/// or a live call with it, shows for the words of a `voice` step.
+/// A film's stand-in for the microphone and the Core: what dictation into the composer with the
+/// keyboard, or a live call with the chat in front, shows for the words of a `voice` step.
 #[cfg(feature = "drive")]
 pub fn stage(
     bench: &mut crate::workbench::Workbench,
     step: &[String],
+    window: &Window,
     cx: &mut Context<crate::workbench::Workbench>,
 ) -> Result<(), String> {
     use sikemux_view::voice::VoiceCallPhase;
@@ -885,9 +886,14 @@ pub fn stage(
     match word(0) {
         Some("dictate") => {
             let words: SharedString = word(1).unwrap_or_default().to_owned().into();
+            let owner = match bench.typing_into(window, cx) {
+                Some(Target::Chat(owner)) => owner,
+                _ => front.id.clone(),
+            };
             bench.voice.update(cx, |voice, cx| {
                 voice.phase = Phase::Listening;
-                voice.target = Some(Target::Chat(front.id.clone()));
+                voice.last_chat = Some(owner.clone());
+                voice.target = Some(Target::Chat(owner));
                 voice.recording = true;
                 voice.speech = match words.is_empty() {
                     true => Speech::default(),

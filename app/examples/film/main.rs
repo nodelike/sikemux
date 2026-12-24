@@ -90,8 +90,9 @@
 //!                               trust mode or model changes
 //!   toast "TEXT"                shows a toast saying TEXT, as a finished download does
 //!   voice dictate "WORDS" / voice cleaning / voice off
-//!                               dictation into the chat in front as the mic hears WORDS, then as
-//!                               they are cleaned up, then done
+//!                               dictation into the composer with the keyboard, else the chat in
+//!                               front, as the mic hears WORDS, then as they are cleaned up, then
+//!                               done
 //!   voice call STATE ["STATUS"] a live call with the chat in front that is listening, thinking
 //!                               (doing STATUS), speaking, barge or muted; minimized, open or end;
 //!                               or `says WHO "NOW" ["BEFORE"]` for its captions

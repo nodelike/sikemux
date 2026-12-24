@@ -1,0 +1,36 @@
+# Dictating an answer under an ask: at rest, while the words are heard, and while they are
+# cleaned up. The box keeps its place throughout.
+stage 1440 900
+window 1440 900
+prefer themeId aura-noir
+prefer starAsked true
+prefer keptRunningNoticeShown true
+replies calls-composer.json
+project storefront shop
+chat Wren
+title "Take card payments"
+say "Wire card payments into checkout"
+settle 10
+front Wren
+settle 2
+click 700,655
+settle 2
+click 900,805
+settle 1
+snap dictation-ask-idle-dark
+voice dictate "Keep the euro stores as they are and round the totals on the receipt only"
+hold 1
+snap dictation-ask-listening-dark
+voice cleaning
+hold 1
+snap dictation-ask-cleaning-dark
+voice off
+prefer themeId aura-day
+settle 3
+snap dictation-ask-idle-light
+voice dictate "Keep the euro stores as they are and round the totals on the receipt only"
+hold 1
+snap dictation-ask-listening-light
+voice off
+prefer themeId aura-noir
+settle 3
