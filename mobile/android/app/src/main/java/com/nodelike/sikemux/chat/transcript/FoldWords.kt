@@ -33,7 +33,7 @@ internal object FoldWords {
                 stretch == null && fold.thought -> "Thought"
                 else -> "Worked"
             }
-        if (took == null) return word
+        if (took == null || took < SHORTEST_TIME_MS) return word
         val spent = ChatWords.duration(took.toDouble())
         return if (fold.stopped == true) "$word after $spent" else "$word for $spent"
     }

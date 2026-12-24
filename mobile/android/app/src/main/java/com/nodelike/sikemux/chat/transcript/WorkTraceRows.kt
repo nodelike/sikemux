@@ -60,7 +60,8 @@ internal val TRACE_TOOK_WIDTH = 38.dp
 // The space between the line's mark, which the spine drops from, and what hangs off it.
 internal val TRACE_RAIL_GAP = 8.dp
 
-private const val SHORTEST_TIME_MS = 1_000L
+// Nothing in a trace or on its line says how long it took until that is a second.
+internal const val SHORTEST_TIME_MS = 1_000L
 
 // How wide the column of the calls' verbs is, cut for the longest of them.
 internal fun verbWidth(chars: Int): Dp = (verbChars(chars) * 6.9f + 1f).dp

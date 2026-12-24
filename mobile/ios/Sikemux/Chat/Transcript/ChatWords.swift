@@ -24,9 +24,10 @@ enum ChatWords {
         count == 1 ? String(localized: "1 call") : String(localized: "\(count) calls")
     }
 
-    /// How a settled turn's line begins: whether it worked, only thought or was stopped, and after how long.
+    /// How a settled turn's line begins: whether it worked, only thought or was stopped, and after how long once
+    /// that is a second or more.
     static func settled(_ took: Int?, thought: Bool = false, stopped: Bool = false) -> String {
-        guard let took else {
+        guard let took, took >= 1000 else {
             return stopped
                 ? String(localized: "Stopped") : thought ? String(localized: "Thought") : String(localized: "Worked")
         }
