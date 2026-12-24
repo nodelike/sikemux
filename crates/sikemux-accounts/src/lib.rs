@@ -2,6 +2,7 @@
 //! in [`protocol`], [`share`], [`host`], [`hooks`], [`vault`] and [`orgvault`] are generated from `server/protocol/schema`.
 
 pub mod auth_config;
+pub mod discovery;
 pub mod hooks;
 pub mod host;
 pub mod live;
@@ -12,6 +13,11 @@ pub mod socket;
 pub mod vault;
 
 pub mod protocol;
+
+pub use sikemux_client::accounts::config::{
+    canonical_origin, OrgRef, ServerId, ServerIdError, CLOUD_API_ORIGIN, CLOUD_SERVER_ID,
+};
+pub use tokio_rustls::rustls::ClientConfig as TlsClientConfig;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -283,6 +289,62 @@ pub fn tls_config() -> Result<Arc<rustls::ClientConfig>, String> {
         });
     }
     Ok(config)
+}
+
+/// Builds a per-server rustls client config trusting standard roots (or OS platform
+/// roots when no extra PEM file is specified) plus an optional enterprise CA bundle
+/// without mutating global runtime TLS state.
+pub fn tls_config_for(extra_ca_certs: Option<&Path>) -> Result<Arc<rustls::ClientConfig>, String> {
+    match extra_ca_certs.filter(|p| !p.as_os_str().is_empty()) {
+        Some(path) => {
+            let pem = std::fs::read(path).map_err(|error| {
+                format!(
+                    "Could not read enterprise CA bundle {}: {error}",
+                    path.display()
+                )
+            })?;
+            build_tls_config(Some(&pem))
+        }
+        None => match env_extra_ca_certs() {
+            Some(path) => {
+                let pem = std::fs::read(&path).map_err(|error| {
+                    format!(
+                        "Could not read enterprise CA bundle {}: {error}",
+                        path.display()
+                    )
+                })?;
+                build_tls_config(Some(&pem))
+            }
+            None => sikemux_client::accounts::tls_config()
+                .ok_or_else(|| "Could not initialize platform TLS verifier.".to_owned())
+                .or_else(|_| build_tls_config(None)),
+        },
+    }
+}
+
+/// Builds a per-server HTTP client with optional custom CA bundle and custom redirect policy.
+pub fn client_for_with_redirect(
+    extra_ca_certs: Option<&Path>,
+    redirect: reqwest::redirect::Policy,
+    timeout: std::time::Duration,
+) -> Result<reqwest::Client, String> {
+    let tls = tls_config_for(extra_ca_certs)?;
+    sikemux_base::http::builder()
+        .tls_backend_preconfigured((*tls).clone())
+        .redirect(redirect)
+        .timeout(timeout)
+        .build()
+        .map_err(|error| format!("this host cannot reach the accounts server: {error}"))
+}
+
+/// Builds a per-server HTTP client with optional custom CA bundle and default 20s timeout.
+pub fn client_for(extra_ca_certs: Option<&Path>) -> Result<reqwest::Client, String> {
+    let tls = tls_config_for(extra_ca_certs)?;
+    sikemux_base::http::builder()
+        .tls_backend_preconfigured((*tls).clone())
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+        .map_err(|error| format!("this host cannot reach the accounts server: {error}"))
 }
 
 /// Where the web app is. A shared chat's link opens there, and it hands the

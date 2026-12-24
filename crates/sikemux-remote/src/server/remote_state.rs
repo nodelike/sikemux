@@ -1,20 +1,47 @@
 //! What the core keeps of pairing, the account, the vault, sharing and notifying, and how the rest reads it.
 
-use super::{account, join, notify, remote, share, vault, Core};
+use std::path::Path;
+use std::sync::Arc;
+
+use super::{account, join, notify, registry, remote, share, vault, Core};
 
 pub struct RemoteFields {
-    pub remote: remote::Remote,
+    /// Simultaneous multi-server registry (`0..N` isolated `ServerContext` planes).
+    pub servers: Arc<registry::ServerRegistry>,
+    /// Primary `ServerContext` (same `Arc` as the startup primary in `servers`) so existing
+    /// single-server `RemoteParts::{remote, account, shares}` borrow directly with zero friction.
+    pub primary: Arc<registry::ServerContext>,
     /// The account's vault of sign-ins, as this host holds it.
     pub vault: vault::Vault,
     pub notify: notify::Notifier,
-    pub shares: share::Shares,
-    /// Who this host is signed in to Sikemux as.
-    pub account: account::Account,
     pub joins: join::Joins,
     pub remote_above: super::remote_above::RemoteAbove,
 }
 
+impl RemoteFields {
+    pub fn new(
+        data_dir: Option<&Path>,
+        default_api_override: Option<&str>,
+        remote_above: super::remote_above::RemoteAbove,
+    ) -> Self {
+        let servers = Arc::new(registry::ServerRegistry::new(
+            data_dir,
+            default_api_override,
+        ));
+        let primary = servers.primary();
+        Self {
+            servers,
+            primary,
+            vault: vault::Vault::default(),
+            notify: notify::Notifier::default(),
+            joins: join::Joins::default(),
+            remote_above,
+        }
+    }
+}
+
 pub trait RemoteParts {
+    fn servers(&self) -> &Arc<registry::ServerRegistry>;
     fn remote(&self) -> &remote::Remote;
     fn vault(&self) -> &vault::Vault;
     fn notify(&self) -> &notify::Notifier;
@@ -25,8 +52,12 @@ pub trait RemoteParts {
 }
 
 impl RemoteParts for Core {
+    fn servers(&self) -> &Arc<registry::ServerRegistry> {
+        &self.kept::<RemoteFields>().servers
+    }
+
     fn remote(&self) -> &remote::Remote {
-        &self.kept::<RemoteFields>().remote
+        &self.kept::<RemoteFields>().primary.remote
     }
 
     fn vault(&self) -> &vault::Vault {
@@ -38,11 +69,11 @@ impl RemoteParts for Core {
     }
 
     fn shares(&self) -> &share::Shares {
-        &self.kept::<RemoteFields>().shares
+        &self.kept::<RemoteFields>().primary.shares
     }
 
     fn account(&self) -> &account::Account {
-        &self.kept::<RemoteFields>().account
+        &self.kept::<RemoteFields>().primary.account
     }
 
     fn joins(&self) -> &join::Joins {

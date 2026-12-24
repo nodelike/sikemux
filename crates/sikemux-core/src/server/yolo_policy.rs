@@ -101,8 +101,8 @@ fn resolve_org_id_for_cwd(core: &Core, cwd: &Path) -> Option<String> {
 }
 
 fn org_display_name(core: &Core, org_id: &str) -> Option<String> {
-    core.account()
-        .orgs()?
+    core.servers()
+        .all_orgs()
         .into_iter()
         .find(|org| org.id == org_id)
         .map(|org| org.name)

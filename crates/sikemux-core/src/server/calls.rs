@@ -443,7 +443,13 @@ calls! { core, client, method, params;
     "authenticateChat" = AuthenticateChat: NoDevice => {
         super::chat::authenticate(&core, &params.agent_id, params.method_id).await?
     },
-    "shareChat" = ShareChat: Owner, signs("Share a chat through a link."), counted => share::share_chat_for(&core, params)?,
+    "shareChat" = ShareChat: Owner, signs("Share a chat through a link."), counted => {
+        let server = match core.workspaces().agent(&params.agent_id) {
+            Some(agent) => super::shares::server_for_project(&core, std::path::Path::new(&agent.project))?,
+            None => core.servers().primary(),
+        };
+        share::share_chat_for_on(&core, &server, params)?
+    },
     "stopShare" = StopShare: Owner => share::stop(&core, &params.id)?,
     "shares" = Shares: Full, any_program => share::list(&core),
     "pairing" = RemotePairing: Owner, any_program => remote::pairing(&core),
@@ -914,6 +920,24 @@ calls! { core, client, method, params;
     "accountPhones" = AccountPhones: Owner => super::account::devices::phones(&core).await?,
     "accountServerGet" = AccountServerGet: Watch => super::account::server_config(&core).await,
     "accountServerSet" = AccountServerSet: Owner => super::account::set_server_config(&core, params).await?,
+    "servers.list" = ServersList: Watch => super::servers_calls::list(&core),
+    "servers.discover" = ServersDiscover: Owner => super::servers_calls::discover(&core, params).await?,
+    "servers.add" = ServersAdd: Owner => super::servers_calls::add(&core, params).await?,
+    "servers.sign_in" = ServersSignIn: Owner, signs("Sign this computer in to a Sikemux server.") => {
+        super::servers_calls::sign_in(&core, params, client.peer.clone()).await?
+    },
+    "servers.sign_in_finish" = ServersSignInFinish: Owner, until(signed) => {
+        super::servers_calls::sign_in_finish(&core, params).await?
+    },
+    "servers.sign_in_cancel" = ServersSignInCancel: Owner => {
+        super::servers_calls::sign_in_cancel(&core, params)?
+    },
+    "servers.sign_out" = ServersSignOut: Owner => {
+        super::servers_calls::sign_out(&core, params, &client.peer).await?
+    },
+    "servers.remove" = ServersRemove: Owner => {
+        super::servers_calls::remove(&core, params, &client.peer).await?
+    },
     "showFiles" = ShowFiles: Watch => super::open_files::show(&core, client.id, params)?,
     "plugins" = Plugins: Watch => plugins::listed(&core).await,
     "pluginSetDisabled" = PluginSetDisabled: Owner => plugins::set_disabled(&core, params),

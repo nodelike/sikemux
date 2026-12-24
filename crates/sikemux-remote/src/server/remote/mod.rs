@@ -551,8 +551,8 @@ pub struct Asked {
     answered: oneshot::Receiver<Option<DeviceAccess>>,
 }
 
-#[derive(Default)]
 pub struct Inner {
+    pub server_id: sikemux_accounts::ServerId,
     pub path: Option<PathBuf>,
     pub keeper: Option<Keeper>,
     /// The account this host belongs to, signed in or not.
@@ -602,12 +602,69 @@ pub struct Inner {
     pub window_answer: Option<bool>,
 }
 
+impl Default for Inner {
+    fn default() -> Self {
+        Self {
+            server_id: sikemux_accounts::ServerId::cloud(),
+            path: None,
+            keeper: None,
+            bound: None,
+            kept: Default::default(),
+            written: String::new(),
+            direct_only: false,
+            secret: None,
+            retired: None,
+            stored: Stored::default(),
+            news: Vec::new(),
+            running: None,
+            connected: HashMap::new(),
+            pending: Vec::new(),
+            accounts_api: None,
+            live: None,
+            link: None,
+            relays: Vec::new(),
+            never_too_old: false,
+            update_required: None,
+            network: None,
+            outbox: Arc::default(),
+            pushed: HashMap::new(),
+            refused: HashSet::new(),
+            activities: HashMap::new(),
+            held: None,
+            relink_failures: HashMap::new(),
+            asked_about: HashMap::new(),
+            #[cfg(any(test, feature = "testing"))]
+            join_keys: None,
+            #[cfg(any(test, feature = "testing"))]
+            window_answer: None,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Remote {
     pub inner: Mutex<Inner>,
     left: Notify,
     /// Cuts the wait before the next read of the network short.
     refresh: Arc<Notify>,
+}
+
+impl Remote {
+    pub fn new_for_server(server_id: sikemux_accounts::ServerId) -> Self {
+        let inner = Inner {
+            server_id,
+            ..Inner::default()
+        };
+        Self {
+            inner: Mutex::new(inner),
+            left: Notify::new(),
+            refresh: Arc::new(Notify::new()),
+        }
+    }
+
+    pub fn server_id(&self) -> sikemux_accounts::ServerId {
+        self.inner.locked().server_id.clone()
+    }
 }
 
 pub fn read_stored(path: &Path) -> CoreResult<Stored> {

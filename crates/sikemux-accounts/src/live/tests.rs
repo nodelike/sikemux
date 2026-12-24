@@ -309,7 +309,7 @@ async fn a_host_over_the_servers_limits_waits_out_the_minute() {
     };
     let url = url(&server.base());
     let outbox = Outbox::default();
-    let ended = session(&*account, &url, &app, &outbox, &mut watching);
+    let ended = session(&*account, &url, None, &app, &outbox, &mut watching);
     let refused = async {
         let mut peer = server.greet(&account).await;
         peer.ready(0).await;

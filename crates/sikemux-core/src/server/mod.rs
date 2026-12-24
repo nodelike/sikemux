@@ -1,6 +1,7 @@
 pub mod about;
 mod account_calls;
 pub use sikemux_remote::server::account;
+pub use sikemux_remote::server::registry;
 pub(crate) use sikemux_serve::server::above;
 pub(crate) use sikemux_serve::server::access;
 mod activity;
@@ -87,6 +88,7 @@ mod hooks;
 mod org_spaces;
 pub(crate) mod peer_send;
 pub(crate) mod peer_work;
+mod servers_calls;
 mod team_presence;
 mod teammate_asks;
 pub(crate) mod yolo_policy;
@@ -574,15 +576,11 @@ impl ServerCore for Core {
                     chat_above: base::chat_above(),
                     restart_wait: config.restart_wait,
                 }) as sikemux_kernel::Parts,
-                Box::new(remote_state::RemoteFields {
-                    remote: remote::Remote::default(),
-                    vault: vault::Vault::default(),
-                    notify: notify::Notifier::default(),
-                    shares: share::Shares::default(),
-                    account: Default::default(),
-                    joins: Default::default(),
-                    remote_above: base::remote_above(),
-                }) as sikemux_kernel::Parts,
+                Box::new(remote_state::RemoteFields::new(
+                    data_dir,
+                    config.accounts_api.as_deref(),
+                    base::remote_above(),
+                )) as sikemux_kernel::Parts,
                 Box::new(repo_state::RepoFields {
                     plugins: config.plugins,
                     repo_above: base::repo_above(),

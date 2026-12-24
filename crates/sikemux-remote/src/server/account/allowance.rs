@@ -6,6 +6,8 @@ use std::path::Path;
 
 use super::kept;
 use crate::accounts::protocol::Allowance;
+use crate::server::registry::ServerContext;
+use crate::server::remote_state::RemoteParts;
 use crate::server::Core;
 
 const FILE: &str = "allowance.json";
@@ -16,8 +18,13 @@ pub async fn read(dir: &Path, user_id: &str) -> Option<Allowance> {
     kept::read(dir, FILE, user_id).await
 }
 
-/// Asks the account what its plan allows and shows the answer. Until it has said, everything is
-/// allowed.
+/// Asks the primary account what its plan allows and shows the answer.
 pub async fn refresh(core: &Core) {
-    kept::refresh::<Allowance>(core, PATH, FILE).await;
+    let primary = core.servers().primary();
+    refresh_on(core, &primary).await;
+}
+
+/// Asks `server` what its plan allows and shows the answer.
+pub async fn refresh_on(core: &Core, server: &ServerContext) {
+    kept::refresh_on::<Allowance>(core, server, PATH, FILE).await;
 }

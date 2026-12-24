@@ -504,11 +504,18 @@ fn addresses_of(value: &Value) -> Vec<String> {
 }
 
 pub(crate) fn addr_of(core: &Core, id: &str, addresses: &[String]) -> Result<EndpointAddr, String> {
+    addr_of_on(core.remote(), id, addresses)
+}
+
+pub(crate) fn addr_of_on(
+    remote: &crate::server::remote::Remote,
+    id: &str,
+    addresses: &[String],
+) -> Result<EndpointAddr, String> {
     let key: iroh::PublicKey = id
         .parse()
         .map_err(|_| "that is not a host's key".to_owned())?;
-    let with_relays = core
-        .remote()
+    let with_relays = remote
         .relays()
         .iter()
         .filter_map(|relay| relay.url.parse::<RelayUrl>().ok())

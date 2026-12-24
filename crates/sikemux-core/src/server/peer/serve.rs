@@ -27,7 +27,14 @@ use super::super::teammate_asks::{self, Asker};
 use super::read::frames;
 use super::{has_left, now, LINGER, MAX_ACTIVE_AGENTS, MAX_INTENT_PATHS, OPENING};
 
-pub(crate) async fn serve(core: Arc<Core>, connection: Connection) {
+pub(crate) async fn serve(
+    core: Arc<Core>,
+    server_id: sikemux_accounts::ServerId,
+    connection: Connection,
+) {
+    let Some(server) = core.servers().get(&server_id) else {
+        return;
+    };
     let from = connection.remote_id().to_string();
     let Ok(Ok((mut writer, mut reader))) =
         tokio::time::timeout(OPENING, connection.accept_bi()).await
@@ -35,10 +42,11 @@ pub(crate) async fn serve(core: Arc<Core>, connection: Connection) {
         return;
     };
     let last = match join::receive::<PeerSay>(&mut reader, OPENING).await {
-        Ok(PeerSay::Ticket { ticket }) => match core.remote().check_peer(&ticket, &from) {
+        Ok(PeerSay::Ticket { mut ticket }) => match server.remote.check_peer(&ticket, &from) {
             Ok(()) => {
+                ticket.org = server.canonical_org_id(&ticket.org);
                 let mut said = frames::<PeerSay>(reader);
-                answer(&core, &from, ticket, &mut said, &mut writer).await
+                answer(&core, &server, &from, ticket, &mut said, &mut writer).await
             }
             Err(refusal) => Some(refused(refusal.reason())),
         },
@@ -53,6 +61,7 @@ pub(crate) async fn serve(core: Arc<Core>, connection: Connection) {
 
 async fn answer(
     core: &Arc<Core>,
+    server: &Arc<crate::server::registry::ServerContext>,
     from: &str,
     ticket: PeerTicket,
     said: &mut mpsc::Receiver<PeerSay>,
@@ -93,8 +102,9 @@ async fn answer(
         tokio::select! {
             next = said.recv() => match next? {
                 PeerSay::Ticket { ticket: next } => {
-                    let same = next.org == ticket.org && next.member == ticket.member;
-                    match core.remote().check_peer(&next, from) {
+                    let same = server.canonical_org_id(&next.org) == ticket.org
+                        && next.member == ticket.member;
+                    match server.remote.check_peer(&next, from) {
                         Ok(()) if same => until = sikemux_accounts::peer::good_until(&next),
                         Ok(()) => return Some(refused("a session keeps one org and one person")),
                         Err(refusal) => return Some(refused(refusal.reason())),

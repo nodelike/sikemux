@@ -2,12 +2,14 @@
 //! connection, the challenge its hello answers, frames each way, and how long
 //! to wait before connecting again.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use tokio::net::TcpStream;
+use tokio_rustls::rustls;
 use tokio_websockets::{ClientBuilder, Connector, MaybeTlsStream, Message, WebSocketStream};
 
 use sikemux_corekit::backoff::Backoff;
@@ -30,7 +32,10 @@ const RECONNECT: Backoff = Backoff {
 
 pub type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
-fn connector() -> Connector {
+fn connector(tls: Option<Arc<rustls::ClientConfig>>) -> Connector {
+    if let Some(config) = tls {
+        return Connector::Rustls(tokio_rustls::TlsConnector::from(config));
+    }
     match crate::tls_config() {
         Ok(config) => Connector::Rustls(tokio_rustls::TlsConnector::from(config)),
         Err(error) => {
@@ -44,7 +49,11 @@ fn connector() -> Connector {
 }
 
 pub async fn connect(url: &str) -> Option<Socket> {
-    let connector = connector();
+    connect_with_tls(url, None).await
+}
+
+pub async fn connect_with_tls(url: &str, tls: Option<Arc<rustls::ClientConfig>>) -> Option<Socket> {
+    let connector = connector(tls);
     let builder = ClientBuilder::new().uri(url).ok()?.connector(&connector);
     match tokio::time::timeout(CONNECT_TIMEOUT, builder.connect()).await {
         Ok(Ok((socket, _))) => Some(socket),

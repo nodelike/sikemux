@@ -1602,6 +1602,19 @@ pub(crate) async fn pin_page(core: &Core, params: PinPageParams) -> CoreResult<(
     Ok(())
 }
 
+fn server_for_agent(
+    core: &Core,
+    agent_id: Option<&str>,
+) -> CoreResult<Arc<crate::server::registry::ServerContext>> {
+    let Some(agent_id) = agent_id.filter(|id| !id.is_empty()) else {
+        return Ok(core.servers().primary());
+    };
+    let Some(agent) = core.workspaces().agent(agent_id) else {
+        return Ok(core.servers().primary());
+    };
+    crate::server::shares::server_for_project(core, Path::new(&agent.project))
+}
+
 /// Shares a page through a public link of its own, which keeps it until sharing stops.
 pub(crate) async fn share_page(core: &Core, params: SharePageParams) -> CoreResult<PageShare> {
     let (_, dir) = pages_dir(core)?;
@@ -1715,9 +1728,13 @@ pub(crate) async fn share_page(core: &Core, params: SharePageParams) -> CoreResu
     };
     let gate = core.harness().page_shares.cancel_and_gate(&link.id);
     let _busy = gate.busy.lock().await;
+    let server = server_for_agent(
+        core,
+        initial.group.as_ref().map(|(agent, _)| agent.as_str()),
+    )?;
     let (latest_id, title, prepared, seen_behind) =
         prepare_latest(index.clone(), dir.clone(), params.id.clone()).await?;
-    if let Err(error) = upload_prepared(core, &dir, &latest_id, &link, &title, &prepared).await {
+    if let Err(error) = upload_prepared(&server, &dir, &latest_id, &link, &title, &prepared).await {
         if let PutError::Transient {
             ref message,
             unreachable: true,
@@ -1764,7 +1781,7 @@ pub(crate) async fn share_page(core: &Core, params: SharePageParams) -> CoreResu
     }
     core.changed(What::Read(Topic::Pages));
     Ok(PageShare {
-        url: crate::server::share::page::url(&link.id, &link.key),
+        url: crate::server::share::page::url_on(&server, &link.id, &link.key),
         expires_at: 0,
         anyone: true,
         problem: None,
@@ -1785,7 +1802,8 @@ pub(crate) async fn stop_page_share(core: &Core, params: PageParams) -> CoreResu
     if let Some(link) = link {
         let gate = core.harness().page_shares.cancel_and_gate(&link.id);
         let _busy = gate.busy.lock().await;
-        crate::server::share::page::delete(core, &link.id).await?;
+        let server = server_for_agent(core, group.as_ref().map(|(agent, _)| agent.as_str()))?;
+        crate::server::share::page::delete_on(&server, &link.id).await?;
         let id = params.id.clone();
         blocking(move || index.unshared(&id).map(drop).map_err(CoreError::from)).await?;
         core.harness().page_shares.forget_gate(&link.id);
@@ -1820,7 +1838,8 @@ pub(crate) async fn stop_page_share_by_id(core: &Core, share_id: &str) -> CoreRe
     };
     let gate = core.harness().page_shares.cancel_and_gate(&link.id);
     let _busy = gate.busy.lock().await;
-    crate::server::share::page::delete(core, &link.id).await?;
+    let server = server_for_agent(core, group.as_ref().map(|(agent, _)| agent.as_str()))?;
+    crate::server::share::page::delete_on(&server, &link.id).await?;
     let index_drop = core.harness().page_index.clone();
     let link_id = link.id.clone();
     blocking(move || {
@@ -1957,7 +1976,7 @@ async fn prepare_latest(
 /// Puts a page's latest version behind its link, streaming chunked-AEAD assets directly to R2 when
 /// present and falling back to single-blob upload when the server has no direct R2 uploads.
 async fn upload_prepared(
-    core: &Core,
+    server: &crate::server::registry::ServerContext,
     dir: &Path,
     page_id: &str,
     link: &page_index::Link,
@@ -1971,10 +1990,10 @@ async fn upload_prepared(
         kind: None,
     };
     if prepared.assets.is_empty() {
-        return crate::server::share::page::put(core, at, title, &html, sharing).await;
+        return crate::server::share::page::put_on(server, at, title, &html, sharing).await;
     }
-    match crate::server::share::page::put_chunked(
-        core,
+    match crate::server::share::page::put_chunked_on(
+        server,
         at,
         title,
         &html,
@@ -1998,7 +2017,7 @@ async fn upload_prepared(
             .await
             .map_err(|error| PutError::Refused(error.message))?;
             let inlined = crate::pages::network_closed(&crate::pages::prepare(&inlined), &[]);
-            crate::server::share::page::put(core, at, title, &inlined, sharing).await
+            crate::server::share::page::put_on(server, at, title, &inlined, sharing).await
         }
         other => other,
     }
@@ -2147,20 +2166,31 @@ async fn sync_pending(core: &Arc<Core>, data_dir: &Path, failures: u32) -> SyncO
         };
         let outcome = match prepared {
             Ok(prepared) => {
-                tokio::select! {
-                    biased;
-                    _ = cancelled.changed() => {
-                        more = true;
-                        continue;
+                let group_index = index.clone();
+                let pid = page_id.clone();
+                let group = blocking(move || Ok(group_index.group_of(&pid)))
+                    .await
+                    .ok()
+                    .flatten();
+                match server_for_agent(core, group.as_ref().map(|(agent, _)| agent.as_str())) {
+                    Ok(server) => {
+                        tokio::select! {
+                            biased;
+                            _ = cancelled.changed() => {
+                                more = true;
+                                continue;
+                            }
+                            outcome = upload_prepared(
+                                &server,
+                                &pages_folder,
+                                &page_id,
+                                &share.link,
+                                &share.title,
+                                &prepared,
+                            ) => outcome,
+                        }
                     }
-                    outcome = upload_prepared(
-                        core,
-                        &pages_folder,
-                        &page_id,
-                        &share.link,
-                        &share.title,
-                        &prepared,
-                    ) => outcome,
+                    Err(error) => Err(PutError::Refused(error.message)),
                 }
             }
             Err(message) => Err(PutError::Refused(message)),

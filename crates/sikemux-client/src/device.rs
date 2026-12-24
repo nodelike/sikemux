@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use sikemux_wire::accounts::protocol::Relay;
 use sikemux_wire::protocol::{CallId, Event, StreamId, WindowCall};
 
+use crate::accounts::config::ServerId;
 use crate::accounts::network;
 use crate::client::{ClientError, CoreClient, EventSink};
 use crate::join::{JoinError, JoinHello, JoinReply};
@@ -43,10 +44,15 @@ const LAN_PROBE_COLD: Duration = Duration::from_millis(60);
 const LAN_PROBE_WARM: Duration = Duration::from_millis(120);
 
 #[derive(Default)]
-struct DirectCacheState {
+struct ServerDirectCache {
     entries: HashMap<PublicKey, Vec<SocketAddr>>,
     order: Vec<PublicKey>,
     path: Option<PathBuf>,
+}
+
+#[derive(Default)]
+struct DirectCacheState {
+    by_server: HashMap<ServerId, ServerDirectCache>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -57,8 +63,8 @@ struct StoredDirectCache {
 
 static DIRECT_SAVE_PENDING: AtomicBool = AtomicBool::new(false);
 
-/// Process-wide cache of last-seen direct IP addresses per host, optionally
-/// persisted to disk so cold launches race direct + relay on the first dial.
+/// Process-wide cache of last-seen direct IP addresses per `(ServerId, PublicKey)`,
+/// optionally persisted to disk per server so peer addresses never leak across servers.
 fn direct_cache() -> &'static Mutex<DirectCacheState> {
     static CACHE: OnceLock<Mutex<DirectCacheState>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(DirectCacheState::default()))
@@ -197,23 +203,22 @@ async fn close_bounded(endpoint: Endpoint) {
 }
 
 pub struct Device {
+    server_id: ServerId,
     key: SecretKey,
     online: Arc<Mutex<Online>>,
     renewing: tokio::sync::Mutex<()>,
 }
 
-/// The relays to use, or the built-in one when none of `relays` is usable.
-/// Never iroh's public relays: no host listens there.
+/// The relays to use for Cloud / legacy callers, or the built-in one when none
+/// of `relays` is usable. Never iroh's public relays: no host listens there.
 pub fn usable(relays: Vec<Relay>) -> Vec<Relay> {
-    let relays: Vec<Relay> = relays
-        .into_iter()
-        .filter(|relay| relay.url.parse::<RelayUrl>().is_ok())
-        .collect();
-    if relays.is_empty() {
-        network::default_relays()
-    } else {
-        relays
-    }
+    network::usable_relays_for_server(&ServerId::cloud(), relays)
+}
+
+/// The relays to use for `server_id`. Non-Cloud servers NEVER fall back to
+/// `DEFAULT_RELAY` (structural zero-egress guarantee).
+pub fn usable_for_server(server_id: &ServerId, relays: Vec<Relay>) -> Vec<Relay> {
+    network::usable_relays_for_server(server_id, relays)
 }
 
 /// A host listens on one of the relays, so the device offers iroh all of them.
@@ -267,26 +272,60 @@ impl Dial {
 }
 
 impl Device {
-    /// Comes online as `key`, reaching hosts through `relays`, best first.
+    /// Comes online as `key` on Sikemux Cloud, reaching hosts through `relays`, best first.
     pub async fn bind(key: SecretKey, relays: Vec<Relay>) -> Result<Self, ClientError> {
-        let relays = usable(relays);
-        let lookup = seeded_lookup();
+        Self::bind_for_server(ServerId::cloud(), key, relays).await
+    }
+
+    /// Comes online as `key` bound strictly to `server_id`'s relays and direct-address cache.
+    /// Non-Cloud servers refuse to bind if no usable private relay is configured.
+    pub async fn bind_for_server(
+        server_id: ServerId,
+        key: SecretKey,
+        relays: Vec<Relay>,
+    ) -> Result<Self, ClientError> {
+        let relays = usable_for_server(&server_id, relays);
+        if !server_id.is_cloud() && relays.is_empty() {
+            return Err(ClientError::Handshake(
+                "no usable relays configured for self-hosted server".into(),
+            ));
+        }
+        let lookup = seeded_lookup_for(&server_id);
         let endpoint = bind(key.clone(), &relays, lookup.clone()).await?;
-        Ok(Self::on_endpoint_with_lookup(key, endpoint, lookup, relays))
+        Ok(Self::on_endpoint_with_lookup(
+            server_id, key, endpoint, lookup, relays,
+        ))
     }
 
     /// A device on an endpoint already bound, such as one on loopback only.
     pub fn on_endpoint(key: SecretKey, endpoint: Endpoint, relays: Vec<Relay>) -> Self {
-        Self::on_endpoint_with_lookup(key, endpoint, MemoryLookup::new(), relays)
+        Self::on_endpoint_with_lookup(
+            ServerId::cloud(),
+            key,
+            endpoint,
+            MemoryLookup::new(),
+            relays,
+        )
+    }
+
+    pub fn on_endpoint_for_server(
+        server_id: ServerId,
+        key: SecretKey,
+        endpoint: Endpoint,
+        relays: Vec<Relay>,
+    ) -> Self {
+        Self::on_endpoint_with_lookup(server_id, key, endpoint, MemoryLookup::new(), relays)
     }
 
     fn on_endpoint_with_lookup(
+        server_id: ServerId,
         key: SecretKey,
         endpoint: Endpoint,
         lookup: MemoryLookup,
         relays: Vec<Relay>,
     ) -> Self {
         Self {
+            server_id,
             key,
             online: Arc::new(Mutex::new(Online {
                 endpoint,
@@ -303,6 +342,10 @@ impl Device {
         }
     }
 
+    pub fn server_id(&self) -> &ServerId {
+        &self.server_id
+    }
+
     /// The key hosts and the accounts server know this device by.
     pub fn id(&self) -> String {
         self.key.public().to_string()
@@ -315,13 +358,13 @@ impl Device {
     }
 
     /// Where `host` is found: every relay this device is on plus any direct IP
-    /// addresses last seen for that host, so reconnects race direct and relay at once.
+    /// addresses last seen for that host on this server, so reconnects race direct and relay at once.
     pub fn addr(&self, host: PublicKey) -> EndpointAddr {
         let mut addr = {
             let online = self.lock();
             host_addr(host, &online.relays)
         };
-        for ip in remembered_direct(host) {
+        for ip in remembered_direct_for(&self.server_id, host) {
             addr = addr.with_ip_addr(ip);
         }
         addr
@@ -383,7 +426,7 @@ impl Device {
             if addr.ip_addrs().next().is_none() {
                 let discovered = lan::probe(host, LAN_PROBE_COLD).await;
                 if !discovered.is_empty() {
-                    remember_direct(host, discovered.iter().copied());
+                    remember_direct_for(&self.server_id, host, discovered.iter().copied());
                     seed_lookup_host(&lookup, host, &discovered);
                     for ip in discovered {
                         addr = addr.with_ip_addr(ip);
@@ -391,10 +434,11 @@ impl Device {
                 }
             } else {
                 let lookup_bg = lookup.clone();
+                let server_id = self.server_id.clone();
                 tokio::spawn(async move {
                     let discovered = lan::probe(host, LAN_PROBE_WARM).await;
                     if !discovered.is_empty() {
-                        remember_direct(host, discovered.iter().copied());
+                        remember_direct_for(&server_id, host, discovered.iter().copied());
                         seed_lookup_host(&lookup_bg, host, &discovered);
                     }
                 });
@@ -425,7 +469,7 @@ impl Device {
             return Err(stalled);
         }
         let mut retry_addr = addr;
-        for ip in remembered_direct(host) {
+        for ip in remembered_direct_for(&self.server_id, host) {
             retry_addr = retry_addr.with_ip_addr(ip);
         }
         self.dial(retry_addr, endpoint, now, sink, CONNECT_TIMEOUT)
@@ -507,8 +551,13 @@ impl Device {
                 tracked.track(id);
             }
         }
-        record_connection_paths(host, &opened.1);
-        watch_direct_paths(host, opened.1.clone(), closed_notify);
+        record_connection_paths(&self.server_id, host, &opened.1);
+        watch_direct_paths(
+            self.server_id.clone(),
+            host,
+            opened.1.clone(),
+            closed_notify,
+        );
         Ok(opened)
     }
 
@@ -553,7 +602,7 @@ impl Device {
         allow_with_live: bool,
         new_relays: Option<Vec<Relay>>,
     ) -> bool {
-        let lookup = seeded_lookup();
+        let lookup = seeded_lookup_for(&self.server_id);
         let next_lookup = lookup.clone();
         self.replace_endpoint_with(
             expected_generation,
@@ -591,10 +640,15 @@ impl Device {
             {
                 return false;
             }
-            new_relays
+            let candidate = new_relays
                 .filter(|list| !list.is_empty())
-                .map(usable)
-                .unwrap_or_else(|| online.relays.clone())
+                .map(|list| usable_for_server(&self.server_id, list))
+                .filter(|list| !list.is_empty())
+                .unwrap_or_else(|| online.relays.clone());
+            if !self.server_id.is_cloud() && candidate.is_empty() {
+                return false;
+            }
+            candidate
         };
         let Ok(fresh) = make_endpoint(self.key.clone(), relays.clone()).await else {
             return false;
@@ -628,12 +682,19 @@ impl Device {
 }
 
 /// Configures where remembered direct host addresses are persisted across app
-/// restarts and loads any existing entries from that file.
+/// restarts for Sikemux Cloud and loads any existing entries from that file.
 pub fn set_direct_cache_path(path: PathBuf) {
+    set_direct_cache_path_for(&ServerId::cloud(), path);
+}
+
+/// Configures where remembered direct host addresses are persisted for `server_id`
+/// and loads any existing entries from that file.
+pub fn set_direct_cache_path_for(server_id: &ServerId, path: PathBuf) {
     let loaded = load_direct_cache_file(&path);
-    let mut guard = direct_cache()
+    let mut state = direct_cache()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let guard = state.by_server.entry(server_id.clone()).or_default();
     guard.path = Some(path);
     for (host, addrs) in loaded {
         if guard.entries.contains_key(&host) {
@@ -649,6 +710,14 @@ pub fn set_direct_cache_path(path: PathBuf) {
             guard.entries.insert(host, bounded);
         }
     }
+}
+
+/// Clears all in-memory direct host cache entries for `server_id` (used when removing a server).
+pub fn clear_direct_cache_for(server_id: &ServerId) {
+    let mut state = direct_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    state.by_server.remove(server_id);
 }
 
 fn load_direct_cache_file(path: &std::path::Path) -> Vec<(PublicKey, Vec<SocketAddr>)> {
@@ -692,29 +761,34 @@ fn flush_direct_cache() {
     }
     let work = || loop {
         DIRECT_SAVE_PENDING.store(false, Ordering::Release);
-        let snapshot = {
-            let guard = direct_cache()
+        let snapshots: Vec<(PathBuf, StoredDirectCache)> = {
+            let state = direct_cache()
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.path.clone().map(|path| {
-                let hosts = guard
-                    .order
-                    .iter()
-                    .filter_map(|host| {
-                        let addrs = guard.entries.get(host)?;
-                        Some((host.to_string(), addrs.clone()))
-                    })
-                    .collect();
-                (
-                    path,
-                    StoredDirectCache {
-                        version: DIRECT_CACHE_VERSION,
-                        hosts,
-                    },
-                )
-            })
+            state
+                .by_server
+                .values()
+                .filter_map(|guard| {
+                    let path = guard.path.clone()?;
+                    let hosts = guard
+                        .order
+                        .iter()
+                        .filter_map(|host| {
+                            let addrs = guard.entries.get(host)?;
+                            Some((host.to_string(), addrs.clone()))
+                        })
+                        .collect();
+                    Some((
+                        path,
+                        StoredDirectCache {
+                            version: DIRECT_CACHE_VERSION,
+                            hosts,
+                        },
+                    ))
+                })
+                .collect()
         };
-        if let Some((path, stored)) = snapshot {
+        for (path, stored) in snapshots {
             save_direct_cache_snapshot(path, stored);
         }
         if !DIRECT_SAVE_PENDING.load(Ordering::Acquire) {
@@ -739,34 +813,47 @@ fn seed_lookup_host(lookup: &MemoryLookup, host: PublicKey, addrs: &[SocketAddr]
     lookup.add_endpoint_info(addr);
 }
 
-fn seeded_lookup() -> MemoryLookup {
+fn seeded_lookup_for(server_id: &ServerId) -> MemoryLookup {
     let lookup = MemoryLookup::new();
-    let guard = direct_cache()
+    let state = direct_cache()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    for (&host, addrs) in &guard.entries {
-        seed_lookup_host(&lookup, host, addrs);
+    if let Some(guard) = state.by_server.get(server_id) {
+        for (&host, addrs) in &guard.entries {
+            seed_lookup_host(&lookup, host, addrs);
+        }
     }
     lookup
 }
 
-fn remembered_direct(host: PublicKey) -> Vec<SocketAddr> {
+/// Returns direct socket addresses last seen for `host` on `server_id` only.
+pub fn remembered_direct_for(server_id: &ServerId, host: PublicKey) -> Vec<SocketAddr> {
     direct_cache()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .entries
-        .get(&host)
-        .cloned()
+        .by_server
+        .get(server_id)
+        .and_then(|guard| guard.entries.get(&host).cloned())
         .unwrap_or_default()
 }
 
-/// Remembers direct socket addresses for `host` and persists them if a cache
-/// path is configured.
+/// Remembers direct socket addresses for `host` on Sikemux Cloud and persists
+/// them if a cache path is configured.
 pub fn remember_direct(host: PublicKey, addrs: impl IntoIterator<Item = SocketAddr>) {
+    remember_direct_for(&ServerId::cloud(), host, addrs);
+}
+
+/// Remembers direct socket addresses for `host` strictly under `server_id`.
+pub fn remember_direct_for(
+    server_id: &ServerId,
+    host: PublicKey,
+    addrs: impl IntoIterator<Item = SocketAddr>,
+) {
     let changed = {
-        let mut guard = direct_cache()
+        let mut state = direct_cache()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let guard = state.by_server.entry(server_id.clone()).or_default();
         let prev = guard.entries.get(&host).cloned();
         let list = guard.entries.entry(host).or_default();
         for addr in addrs {
@@ -799,11 +886,7 @@ pub fn remember_direct(host: PublicKey, addrs: impl IntoIterator<Item = SocketAd
     }
 }
 
-fn record_direct(host: PublicKey, addrs: impl IntoIterator<Item = SocketAddr>) {
-    remember_direct(host, addrs);
-}
-
-fn record_connection_paths(host: PublicKey, connection: &Connection) {
+fn record_connection_paths(server_id: &ServerId, host: PublicKey, connection: &Connection) {
     let ips: Vec<SocketAddr> = connection
         .paths()
         .iter()
@@ -813,11 +896,12 @@ fn record_connection_paths(host: PublicKey, connection: &Connection) {
         })
         .collect();
     if !ips.is_empty() {
-        record_direct(host, ips);
+        remember_direct_for(server_id, host, ips);
     }
 }
 
 fn watch_direct_paths(
+    server_id: ServerId,
     host: PublicKey,
     connection: Connection,
     closed_notify: Arc<tokio::sync::Notify>,
@@ -827,7 +911,7 @@ fn watch_direct_paths(
             tokio::select! {
                 _ = connection.closed() => return,
                 _ = closed_notify.notified() => return,
-                _ = tokio::time::sleep(wait) => record_connection_paths(host, &connection),
+                _ = tokio::time::sleep(wait) => record_connection_paths(&server_id, host, &connection),
             }
         }
     });
@@ -964,5 +1048,42 @@ mod tests {
             "existing endpoint with live work must stay open"
         );
         device.close().await;
+    }
+
+    #[test]
+    fn self_hosted_server_never_falls_back_to_cloud_relay() {
+        let ee = ServerId::from_origin("https://sikemux.swishx.internal").unwrap();
+        assert!(usable_for_server(&ee, Vec::new()).is_empty());
+        assert!(usable_for_server(&ee, vec![relay("not a url")]).is_empty());
+
+        let cloud = ServerId::cloud();
+        let cloud_relays = usable_for_server(&cloud, Vec::new());
+        assert_eq!(cloud_relays.len(), 1);
+        assert_eq!(cloud_relays[0].url, network::DEFAULT_RELAY);
+
+        let private = usable_for_server(&ee, vec![relay("https://relay.swishx.internal/")]);
+        assert_eq!(private.len(), 1);
+        assert_eq!(private[0].url, "https://relay.swishx.internal/");
+    }
+
+    #[test]
+    fn direct_cache_is_strictly_partitioned_by_server_id() {
+        let host = SecretKey::generate().public();
+        let server_a = ServerId::from_origin("https://a.swishx.internal").unwrap();
+        let server_b = ServerId::from_origin("https://b.swishx.internal").unwrap();
+        let ip_a: SocketAddr = "10.0.1.10:4001".parse().unwrap();
+        let ip_b: SocketAddr = "10.0.2.20:4002".parse().unwrap();
+
+        remember_direct_for(&server_a, host, [ip_a]);
+        remember_direct_for(&server_b, host, [ip_b]);
+
+        assert_eq!(remembered_direct_for(&server_a, host), vec![ip_a]);
+        assert_eq!(remembered_direct_for(&server_b, host), vec![ip_b]);
+        assert!(remembered_direct_for(&ServerId::cloud(), host).is_empty());
+
+        clear_direct_cache_for(&server_a);
+        assert!(remembered_direct_for(&server_a, host).is_empty());
+        assert_eq!(remembered_direct_for(&server_b, host), vec![ip_b]);
+        clear_direct_cache_for(&server_b);
     }
 }

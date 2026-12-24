@@ -70,9 +70,11 @@ pub(super) async fn read_teammates(core: &Arc<Core>) {
             wanted.insert(reading, person);
         }
     }
-    let orgs = core.account().orgs();
     let forgot = forget(core, |copy| {
-        let Some(orgs) = &orgs else {
+        let Some((server, _)) = core.servers().for_org_str(&copy.org) else {
+            return true;
+        };
+        let Some(orgs) = server.account.orgs() else {
             return false;
         };
         match orgs.iter().find(|org| org.id == copy.org) {
@@ -204,13 +206,16 @@ async fn read_once(
         core: core.clone(),
     };
     let lost = |why: &'static str| Ended::Lost { heard: false, why };
+    let Some((server, _)) = core.servers().for_org_str(&open.org) else {
+        return Ended::Over;
+    };
     let Some(mut ticket) = ticket(core, open).await else {
         return lost("no peer ticket");
     };
-    let Some(endpoint) = core.remote().endpoint() else {
+    let Some(endpoint) = server.remote.endpoint() else {
         return lost("local remote endpoint not started");
     };
-    let Ok(addr) = super::super::hosts::addr_of(core, &open.host, &[]) else {
+    let Ok(addr) = super::super::hosts::addr_of_on(&server.remote, &open.host, &[]) else {
         return Ended::Over;
     };
     let Ok(Ok(connection)) = tokio::time::timeout(OPENING, endpoint.connect(addr, PEER_ALPN)).await
@@ -326,8 +331,38 @@ async fn ticket(core: &Core, open: &Reading) -> Option<PeerTicket> {
     }
 }
 
+fn owners_key(core: &Core) -> Option<String> {
+    let mut owners: Vec<(String, String)> = core
+        .servers()
+        .list()
+        .into_iter()
+        .filter_map(|server| {
+            server
+                .remote
+                .owner()
+                .map(|owner| (server.server_id.as_str().to_owned(), owner))
+        })
+        .collect();
+    if owners.is_empty() {
+        return None;
+    }
+    if let [(server_id, owner)] = owners.as_slice() {
+        if server_id == core.servers().primary().server_id.as_str() {
+            return Some(owner.clone());
+        }
+    }
+    owners.sort_by(|a, b| a.0.cmp(&b.0));
+    Some(
+        owners
+            .into_iter()
+            .map(|(server_id, owner)| format!("{server_id}={owner}"))
+            .collect::<Vec<_>>()
+            .join(";"),
+    )
+}
+
 fn keep(core: &Core, open: &Reading, person: &Teammate, board: SharedBoard) {
-    let owner = core.remote().owner();
+    let owner = owners_key(core);
     let mut copies = core.peer().copies.locked();
     if copies.owner != owner {
         *copies = Copies {
@@ -369,7 +404,7 @@ pub(super) fn copies_of(core: &Core, folder: &str) -> Vec<Copy> {
     if keys.is_empty() {
         return Vec::new();
     }
-    let owner = core.remote().owner();
+    let owner = owners_key(core);
     let mut found: Vec<Copy> = {
         let copies = core.peer().copies.locked();
         if copies.owner != owner {

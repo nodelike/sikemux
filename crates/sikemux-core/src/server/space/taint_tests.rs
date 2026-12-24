@@ -294,6 +294,68 @@ fn home_work_boundary_blocks_org_to_personal_and_personal_vault_to_org() {
 }
 
 #[test]
+fn cross_server_org_taint_blocks_identical_raw_org_ids_across_servers() {
+    let taint = TaintRegistry::default();
+    let ee_server = sikemux_accounts::ServerId::from_origin("https://sikemux.swishx.example")
+        .expect("valid ee server id");
+    let ee_org = format!("{ee_server}/org_eng");
+    let cloud_org = "org_eng";
+    let cloud_org_prefixed = "cloud/org_eng";
+
+    // Reading an org on Self-Hosted EE taints the agent against writing to Cloud's org of the same raw ID.
+    taint.mark_org("ee-agent", &ee_org);
+    assert!(taint
+        .check_space_boundary_write(
+            Some("ee-agent"),
+            Some("space-cloud"),
+            Some(cloud_org),
+            WriteTarget::Org { org_id: cloud_org },
+        )
+        .is_err());
+    assert!(taint
+        .check_space_boundary_write(
+            Some("ee-agent"),
+            Some("space-cloud"),
+            Some(cloud_org_prefixed),
+            WriteTarget::Space {
+                space_id: "space-cloud",
+                org_id: Some(cloud_org),
+            },
+        )
+        .is_err());
+
+    // Writing within the SAME self-hosted server org is allowed.
+    assert!(taint
+        .check_space_boundary_write(
+            Some("ee-agent"),
+            Some("space-ee"),
+            Some(&ee_org),
+            WriteTarget::Org { org_id: &ee_org },
+        )
+        .is_ok());
+
+    // Conversely, reading a Cloud org (bare or `cloud/` prefixed) blocks writing to Self-Hosted EE org.
+    taint.mark_org("cloud-agent", cloud_org_prefixed);
+    assert!(taint
+        .check_space_boundary_write(
+            Some("cloud-agent"),
+            Some("space-ee"),
+            Some(&ee_org),
+            WriteTarget::Org { org_id: &ee_org },
+        )
+        .is_err());
+    // Bare and `cloud/`-prefixed refer to the same Cloud org, so same-org write succeeds.
+    assert!(taint
+        .check_space_boundary_write(
+            Some("cloud-agent"),
+            Some("space-cloud"),
+            Some(cloud_org),
+            WriteTarget::Org { org_id: cloud_org },
+        )
+        .is_ok());
+}
+
+#[test]
 fn allow_origins_parses_markdown_links_bare_domains_and_same_site_subdomains() {
     let taint = TaintRegistry::default();
     let agent = "agent-origins";

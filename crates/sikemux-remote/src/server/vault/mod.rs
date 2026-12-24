@@ -272,13 +272,25 @@ pub(super) async fn publish_pq_key(
     pq: &seal::PqKeyPair,
     advertised: Option<(&str, &str)>,
 ) -> bool {
+    let server = core.servers().primary();
+    publish_pq_key_on(core, &server, host, pq, advertised).await
+}
+
+pub(super) async fn publish_pq_key_on(
+    core: &Core,
+    server: &super::registry::ServerContext,
+    host: &iroh::SecretKey,
+    pq: &seal::PqKeyPair,
+    advertised: Option<(&str, &str)>,
+) -> bool {
     let (pq_key, signature) = seal::sign_pq_key(host, pq.public());
     if advertised == Some((pq_key.as_str(), signature.as_str())) {
         return true;
     }
     let body = serde_json::json!(crate::accounts::vault::VaultPqKeyPut { pq_key, signature });
-    match super::account::api::host_request(
+    match super::account::api::host_request_on(
         core,
+        server,
         reqwest::Method::PUT,
         "/v1/vault/pq-key",
         Some(body),

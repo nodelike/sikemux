@@ -4,6 +4,7 @@ pub mod join;
 pub mod look;
 pub mod network_watch;
 pub mod notify;
+pub mod registry;
 pub mod remote;
 pub mod remote_above;
 pub mod remote_image;

@@ -21,8 +21,9 @@ use sikemux_wire::accounts::protocol::{DeviceKey, JoinTicket};
 use sikemux_wire::protocol::{DeviceInfo, Event};
 
 use super::super::join::NAME_LIMIT;
+use super::super::registry::ServerContext;
 use super::super::{Core, CoreError, CoreResult};
-use super::api::{as_host, host_request};
+use super::api::{as_host, as_host_on, host_request, host_request_on};
 
 /// What the account asks one of the person's devices to sign before this host adds it:
 /// the account's nonce, who owns the account, and what the account calls this host.
@@ -168,19 +169,23 @@ pub async fn app_device_key(params: AppKeyParams) -> CoreResult<String> {
     .await
 }
 
-/// The name this host last gave itself on the account, kept beside the core's data.
-const NAME_SENT_FILE: &str = "account-host-name";
-
-fn name_sent_path(core: &Core) -> Option<std::path::PathBuf> {
-    Some(core.data_dir().as_ref()?.join(NAME_SENT_FILE))
+fn name_sent_path_on(core: &Core, server: &ServerContext) -> Option<std::path::PathBuf> {
+    Some(server.name_sent_path(core.data_dir().as_ref()?))
 }
 
 pub async fn remember_name_sent(core: &Core, name: &str) {
-    let Some(path) = name_sent_path(core) else {
+    remember_name_sent_on(core, &core.servers().primary(), name).await;
+}
+
+pub async fn remember_name_sent_on(core: &Core, server: &ServerContext, name: &str) {
+    let Some(path) = name_sent_path_on(core, server) else {
         return;
     };
     let bytes = name.as_bytes().to_vec();
     let _ = tokio::task::spawn_blocking(move || {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
         sikemux_process::files::write_atomic(&path, &bytes, true)
     })
     .await;
@@ -191,7 +196,11 @@ pub async fn remember_name_sent(core: &Core, name: &str) {
 /// chose that name and it stays. Signing in again keeps the account's old name, so with no
 /// name noted as sent, the account's is taken as this host's own.
 pub async fn keep_name_current(core: &Core) {
-    let (Some(path), Some(_)) = (name_sent_path(core), core.remote().owner()) else {
+    keep_name_current_on(core, &core.servers().primary()).await;
+}
+
+pub async fn keep_name_current_on(core: &Core, server: &ServerContext) {
+    let (Some(path), Some(_)) = (name_sent_path_on(core, server), server.remote.owner()) else {
         return;
     };
     let Ok(current) = tokio::task::spawn_blocking(super::super::host::name).await else {
@@ -202,8 +211,9 @@ pub async fn keep_name_current(core: &Core) {
     if sent.as_deref() == Some(current.as_str()) {
         return;
     }
-    let key = core.remote().status().core_id;
-    let Ok(hosts) = as_host::<DeviceList>(core, Method::GET, "/v1/devices?role=host", None).await
+    let key = server.remote.status().core_id;
+    let Ok(hosts) =
+        as_host_on::<DeviceList>(core, server, Method::GET, "/v1/devices?role=host", None).await
     else {
         return;
     };
@@ -212,8 +222,9 @@ pub async fn keep_name_current(core: &Core) {
     };
     let sent_last = sent.as_deref().unwrap_or(&on_account.name);
     if on_account.name != current && sent_last == on_account.name {
-        let renamed = rename_device(
+        let renamed = rename_device_on(
             core,
+            server,
             DeviceParams {
                 key: key.to_string(),
                 name: Some(current.clone()),
@@ -224,23 +235,39 @@ pub async fn keep_name_current(core: &Core) {
             return;
         }
     }
-    remember_name_sent(core, &current).await;
+    remember_name_sent_on(core, server, &current).await;
 }
 
 /// Renames a device or host on the account, which every device and host
 /// shows from then on.
 pub async fn rename_device(core: &Core, params: DeviceParams) -> CoreResult<()> {
+    rename_device_on(core, &core.servers().primary(), params).await
+}
+
+pub async fn rename_device_on(
+    core: &Core,
+    server: &ServerContext,
+    params: DeviceParams,
+) -> CoreResult<()> {
     let name = params
         .name
         .map(|name| name.trim().to_owned())
         .filter(|name| !name.is_empty())
         .ok_or_else(|| CoreError::from("a device needs a name"))?;
     let path = format!("{}/name", device_path(&params.key)?);
-    host_request(core, Method::POST, &path, Some(json!({ "name": name }))).await?;
-    if core.remote().core_id().as_deref() == Some(params.key.as_str()) {
+    host_request_on(
+        core,
+        server,
+        Method::POST,
+        &path,
+        Some(json!({ "name": name })),
+    )
+    .await?;
+    if server.is_primary() && server.remote.core_id().as_deref() == Some(params.key.as_str()) {
         crate::server::host::note_account_name(Some(name.clone()));
     }
-    crate::server::remote::rename_paired(core, &params.key, &name)
+    crate::server::remote::rename_paired_on(core, server, &params.key, &name)?;
+    Ok(())
 }
 
 /// Takes a device or host off the account, which revokes it on every host at once.
@@ -266,13 +293,18 @@ pub async fn remove_device(core: &Core, params: DeviceParams) -> CoreResult<()> 
 /// Forgets the phones paired through the account that the account no longer
 /// has, which it may have revoked while this host was away and never told it.
 pub async fn forget_phones_off_account(core: &Core) -> CoreResult<()> {
-    let Some(owner) = core.remote().owner() else {
+    forget_phones_off_account_on(core, &core.servers().primary()).await
+}
+
+pub async fn forget_phones_off_account_on(core: &Core, server: &ServerContext) -> CoreResult<()> {
+    let Some(owner) = server.remote.owner() else {
         return Ok(());
     };
     let since = sikemux_process::clock::epoch_ms();
-    let list: DeviceList = as_host(core, Method::GET, "/v1/devices?role=client", None).await?;
+    let list: DeviceList =
+        as_host_on(core, server, Method::GET, "/v1/devices?role=client", None).await?;
     let keys: Vec<String> = list.devices.into_iter().map(|device| device.key).collect();
-    let forgotten = core.remote().forget_phones_off(&owner, since, &keys)?;
+    let forgotten = server.remote.forget_phones_off(&owner, since, &keys)?;
     for device in &forgotten {
         core.close_device_clients(Some(&device.id));
         eprintln!(
@@ -311,14 +343,18 @@ const LISTED_WAIT: Duration = Duration::from_secs(5);
 /// Notes who the account lists as this host signs in, so the person hears of them in one notice.
 /// Without the list they hear of each as it comes.
 pub async fn note_listed(core: &Core) {
-    let listed = as_host::<DeviceList>(core, Method::GET, "/v1/devices", None);
+    note_listed_on(core, &core.servers().primary()).await;
+}
+
+pub async fn note_listed_on(core: &Core, server: &ServerContext) {
+    let listed = as_host_on::<DeviceList>(core, server, Method::GET, "/v1/devices", None);
     let Ok(Ok(list)) = tokio::time::timeout(LISTED_WAIT, listed).await else {
         return;
     };
     let named = (list.devices.into_iter())
         .map(|device| (device.key, device.name))
         .collect();
-    if let Err(error) = core.remote().note_listed(named) {
+    if let Err(error) = server.remote.note_listed(named) {
         eprintln!("sikemux core: could not note who is on the account: {error}");
     }
 }
@@ -326,17 +362,21 @@ pub async fn note_listed(core: &Core) {
 /// Tells the app that a device or host joined the account, by the name the
 /// account gives it, unless it was told when the device came to a host.
 pub fn tell_joined(core: &Arc<Core>, key: String) {
+    tell_joined_on(core, core.servers().primary(), key);
+}
+
+pub fn tell_joined_on(core: &Arc<Core>, server: Arc<ServerContext>, key: String) {
     let core = core.clone();
     tokio::spawn(async move {
         let devices: CoreResult<DeviceList> =
-            as_host(&core, Method::GET, "/v1/devices", None).await;
+            as_host_on(&core, &server, Method::GET, "/v1/devices", None).await;
         let Some(device) = devices
             .ok()
             .and_then(|list| list.devices.into_iter().find(|device| device.key == key))
         else {
             return;
         };
-        if !core.remote().first_told(&key) {
+        if !server.remote.first_told(&key) {
             return;
         }
         core.changed(What::Event(&Event::AccountDevice {
