@@ -713,27 +713,23 @@ pub fn brief_for(core: &Core, chat: &Chat, supports_instructions: bool) -> Brief
         ));
     }
 
-    let message = format_brief_message(&sections, any_person, supports_instructions);
+    let message = format_brief_context(&sections, any_person, supports_instructions);
     let whole = RotationBrief {
         tokens: sections.iter().map(|section| section.tokens).sum(),
         sections,
     };
     Brief {
         instructions,
-        message: crate::sessions::for_agent::sikemux_context(
-            BRIEF_CONTEXT,
-            "Where this chat stands",
-            &message,
-        ),
+        message,
         whole,
     }
 }
 
-pub(crate) fn format_brief_message(
+pub(crate) fn format_brief_context(
     sections: &[BriefSection],
     any_person: bool,
     supports_instructions: bool,
-) -> String {
+) -> ChatContext {
     let headed: Vec<String> = (sections.iter())
         .filter(|section| {
             section.kind != BriefSectionKind::Seat
@@ -747,12 +743,13 @@ pub(crate) fn format_brief_message(
             )
         })
         .collect();
-    format!(
+    let message = format!(
         "Sikemux carries this chat on in a fresh session. The person sees one conversation; what \
          earlier sessions did is in Sikemux's record, which agent_read and agent_sessions search. \
          Below is what you need to go on.\n\n{}",
         headed.join("\n\n")
-    )
+    );
+    crate::sessions::for_agent::sikemux_context(BRIEF_CONTEXT, "Where this chat stands", &message)
 }
 
 fn heading(kind: BriefSectionKind, any_person: bool) -> &'static str {
@@ -992,7 +989,7 @@ mod tests {
 
         // Harnesses without system instructions (opencode, grok, empryo) must receive Seat
         // prepended ahead of Decisions/Exchanges in Turn-1 message.
-        let without_instructions = format_brief_message(&sections, true, false);
+        let without_instructions = format_brief_context(&sections, true, false).text;
         let seat_pos = without_instructions
             .find("You are @Chief.\nRules:\n- #1 Always verify live code.")
             .expect("seat section must be embedded in Turn-1 message");
@@ -1005,7 +1002,7 @@ mod tests {
         assert!(seat_pos < decisions_pos && decisions_pos < exchanges_pos);
 
         // Harnesses with system instructions (claude, codex, antigravity) keep Seat out of message.
-        let with_instructions = format_brief_message(&sections, true, true);
+        let with_instructions = format_brief_context(&sections, true, true).text;
         assert!(!with_instructions.contains("You are @Chief."));
         assert!(with_instructions.contains("Keep chief_rotation off in PR 1.1."));
     }
