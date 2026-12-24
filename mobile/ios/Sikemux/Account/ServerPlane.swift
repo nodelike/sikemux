@@ -69,6 +69,7 @@ final class ServerPlane {
                 tokenProvider: { fresh in try await oidcClient.token(fresh: fresh) }
             )
             oidcClient.setAuthConfigProvider { [weak self] in self?.authConfig }
+            oidcClient.onExpired = { [weak self] in self?.expired() }
         }
     }
 
@@ -95,6 +96,11 @@ final class ServerPlane {
         isCloud ? Account.shared.isSignedIn : (oidc?.isSignedIn ?? false)
     }
 
+    var isExpired: Bool { oidc?.isExpired ?? false }
+
+    /// Somebody's account is on this server, even when its sign-in has run out.
+    var hasAccount: Bool { isSignedIn || isExpired }
+
     var userId: String? {
         isCloud ? Account.shared.userId : oidc?.userId
     }
@@ -115,11 +121,11 @@ final class ServerPlane {
     }
 
     var hostsLoaded: Bool {
-        isCloud ? AccountHosts.shared.loaded : selfHostedHostsLoaded
+        isCloud ? AccountHosts.shared.cloudLoaded : selfHostedHostsLoaded
     }
 
     var hostsProblem: String? {
-        isCloud ? AccountHosts.shared.problem : selfHostedHostsProblem
+        isCloud ? AccountHosts.shared.cloudProblem : selfHostedHostsProblem
     }
 
     var summary: ServerSummary {
@@ -133,9 +139,11 @@ final class ServerPlane {
             authMode: authMode,
             isCloud: isCloud,
             isSignedIn: isSignedIn,
+            isExpired: isExpired,
             userId: userId,
             userDisplayName: userDisplayName,
             status: status,
+            hostsProblem: hostsProblem,
             hostCount: hosts.count,
             pushEnabled: pushEnabled,
             oidcProviderLabel: authConfig?.oidc?.label,
@@ -161,7 +169,7 @@ final class ServerPlane {
             Task { _ = await network.relays() }
             return
         }
-        oidc?.load()
+        await oidc?.load()
         Task { _ = await network.relays() }
         Task { await refreshAuthConfig() }
         follow(userId)
@@ -170,8 +178,8 @@ final class ServerPlane {
 
     func refreshAuthConfig() async {
         guard !isCloud else { return }
-        if let discovered = try? await AuthConfigDiscovery().fetchServerConfig(origin.absoluteString) {
-            applyAuthConfig(discovered.config)
+        if let config = try? await AuthConfigDiscovery().refreshedConfig(of: serverId, at: origin.absoluteString) {
+            applyAuthConfig(config)
         }
     }
 
@@ -179,10 +187,17 @@ final class ServerPlane {
     func signInOidc(prompt: String? = nil) async throws -> OidcSession {
         guard let oidc else { throw OidcAuthError.notConfigured }
         if authConfig?.oidc == nil {
-            let discovered = try await AuthConfigDiscovery().fetchServerConfig(origin.absoluteString)
-            applyAuthConfig(discovered.config)
+            guard
+                let config = try await AuthConfigDiscovery().refreshedConfig(of: serverId, at: origin.absoluteString)
+            else { throw OidcAuthError.notConfigured }
+            applyAuthConfig(config)
         }
+        let before = oidc.session?.user.id
         let session = try await oidc.signIn(prompt: prompt)
+        if let before, before != session.user.id {
+            await forgetAccount()
+            await identity.rotateKey()
+        }
         follow(session.user.id)
         onChange?()
         return session
@@ -230,5 +245,24 @@ final class ServerPlane {
         guard currentUserId != nil, !registered, !registering else { return }
         attempt = 0
         register()
+    }
+
+    /// Tries the server again as the person asked, returning once it has answered or failed to.
+    func retry() async {
+        network.askAgain()
+        guard !isCloud else {
+            AccountSession.shared.retryNow()
+            await AccountHosts.shared.read().value
+            return
+        }
+        guard currentUserId != nil else { return }
+        if registered {
+            live?.nudge()
+            await readHosts()?.value
+            return
+        }
+        attempt = 0
+        await register()?.value
+        if registered { await readHosts()?.value }
     }
 }

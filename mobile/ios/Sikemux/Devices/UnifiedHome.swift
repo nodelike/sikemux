@@ -177,7 +177,7 @@ struct UnifiedHome: View {
             if case .joining = HostJoins.shared.states[host.key] { continue }
             HostJoins.shared.retry(host)
         }
-        AccountHosts.shared.retry()
+        ServerRegistry.shared.retryAllHosts()
     }
 
     @ViewBuilder
@@ -329,6 +329,7 @@ struct UnifiedHome: View {
                     selectedProject.map { String(localized: "No agents in \($0.name).") }
                     ?? String(localized: "No agents running.")
                 EmptyState(icon: Icons.agentLine, text: emptyText)
+                    .frame(maxWidth: .infinity)
             }
         }
     }

@@ -33,7 +33,7 @@ struct WelcomeScreen: View {
                 provider(.google, "Continue with Google", BrandMarks.google)
                 provider(.github, "Continue with GitHub", BrandMarks.github)
                 provider(.microsoft, "Continue with Microsoft", BrandMarks.microsoft)
-                NavigationLink(value: Route.signIn) {
+                NavigationLink(value: Route.signIn()) {
                     Text("Continue with email")
                         .font(Theme.ui(15, .medium))
                         .foregroundStyle(palette.secondary)

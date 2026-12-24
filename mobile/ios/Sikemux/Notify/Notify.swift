@@ -120,7 +120,9 @@ final class Notify {
         for (core, connection) in Hub.shared.openConnections { await withdrawKey(core, connection) }
         Keys().clear()
         UNUserNotificationCenter.current().removeAllDeliveredNotifications()
-        do { try await stopPush() } catch { print("sikemux: could not take back the notification token: \(error)") }
+        do { try await stopPush(at: ServerRegistry.shared.planes.filter(\.isSignedIn)) } catch {
+            print("sikemux: could not take back the notification token: \(error)")
+        }
     }
 
     /// Forgets everything notifications kept on this phone, as signing out does, and drops the system's token, so a
@@ -201,10 +203,7 @@ final class Notify {
         await checkAllowed()
         let planes = ServerRegistry.shared.planes.filter(\.isSignedIn)
         guard choice == .on, allowed == true else {
-            for plane in planes where readSent(for: plane.serverId) != nil {
-                try await stopPush(for: plane.serverId)
-            }
-            return
+            return try await stopPush(at: planes.filter { readSent(for: $0.serverId) != nil })
         }
         let pushCapable = planes.filter(\.pushEnabled)
         guard !pushCapable.isEmpty else { return }
@@ -268,6 +267,15 @@ final class Notify {
             try await plane.api.send("DELETE", "/v1/devices/\(device)/push")
         } catch let failure as ApiProblem where failure.status == 404 {}
         try keepSent(nil, for: serverId)
+    }
+
+    /// Asks every one of them, so a server that can't be reached doesn't leave the others sending.
+    private func stopPush(at planes: [ServerPlane]) async throws {
+        var firstError: Error?
+        for plane in planes {
+            do { try await stopPush(for: plane.serverId) } catch { firstError = firstError ?? error }
+        }
+        if let firstError { throw firstError }
     }
 
     private func deviceToken() async throws -> Data {

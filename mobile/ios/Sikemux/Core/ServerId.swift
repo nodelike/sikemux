@@ -68,6 +68,12 @@ struct ServerId: Hashable, Codable, Sendable, RawRepresentable, CustomStringConv
         return ServerId(rawValue: "srv_\(hex)")
     }
 
+    /// The address as people read it: no scheme, and the port only when it has one of its own.
+    static func host(of origin: String) -> String {
+        guard let url = URL(string: origin), let host = url.host() else { return origin }
+        return url.port.map { "\(host):\($0)" } ?? host
+    }
+
     private static func isAllowedScheme(_ scheme: String, host: String) -> Bool {
         switch scheme {
         case "https": true

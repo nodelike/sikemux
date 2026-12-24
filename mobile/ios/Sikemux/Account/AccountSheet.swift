@@ -56,8 +56,6 @@ struct AccountSheet: View {
     @State private var leaving = false
     @State private var unconfirmed: String?
     @State private var staff = false
-    @State private var copied = false
-    @State private var copyReset: Task<Void, Never>?
     @State private var playbookCore: String?
     private let account = Account.shared
     private let session = AccountSession.shared
@@ -99,20 +97,24 @@ struct AccountSheet: View {
             }
             InsetSectionLabel("Account")
             InsetCard {
-                signOutSection
-                InsetDivider()
-                InsetActionRow(
-                    icon: Icons.trash,
-                    title: "Delete account…",
-                    iconColor: palette.tertiary,
-                    titleColor: palette.secondary,
-                    disabled: leaving
-                ) {
-                    Haptics.select()
-                    shown = false
-                    Router.shared.push(.deleteAccount)
-                } end: {
-                    IconView(icon: Icons.chevron, size: 14).foregroundStyle(palette.tertiary)
+                ServersRow { shown = false }
+                if account.isSignedIn {
+                    InsetDivider()
+                    signOutSection
+                    InsetDivider()
+                    InsetActionRow(
+                        icon: Icons.trash,
+                        title: "Delete account…",
+                        iconColor: palette.tertiary,
+                        titleColor: palette.secondary,
+                        disabled: leaving
+                    ) {
+                        Haptics.select()
+                        shown = false
+                        Router.shared.push(.deleteAccount)
+                    } end: {
+                        IconView(icon: Icons.chevron, size: 14).foregroundStyle(palette.tertiary)
+                    }
                 }
             }
             Text(verbatim: footerStamp)
@@ -129,8 +131,6 @@ struct AccountSheet: View {
         .onChange(of: shown) { _, now in
             if !now {
                 unconfirmed = nil
-                copyReset?.cancel()
-                copied = false
             }
         }
         .sheet(
@@ -144,23 +144,22 @@ struct AccountSheet: View {
     }
 
     private var profileHeader: some View {
-        let user = account.user
-        let provider = account.signedInWith ?? user?.providerName
+        let me = SignedInAs.current
         return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 12) {
-                Avatar(size: 44)
+                if let company = me.company { ServerLogo(server: company, size: 44) } else { Avatar(size: 44) }
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(user?.name ?? String(localized: "Your account"))
+                    Text(me.name ?? String(localized: "Your account"))
                         .font(Theme.ui(16, .semibold))
                         .tracking(-0.3)
                         .foregroundStyle(palette.ink)
                         .lineLimit(1)
                     HStack(spacing: 5) {
-                        if let icon = Self.providerIcon(for: provider) {
+                        if let icon = me.icon {
                             IconView(icon: icon, size: 12)
                                 .foregroundStyle(palette.tertiary)
                         }
-                        Text("Signed in with \(provider ?? String(localized: "email"))")
+                        Text(verbatim: me.line)
                             .font(Theme.ui(12))
                             .foregroundStyle(palette.tertiary)
                             .lineLimit(1)
@@ -168,7 +167,7 @@ struct AccountSheet: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            deviceChip
+            DeviceChip(identity: me.identity)
             if case .failed(let problem, _) = session.status {
                 HStack(spacing: 8) {
                     Text("Not on your account yet: \(problem)")
@@ -188,57 +187,10 @@ struct AccountSheet: View {
         .padding(.bottom, 12)
     }
 
-    private var deviceChip: some View {
-        let id = try? Identity.shared.deviceIdentity().id()
-        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
-        return Button {
-            guard let id else { return }
-            UIPasteboard.general.string = id
-            Haptics.select()
-            copyReset?.cancel()
-            copied = true
-            copyReset = Task {
-                try? await Task.sleep(for: .milliseconds(1500))
-                if !Task.isCancelled { copied = false }
-            }
-        } label: {
-            HStack(spacing: 6) {
-                IconView(icon: Icons.phone, size: 13).foregroundStyle(palette.secondary)
-                Text(UIDevice.current.name)
-                    .font(Theme.ui(12, .medium))
-                    .foregroundStyle(palette.secondary)
-                    .lineLimit(1)
-                if let id {
-                    Text("·")
-                        .font(Theme.ui(12))
-                        .foregroundStyle(palette.tertiary)
-                    if copied {
-                        Text("Copied")
-                            .font(Theme.ui(11.5, .medium))
-                            .foregroundStyle(palette.live)
-                            .lineLimit(1)
-                    } else {
-                        Text(String(id.prefix(8)))
-                            .font(Theme.mono(11))
-                            .foregroundStyle(palette.tertiary)
-                            .lineLimit(1)
-                    }
-                    IconView(icon: copied ? Icons.check : Icons.copy, size: 12)
-                        .foregroundStyle(copied ? palette.live : palette.inkFaint)
-                }
-            }
-            .padding(.horizontal, 9)
-            .padding(.vertical, 5)
-            .background(shape.fill(palette.sunken))
-            .overlay(shape.strokeBorder(copied ? palette.borderStrong : palette.border, lineWidth: 1))
-        }
-        .buttonStyle(PressFade())
-        .disabled(id == nil)
-    }
-
     @ViewBuilder
     private var signOutSection: some View {
         let mutedRose = palette.danger.opacity(0.88)
+        let alone = ServerRegistry.shared.othersSignedIn(besides: .cloud).isEmpty
         if let unconfirmed {
             VStack(alignment: .leading, spacing: 8) {
                 Text(unconfirmed)
@@ -262,7 +214,7 @@ struct AccountSheet: View {
         } else {
             InsetActionRow(
                 icon: Icons.logOut,
-                title: leaving ? "Signing out…" : "Sign out",
+                title: leaving ? "Signing out…" : alone ? "Sign out" : "Sign out of Sikemux Cloud",
                 iconColor: mutedRose,
                 titleColor: mutedRose,
                 disabled: leaving
@@ -282,16 +234,6 @@ struct AccountSheet: View {
         let channel = installed.contains("-nightly.") ? nil : "stable"
         let parts = ["Sikemux \(Self.version)", channel, staff ? "staff" : nil].compactMap { $0 }
         return parts.joined(separator: " · ")
-    }
-
-    private static func providerIcon(for provider: String?) -> IconDef? {
-        switch provider?.lowercased() {
-        case "google": BrandMarks.google
-        case "github": BrandMarks.github
-        case "apple": BrandMarks.apple
-        case "microsoft": BrandMarks.microsoft
-        default: nil
-        }
     }
 
     /// Takes the phone off the account first, so hosts hear of it; when that fails, asks before leaving it there.

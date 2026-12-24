@@ -45,7 +45,7 @@
 		<true/>
 	</dict>
 	<key>NSCameraUsageDescription</key>
-	<string>Sikemux uses the camera to take a photo you attach to a chat.</string>
+	<string>Sikemux uses the camera to take photos you attach to a chat and to scan your company's QR code.</string>
 	<key>NSFaceIDUsageDescription</key>
 	<string>Sikemux asks for Face ID before it shows your hosts and chats.</string>
 	<key>NSLocalNetworkUsageDescription</key>

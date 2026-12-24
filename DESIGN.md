@@ -23,6 +23,10 @@ made for other apps.
 - The left rail is Thoughts, then PROJECTS. Hosts live only in the top bar's Devices gauge: a dot
   under strain, no count, faded with one healthy device. Its popover is a glance card,
   one-line device rows and Open Devices, never load tables.
+- A phone signed in to more than one org groups the rail's projects under quiet org headings:
+  the org's logo and name, no hairline, and rows keep their plain folder. A server that can't
+  be reached stays in the list with a hollow ring, one line on what brings it back and its last
+  sync dimmed, never an alarm colour. One org shows no headings.
 - Terminals live on the right rail's Terminals page, its icon dotted red when something
   failed: New terminal, Connect…, then PROCESSES (failed first) and SHELLS as one-line rows.
   A machine reached over SSH is a terminal with its address, never a host.
@@ -123,6 +127,8 @@ made for other apps.
   out of sight.
 - The composer's primary control (Send, Stop, Speak) is `--text-primary` with dark ink, never
   the accent; `--live` marks only a call that is on.
+- On a phone's sign-in screens, Continue on an address the person types is filled with the
+  accent; a provider's own button (Microsoft, Okta) is `--text-primary` with dark ink.
 - Sizes under 11px in the rails and lists are deliberate; don't round them up.
 - Colours come from the tokens, so every theme looks right.
 - UI icons are Lucide's, copied into `shared/ui/Icons.tsx` on its 24 grid at

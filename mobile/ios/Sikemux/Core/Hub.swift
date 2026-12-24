@@ -412,7 +412,7 @@ final class Hub {
         do {
             #if DEBUG
                 if let showcase = Showcase.current {
-                    connection = ShowcaseConnection(showcase, listener: box)
+                    connection = try ShowcaseConnection(showcase, listener: box)
                 } else {
                     connection = try await identity(for: found.core).device().connect(core: found.core, listener: box)
                 }

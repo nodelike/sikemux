@@ -16,10 +16,13 @@ struct DiscoveredServer: Hashable, Sendable {
 struct ServerDiscoveryError: LocalizedError, Sendable {
     let message: String
     let statusCode: Int?
+    /// The server answered, but signing in there would not be safe.
+    let refused: Bool
 
-    init(_ message: String, statusCode: Int? = nil) {
+    init(_ message: String, statusCode: Int? = nil, refused: Bool = false) {
         self.message = message
         self.statusCode = statusCode
+        self.refused = refused
     }
 
     var errorDescription: String? { message }
@@ -97,8 +100,45 @@ struct AuthConfigDiscovery: Sendable {
         return try await fetchServerConfig(origin)
     }
 
-    /// Fetches and decodes `GET <origin>/v1/auth/config`.
+    /// Fetches `GET <origin>/v1/auth/config`. A server that names another address for itself is read again from there,
+    /// so nobody can answer for a server that isn't theirs.
     func fetchServerConfig(_ rawOrigin: String) async throws -> DiscoveredServer {
+        let asked = try await config(at: rawOrigin)
+        guard let own = asked.config.apiOrigin.flatMap(ServerId.canonicalOrigin), own != asked.origin else {
+            return try server(asked)
+        }
+        let named = try await config(at: own)
+        guard named.config.apiOrigin.flatMap(ServerId.canonicalOrigin) ?? own == own else {
+            throw ServerDiscoveryError(
+                String(
+                    localized:
+                        "\(ServerId.host(of: asked.origin)) gives a different address for itself. Ask your admin for the right one."
+                ), refused: true)
+        }
+        return try server(named)
+    }
+
+    /// Reads a server the phone already has. Nil when that address now belongs to another server.
+    func refreshedConfig(of serverId: ServerId, at origin: String) async throws -> AuthConfig? {
+        let found = try await fetchServerConfig(origin)
+        return found.serverId == serverId ? found.config : nil
+    }
+
+    private func server(_ read: (origin: String, config: AuthConfig)) throws -> DiscoveredServer {
+        guard let serverId = ServerId.fromOrigin(read.origin, defaultCloudOrigin: defaultCloudOrigin) else {
+            throw ServerDiscoveryError(String(localized: "Invalid server origin advertised by \(read.origin)."))
+        }
+        guard read.config.oidc?.staysOn(read.origin) ?? true else {
+            throw ServerDiscoveryError(
+                String(
+                    localized:
+                        "\(ServerId.host(of: read.origin)) sends sign-in to another address, so it isn't safe to use."),
+                refused: true)
+        }
+        return DiscoveredServer(origin: read.origin, serverId: serverId, config: read.config)
+    }
+
+    private func config(at rawOrigin: String) async throws -> (origin: String, config: AuthConfig) {
         guard let canonical = ServerId.canonicalOrigin(rawOrigin) else {
             throw ServerDiscoveryError(String(localized: "Invalid server URL: must be HTTPS (or localhost)."))
         }
@@ -106,17 +146,11 @@ struct AuthConfigDiscovery: Sendable {
             urlString: "\(canonical)/v1/auth/config",
             notFoundMessage: String(localized: "Could not reach Sikemux server at \(canonical).")
         )
-        let config: AuthConfig
         do {
-            config = try JSONDecoder().decode(AuthConfig.self, from: data)
+            return (canonical, try JSONDecoder().decode(AuthConfig.self, from: data))
         } catch {
             throw ServerDiscoveryError(String(localized: "Server at \(canonical) returned an unreadable auth config."))
         }
-        let advertisedOrigin = config.apiOrigin.flatMap(ServerId.canonicalOrigin) ?? canonical
-        guard let serverId = ServerId.fromOrigin(advertisedOrigin, defaultCloudOrigin: defaultCloudOrigin) else {
-            throw ServerDiscoveryError(String(localized: "Invalid server origin advertised by \(canonical)."))
-        }
-        return DiscoveredServer(origin: advertisedOrigin, serverId: serverId, config: config)
     }
 
     private func executeGet(urlString: String, notFoundMessage: String) async throws -> Data {

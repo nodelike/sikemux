@@ -110,7 +110,7 @@ struct AccountNote: View {
             Text(problem == nil ? "Looking for hosts on your account" : "Couldn't list the hosts on your account.")
                 .metaStyle(palette)
                 .multilineTextAlignment(.center)
-            if problem != nil { Chip(title: "Try again") { AccountHosts.shared.retry() } }
+            if problem != nil { Chip(title: "Try again") { ServerRegistry.shared.retryAllHosts() } }
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 24)

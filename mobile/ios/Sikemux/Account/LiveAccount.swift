@@ -11,6 +11,8 @@ final class LiveAccount {
         var deviceAdded: (String) -> Void
         /// The server took the hello, so the account is reachable again.
         var ready: () -> Void
+        /// The connection closed and the first try to reopen it failed.
+        var lost: () -> Void
         /// Called once; the connection stays closed after it.
         var gone: (RevokeReason) -> Void
     }
@@ -256,6 +258,7 @@ final class LiveAccount {
         } else {
             wait = AccountSession.backoff(attempt)
             if code == .overLimit { wait = max(wait, 30) }
+            if attempt == 1 { handlers.lost() }
             attempt += 1
         }
         retrying = Task { [weak self] in

@@ -1,13 +1,20 @@
 import SwiftUI
 
 enum ButtonKind {
-    case primary, neutral, danger, text
+    /// `accent` is the one step that moves a sign-in on.
+    case primary, accent, neutral, danger, text
+}
+
+extension EnvironmentValues {
+    /// Fields and buttons a little taller, for a screen that is only a short form.
+    @Entry var roomyControls = false
 }
 
 /// The app's full-width button, as the Mac draws its primary and neutral buttons.
 struct ActionButton<Lead: View>: View {
     @Environment(\.palette) private var palette
     @Environment(\.isEnabled) private var enabled
+    @Environment(\.roomyControls) private var roomy
     let title: String
     var kind: ButtonKind = .neutral
     /// Working on what the press started: a spinner takes the icon's place, and the button stays as bright.
@@ -23,15 +30,15 @@ struct ActionButton<Lead: View>: View {
                 } else {
                     lead.foregroundStyle(ink)
                 }
-                Text(LocalizedStringKey(title))
+                Text(phrase: title)
                     .font(Theme.ui(16, kind == .text ? .medium : .semibold))
                     .foregroundStyle(ink)
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 8)
-            .frame(maxWidth: .infinity, minHeight: kind == .text ? 44 : 50)
-            .background(RoundedRectangle(cornerRadius: Radius.row, style: .continuous).fill(fill))
-            .overlay(RoundedRectangle(cornerRadius: Radius.row, style: .continuous).strokeBorder(border, lineWidth: 1))
+            .frame(maxWidth: .infinity, minHeight: kind == .text ? 44 : roomy ? 52 : 50)
+            .background(shape.fill(fill))
+            .overlay(shape.strokeBorder(border, lineWidth: 1))
             .contentShape(Rectangle())
         }
         .buttonStyle(PressFade())
@@ -39,9 +46,14 @@ struct ActionButton<Lead: View>: View {
         .opacity(enabled ? 1 : 0.5)
     }
 
+    private var shape: RoundedRectangle {
+        RoundedRectangle(cornerRadius: roomy ? Radius.card : Radius.row, style: .continuous)
+    }
+
     private var fill: Color {
         switch kind {
         case .primary: palette.ink
+        case .accent: palette.accent
         case .neutral, .danger: palette.raised
         case .text: .clear
         }
@@ -50,6 +62,7 @@ struct ActionButton<Lead: View>: View {
     private var border: Color {
         switch kind {
         case .primary: palette.ink
+        case .accent: palette.accent
         case .neutral, .danger: palette.border
         case .text: .clear
         }
@@ -57,7 +70,7 @@ struct ActionButton<Lead: View>: View {
 
     private var ink: Color {
         switch kind {
-        case .primary: palette.ground
+        case .primary, .accent: palette.ground
         case .neutral: palette.ink
         case .danger: palette.danger
         case .text: palette.secondary
@@ -104,6 +117,7 @@ struct IconButton: View {
 /// A text field on the sunken surface, its border lit while it has the keyboard.
 struct Field: View {
     @Environment(\.palette) private var palette
+    @Environment(\.roomyControls) private var roomy
     let placeholder: String
     @Binding var text: String
     var icon: IconDef?
@@ -135,7 +149,7 @@ struct Field: View {
             .padding(.leading, icon == nil ? 14 : 0)
             .padding(.trailing, trailingRoom)
         }
-        .frame(height: 50)
+        .frame(height: roomy ? 52 : 50)
         .background(RoundedRectangle(cornerRadius: Radius.row, style: .continuous).fill(palette.sunken))
         .overlay(
             RoundedRectangle(cornerRadius: Radius.row, style: .continuous)

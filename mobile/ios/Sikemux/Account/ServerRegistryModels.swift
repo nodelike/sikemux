@@ -29,9 +29,13 @@ struct ServerSummary: Equatable, Identifiable, Sendable {
     let authMode: AuthMode
     let isCloud: Bool
     let isSignedIn: Bool
+    /// The server stopped taking the session; the person has not signed out.
+    let isExpired: Bool
     let userId: String?
     let userDisplayName: String?
     let status: AccountStatus?
+    /// Why the last read of its hosts failed, while it has.
+    let hostsProblem: String?
     let hostCount: Int
     let pushEnabled: Bool
     let oidcProviderLabel: String?

@@ -63,12 +63,22 @@ final class AccountSession {
         self.userId = userId
         HostJoins.shared.follow(userId)
         guard userId != nil else { return Fold.shared.follow(nil) }
+        #if DEBUG
+            if let cloud = ShowcaseServers.current?.cloud {
+                status = AccountStatus(showcase: cloud.state)
+                registered = true
+                AccountHosts.shared.pretend(Showcase.current?.paired ?? [])
+                Fold.shared.follow(userId)
+                return Fold.shared.open()
+            }
+        #endif
         live = LiveAccount(
             handlers: .init(
                 hostsChanged: { AccountHosts.shared.read() },
                 stashChanged: { StashStore.shared.changed() },
                 deviceAdded: { key in Task { await AccountSession.shared.askAbout(key) } },
                 ready: { AccountHosts.shared.retry() },
+                lost: { AccountHosts.shared.read() },
                 gone: { reason in
                     Task { await Leave.signOutHere(farewell: reason.farewell, confirmed: true) }
                 }
@@ -128,7 +138,7 @@ final class AccountSession {
         guard let userId, Fold.shared.gate == .open, !registering else { return }
         retrying?.cancel()
         registering = true
-        status = .registering
+        if attempt == 0 || status == nil { status = .registering }
         Task {
             do {
                 try await Fold.shared.askBeforeJoining(userId)
@@ -213,42 +223,61 @@ final class AccountHosts {
     private(set) var hosts: [WireDevice] = []
     /// Cloud hosts only, before merging additional self-hosted server planes.
     private(set) var cloudHosts: [WireDevice] = []
-    /// The server has answered since signing in.
+    /// A server has answered since signing in.
     private(set) var loaded = false
     /// Why the last read failed, while it has.
-    private(set) var problem: String?
+    var problem: String? { cloudProblem ?? (loaded ? nil : externalProblem) }
+    private(set) var cloudProblem: String?
     @ObservationIgnored private var reading = 0
-    @ObservationIgnored private var cloudLoaded = false
+    private(set) var cloudLoaded = false
+    private var externalProblem: String?
+    @ObservationIgnored private var externalLoaded = false
     @ObservationIgnored private var externalHosts: [WireDevice] = []
 
-    func read() {
+    @discardableResult
+    func read() -> Task<Void, Never> {
         reading += 1
         let current = reading
-        Task {
+        return Task {
             do {
                 let found = try await AccountCalls.hosts()
                 guard current == reading else { return }
                 cloudHosts = found
                 cloudLoaded = true
-                problem = nil
+                cloudProblem = nil
                 recompute()
                 ServerRegistry.shared.syncSnapshot()
                 HostJoins.shared.joinNew()
             } catch {
                 guard current == reading else { return }
-                problem = Sikemux.problem(error)
+                cloudProblem = Sikemux.problem(error)
             }
         }
     }
 
     /// Reads the hosts again, unless the last read worked; the live connection keeps a good list current.
     func retry() {
-        if !cloudLoaded || problem != nil { read() }
+        if !cloudLoaded || cloudProblem != nil { read() }
     }
 
+    #if DEBUG
+        func pretend(_ paired: [PairedDevice]) {
+            cloudHosts = paired.filter { $0.owningServerId == .cloud }.map {
+                WireDevice(
+                    key: $0.core, role: .host, name: $0.displayName, platform: .macos,
+                    createdAt: "2026-11-01T09:00:00.000Z")
+            }
+            cloudLoaded = true
+            recompute()
+            ServerRegistry.shared.syncSnapshot()
+        }
+    #endif
+
     /// Merges hosts from additional self-hosted `ServerRegistry` planes so existing screens see every host.
-    func setExternalHosts(_ extra: [WireDevice]) {
-        externalHosts = extra
+    func setExternalHosts(of planes: [ServerPlane]) {
+        externalHosts = planes.flatMap(\.hosts)
+        externalLoaded = planes.contains(where: \.hostsLoaded)
+        externalProblem = planes.lazy.compactMap(\.hostsProblem).first
         recompute()
     }
 
@@ -256,7 +285,7 @@ final class AccountHosts {
         reading += 1
         cloudHosts = []
         cloudLoaded = false
-        problem = nil
+        cloudProblem = nil
         recompute()
         ServerRegistry.shared.syncSnapshot()
     }
@@ -268,7 +297,7 @@ final class AccountHosts {
             merged.append(host)
         }
         hosts = merged
-        loaded = cloudLoaded || !externalHosts.isEmpty
+        loaded = cloudLoaded || externalLoaded
     }
 }
 
@@ -287,15 +316,12 @@ enum Leave {
         if let leaving { return await leaving.value }
         let run = Task {
             AccountSession.shared.follow(nil)
-            let othersSignedIn = ServerRegistry.shared.planes.contains { !$0.serverId.isCloud && $0.isSignedIn }
-            if othersSignedIn {
+            let others = ServerRegistry.shared.planes.contains { !$0.isCloud && $0.hasAccount }
+            if others {
                 await Notify.shared.forget(serverId: .cloud)
+                StashShared.setKey(nil, serverId: ServerId.cloud.rawValue)
             } else {
-                await Notify.shared.forget()
-                ShareExtension.signOut()
-                Glances.signOut()
-                StashStore.shared.forget()
-                await Lock.shared.turnOff()
+                await forgetPhone()
             }
             await withTaskGroup(of: Void.self) { group in
                 for device in Hub.shared.devices where device.owningServerId.isCloud {
@@ -306,7 +332,7 @@ enum Leave {
             if !confirmed { await Identity.shared.rotateKey() }
             await Account.shared.signOut()
             ServerRegistry.shared.syncSnapshot()
-            if othersSignedIn {
+            if others {
                 ShareExtension.signIn()
             } else {
                 Router.shared.root()
@@ -315,6 +341,15 @@ enum Leave {
         leaving = run
         await run.value
         leaving = nil
+    }
+
+    /// Forgets what the phone keeps for whoever uses it, as the last account on it leaves.
+    static func forgetPhone() async {
+        await Notify.shared.forget()
+        ShareExtension.signOut()
+        Glances.signOut()
+        StashStore.shared.forget()
+        await Lock.shared.turnOff()
     }
 
     /// Takes this phone off the account first, so hosts hear of it, then leaves. Throws when the server could not

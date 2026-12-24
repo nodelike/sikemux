@@ -186,6 +186,15 @@ struct OidcAuthConfig: Codable, Hashable, Sendable {
     func resolvedLogoutUrl(apiOrigin: URL) -> URL? {
         URL(string: resolvedLogoutUrl(apiOrigin: apiOrigin.absoluteString))
     }
+
+    /// Whether signing in, and everything sent afterwards, goes only to the server itself.
+    func staysOn(_ origin: String) -> Bool {
+        [
+            resolvedAuthorizeUrl(apiOrigin: origin), resolvedMobileExchangeUrl(apiOrigin: origin),
+            resolvedRefreshUrl(apiOrigin: origin), resolvedLogoutUrl(apiOrigin: origin),
+        ]
+        .allSatisfy { ServerId.canonicalOrigin($0) == origin }
+    }
 }
 
 struct PushConfig: Codable, Hashable, Sendable {
