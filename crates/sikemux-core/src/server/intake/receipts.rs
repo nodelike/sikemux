@@ -1212,6 +1212,15 @@ pub(crate) fn resolve_chief_project_id(core: &Core, target: &str) -> String {
     target.to_owned()
 }
 
+/// A thought's words with the files dropped with it listed under them, as Work holds only words.
+pub(super) fn with_files(words: &str, files: &[String]) -> String {
+    if files.is_empty() {
+        return words.to_owned();
+    }
+    let listed: Vec<String> = files.iter().map(|path| format!("- {path}")).collect();
+    format!("{words}\n\nAttached files:\n{}", listed.join("\n"))
+}
+
 /// Executes Stage 2 delivery into existing Sikemux Core primitives (`chief`, `chat`, `board`, `person_calls`).
 pub(crate) async fn dispatch_part_live(
     core: &Arc<Core>,
@@ -1305,7 +1314,7 @@ pub(crate) async fn dispatch_part_live(
             };
             let adding = Adding {
                 title: title.clone(),
-                details: part.cleaned_segment.clone(),
+                details: with_files(&part.cleaned_segment, attachments),
                 thought_dump: Some(ThoughtDumpKey {
                     dump_id: dump_id.to_owned(),
                     part_idx: part.part_idx,

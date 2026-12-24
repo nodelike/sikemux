@@ -19,6 +19,7 @@ use sikemux_pty::validate_pty_dimensions;
 use tokio::sync::mpsc;
 
 use crate::server::changed::What;
+use sikemux_view::intake::THOUGHTS_OWNER;
 use sikemux_wire::protocol::{ask, encode_lines, Request, RequestId, SessionId};
 
 use super::access::{self, Peer, Rule};
@@ -487,8 +488,7 @@ pub(super) async fn run(
                     .clone()
                     .ok_or_else(|| CoreError::from("this host has nowhere to keep files"));
                 let open = core.chats().running(&agent_id).map(drop).or_else(|error| {
-                    core.open_agents()
-                        .contains(&agent_id)
+                    (agent_id == THOUGHTS_OWNER || core.open_agents().contains(&agent_id))
                         .then_some(())
                         .ok_or(error)
                 });

@@ -2,6 +2,9 @@
 
 use serde::{Deserialize, Serialize};
 
+/// What `attachFile` takes in an agent's place for a file going with a thought, which has none.
+pub const THOUGHTS_OWNER: &str = "thoughts:";
+
 /// Origin surface that captured the thought dump.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

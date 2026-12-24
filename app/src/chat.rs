@@ -121,7 +121,7 @@ mod workbench;
 mod worktree;
 
 pub use attach::lasting;
-pub(crate) use attach::{drop_hint, takes_drops};
+pub(crate) use attach::{carried_files, drop_hint, takes_drops};
 pub use composing::{dictate, ComposeStage, ComposerView, Composing, Sent};
 pub(crate) use composing::{drafting, mounted};
 pub(crate) use mention::{AGENT, FILE, TRACKED};
@@ -129,6 +129,7 @@ pub(crate) use meta::clock;
 pub use pane::pane;
 pub use questions::{question_keys, Answering, Question};
 pub use row_state::ChatRow;
+pub(crate) use rows::ROW_SIDE;
 
 const LONG_TEXT: usize = 20_000;
 const CHAT_RESTS_AFTER: Duration = Duration::from_secs(60);
