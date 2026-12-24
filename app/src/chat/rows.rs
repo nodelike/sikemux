@@ -9,8 +9,8 @@ use super::*;
 use crate::calls::answered::{self, Answered};
 use crate::ui::Clicks;
 use sikemux_view::chat::{
-    ChiefWeek, DeliverableSet, GoalMoment, PageRef, TaskNotice, ToolCall, TriggerFired, WorkDid,
-    WorkKind, REPLY_URI,
+    ChatMessage, ChiefWeek, DeliverableSet, GoalMoment, PageRef, TaskNotice, ToolCall,
+    TriggerFired, WorkDid, WorkKind, REPLY_URI,
 };
 use sikemux_view::prefs::ChatDetail;
 use sikemux_view::slice::SliceState;
@@ -227,28 +227,66 @@ pub(super) fn row(
         && !segments.is_empty()
         && segments.iter().all(|(tucked, _)| *tucked);
     let word = word_column(rows, ix);
+    let says_something = |group: &Shown| match group {
+        Shown::Part(part @ ChatPart::Text { .. }) if !user => {
+            let restored = looks
+                .reading
+                .opened
+                .contains(&left_out_key(row))
+                .then(|| row.restored(part.id()))
+                .flatten();
+            restored
+                .or_else(|| row.doc(part.id()))
+                .is_some_and(|doc| !doc.markdown.blocks().is_empty())
+        }
+        _ => true,
+    };
+    let segments: Vec<(bool, Option<String>, Vec<Shown>)> = (segments.into_iter())
+        .map(|(tucked_away, shown)| {
+            let first = shown.first().map(|part| part.id().to_owned());
+            let mut groups = runs(shown.into_iter(), fold.is_some() && !tucked_away);
+            groups.retain(says_something);
+            (tucked_away, first, groups)
+        })
+        .collect();
+    let traces: Vec<bool> = (segments.iter())
+        .flat_map(|(_, _, groups)| groups)
+        .map(|group| matches!(group, Shown::Trace(_)))
+        .collect();
+    let under_line = summary.is_some() || live_head.is_some();
+    let away = |message: &ChatMessage, at: usize, part: &ChatPart| {
+        let at = at as u64;
+        match (&message.team, &message.fold) {
+            (Some(team), _) => !team_open && !team.shown.contains(&at),
+            (None, Some(fold)) => folded && !fold.shown.contains(&at),
+            (None, None) => folded && tucked_while_live(part),
+        }
+    };
+    // How the trace at `at` among the row's groups meets the ones around it, here or in the
+    // rows before and after.
+    let meets = |at: usize| {
+        let traced = |at: Option<usize>| at.and_then(|at| traces.get(at)).copied();
+        let last = at + 1 == traces.len();
+        trace::Meets {
+            above: match traced(at.checked_sub(1)) {
+                Some(more) => more.then_some(PART_GAP / 2.),
+                None if under_line => Some(PART_GAP),
+                None => trace_joins(rows, ix, false, &away).then_some(ROW_PAD),
+            },
+            below: match traced(Some(at + 1)) {
+                Some(more) => more.then_some(PART_GAP / 2.),
+                None => trace_joins(rows, ix, true, &away).then_some(ROW_PAD),
+            },
+            live: last && looks.reading.running.get() && ix + 1 == rows.len(),
+        }
+    };
     let mut parts: Vec<AnyElement> = Vec::new();
-    for (tucked_away, shown) in segments {
-        let first = shown.first().map(|part| part.id().to_owned());
-        let groups = runs(shown.into_iter(), fold.is_some() && !tucked_away);
+    let mut at = 0;
+    for (tucked_away, first, groups) in segments {
         let mut drawn = Vec::with_capacity(groups.len());
         for group in groups {
-            if let Shown::Part(part @ ChatPart::Text { .. }) = &group {
-                if !user {
-                    let restored = looks
-                        .reading
-                        .opened
-                        .contains(&left_out_key(row))
-                        .then(|| row.restored(part.id()))
-                        .flatten();
-                    if restored
-                        .or_else(|| row.doc(part.id()))
-                        .is_none_or(|doc| doc.markdown.blocks().is_empty())
-                    {
-                        continue;
-                    }
-                }
-            }
+            let here = at;
+            at += 1;
             drawn.push(match group {
                 Shown::Part(ChatPart::Notice { notice, .. })
                     if let Some(card) = notice
@@ -263,7 +301,9 @@ pub(super) fn row(
                     .child(self::part(row, part, user, pen, looks, window, cx))
                     .into_any_element(),
                 Shown::Part(part) => self::part(row, part, user, pen, looks, window, cx),
-                Shown::Trace(work) => trace::block(row, &work, word, pen, looks, window, cx),
+                Shown::Trace(work) => {
+                    trace::block(row, &work, meets(here), word, pen, looks, window, cx)
+                }
                 Shown::Sent(part, call) => {
                     sent_letter(row, part.id(), call, pen, looks, window, cx)
                 }
@@ -278,21 +318,31 @@ pub(super) fn row(
             continue;
         }
         let key = format!("work-parts:{}:{}", message.id, first.unwrap_or_default());
-        parts.push(tucked(key, work_shown, folded, drawn, window, cx));
+        parts.push(tucked_work(key, work_shown, folded, drawn, window, cx));
     }
     let wake = stretch
         .filter(|_| work_shown > 0.)
         .and_then(|fold| Some((fold, looks.reading.row_index.wake(rows, fold, &message.id)?)));
     let said = !parts.is_empty();
-    // The spine runs unbroken from one wake's row into the next, so a row gives up its own
+    // The rail runs unbroken from one wake's row into the next, so a row gives up its own
     // space above and below where a wake takes its place.
     let leads = wake.is_some() && summary.is_none();
     let trails = wake.is_some_and(|(_, (_, _, last))| !last) && !said;
     let trace_alone = leads && !said;
-    if let Some((fold, found)) = wake {
+    if let Some((fold, (wake, first, last))) = wake {
         let width =
             (pen.width()).map(|width| width.min(super::column::rows(cx)) - px(2. * ROW_SIDE));
-        let drawn = stretch::wake(rows, ix, fold, found, width, looks, window, cx);
+        let ends = last || said;
+        let drawn = stretch::wake(
+            rows,
+            ix,
+            fold,
+            (wake, first, ends),
+            width,
+            looks,
+            window,
+            cx,
+        );
         let drawn = match trace_alone {
             true => drawn,
             false => {
@@ -460,9 +510,9 @@ pub(super) fn row(
                             .flex()
                             .justify_end()
                     } else {
-                        let given_up = 5. * (1. - work_shown);
-                        row.pt(px(if leads { given_up } else { 5. }))
-                            .pb(px(if trails { given_up } else { 5. }))
+                        let given_up = ROW_PAD * (1. - work_shown);
+                        row.pt(px(if leads { given_up } else { ROW_PAD }))
+                            .pb(px(if trails { given_up } else { ROW_PAD }))
                     }
                 })
                 .when(ix == 0 && !looks.reading.earlier_lost, |row| {
@@ -525,9 +575,39 @@ pub(super) const LATEST_RISE: f32 = 6.;
 
 pub(super) const PART_GAP: f32 = 10.;
 
+/// The space over and under what an agent's row holds.
+const ROW_PAD: f32 = 5.;
+
 /// Parts a finished turn folds away, drawn `shown` of the way open; the gap after them folds
 /// with them, so nothing below moves once they are gone.
 pub(super) fn tucked(
+    key: String,
+    shown: f32,
+    closing: bool,
+    parts: Vec<AnyElement>,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    tucked_below(0., key, shown, closing, parts, window, cx)
+}
+
+/// Work tucked under the line it folds behind. Its slot holds the gap between them too, so the
+/// rail that hangs from the line is there from the first frame it opens.
+fn tucked_work(
+    key: String,
+    shown: f32,
+    closing: bool,
+    parts: Vec<AnyElement>,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    tucked_below(PART_GAP, key, shown, closing, parts, window, cx)
+}
+
+/// `parts` in a slot that opens and closes, which also holds the `above` it stands clear of
+/// what is over it.
+fn tucked_below(
+    above: f32,
     key: String,
     shown: f32,
     closing: bool,
@@ -540,6 +620,7 @@ pub(super) fn tucked(
         .flex()
         .flex_col()
         .gap(px(PART_GAP))
+        .pt(px(above))
         .pb(px(PART_GAP))
         .min_w_0()
         .children(parts);
@@ -549,7 +630,8 @@ pub(super) fn tucked(
     };
     div()
         .min_w_0()
-        .mb(px(-PART_GAP))
+        .mt(px(-above))
+        .mb(px(above * (1. - shown) - PART_GAP))
         .child(slot)
         .into_any_element()
 }
@@ -1287,6 +1369,65 @@ fn traced(part: &ChatPart) -> bool {
                 ..
             }
     )
+}
+
+/// Whether the trace row `ix` ends on runs into the next row of its turn that draws anything,
+/// or with `down` false, whether the one it starts with runs on from the row before. `away`
+/// says which parts are folded out of sight.
+fn trace_joins(
+    rows: &[ChatRow],
+    ix: usize,
+    down: bool,
+    away: &impl Fn(&ChatMessage, usize, &ChatPart) -> bool,
+) -> bool {
+    let same_turn = |above: &ChatMessage, below: &ChatMessage| {
+        above.role == ChatRole::Assistant
+            && below.role == ChatRole::Assistant
+            && above.meta.is_none()
+            && below.opens_turn.is_none()
+            && above.fold.as_ref().map(|fold| &fold.id) == below.fold.as_ref().map(|fold| &fold.id)
+            && above.team.as_ref().map(|team| &team.id) == below.team.as_ref().map(|team| &team.id)
+    };
+    // Whether what a row draws nearest to row `ix` is a trace, if it draws anything.
+    let traced_edge = |message: &ChatMessage| {
+        let mut drawn = (message.parts.iter().enumerate()).filter(|&(at, part)| match part {
+            ChatPart::Thought { text, .. } | ChatPart::Text { text, .. }
+                if text.trim().is_empty() =>
+            {
+                false
+            }
+            part => !away(message, at, part),
+        });
+        let (at, part) = if down {
+            drawn.next()
+        } else {
+            drawn.next_back()
+        }?;
+        let apart = (message.fold.as_ref()).is_some_and(|fold| fold.shown.contains(&(at as u64)));
+        let group = runs(std::iter::once(part), apart).pop();
+        Some(matches!(group, Some(Shown::Trace(_))))
+    };
+    let mut near = ix;
+    loop {
+        let far = if down {
+            near.checked_add(1)
+        } else {
+            near.checked_sub(1)
+        };
+        let beside =
+            far.and_then(|far| Some((far, &rows.get(near)?.message, &rows.get(far)?.message)));
+        let Some((far, here, beside)) = beside else {
+            return false;
+        };
+        let (above, below) = if down { (here, beside) } else { (beside, here) };
+        if !same_turn(above, below) {
+            return false;
+        }
+        if let Some(traced) = traced_edge(beside) {
+            return traced;
+        }
+        near = far;
+    }
 }
 
 /// The column the calls' words get in the trace row `ix` is part of: cut for the longest

@@ -1,13 +1,18 @@
-//! The flat trace a turn's work opens onto: each call as one line off a hairline spine, its
+//! The flat trace a turn's work opens onto: each call as one line off a hairline rail, its
 //! icon and word in the colour of what it did, and the agent's thoughts between them as plain
-//! quiet prose. A turn's folded work, work still running and a quiet stretch's wakes all draw
-//! their lines here, so they read alike.
+//! quiet prose. A dot on the rail marks each thought, a tick that fades out reaches for each
+//! call, and the rail itself fades out where the work ends. A turn's folded work, work still
+//! running and a quiet stretch's wakes all draw their lines here, so they read alike.
+
+use std::cell::RefCell;
+use std::rc::Rc;
 
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
-    div, px, AnyElement, App, Div, FontWeight, Hsla, InteractiveElement, IntoElement,
-    ParentElement, Pixels, SharedString, StatefulInteractiveElement, Styled, TextRun, Window,
+    canvas, div, fill, linear_color_stop, linear_gradient, point, px, AnyElement, App, Background,
+    Bounds, Canvas, Div, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, Pixels,
+    SharedString, StatefulInteractiveElement, Styled, TextRun, Window,
 };
 use gpui_transcript::Pen;
 use sikemux_view::chat::{ChatPart, NamedAgent, SubagentState};
@@ -17,7 +22,7 @@ use super::{tools, ChatRow, Drawn};
 use crate::theme::{self, Tokens, TEXT_2XS, TEXT_2XS_H, TEXT_3XS_H, TEXT_XS};
 use crate::ui::{self, Clicks};
 
-/// The spine's column, as wide as the mark on the line the work folds behind so the spine
+/// The rail's column, as wide as the mark on the line the work folds behind so the rail
 /// drops from it, and the space between it and what hangs off it.
 pub(super) const RAIL: f32 = 17.;
 pub(super) const RAIL_GAP: f32 = 8.;
@@ -35,8 +40,21 @@ const THOUGHT_LINE: f32 = 18.;
 const THOUGHT_LINES: usize = 2;
 /// A tool's detail is indented 33 by its own drawing.
 const DETAIL_OWN_INDENT: f32 = 33.;
-/// How far past its own box a block's spine runs, to meet the one in the row before and after.
-const SPINE_REACH: f32 = 5.;
+/// The space over a thought that something came before.
+const THOUGHT_ABOVE: f32 = 10.;
+/// The dot beside a thought, and how much of the rail is left out around it.
+const DOT: f32 = 5.;
+const DOT_GAP: f32 = 11.;
+/// How long the tick from the rail towards a call is.
+const TICK: f32 = 9.;
+/// The middle of a line's first row of words, from its top.
+const LINE_MIDDLE: f32 = 11.5;
+/// Over how much of its end the rail fades out, and how far past the last line it does.
+const FADE: f32 = 44.;
+pub(super) const TAIL: f32 = 6.;
+/// How far a line's hover fill reaches past its words.
+const BLEED: f32 = 6.;
+const LINE_GROUP: &str = "trace-line";
 
 /// How wide the column of the calls' words is: cut for the longest of them, so what the calls
 /// were about starts on one line down the trace.
@@ -55,11 +73,34 @@ pub(super) fn timed(time: Option<AnyElement>) -> Div {
     div().min_w(px(TOOK)).flex().justify_end().children(time)
 }
 
-/// A run of a turn's work as a trace: its thoughts and calls one to a line off a spine, and
+/// How a block of a trace meets what is around it.
+#[derive(Clone, Copy)]
+pub(super) struct Meets {
+    /// How far over the block its rail starts; it starts at the first line's mark without.
+    pub(super) above: Option<f32>,
+    /// How far under it the rail runs into more of the same trace; it fades out without.
+    pub(super) below: Option<f32>,
+    /// Whether the block's last line is what the agent is doing now.
+    pub(super) live: bool,
+}
+
+/// What stands on the rail beside a line.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Mark {
+    Dot,
+    Tick,
+}
+
+/// Where the rail leaves room for the dots on it, known once the lines are laid out.
+pub(super) type Dots = Rc<RefCell<Vec<Pixels>>>;
+
+/// A run of a turn's work as a trace: its thoughts and calls one to a line off a rail, and
 /// anything else among them as it is drawn elsewhere.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn block(
     row: &ChatRow,
     parts: &[&ChatPart],
+    meets: Meets,
     word: f32,
     pen: &Pen,
     looks: &Drawn,
@@ -70,40 +111,157 @@ pub(super) fn block(
         width.min(super::column::rows(cx)) - px(2. * super::ROW_SIDE + RAIL + RAIL_GAP)
     });
     let named = &row.message.named;
-    let lines: Vec<AnyElement> = (parts.iter())
-        .filter_map(|part| match part {
-            ChatPart::Thought { id, text, .. } => {
-                let said = sikemux_markdown::words(text);
-                let said = said.trim();
-                (!said.is_empty()).then(|| thought(id, said, width, looks, window, cx))
+    let last = parts.len().saturating_sub(1);
+    let lines: Vec<(Mark, AnyElement)> = (parts.iter().enumerate())
+        .filter_map(|(at, part)| {
+            let live = meets.live && at == last;
+            match part {
+                ChatPart::Thought { id, text, .. } => {
+                    let said = sikemux_markdown::words(text);
+                    let said = said.trim();
+                    (!said.is_empty())
+                        .then(|| (Mark::Dot, thought(id, said, live, width, looks, window, cx)))
+                }
+                ChatPart::Tool { .. } => call(
+                    &row.message.id,
+                    part,
+                    named,
+                    None,
+                    live,
+                    word,
+                    looks,
+                    window,
+                    cx,
+                )
+                .map(|call| (Mark::Tick, call)),
+                part => {
+                    let part = super::rows::part(row, part, false, pen, looks, window, cx);
+                    Some((Mark::Tick, part))
+                }
             }
-            ChatPart::Tool { .. } => {
-                call(&row.message.id, part, named, None, word, looks, window, cx)
-            }
-            part => Some(super::rows::part(row, part, false, pen, looks, window, cx)),
         })
         .collect();
     if lines.is_empty() {
         return div().into_any_element();
     }
+    let (lines, dots) = stack(lines);
     div()
         .relative()
         .w_full()
         .min_w_0()
         .pl(px(RAIL + RAIL_GAP))
+        .child(
+            rail(dots, meets.below.is_none(), looks.rule)
+                .absolute()
+                .top(px(meets.above.map_or(LINE_MIDDLE - 0.5, |above| -above)))
+                .bottom(px(-meets.below.unwrap_or(TAIL)))
+                .left(px((RAIL - 1.) / 2.)),
+        )
+        .child(lines)
+        .into_any_element()
+}
+
+/// A trace's lines one under the other, each thought set a little apart from what came before
+/// it, and where their dots stand for the rail beside them.
+pub(super) fn stack(lines: Vec<(Mark, AnyElement)>) -> (Div, Dots) {
+    let dots = Dots::default();
+    let marks: Vec<Mark> = lines.iter().map(|(mark, _)| *mark).collect();
+    let found = dots.clone();
+    let lines = (lines.into_iter().enumerate()).map(|(at, (mark, line))| match mark {
+        Mark::Dot if at > 0 => div()
+            .min_w_0()
+            .mt(px(THOUGHT_ABOVE))
+            .child(line)
+            .into_any_element(),
+        _ => line,
+    });
+    let stack = div()
         .flex()
         .flex_col()
-        .child(
-            div()
-                .absolute()
-                .top(px(-SPINE_REACH))
-                .bottom(px(-SPINE_REACH))
-                .left(px((RAIL - 1.) / 2.))
-                .w(px(1.))
-                .bg(looks.rule),
-        )
+        .min_w_0()
         .children(lines)
-        .into_any_element()
+        .on_children_prepainted(move |lines, _, _| {
+            *found.borrow_mut() = (lines.iter().zip(&marks))
+                .filter(|(_, mark)| **mark == Mark::Dot)
+                .map(|(line, _)| line.top() + px(LINE_MIDDLE))
+                .collect();
+        });
+    (stack, dots)
+}
+
+/// The hairline a trace's lines hang off, left open around `dots`, and fading out at its foot
+/// where the trace ends.
+pub(super) fn rail(dots: Dots, fades: bool, rule: Hsla) -> Canvas<()> {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let foot = bounds.bottom();
+            let solid = foot - px(if fades { FADE } else { 0. });
+            let ink = |at: Pixels| match at > solid {
+                true => rule.opacity(((foot - at) / px(FADE)).clamp(0., 1.)),
+                false => rule,
+            };
+            let mut stroke = |from: Pixels, to: Pixels| {
+                let (from, to) = (from.max(bounds.top()), to.min(foot));
+                if from < to {
+                    let ends = point(bounds.left(), from);
+                    let ends = Bounds::from_corners(ends, point(bounds.right(), to));
+                    window.paint_quad(fill(ends, fading(180., ink(from), ink(to))));
+                }
+            };
+            let mut from = bounds.top();
+            for dot in dots.borrow().iter() {
+                let to = *dot - px(DOT_GAP / 2.);
+                stroke(from, to.min(solid));
+                stroke(from.max(solid), to);
+                from = *dot + px(DOT_GAP / 2.);
+            }
+            stroke(from, solid);
+            stroke(from.max(solid), foot);
+        },
+    )
+    .w(px(1.))
+}
+
+fn fading(angle: f32, from: Hsla, to: Hsla) -> Background {
+    linear_gradient(
+        angle,
+        linear_color_stop(from, 0.),
+        linear_color_stop(to, 1.),
+    )
+}
+
+/// `mark` on the rail beside the line it is a child of, in the accent while the line is what
+/// the agent is doing now.
+fn marked(mark: Mark, live: bool, looks: &Drawn) -> Div {
+    let from_rail = |at: f32| px(at - RAIL - RAIL_GAP + BLEED);
+    match mark {
+        Mark::Dot => div()
+            .absolute()
+            .left(from_rail((RAIL - DOT) / 2.))
+            .top(px(LINE_MIDDLE - DOT / 2.))
+            .size(px(DOT))
+            .rounded_full()
+            .bg(if live { looks.accent } else { looks.quiet }),
+        Mark::Tick => {
+            let clear = |ink: Hsla| fading(90., ink, ink.opacity(0.));
+            let tick = div()
+                .absolute()
+                .left(from_rail((RAIL + 1.) / 2.))
+                .top(px(LINE_MIDDLE - 0.5))
+                .w(px(TICK))
+                .h(px(1.));
+            if live {
+                return tick.bg(clear(looks.accent.opacity(0.7)));
+            }
+            let lit = Hsla {
+                a: 0.38,
+                ..looks.ink
+            };
+            tick.bg(clear(looks.rule))
+                .group_hover(LINE_GROUP, move |tick| tick.bg(clear(lit)))
+        }
+    }
 }
 
 /// One call as a line: its icon and word in the colour of what it did, what it was about, and
@@ -115,6 +273,7 @@ pub(super) fn call(
     part: &ChatPart,
     named: &[NamedAgent],
     verb: Option<&str>,
+    live: bool,
     word: f32,
     looks: &Drawn,
     window: &mut Window,
@@ -142,8 +301,14 @@ pub(super) fn call(
         )
         .child(timed(flat.time));
     let hover = looks.hover;
-    let line = line(lead, about.flex_1(), Some(end), looks)
-        .id(SharedString::from(format!("trace-call:{id}")));
+    let line = line(
+        (Mark::Tick, live),
+        Some(lead),
+        about.flex_1(),
+        Some(end),
+        looks,
+    )
+    .id(SharedString::from(format!("trace-call:{id}")));
     let line = match flat.toggle {
         None => line.into_any_element(),
         Some(toggle) => line
@@ -217,7 +382,7 @@ pub(super) fn subagent_line(
         session.to_owned(),
         looks.hover,
     );
-    line(lead, value, Some(end), looks)
+    line((Mark::Tick, false), Some(lead), value, Some(end), looks)
         .id(SharedString::from(format!("trace-subagent:{session}")))
         .cursor_pointer()
         .hover(move |line| line.bg(hover))
@@ -259,12 +424,21 @@ pub(super) fn lead(icon: Option<AnyElement>, said: String, tint: Hsla, word: f32
         )
 }
 
-/// A line of the trace, set in the mono a call is: what it starts with, what it was, and what
-/// stands at its end in one column down the trace.
-pub(super) fn line(lead: Div, value: Div, end: Option<Div>, looks: &Drawn) -> Div {
+/// A line of the trace, set in the mono a call is: its mark on the rail and whether it is what
+/// the agent is doing now, what it starts with, what it was, and what stands at its end in one
+/// column down the trace.
+pub(super) fn line(
+    (mark, live): (Mark, bool),
+    lead: Option<Div>,
+    value: Div,
+    end: Option<Div>,
+    looks: &Drawn,
+) -> Div {
     div()
-        .mx(px(-6.))
-        .px(px(6.))
+        .group(LINE_GROUP)
+        .relative()
+        .mx(px(-BLEED))
+        .px(px(BLEED))
         .flex()
         .items_start()
         .gap(px(ENTRY_GAP))
@@ -272,7 +446,8 @@ pub(super) fn line(lead: Div, value: Div, end: Option<Div>, looks: &Drawn) -> Di
         .rounded(theme::radius_2())
         .font_family(theme::mono_font())
         .text_size(theme::ui_text(TEXT_2XS))
-        .child(lead)
+        .child(marked(mark, live, looks))
+        .children(lead)
         .child(value)
         .children(end.map(|end| {
             end.flex_none()
@@ -287,11 +462,12 @@ pub(super) fn line(lead: Div, value: Div, end: Option<Div>, looks: &Drawn) -> Di
         }))
 }
 
-/// A thought: plain quiet prose with no label, starting where a call's word does and held to
+/// A thought: plain quiet prose with no label, starting where a call's icon does and held to
 /// two lines until the reader asks for more of it.
 pub(super) fn thought(
     part: &str,
     text: &str,
+    live: bool,
     width: Option<Pixels>,
     looks: &Drawn,
     window: &mut Window,
@@ -302,8 +478,7 @@ pub(super) fn thought(
     let whole = super::detail::current(cx) == ChatDetail::Full;
     let opened = looks.reading.opened.contains(&key);
     let text = SharedString::from(text.to_owned());
-    let lead = ICON + ENTRY_GAP;
-    let long = !whole && runs_past(&text, width.map(|width| width - px(lead)), window);
+    let long = !whole && runs_past(&text, width, window);
     let value = div()
         .flex_1()
         .min_w_0()
@@ -347,7 +522,7 @@ pub(super) fn thought(
             .test_support()
             .into_any_element()
     });
-    line(div().w(px(ICON)).flex_none(), value, None, looks)
+    line((Mark::Dot, live), None, value, None, looks)
         .children(more)
         .into_any_element()
 }
