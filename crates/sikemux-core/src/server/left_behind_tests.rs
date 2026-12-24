@@ -438,12 +438,16 @@ async fn landed_onto_pr_base_or_pushed_to_origin_suppresses_false_nags() {
 
     let repo = root.path().join("repo");
     std::fs::create_dir_all(&repo).unwrap();
-    let project = project(&core, &repo).await;
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["commit", "-q", "--allow-empty", "-m", "start"]);
     git(
         &repo,
         &["remote", "add", "origin", origin.to_str().unwrap()],
     );
     git(&repo, &["push", "-q", "-u", "origin", "main"]);
+    let project = crate::server::workspace::add_project(&core, AddProjectParams::at(repo.clone()))
+        .await
+        .expect("the project");
     let path = project.path.to_string_lossy().into_owned();
 
     // Create lead's unmerged PR branch off main.

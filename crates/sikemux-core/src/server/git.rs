@@ -456,6 +456,9 @@ pub(crate) fn follow_projects(core: &Core) {
             refresh_hosts(&core, projects);
         }
         if git_config_moved(paths.as_deref()) {
+            for project in projects {
+                core.landing().forget(project);
+            }
             refresh_identities(&core, projects.iter().map(PathBuf::from).collect());
         }
         if let Some(project) = projects.first() {
