@@ -364,20 +364,61 @@ pub async fn remove_left(core: &Arc<Core>, repo: &Path, tree: &Path, work: Work)
 }
 
 fn held_now(core: &Core, tree: &Path) -> Option<String> {
-    let reopening =
-        (core.build_outputs().reopening.locked().iter()).any(|cwd| cwd.starts_with(tree));
+    let real_tree = resolve_path(tree);
+    let reopening = (core.build_outputs().reopening.locked().iter())
+        .any(|cwd| path_within(cwd, tree, real_tree.as_deref()));
     if reopening {
         return Some("an agent being reopened or woken".into());
     }
     (core.workspaces().agent_ids().into_iter())
         .filter_map(|id| core.workspaces().agent(&id))
-        .find(|agent| works_in(agent, tree) && !rests(core, agent))
+        .find(|agent| works_in_resolved(agent, tree, real_tree.as_deref()) && !rests(core, agent))
         .map(|agent| agent.id)
 }
 
+/// Resolves symlinks for `path`, falling back to the nearest existing ancestor so non-existent
+/// subpaths inside a symlinked checkout still compare against its canonical root.
+pub(super) fn resolve_path(path: &Path) -> Option<PathBuf> {
+    if let Ok(real) = sikemux_process::files::real_path(path) {
+        return Some(real);
+    }
+    let mut tail = Vec::new();
+    let mut cursor = path;
+    while let Some(name) = cursor.file_name() {
+        tail.push(name.to_os_string());
+        cursor = cursor.parent()?;
+        if let Ok(mut real) = sikemux_process::files::real_path(cursor) {
+            for part in tail.into_iter().rev() {
+                real.push(part);
+            }
+            return Some(real);
+        }
+    }
+    None
+}
+
+pub(super) fn path_within(path: &Path, root: &Path, real_root: Option<&Path>) -> bool {
+    if path.starts_with(root) || real_root.is_some_and(|real| path.starts_with(real)) {
+        return true;
+    }
+    let Some(real_path) = resolve_path(path) else {
+        return false;
+    };
+    real_path.starts_with(root) || real_root.is_some_and(|real| real_path.starts_with(real))
+}
+
 pub(super) fn works_in(agent: &WorkspaceAgent, tree: &Path) -> bool {
-    agent.cwd.starts_with(tree)
-        || (agent.worktree.as_ref()).is_some_and(|held| held.path.starts_with(tree))
+    let real_tree = resolve_path(tree);
+    works_in_resolved(agent, tree, real_tree.as_deref())
+}
+
+pub(super) fn works_in_resolved(
+    agent: &WorkspaceAgent,
+    tree: &Path,
+    real_tree: Option<&Path>,
+) -> bool {
+    path_within(&agent.cwd, tree, real_tree)
+        || (agent.worktree.as_ref()).is_some_and(|held| path_within(&held.path, tree, real_tree))
 }
 
 /// Whether the agent finished its last turn and has slept since, for days, so it needs its

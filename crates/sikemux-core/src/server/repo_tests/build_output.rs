@@ -1,14 +1,21 @@
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 
 use crate::git::Git;
+use crate::server::workspace::{add_project, close_agents, AddProjectParams, CloseAgentsParams};
 use crate::server::workspace_state::WorkspaceParts;
-use crate::server::worktree::build_output::{clear, left, Outcome, SET_ASIDE};
-use crate::server::worktree::cut;
+use crate::server::worktree::build_output::{
+    clear, filter_low_space_candidates, is_reclaimable_output, left, reclaim_idle_outputs, slept,
+    Keeper, Outcome, RECENT_BUILD_GRACE, SET_ASIDE,
+};
 use crate::server::worktree::removal::remove_left;
+use crate::server::worktree::{cut, AgentWorktree};
 use crate::server::Core;
 use crate::server::ServerCore;
+use serde_json::{json, Value};
 use sikemux_process::command::Child;
 use sikemux_process::user_environment::command;
+use sikemux_remote::server::workspace::AddProjectParamsExt;
+use sikemux_repo::server::repo_state::RepoParts;
 use sikemux_view::host_stats::ClearedFor;
 use sikemux_wire::protocol::BuildIdentity;
 use std::path::Path;
@@ -370,4 +377,328 @@ async fn a_landed_worktree_goes_unless_it_holds_a_file_nothing_can_make_again() 
     for tree in kept {
         assert!(tree.join(".git").is_file(), "removed {}", tree.display());
     }
+}
+
+fn age_tree_and_outputs(tree: &Path, age: Duration) {
+    let old = SystemTime::now() - age;
+    let record = Git::quick(tree)
+        .trimmed(&["rev-parse", "--absolute-git-dir"])
+        .unwrap();
+    for file in [Path::new(&record).join("logs/HEAD"), tree.join(".git")] {
+        let file = std::fs::OpenOptions::new().write(true).open(file).unwrap();
+        file.set_modified(old).unwrap();
+    }
+    fn set_dir_tree_mtime(dir: &Path, at: SystemTime) {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                set_dir_tree_mtime(&path, at);
+            } else if entry.file_type().is_ok_and(|kind| kind.is_file()) {
+                if let Ok(file) = std::fs::OpenOptions::new().write(true).open(&path) {
+                    let _ = file.set_modified(at);
+                }
+            }
+        }
+        if let Ok(file) = std::fs::File::open(dir) {
+            let _ = file.set_modified(at);
+        }
+    }
+    for rel in [
+        "target",
+        "node_modules",
+        "mobile/ios/build",
+        "mobile/android/app/build",
+    ] {
+        let path = tree.join(rel);
+        if path
+            .symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_dir())
+        {
+            set_dir_tree_mtime(&path, old);
+        }
+    }
+}
+
+fn populate_worktree_outputs(tree: &Path) {
+    std::fs::create_dir_all(tree.join("target/aarch64-apple-ios/debug/deps")).unwrap();
+    std::fs::write(tree.join("target/.rustc_info.json"), "{}").unwrap();
+    std::fs::write(
+        tree.join("target/aarch64-apple-ios/debug/deps/libcore.rlib"),
+        "rlib",
+    )
+    .unwrap();
+    std::fs::create_dir_all(tree.join("node_modules/pkg")).unwrap();
+    std::fs::write(tree.join("node_modules/pkg/index.js"), "export {};").unwrap();
+    std::fs::create_dir_all(tree.join("mobile/ios/build/derived")).unwrap();
+    std::fs::write(tree.join("mobile/ios/build/derived/App"), "bin").unwrap();
+    std::fs::create_dir_all(tree.join("mobile/android/app/build/outputs")).unwrap();
+    std::fs::write(tree.join("mobile/android/app/build/outputs/app.apk"), "apk").unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn live_asleep_agent_worktree_outputs_survive_sleep_idle_and_low_space_sweeps() {
+    let parent = tempfile::tempdir().unwrap();
+    let root = sikemux_process::files::real_path(parent.path()).unwrap();
+    let main = root.join("app");
+    std::fs::create_dir_all(main.join("mobile/ios")).unwrap();
+    std::fs::create_dir_all(main.join("mobile/android/app")).unwrap();
+    std::fs::write(main.join(".gitignore"), "target/\nnode_modules/\n").unwrap();
+    std::fs::write(main.join("mobile/ios/.gitignore"), "/build/\n").unwrap();
+    std::fs::write(main.join("mobile/ios/project.yml"), "name: Sikemux\n").unwrap();
+    std::fs::write(main.join("mobile/android/.gitignore"), "app/build/\n").unwrap();
+    std::fs::write(main.join("mobile/android/app/build.gradle.kts"), "").unwrap();
+    git(&main, &["init", "-q", "-b", "main"]);
+    git(&main, &["add", "."]);
+    committed(&main);
+
+    let wt_dir = root.join("app.worktrees");
+    let asleep_tree = wt_dir.join("feat-asleep");
+    let symlink_target_tree = wt_dir.join("feat-symlink-owned");
+    let closed_tree = wt_dir.join("feat-closed");
+    for (branch, tree) in [
+        ("feat/asleep", &asleep_tree),
+        ("feat/symlink-owned", &symlink_target_tree),
+        ("feat/closed", &closed_tree),
+    ] {
+        git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                branch,
+                tree.to_str().unwrap(),
+            ],
+        );
+        populate_worktree_outputs(tree);
+        age_tree_and_outputs(tree, Duration::from_secs(2 * 60 * 60));
+    }
+
+    let symlink_alias = root.join("wt-alias");
+    std::os::unix::fs::symlink(&symlink_target_tree, &symlink_alias).unwrap();
+
+    let core = Core::new(BuildIdentity::default(), None).unwrap();
+    let project = add_project(&core, AddProjectParams::at(main.clone()))
+        .await
+        .unwrap();
+
+    for (id, cwd, worktree_path, branch) in [
+        (
+            "agent-ryusei",
+            asleep_tree.clone(),
+            asleep_tree.clone(),
+            "feat/asleep",
+        ),
+        (
+            "agent-rolo",
+            main.clone(),
+            symlink_alias.clone(),
+            "feat/symlink-owned",
+        ),
+    ] {
+        let draft: serde_json::Map<String, Value> = serde_json::from_value(json!({
+            "id": id,
+            "provider": "claude",
+            "project": project.id,
+            "cwd": cwd,
+            "title": id,
+            "permissionMode": "auto",
+        }))
+        .unwrap();
+        core.workspaces().put_agent_draft(draft).unwrap();
+        core.workspaces()
+            .edit_agent(id, |agent| {
+                agent.asleep = true;
+                agent.worktree = Some(AgentWorktree {
+                    repo: main.clone(),
+                    path: worktree_path,
+                    branch: branch.to_owned(),
+                    base: Some("main".to_owned()),
+                    start_sha: String::new(),
+                    name: id.to_owned(),
+                    first_port: None,
+                });
+            })
+            .unwrap();
+    }
+
+    // Auto-sleep (unlanded or landed) must never wipe a live agent's build outputs.
+    slept(&core, "agent-ryusei");
+    core.build_outputs().landed("agent-ryusei");
+    slept(&core, "agent-ryusei");
+    std::thread::sleep(Duration::from_millis(150));
+
+    // Direct clear() must keep both live sleeping agents' worktrees (by cwd and by symlinked worktree.path).
+    assert!(matches!(
+        clear(&core, &asleep_tree, ClearedFor::LowSpace, false),
+        Outcome::Kept(Keeper::Agent(_))
+    ));
+    assert!(matches!(
+        clear(&core, &symlink_target_tree, ClearedFor::LowSpace, false),
+        Outcome::Kept(Keeper::Agent(_))
+    ));
+
+    // Disk-pressure candidate filter must spare both live agents and only pick the closed checkout.
+    let (low_space, by_agents, by_recent) = filter_low_space_candidates(
+        &core,
+        vec![
+            asleep_tree.clone(),
+            symlink_target_tree.clone(),
+            closed_tree.clone(),
+        ],
+        RECENT_BUILD_GRACE,
+    );
+    assert_eq!(by_agents, 2);
+    assert_eq!(by_recent, 0);
+    assert_eq!(
+        low_space
+            .iter()
+            .map(|(_, path)| path.clone())
+            .collect::<Vec<_>>(),
+        vec![closed_tree.clone()]
+    );
+
+    // Hourly idle sweep must keep both live agents' outputs while reclaiming the unowned closed checkout.
+    reclaim_idle_outputs(&core);
+    for tree in [&asleep_tree, &symlink_target_tree] {
+        assert!(tree.join("target/.rustc_info.json").is_file());
+        assert!(tree.join("node_modules/pkg/index.js").is_file());
+        assert!(tree.join("mobile/ios/build/derived/App").is_file());
+        assert!(tree
+            .join("mobile/android/app/build/outputs/app.apk")
+            .is_file());
+    }
+    assert!(!closed_tree.join("target").exists());
+    assert!(!closed_tree.join("mobile/ios/build").exists());
+    assert!(!closed_tree.join("mobile/android/app/build").exists());
+
+    // Once the live agent is closed, its aged worktree becomes reclaimable under disk pressure.
+    close_agents(
+        &core,
+        CloseAgentsParams {
+            agent_ids: vec!["agent-ryusei".to_owned()],
+        },
+    )
+    .unwrap();
+    // Wait briefly for close_agents' background cleanup, then repopulate and age to verify
+    // low-space sweeps reclaim a closed worktree while still sparing the remaining live agent.
+    std::thread::sleep(Duration::from_millis(150));
+    populate_worktree_outputs(&asleep_tree);
+    age_tree_and_outputs(&asleep_tree, Duration::from_secs(2 * 60 * 60));
+    let (after_close, by_agents_after, _) = filter_low_space_candidates(
+        &core,
+        vec![asleep_tree.clone(), symlink_target_tree.clone()],
+        RECENT_BUILD_GRACE,
+    );
+    assert_eq!(by_agents_after, 1);
+    assert_eq!(
+        after_close
+            .iter()
+            .map(|(_, path)| path.clone())
+            .collect::<Vec<_>>(),
+        vec![asleep_tree.clone()]
+    );
+    assert!(matches!(
+        clear(&core, &asleep_tree, ClearedFor::LowSpace, false),
+        Outcome::Removed
+    ));
+    assert!(!asleep_tree.join("target").exists());
+}
+
+#[test]
+fn recent_build_checkout_is_spared_under_low_space_and_symlinks_never_delete_main() {
+    let parent = tempfile::tempdir().unwrap();
+    let root = sikemux_process::files::real_path(parent.path()).unwrap();
+    let main = root.join("app");
+    std::fs::create_dir_all(main.join("mobile/ios")).unwrap();
+    std::fs::write(main.join(".gitignore"), "target/\nnode_modules\n").unwrap();
+    std::fs::write(main.join("mobile/ios/.gitignore"), "/build\n").unwrap();
+    std::fs::write(main.join("mobile/ios/project.yml"), "name: Sikemux\n").unwrap();
+    git(&main, &["init", "-q", "-b", "main"]);
+    git(&main, &["add", "."]);
+    committed(&main);
+
+    std::fs::create_dir_all(main.join("node_modules/pkg")).unwrap();
+    std::fs::write(main.join("node_modules/pkg/index.js"), "main").unwrap();
+    std::fs::create_dir_all(main.join("mobile/ios/build/derived")).unwrap();
+    std::fs::write(main.join("mobile/ios/build/derived/App"), "main-ios").unwrap();
+
+    let wt_dir = root.join("app.worktrees");
+    let recent_tree = wt_dir.join("feat-recent");
+    let stale_tree = wt_dir.join("feat-stale");
+    for (branch, tree) in [("feat/recent", &recent_tree), ("feat/stale", &stale_tree)] {
+        git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                branch,
+                tree.to_str().unwrap(),
+            ],
+        );
+    }
+
+    // Recent checkout: old target root, freshly updated nested cross-compile deps dir.
+    std::fs::create_dir_all(recent_tree.join("target/aarch64-apple-ios/debug/deps")).unwrap();
+    std::fs::write(recent_tree.join("target/.rustc_info.json"), "{}").unwrap();
+    age_tree_and_outputs(&recent_tree, Duration::from_secs(2 * 60 * 60));
+    std::fs::write(
+        recent_tree.join("target/aarch64-apple-ios/debug/deps/fresh.rlib"),
+        "new",
+    )
+    .unwrap();
+
+    // Stale checkout: old target dir plus symlinks to main's node_modules and mobile/ios/build.
+    std::fs::create_dir_all(stale_tree.join("target/debug")).unwrap();
+    std::fs::write(stale_tree.join("target/.rustc_info.json"), "{}").unwrap();
+    age_tree_and_outputs(&stale_tree, Duration::from_secs(2 * 60 * 60));
+    std::os::unix::fs::symlink(main.join("node_modules"), stale_tree.join("node_modules")).unwrap();
+    std::os::unix::fs::symlink(
+        main.join("mobile/ios/build"),
+        stale_tree.join("mobile/ios/build"),
+    )
+    .unwrap();
+    assert!(!is_reclaimable_output(&stale_tree.join("node_modules")));
+    assert!(!is_reclaimable_output(&stale_tree.join("mobile/ios/build")));
+
+    let core = Core::new(BuildIdentity::default(), None).unwrap();
+    let (candidates, by_agents, by_recent) = filter_low_space_candidates(
+        &core,
+        vec![recent_tree.clone(), stale_tree.clone()],
+        RECENT_BUILD_GRACE,
+    );
+    assert_eq!(by_agents, 0);
+    assert_eq!(by_recent, 1);
+    assert_eq!(
+        candidates
+            .iter()
+            .map(|(_, path)| path.clone())
+            .collect::<Vec<_>>(),
+        vec![stale_tree.clone()]
+    );
+
+    assert!(matches!(
+        clear(&core, &stale_tree, ClearedFor::LowSpace, false),
+        Outcome::Removed
+    ));
+    assert!(!stale_tree.join("target").exists());
+    assert!(
+        stale_tree
+            .join("node_modules")
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.file_type().is_symlink()),
+        "symlinked node_modules must not be removed"
+    );
+    assert!(
+        stale_tree
+            .join("mobile/ios/build")
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.file_type().is_symlink()),
+        "symlinked mobile/ios/build must not be removed"
+    );
+    assert!(main.join("node_modules/pkg/index.js").is_file());
+    assert!(main.join("mobile/ios/build/derived/App").is_file());
 }
