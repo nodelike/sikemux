@@ -275,7 +275,7 @@ for (const buildRs of ["app/build.rs", "crates/sikemux-host/build.rs"]) {
 const winReleaseWorkflow = fs.readFileSync(".github/workflows/windows-release.yml", "utf8");
 if (!winReleaseWorkflow.includes("packaging\\windows\\check-icon.ps1")) fail("Windows download workflow no longer checks embedded binary icons");
 if (!winReleaseWorkflow.includes("packaging\\windows\\check-runtime.ps1")) fail("Windows download workflow no longer checks static CRT linkage");
-for (const secret of ["BITBUCKET_OAUTH_SECRET", "JIRA_OAUTH_SECRET", "VERCEL_OAUTH_SECRET", "KLIPY_API_KEY"]) {
+for (const secret of ["BITBUCKET_OAUTH_SECRET", "KLIPY_API_KEY"]) {
   if (!winReleaseWorkflow.includes(`secrets.${secret}`)) fail(`Windows download workflow does not pass ${secret}`);
 }
 if (!fs.readFileSync("packaging/windows/build.ps1", "utf8").includes("check-icon.ps1")) fail("Windows installer build no longer checks the setup exe icon");

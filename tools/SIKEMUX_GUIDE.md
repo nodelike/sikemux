@@ -13,7 +13,7 @@ You run in a Sikemux workspace. Core tools (`browser`, `page`, `events_wait`, `a
 - `process_start` takes `idempotencyKey` (reusing returns the same run) and `wake` (prompts you when the run exits).
 - `process_read` cursors are byte offsets; `events_wait` cursors are event cursors. Never mix them.
 - Browser element numbers reset on every navigation; check `visible` before telling the person a tab is on screen.
-- Plugins (`aws`, `bitbucket`, `cloudflare`, `database`, `forgejo`, `github`, `gitlab`, `googleplay`, `jira`, `linear`, `posthog`, `rundeck`, `signoz`, `slack`, `vercel`) appear once connected: call `sign_in` instead of sending the person to Settings.
+- Plugins (`atlassian`, `aws`, `bitbucket`, `cloudflare`, `database`, `forgejo`, `github`, `gitlab`, `googleplay`, `linear`, `posthog`, `rundeck`, `signoz`, `slack`, `vercel`) appear once connected: call `sign_in` instead of sending the person to Settings.
 
 ## Topics
 

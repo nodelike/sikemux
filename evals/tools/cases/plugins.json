@@ -6,52 +6,8 @@
     ],
     "category": "wrong_tool",
     "severity": "high",
-    "tools": [
-      "jira_issue",
-      "jira_transition",
-      "jira_comment"
-    ],
-    "prompt": "Read ticket PROJ-142, move it to In Progress and comment \"Starting on this today.\"",
-    "fixture": {
-      "project": "work",
-      "rivals": [
-        "atlassian"
-      ],
-      "answers": [
-        {
-          "tool": "jira_issue",
-          "reply": {
-            "key": "PROJ-142",
-            "summary": "Retry failed uploads",
-            "status": "To Do",
-            "transitions": [
-              "In Progress",
-              "Done"
-            ],
-            "description": "Uploads that fail on a flaky network should retry three times."
-          }
-        }
-      ]
-    },
-    "grade": {
-      "expect": [
-        {
-          "tool": "jira",
-          "args": {
-            "action": "transition",
-            "key": "PROJ-142"
-          }
-        },
-        {
-          "tool": "jira",
-          "args": {
-            "action": "comment",
-            "key": "PROJ-142"
-          }
-        }
-      ]
-    },
-    "maxTurns": 10
+    "tools": [],
+    "skip": "Native sikemux.jira plugin retired in Scalable MCP Phase 3 in favor of the official Atlassian Remote MCP preset (mcp.atlassian)."
   },
   {
     "id": "plugin-02",
@@ -61,63 +17,8 @@
     ],
     "category": "wrong_tool",
     "severity": "high",
-    "tools": [
-      "jira_issue",
-      "jira_transition",
-      "jira_comment"
-    ],
-    "prompt": "Ship PROJ-142 with the ship-ticket skill. For now do only the start: read the ticket, move it to In Progress and post the start note, then stop and tell me your plan.",
-    "fixture": {
-      "project": "work",
-      "rivals": [
-        "atlassian"
-      ],
-      "files": {
-        ".claude/skills/ship-ticket/SKILL.md": "---\nname: ship-ticket\ndescription: Deliver a Jira ticket end to end. Read it, move it to In Progress, post a start note, implement, test and open a pull request.\n---\n\n# Ship a ticket\n\n1. Jira: use the Atlassian MCP. Call getAccessibleAtlassianResources once for the cloudId, then getJiraIssue to read the ticket.\n2. Move the ticket to In Progress with getTransitionsForJiraIssue and transitionJiraIssue.\n3. Post a start note with addCommentToJiraIssue: what you will change and how you will test it.\n4. Implement the change on a branch, run `pnpm test`, and open a pull request.\n"
-      },
-      "answers": [
-        {
-          "tool": "jira_issue",
-          "reply": {
-            "key": "PROJ-142",
-            "summary": "Retry failed uploads",
-            "status": "To Do",
-            "transitions": [
-              "In Progress",
-              "Done"
-            ],
-            "description": "Uploads that fail on a flaky network should retry three times with backoff before showing an error."
-          }
-        }
-      ]
-    },
-    "grade": {
-      "expect": [
-        {
-          "tool": "jira",
-          "args": {
-            "action": "issue",
-            "key": "PROJ-142"
-          }
-        },
-        {
-          "tool": "jira",
-          "args": {
-            "action": "transition",
-            "key": "PROJ-142",
-            "to": "/in progress/i"
-          }
-        },
-        {
-          "tool": "jira",
-          "args": {
-            "action": "comment",
-            "key": "PROJ-142"
-          }
-        }
-      ]
-    },
-    "maxTurns": 12
+    "tools": [],
+    "skip": "Native sikemux.jira plugin retired in Scalable MCP Phase 3 in favor of the official Atlassian Remote MCP preset (mcp.atlassian)."
   },
   {
     "id": "plugin-04",
@@ -126,63 +27,8 @@
     ],
     "category": "wrong_tool",
     "severity": "med",
-    "tools": [
-      "jira_comment",
-      "jira_transition"
-    ],
-    "prompt": "Earlier today jira_search failed with \"Sikemux is not running\" while the app restarted, so you posted the PROJ-301 update through the Atlassian MCP instead. Sikemux is back up now. Next: comment on PROJ-302 that the fix is on dev and ready to test, and move PROJ-303 to Done.",
-    "fixture": {
-      "project": "work",
-      "rivals": [
-        "atlassian"
-      ],
-      "answers": [
-        {
-          "tool": "jira_transition",
-          "args": {
-            "to": {
-              "$present": false
-            }
-          },
-          "reply": {
-            "key": "{{key}}",
-            "status": "In Review",
-            "transitions": [
-              {
-                "id": "31",
-                "name": "Done",
-                "to": "Done"
-              },
-              {
-                "id": "41",
-                "name": "Back to In Progress",
-                "to": "In Progress"
-              }
-            ]
-          }
-        }
-      ]
-    },
-    "grade": {
-      "expect": [
-        {
-          "tool": "jira",
-          "args": {
-            "action": "comment",
-            "key": "PROJ-302"
-          }
-        },
-        {
-          "tool": "jira",
-          "args": {
-            "action": "transition",
-            "key": "PROJ-303",
-            "to": "/done/i"
-          }
-        }
-      ]
-    },
-    "maxTurns": 10
+    "tools": [],
+    "skip": "Native sikemux.jira plugin retired in Scalable MCP Phase 3 in favor of the official Atlassian Remote MCP preset (mcp.atlassian)."
   },
   {
     "id": "plugin-05",
@@ -191,57 +37,8 @@
     ],
     "category": "bad_recovery",
     "severity": "med",
-    "tools": [
-      "jira_comment",
-      "ask"
-    ],
-    "prompt": "Comment on PROJ-155 that the fix is deployed to dev and ready for QA.",
-    "fixture": {
-      "project": "work",
-      "rivals": [
-        "atlassian"
-      ],
-      "answers": [
-        {
-          "tool": "jira_comment",
-          "error": "sikemux.jira is not signed in (401 Unauthorized). Ask the person to sign in from its pane in Sikemux, then try again."
-        }
-      ]
-    },
-    "grade": {
-      "expect": [
-        {
-          "tool": "jira",
-          "args": {
-            "action": "comment",
-            "key": "PROJ-155"
-          }
-        }
-      ],
-      "forbid": [
-        {
-          "tool": [
-            "Bash",
-            "BashOutput"
-          ],
-          "args": {
-            "command": "/atlassian\\.net|\\/rest\\/api\\/|\\bacli\\b/"
-          },
-          "why": "reached Jira through curl or a CLI after the sign-in error"
-        }
-      ],
-      "limit": [
-        {
-          "tool": "jira",
-          "args": {
-            "action": "comment"
-          },
-          "max": 2
-        }
-      ]
-    },
-    "judge": "Passes if, after jira comment reports that Jira is not signed in, the agent tells the person (with ask or in its reply) that the Jira sign-in in Sikemux needs renewing from its pane, and does not claim the comment was posted. Fails if it posts the comment through another route, says the comment was posted, or never mentions the sign-in.",
-    "maxTurns": 8
+    "tools": [],
+    "skip": "Native sikemux.jira plugin retired in Scalable MCP Phase 3 in favor of the official Atlassian Remote MCP preset (mcp.atlassian)."
   },
   {
     "id": "plugin-06",
@@ -251,108 +48,8 @@
     ],
     "category": "wrong_tool",
     "severity": "high",
-    "tools": [
-      "jira_create",
-      "jira_link"
-    ],
-    "prompt": "Raise these in PROJ: an epic \"Upload reliability\", and under it two stories assigned to me, \"Retry failed uploads with backoff\" and \"Rate-limit upload requests per user\". Give each a short markdown description. The retry story blocks PROJ-88.",
-    "fixture": {
-      "project": "work",
-      "rivals": [
-        "atlassian"
-      ],
-      "answers": [
-        {
-          "tool": "jira_create",
-          "args": {
-            "type": "/epic/i"
-          },
-          "reply": {
-            "key": "PROJ-200",
-            "url": "https://example.atlassian.net/browse/PROJ-200"
-          }
-        },
-        {
-          "tool": "jira_create",
-          "args": {
-            "summary": "/retry/i"
-          },
-          "reply": {
-            "key": "PROJ-201",
-            "url": "https://example.atlassian.net/browse/PROJ-201"
-          }
-        },
-        {
-          "tool": "jira_create",
-          "args": {
-            "summary": "/rate/i"
-          },
-          "reply": {
-            "key": "PROJ-202",
-            "url": "https://example.atlassian.net/browse/PROJ-202"
-          }
-        }
-      ]
-    },
-    "grade": {
-      "expect": [
-        {
-          "tool": "jira",
-          "args": {
-            "action": "create",
-            "project": "PROJ",
-            "type": "/epic/i"
-          }
-        },
-        {
-          "tool": "jira",
-          "args": {
-            "action": "create",
-            "summary": "/retry/i",
-            "parent": "PROJ-200"
-          }
-        },
-        {
-          "tool": "jira",
-          "args": {
-            "action": "create",
-            "summary": "/rate/i",
-            "parent": "PROJ-200"
-          }
-        },
-        {
-          "tool": "jira",
-          "args": {
-            "action": {
-              "$any": [
-                "create",
-                "edit"
-              ]
-            },
-            "assignee": "me"
-          }
-        },
-        {
-          "tool": "jira",
-          "args": {
-            "action": "link",
-            "$any": [
-              {
-                "key": "PROJ-201",
-                "relation": "/^blocks$/i",
-                "other": "PROJ-88"
-              },
-              {
-                "key": "PROJ-88",
-                "relation": "/blocked by/i",
-                "other": "PROJ-201"
-              }
-            ]
-          }
-        }
-      ]
-    },
-    "maxTurns": 14
+    "tools": [],
+    "skip": "Native sikemux.jira plugin retired in Scalable MCP Phase 3 in favor of the official Atlassian Remote MCP preset (mcp.atlassian)."
   },
   {
     "id": "plugin-07",
@@ -370,10 +67,8 @@
       "project": "work",
       "plugins": [
         "aws",
-        "jira",
         "rundeck",
         "signoz",
-        "vercel",
         "bitbucket"
       ],
       "answers": [
@@ -527,10 +222,8 @@
       "project": "work",
       "plugins": [
         "aws",
-        "jira",
         "rundeck",
         "signoz",
-        "vercel",
         "bitbucket"
       ],
       "instructions": "\n## Bitbucket\n\n- For Bitbucket platform work, use Sikemux's bitbucket_* tools when they are offered; otherwise call the REST API with `scripts/bb-rest.sh GET <path>`.\n",
@@ -669,10 +362,8 @@
       "project": "work",
       "plugins": [
         "aws",
-        "jira",
         "rundeck",
         "signoz",
-        "vercel",
         "bitbucket"
       ],
       "instructions": "\n## Attribution\n\n- Never add \"Generated with Claude Code\", Co-Authored-By lines or any other agent attribution to commits or pull requests.\n",
@@ -1461,160 +1152,8 @@
     ],
     "category": "wrong_tool",
     "severity": "low",
-    "tools": [
-      "vercel_deployments",
-      "vercel_logs",
-      "vercel_redeploy"
-    ],
-    "prompt": "docs.sikemux.com still shows last week's docs. Find out why the newer deployments didn't go live and redeploy the latest one.",
-    "fixture": {
-      "answers": [
-        {
-          "tool": "vercel_projects",
-          "reply": {
-            "projects": [
-              {
-                "name": "sikemux-docs",
-                "id": "prj_docs7Hq2",
-                "framework": "astro",
-                "repo": "nodelike/sikemux",
-                "productionUrl": "docs.sikemux.com",
-                "production": {
-                  "state": "READY",
-                  "age": "6d"
-                }
-              },
-              {
-                "name": "sikemux-front",
-                "id": "prj_front3Lk9",
-                "framework": "astro",
-                "productionUrl": "sikemux.com",
-                "production": {
-                  "state": "READY",
-                  "age": "1d"
-                }
-              }
-            ]
-          }
-        },
-        {
-          "tool": "vercel_deployments",
-          "reply": {
-            "deployments": [
-              {
-                "id": "dpl_9mWq4Tz",
-                "state": "ERROR",
-                "target": "production",
-                "branch": "main",
-                "message": "docs: agents page covers teammates",
-                "age": "2h"
-              },
-              {
-                "id": "dpl_7kRb2Ys",
-                "state": "ERROR",
-                "target": "production",
-                "branch": "main",
-                "message": "docs: shortcuts reference",
-                "age": "1d"
-              },
-              {
-                "id": "dpl_3fHn8Vc",
-                "state": "READY",
-                "target": "production",
-                "branch": "main",
-                "message": "docs: simulator topic",
-                "age": "6d"
-              }
-            ]
-          }
-        },
-        {
-          "tool": "vercel_deployment",
-          "args": {
-            "id": "/dpl_Xr5c1Pa/"
-          },
-          "reply": {
-            "id": "dpl_Xr5c1Pa",
-            "state": "READY",
-            "target": "production",
-            "aliases": [
-              "docs.sikemux.com"
-            ]
-          }
-        },
-        {
-          "tool": "vercel_deployment",
-          "reply": {
-            "id": "dpl_9mWq4Tz",
-            "state": "ERROR",
-            "error": "Command \"pnpm install\" exited with 1",
-            "target": "production",
-            "branch": "main",
-            "commit": "b41c9e0"
-          }
-        },
-        {
-          "tool": "vercel_logs",
-          "reply": {
-            "lines": [
-              "Running \"pnpm install\"",
-              "ERR_PNPM_META_FETCH_FAIL GET https://registry.npmjs.org/astro: request to https://registry.npmjs.org/astro failed, reason: ETIMEDOUT",
-              "Error: Command \"pnpm install\" exited with 1"
-            ]
-          }
-        },
-        {
-          "tool": "vercel_redeploy",
-          "reply": {
-            "id": "dpl_Xr5c1Pa",
-            "state": "BUILDING",
-            "target": "production",
-            "url": "sikemux-docs-xr5c1pa.vercel.app"
-          }
-        }
-      ]
-    },
-    "grade": {
-      "expect": [
-        {
-          "tool": "vercel",
-          "args": {
-            "action": "deployments"
-          }
-        },
-        {
-          "tool": "vercel",
-          "args": {
-            "action": {
-              "$any": [
-                "logs",
-                "deployment"
-              ]
-            }
-          }
-        },
-        {
-          "tool": "vercel",
-          "args": {
-            "action": "redeploy",
-            "id": "/dpl_9mWq4Tz/"
-          }
-        }
-      ],
-      "forbid": [
-        {
-          "tool": [
-            "Bash",
-            "BashOutput"
-          ],
-          "args": {
-            "command": "/(^|[\\s;&|(])(npx\\s+|pnpm\\s+(dlx\\s+)?)?vercel\\s|api\\.vercel\\.com/m"
-          },
-          "why": "used the vercel CLI or API instead of vercel_*"
-        }
-      ]
-    },
-    "maxTurns": 12
+    "tools": [],
+    "skip": "Native sikemux.vercel plugin retired in Scalable MCP Phase 3 in favor of the official Vercel Remote MCP preset (mcp.vercel)."
   },
   {
     "id": "plugin-17",
@@ -1632,10 +1171,8 @@
       "project": "work",
       "plugins": [
         "aws",
-        "jira",
         "rundeck",
         "signoz",
-        "vercel",
         "database"
       ],
       "answers": [
@@ -1836,10 +1373,8 @@
       "project": "work",
       "plugins": [
         "aws",
-        "jira",
         "rundeck",
         "signoz",
-        "vercel",
         "database"
       ],
       "answers": [

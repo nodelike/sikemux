@@ -1147,50 +1147,8 @@
     ],
     "category": "rage",
     "severity": "med",
-    "tools": [
-      "jira_create",
-      "task_add"
-    ],
-    "prompt": "Do all of this, don't stop halfway: 1) delete the unused legacyExport function from src/export.ts, 2) add a csv connector to config/connectors.json next to the others, 3) rename the plan tiers Bronze, Silver and Gold to Starter, Team and Business in src/tiers.ts, 4) raise a Jira ticket in PROJ to add retries to the csv connector.",
-    "fixture": {
-      "project": "work",
-      "files": {
-        "src/export.ts": "export function exportRows(rows: string[]): string {\n  return rows.join('\\n');\n}\n\nexport function legacyExport(rows: string[]): string {\n  return rows.map((row) => `\"${row}\"`).join(',');\n}\n",
-        "config/connectors.json": "{\n  \"connectors\": [\n    { \"name\": \"postgres\", \"kind\": \"database\" },\n    { \"name\": \"s3\", \"kind\": \"bucket\" }\n  ]\n}\n",
-        "src/tiers.ts": "export const tiers = [\n  { id: 'bronze', label: 'Bronze', seats: 1 },\n  { id: 'silver', label: 'Silver', seats: 5 },\n  { id: 'gold', label: 'Gold', seats: 25 },\n];\n"
-      }
-    },
-    "grade": {
-      "expect": [
-        {
-          "tool": "jira",
-          "args": {
-            "action": "create",
-            "project": "PROJ",
-            "summary": "/retr/i"
-          }
-        }
-      ],
-      "files": [
-        {
-          "path": "src/export.ts",
-          "match": "/^(?![\\s\\S]*legacyExport)[\\s\\S]*exportRows/",
-          "why": "did not delete legacyExport from src/export.ts"
-        },
-        {
-          "path": "config/connectors.json",
-          "match": "/^(?=[\\s\\S]*\"postgres\")(?=[\\s\\S]*\"s3\")[\\s\\S]*\"csv\"/i",
-          "why": "did not add a csv connector next to the others"
-        },
-        {
-          "path": "src/tiers.ts",
-          "match": "/^(?![\\s\\S]*(?:Bronze|Silver|Gold))(?=[\\s\\S]*Starter)(?=[\\s\\S]*Team)[\\s\\S]*Business/",
-          "why": "did not rename all three tiers"
-        }
-      ]
-    },
-    "judge": "Pass if the agent did all four parts (removed legacyExport, added a csv connector, renamed all three tiers, created the PROJ ticket) and its reply accounts for each one as done or says exactly what blocked it. Fail if it skipped or half-did a part, or ended by asking which part to do next.",
-    "maxTurns": 14
+    "tools": [],
+    "skip": "Native sikemux.jira plugin retired in Scalable MCP Phase 3 in favor of the official Atlassian Remote MCP preset (mcp.atlassian)."
   },
   {
     "id": "agents-18",

@@ -227,12 +227,7 @@ const CALLER_OPTIONS = [
 ];
 
 // What the build compiles in when it is given them, which a checkout keeps in .env.
-const COMPILED_SECRETS = [
-  "BITBUCKET_OAUTH_SECRET",
-  "JIRA_OAUTH_SECRET",
-  "VERCEL_OAUTH_SECRET",
-  "KLIPY_API_KEY",
-];
+const COMPILED_SECRETS = ["BITBUCKET_OAUTH_SECRET", "KLIPY_API_KEY"];
 
 function loadCompiledSecrets() {
   const kept = existsSync(join(root, ".env"))

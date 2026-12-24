@@ -133,14 +133,6 @@ fn meta(id: &str) -> Option<Meta> {
             category: Category::Cloud,
             summary: t!("Uses your AWS CLI profiles: logs, ECS, S3, Lambda."),
         },
-        "sikemux.cloudflare" => Meta {
-            category: Category::Cloud,
-            summary: t!("DNS records, zones, Workers and Pages."),
-        },
-        "sikemux.vercel" => Meta {
-            category: Category::Cloud,
-            summary: t!("Deployments, build logs and project env."),
-        },
         "sikemux.googleplay" => Meta {
             category: Category::Cloud,
             summary: t!("Release tracks, testers and review status."),
@@ -148,14 +140,6 @@ fn meta(id: &str) -> Option<Meta> {
         "sikemux.rundeck" => Meta {
             category: Category::Cloud,
             summary: t!("Run jobs and read their output."),
-        },
-        "sikemux.jira" => Meta {
-            category: Category::Issues,
-            summary: t!("Read and update issues, sprints and boards."),
-        },
-        "sikemux.linear" => Meta {
-            category: Category::Issues,
-            summary: t!("Issues, cycles and project updates."),
         },
         "sikemux.slack" => Meta {
             category: Category::Issues,

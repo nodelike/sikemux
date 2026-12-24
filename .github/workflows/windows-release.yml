@@ -120,8 +120,6 @@ jobs:
         env:
           SIKEMUX_USAGE_REPORTING: app
           BITBUCKET_OAUTH_SECRET: ${{ secrets.BITBUCKET_OAUTH_SECRET }}
-          JIRA_OAUTH_SECRET: ${{ secrets.JIRA_OAUTH_SECRET }}
-          VERCEL_OAUTH_SECRET: ${{ secrets.VERCEL_OAUTH_SECRET }}
           KLIPY_API_KEY: ${{ secrets.KLIPY_API_KEY }}
         run: cargo build --locked --release -p ${{ matrix.part.package }} --bin ${{ matrix.part.bin }}
 
