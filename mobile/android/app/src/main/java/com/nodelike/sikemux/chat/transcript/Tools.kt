@@ -9,6 +9,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.nodelike.sikemux.core.ToolFamily
 import com.nodelike.sikemux.core.ToolIntent
 import com.nodelike.sikemux.core.ToolRow
 import com.nodelike.sikemux.design.ShimmerText
@@ -26,6 +27,8 @@ internal fun ToolRowTarget(
     val palette = SikemuxTheme.palette
     val typography = SikemuxTheme.typography
     val agents = row.agents
+    val namesAgent = row.family == ToolFamily.AGENTS && row.subject == row.target
+    val target = if (namesAgent) ChatWords.formatHandle(row.target) else row.target
     when {
         !agents.isNullOrEmpty() ->
             AgentToolTargets(
@@ -38,7 +41,7 @@ internal fun ToolRowTarget(
                 modifier = modifier,
             )
         running -> {
-            val runningLabel = row.target + (row.detail?.let { " $it" }.orEmpty())
+            val runningLabel = target + (row.detail?.let { " $it" }.orEmpty())
             ShimmerText(
                 text = runningLabel,
                 style = typography.mono(11.5f),
@@ -54,7 +57,7 @@ internal fun ToolRowTarget(
                 modifier = modifier,
             ) {
                 Text(
-                    text = row.target,
+                    text = target,
                     style = typography.mono(11.5f),
                     color = palette.ink,
                     maxLines = 1,
