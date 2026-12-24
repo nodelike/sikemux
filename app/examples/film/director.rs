@@ -1051,10 +1051,12 @@ impl Director {
                         _ => bail!("line {}: modifiers cmd, ctrl or none", step.line),
                     }
                 }
-                self.dispatch(PlatformInput::ModifiersChanged(ModifiersChangedEvent {
-                    modifiers,
-                    capslock: Capslock::default(),
-                }))?;
+                self.dispatch(PlatformInput::ModifiersChanged(
+                    gpui::ModifiersChangedEvent {
+                        modifiers,
+                        capslock: gpui::Capslock::default(),
+                    },
+                ))?;
                 self.wait(0.3)?;
             }
             "zoom" => {
