@@ -167,9 +167,28 @@ actor Dictation {
         }
     }
 
+    func transcribeFile(path: String) async {
+        guard asr != nil else {
+            Output.failure("models", "The speech model is not loaded yet.")
+            return
+        }
+        guard !path.isEmpty else {
+            Output.failure("transcribe", "Missing audio file path.")
+            return
+        }
+        do {
+            let started = Date()
+            let text = try await transcribe(file: URL(fileURLWithPath: path))
+            Output.send(["type": "transcript", "text": text, "seconds": Date().timeIntervalSince(started)])
+        } catch {
+            Output.failure("transcribe", error.localizedDescription)
+        }
+    }
+
     func transcribe(file: URL) async throws -> String {
         guard asr != nil else { throw ASRError.notInitialized }
         let samples = try await Self.resampleFile(file)
+        guard samples.count >= Self.minimumSamples else { return "" }
         return try await transcribe(samples)
     }
 

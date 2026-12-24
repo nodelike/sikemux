@@ -14,6 +14,8 @@ final class VoiceStore {
 
     private let capture = AVAudioCaptureEngine()
     private var dictationFlushTask: Task<Void, Never>?
+    private var dictationUploadChain: Task<Void, Never>?
+    private var dictationUploadError: String?
 
     private init() {
         config = VoiceConfigState.loadLocal()
@@ -113,20 +115,27 @@ final class VoiceStore {
                 let decoded = try JSONDecoder().decode(VoiceDictationSessionWire.self, from: Data(raw.utf8))
                 sessionId = decoded.sessionId
             } catch {
+                let msg = VoiceWireError.format(
+                    error, fallback: String(localized: "Could not start voice dictation on this host."))
                 dictation = VoiceDictationState(
-                    phase: .error(
-                        String(localized: "Update your host to use unified dictation."), opensSettings: false
-                    ),
+                    phase: .error(msg, opensSettings: false),
                     core: core, agentId: agentId
                 )
                 return
             }
 
-            guard dictation.phase == .recording, dictation.core == core else { return }
+            guard dictation.phase == .recording, dictation.core == core else {
+                _ = try? await connection.call(
+                    method: "voiceDictationStop",
+                    paramsJson: #"{"sessionId":"\#(sessionId)","cancel":true}"#
+                )
+                return
+            }
             dictation.sessionId = sessionId
+            dictationUploadError = nil
 
             do {
-                try await capture.start { event in
+                try await capture.start(mode: .spokenAudio) { event in
                     self.handleDictationEvent(event, core: core, sessionId: sessionId)
                 }
             } catch {
@@ -144,7 +153,9 @@ final class VoiceStore {
     }
 
     private func handleDictationEvent(_ event: VoiceCaptureEvent, core: String, sessionId: String) {
-        guard dictation.phase == .recording, dictation.sessionId == sessionId else { return }
+        guard dictation.phase == .recording || dictation.phase == .polishing, dictation.sessionId == sessionId else {
+            return
+        }
         switch event {
         case .chunk(let chunk):
             dictation.rmsLevel = chunk.rmsLevel
@@ -156,13 +167,24 @@ final class VoiceStore {
             guard let data = try? JSONEncoder().encode(params),
                 let json = String(data: data, encoding: .utf8)
             else { return }
-            Task {
-                if let resp = try? await connection.call(method: "voiceDictationAudio", paramsJson: json),
-                    let ack = try? JSONDecoder().decode(VoiceDictationChunkWire.self, from: Data(resp.utf8)),
-                    let partial = ack.partialText, !partial.isEmpty,
-                    dictation.sessionId == sessionId
-                {
-                    dictation.partialText = partial
+            let previous = dictationUploadChain
+            dictationUploadChain = Task {
+                await previous?.value
+                guard !Task.isCancelled else { return }
+                do {
+                    let resp = try await connection.call(method: "voiceDictationAudio", paramsJson: json)
+                    if let ack = try? JSONDecoder().decode(VoiceDictationChunkWire.self, from: Data(resp.utf8)),
+                        let partial = ack.partialText?.trimmingCharacters(in: .whitespacesAndNewlines),
+                        !partial.isEmpty,
+                        dictation.sessionId == sessionId
+                    {
+                        dictation.partialText = partial
+                    }
+                } catch {
+                    if dictation.sessionId == sessionId, dictationUploadError == nil {
+                        dictationUploadError = VoiceWireError.format(
+                            error, fallback: String(localized: "Could not stream audio to host."))
+                    }
                 }
             }
         case .level(let rms):
@@ -179,6 +201,9 @@ final class VoiceStore {
 
     func cancelDictation() {
         capture.cancel()
+        dictationUploadChain?.cancel()
+        dictationUploadChain = nil
+        dictationUploadError = nil
         dictationFlushTask?.cancel()
         let oldCore = dictation.core
         let oldSession = dictation.sessionId
@@ -200,16 +225,29 @@ final class VoiceStore {
         onTranscript: @escaping @MainActor (String) -> Void
     ) {
         guard dictation.phase == .recording, let core = dictation.core else { return }
+        let agentId = dictation.agentId
         let sessionId = dictation.sessionId
-        let fallbackPartial = dictation.partialText
         capture.stop()
         dictation.phase = .polishing
         Haptics.select()
 
         dictationFlushTask = Task {
+            // Drain any trailing audio chunk already queued on the main queue before removeTap returned.
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                DispatchQueue.main.async { continuation.resume() }
+            }
+            let pendingUploads = dictationUploadChain
+            dictationUploadChain = nil
+            await pendingUploads?.value
+            let uploadError = dictationUploadError
+            dictationUploadError = nil
             guard let sessionId, let connection = Hub.shared.live(core).connection, connection.isOpen() else {
-                dictation = VoiceDictationState()
-                if !fallbackPartial.isEmpty { onTranscript(fallbackPartial) }
+                dictation = VoiceDictationState(
+                    phase: .error(
+                        String(localized: "Host disconnected before dictation finished."), opensSettings: false
+                    ),
+                    core: core, agentId: agentId
+                )
                 return
             }
             let params = VoiceDictationStopWire(
@@ -220,12 +258,26 @@ final class VoiceStore {
             do {
                 let raw = try await connection.call(method: "voiceDictationStop", paramsJson: paramsJson)
                 let result = try JSONDecoder().decode(VoiceDictationResultWire.self, from: Data(raw.utf8))
-                let text = result.polishedText.isEmpty ? result.rawText : result.polishedText
-                dictation = VoiceDictationState()
-                if !text.isEmpty { onTranscript(text) }
+                let text = result.bestText
+                if !text.isEmpty {
+                    dictation = VoiceDictationState()
+                    onTranscript(text)
+                } else if let uploadError {
+                    dictation = VoiceDictationState(
+                        phase: .error(uploadError, opensSettings: false), core: core, agentId: agentId
+                    )
+                } else {
+                    dictation = VoiceDictationState(
+                        phase: .error(String(localized: "No speech detected."), opensSettings: false),
+                        core: core, agentId: agentId
+                    )
+                }
             } catch {
-                dictation = VoiceDictationState()
-                if !fallbackPartial.isEmpty { onTranscript(fallbackPartial) }
+                let msg = VoiceWireError.format(
+                    error, fallback: String(localized: "Voice dictation failed on the host."))
+                dictation = VoiceDictationState(
+                    phase: .error(msg, opensSettings: false), core: core, agentId: agentId
+                )
             }
         }
     }
@@ -276,7 +328,7 @@ final class VoiceStore {
             }
 
             do {
-                try await capture.start { event in
+                try await capture.start(mode: .voiceChat) { event in
                     self.handleCallEvent(event)
                 }
             } catch {
@@ -326,7 +378,7 @@ final class VoiceStore {
         } else {
             Task { [weak self] in
                 guard let self else { return }
-                try? await self.capture.start { [weak self] event in self?.handleCallEvent(event) }
+                try? await self.capture.start(mode: .voiceChat) { [weak self] event in self?.handleCallEvent(event) }
             }
         }
         syncCallState(active)

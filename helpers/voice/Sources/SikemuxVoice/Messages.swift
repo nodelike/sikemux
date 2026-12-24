@@ -3,6 +3,7 @@ import Foundation
 struct Command: Decodable {
     let type: String
     let modelsDir: String?
+    let path: String?
 }
 
 enum Output {

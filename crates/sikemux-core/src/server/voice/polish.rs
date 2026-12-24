@@ -2,6 +2,8 @@
 //! Scribe v2 Realtime / Deepgram Nova-3 / Managed Voice Edge / optional offline Mac Parakeet),
 //! and a fast (<150 ms target) contextual polish pass seeded with `SessionGlossary`.
 
+use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -10,6 +12,7 @@ use sikemux_view::voice::{DictationProvider, PolishProvider, VoiceAudioEncoding}
 
 use super::config::ResolvedSecrets;
 use super::glossary::SessionGlossary;
+use super::local_parakeet::LocalParakeetRunner;
 
 pub const DEFAULT_SAMPLE_RATE_HZ: u32 = 16_000;
 pub const DEFAULT_CHANNELS: u8 = 1;
@@ -33,6 +36,9 @@ pub(crate) struct DictationSessionState {
     pub audio_bytes: Vec<u8>,
     pub last_sequence: u64,
     pub partial_hints: Vec<String>,
+    pub latest_partial: Option<String>,
+    pub last_partial_bytes: usize,
+    pub partial_in_flight: bool,
 }
 
 impl DictationSessionState {
@@ -166,6 +172,9 @@ pub(crate) fn wrap_pcm16le_as_wav(pcm: &[u8], sample_rate_hz: u32, channels: u8)
 /// Transcribes buffered session audio through the resolved dictation provider.
 pub(crate) async fn transcribe_audio(
     http: &reqwest::Client,
+    local_parakeet: &Arc<LocalParakeetRunner>,
+    data_dir: Option<&Path>,
+    local_mac_fallback: bool,
     session: &DictationSessionState,
     secrets: &ResolvedSecrets,
     transcript_override: Option<&str>,
@@ -186,9 +195,13 @@ pub(crate) async fn transcribe_audio(
 
     match session.provider {
         DictationProvider::ManagedEdge => transcribe_managed_edge(http, session, secrets).await,
-        DictationProvider::ElevenLabsScribe => transcribe_elevenlabs(http, session, secrets).await,
+        DictationProvider::ElevenLabsScribe => {
+            transcribe_elevenlabs(http, session, secrets, local_mac_fallback).await
+        }
         DictationProvider::DeepgramNova3 => transcribe_deepgram(http, session, secrets).await,
-        DictationProvider::LocalParakeet => transcribe_local_parakeet(session),
+        DictationProvider::LocalParakeet => {
+            transcribe_local_parakeet(local_parakeet, data_dir, session).await
+        }
         DictationProvider::Auto => {
             Err("dictation provider must be resolved before transcription".to_owned())
         }
@@ -250,10 +263,16 @@ async fn transcribe_elevenlabs(
     http: &reqwest::Client,
     session: &DictationSessionState,
     secrets: &ResolvedSecrets,
+    local_mac_fallback: bool,
 ) -> Result<String, String> {
     let api_key = secrets.elevenlabs.as_deref().ok_or_else(|| {
-        "ElevenLabs API key is not configured. Add an ElevenLabs or Deepgram key in voice settings."
-            .to_owned()
+        if cfg!(target_os = "macos") && local_mac_fallback {
+            "No dictation engine is ready on this host. Download the local Mac speech model in Sikemux or add an ElevenLabs/Deepgram API key in voice settings."
+                .to_owned()
+        } else {
+            "ElevenLabs API key is not configured. Add an ElevenLabs or Deepgram key in voice settings."
+                .to_owned()
+        }
     })?;
 
     let (audio_bytes, filename, content_type) = match session.encoding {
@@ -396,21 +415,28 @@ async fn transcribe_deepgram(
         .to_owned())
 }
 
-fn transcribe_local_parakeet(session: &DictationSessionState) -> Result<String, String> {
-    if !session.partial_hints.is_empty() {
-        return Ok(session.partial_hints.join(" "));
-    }
-    if cfg!(target_os = "macos") {
-        Err(
-            "Local Mac Parakeet CoreML fallback is available only when the local Parakeet helper is active, or configure an ElevenLabs/Deepgram key for cloud dictation."
-                .to_owned(),
+async fn transcribe_local_parakeet(
+    runner: &Arc<LocalParakeetRunner>,
+    data_dir: Option<&Path>,
+    session: &DictationSessionState,
+) -> Result<String, String> {
+    let runner = Arc::clone(runner);
+    let data_dir = data_dir.map(Path::to_path_buf);
+    let audio_bytes = session.audio_bytes.clone();
+    let sample_rate_hz = session.sample_rate_hz;
+    let channels = session.channels;
+    let encoding = session.encoding;
+    tokio::task::spawn_blocking(move || {
+        runner.transcribe_audio_bytes(
+            data_dir.as_deref(),
+            &audio_bytes,
+            sample_rate_hz,
+            channels,
+            encoding,
         )
-    } else {
-        Err(
-            "Local Parakeet fallback is only supported on macOS. Configure an ElevenLabs, Deepgram, or Managed Edge provider."
-                .to_owned(),
-        )
-    }
+    })
+    .await
+    .map_err(|err| format!("local Parakeet transcription task failed: {err}"))?
 }
 
 fn build_multipart_body(

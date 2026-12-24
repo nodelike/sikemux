@@ -1,5 +1,20 @@
 import Foundation
-import SikemuxCore
+
+#if DEBUG
+    import SikemuxCore
+#endif
+
+enum VoiceAudioLevel {
+    private static let minRmsFloor: Float = 1e-6
+    private static let minDb: Float = -52
+    private static let maxDb: Float = -8
+
+    static func fromRms(_ rms: Float) -> Float {
+        guard rms > minRmsFloor else { return 0 }
+        let db = 20 * log10f(rms)
+        return min(1, max(0, (db - minDb) / (maxDb - minDb)))
+    }
+}
 
 // MARK: - Defensive Wire Models
 
@@ -54,8 +69,32 @@ struct VoiceDictationStopWire: Encodable {
 }
 
 struct VoiceDictationResultWire: Decodable {
-    let rawText: String
-    let polishedText: String
+    let rawText: String?
+    let polishedText: String?
+
+    var bestText: String {
+        let polished = polishedText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !polished.isEmpty { return polished }
+        return rawText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+}
+
+enum VoiceWireError {
+    static func isUnsupportedRpc(_ error: Error) -> Bool {
+        let msg = error.localizedDescription.lowercased()
+        return msg.contains("unknown method")
+            || msg.contains("not found")
+            || msg.contains("unsupported")
+            || msg.contains("unimplemented")
+    }
+
+    static func format(_ error: Error, fallback: String) -> String {
+        if isUnsupportedRpc(error) {
+            return String(localized: "Update your host to use unified dictation.")
+        }
+        let detail = error.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
+        return detail.isEmpty ? fallback : detail
+    }
 }
 
 struct VoiceDuetStartWire: Encodable {
