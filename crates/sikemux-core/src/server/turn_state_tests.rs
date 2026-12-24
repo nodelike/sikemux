@@ -202,3 +202,133 @@ fn told_omits_routine_done_turns_and_keeps_actionable_ones() {
     assert!(told(&make(WorkAt::Committed, ChecksStand::Pass)).is_some());
     assert!(told(&make(WorkAt::None, ChecksStand::Failed)).is_some());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_working_turn_with_an_open_ask_stays_working_until_idle() {
+    use crate::cli::protocol::HarnessRequest;
+    use crate::server::chat::Origin;
+    use sikemux_view::workspace::ProjectStanding;
+    use sikemux_wire::protocol::{ChatLaunch, PermissionMode};
+    use std::collections::BTreeMap;
+
+    let core = Core::new(Default::default(), None).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let project = crate::server::workspace::add_project(
+        &core,
+        crate::server::workspace::AddProjectParams::at(dir.path().to_owned()),
+    )
+    .await
+    .expect("the project");
+    let draft: serde_json::Map<String, Value> = serde_json::from_value(json!({
+        "id": "chief",
+        "provider": "claude",
+        "project": project.id,
+        "cwd": dir.path(),
+        "title": "Chief",
+        "resumeId": "sess-chief",
+        "permissionMode": "auto",
+    }))
+    .expect("agent draft");
+    core.workspaces()
+        .put_agent_draft(draft)
+        .expect("saved draft");
+    let launch = ChatLaunch {
+        agent_id: "chief".to_owned(),
+        provider: "claude".to_owned(),
+        cwd: dir.path().to_path_buf(),
+        program: PathBuf::from("claude"),
+        args: Vec::new(),
+        env: BTreeMap::new(),
+        mcp_servers: Vec::new(),
+        resume_id: Some("sess-chief".to_owned()),
+        permission_mode: PermissionMode::Auto,
+        model: None,
+        model_provider: None,
+        effort: None,
+        account: None,
+        fallbacks: Vec::new(),
+    };
+    let chat = core
+        .chats()
+        .insert(&core, launch, Origin::default(), None)
+        .expect("live chat")
+        .chat;
+
+    let asked = crate::server::questions::ask(
+        &core,
+        &HarnessRequest {
+            id: "ask-1".to_owned(),
+            project: dir.path().to_string_lossy().into_owned(),
+            agent_id: Some("chief".to_owned()),
+            method: "ask".to_owned(),
+            params: json!({
+                "question": "Promote nightly or wait for clean stable build?",
+                "choices": [
+                    { "label": "Wait for stable" },
+                    { "label": "Promote nightly" }
+                ]
+            }),
+        },
+    )
+    .await
+    .expect("asked");
+    let call_id = asked["questionId"].as_str().expect("questionId").to_owned();
+    crate::server::questions::settle(&core);
+    assert!(core.needs_person("chief"));
+
+    // Start a new active turn while the older ask remains unanswered.
+    chat.start_prompted();
+    chat.begin_turn();
+
+    let live = now(&core, "chief").expect("live turn state");
+    assert_eq!(live.state, TurnPhase::Working);
+    assert_eq!(
+        live.call.as_ref().map(|c| c.id.as_str()),
+        Some(call_id.as_str())
+    );
+
+    // Full device view path (where display::show_chat marks chat.status = Blocked for the open ask)
+    // must still report TurnPhase::Working while keeping open-ask banner & NeedsYou standing.
+    let (view_working, _) = core.build_device_view();
+    let shown = view_working
+        .inbox
+        .agents
+        .iter()
+        .find(|agent| agent.agent_id == "chief")
+        .expect("chief in inbox");
+    let view_turn = shown.turn.as_ref().expect("chief turn in device view");
+    assert_eq!(view_turn.state, TurnPhase::Working);
+    assert_eq!(
+        view_turn.call.as_ref().map(|c| c.id.as_str()),
+        Some(call_id.as_str())
+    );
+    assert!(view_working.calls.iter().any(|call| call.id == call_id));
+    assert_eq!(
+        view_working.workspace.projects[0].standing,
+        ProjectStanding::NeedsYou
+    );
+
+    // Once the active turn finishes and the ask is still open, turn returns to NeedsYou.
+    chat.finish_turn(json!({ "stopReason": "end_turn" }));
+
+    let idle = now(&core, "chief").expect("idle turn state");
+    assert_eq!(idle.state, TurnPhase::NeedsYou);
+    assert_eq!(
+        idle.call.as_ref().map(|c| c.id.as_str()),
+        Some(call_id.as_str())
+    );
+
+    let (view_idle, _) = core.build_device_view();
+    let shown_idle = view_idle
+        .inbox
+        .agents
+        .iter()
+        .find(|agent| agent.agent_id == "chief")
+        .expect("chief in idle inbox");
+    let idle_turn = shown_idle.turn.as_ref().expect("chief idle turn");
+    assert_eq!(idle_turn.state, TurnPhase::NeedsYou);
+    assert_eq!(
+        idle_turn.call.as_ref().map(|c| c.id.as_str()),
+        Some(call_id.as_str())
+    );
+}

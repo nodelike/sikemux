@@ -9,7 +9,7 @@ use crate::server::chat_state::ChatParts;
 use crate::server::device_view::DeviceViewCore;
 use crate::server::parts::Parts;
 use crate::server::repo_state::RepoParts;
-use crate::server::serving::ServeParts;
+use crate::server::serving::{ServeCore, ServeParts};
 use crate::server::workspace_state::WorkspaceParts;
 pub use sikemux_calls::turn_state::TakeStepParams;
 use std::collections::{HashMap, HashSet};
@@ -24,7 +24,9 @@ use sikemux_view::turn::{
     TurnStep, TurnStopped, TurnWait, TurnWaitKind, WorkAt,
 };
 use sikemux_view::workspace::AgentWorktree;
-use sikemux_wire::protocol::{AgentStatus, ChatContext, ChatInfo, SessionInfo, FOR_AGENT_URI};
+use sikemux_wire::protocol::{
+    AgentState, AgentStatus, ChatContext, ChatInfo, SessionInfo, FOR_AGENT_URI,
+};
 
 use super::changed::What;
 use super::inbox::{self, Fault};
@@ -129,7 +131,7 @@ impl Gathered {
         let mut workers: HashMap<String, Vec<OnAgent>> = HashMap::new();
         let working = agents
             .iter()
-            .filter(|agent| agent.status == AgentStatus::Working);
+            .filter(|agent| actively_working(core, &asks, &agent.id, agent.status));
         for worker in working {
             let Some(lead) = leads.get(&worker.id) else {
                 continue;
@@ -286,11 +288,40 @@ fn gathered_for(core: &Core, agent_id: &str) -> Gathered {
     }
 }
 
+fn live_state(core: &Core, agent_id: &str) -> Option<AgentState> {
+    core.agent_now(agent_id).chat_state().or_else(|| {
+        core.agent_session(agent_id)
+            .and_then(|session| session.agent.as_ref()?.state())
+    })
+}
+
+/// Actively working on a turn rather than paused on an inline permission prompt, even when
+/// `display::show_chat` / `show_session` marked `status` as `Blocked` for an open ask card.
+fn actively_working(
+    core: &Core,
+    asks: &HashMap<String, Vec<Ask>>,
+    agent_id: &str,
+    status: AgentStatus,
+) -> bool {
+    if asks.get(agent_id).is_some_and(|asks| !asks.is_empty()) {
+        return false;
+    }
+    match live_state(core, agent_id) {
+        Some(state) => state == AgentState::Working,
+        None => status == AgentStatus::Working,
+    }
+}
+
 /// How `agent_id`'s turn stands, worked out now from its own facts alone.
 pub(crate) fn now(core: &Core, agent_id: &str) -> Option<TurnState> {
-    let status = match core.agent_now(agent_id).mid_turn() {
-        true => AgentStatus::Working,
-        false => AgentStatus::Idle,
+    let status = match live_state(core, agent_id) {
+        Some(AgentState::Blocked) => AgentStatus::Blocked,
+        Some(AgentState::Working) => AgentStatus::Working,
+        Some(_) => AgentStatus::Idle,
+        None => match core.agent_now(agent_id).mid_turn() {
+            true => AgentStatus::Working,
+            false => AgentStatus::Idle,
+        },
     };
     let gathered = gathered_for(core, agent_id);
     of(core, &gathered, agent_id, status)
@@ -339,6 +370,21 @@ pub(crate) fn of(
     status: AgentStatus,
 ) -> Option<TurnState> {
     let ended = core.inbox().ending(agent_id);
+    let call = call_of(core, gathered, agent_id);
+    if actively_working(core, &gathered.asks, agent_id, status) {
+        let since = (core.seen().started_at(agent_id))
+            .or_else(|| {
+                ended
+                    .as_ref()
+                    .map(|ended| ended.started_at)
+                    .filter(|&at| at > 0)
+            })
+            .unwrap_or_else(|| stable_since(core, agent_id));
+        let mut state = standing(TurnPhase::Working, since);
+        state.on = (core.chats().get(agent_id)).and_then(|chat| chat.feed.plan_on(since));
+        state.call = call;
+        return Some(state);
+    }
     let ended_failure = || {
         (ended.as_ref())
             .filter(|ended| {
@@ -349,7 +395,7 @@ pub(crate) fn of(
             })
             .and_then(|ended| failed(core, agent_id, ended))
     };
-    if let Some(call) = call_of(core, gathered, agent_id) {
+    if let Some(call) = call {
         let mut state = standing(TurnPhase::NeedsYou, call.waiting_since);
         state.call = Some(call);
         state.failed = ended_failure();
@@ -366,19 +412,6 @@ pub(crate) fn of(
             .unwrap_or_else(|| stable_since(core, agent_id));
         let mut state = standing(TurnPhase::NeedsYou, since);
         state.failed = ended_failure();
-        return Some(state);
-    }
-    if status == AgentStatus::Working {
-        let since = (core.seen().started_at(agent_id))
-            .or_else(|| {
-                ended
-                    .as_ref()
-                    .map(|ended| ended.started_at)
-                    .filter(|&at| at > 0)
-            })
-            .unwrap_or_else(|| stable_since(core, agent_id));
-        let mut state = standing(TurnPhase::Working, since);
-        state.on = (core.chats().get(agent_id)).and_then(|chat| chat.feed.plan_on(since));
         return Some(state);
     }
     let rested_at = (ended.as_ref())
