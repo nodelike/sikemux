@@ -1,5 +1,5 @@
-# Dictating to the agent under its artifact, on a narrow desk and an expanded one: at rest, while
-# the words are heard, and while they are cleaned up. The box keeps its place throughout.
+# Dictating to the agent under its artifact, on an expanded desk and one beside the chat: at rest,
+# while the words are heard, and while they are cleaned up. The box keeps its place throughout.
 stage 1440 900
 window 1440 900
 prefer themeId aura-noir
@@ -16,28 +16,7 @@ front Wren
 settle 2
 click 1083,69
 settle 4
-click 1130,800
-settle 1
-snap dictation-artifact-idle-dark
-voice dictate "Keep the euro stores as they are and round the totals on the receipt only"
-hold 1
-snap dictation-artifact-listening-dark
-voice cleaning
-hold 1
-snap dictation-artifact-cleaning-dark
-voice off
-prefer themeId aura-day
-settle 3
-snap dictation-artifact-idle-light
-voice dictate "Keep the euro stores as they are and round the totals on the receipt only"
-hold 1
-snap dictation-artifact-listening-light
-voice off
-prefer themeId aura-noir
-settle 3
-click 1092,63
-settle 3
-click 760,800
+click 700,800
 settle 1
 snap dictation-artifact-wide-idle-dark
 voice dictate "Keep the euro stores as they are and round the totals on the receipt only"
@@ -53,6 +32,27 @@ snap dictation-artifact-wide-idle-light
 voice dictate "Keep the euro stores as they are and round the totals on the receipt only"
 hold 1
 snap dictation-artifact-wide-listening-light
+voice off
+prefer themeId aura-noir
+settle 3
+click 1092,63
+settle 3
+click 760,800
+settle 1
+snap dictation-artifact-idle-dark
+voice dictate "Keep the euro stores as they are and round the totals on the receipt only"
+hold 1
+snap dictation-artifact-listening-dark
+voice cleaning
+hold 1
+snap dictation-artifact-cleaning-dark
+voice off
+prefer themeId aura-day
+settle 3
+snap dictation-artifact-idle-light
+voice dictate "Keep the euro stores as they are and round the totals on the receipt only"
+hold 1
+snap dictation-artifact-listening-light
 voice off
 prefer themeId aura-noir
 settle 3
