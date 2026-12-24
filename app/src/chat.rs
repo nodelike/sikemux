@@ -799,6 +799,74 @@ impl Chat {
     pub fn placed(&self) -> Option<&sikemux_view::chat::AccountMove> {
         self.state.as_ref()?.placed.as_ref()
     }
+
+    pub fn has_snapshot(&self) -> bool {
+        self.state.is_some()
+    }
+
+    pub fn activity_step(&self) -> Option<String> {
+        self.activity().map(|doing| doing.whole().to_string())
+    }
+
+    pub fn latest_assistant_reply(&self, cx: &App) -> Option<(String, String)> {
+        latest_assistant_reply(self.transcript.read(cx).rows())
+    }
+
+    pub fn latest_user_text(&self, cx: &App) -> Option<String> {
+        latest_user_text(self.transcript.read(cx).rows())
+    }
+}
+
+/// Text of the most recent user message in `rows`, if any.
+pub(crate) fn latest_user_text(rows: &[ChatRow]) -> Option<String> {
+    let row = rows
+        .iter()
+        .rev()
+        .find(|row| row.message.role == ChatRole::User)?;
+    let texts: Vec<&str> = row
+        .message
+        .parts
+        .iter()
+        .filter_map(|part| match part {
+            ChatPart::Text { text, .. } => {
+                let trimmed = text.trim();
+                (!trimmed.is_empty()).then_some(trimmed)
+            }
+            _ => None,
+        })
+        .collect();
+    (!texts.is_empty()).then(|| texts.join("\n\n"))
+}
+
+/// Latest assistant text reply after the most recent user message, keyed by its last row/part
+/// and length so live calls only speak genuinely new finished replies once.
+pub(crate) fn latest_assistant_reply(rows: &[ChatRow]) -> Option<(String, String)> {
+    let start = rows
+        .iter()
+        .rposition(|row| row.message.role == ChatRole::User)
+        .map_or(0, |at| at + 1);
+    let mut texts = Vec::new();
+    let mut last_key = None;
+    for row in rows.iter().skip(start) {
+        if row.message.role != ChatRole::Assistant
+            || row.message.fold.is_some()
+            || row.message.team.is_some()
+        {
+            continue;
+        }
+        for part in &row.message.parts {
+            if let ChatPart::Text { id, text, .. } = part {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    texts.push(trimmed);
+                    last_key = Some((row.message.id.as_str(), id.as_str()));
+                }
+            }
+        }
+    }
+    let (row_id, part_id) = last_key?;
+    let joined = texts.join("\n\n");
+    Some((format!("{row_id}:{part_id}:{}", joined.len()), joined))
 }
 
 /// When the last of `rows` was said.
@@ -806,4 +874,58 @@ fn said_at(rows: &[ChatRow]) -> u64 {
     (rows.iter().rev())
         .find_map(|row| row.message.ended_at.or(row.message.sent_at))
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use sikemux_view::chat::ChatMessage;
+
+    use super::*;
+
+    fn row_from_json(value: serde_json::Value) -> ChatRow {
+        let message: ChatMessage = serde_json::from_value(value).expect("chat message");
+        ChatRow::new(message)
+    }
+
+    #[test]
+    fn latest_assistant_reply_ignores_pre_user_folds_and_thoughts() {
+        let rows = [
+            row_from_json(serde_json::json!({
+                "id": "m1",
+                "role": "assistant",
+                "parts": [{ "kind": "text", "id": "p1", "text": "Old greeting" }],
+            })),
+            row_from_json(serde_json::json!({
+                "id": "m2",
+                "role": "user",
+                "parts": [{ "kind": "text", "id": "p2", "text": "Check CI status" }],
+            })),
+            row_from_json(serde_json::json!({
+                "id": "m3",
+                "role": "assistant",
+                "fold": {
+                    "id": "m3",
+                    "last": "m3",
+                    "from": 0,
+                    "shown": [],
+                    "calls": 2,
+                    "thought": false,
+                },
+                "parts": [{ "kind": "text", "id": "p3", "text": "Folded summary" }],
+            })),
+            row_from_json(serde_json::json!({
+                "id": "m4",
+                "role": "assistant",
+                "parts": [
+                    { "kind": "thought", "id": "p4a", "text": "internal thinking" },
+                    { "kind": "text", "id": "p4b", "text": "All green." },
+                ],
+            })),
+        ];
+
+        assert_eq!(latest_user_text(&rows).as_deref(), Some("Check CI status"));
+        let (key, text) = latest_assistant_reply(&rows).expect("latest reply");
+        assert_eq!(text, "All green.");
+        assert_eq!(key, "m4:p4b:10");
+    }
 }

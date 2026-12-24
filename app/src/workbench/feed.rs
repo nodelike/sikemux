@@ -180,6 +180,7 @@ impl Workbench {
                     self.find_once_attached(agent.clone(), None, cx);
                 }
                 self.sync_chat_view(&agent, cx);
+                self.sync_live_call_with_chat(&agent, cx);
                 let head_moved = self
                     .chats
                     .open

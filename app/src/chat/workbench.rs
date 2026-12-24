@@ -182,6 +182,53 @@ impl Workbench {
         }
     }
 
+    /// Keeps the chat targeted by an active live call attached so agent replies stream in even
+    /// when the call is minimized or another tab is in front.
+    pub(crate) fn ensure_live_call_chat_attached(
+        &mut self,
+        agent_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(chat) = self.chats.open.get_mut(agent_id) {
+            if std::mem::take(&mut chat.resting) {
+                let since = chat.resume_mark();
+                self.ask_chat(ChatAsk::Attach {
+                    agent: agent_id.to_owned(),
+                    since,
+                });
+            }
+            return;
+        }
+        let Some(AgentRow {
+            id: agent,
+            provider,
+            place,
+            ..
+        }) = self.agent_by_id(agent_id)
+        else {
+            return;
+        };
+        let tab_place = self.place();
+        let mut chat = Chat::new(
+            agent.clone(),
+            &provider,
+            cx.weak_entity(),
+            Target::new(&self.asks, place.clone()),
+            self.calls.clone(),
+            self.vault_cards.signal(),
+            cx,
+        );
+        chat.tab_place = tab_place.clone();
+        chat.rescale(self.preferences().chat_text_scale as f32, cx);
+        chat.said = place != tab_place
+            || self.view_at(&place).is_some_and(|view| {
+                (view.workspace.agents.iter())
+                    .any(|saved| saved.id == agent && saved.resume_id.is_some())
+            });
+        self.chats.open.insert(agent.clone(), chat);
+        self.ask_chat(ChatAsk::Attach { agent, since: None });
+    }
+
     pub(crate) fn chat_arrives(&mut self, agent: String, news: ChatNews) {
         match (&mut self.chats.arriving, news) {
             (arriving, news @ ChatNews::Arrived(ChatAttachment::Live { .. })) => {
@@ -220,22 +267,30 @@ impl Workbench {
         let task = cx.spawn(async move |bench, cx| {
             cx.background_executor().timer(CHAT_RESTS_AFTER).await;
             let _ = bench.update(cx, |bench, cx| {
-                bench.rest_chats();
+                bench.rest_chats(cx);
                 bench.rest_chats_later(cx);
             });
         });
         self.chats.resting = Some((front, task));
     }
 
-    pub(crate) fn rest_chats(&mut self) {
+    pub(crate) fn rest_chats(&mut self, cx: &App) {
         self.chats.resting = None;
         let front = self.agent().map(|agent| agent.id);
+        let call_agent = self
+            .live_call
+            .read(cx)
+            .active()
+            .and_then(|call| call.agent_id.clone());
         let resting: Vec<String> = self
             .chats
             .open
             .iter_mut()
             .filter(|(agent, chat)| {
-                Some(*agent) != front.as_ref() && !chat.resting && chat.can_rest()
+                Some(*agent) != front.as_ref()
+                    && Some(*agent) != call_agent.as_ref()
+                    && !chat.resting
+                    && chat.can_rest()
             })
             .map(|(agent, chat)| {
                 chat.resting = true;

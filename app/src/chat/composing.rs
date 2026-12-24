@@ -1340,7 +1340,7 @@ impl Chat {
     }
 
     /// A turn is running that takes words mid-turn.
-    pub(super) fn steers(&self) -> bool {
+    pub(crate) fn steers(&self) -> bool {
         self.state
             .as_ref()
             .is_some_and(|head| head.running && head.capabilities.steering)
