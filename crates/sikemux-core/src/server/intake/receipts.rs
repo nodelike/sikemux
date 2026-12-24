@@ -339,6 +339,24 @@ impl ReceiptStore {
             .collect()
     }
 
+    /// Returns the shortest remaining delay (in ms) for any still-pending `GraceHold` part on
+    /// this receipt, or `None` if no `GraceHold` part remains.
+    pub(crate) fn next_grace_delay_ms(&self, receipt_id: &str, now_ms: u64) -> Option<u64> {
+        let mut book = self.book.locked();
+        self.hydrate_if_missing(&mut book, receipt_id);
+        let rec = book.records.get(receipt_id)?;
+        if rec.view.dismissed {
+            return None;
+        }
+        rec.view
+            .parts
+            .iter()
+            .filter(|part| part.state == ThoughtDispatchState::GraceHold)
+            .filter_map(|part| part.grace_until_ms)
+            .map(|until| until.saturating_sub(now_ms))
+            .min()
+    }
+
     /// Marks a part as dispatched after Stage 2 execution completes.
     pub(crate) fn mark_dispatched(
         &self,
@@ -362,6 +380,7 @@ impl ReceiptStore {
         part.state = ThoughtDispatchState::Dispatched;
         part.grace_until_ms = None;
         part.retract_until_ms = Some(now_ms.saturating_add(RETRACT_WINDOW_MS));
+        part.blocked_reason = None;
         if dispatched.agent_id.is_some() {
             part.target_agent_id = dispatched.agent_id;
         }
@@ -380,6 +399,42 @@ impl ReceiptStore {
         if let Some(payload) = dispatched.payload {
             rec.payloads.insert(part_idx, payload);
         }
+        let snapshot = rec.clone();
+        let view = snapshot.view.clone();
+        self.persist_record(&book, &snapshot, now_ms);
+        Some(view)
+    }
+
+    /// Transitions a failed Stage 2 dispatch cleanly out of `GraceHold` (or a retracted `Move`)
+    /// into an actionable `TriageDraft` with a human-readable error reason so the person can
+    /// retry (`sendNow`), redirect (`move`), or save as a note.
+    pub(crate) fn mark_dispatch_failed(
+        &self,
+        receipt_id: &str,
+        part_idx: u16,
+        now_ms: u64,
+        reason: String,
+        allow_from_dispatched: bool,
+    ) -> Option<ThoughtReceiptView> {
+        let mut book = self.book.locked();
+        self.hydrate_if_missing(&mut book, receipt_id);
+        let rec = book.records.get_mut(receipt_id)?;
+        let part = rec.view.parts.iter_mut().find(|p| p.part_idx == part_idx)?;
+        if matches!(
+            part.state,
+            ThoughtDispatchState::Undone
+                | ThoughtDispatchState::Moved
+                | ThoughtDispatchState::SavedNote
+        ) || (part.state == ThoughtDispatchState::Dispatched && !allow_from_dispatched)
+        {
+            return Some(rec.view.clone());
+        }
+        let message = format_dispatch_failure(&reason);
+        part.state = ThoughtDispatchState::TriageDraft;
+        part.grace_until_ms = None;
+        part.retract_until_ms = None;
+        part.blocked_reason = Some(message.clone());
+        part.rationale = Some(message);
         let snapshot = rec.clone();
         let view = snapshot.view.clone();
         self.persist_record(&book, &snapshot, now_ms);
@@ -417,6 +472,7 @@ impl ReceiptStore {
                     part.state = ThoughtDispatchState::Undone;
                     part.grace_until_ms = None;
                     part.retract_until_ms = None;
+                    part.blocked_reason = None;
                 }
                 ThoughtDispatchState::Dispatched => {
                     if let Some(MovePayload::AskAnswer { .. }) = rec.payloads.get(&part.part_idx) {
@@ -538,8 +594,8 @@ impl ReceiptStore {
         Ok(view)
     }
 
-    /// Pure state transition preparing `sendNow` dispatch for eligible `GraceHold` (or
-    /// explicitly confirmed `AwaitingConfirmation`) parts.
+    /// Pure state transition preparing `sendNow` dispatch for eligible `GraceHold`,
+    /// explicitly confirmed `AwaitingConfirmation`, or retryable `TriageDraft` parts.
     pub(crate) fn prepare_send_now(
         &self,
         receipt_id: &str,
@@ -582,6 +638,27 @@ impl ReceiptStore {
                         attachments: rec.attachments.clone(),
                         dump_id: rec.view.dump_id.clone(),
                     });
+                }
+                ThoughtDispatchState::TriageDraft => {
+                    if has_concrete_dispatch_target(part) {
+                        if part.trust_tier.is_production() && !confirm_production {
+                            return Err(
+                                "Production action requires explicit confirmProduction: true"
+                                    .to_owned(),
+                            );
+                        }
+                        to_dispatch.push(PendingDispatch {
+                            part: part.clone(),
+                            delivery: rec.delivery,
+                            attachments: rec.attachments.clone(),
+                            dump_id: rec.view.dump_id.clone(),
+                        });
+                    } else if part_idx.is_some() {
+                        return Err(
+                            "Part has no routing target yet; move it to a project or space first"
+                                .to_owned(),
+                        );
+                    }
                 }
                 ThoughtDispatchState::BlockedBoundary => {
                     return Err(part
@@ -856,6 +933,7 @@ impl ReceiptStore {
         part.state = ThoughtDispatchState::Moved;
         part.grace_until_ms = None;
         part.retract_until_ms = Some(now_ms.saturating_add(RETRACT_WINDOW_MS));
+        part.blocked_reason = None;
         if dispatched.agent_id.is_some() {
             part.target_agent_id = dispatched.agent_id;
         }
@@ -1036,15 +1114,35 @@ pub(crate) fn schedule_grace_flush_after(
         if delay_ms > 0 {
             tokio::time::sleep(Duration::from_millis(delay_ms)).await;
         }
-        let now_ms = epoch_ms();
-        let prev_needs_you = core.intake().receipts.needs_you_count();
-        let due = core
+        let mut now_ms = epoch_ms();
+        let mut due = core
             .intake()
             .receipts
             .take_due_grace_parts(&receipt_id, now_ms);
-        let mut dispatched_any = false;
+        // Guard against small monotonic-vs-wall-clock skew between `sleep` and `epoch_ms()`.
+        if due.is_empty() {
+            if let Some(remaining_ms) = core
+                .intake()
+                .receipts
+                .next_grace_delay_ms(&receipt_id, now_ms)
+            {
+                if remaining_ms > 0 && remaining_ms <= GRACE_HOLD_MS {
+                    tokio::time::sleep(Duration::from_millis(remaining_ms)).await;
+                    now_ms = epoch_ms();
+                    due = core
+                        .intake()
+                        .receipts
+                        .take_due_grace_parts(&receipt_id, now_ms);
+                }
+            }
+        }
+        if due.is_empty() {
+            return;
+        }
+        let prev_needs_you = core.intake().receipts.needs_you_count();
+        let mut changed_any = false;
         for item in due {
-            if let Ok(dispatched) = dispatch_part_live(
+            match dispatch_part_live(
                 &core,
                 &peer,
                 &item.part,
@@ -1054,19 +1152,64 @@ pub(crate) fn schedule_grace_flush_after(
             )
             .await
             {
-                core.intake().receipts.mark_dispatched(
-                    &receipt_id,
-                    item.part.part_idx,
-                    epoch_ms(),
-                    dispatched,
-                );
-                dispatched_any = true;
+                Ok(dispatched) => {
+                    core.intake().receipts.mark_dispatched(
+                        &receipt_id,
+                        item.part.part_idx,
+                        epoch_ms(),
+                        dispatched,
+                    );
+                    changed_any = true;
+                }
+                Err(err) => {
+                    let reason = err.to_string();
+                    eprintln!(
+                        "[intake] thought receipt {} part {} dispatch failed: {reason}",
+                        receipt_id, item.part.part_idx
+                    );
+                    core.intake().receipts.mark_dispatch_failed(
+                        &receipt_id,
+                        item.part.part_idx,
+                        epoch_ms(),
+                        reason,
+                        false,
+                    );
+                    changed_any = true;
+                }
             }
         }
-        if dispatched_any {
+        if changed_any {
             notify_thoughts_changed(&core, prev_needs_you);
         }
     })
+}
+
+/// Resolves a routed project reference (folder path from `RoutingDirectory` or a direct project
+/// id) to the workspace project `id` expected by `chief::open`.
+pub(crate) fn resolve_chief_project_id(core: &Core, target: &str) -> String {
+    let projects = core.workspaces().projects();
+    if let Some(project) = projects.iter().find(|project| project.id == target) {
+        return project.id.clone();
+    }
+    let target_path = Path::new(target);
+    if let Some(project) = projects
+        .iter()
+        .find(|project| project.path == target_path || project.path.to_string_lossy() == target)
+    {
+        return project.id.clone();
+    }
+    if let Ok(real_target) = sikemux_process::files::real_path(target_path) {
+        if let Some(project) = projects.iter().find(|project| {
+            project.path == real_target
+                || sikemux_process::files::real_path(&project.path)
+                    .ok()
+                    .as_ref()
+                    == Some(&real_target)
+        }) {
+            return project.id.clone();
+        }
+    }
+    target.to_owned()
 }
 
 /// Executes Stage 2 delivery into existing Sikemux Core primitives (`chief`, `chat`, `board`, `person_calls`).
@@ -1081,10 +1224,11 @@ pub(crate) async fn dispatch_part_live(
     let steer = matches!(delivery, ThoughtDelivery::Steer);
     match part.action {
         ThoughtAction::RouteProjectChief => {
-            let project = part
+            let project_ref = part
                 .project
-                .clone()
+                .as_deref()
                 .ok_or_else(|| "missing target project for chief routing".to_owned())?;
+            let project = resolve_chief_project_id(core, project_ref);
             let opened = chief::open(core, OpenChiefParams { project }).await?;
             let agent_cli = core
                 .workspaces()
@@ -1278,8 +1422,9 @@ pub(crate) async fn handle_receipt_action(
                 req.part_idx,
                 req.confirm_production,
             )?;
+            let mut first_error = None;
             for item in due {
-                let dispatched = dispatch_part_live(
+                match dispatch_part_live(
                     core,
                     peer,
                     &item.part,
@@ -1287,13 +1432,33 @@ pub(crate) async fn handle_receipt_action(
                     &item.attachments,
                     &item.dump_id,
                 )
-                .await?;
-                core.intake().receipts.mark_dispatched(
-                    &req.receipt_id,
-                    item.part.part_idx,
-                    epoch_ms(),
-                    dispatched,
-                );
+                .await
+                {
+                    Ok(dispatched) => {
+                        core.intake().receipts.mark_dispatched(
+                            &req.receipt_id,
+                            item.part.part_idx,
+                            epoch_ms(),
+                            dispatched,
+                        );
+                    }
+                    Err(err) => {
+                        core.intake().receipts.mark_dispatch_failed(
+                            &req.receipt_id,
+                            item.part.part_idx,
+                            epoch_ms(),
+                            err.to_string(),
+                            false,
+                        );
+                        if first_error.is_none() {
+                            first_error = Some(err);
+                        }
+                    }
+                }
+            }
+            if let Some(err) = first_error {
+                notify_thoughts_changed(core, prev_needs_you);
+                return Err(err);
             }
             core.intake()
                 .receipts
@@ -1302,7 +1467,7 @@ pub(crate) async fn handle_receipt_action(
         }
         ThoughtReceiptActionKind::ConfirmChip => {
             let item = core.intake().receipts.prepare_confirm_chip(&req)?;
-            let dispatched = dispatch_part_live(
+            match dispatch_part_live(
                 core,
                 peer,
                 &item.part,
@@ -1310,11 +1475,25 @@ pub(crate) async fn handle_receipt_action(
                 &item.attachments,
                 &item.dump_id,
             )
-            .await?;
-            core.intake()
-                .receipts
-                .mark_dispatched(&req.receipt_id, item.part.part_idx, epoch_ms(), dispatched)
-                .ok_or_else(|| format!("unknown thought receipt '{}'", req.receipt_id).into())
+            .await
+            {
+                Ok(dispatched) => core
+                    .intake()
+                    .receipts
+                    .mark_dispatched(&req.receipt_id, item.part.part_idx, epoch_ms(), dispatched)
+                    .ok_or_else(|| format!("unknown thought receipt '{}'", req.receipt_id).into()),
+                Err(err) => {
+                    core.intake().receipts.mark_dispatch_failed(
+                        &req.receipt_id,
+                        item.part.part_idx,
+                        epoch_ms(),
+                        err.to_string(),
+                        false,
+                    );
+                    notify_thoughts_changed(core, prev_needs_you);
+                    Err(err)
+                }
+            }
         }
         ThoughtReceiptActionKind::Move => {
             let directory = core.intake().directory.snapshot_from_core(core);
@@ -1326,7 +1505,7 @@ pub(crate) async fn handle_receipt_action(
                 retract_payload_live(core, payload);
             }
             let item = prepared.dispatch;
-            let dispatched = dispatch_part_live(
+            match dispatch_part_live(
                 core,
                 peer,
                 &item.part,
@@ -1334,11 +1513,25 @@ pub(crate) async fn handle_receipt_action(
                 &item.attachments,
                 &item.dump_id,
             )
-            .await?;
-            core.intake()
-                .receipts
-                .mark_moved(&req.receipt_id, item.part.part_idx, epoch_ms(), dispatched)
-                .ok_or_else(|| format!("unknown thought receipt '{}'", req.receipt_id).into())
+            .await
+            {
+                Ok(dispatched) => core
+                    .intake()
+                    .receipts
+                    .mark_moved(&req.receipt_id, item.part.part_idx, epoch_ms(), dispatched)
+                    .ok_or_else(|| format!("unknown thought receipt '{}'", req.receipt_id).into()),
+                Err(err) => {
+                    core.intake().receipts.mark_dispatch_failed(
+                        &req.receipt_id,
+                        item.part.part_idx,
+                        epoch_ms(),
+                        err.to_string(),
+                        true,
+                    );
+                    notify_thoughts_changed(core, prev_needs_you);
+                    Err(err)
+                }
+            }
         }
         ThoughtReceiptActionKind::Forward => {
             let directory = core.intake().directory.snapshot_from_core(core);
@@ -1372,6 +1565,36 @@ pub(crate) async fn handle_receipt_action(
         notify_thoughts_changed(core, prev_needs_you);
     }
     result
+}
+
+fn has_concrete_dispatch_target(part: &RoutedPartView) -> bool {
+    match part.action {
+        ThoughtAction::RouteProjectChief | ThoughtAction::SpawnWork | ThoughtAction::AppendWork => {
+            part.project
+                .as_deref()
+                .is_some_and(|p| !p.trim().is_empty())
+        }
+        ThoughtAction::RouteSpaceChief => part
+            .space_id
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty()),
+        ThoughtAction::AnswerAsk => part
+            .target_ask_id
+            .as_deref()
+            .is_some_and(|id| !id.trim().is_empty()),
+        ThoughtAction::EscalateDisambiguate => false,
+    }
+}
+
+fn format_dispatch_failure(reason: &str) -> String {
+    let trimmed = reason.trim();
+    if trimmed.is_empty() {
+        "Could not deliver thought; retry or move to another target".to_owned()
+    } else if trimmed.starts_with("Could not deliver:") {
+        trimmed.to_owned()
+    } else {
+        format!("Could not deliver: {trimmed}")
+    }
 }
 
 fn work_title_from_segment(segment: &str) -> String {

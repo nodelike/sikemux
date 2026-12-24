@@ -303,18 +303,20 @@ fn build_router_endpoint(
         .filter(|m| !m.is_empty())
         .map(str::to_owned);
 
-    if let (Some(anthropic), Some(key)) = (&provider.anthropic, api_key.as_ref()) {
-        let model = explicit_model
-            .or_else(|| provider.agent_models.get("claude").cloned())
-            .or_else(|| provider.model.clone())
-            .unwrap_or_else(|| "claude-haiku-4-5".to_owned());
-        return Some(ResolvedRouterEndpoint::Anthropic {
-            provider_id: provider.id.clone(),
-            url: anthropic.url.clone(),
-            use_bearer: matches!(anthropic.auth, AnthropicAuth::Bearer),
-            api_key: key.clone(),
-            model,
-        });
+    if provider.kind != Kind::Local {
+        if let (Some(anthropic), Some(key)) = (&provider.anthropic, api_key.as_ref()) {
+            let model = explicit_model
+                .or_else(|| provider.agent_models.get("claude").cloned())
+                .or_else(|| provider.model.clone())
+                .unwrap_or_else(|| "claude-haiku-4-5".to_owned());
+            return Some(ResolvedRouterEndpoint::Anthropic {
+                provider_id: provider.id.clone(),
+                url: anthropic.url.clone(),
+                use_bearer: matches!(anthropic.auth, AnthropicAuth::Bearer),
+                api_key: key.clone(),
+                model,
+            });
+        }
     }
 
     if !provider.openai.trim().is_empty() {
@@ -344,17 +346,31 @@ pub(crate) fn select_non_org_providers(
     providers: &Providers,
 ) -> Result<Vec<ResolvedRouterEndpoint>, String> {
     let connected = providers.connected();
-    let mut candidates = Vec::new();
-    for id in &connected {
-        if let Some(provider) = providers.find(id) {
-            candidates.push(provider);
-        }
-    }
+    let local_models = providers.all_local_models();
     let helper = providers.helper();
+    let helper_id = helper.as_ref().and_then(|h| h.provider.as_deref());
+    // Include healthy discovered local runners (oMLX, Ollama, LM Studio, manifests), custom
+    // personal/local endpoints, connected personal keys, and explicit helpers; org entries stay
+    // only so `select_non_org_providers_with` reports the privacy-boundary error when no non-org
+    // provider exists.
+    let candidates: Vec<Arc<Provider>> = providers
+        .all()
+        .into_iter()
+        .filter(|provider| {
+            is_org_paid_provider(provider)
+                || connected.contains(&provider.id)
+                || provider.custom
+                || helper_id == Some(provider.id.as_str())
+                || (provider.kind == Kind::Local
+                    && local_models
+                        .get(&provider.id)
+                        .is_some_and(|models| !models.is_empty()))
+        })
+        .collect();
     let refs: Vec<&Provider> = candidates.iter().map(Arc::as_ref).collect();
     select_non_org_providers_with(
         &refs,
-        helper.as_ref().and_then(|h| h.provider.as_deref()),
+        helper_id,
         helper.as_ref().and_then(|h| h.model.as_deref()),
         |id| providers.key(id),
         |id| providers.coding_model(id, "opencode"),
@@ -373,6 +389,7 @@ impl NonOrgProviderBackend {
     async fn resolve(&self) -> Result<Vec<ResolvedRouterEndpoint>, String> {
         let core = self.core.clone();
         tokio::task::spawn_blocking(move || {
+            core.workspaces().local_models.trigger_if_stale();
             let Some(providers) = core.workspaces().providers() else {
                 return Err("no model provider registry available".to_owned());
             };
