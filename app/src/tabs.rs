@@ -1031,16 +1031,10 @@ pub fn view_label(bench: &Workbench, pane: &Pane) -> SharedString {
         Some((PaneKind::Agent, target)) => bench
             .agent_by_id(target)
             .map_or_else(|| t!("Agent").into(), |agent| agent.title.into()),
-        Some((PaneKind::Terminal, target)) => bench
-            .session(target)
-            .and_then(|session| {
-                session
-                    .window_title
-                    .clone()
-                    .or_else(|| session.title.clone())
-                    .or_else(|| session.shell.clone())
-            })
-            .map_or_else(|| t!("Terminal").into(), SharedString::from),
+        Some((PaneKind::Terminal, target)) => bench.session(target).map_or_else(
+            || t!("Terminal").into(),
+            |session| crate::terminal::name_of(session).into(),
+        ),
         Some((PaneKind::Files, target)) => Path::new(target).file_name().map_or_else(
             || t!("Files").into(),
             |name| SharedString::from(name.to_string_lossy().into_owned()),
