@@ -127,4 +127,9 @@ pub struct BoardAbove {
     /// Resolves the launcher, model and effort for an automatic board trigger card from the
     /// project's role routing, or none to fall back to the default usable launcher.
     pub resolve_auto_worker: ResolveAutoWorker,
+    /// Binds an agent to a root Work id (and optional spend cap) in `swarm_safety` without
+    /// calling back into `boards.state`.
+    pub swarm_bind_agent_work: fn(&Core, &str, &str, u64, Option<f64>),
+    /// Mirrors a Work's `GoalBudget.max_usd` cap into `swarm_safety`.
+    pub swarm_set_work_budget: fn(&Core, &str, u64, Option<f64>),
 }

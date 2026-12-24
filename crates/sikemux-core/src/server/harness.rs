@@ -1536,6 +1536,21 @@ pub(super) fn handing(
         work == Some(true),
         spawn && work != Some(false),
     );
+    if let Some(&task_id) = named.first() {
+        let project = super::caller::project_of(core, request);
+        let (root_id, max_usd) =
+            super::board::verifier::work_budget_target(core, &project, task_id)
+                .unwrap_or((task_id, None));
+        for agent in &reached {
+            super::swarm_safety::bind_agent_work(core, agent, &project, root_id, max_usd);
+        }
+    } else if spawn {
+        if let Some((project, work_id)) = super::swarm_safety::work_of_agent(core, from) {
+            for agent in &reached {
+                super::swarm_safety::bind_agent_work(core, agent, &project, work_id, None);
+            }
+        }
+    }
     let mark = work.or_else(|| (spawn && core.names().for_person(from)).then_some(true));
     if let Some(mark) = mark {
         for agent in &reached {

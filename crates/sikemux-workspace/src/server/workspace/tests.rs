@@ -1037,6 +1037,7 @@ fn managed_host_mirrors_do_not_register_and_prune_on_load() {
             renamed: false,
             titled: false,
             lead: None,
+            group: None,
             side_of: None,
             resume_id: None,
             permission_mode: PermissionMode::Bypass,

@@ -95,6 +95,10 @@ struct State {
     breaker_baseline_usd: f64,
     project_session_spend: HashMap<String, f64>,
     agent_session_spend: HashMap<String, f64>,
+    agent_work: HashMap<String, (String, u64)>,
+    work_spend_usd: HashMap<(String, u64), f64>,
+    work_budget_max_usd: HashMap<(String, u64), f64>,
+    work_budget_tripped: HashSet<(String, u64)>,
     soft_warn_tripped: bool,
     hard_limit_tripped: bool,
     last_summary_sig: Option<SummarySig>,
@@ -1079,6 +1083,20 @@ fn record_spend_delta(core: &Arc<Core>, agent_id: &str, project: &str, delta_usd
             .agent_session_spend
             .entry(agent_id.to_owned())
             .or_default() += delta_usd;
+        if let Some(work_key) = state.agent_work.get(agent_id).cloned() {
+            let spent = {
+                let entry = state.work_spend_usd.entry(work_key.clone()).or_default();
+                *entry += delta_usd;
+                *entry
+            };
+            if state
+                .work_budget_max_usd
+                .get(&work_key)
+                .is_some_and(|cap| *cap > 0.0 && spent >= *cap)
+            {
+                state.work_budget_tripped.insert(work_key);
+            }
+        }
 
         let breaker_spend = (state.session_spend_usd - state.breaker_baseline_usd).max(0.0);
         if let Some(warn) = prefs.swarm_spend_warn_usd {
@@ -2124,11 +2142,115 @@ pub(crate) fn summary(core: &Core) -> SwarmSafetySummary {
     summary
 }
 
+pub(crate) fn bind_agent_work(
+    core: &Core,
+    agent_id: &str,
+    project: &str,
+    work_id: u64,
+    max_usd: Option<f64>,
+) {
+    if agent_id.is_empty() || project.is_empty() || work_id == 0 {
+        return;
+    }
+    let key = (project.to_owned(), work_id);
+    let mut state = core.swarm_safety().state.locked();
+    state.agent_work.insert(agent_id.to_owned(), key.clone());
+    if let Some(cap) = max_usd.filter(|cap| cap.is_finite() && *cap > 0.0) {
+        state.work_budget_max_usd.insert(key.clone(), cap);
+        let spent = state.work_spend_usd.get(&key).copied().unwrap_or(0.0);
+        if spent >= cap {
+            state.work_budget_tripped.insert(key);
+        } else {
+            state.work_budget_tripped.remove(&key);
+        }
+    }
+}
+
+pub(crate) fn set_work_budget_max_usd(
+    core: &Core,
+    project: &str,
+    work_id: u64,
+    max_usd: Option<f64>,
+) {
+    if project.is_empty() || work_id == 0 {
+        return;
+    }
+    let key = (project.to_owned(), work_id);
+    let mut state = core.swarm_safety().state.locked();
+    match max_usd.filter(|cap| cap.is_finite() && *cap > 0.0) {
+        Some(cap) => {
+            state.work_budget_max_usd.insert(key.clone(), cap);
+            let spent = state.work_spend_usd.get(&key).copied().unwrap_or(0.0);
+            if spent >= cap {
+                state.work_budget_tripped.insert(key);
+            } else {
+                state.work_budget_tripped.remove(&key);
+            }
+        }
+        None => {
+            state.work_budget_max_usd.remove(&key);
+            state.work_budget_tripped.remove(&key);
+        }
+    }
+}
+
+pub(crate) fn work_of_agent(core: &Core, agent_id: &str) -> Option<(String, u64)> {
+    core.swarm_safety()
+        .state
+        .locked()
+        .agent_work
+        .get(agent_id)
+        .cloned()
+}
+
+#[cfg(test)]
+pub(crate) fn work_spend_usd(core: &Core, project: &str, work_id: u64) -> f64 {
+    core.swarm_safety()
+        .state
+        .locked()
+        .work_spend_usd
+        .get(&(project.to_owned(), work_id))
+        .copied()
+        .unwrap_or(0.0)
+}
+
+fn check_work_budget_locked(state: &State, project: &str, work_id: u64) -> Result<(), String> {
+    let key = (project.to_owned(), work_id);
+    let Some(&max_usd) = state
+        .work_budget_max_usd
+        .get(&key)
+        .filter(|cap| cap.is_finite() && **cap > 0.0)
+    else {
+        return Ok(());
+    };
+    let spent = state.work_spend_usd.get(&key).copied().unwrap_or(0.0);
+    if spent >= max_usd {
+        return Err(format!(
+            "Work #{work_id} spend budget exhausted (${spent:.2} / ${max_usd:.2})"
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn check_work_budget(core: &Core, project: &str, work_id: u64) -> Result<(), String> {
+    let state = core.swarm_safety().state.locked();
+    check_work_budget_locked(&state, project, work_id)
+}
+
+pub(crate) fn check_agent_work_budget(core: &Core, agent_id: &str) -> Result<(), String> {
+    let state = core.swarm_safety().state.locked();
+    let Some((project, work_id)) = state.agent_work.get(agent_id) else {
+        return Ok(());
+    };
+    check_work_budget_locked(&state, project, *work_id)
+}
+
 pub(crate) fn forget_agent(core: &Core, agent_id: &str) {
     {
         let mut state = core.swarm_safety().state.locked();
         state.last_reported_cost.remove(agent_id);
         state.uses_reported_cost.remove(agent_id);
+        state.agent_work.remove(agent_id);
     }
     recheck(core);
 }

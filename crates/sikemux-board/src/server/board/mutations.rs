@@ -116,9 +116,11 @@ pub fn add_card(
     };
     let mut card = new_card(core, id, adding, maker);
     let mut note = None;
+    let mut took_by = None;
     if let Some(agent) = holder {
         if board.waits_on(&card).is_empty() {
             take(core, &mut card, agent);
+            took_by = Some(agent.to_owned());
         } else {
             note = Some(
                 "It waits on cards not done yet, so it stays open; you will hear when you can claim it.",
@@ -128,9 +130,17 @@ pub fn add_card(
     board.cards.push(card);
     remember_team(core, board, id);
     let card = board.card(id)?;
+    let bind_work = took_by.map(|agent| {
+        let root = board.goal_above(card);
+        let max_usd = root.goal.ledger().budget.as_ref().and_then(|b| b.max_usd);
+        (agent, root.id, max_usd)
+    });
     let mut view = agent_view(core, board, card, true);
     boards.save(&mut state, project);
     drop(state);
+    if let Some((agent, root_id, max_usd)) = bind_work {
+        (core.board_above().swarm_bind_agent_work)(core, &agent, project, root_id, max_usd);
+    }
     let creator = match by {
         By::Agent(agent) => Some(agent.as_str()),
         By::Person | By::Auto(_) => holder,
@@ -550,8 +560,16 @@ pub fn claim_card(core: &Core, project: &str, agent: &str, id: u64) -> Result<Va
     if card.owner_id() == Some(agent) && card.status == CardStatus::Progress {
         let card = board.card_mut(id)?;
         card.acted_at = epoch_ms();
-        let view = agent_view(core, board, board.card(id)?, true);
+        let card = board.card(id)?;
+        let root = board.goal_above(card);
+        let (root_id, max_usd) = (
+            root.id,
+            root.goal.ledger().budget.as_ref().and_then(|b| b.max_usd),
+        );
+        let view = agent_view(core, board, card, true);
         boards.save(&mut state, project);
+        drop(state);
+        (core.board_above().swarm_bind_agent_work)(core, agent, project, root_id, max_usd);
         return Ok(view);
     }
     if card.status == CardStatus::Done {
@@ -574,8 +592,16 @@ pub fn claim_card(core: &Core, project: &str, agent: &str, id: u64) -> Result<Va
     }
     take(core, board.card_mut(id)?, agent);
     remember_team(core, board, id);
-    let view = agent_view(core, board, board.card(id)?, true);
+    let card = board.card(id)?;
+    let root = board.goal_above(card);
+    let (root_id, max_usd) = (
+        root.id,
+        root.goal.ledger().budget.as_ref().and_then(|b| b.max_usd),
+    );
+    let view = agent_view(core, board, card, true);
     boards.save(&mut state, project);
+    drop(state);
+    (core.board_above().swarm_bind_agent_work)(core, agent, project, root_id, max_usd);
     Ok(view)
 }
 

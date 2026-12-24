@@ -65,10 +65,28 @@ pub(in crate::server) fn report_to_lead(core: &Arc<Core>, agent_id: &str, ending
                 turn.answer
             }
         };
+        let in_group = messages::group::active_group_of(&core, &worker).is_some();
         let own_stop = stopped_by.as_ref() == Some(&lead);
-        if wrote_nothing || own_stop || quiet(&core, &worker, &ending, answer.as_ref(), comes_back)
-        {
+        if own_stop {
+            if in_group {
+                messages::group::close_member_and_notify(&core, &worker);
+            }
             elsewhere::send_commits(&core, &worker).await;
+            return;
+        }
+        if wrote_nothing || quiet(&core, &worker, &ending, answer.as_ref(), comes_back) {
+            elsewhere::send_commits(&core, &worker).await;
+            let waiting_on_wake =
+                comes_back || super::super::turn_state::set_a_wake(&core, &worker);
+            if in_group && matches!(ending, Ending::Finished) && !waiting_on_wake {
+                let _ = messages::group::complete_member(
+                    &core,
+                    &worker,
+                    "finished with no output".to_owned(),
+                    None,
+                )
+                .await;
+            }
             return;
         }
         let (settled, siblings_busy, artifacts) = {
@@ -87,6 +105,21 @@ pub(in crate::server) fn report_to_lead(core: &Arc<Core>, agent_id: &str, ending
         let has_open_ask = core.harness().questions.has_open(&worker)
             || core.agent_vault().has_open_for(&worker)
             || core.bug_reports().has_open_for(&worker);
+        if in_group {
+            handle_grouped_ending(
+                &core,
+                worker,
+                lead,
+                ending,
+                stopped_by,
+                answer,
+                &artifacts,
+                has_open_ask,
+                unwoken,
+            )
+            .await;
+            return;
+        }
         let calm =
             !has_open_ask && is_calm(&ending, answer.as_ref(), settled, siblings_busy, unwoken);
         if let Some(line) = calm
@@ -105,6 +138,159 @@ pub(in crate::server) fn report_to_lead(core: &Arc<Core>, agent_id: &str, ending
         elsewhere::send_commits(&core, &worker).await;
         messages::report(&core, worker, lead, text).await;
     });
+}
+
+/// Routes a grouped worker's turn ending through its active `GroupBarrier`.
+///
+/// Invariants:
+/// 1. Clean `Ending::Finished` (whether `Landed`, `ReadOnly`, or `Unsettled`, with no open ask,
+///    no usage/auth/problem error, and not asking a question) is held until all siblings settle.
+/// 2. Failures, usage limits, auth errors, problem reports, crashes, or unexpected stops never
+///    silently wait: they mark the member `Failed(reason)` and trigger `first_fail` flush or a
+///    `best_effort` immediate urgent alert while keeping the barrier armed.
+/// 3. Lead-targeted asks already delivered via `questions.rs` keep the member `Active` and the
+///    barrier armed; person-targeted asks mark `AwaitingPersonAsk` without waking the lead early.
+#[allow(clippy::too_many_arguments)]
+async fn handle_grouped_ending(
+    core: &Arc<Core>,
+    worker: String,
+    lead: String,
+    ending: Ending,
+    stopped_by: Option<String>,
+    answer: Option<TerminalAnswer>,
+    artifacts: &[super::super::harness::page_index::AgentArtifact],
+    has_open_ask: bool,
+    unwoken: bool,
+) {
+    if has_open_ask {
+        elsewhere::send_commits(core, &worker).await;
+        if core.harness().questions.has_open_for_lead(&worker) {
+            return;
+        }
+        messages::group::note_person_ask_and_flush(
+            core,
+            &worker,
+            "waiting on person ask".to_owned(),
+        )
+        .await;
+        return;
+    }
+
+    if matches!(ending, Ending::Gone { asked: true, .. }) {
+        elsewhere::send_commits(core, &worker).await;
+        messages::group::close_member_and_notify(core, &worker);
+        return;
+    }
+
+    let ended_problem = core
+        .inbox()
+        .ending(&worker)
+        .and_then(|ended| ended.problem)
+        .map(|problem| problem.said)
+        .filter(|said| !said.trim().is_empty());
+
+    let clean_finished = matches!(ending, Ending::Finished) && !unwoken && ended_problem.is_none();
+    if clean_finished {
+        match answer.as_ref() {
+            Some(TerminalAnswer::Said(said))
+                if !out_of_usage(said) && !sounds_auth_required(said) && !reports_problem(said) =>
+            {
+                if super::super::questions::asks_in(said) {
+                    let stopped_by = stopped_by.map(|by| core.names().name_or_id(&by));
+                    let text = report(core, &worker, ending, stopped_by, answer, artifacts);
+                    elsewhere::send_commits(core, &worker).await;
+                    messages::report(core, worker, lead, text).await;
+                    return;
+                }
+                let clean_said =
+                    super::super::harness::pages::sanitize_report_artifact_links(core, said);
+                let ref_text = group_member_ref(core, &worker, artifacts);
+                elsewhere::send_commits(core, &worker).await;
+                let _ = messages::group::complete_member(core, &worker, clean_said, ref_text).await;
+                return;
+            }
+            Some(TerminalAnswer::Screen(screen)) => {
+                let ref_text = group_member_ref(core, &worker, artifacts);
+                elsewhere::send_commits(core, &worker).await;
+                let _ =
+                    messages::group::complete_member(core, &worker, screen.clone(), ref_text).await;
+                return;
+            }
+            _ => {}
+        }
+    }
+
+    let reason =
+        grouped_failure_reason(&ending, answer.as_ref(), ended_problem.as_deref(), unwoken);
+    let stopped_by_name = stopped_by.map(|by| core.names().name_or_id(&by));
+    let mut text = report(core, &worker, ending, stopped_by_name, answer, artifacts);
+    if unwoken {
+        text.push_str("\n\nIt says it waits, but nothing is set to wake it, and Sikemux already sent it back once to set a wake. Wake it with what it needs, take over what it waits on, or close it.");
+    }
+    elsewhere::send_commits(core, &worker).await;
+    if !messages::group::fail_member(core, &worker, reason, Some(text.clone())).await {
+        messages::report(core, worker, lead, text).await;
+    }
+}
+
+fn grouped_failure_reason(
+    ending: &Ending,
+    answer: Option<&TerminalAnswer>,
+    ended_problem: Option<&str>,
+    unwoken: bool,
+) -> String {
+    if unwoken {
+        return "waiting without a wake".to_owned();
+    }
+    match ending {
+        Ending::Failed(reason) => {
+            if reason == PAUSED_FOR_AGENTS {
+                ended_problem.unwrap_or(reason).to_owned()
+            } else {
+                reason.clone()
+            }
+        }
+        Ending::Gone { reason, .. } => reason
+            .as_deref()
+            .filter(|r| !r.trim().is_empty())
+            .unwrap_or("exited unexpectedly")
+            .to_owned(),
+        Ending::Stopped { by_person: true } => "stopped by person".to_owned(),
+        Ending::Stopped { by_person: false } => "turn cut off before finishing".to_owned(),
+        Ending::Finished => {
+            if let Some(problem) = ended_problem {
+                return problem.to_owned();
+            }
+            match answer {
+                Some(TerminalAnswer::Said(said)) => {
+                    if out_of_usage(said) {
+                        format!("usage limit: {}", crate::text::one_line(said))
+                    } else if sounds_auth_required(said) {
+                        format!("auth required: {}", crate::text::one_line(said))
+                    } else {
+                        crate::text::one_line(said)
+                    }
+                }
+                _ => "failed".to_owned(),
+            }
+        }
+    }
+}
+
+fn group_member_ref(
+    core: &Core,
+    worker: &str,
+    artifacts: &[super::super::harness::page_index::AgentArtifact],
+) -> Option<String> {
+    if let Some(first) = artifacts.first() {
+        return Some(format!("page {}", first.id));
+    }
+    if let Some(agent) = core.workspaces().agent(worker) {
+        if let Some(tree) = &agent.worktree {
+            return Some(format!("branch {}", tree.branch));
+        }
+    }
+    Some("agent_read".to_owned())
 }
 
 /// Releases the worker's pending-report guard on exit so close and calm-report rechecks can run.

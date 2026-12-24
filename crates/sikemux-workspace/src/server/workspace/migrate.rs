@@ -273,6 +273,7 @@ fn from_app(saved: &mut Saved, app: &Value, earlier: &Earlier) {
             renamed: agent["renamed"].as_bool().unwrap_or(false),
             titled: false,
             lead: text(agent, "lead"),
+            group: text(agent, "group"),
             side_of: None,
             resume_id: text(agent, "resumeId"),
             permission_mode,

@@ -10,7 +10,11 @@ mod report;
 mod terminal;
 
 pub(crate) use super::chat::Ending;
-pub(crate) use launch::{checkout_branch, start_for_host, ForHost};
+pub(crate) use launch::{
+    check_spawn_depth, checkout_branch, is_read_only_worker, start_for_host, ForHost,
+};
+#[cfg(test)]
+pub(crate) use launch::{DEFAULT_MAX_SPAWN_DEPTH, READ_ONLY_MAX_SPAWN_DEPTH};
 #[cfg(test)]
 pub(crate) use report::quiet;
 pub(super) use report::report_to_lead;
@@ -40,7 +44,9 @@ use super::workspace::Lead;
 use super::Core;
 
 use context::{with_overlap, with_related_context, with_team};
-use launch::{hand_task, reports_back, start, target_project_cwd, task_title, Opened};
+use launch::{
+    hand_task, own_checkout, reports_back, start, target_project_cwd, task_title, Opened,
+};
 use terminal::spawn_terminal;
 
 #[cfg(test)]
@@ -166,6 +172,40 @@ pub(crate) async fn spawn(core: &Arc<Core>, request: &HarnessRequest) -> Result<
         _ => return Err("prompt must be the new agent's task, as nonempty text".into()),
     };
     super::swarm_safety::check_not_frozen(core)?;
+    let _parsed_group = messages::group::parse_group_spec(&request.params)?;
+    let resume_early = text_param(&request.params, "resume", MAX_SESSION_ID_CHARS)?;
+    if resume_early.is_none() {
+        if let Some(lead_id) = request.agent_id.as_deref() {
+            let own = own_checkout(&request.params)?;
+            check_spawn_depth(core, lead_id, is_read_only_worker(&request.params, own))?;
+        }
+    }
+    let explicit_task = request.params.get("task").and_then(|value| {
+        value.as_u64().or_else(|| {
+            value
+                .as_str()
+                .map(|text| text.trim().trim_start_matches('#'))
+                .and_then(|text| text.parse::<u64>().ok())
+        })
+    });
+    if let Some(task_id) = explicit_task {
+        let project = super::caller::project_of(core, request);
+        if let Some((root_work_id, max_usd)) =
+            super::board::verifier::work_budget_target(core, &project, task_id)
+        {
+            if let Some(max_usd) = max_usd {
+                super::swarm_safety::set_work_budget_max_usd(
+                    core,
+                    &project,
+                    root_work_id,
+                    Some(max_usd),
+                );
+            }
+            super::swarm_safety::check_work_budget(core, &project, root_work_id)?;
+        }
+    } else if let Some(lead_id) = request.agent_id.as_deref() {
+        super::swarm_safety::check_agent_work_budget(core, lead_id)?;
+    }
     let mut placed_local: Option<(Option<String>, super::hosts::place::PendingGuard)> = None;
     let explicit_host = text_param(&request.params, "host", 200)?;
     let auto_omitted = explicit_host.is_none()
@@ -601,6 +641,11 @@ pub(crate) async fn spawn(core: &Arc<Core>, request: &HarnessRequest) -> Result<
         }
         if let Some(from) = &started.failover_from {
             fields.insert("failoverFrom".into(), from.clone().into());
+        }
+        if let Some(spec) = &started.group {
+            fields.insert("group".into(), spec.id.clone().into());
+            fields.insert("groupPolicy".into(), spec.policy.as_str().into());
+            fields.insert("groupTimeoutMs".into(), spec.timeout_ms.into());
         }
         if let Some((Some(reason), _)) = &placed_local {
             fields.insert("host".into(), "this".into());

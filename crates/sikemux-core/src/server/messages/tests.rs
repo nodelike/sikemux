@@ -253,6 +253,7 @@ fn persons_work_mark_survives_follow_up_restart_and_resume() {
                     kind: MessageKind::Report,
                     awaited: false,
                     calm: Some(CalmWait::At { at: 13 }),
+                    group: None,
                 }),
                 mark: None,
                 paths: Vec::new(),
@@ -581,6 +582,7 @@ async fn a_report_from_a_worker_a_call_is_open_about_still_reads_as_its_letter()
         awaited: false,
         calm: None,
         consult_hop: None,
+        group: None,
     };
 
     let text = read_as(&core, "lead", &mut letter);
@@ -614,6 +616,7 @@ async fn a_report_still_waiting_is_kept_when_the_workers_next_turn_ends() {
             kind: MessageKind::Report,
             awaited: false,
             calm: None,
+            group: None,
         }),
         mark: None,
         paths: Vec::new(),
@@ -901,6 +904,7 @@ async fn sleeping_timer_and_done_workers_do_not_block_calm_report_wake() {
                 calm: Some(CalmWait::UntilWorkerIdle {
                     capped_at: now + CALM_CEILING_MS,
                 }),
+                group: None,
             }),
             mark: None,
             paths: Vec::new(),
@@ -954,6 +958,7 @@ async fn sleeping_timer_and_done_workers_do_not_block_calm_report_wake() {
                 calm: Some(CalmWait::UntilWorkerIdle {
                     capped_at: now + CALM_CEILING_MS,
                 }),
+                group: None,
             }),
             mark: None,
             paths: Vec::new(),
@@ -978,6 +983,7 @@ async fn sleeping_timer_and_done_workers_do_not_block_calm_report_wake() {
                 calm: Some(CalmWait::UntilWorkerIdle {
                     capped_at: now + CALM_CEILING_MS,
                 }),
+                group: None,
             }),
             mark: None,
             paths: Vec::new(),
@@ -999,6 +1005,7 @@ fn pasted_for(core: &Core, agent_id: &str, texts: &[&str]) {
                 kind: MessageKind::Message,
                 awaited: false,
                 calm: None,
+                group: None,
             }),
             mark: None,
             paths: Vec::new(),
@@ -1073,6 +1080,7 @@ async fn stopping_an_agent_between_turns_drops_what_waits_for_it() {
                 kind: MessageKind::Message,
                 awaited: false,
                 calm: None,
+                group: None,
             }),
             mark: None,
             paths: Vec::new(),
@@ -1224,6 +1232,7 @@ async fn mid_turn_land_waits_until_worker_finishes_before_waking_lead() {
                 calm: Some(CalmWait::UntilWorkerIdle {
                     capped_at: now + CALM_CEILING_MS,
                 }),
+                group: None,
             }),
             mark: None,
             paths: Vec::new(),
@@ -1308,6 +1317,7 @@ fn worker_reports_person_work_and_lead_messages_wake_in_settle_ms_not_30s() {
             kind,
             awaited: false,
             calm,
+            group: None,
         }),
         mark: None,
         paths: Vec::new(),
@@ -1434,6 +1444,7 @@ async fn agent_stop_allows_stopping_worker_after_person_answers_its_ask() {
                 kind: MessageKind::Answer,
                 awaited: true,
                 calm: None,
+                group: None,
             }),
             mark: None,
             paths: Vec::new(),
@@ -2464,6 +2475,7 @@ async fn more_than_20_automatic_turns_keep_running_while_loop_and_pair_guards_ho
             kind: MessageKind::Message,
             awaited: false,
             calm: None,
+            group: None,
         }),
         mark: None,
         paths: Vec::new(),
@@ -2489,6 +2501,7 @@ async fn more_than_20_automatic_turns_keep_running_while_loop_and_pair_guards_ho
         awaited: false,
         calm: None,
         consult_hop: None,
+        group: None,
     };
     for i in 0..LOOP_MESSAGES {
         let (from, to) = if i % 2 == 0 {
@@ -2603,6 +2616,7 @@ async fn waiting_background_triggers_do_not_hijack_or_steer_into_person_prompt()
                 kind: MessageKind::Message,
                 awaited: false,
                 calm: None,
+                group: None,
             }),
             mark: None,
             paths: Vec::new(),
@@ -2618,6 +2632,7 @@ async fn waiting_background_triggers_do_not_hijack_or_steer_into_person_prompt()
                 kind: MessageKind::Message,
                 awaited: false,
                 calm: None,
+                group: None,
             }),
             mark: None,
             paths: Vec::new(),
@@ -2725,6 +2740,7 @@ async fn waiting_background_triggers_do_not_hijack_or_steer_into_person_prompt()
                 kind: MessageKind::Answer,
                 awaited: true,
                 calm: None,
+                group: None,
             }),
             mark: None,
             paths: Vec::new(),
