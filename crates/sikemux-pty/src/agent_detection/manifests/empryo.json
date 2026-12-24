@@ -1,0 +1,59 @@
+{
+  "schemaVersion": 1,
+  "id": "empryo",
+  "version": "2026.12.24.1",
+  "rules": [
+    {
+      "id": "permission_prompt",
+      "state": "blocked",
+      "priority": 950,
+      "region": "bottomNonEmptyLines(16)",
+      "visibleBlocker": true,
+      "gate": {
+        "any": [
+          { "contains": ["allow once", "deny"] },
+          { "contains": ["always allow", "deny"] },
+          { "contains": ["approval required"] }
+        ],
+        "all": [
+          {
+            "any": [
+              { "contains": ["enter"] },
+              { "contains": ["to select"] },
+              { "contains": ["confirm"] }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "working_hint",
+      "state": "working",
+      "priority": 700,
+      "region": "bottomNonEmptyLines(8)",
+      "visibleWorking": true,
+      "gate": {
+        "any": [
+          { "contains": ["ctrl+x to abort"] },
+          { "contains": ["esc to interrupt"] },
+          { "contains": ["ctrl+c to interrupt"] }
+        ]
+      }
+    },
+    {
+      "id": "input_prompt",
+      "state": "idle",
+      "priority": 400,
+      "region": "bottomNonEmptyLines(4)",
+      "visibleIdle": true,
+      "gate": {
+        "lineRegex": ["^\\s*[>›❯]\\s*$"],
+        "not": [
+          { "contains": ["allow once"] },
+          { "contains": ["esc to interrupt"] },
+          { "contains": ["ctrl+x to abort"] }
+        ]
+      }
+    }
+  ]
+}

@@ -384,6 +384,8 @@ impl Acp {
             &acp.kept.setup,
         )? {
             acp.set_mode(mode_id).await?;
+        } else {
+            acp.apply_approval_option(launch.permission_mode).await?;
         }
         acp.apply_saved_choices(launch.model.as_deref(), launch.effort.as_deref())
             .await;
@@ -683,6 +685,17 @@ impl Acp {
             .await
             .map(drop)
     }
+
+    async fn apply_approval_option(&mut self, mode: PermissionMode) -> Result<(), String> {
+        let target = match mode {
+            PermissionMode::Bypass => "full",
+            PermissionMode::WorkspaceWrite | PermissionMode::Auto => "review",
+        };
+        if pickers::offers(&self.kept.setup, "approvals", target) {
+            self.set_option("approvals", target).await?;
+        }
+        Ok(())
+    }
 }
 
 impl Backend for Acp {
@@ -798,6 +811,8 @@ impl Backend for Acp {
         }
         if let Some(mode_id) = permission_mode_id(&self.launch.provider, mode, &self.kept.setup)? {
             self.set_mode(mode_id).await?;
+        } else {
+            self.apply_approval_option(mode).await?;
         }
         self.launch.permission_mode = mode;
         Ok(())

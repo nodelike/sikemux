@@ -213,6 +213,7 @@ const PICTURES = {
   omp: "shared/assets/agent-logos/omp.svg",
   muse: "shared/assets/agent-logos/muse.svg",
   antigravity: "shared/assets/agent-logos/antigravity.svg",
+  empryo: "shared/assets/agent-logos/empryo.svg",
 };
 /** Marks with colours of their own beside a part in the text's colour, which a
  * picture cannot follow, so that part takes the rail's body ink. */

@@ -455,6 +455,52 @@
             "commitMessages": null
         },
         {
+            "type": "empryo",
+            "label": "Empryo",
+            "about": "Graph-powered coding agent",
+            "command": "empryo",
+            "brand": "#a6dcf0",
+            "maker": null,
+            "featured": false,
+            "accounts": false,
+            "usage": false,
+            "freeModels": false,
+            "deletableChats": false,
+            "efforts": ["none", "low", "medium", "high", "xhigh", "max"],
+            "install": "curl -fsSL https://empryo.com/install.sh | bash",
+            "installWindows": "irm https://empryo.com/install.ps1 | iex",
+            "login": ["--wizard"],
+            "update": ["update"],
+            "latest": null,
+            "modelsSince": [],
+            "probe": ["--version"],
+            "installPaths": ["~/.empryo/bin/empryo"],
+            "gitShimArgs": [],
+            "home": null,
+            "terminal": {
+                "normal": [],
+                "bypass": ["--yolo"],
+                "auto": null,
+                "effort": ["--effort", "{}"],
+                "resume": {
+                    "flag": "--resume"
+                },
+                "withChoices": []
+            },
+            "chat": {
+                "driver": "acp",
+                "args": ["acp"],
+                "asksBeforeTools": true
+            },
+            "providers": "reads",
+            "routed": null,
+            "resumesByPath": false,
+            "relocatableSessions": false,
+            "historyBeforeStart": false,
+            "accountsByHand": false,
+            "commitMessages": null
+        },
+        {
             "type": "muse",
             "label": "Muse",
             "about": "Meta's coding agent",

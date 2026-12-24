@@ -8,6 +8,7 @@
   --brand-omp: #f97316;
   --brand-grok: #fcfcfc;
   --brand-antigravity: #4285f4;
+  --brand-empryo: #a6dcf0;
   --brand-muse: #0081fb;
 }
 .agent-glyph.claude {
@@ -33,6 +34,9 @@
 }
 .agent-glyph.antigravity {
   color: var(--brand-antigravity);
+}
+.agent-glyph.empryo {
+  color: var(--brand-empryo);
 }
 .agent-glyph.muse {
   color: var(--brand-muse);

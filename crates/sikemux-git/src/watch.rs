@@ -87,7 +87,7 @@ pub fn should_skip_dir(name: &str) -> bool {
             // editor / OS / home / agent state
             | ".idea" | ".vscode-test" | ".DS_Store"
             | "Library" | ".Trash" | ".local" | ".config"
-            | ".claude" | ".codex" | ".cursor" | ".amp" | ".antigravity"
+            | ".claude" | ".codex" | ".cursor" | ".amp" | ".antigravity" | ".empryo"
             | ".docker" | ".orbstack" | ".colima" | ".lima"
             | ".nvm" | ".pyenv" | ".rbenv" | ".asdf" | ".mise" | ".volta"
             | ".zsh_sessions"

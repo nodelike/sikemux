@@ -25,6 +25,7 @@ pub mod codex;
 pub mod context;
 pub mod delete;
 mod dir_cache;
+pub mod empryo;
 pub mod for_agent;
 pub mod found_projects;
 pub mod grok;

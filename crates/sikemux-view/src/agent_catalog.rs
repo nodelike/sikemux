@@ -12,6 +12,7 @@ pub enum AgentKind {
     Omp,
     Grok,
     Antigravity,
+    Empryo,
     Muse,
 }
 
@@ -81,6 +82,13 @@ pub const BUILT_IN_AGENTS: &[BuiltInAgent] = &[
         accounts_by_hand: true,
     },
     BuiltInAgent {
+        kind: "empryo",
+        label: "Empryo",
+        brand: "#a6dcf0",
+        accounts: false,
+        accounts_by_hand: false,
+    },
+    BuiltInAgent {
         kind: "muse",
         label: "Muse",
         brand: "#0081fb",
@@ -90,7 +98,7 @@ pub const BUILT_IN_AGENTS: &[BuiltInAgent] = &[
 ];
 
 impl AgentKind {
-    pub const ALL: [AgentKind; 9] = [
+    pub const ALL: [AgentKind; 10] = [
         AgentKind::Claude,
         AgentKind::Codex,
         AgentKind::Hermes,
@@ -99,6 +107,7 @@ impl AgentKind {
         AgentKind::Omp,
         AgentKind::Grok,
         AgentKind::Antigravity,
+        AgentKind::Empryo,
         AgentKind::Muse,
     ];
 
@@ -112,6 +121,7 @@ impl AgentKind {
             Self::Omp => "omp",
             Self::Grok => "grok",
             Self::Antigravity => "antigravity",
+            Self::Empryo => "empryo",
             Self::Muse => "muse",
         }
     }

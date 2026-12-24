@@ -13,5 +13,6 @@ pub(super) const BUNDLED_MANIFESTS: &[(AgentKind, &str)] = &[
         AgentKind::Antigravity,
         include_str!("manifests/antigravity.json"),
     ),
+    (AgentKind::Empryo, include_str!("manifests/empryo.json")),
     (AgentKind::Muse, include_str!("manifests/muse.json")),
 ];

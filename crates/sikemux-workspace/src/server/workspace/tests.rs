@@ -437,6 +437,7 @@ fn each_chat_agent_is_offered_once_or_once_per_account_built_in_included_in_a_mo
             "omp",
             "grok",
             "antigravity",
+            "empryo",
             "muse"
         ]
     );

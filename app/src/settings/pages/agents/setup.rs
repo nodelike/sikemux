@@ -37,7 +37,7 @@ pub(in crate::settings) const ENTRIES: &[crate::settings::index::Entry] = &[
     crate::settings::index::section(
         crate::settings::index::Page::Agents,
         "Ready",
-        "agents install update upgrade reinstall uninstall version latest claude codex opencode hermes pi omp grok antigravity agy gemini google sign in",
+        "agents install update upgrade reinstall uninstall version latest claude codex opencode hermes pi omp grok antigravity agy gemini google empryo sign in",
     ),
     crate::settings::index::row(
         crate::settings::index::Page::Agents,

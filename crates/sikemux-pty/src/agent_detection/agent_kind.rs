@@ -9,11 +9,12 @@ pub enum AgentKind {
     Omp,
     Grok,
     Antigravity,
+    Empryo,
     Muse,
 }
 
 impl AgentKind {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Claude,
         Self::Codex,
         Self::Hermes,
@@ -22,6 +23,7 @@ impl AgentKind {
         Self::Omp,
         Self::Grok,
         Self::Antigravity,
+        Self::Empryo,
         Self::Muse,
     ];
 
@@ -35,6 +37,7 @@ impl AgentKind {
             Self::Omp => "omp",
             Self::Grok => "grok",
             Self::Antigravity => "antigravity",
+            Self::Empryo => "empryo",
             Self::Muse => "muse",
         }
     }
