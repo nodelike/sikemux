@@ -93,7 +93,9 @@ fn live_call_streams_partials_endpoints_after_silence_and_emits_turn(cx: &mut Te
                 .borrow_mut()
                 .push(format!("failed:{fatal}:{message}")),
             Heard::LiveReady => captured.borrow_mut().push("ready".into()),
-            Heard::Words { raw_text, .. } => captured.borrow_mut().push(format!("words:{raw_text}")),
+            Heard::Words { raw_text, .. } => {
+                captured.borrow_mut().push(format!("words:{raw_text}"))
+            }
             Heard::Say(msg) => captured.borrow_mut().push(format!("say:{msg}")),
             Heard::Started { .. } | Heard::Unused(_) => {}
         })
@@ -161,7 +163,9 @@ fn live_call_drops_stale_transcript_after_stop_and_surfaces_fatal_errors(cx: &mu
             Heard::LiveFailed { fatal, message } => captured
                 .borrow_mut()
                 .push(format!("failed:{fatal}:{message}")),
-            Heard::Words { raw_text, .. } => captured.borrow_mut().push(format!("words:{raw_text}")),
+            Heard::Words { raw_text, .. } => {
+                captured.borrow_mut().push(format!("words:{raw_text}"))
+            }
             Heard::LiveTurn { raw_text, .. } => {
                 captured.borrow_mut().push(format!("turn:{raw_text}"))
             }
