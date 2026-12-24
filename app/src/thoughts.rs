@@ -5,8 +5,10 @@
 mod lines;
 mod menus;
 
+use std::path::PathBuf;
 use std::rc::Rc;
 
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     actions, div, px, AnyElement, App, AppContext, Context, Entity, FocusHandle, Focusable,
     FontWeight, InteractiveElement, IntoElement, KeyBinding, ParentElement, Render, ScrollHandle,
@@ -19,6 +21,7 @@ use sikemux_view::intake::{
 };
 
 use crate::chat::composer::Composer;
+use crate::chat::Sent;
 use crate::core::Target;
 use crate::icons::Icon;
 use crate::reads::Read;
@@ -32,9 +35,7 @@ actions!(thoughts_page, [Leave]);
 
 const CONTEXT: &str = "ThoughtsPage";
 /// What names the page's composer among the composers outside a chat.
-pub(crate) const OWNER: &str = "thoughts:";
-/// How far the list and the composer sit in from the pane's sides.
-const SIDE: f32 = 22.;
+pub(crate) const OWNER: &str = sikemux_view::intake::THOUGHTS_OWNER;
 /// The column the time of each thought stands in.
 const TIME: f32 = 52.;
 /// How many thoughts the page reads, newest last.
@@ -54,11 +55,17 @@ pub struct Page {
     scope: ThoughtScopeLock,
     foot: Option<Entity<Foot>>,
     /// Thoughts on their way to the core, by the number each left with.
-    sending: Vec<(u64, SharedString)>,
+    sending: Vec<Sending>,
     sent: u64,
     /// The composer's words were said rather than typed.
     pub(crate) dictated: bool,
     watching: bool,
+}
+
+struct Sending {
+    number: u64,
+    said: SharedString,
+    attachments: Vec<String>,
 }
 
 impl Page {
@@ -90,10 +97,7 @@ impl Render for Foot {
         let Some(view) = view.ok().flatten() else {
             return div().into_any_element();
         };
-        let composer = view.into_element().isolated().into_any_element();
-        let stack = div().relative().w_full().flex().flex_col().child(composer);
-        let words = t!("Drop files to send with your thought");
-        crate::calls::takes_files(stack, OWNER, words, &self.bench, cx)
+        view.into_element().isolated().into_any_element()
     }
 }
 
@@ -132,9 +136,12 @@ pub fn pane(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
         true => nothing_yet(&t),
         false => transcript(bench, entries, &t, cx),
     };
+    let this = cx.weak_entity();
+    let taking = crate::chat::takes_drops(div(), OWNER, this.clone());
     ui::pane(cx)
         .child(
-            div()
+            crate::stash::takes_drops(taking, OWNER, this)
+                .relative()
                 .key_context(CONTEXT)
                 .track_focus(&page.focus)
                 .on_action(cx.listener(|bench, _: &Leave, window, cx| {
@@ -145,13 +152,12 @@ pub fn pane(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
                 .flex_col()
                 .child(ui::PaneHeader::new(t!("Thoughts")))
                 .child(body)
-                .children(page.foot.clone().map(|foot| {
-                    div()
-                        .flex_none()
-                        .px(px(SIDE))
-                        .pb(theme::SPACE_3H)
-                        .child(foot)
-                })),
+                .children(page.foot.clone().map(|foot| div().flex_none().child(foot)))
+                .when(cx.has_active_drag(), |pane| {
+                    let words = t!("Drop files to send with your thought");
+                    let hint = crate::chat::drop_hint(words, OWNER, bench, cx);
+                    pane.child(gpui_kit::deferred(hint))
+                }),
         )
         .into_any_element()
 }
@@ -210,18 +216,29 @@ fn transcript(
             .flex()
             .flex_col()
             .child(words(&receipt.raw_text, t))
-            .children(files_line(&receipt.attachments, t))
+            .children(files(
+                &receipt.receipt_id,
+                &receipt.attachments,
+                &receipt.raw_text,
+                cx,
+            ))
             .children(lines::of(receipt, &targets, t, cx));
         rows.push(entry(ui::time::time_of_day(at), body, t));
     }
-    for (number, said) in &page.sending {
+    for sending in &page.sending {
         let body = div()
             .flex_1()
             .min_w_0()
             .flex()
             .flex_col()
-            .child(words(said, t))
-            .child(lines::routing(*number, t, cx));
+            .child(words(&sending.said, t))
+            .children(files(
+                &format!("sending-{}", sending.number),
+                &sending.attachments,
+                &sending.said,
+                cx,
+            ))
+            .child(lines::routing(sending.number, t, cx));
         rows.push(entry(String::new(), body, t));
     }
     div()
@@ -236,7 +253,10 @@ fn transcript(
                 .flex()
                 .flex_col()
                 .justify_end()
-                .px(px(SIDE))
+                .w_full()
+                .max_w(crate::chat::column::rows(cx))
+                .mx_auto()
+                .px(px(crate::chat::ROW_SIDE))
                 .pb(theme::SPACE_2H)
                 .children(rows),
         )
@@ -270,25 +290,20 @@ fn words(said: &str, t: &Tokens) -> gpui_kit::Div {
         .child(SharedString::from(said.to_owned()))
 }
 
-/// The files that went with a thought, by name.
-fn files_line(paths: &[String], t: &Tokens) -> Option<AnyElement> {
-    if paths.is_empty() {
-        return None;
-    }
-    let names: Vec<&str> = (paths.iter())
-        .map(|path| path.rsplit(['/', '\\']).next().unwrap_or(path))
-        .collect();
-    Some(
-        div()
-            .flex()
-            .items_center()
-            .gap(theme::SPACE_1)
-            .text_size(theme::ui_text(TEXT_2XS_H))
-            .text_color(t.text_tertiary)
-            .child(ui::icon(Icon::File, 12.).text_color(t.text_tertiary))
-            .child(div().min_w_0().truncate().child(names.join(", ")))
-            .into_any_element(),
-    )
+/// The files that went with a thought, as a sent message shows its own.
+fn files(
+    id: &str,
+    paths: &[String],
+    said: &str,
+    cx: &mut Context<Workbench>,
+) -> Option<gpui_kit::Div> {
+    let bench = cx.weak_entity();
+    let open = move |path: PathBuf, window: &mut Window, cx: &mut App| {
+        bench
+            .update(cx, |bench, cx| bench.show_picture(path, window, cx))
+            .ok();
+    };
+    crate::chat::carried_files(id, paths, said, open, cx).map(|files| files.pt(theme::SPACE_1H))
 }
 
 /// The day the thoughts under it were dropped on, in spaced capitals with a rule after it.
@@ -335,8 +350,6 @@ pub(crate) fn composer(
         act(|bench, cx| bench.send_dictation(OWNER, cx)),
     );
     let composer = composer
-        .slim()
-        .full_width()
         .leading(menus::scope_pill(bench, cx))
         .inline_dictation(inline);
     match bench.composing(OWNER) {
@@ -444,6 +457,7 @@ impl Workbench {
         if said.is_empty() {
             return;
         }
+        let held = composing.held(cx);
         let (attachments, _) = composing.outgoing(cx);
         let source = match std::mem::take(&mut self.thoughts.dictated) {
             true => ThoughtSource::Dictation,
@@ -452,24 +466,31 @@ impl Workbench {
         let asked = Target::here(&self.asks).thought_dump(ThoughtDumpRequest {
             raw_text: said.clone(),
             source,
-            attachments,
+            attachments: attachments.clone(),
             scope_lock: self.thoughts.scope.clone(),
             ..ThoughtDumpRequest::default()
         });
         self.thoughts.sent += 1;
         let number = self.thoughts.sent;
-        self.thoughts.sending.push((number, said.clone().into()));
+        self.thoughts.sending.push(Sending {
+            number,
+            said: said.into(),
+            attachments,
+        });
         self.thoughts.scroll.scroll_to_bottom();
         self.emptied(OWNER, window, cx);
         self.parts.redraw_stage(cx);
         cx.spawn_in(window, async move |bench, cx| {
             let answer = asked.await;
             let _ = bench.update_in(cx, |bench, window, cx| {
-                bench.thoughts.sending.retain(|(held, _)| *held != number);
+                bench
+                    .thoughts
+                    .sending
+                    .retain(|sending| sending.number != number);
                 match answer {
                     Ok(receipt) => bench.thought_heard(receipt, cx),
                     Err(error) => {
-                        bench.take_back_thought(&said, window, cx);
+                        bench.take_back_thought(held, window, cx);
                         let note = t!("That thought was not kept: {error}", error = error);
                         bench.notify(toast::error(note), cx);
                     }
@@ -481,13 +502,13 @@ impl Workbench {
     }
 
     /// Puts a thought the core did not take back in the composer, unless more was written since.
-    fn take_back_thought(&mut self, said: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(composing) = self.chats.replies.get(OWNER) else {
+    fn take_back_thought(&mut self, held: Sent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(composing) = self.chats.replies.get_mut(OWNER) else {
             return;
         };
-        let draft = composing.draft.clone();
-        if draft.read(cx).value().is_empty() {
-            draft.update(cx, |draft, cx| draft.set_value(said.to_owned(), window, cx));
+        if composing.is_empty(cx) {
+            composing.put(held, window, cx);
+            self.redraw_composer(OWNER, cx);
         }
     }
 

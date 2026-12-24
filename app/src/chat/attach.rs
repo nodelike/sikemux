@@ -1952,6 +1952,47 @@ pub fn sent(
     )
 }
 
+/// The files at `paths` that went with `said` outside a chat, as a sent message shows them:
+/// a picture opens over the window, any other file in its own app.
+pub(crate) fn carried_files(
+    id: &str,
+    paths: &[String],
+    said: &str,
+    open: impl Fn(PathBuf, &mut Window, &mut App) + Clone + 'static,
+    cx: &App,
+) -> Option<Div> {
+    if paths.is_empty() {
+        return None;
+    }
+    let t = Tokens::get(cx).clone();
+    let file: super::files::FilePressed = Rc::new(|path, press, _, cx| {
+        if matches!(press, FilePress::Open) {
+            cx.open_with_system(Path::new(path));
+        }
+    });
+    let files = paths.iter().enumerate().map(|(index, path)| {
+        let number = index + 1;
+        carried(
+            format!("{id}-file-{index}"),
+            PathBuf::from(path),
+            said.contains(&super::pills::image_tag(number))
+                .then_some(number),
+            open.clone(),
+            file.clone(),
+            &t,
+            cx,
+        )
+    });
+    Some(
+        div()
+            .flex()
+            .flex_wrap()
+            .items_end()
+            .gap(SPACE_1H)
+            .children(files),
+    )
+}
+
 /// One file a message carried: a picture as a tile that opens over the window, with the number its
 /// `[Image #n]` tag in the text names when it has one, or any other file by name.
 fn carried(

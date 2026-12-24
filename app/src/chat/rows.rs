@@ -2640,7 +2640,7 @@ fn with_reply(
 /// The room right of an answer's text that holds a paragraph's reply button.
 const REPLY_GUTTER: f32 = 32.;
 /// The room at each side of a row.
-pub(super) const ROW_SIDE: f32 = 22.;
+pub(crate) const ROW_SIDE: f32 = 22.;
 const REPLY_BUTTON: f32 = 24.;
 /// How tall a reply button and the Copy button under it are, beside a quote's part or a table.
 /// One over the other about a part of one line, they stay clear of the blocks above and below.
