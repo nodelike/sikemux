@@ -27,7 +27,8 @@ const MIN_TIMEOUT_MS: u64 = 100;
 const MAX_TIMEOUT_MS: u64 = 60_000;
 const MAX_SCRIPT_BYTES: usize = 40_000;
 const MAX_STEPS: usize = 200;
-const MAX_RESULT_BYTES: usize = 100_000;
+const MAX_RESULT_BYTES: usize = 12 * 1024;
+const MAX_SPILL_PREVIEW_BYTES: usize = 2 * 1024;
 const MAX_LOG_LINES: usize = 100;
 const MAX_LOG_LINE_BYTES: usize = 2_048;
 const MEMORY_LIMIT: usize = 32 * 1024 * 1024;
@@ -237,6 +238,43 @@ const CODE_MODE_SDK_JS: &str = r#"
     };
     globalThis.ask = (params, opts) => callTool('ask', params, opts);
     globalThis.decide = (params, opts) => callTool('decide', params, opts);
+    globalThis.blob = {
+        read: (params, opts) => callTool('blob_read', params, opts),
+        info: (blobOrParams, opts) => {
+            const p = typeof blobOrParams === 'string'
+                ? { blob: blobOrParams }
+                : Object.assign({}, blobOrParams);
+            return callTool('blob_read', Object.assign(p, { mode: 'info' }), opts);
+        },
+        slice: (blobOrParams, startLine, maxLines, opts) => {
+            const p = typeof blobOrParams === 'string'
+                ? Object.assign(
+                    { blob: blobOrParams },
+                    startLine !== undefined ? { startLine } : {},
+                    maxLines !== undefined ? { maxLines } : {},
+                )
+                : Object.assign({}, blobOrParams);
+            return callTool('blob_read', Object.assign(p, { mode: 'slice' }), opts);
+        },
+        grep: (blobOrParams, pattern, extra, opts) => {
+            const p = typeof blobOrParams === 'string'
+                ? Object.assign(
+                    { blob: blobOrParams, pattern },
+                    (extra && typeof extra === 'object') ? extra : {},
+                )
+                : Object.assign({}, blobOrParams);
+            return callTool('blob_read', Object.assign(p, { mode: 'grep' }), opts);
+        },
+        jq: (blobOrParams, query, extra, opts) => {
+            const p = typeof blobOrParams === 'string'
+                ? Object.assign(
+                    { blob: blobOrParams, query },
+                    (extra && typeof extra === 'object') ? extra : {},
+                )
+                : Object.assign({}, blobOrParams);
+            return callTool('blob_read', Object.assign(p, { mode: 'jq' }), opts);
+        },
+    };
 
     globalThis.sikemux = {
         call: callTool,
@@ -246,6 +284,7 @@ const CODE_MODE_SDK_JS: &str = r#"
         }, opts),
         plugins: (opts) => callTool('plugins.tools', {}, opts),
         tools: () => JSON.parse(__sikemuxTools()),
+        blob: globalThis.blob,
         browser: globalThis.browser,
         sim: globalThis.sim,
         desktop: globalThis.desktop,
@@ -725,16 +764,14 @@ async fn run_local(
                 ));
             }
             if raw.len() > MAX_RESULT_BYTES {
-                let cut = truncate_utf8(&raw, MAX_RESULT_BYTES).to_owned();
-                return Ok(build_envelope(
-                    true,
-                    Some(Value::String(cut)),
-                    None,
-                    false,
+                let session_id = request.agent_id.as_deref().unwrap_or("core");
+                return Ok(finalize_oversized_result(
+                    &raw,
+                    session_id,
+                    crate::spill::default_store(),
                     trace,
                     captured_logs,
                     duration_ms,
-                    true,
                 ));
             }
             let result = serde_json::from_str::<Value>(&raw).unwrap_or(Value::String(raw));
@@ -809,6 +846,63 @@ fn build_envelope(
         obj.insert("logs".into(), json!(logs));
     }
     Value::Object(obj)
+}
+
+fn finalize_oversized_result(
+    raw: &str,
+    session_id: &str,
+    store: &crate::spill::SpillStore,
+    steps: Vec<Value>,
+    logs: Vec<String>,
+    duration_ms: u64,
+) -> Value {
+    let spill_outcome = match serde_json::from_str::<Value>(raw) {
+        Ok(parsed) => store.spill_json(session_id, &parsed),
+        Err(_) => store.spill_bytes(session_id, raw.as_bytes(), "txt"),
+    };
+    match spill_outcome {
+        Ok(receipt) => {
+            let preview = truncate_utf8(raw, MAX_SPILL_PREVIEW_BYTES);
+            let mut obj = serde_json::Map::new();
+            obj.insert("ok".into(), json!(true));
+            obj.insert("spilled".into(), json!(true));
+            obj.insert("truncated".into(), json!(true));
+            obj.insert("blob".into(), json!(receipt.handle));
+            obj.insert("path".into(), json!(receipt.path.to_string_lossy()));
+            obj.insert("bytes".into(), json!(receipt.bytes));
+            obj.insert("lines".into(), json!(receipt.lines));
+            obj.insert("preview".into(), json!(preview));
+            obj.insert(
+                "hint".into(),
+                json!(
+                    "Result exceeded 12 KB and was spilled. Inspect with blob_read or sikemux_drive blob.{slice,grep,jq,info}."
+                ),
+            );
+            obj.insert("durationMs".into(), json!(duration_ms));
+            obj.insert("steps".into(), Value::Array(steps));
+            if !logs.is_empty() {
+                obj.insert("logs".into(), json!(logs));
+            }
+            Value::Object(obj)
+        }
+        Err(error) => {
+            let cut = truncate_utf8(raw, MAX_RESULT_BYTES).to_owned();
+            let mut envelope = build_envelope(
+                true,
+                Some(Value::String(cut)),
+                None,
+                false,
+                steps,
+                logs,
+                duration_ms,
+                true,
+            );
+            if let Some(obj) = envelope.as_object_mut() {
+                obj.insert("spillError".into(), json!(error.to_string()));
+            }
+            envelope
+        }
+    }
 }
 
 fn is_blocked_method(method: &str) -> bool {
@@ -1006,6 +1100,194 @@ mod tests {
         );
         assert!(CODE_MODE_SDK_JS.contains("tool: String(name || '')"));
         const { assert!(MAX_TIMEOUT_MS <= 60_000) };
+        const { assert!(MAX_RESULT_BYTES == 12 * 1024) };
+    }
+
+    #[test]
+    fn oversized_code_mode_result_spills_cleanly_instead_of_truncating() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = crate::spill::SpillStore::new(
+            tmp.path().to_path_buf(),
+            crate::spill::MAX_TOTAL_BYTES,
+            crate::spill::CLOSED_TTL,
+        );
+        let items: Vec<Value> = (0..400)
+            .map(|i| {
+                json!({
+                    "id": i,
+                    "label": format!("record-{i:04}"),
+                    "payload": "x".repeat(40),
+                })
+            })
+            .collect();
+        let raw = serde_json::to_string(&json!({ "items": items })).unwrap();
+        assert!(raw.len() > MAX_RESULT_BYTES);
+
+        let envelope = finalize_oversized_result(&raw, "agent-cm", &store, vec![], vec![], 12);
+        assert_eq!(envelope["ok"], json!(true));
+        assert_eq!(envelope["spilled"], json!(true));
+        assert_eq!(envelope["truncated"], json!(true));
+        assert!(envelope["preview"].as_str().unwrap().len() <= MAX_SPILL_PREVIEW_BYTES);
+        let handle = envelope["blob"].as_str().unwrap();
+        assert!(handle.starts_with("agent-cm/"));
+
+        // Verify the entire spilled JSON is preserved losslessly and queryable via jq & grep.
+        let count = store
+            .query_blob(&json!({ "blob": handle, "query": ".items | length" }))
+            .unwrap();
+        assert_eq!(count["result"], json!(400));
+
+        let last = store
+            .query_blob(&json!({ "blob": handle, "query": ".items[-1].label" }))
+            .unwrap();
+        assert_eq!(last["result"], json!("record-0399"));
+
+        let grep = store
+            .query_blob(&json!({ "blob": handle, "pattern": "record-0250" }))
+            .unwrap();
+        assert_eq!(grep["matchCount"], json!(1));
+    }
+
+    #[test]
+    fn code_mode_sdk_exposes_blob_namespace_and_resolves_blob_read() {
+        assert!(CODE_MODE_SDK_JS.contains("globalThis.blob ="));
+        assert!(CODE_MODE_SDK_JS.contains("blob: globalThis.blob"));
+        let (method, params) = resolve_call(
+            "blob_read",
+            json!({ "blob": "agent-1/abc.json", "mode": "jq", "query": ".items | length" }),
+        )
+        .unwrap();
+        assert_eq!(method, "blob.read");
+        assert_eq!(params["mode"], json!("jq"));
+    }
+
+    #[tokio::test]
+    async fn code_mode_sdk_blob_helpers_query_spilled_file_end_to_end() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(crate::spill::SpillStore::new(
+            tmp.path().to_path_buf(),
+            crate::spill::MAX_TOTAL_BYTES,
+            crate::spill::CLOSED_TTL,
+        ));
+        let receipt = store
+            .spill_json(
+                "agent-js",
+                &json!({
+                    "service": "sikemux",
+                    "items": [
+                        {"id": 1, "tag": "ok"},
+                        {"id": 2, "tag": "needle"},
+                    ]
+                }),
+            )
+            .unwrap();
+        let handle = receipt.handle.clone();
+
+        let out_json: String = tokio::task::spawn_blocking(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let local = tokio::task::LocalSet::new();
+            local.block_on(&rt, async move {
+                let runtime = AsyncRuntime::new().unwrap();
+                let context = AsyncContext::full(&runtime).await.unwrap();
+                let store_ref = Arc::clone(&store);
+                context
+                    .async_with(async |ctx| {
+                        let globals = ctx.globals();
+                        let call_fn = Function::new(
+                            ctx.clone(),
+                            Async(move |tool: String, params_json: String| {
+                                let store = Arc::clone(&store_ref);
+                                async move {
+                                    let params: Value = serde_json::from_str(&params_json).unwrap();
+                                    let res = match tool.as_str() {
+                                        "blob_read" => store.query_blob(&params),
+                                        other => Err(format!("unexpected tool {other}")),
+                                    };
+                                    let env = match res {
+                                        Ok(ok) => json!({ "ok": ok }),
+                                        Err(error) => json!({ "error": error }),
+                                    };
+                                    serde_json::to_string(&env).unwrap()
+                                }
+                            }),
+                        )
+                        .unwrap();
+                        globals.set("__sikemuxCall", call_fn).unwrap();
+                        globals
+                            .set(
+                                "__sikemuxTools",
+                                Function::new(ctx.clone(), || "[]".to_owned()).unwrap(),
+                            )
+                            .unwrap();
+                        globals
+                            .set(
+                                "__sikemuxLog",
+                                Function::new(ctx.clone(), |_line: String| {}).unwrap(),
+                            )
+                            .unwrap();
+                        globals
+                            .set(
+                                "__sikemuxParseUrl",
+                                Function::new(ctx.clone(), |_i: String, _b: Option<String>| {
+                                    r#"{"error":"unused"}"#.to_owned()
+                                })
+                                .unwrap(),
+                            )
+                            .unwrap();
+                        globals
+                            .set(
+                                "__sikemuxSleep",
+                                Function::new(ctx.clone(), Async(|_ms: f64| async {})).unwrap(),
+                            )
+                            .unwrap();
+                        globals
+                            .set(
+                                "__sikemuxWaitTimer",
+                                Function::new(
+                                    ctx.clone(),
+                                    Async(|_id: f64, _ms: f64| async { false }),
+                                )
+                                .unwrap(),
+                            )
+                            .unwrap();
+                        globals
+                            .set(
+                                "__sikemuxCancelTimer",
+                                Function::new(ctx.clone(), |_id: f64| {}).unwrap(),
+                            )
+                            .unwrap();
+                        ctx.eval::<(), _>(CODE_MODE_SDK_JS).unwrap();
+
+                        let script = format!(
+                            "(async () => {{\n\
+                             const ref = {handle_json};\n\
+                             const [info, jq, grep, slice] = await Promise.all([\n\
+                               blob.info(ref),\n\
+                               blob.jq(ref, '.items[].tag'),\n\
+                               blob.grep(ref, 'needle'),\n\
+                               blob.slice(ref, 1, 3),\n\
+                             ]);\n\
+                             return JSON.stringify({{ info, jq, grep, slice }});\n\
+                             }})()",
+                            handle_json = serde_json::to_string(&handle).unwrap()
+                        );
+                        let promise: Promise<'_> = ctx.eval(script).unwrap();
+                        promise.into_future::<String>().await.unwrap()
+                    })
+                    .await
+            })
+        })
+        .await
+        .unwrap();
+
+        let parsed: Value = serde_json::from_str(&out_json).unwrap();
+        assert_eq!(parsed["info"]["isJson"], json!(true));
+        assert_eq!(parsed["jq"]["result"], json!(["ok", "needle"]));
+        assert_eq!(parsed["grep"]["matchCount"], json!(1));
+        assert_eq!(parsed["slice"]["endLine"], json!(3));
     }
 
     #[test]

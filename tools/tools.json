@@ -1954,12 +1954,34 @@
       "name": "sikemux_drive",
       "row": {"verb": "script", "kind": "execute", "icon": "steps", "target": ["{script}"]},
       "method": "sikemux.drive",
-      "description": "Batch multi-step/parallel Sikemux tool + plugin calls via JS Promise.all.",
+      "description": "Batch multi-step/parallel Sikemux tool + plugin calls via JS Promise.all (includes blob.{slice,grep,jq,info}; spills >12 KB).",
       "properties": {
         "script": {"type": "string", "minLength": 1, "maxLength": 40000},
-        "timeoutMs": {"type": "integer", "minimum": 100, "maximum": 115000}
+        "timeoutMs": {"type": "integer", "minimum": 100, "maximum": 60000}
       },
       "required": ["script"],
+      "gatewayOnly": true
+    },
+    {
+      "name": "blob_read",
+      "row": {"verb": "read blob", "kind": "read", "icon": "file", "target": ["{mode}", "{blob}"]},
+      "method": "blob.read",
+      "description": "Inspect a spilled tool/script output with slice, grep, jq, or info (confined to Sikemux spill store).",
+      "properties": {
+        "blob": {"type": "string", "minLength": 1, "maxLength": 1024},
+        "mode": {"type": "string", "enum": ["slice", "grep", "jq", "info"]},
+        "startLine": {"type": "integer", "minimum": 1},
+        "maxLines": {"type": "integer", "minimum": 1, "maximum": 500},
+        "offsetBytes": {"type": "integer", "minimum": 0},
+        "maxBytes": {"type": "integer", "minimum": 256, "maximum": 8192},
+        "pattern": {"type": "string", "minLength": 1, "maxLength": 512},
+        "regex": {"type": "boolean"},
+        "caseInsensitive": {"type": "boolean"},
+        "contextLines": {"type": "integer", "minimum": 0, "maximum": 5},
+        "maxMatches": {"type": "integer", "minimum": 1, "maximum": 200},
+        "query": {"type": "string", "minLength": 1, "maxLength": 512}
+      },
+      "required": ["blob"],
       "gatewayOnly": true
     },
     {

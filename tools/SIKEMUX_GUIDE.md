@@ -307,8 +307,8 @@ Sandboxed async JS SDK (32 MiB RAM, 45s default timeout, 200 steps):
 
 ## shell: The same operations from a shell
 
-### Unified Code Mode (`sikemux_drive`)
-Compose multi-step read/act flows in one turn via sandboxed async JS (32 MiB RAM, 45s timeout, 200 steps, `Promise.all`): `sikemux.call(tool, params)`, `sikemux.plugin(name, args)`, `sikemux.plugins()`, `sikemux.tools()`, and namespaces `browser`, `sim`, `desktop`, `process`, `task`, `memory`, `space`, `agent`, `page`, `vault`, `workspace`, `trigger`, `git`, `ui`, `ask`, `decide`. All calls enforce host security, taint, Vault blind-fill, and approval gates.
+### Unified Code Mode (`sikemux_drive`) & Spilled Blobs (`blob_read`)
+Compose multi-step read/act flows in one turn via sandboxed async JS (32 MiB RAM, 45s default / 60s max timeout, 200 steps, `Promise.all`): `sikemux.call(tool, params)`, `sikemux.plugin(name, args)`, `sikemux.plugins()`, `sikemux.tools()`, and namespaces `blob`, `browser`, `sim`, `desktop`, `process`, `task`, `memory`, `space`, `agent`, `page`, `vault`, `workspace`, `trigger`, `git`, `ui`, `ask`, `decide`. All calls enforce host security, taint, Vault blind-fill, and approval gates. Results >12 KB spill to session-scoped storage; inspect spilled files compactly via `blob_read` (`slice`/`grep`/`jq`/`info`) or inside JS via `blob.slice`, `blob.grep`, `blob.jq`, `blob.info`.
 
 ### CLI
 Every tool is also a CLI verb (`sikemux` is on `PATH`; run in project root or set `SIKEMUX_PROJECT`):

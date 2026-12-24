@@ -250,7 +250,13 @@ Every agent Sikemux starts gets these tools through the `sikemux-tools` MCP serv
 
 | Tool | What it does |
 |---|---|
-| `sikemux_drive` | Batch multi-step/parallel Sikemux tool + plugin calls via JS Promise.all. |
+| `sikemux_drive` | Batch multi-step/parallel Sikemux tool + plugin calls via JS Promise.all (includes blob.\{slice,grep,jq,info\}; spills >12 KB). |
+
+## blob
+
+| Tool | What it does |
+|---|---|
+| `blob_read` | Inspect a spilled tool/script output with slice, grep, jq, or info (confined to Sikemux spill store). |
 
 ## consult
 

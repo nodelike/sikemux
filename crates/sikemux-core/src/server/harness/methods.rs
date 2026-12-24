@@ -62,6 +62,7 @@ const METHODS: &[Method] = &[
     plumbing(acting(ADVISOR_OFFERED_METHOD)),
     acting("advisor."),
     acting("agent."),
+    acting("blob."),
     acting("board."),
     acting("mail."),
     acting("memory."),

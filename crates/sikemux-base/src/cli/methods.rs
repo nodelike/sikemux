@@ -107,5 +107,6 @@ pub const HARNESS_METHODS: &[&str] = &[
     "mail.label",
     "mail.send",
     "sikemux.drive",
+    "blob.read",
     "advisor.consult",
 ];

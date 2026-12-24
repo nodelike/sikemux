@@ -160,6 +160,8 @@ impl RemoteMcpManager {
             "app_console",
             "desktop_drive",
             "sikemux_drive",
+            "blob",
+            "blob_read",
             "workspace_inspect",
             "setup_check",
         ] {
