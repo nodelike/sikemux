@@ -1228,7 +1228,7 @@
       "name": "sign_in",
       "row": {"verb": "sign in", "kind": "think", "icon": "user", "target": ["{connectors}", "{harnesses}"]},
       "method": "plugins.signin",
-      "description": "Sign-in/install card: aws, bitbucket, cloudflare, db, forgejo, github, gitlab, googleplay, jira, linear, posthog, rundeck, signoz, slack, vercel, or harnesses.",
+      "description": "Sign-in card: atlassian, aws, bitbucket, cloudflare, db, forgejo, github, gitlab, googleplay, linear, posthog, rundeck, signoz, slack, vercel, or harnesses.",
       "properties": {
         "connectors": {
           "type": "array",

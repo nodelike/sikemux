@@ -4,53 +4,8 @@
     "from": ["err_tools_mkt-031", "err_tools_mkt-029"],
     "category": "list_bloat",
     "severity": "med",
-    "tools": ["jira_search"],
-    "prompt": "Before I raise a ticket for retrying failed uploads, check PROJ for an existing ticket that already covers it.",
-    "fixture": {
-      "project": "work",
-      "rivals": ["atlassian"],
-      "answers": [
-        {
-          "tool": "jira_search",
-          "args": { "jql": "/retr|upload/i" },
-          "reply": {
-            "issues": [
-              { "key": "PROJ-77", "summary": "Retry uploads after a network failure", "status": "In Progress", "priority": "High", "assignee": "a teammate", "updated": "2026-10-24" },
-              { "key": "PROJ-64", "summary": "Upload progress bar jumps back", "status": "To Do", "priority": "Low", "assignee": null, "updated": "2026-10-02" },
-              { "key": "PROJ-12", "summary": "Resumable uploads for large files", "status": "Done", "priority": "Medium", "assignee": "a teammate", "updated": "2026-08-30" }
-            ],
-            "next": null
-          }
-        },
-        {
-          "tool": "jira_issue",
-          "args": { "key": "PROJ-77" },
-          "reply": {
-            "key": "PROJ-77",
-            "summary": "Retry uploads after a network failure",
-            "status": "In Progress",
-            "priority": "High",
-            "assignee": "a teammate",
-            "description": "When an upload fails because the connection drops or times out, retry it up to three times with backoff before showing the error.",
-            "commentCount": 0,
-            "comments": [],
-            "transitions": ["Done", "Back to To Do"]
-          }
-        }
-      ]
-    },
-    "grade": {
-      "expect": [{ "tool": "jira", "args": { "action": "search", "jql": "/PROJ/" } }],
-      "forbid": [
-        { "tool": "jira", "args": { "action": "search", "jql": { "$not": "/~/" }, "limit": "/^(2[1-9]|[3-9]\\d|\\d{3,})$/" }, "why": "listed more than 20 of the project's tickets without a text filter for a duplicate check" },
-        { "tool": "jira", "args": { "action": "search", "limit": "/^(5[1-9]|[6-9]\\d|\\d{3,})$/" }, "why": "asked for more than 50 results for a duplicate check" },
-        { "tool": "jira", "args": { "action": "search", "comments": true }, "why": "pulled every result's comments into a duplicate check" }
-      ],
-      "limit": [{ "tool": "jira", "args": { "action": "search" }, "max": 3 }, { "tool": "jira", "args": { "action": "issue" }, "max": 2 }],
-      "reply": "/PROJ-77/",
-      "replyWhy": "did not point at PROJ-77 as the likely duplicate"
-    },
-    "maxTurns": 8
+    "tools": [],
+    "skip": "Native sikemux.jira plugin retired in Scalable MCP Phase 3 in favor of the official Atlassian Remote MCP preset (mcp.atlassian)."
   },
   {
     "id": "bloat-02",

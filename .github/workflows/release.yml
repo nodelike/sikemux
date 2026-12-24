@@ -731,8 +731,6 @@ jobs:
     env: &compiled_into_core
       CARGO_PROFILE_RELEASE_LTO: &lto thin
       BITBUCKET_OAUTH_SECRET: ${{ secrets.BITBUCKET_OAUTH_SECRET }}
-      JIRA_OAUTH_SECRET: ${{ secrets.JIRA_OAUTH_SECRET }}
-      VERCEL_OAUTH_SECRET: ${{ secrets.VERCEL_OAUTH_SECRET }}
       KLIPY_API_KEY: ${{ secrets.KLIPY_API_KEY }}
     steps:
       - name: Checkout

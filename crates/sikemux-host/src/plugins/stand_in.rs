@@ -17,7 +17,7 @@ use sikemux_plugin_api::{vault, FailureCategory};
 
 use super::host::PluginHost;
 
-const FAILS_FIRST: &str = "sikemux.vercel";
+const FAILS_FIRST: &str = "mcp.vercel";
 const SIGNING_IN: Duration = Duration::from_secs(4);
 
 pub struct StandIn {

@@ -60,6 +60,45 @@ pub const PRESETS: &[Preset] = &[
         default_scopes: &[],
     },
     Preset {
+        slug: "linear",
+        id: "mcp.linear",
+        name: "Linear",
+        url: "https://mcp.linear.app/mcp",
+        category: "issues",
+        summary: "Issues, cycles, teams and project updates.",
+        icon_key: "linear",
+        request_offline_access: true,
+        optional_auth: false,
+        oauth_broker: None,
+        default_scopes: &[],
+    },
+    Preset {
+        slug: "vercel",
+        id: "mcp.vercel",
+        name: "Vercel",
+        url: "https://mcp.vercel.com",
+        category: "cloud",
+        summary: "Deployments, build logs, domains and project environment.",
+        icon_key: "vercel",
+        request_offline_access: true,
+        optional_auth: false,
+        oauth_broker: None,
+        default_scopes: &[],
+    },
+    Preset {
+        slug: "cloudflare",
+        id: "mcp.cloudflare",
+        name: "Cloudflare",
+        url: "https://mcp.cloudflare.com/mcp",
+        category: "cloud",
+        summary: "DNS records, zones, Workers, Pages and Cloudflare API.",
+        icon_key: "cloudflare",
+        request_offline_access: true,
+        optional_auth: false,
+        oauth_broker: None,
+        default_scopes: &[],
+    },
+    Preset {
         slug: "stripe",
         id: "mcp.stripe",
         name: "Stripe",
@@ -418,10 +457,17 @@ pub fn by_slug(slug: &str) -> Option<&'static Preset> {
 pub fn lookup(named: &str) -> Option<&'static Preset> {
     let trimmed = named.trim();
     let (base, _) = split_instance_id(trimmed);
+    let bare = base
+        .strip_prefix("sikemux.")
+        .or_else(|| base.strip_prefix("SIKEMUX."))
+        .unwrap_or(base);
+    if bare.eq_ignore_ascii_case("jira") || bare.eq_ignore_ascii_case("confluence") {
+        return by_slug("atlassian");
+    }
     PRESETS.iter().find(|preset| {
         preset.id.eq_ignore_ascii_case(base)
-            || preset.slug.eq_ignore_ascii_case(base)
-            || preset.name.eq_ignore_ascii_case(trimmed)
+            || preset.slug.eq_ignore_ascii_case(bare)
+            || preset.name.eq_ignore_ascii_case(bare)
     })
 }
 

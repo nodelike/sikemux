@@ -756,10 +756,8 @@
       "project": "work",
       "plugins": [
         "aws",
-        "jira",
         "rundeck",
         "signoz",
-        "vercel",
         "bitbucket"
       ],
       "answers": [

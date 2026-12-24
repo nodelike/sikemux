@@ -128,13 +128,31 @@ pub(crate) fn sign_in(
     connection: Arc<ClientConn>,
     sign_in: SignIn,
 ) -> CoreResult<Value> {
+    let plugin = if manifest(core, &sign_in.plugin).is_none()
+        && !core
+            .config()
+            .plugins
+            .is_some_and(|Provided(plugins)| plugins.is_remote_mcp(&sign_in.plugin))
+    {
+        let named = sign_in
+            .plugin
+            .strip_prefix("sikemux.")
+            .unwrap_or(&sign_in.plugin);
+        core.config()
+            .plugins
+            .and_then(|Provided(plugins)| plugins.remote_lookup(named))
+            .map(|(id, _)| id)
+            .unwrap_or(sign_in.plugin)
+    } else {
+        sign_in.plugin
+    };
     stream(
         core,
         connection,
         StreamCall {
             stream: sign_in.stream,
             call: PluginCall {
-                plugin: sign_in.plugin,
+                plugin,
                 method: "signInWithBrowser".into(),
                 params: Value::Null,
             },

@@ -10943,18 +10943,14 @@ dependencies = [
  "sikemux-plugin-api",
  "sikemux-plugin-aws",
  "sikemux-plugin-bitbucket",
- "sikemux-plugin-cloudflare",
  "sikemux-plugin-database",
  "sikemux-plugin-forgejo",
  "sikemux-plugin-github",
  "sikemux-plugin-gitlab",
  "sikemux-plugin-googleplay",
- "sikemux-plugin-jira",
- "sikemux-plugin-linear",
  "sikemux-plugin-rundeck",
  "sikemux-plugin-signoz",
  "sikemux-plugin-slack",
- "sikemux-plugin-vercel",
  "sikemux-process",
  "sikemux-pty",
  "sikemux-release",
@@ -11169,20 +11165,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "sikemux-plugin-cloudflare"
-version = "0.1.0"
-dependencies = [
- "futures",
- "reqwest",
- "serde",
- "serde_json",
- "sikemux-plugin-api",
- "tokio",
- "url",
- "workspace-hack",
-]
-
-[[package]]
 name = "sikemux-plugin-database"
 version = "0.1.0"
 dependencies = [
@@ -11268,35 +11250,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "sikemux-plugin-jira"
-version = "0.1.0"
-dependencies = [
- "reqwest",
- "serde",
- "serde_json",
- "sikemux-plugin-api",
- "sikemux-process",
- "time",
- "tokio",
- "url",
- "workspace-hack",
-]
-
-[[package]]
-name = "sikemux-plugin-linear"
-version = "0.1.0"
-dependencies = [
- "reqwest",
- "rustls",
- "serde",
- "serde_json",
- "sikemux-plugin-api",
- "tokio",
- "url",
- "workspace-hack",
-]
-
-[[package]]
 name = "sikemux-plugin-rundeck"
 version = "0.1.0"
 dependencies = [
@@ -11341,19 +11294,6 @@ dependencies = [
  "sikemux-plugin-api",
  "sikemux-process",
  "time",
- "tokio",
- "workspace-hack",
-]
-
-[[package]]
-name = "sikemux-plugin-vercel"
-version = "0.1.0"
-dependencies = [
- "futures",
- "reqwest",
- "serde",
- "serde_json",
- "sikemux-plugin-api",
  "tokio",
  "workspace-hack",
 ]
