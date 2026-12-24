@@ -17,7 +17,6 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -37,6 +36,7 @@ import com.nodelike.sikemux.design.SikemuxTheme
 import com.nodelike.sikemux.haptics.LocalHaptics
 import com.nodelike.sikemux.voice.LocalVoiceStore
 import com.nodelike.sikemux.voice.VoiceLiveBadge
+import com.nodelike.sikemux.voice.shown
 
 @Composable
 fun ChatAgentRow(
@@ -103,7 +103,7 @@ private fun ChatAgentRowEnd(
         return
     }
     val voice = LocalVoiceStore.current
-    val voiceState = voice?.state?.collectAsState()?.value
+    val voiceState = voice?.shown()
     if (voiceState?.call?.active == true && voiceState.call.agentId == shown.agentId) {
         VoiceLiveBadge()
     }

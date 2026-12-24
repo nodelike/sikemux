@@ -1,5 +1,8 @@
 package com.nodelike.sikemux.chat.composer
 
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -39,6 +42,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.LinearGradientShader
 import androidx.compose.ui.graphics.Shader
 import androidx.compose.ui.graphics.ShaderBrush
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -53,6 +57,7 @@ import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxPalette
 import com.nodelike.sikemux.design.SikemuxTheme
 import com.nodelike.sikemux.haptics.LocalHaptics
+import com.nodelike.sikemux.voice.VoiceGlyph
 
 // The composer's send arrow on its round button, a spinner while what it sends is on its way.
 @Composable
@@ -61,10 +66,13 @@ fun SendCircle(
     dim: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    talks: Boolean = false,
+    onCall: Boolean = false,
     onLongClick: (() -> Unit)? = null,
 ) {
     val palette = SikemuxTheme.palette
     val haptics = LocalHaptics.current
+    val label = if (talks) "Talk live" else "Send"
     Box(
         contentAlignment = Alignment.Center,
         modifier =
@@ -72,10 +80,10 @@ fun SendCircle(
                 .size(34.dp)
                 .alpha(if (dim) 0.28f else 1f)
                 .clip(CircleShape)
-                .background(palette.ink)
+                .background(if (talks && onCall) palette.live else palette.ink)
                 .combinedClickable(
                     role = Role.Button,
-                    onClickLabel = "Send",
+                    onClickLabel = label,
                     onLongClick =
                         onLongClick?.let { long ->
                             {
@@ -84,15 +92,48 @@ fun SendCircle(
                             }
                         },
                     onClick = onClick,
-                ).semantics { contentDescription = "Send" },
+                ).semantics { contentDescription = label },
     ) {
         if (busy) {
             CircularProgressIndicator(color = palette.ground, strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
         } else {
-            Icon(PhoneIcons.ArrowUp, contentDescription = null, tint = palette.ground, modifier = Modifier.size(16.dp))
+            SendOrTalkGlyph(talks = talks, ink = palette.ground)
         }
     }
 }
+
+// The bars of a call turn into the arrow once there is something to send.
+@Composable
+private fun SendOrTalkGlyph(
+    talks: Boolean,
+    ink: Color,
+) {
+    val send by animateFloatAsState(
+        targetValue = if (talks) 0f else 1f,
+        animationSpec = if (SikemuxTheme.reducedMotion) snap() else tween(GLYPH_TURNS_MS),
+        label = "sendOrTalk",
+    )
+    VoiceGlyph(ink = ink, modifier = Modifier.turned(1f - send, by = 90f))
+    Icon(
+        PhoneIcons.ArrowUp,
+        contentDescription = null,
+        tint = ink,
+        modifier = Modifier.size(16.dp).turned(send, by = -90f),
+    )
+}
+
+private fun Modifier.turned(
+    shown: Float,
+    by: Float,
+): Modifier =
+    graphicsLayer {
+        alpha = shown
+        scaleX = 0.4f + 0.6f * shown
+        scaleY = scaleX
+        rotationZ = (1f - shown) * by
+    }
+
+private const val GLYPH_TURNS_MS = 180
 
 @Composable
 fun StopButton(

@@ -21,6 +21,9 @@ import com.nodelike.sikemux.design.SikemuxTheme
 import com.nodelike.sikemux.haptics.LocalHaptics
 import com.nodelike.sikemux.voice.ComposerVoiceActions
 import com.nodelike.sikemux.voice.LocalVoiceStore
+import com.nodelike.sikemux.voice.isIn
+import com.nodelike.sikemux.voice.joinDictated
+import com.nodelike.sikemux.voice.shown
 
 @Composable
 internal fun ComposerBar(
@@ -101,48 +104,46 @@ private fun ComposerTrailingActions(
     val haptics = LocalHaptics.current
     val voice = LocalVoiceStore.current
     val showStop = session.showsStop(sendable)
-    if (voice != null && !chat.watchOnly) {
-        ComposerVoiceActions(
-            voice = voice,
-            core = session.core,
-            agentId = session.agentId,
-            agentLabel = AgentLooks.label(chat.catalog, chat.provider),
-            hostName = chat.hostName,
-            showLiveCall = !showStop && !sendable && !uploading,
-            enabled = !uploading && !chat.offline,
-            onDictationFinished = { text, sendNow ->
-                session.draft.write(appendDictatedText(session.draft.text, text))
-                if (sendNow) onSend()
-            },
-        )
+    val onCall = voice?.shown()?.call?.isIn(session.core, session.agentId) == true
+    val primary: @Composable (onTalk: (() -> Unit)?) -> Unit = { onTalk ->
+        val talks = onTalk != null && !sendable && !uploading
+        if (showStop) {
+            StopButton(
+                onClick = {
+                    haptics.askDeny()
+                    session.cancel()
+                },
+                enabled = !session.stoppingTurn,
+            )
+        } else {
+            SendCircle(
+                busy = uploading,
+                dim = !sendable && !(talks && !chat.offline),
+                onClick = { if (talks) onTalk?.invoke() else onSend() },
+                talks = talks,
+                onCall = onCall,
+                onLongClick = if (sendable && !uploading) onStashPrompt else null,
+            )
+        }
     }
-    if (showStop) {
-        StopButton(
-            onClick = {
-                haptics.askDeny()
-                session.cancel()
-            },
-            enabled = !session.stoppingTurn,
-        )
-    } else if (sendable || uploading || voice == null) {
-        SendCircle(
-            busy = uploading,
-            dim = !sendable,
-            onClick = onSend,
-            onLongClick = if (sendable && !uploading) onStashPrompt else null,
-        )
+    if (voice == null || chat.watchOnly) {
+        primary(null)
+        return
     }
+    ComposerVoiceActions(
+        voice = voice,
+        core = session.core,
+        agentId = session.agentId,
+        agentLabel = AgentLooks.label(chat.catalog, chat.provider),
+        hostName = chat.hostName,
+        enabled = !uploading && !chat.offline,
+        onDictationFinished = { text, sendNow ->
+            session.draft.write(joinDictated(session.draft.text, text))
+            if (sendNow) onSend()
+        },
+        primary = primary,
+    )
 }
-
-private fun appendDictatedText(
-    existing: String,
-    text: String,
-): String =
-    when {
-        existing.isBlank() -> text
-        existing.endsWith(" ") || existing.endsWith("\n") -> existing + text
-        else -> "$existing $text"
-    }
 
 private const val DISABLED_ALPHA = 0.4f
 

@@ -10,8 +10,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
@@ -33,7 +31,7 @@ fun VoiceSettingsRow(
     voice: VoiceStore,
     onOpen: () -> Unit,
 ) {
-    val state by voice.state.collectAsState()
+    val state = voice.shown()
     val haptics = LocalHaptics.current
     InsetActionRow(
         title = "Voice",
@@ -64,7 +62,7 @@ fun VoiceSettingsSheet(
     voice: VoiceStore,
     onClose: () -> Unit,
 ) {
-    val state by voice.state.collectAsState()
+    val state = voice.shown()
     val config = state.config
     val haptics = LocalHaptics.current
     val palette = SikemuxTheme.palette
