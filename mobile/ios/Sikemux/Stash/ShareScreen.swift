@@ -87,6 +87,12 @@ private struct Watching: View {
 
     var body: some View {
         let rows = session.rows
+        let live =
+            session.status == .live
+            ? LiveLine.of(rows, detail: context.detail, asked: !rows.permissions.isEmpty, since: since) : nil
+        let headed =
+            context.detail.normalized == .quiet
+            && ChatDetailFolding.hasLiveWork(rows.messages, running: rows.running)
         Screen {
             Nav(
                 back: nil, onBack: nil,
@@ -116,18 +122,19 @@ private struct Watching: View {
             } else {
                 Transcript(
                     rows: rows, drawn: session.drawn, touched: { session.takeTouched() }, context: context,
-                    scroll: scroll,
+                    scroll: scroll, live: live,
                     hasEarlier: session.hasEarlier, earlier: session.earlier, loadEarlier: { session.loadEarlier() },
-                    footerKey: AnyHashable([AnyHashable(session.status == .live), AnyHashable(provider)])
+                    footerKey: AnyHashable([
+                        AnyHashable(session.status == .live), AnyHashable(provider), AnyHashable(context.detail),
+                        AnyHashable(headed),
+                    ])
                 ) {
                     VStack(alignment: .leading, spacing: 0) {
                         ForEach(rows.permissions, id: \.requestId) { request in
                             Text("Waiting for permission: \(request.toolCall.title)")
                                 .font(Theme.ui(13.5)).foregroundStyle(palette.tertiary).padding(.top, 10)
                         }
-                        if session.status == .live, let activity = ChatWords.doing(rows.head.activity) {
-                            ActivityLine(provider: provider, doing: activity, since: since)
-                        }
+                        if let live, !headed { LiveTurnLine(live: live) }
                         if let error = rows.head.error {
                             Text(error).font(Theme.ui(13.5)).foregroundStyle(palette.danger).padding(.top, 10)
                         }

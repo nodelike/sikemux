@@ -23,26 +23,19 @@ struct TranscriptFooter: View {
 
     var body: some View {
         let rows = session.rows
-        let namedStep = rows.head.turn?.on != nil
-        let activity =
-            session.stoppingTurn
-            ? Doing(String(localized: "Stopping"))
-            : session.permissions.isEmpty && !namedStep ? ChatWords.doing(rows.head.activity) : nil
         let reachable = canAct && session.attached == .live && Hub.shared.live(core).isOpen
-        let isQuiet = context.detail.normalized == .quiet
-        let expandable = isQuiet && ChatDetailFolding.hasLiveWork(rows.messages, running: rows.running)
-        let thoughtPeek = isQuiet ? ChatDetailFolding.liveThoughtPeek(rows.messages, running: rows.running) : nil
+        let live = LiveLine.of(
+            rows, detail: context.detail, stopping: session.stoppingTurn, asked: !session.permissions.isEmpty,
+            since: session.turnSince)
+        // In `Quiet` the running turn's line stands over its work, once it has some.
+        let headed =
+            context.detail.normalized == .quiet
+            && ChatDetailFolding.hasLiveWork(rows.messages, running: rows.running)
+        let working = rows.head.turn.map { $0.state == .working } ?? true
         VStack(alignment: .leading, spacing: 0) {
             if !rows.queued.isEmpty { QueuedLines(held: rows.queued) }
-            if let activity {
-                LivingActivityLine(
-                    doing: activity,
-                    since: session.turnSince,
-                    expandable: expandable,
-                    open: context.liveOpen,
-                    thoughtPeek: thoughtPeek,
-                    onToggle: expandable ? { context.liveOpen.toggle() } : nil
-                )
+            if let live, live.doing != nil || working {
+                if !headed { LiveTurnLine(live: live) }
             } else if let turn = rows.head.turn {
                 TurnLine(
                     core: core, agentId: agentId, provider: provider, chief: rows.head.chief == true, turn: turn,

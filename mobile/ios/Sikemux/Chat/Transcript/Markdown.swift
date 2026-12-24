@@ -14,8 +14,12 @@ struct ProseStyle: Equatable {
     static func prose(_ palette: Palette) -> ProseStyle { ProseStyle(color: palette.ink) }
     /// An agent's reply, set a touch looser than other prose.
     static func reply(_ palette: Palette) -> ProseStyle { ProseStyle(lineHeight: 24.5, color: palette.ink) }
+    /// What an agent said between its calls, once its reply stands under them.
+    static func aside(_ palette: Palette) -> ProseStyle {
+        ProseStyle(size: 13, lineHeight: 20, color: palette.secondary)
+    }
     static func thought(_ palette: Palette) -> ProseStyle {
-        ProseStyle(size: 14.5, lineHeight: 24.5, color: palette.secondary)
+        ProseStyle(size: 12.5, lineHeight: 19, color: palette.tertiary)
     }
 }
 

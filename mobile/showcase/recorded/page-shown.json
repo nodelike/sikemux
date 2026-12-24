@@ -200,9 +200,15 @@
     "last": "m11",
     "from": 2,
     "shown": [],
-    "calls": 2,
+    "calls": 1,
     "took": 2144,
-    "thought": false
+    "thought": false,
+    "did": [
+     {
+      "kind": "read",
+      "count": 1
+     }
+    ]
    },
    "fromEvent": 4,
    "ask": 1
@@ -263,9 +269,15 @@
     "shown": [
      1
     ],
-    "calls": 2,
+    "calls": 1,
     "took": 2144,
-    "thought": false
+    "thought": false,
+    "did": [
+     {
+      "kind": "read",
+      "count": 1
+     }
+    ]
    },
    "fromEvent": 7,
    "ask": 1
@@ -306,9 +318,15 @@
     "shown": [
      0
     ],
-    "calls": 2,
+    "calls": 1,
     "took": 2144,
-    "thought": false
+    "thought": false,
+    "did": [
+     {
+      "kind": "read",
+      "count": 1
+     }
+    ]
    },
    "fromEvent": 11,
    "ask": 1

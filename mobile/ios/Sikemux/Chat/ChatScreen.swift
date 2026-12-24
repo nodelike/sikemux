@@ -243,10 +243,6 @@ private struct ChatPane: View {
             editing = nil
             scroll.toEnd()
         }
-        actions.toggleWork = { [weak session] id in
-            guard let folds = session?.folds else { return }
-            folds.set(Folds.work(id), !folds.isOpen(Folds.work(id), false))
-        }
         actions.toggleRun = { [weak session, context, scroll] id in
             guard let folds = session?.folds else { return }
             scroll.hold()
@@ -279,9 +275,9 @@ private struct ChatPane: View {
                             || (wake.entries ?? []).contains { $0.rowId == hit.row }
                     }
                     if let wake { folds.set(Folds.wake(wake.id), true) }
-                    folds.set(Folds.more(hit.part), true)
                 }
             }
+            folds.set(Folds.more(hit.part), true)
             if let team = row.team { folds.set(Folds.teamAll(team.id), true) }
             let length = row.parts.first { $0.id == hit.part }.map(Self.length) ?? 0
             let at = shown == hit.row && length > 0 ? CGFloat(hit.range.first) / CGFloat(length) : 0
@@ -331,16 +327,17 @@ private struct ChatPane: View {
             && session.attached == .live
         let messages = rows.messages
         let unsent = session.unsent
-        let isQuiet = context.detail.normalized == .quiet
-        let hasLiveWork = isQuiet && ChatDetailFolding.hasLiveWork(messages, running: rows.running)
-        let thoughtPeek = isQuiet ? ChatDetailFolding.liveThoughtPeek(messages, running: rows.running) : nil
+        let live = LiveLine.of(
+            rows, detail: context.detail, stopping: session.stoppingTurn, asked: !session.permissions.isEmpty,
+            since: session.turnSince)
+        let headed = ChatDetailFolding.hasLiveWork(messages, running: rows.running)
         return Transcript(
             rows: rows, drawn: session.drawn, touched: { session.takeTouched() }, context: context, scroll: scroll,
-            hasEarlier: session.hasEarlier, earlier: session.earlier, loadEarlier: { session.loadEarlier() },
+            live: live, hasEarlier: session.hasEarlier, earlier: session.earlier,
+            loadEarlier: { session.loadEarlier() },
             footerKey: AnyHashable([
                 AnyHashable(provider), AnyHashable(hostName), AnyHashable(!watchOnly), AnyHashable(full),
-                AnyHashable(context.detail), AnyHashable(context.liveOpen), AnyHashable(hasLiveWork),
-                AnyHashable(thoughtPeek),
+                AnyHashable(context.detail), AnyHashable(headed), AnyHashable(live?.peek),
             ]),
             look: { [open, editing] message, look in
                 look.unsent = unsent[message.id]

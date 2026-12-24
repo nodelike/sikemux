@@ -71,11 +71,14 @@ struct TranscriptRow: View {
             }
             if let fold = look.summary {
                 if look.detail == .quiet {
-                    WorkSummary(fold: fold, open: look.workOpen) { context.actions.toggleWork(fold.id) }
+                    WorkSummary(fold: fold, open: look.workOpen) { context.toggleWork(fold.id) }
                 }
                 if let stretch = fold.stretch, look.detail != .quiet || look.workOpen {
                     StretchTrace(stretch: stretch, detail: look.detail)
                 }
+            }
+            if let live = look.headline {
+                LiveTurnLine(live: live, open: look.workOpen) { context.toggleLive() }
             }
             if !look.hidden { TranscriptMessage(message: entry.message, look: look) }
         }
@@ -104,8 +107,8 @@ struct TranscriptMessage: View {
         } else {
             VStack(alignment: .leading, spacing: 0) {
                 Parts(
-                    id: message.id, parts: shownParts, apart: apart, live: look.live,
-                    restored: context.leftOut[message.id]
+                    parts: shownParts, apart: apart, live: look.live,
+                    restored: context.leftOut[message.id], verb: look.verb, beside: look.beside
                 )
                 .environment(\.whyChips, WhyLink.chips(message.chips ?? [], here: context.agentId))
                 .environment(\.crew, crew?.naming(message.named ?? []))
@@ -423,14 +426,17 @@ private struct LetterGroup {
     }
 }
 
-/// The parts of an agent's reply, calls gathered into runs.
+/// The parts of an agent's reply, its thoughts and calls each a flat row.
 struct Parts: View {
-    let id: String
     let parts: [ChatPart]
     var apart: Set<String> = []
     let live: Bool
     /// Text parts' trees with what was left out of them back in place, by part, while the reader shows it.
     var restored: [String: PartTree]? = nil
+    /// How wide the column of the calls' verbs is, down the whole turn.
+    let verb: CGFloat
+    /// The parts that stand beside the spine, as an opened fold's do.
+    var beside: Set<String> = []
 
     var body: some View {
         let groups = PartGroup.of(parts, apart: apart).filter { group in
@@ -440,14 +446,17 @@ struct Parts: View {
         VStack(alignment: .leading, spacing: 0) {
             ForEach(Array(groups.enumerated()), id: \.element.id) { index, group in
                 let last = live && index == groups.count - 1
-                switch group {
-                case .tools(let first, let tools): ToolGroup(id: "\(id)/\(first)", parts: tools, live: last)
-                case .pages(_, let pages): PageCard(pages: pages)
-                case .deliverables(let partId, let set): DeliverableCard(partId: partId, set: set)
-                case .part(let part):
-                    PartView(part: part, last: last, restored: restored)
-                        .padding(.top, index > 0 && part.isText ? 10 : 0)
+                Group {
+                    switch group {
+                    case .call(let part): TraceCall(part: part, width: verb)
+                    case .pages(_, let pages): PageCard(pages: pages)
+                    case .deliverables(let partId, let set): DeliverableCard(partId: partId, set: set)
+                    case .part(let part):
+                        PartView(part: part, last: last, aside: beside.contains(part.id), restored: restored)
+                            .padding(.vertical, part.isText && !beside.contains(part.id) ? 6 : 0)
+                    }
                 }
+                .besideSpine(beside.contains(group.id))
             }
         }
     }
@@ -472,6 +481,8 @@ private struct PartView: View {
     @Environment(\.palette) private var palette
     let part: ChatPart
     let last: Bool
+    /// What it says stands among its turn's opened work rather than in the reply.
+    let aside: Bool
     let restored: [String: PartTree]?
 
     var body: some View {
@@ -480,15 +491,17 @@ private struct PartView: View {
             if part.hasVisibleContent(restored: restored) {
                 LongText(
                     id: text.id, text: text.text, md: restored?[text.id] ?? text.md, live: last,
-                    style: .reply(palette))
+                    style: aside ? .aside(palette) : .reply(palette)
+                )
+                .padding(.vertical, aside ? 5 : 0)
             }
         case .thought(let thought):
             let words = thought.text.trimmingCharacters(in: .whitespacesAndNewlines)
             if !words.isEmpty {
-                ThoughtBlock(id: thought.id, text: words, md: thought.md, live: last)
+                TraceThought(id: thought.id, text: words, md: thought.md, live: last)
             }
         case .subagent(let subagent):
-            SubagentRow(subagent: subagent.subagent)
+            SubagentRow(card: subagent.subagent)
         case .notice(let notice):
             TaskNoticeOrCard(id: notice.id, notice: notice.notice)
         case .tasks(let tasks):
