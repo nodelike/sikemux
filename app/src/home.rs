@@ -572,6 +572,20 @@ fn agent_header(
         .action(more)
 }
 
+/// Does `work` once the menu that asked for it has closed.
+fn after(
+    weak: &WeakEntity<Workbench>,
+    work: impl Fn(&mut Workbench, &mut Window, &mut Context<Workbench>) + 'static,
+) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+    let (weak, work) = (weak.clone(), Rc::new(work));
+    move |_, window, cx| {
+        let (weak, work) = (weak.clone(), work.clone());
+        window.defer(cx, move |window, cx| {
+            let _ = weak.update(cx, |bench, cx| work(bench, window, cx));
+        });
+    }
+}
+
 /// The two ways a chat reaches someone else.
 fn share_menu(
     popup: PopupMenu,
@@ -579,15 +593,6 @@ fn share_menu(
     agent: &str,
     project: &Option<String>,
 ) -> PopupMenu {
-    let on = |work: Rc<dyn Fn(&mut Workbench, &mut Window, &mut Context<Workbench>)>| {
-        let weak = weak.clone();
-        move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
-            let (weak, work) = (weak.clone(), work.clone());
-            window.defer(cx, move |window, cx| {
-                let _ = weak.update(cx, |bench, cx| work(bench, window, cx));
-            });
-        }
-    };
     let linked = agent.to_owned();
     let subject = crate::send_to::SendSubject::Chat {
         agent_id: agent.to_owned(),
@@ -597,16 +602,16 @@ fn share_menu(
         .item(
             PopupMenuItem::new(t!("Create a read-only link"))
                 .icon(Icon::Link)
-                .on_click(on(Rc::new(move |bench, window, cx| {
+                .on_click(after(weak, move |bench, window, cx| {
                     bench.open_share(&linked, window, cx)
-                }))),
+                })),
         )
         .item(
             PopupMenuItem::new(t!("Send to a teammate"))
                 .icon(Icon::User)
-                .on_click(on(Rc::new(move |bench, window, cx| {
+                .on_click(after(weak, move |bench, window, cx| {
                     bench.open_send_to_teammate(subject.clone(), window, cx)
-                }))),
+                })),
         )
 }
 
