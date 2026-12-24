@@ -853,7 +853,7 @@ impl Workbench {
     }
 
     /// Puts `item` on the agent's desk once, in front when `front`, bringing the desk out then.
-    pub(super) fn put_on_desk(
+    pub(crate) fn put_on_desk(
         &mut self,
         agent: &str,
         item: DeskItem,

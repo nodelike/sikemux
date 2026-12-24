@@ -903,6 +903,9 @@ pub const REPLY_URI: &str = "sikemux://reply/";
 pub const MEDIA_REPLY_FRAGMENT: &str = "media:";
 pub const SIDE_URI: &str = "sikemux://side/";
 pub const SKILL_URI: &str = "sikemux://skill/";
+pub const TERMINAL_URI: &str = "sikemux://terminal/";
+/// The language of a code block that belongs to a terminal, as in `terminal:42`.
+pub const TERMINAL_FENCE: &str = "terminal";
 pub const QUOTE_MAX: usize = 1_200;
 
 pub fn quote_cut(quote: &str) -> String {

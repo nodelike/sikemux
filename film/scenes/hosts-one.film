@@ -1,4 +1,4 @@
-# The HOSTS sandwich with four hosts, with This host chosen.
+# Four devices, with this Mac chosen in the Devices popover.
 stage 1440 900
 window 1440 900
 project storefront line-shop
@@ -17,7 +17,10 @@ settle 6
 asleep nexus
 click "All projects"
 settle 40
-click "This host"
+click 1279,23
+settle 2
+snap hosts-popover
+click "This Mac"
 settle 10
 move 1300,820 0.2
 settle 4

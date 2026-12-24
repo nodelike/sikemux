@@ -5,12 +5,15 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     div, px, AnyElement, Context, FontWeight, IntoElement, ParentElement, SharedString, Styled,
 };
+use sikemux_calls::call;
+use sikemux_calls::hosts::AliasParams;
 use sikemux_calls::hosts::HostRow;
 use sikemux_calls::hosts::Unanswered;
 use sikemux_view::layout::At;
 use sikemux_view::layout::OpenTab;
 use sikemux_view::layout::PaneKind;
 
+use crate::core::Target;
 use crate::icons::Icon;
 use crate::theme::{Tokens, SPACE_2H, TEXT_MD, TEXT_XS};
 use crate::ui;
@@ -114,16 +117,6 @@ pub fn unanswered_says(unanswered: &Unanswered, alias: &str) -> String {
     }
 }
 
-/// The short words a rail row says of it: of Sikemux's check, not of the terminal, which may
-/// well be connected.
-pub fn unanswered_detail(unanswered: &Unanswered) -> &'static str {
-    match unanswered {
-        Unanswered::Checking => t!("checking"),
-        Unanswered::Unreachable { .. } | Unanswered::Failed { .. } => t!("can't check"),
-        Unanswered::SshSignIn { .. } => t!("needs ssh key"),
-    }
-}
-
 impl Workbench {
     /// The SSH host `alias`'s row, as the core lists it.
     pub(crate) fn ssh_row(&self, alias: &str) -> Option<&HostRow> {
@@ -162,21 +155,20 @@ impl Workbench {
         })
     }
 
-    /// What the tab rail and the new-tab list call the pane, as `alias` needs.
-    pub fn set_up_label(&self, alias: &str) -> (Icon, &'static str) {
-        match self.setting_up(alias).or_else(|| self.set_up_of(alias)) {
-            Some(set_up) => (set_up.icon(), set_up.menu_label()),
-            None => (Icon::Server, t!("Sikemux here")),
-        }
-    }
-
-    /// Opens the Install Sikemux pane in the SSH host's strip, or brings it forward.
+    /// Opens the pane that sets Sikemux up on the SSH host `alias`, asking what runs there now.
     pub fn open_install_pane(&self, alias: &str) {
+        self.check_ssh_host(alias);
         self.open_here(OpenTab::new(
-            At::host(alias),
+            self.strip_here().unwrap_or_else(At::terminals),
             PaneKind::InstallSikemux,
             alias,
         ));
+    }
+
+    fn check_ssh_host(&self, alias: &str) {
+        Target::here(&self.asks).call_typed::<call::CheckSshHost>(AliasParams {
+            alias: alias.to_owned(),
+        });
     }
 }
 
@@ -209,6 +201,9 @@ pub fn pane(bench: &Workbench, alias: &str, cx: &mut Context<Workbench>) -> AnyE
     let Some(set_up) = (bench.setting_up(alias)).or(bench.set_up_offered(alias)) else {
         let says = match row.and_then(|row| row.unanswered.as_ref()) {
             Some(unanswered) => unanswered_says(unanswered, alias),
+            None if row.is_none() => {
+                t!("Sikemux hasn't checked {alias} yet.", alias = alias).to_owned()
+            }
             None => t!(
                 "{alias} runs Sikemux, on your account or another one.",
                 alias = alias
@@ -225,8 +220,17 @@ pub fn pane(bench: &Workbench, alias: &str, cx: &mut Context<Workbench>) -> AnyE
             }
             None => says,
         };
+        let unknown = row.is_none_or(|row| {
+            !matches!(row.unanswered, None | Some(Unanswered::Checking)) && row.id.is_none()
+        });
+        let asked = alias.to_owned();
         return ui::pane(cx)
-            .child(note(Icon::Server, None, says))
+            .child(note(Icon::Server, None, says).when(unknown, |note| {
+                note.child(
+                    ui::Button::new("check-ssh-host", t!("Check again"), ui::Variant::Ghost)
+                        .on_click(cx.listener(move |bench, _, _, _| bench.check_ssh_host(&asked))),
+                )
+            }))
             .into_any_element();
     };
     let shown = note(

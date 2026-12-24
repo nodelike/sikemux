@@ -4,10 +4,13 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::base::{Button as BaseButton, Selectable};
+use gpui_kit::component::button::{Button as KitButton, ButtonVariants};
+use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu, PopupMenu};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, AnyElement, App, ClickEvent, ElementId, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, RenderOnce, SharedString, StatefulInteractiveElement, Styled, Window,
+    div, px, Anchor, AnyElement, App, ClickEvent, Context, ElementId, FontWeight,
+    InteractiveElement, IntoElement, ParentElement, RenderOnce, SharedString,
+    StatefulInteractiveElement, Styled, Window,
 };
 use smallvec::SmallVec;
 
@@ -806,3 +809,59 @@ pub(crate) fn relist<T: PartialEq>(list: &ListState, old: &[T], new: &[T]) {
         .count();
     list.splice(start..old.len() - end, new.len() - start - end);
 }
+
+/// `row` with small `buttons` at its end while the pointer is over it.
+pub fn with_buttons(row: Row, buttons: Vec<AnyElement>) -> AnyElement {
+    let room = 10. + 20. * buttons.len() as f32;
+    div()
+        .relative()
+        .group(MENU_ROW)
+        .child(row.hover_padding(MENU_ROW, room))
+        .child(
+            hover_actions(MENU_ROW)
+                .top_0()
+                .bottom_0()
+                .gap(px(2.))
+                .children(buttons),
+        )
+        .into_any_element()
+}
+
+/// A row with its menu on a right-click and on a ⋯ that shows while the pointer is over the
+/// row.
+pub fn with_menu(
+    id: SharedString,
+    menu: impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static,
+    row: Row,
+    cx: &App,
+) -> AnyElement {
+    let t = Tokens::get(cx).clone();
+    let menu = Rc::new(menu);
+    let more = menu.clone();
+    div()
+        .id(id.clone())
+        .relative()
+        .group(MENU_ROW)
+        .context_menu(super::menu(move |popup, window, cx| {
+            menu(popup, window, cx)
+        }))
+        .child(row.hover_padding(MENU_ROW, 32.))
+        .child(
+            hover_actions(MENU_ROW).top_0().bottom_0().child(
+                KitButton::new(SharedString::from(format!("{id}-more")))
+                    .ghost()
+                    .compact()
+                    .rounded(radius_2())
+                    .bg(t.surface_hover)
+                    .child(super::icon(Icon::More, 12.).text_color(t.text_secondary))
+                    .dropdown_menu_with_anchor(
+                        Anchor::TopRight,
+                        super::menu(move |popup, window, cx| more(popup, window, cx)),
+                    ),
+            ),
+        )
+        .into_any_element()
+}
+
+/// The hover group of such a row, whose ⋯ shows on hover.
+const MENU_ROW: &str = "menu-row";

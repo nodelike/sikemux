@@ -22,7 +22,7 @@ use gpui_transcript::FilePress;
 use sikemux_view::chat::{
     is_media_reply_uri, media_reply_label, tracked_at, tracked_title, SentChip, SentChipKind,
     SentSpan, TrackedKind, AGENT_URI, ARTIFACT_URI, CALL_URI, EARLIER_URI, ELEMENT_URI, QUOTE_URI,
-    REPLY_URI, SIDE_URI, SKILL_URI, STASH_URI, WOKEN_URI,
+    REPLY_URI, SIDE_URI, SKILL_URI, STASH_URI, TERMINAL_URI, WOKEN_URI,
 };
 use sikemux_view::chat::{ChatMessage, SentContext, WhyChip, WhyKind, WhyOpen, WHY_URI};
 use sikemux_wire::protocol::ChatContext;
@@ -30,7 +30,7 @@ use sikemux_wire::protocol::{FOR_AGENT_URI, MAX_ATTACHMENT_BYTES};
 use tokio::sync::oneshot;
 
 use super::clip::Field;
-use super::mention::{self, AGENT, COMMAND, EARLIER, FILE, FOLDER, SKILL, TRACKED};
+use super::mention::{self, AGENT, COMMAND, EARLIER, FILE, FOLDER, SKILL, TERMINAL, TRACKED};
 use super::pills::{self, IMAGE};
 use super::Composing;
 use crate::agents::rows::AgentRow;
@@ -124,6 +124,11 @@ fn mark_of(id: &str, tint: Hsla, named: Option<AgentRow>, cx: &App) -> gpui_kit:
     }
     if id.starts_with(SKILL) {
         return ui::icon(Icon::Book, 13.)
+            .text_color(tint)
+            .into_any_element();
+    }
+    if id.starts_with(TERMINAL) {
+        return ui::icon(Icon::Terminal, 13.)
             .text_color(tint)
             .into_any_element();
     }
@@ -1588,7 +1593,7 @@ fn mention_of(written: &str, chip: &SentChip) -> Option<Mention> {
             "{SKILL}{}",
             carried.strip_prefix(SKILL_URI).unwrap_or(&carried)
         ),
-        SentChipKind::Other => return None,
+        SentChipKind::Other => format!("{TERMINAL}{}", carried.strip_prefix(TERMINAL_URI)?),
     };
     let label = match chip.kind {
         SentChipKind::Image => chip.label.replace('#', ""),
@@ -1788,6 +1793,7 @@ pub(crate) fn context_chip(
         None if uri.starts_with(CALL_URI) => (Icon::Bell, title.to_owned()),
         None if uri.starts_with(STASH_URI) => (Icon::Text, title.to_owned()),
         None if uri.starts_with(SIDE_URI) => (Icon::Message, title.to_owned()),
+        None if uri.starts_with(TERMINAL_URI) => (Icon::Terminal, title.to_owned()),
         None if uri.starts_with(SKILL_URI) => (
             Icon::Book,
             uri.strip_prefix(SKILL_URI).unwrap_or(title).to_owned(),
@@ -1803,6 +1809,7 @@ pub(crate) fn context_chip(
         || uri.starts_with(CALL_URI)
         || uri.starts_with(ELEMENT_URI)
         || uri.starts_with(QUOTE_URI)
+        || uri.starts_with(TERMINAL_URI)
     {
         true => title.clone(),
         false => uri.to_owned(),
@@ -1873,7 +1880,8 @@ pub fn sent(
         let mut chips = message.spans.iter().filter_map(|span| span.chip.as_ref());
         !is_image(Path::new(carried))
             && chips.any(|chip| {
-                chip.carried.as_deref() == Some(carried) && chip.kind != SentChipKind::Other
+                chip.carried.as_deref() == Some(carried)
+                    && (chip.kind != SentChipKind::Other || carried.starts_with(TERMINAL_URI))
             })
     };
     let files = message

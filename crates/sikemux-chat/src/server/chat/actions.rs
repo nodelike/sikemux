@@ -291,6 +291,7 @@ pub fn prompt(
             context.extend((core.chat_above().questions_open_calls)(core, agent_id));
         }
         context.extend((core.chat_above().memory_take_removed)(core, agent_id));
+        context.extend(mentions::quoted_terminals(core, &text));
         context.extend(
             (core.chat_above().turn_state_now)(core, agent_id)
                 .and_then(|turn| (core.chat_above().turn_told)(&turn)),
@@ -351,6 +352,7 @@ pub async fn steer(
     shown: bool,
 ) -> CoreResult<native::Steered> {
     mentions::fill(core, agent_id, &mut context);
+    context.extend(mentions::quoted_terminals(core, &text));
     if whose.person {
         (core.chat_above().messages_person_wrote)(core, agent_id);
     }

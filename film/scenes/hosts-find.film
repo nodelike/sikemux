@@ -1,4 +1,4 @@
-# Find a host, opened from the HOSTS +: the list, then a name no host has.
+# The picker behind Connect…: the hosts in the SSH config, then an address that is not there.
 stage 1440 900
 window 1440 900
 project storefront line-shop
@@ -17,8 +17,7 @@ settle 6
 asleep nexus
 click "All projects"
 settle 40
-click "Find or add a host"
-move 1300,60 0.2
+key cmd-shift-s
 move 1300,820 0.2
 settle 4
 snap hosts-find

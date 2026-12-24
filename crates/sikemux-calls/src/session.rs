@@ -5,6 +5,14 @@ pub struct SessionParams {
     pub id: sikemux_wire::protocol::SessionId,
 }
 
+/// An agent reading a terminal.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReaderParams {
+    pub id: sikemux_wire::protocol::SessionId,
+    pub agent_id: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TerminalTextParams {

@@ -1,10 +1,13 @@
 use sikemux_grid::TerminalColors;
 
 use crate::program_status::ProgramStatus;
-use crate::shell_protocol::{ShellMetadataSnapshot, ShellProtocolParser, SshLink};
+use crate::shell_protocol::{FailedCommand, ShellMetadataSnapshot, ShellProtocolParser, SshLink};
 use crate::terminal::{Processed, Terminal, HISTORY_LINES, IDLE_HISTORY_LINES};
 
 const MAX_TITLE_CHARS: usize = 120;
+const COMMAND_MARK: &[u8] = b"\x1b]133;";
+/// What a shell answers for a command the person stopped with Ctrl-C.
+const INTERRUPTED: i32 = 130;
 
 /// A session's terminal, with the title and shell state read from the same
 /// output.
@@ -16,6 +19,9 @@ pub struct Screen {
     /// The folder a shell last reported, which names its terminal.
     titled_cwd: Option<String>,
     pub shell: Option<ShellProtocolParser>,
+    /// The line of the last prompt, and whether a command has run since.
+    prompt_line: u64,
+    command_ran: bool,
     /// What the program says it is doing, read only for agents' terminals.
     pub status: Option<ProgramStatus>,
 }
@@ -28,6 +34,8 @@ impl Screen {
             title_changed: false,
             titled_cwd: None,
             shell: shell.then(ShellProtocolParser::default),
+            prompt_line: 0,
+            command_ran: false,
             status: None,
         }
     }
@@ -53,8 +61,65 @@ impl Screen {
     /// Reads output into the terminal. Answers to the program's queries come
     /// back to be written to it.
     pub fn process(&mut self, bytes: &[u8], colors: &TerminalColors) -> Vec<u8> {
-        let processed = self.terminal.process(bytes, colors);
-        self.absorb(processed)
+        if self.shell.is_none() {
+            let processed = self.terminal.process(bytes, colors);
+            return self.absorb(processed);
+        }
+        let mut replies = Vec::new();
+        let mut rest = bytes;
+        let marks = memchr::memmem::Finder::new(COMMAND_MARK);
+        while let Some((before, mark)) = marks.find(rest).and_then(|at| rest.split_at_checked(at)) {
+            let processed = self.terminal.process(before, colors);
+            replies.extend(self.absorb(processed));
+            let (head, after) = mark.split_at(COMMAND_MARK.len());
+            self.note_command(after);
+            let processed = self.terminal.process(head, colors);
+            replies.extend(self.absorb(processed));
+            rest = after;
+        }
+        let processed = self.terminal.process(rest, colors);
+        replies.extend(self.absorb(processed));
+        replies
+    }
+
+    /// Keeps which lines the shell's last command took, when it failed. `mark` is what follows
+    /// the start of the shell's own mark, and the terminal has read all before it.
+    fn note_command(&mut self, mark: &[u8]) {
+        let (row, col) = self.terminal.cursor();
+        let line = self.terminal.top_line() + u64::from(row);
+        let (_, cols) = self.terminal.size();
+        let Some(shell) = self.shell.as_mut() else {
+            return;
+        };
+        match mark.first() {
+            Some(b'A') => self.prompt_line = line,
+            Some(b'C') => {
+                self.command_ran = true;
+                shell.note_failed(None);
+            }
+            Some(b'D') if std::mem::take(&mut self.command_ran) => {
+                let exit_code = mark
+                    .strip_prefix(b"D;")
+                    .and_then(|rest| rest.split(|byte| !byte.is_ascii_digit()).next())
+                    .and_then(|digits| std::str::from_utf8(digits).ok()?.parse().ok());
+                shell.note_failed(
+                    exit_code
+                        .filter(|code| !matches!(*code, 0 | INTERRUPTED))
+                        .map(|exit_code| FailedCommand {
+                            first: self.prompt_line,
+                            last: if col == 0 {
+                                line.saturating_sub(1)
+                            } else {
+                                line
+                            }
+                            .max(self.prompt_line),
+                            cols,
+                            exit_code,
+                        }),
+                );
+            }
+            _ => {}
+        }
     }
 
     pub fn end_sync(&mut self, colors: &TerminalColors) -> Vec<u8> {
@@ -152,6 +217,7 @@ mod tests {
             cwd: Some("/tmp".into()),
             phase: crate::shell_protocol::ShellPhase::Prompt,
             last_exit_code: Some(2),
+            failed: None,
         };
         let replay = original.terminal.replay();
         let restored = Screen::restored(5, 20, &replay, Some(shell.clone()), None, "Busy".into());

@@ -185,8 +185,6 @@ pub(crate) struct Hosts {
     setups: Mutex<HashMap<String, install::Setup>>,
     /// What each SSH host was found to run when last asked, by alias.
     probes: Mutex<probe::Probes>,
-    /// The linked hosts when the hosts were last listed, to see links come and go.
-    listed_links: Mutex<Option<Vec<String>>>,
     /// What each host an agent's teammates run on was last told this host shows of it, by
     /// that host's key and the agent's id.
     pub(crate) rows_told: Mutex<HashMap<(String, String), team::Said>>,
@@ -218,7 +216,6 @@ impl Hosts {
             installed_kept,
             setups: Mutex::default(),
             probes: Mutex::default(),
-            listed_links: Mutex::default(),
             rows_told: Mutex::default(),
             rows: Wake::default(),
             rows_due: AtomicBool::new(false),

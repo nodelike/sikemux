@@ -388,7 +388,6 @@ impl Workbench {
         if let Some(strip) = self.strip() {
             let kind = match strip {
                 Strip::Project(_) => "project",
-                Strip::Host(_) => "ssh",
                 Strip::Terminals => "command",
             };
             let custom = self

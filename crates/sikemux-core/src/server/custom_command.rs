@@ -96,30 +96,22 @@ struct Running {
 }
 
 fn running(core: &Core, at: &At) -> CoreResult<Running> {
-    let home = || sikemux_process::user_environment::var_os("HOME").map(PathBuf::from);
-    match (&at.host, at.terminals) {
-        (_, true) => Ok(Running {
-            cwd: home(),
+    if at.terminals {
+        return Ok(Running {
+            cwd: sikemux_process::user_environment::var_os("HOME").map(PathBuf::from),
             session: ("terminals".into(), "Terminals".into(), "command"),
             project: None,
-        }),
-        (Some(host), false) => Ok(Running {
-            cwd: home(),
-            session: (format!("ssh:{host}"), host.clone(), "ssh"),
-            project: None,
-        }),
-        (None, false) => {
-            let project = core
-                .workspaces()
-                .project_info(&at.project)
-                .ok_or_else(|| CoreError::from("that project is not on this host"))?;
-            Ok(Running {
-                cwd: Some(project.path.clone()),
-                session: (project.id, project.name, "project"),
-                project: Some(project.path),
-            })
-        }
+        });
     }
+    let project = core
+        .workspaces()
+        .project_info(&at.project)
+        .ok_or_else(|| CoreError::from("that project is not on this host"))?;
+    Ok(Running {
+        cwd: Some(project.path.clone()),
+        session: (project.id, project.name, "project"),
+        project: Some(project.path),
+    })
 }
 
 /// Runs one of the person's custom commands for the strip in front, as its placement says: a

@@ -15,7 +15,6 @@ use sikemux_calls::mods::{AllowParams, ModExample, ModInfo};
 use crate::agents::searched;
 use crate::agents::{new_row, page_body, page_header, rail_empty};
 use crate::icons::Icon;
-use crate::rail::with_menu;
 use crate::theme::{self, Tokens, SPACE_1, SPACE_2, SPACE_2H, TEXT_2XS};
 use crate::toast;
 use crate::ui::{self, Row, Tone};
@@ -225,7 +224,7 @@ fn row(
             }
         }));
     let (bench, shown, project) = (cx.weak_entity(), shown.clone(), project);
-    with_menu(
+    ui::with_menu(
         SharedString::from(format!("mod-{}-menu", shown.id)),
         move |mut popup, _, _| {
             let pinned = shown.project.is_some();

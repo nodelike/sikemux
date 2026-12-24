@@ -20,6 +20,16 @@ made for other apps.
 - The project tree stays a tree: spine, tick, bare icons, and the current page
   in the accent, not filled pills.
 - Picker rows stay one line.
+- The left rail is Thoughts, then PROJECTS. Hosts live only in the top bar's Devices gauge: a dot
+  under strain, no count, faded with one healthy device. Its popover is a glance card,
+  one-line device rows and Open Devices, never load tables.
+- Terminals live on the right rail's Terminals page, its icon dotted red when something
+  failed: New terminal, Connect…, then PROCESSES (failed first) and SHELLS as one-line rows.
+  A machine reached over SSH is a terminal with its address, never a host.
+- A terminal pane is the terminal alone. Two quiet things may float on it: Ask on a failed
+  line, and `reading ×` while an agent may read it.
+- A command an agent suggests for a terminal is a card with one button: Run here, Paste over
+  SSH, where only the person presses Return.
 - A selection on any artifact floats a small "Add to chat" pill above it (below near the top,
   never under the composer) that quotes the words inline at the caret of the artifact's own
   composer, as the same reply chip a chat reply writes. The pill wears the window's popover

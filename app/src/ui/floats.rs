@@ -191,6 +191,7 @@ pub struct MenuRow {
     about: Option<SharedString>,
     tiled: bool,
     hint: Option<SharedString>,
+    tail: Option<Mark>,
     danger: bool,
     quiet_danger: bool,
     chosen: bool,
@@ -212,6 +213,7 @@ impl MenuRow {
             about: None,
             tiled: false,
             hint: None,
+            tail: None,
             danger: false,
             quiet_danger: false,
             chosen: false,
@@ -260,6 +262,13 @@ impl MenuRow {
         self
     }
 
+    /// What sits at the row's very end, such as a dot for how a host stands. The chosen surface
+    /// alone then marks the choice in force, with no tick after it.
+    pub fn tail<E: IntoElement>(mut self, tail: impl Fn(&App) -> E + 'static) -> Self {
+        self.tail = Some(Rc::new(move |cx| tail(cx).into_any_element()));
+        self
+    }
+
     pub fn danger(mut self, danger: bool) -> Self {
         self.danger = danger;
         self
@@ -291,6 +300,7 @@ impl MenuRow {
             mut icon,
             mut mark,
             hint,
+            tail,
             chosen,
             quiet_danger,
             ..
@@ -306,7 +316,9 @@ impl MenuRow {
             }
         }
         let has_icon = icon.is_some() || mark.is_some();
-        let item = if mark.is_none() && hint.is_none() && ink.is_none() && !chosen {
+        let ticked = chosen && tail.is_none();
+        let item = if mark.is_none() && hint.is_none() && tail.is_none() && ink.is_none() && !chosen
+        {
             PopupMenuItem::new(label)
         } else {
             PopupMenuItem::element(move |window, cx| {
@@ -316,7 +328,7 @@ impl MenuRow {
                 // tick and its margin; the chosen ground reaches across all of them.
                 let gutter = icon_gutter(window);
                 let before = ROW_PADDING + if has_icon { gutter } else { px(0.) };
-                let after = ROW_PADDING + tick_room(window);
+                let after = ROW_PADDING + if ticked { tick_room(window) } else { px(0.) };
                 let ground = t.surface_chosen;
                 div()
                     .id(ElementId::Name(label.clone()))
@@ -374,6 +386,7 @@ impl MenuRow {
                             .whitespace_nowrap()
                             .text_color(hint_ink)
                     }))
+                    .children(tail.as_ref().map(|tail| tail(cx)))
             })
         };
         let item = match (icon, has_icon) {
@@ -387,7 +400,7 @@ impl MenuRow {
             (None, true) => item.icon(gpui_kit::component::Icon::empty()),
             (None, false) => item,
         };
-        if chosen {
+        if ticked {
             item.checked(true)
         } else {
             item

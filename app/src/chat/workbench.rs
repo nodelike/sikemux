@@ -68,6 +68,13 @@ impl Workbench {
         self.parts.redraw_stage(cx);
     }
 
+    /// Draws `agent`'s transcript again, as when something its cards show has changed.
+    pub(crate) fn redraw_chat(&self, agent: &str, cx: &mut Context<Self>) {
+        if let Some(chat) = self.chats.open.get(agent) {
+            chat.reader.update(cx, |_, cx| cx.notify());
+        }
+    }
+
     pub fn ask_chat(&self, ask: ChatAsk) {
         self.chat_target(ask.agent()).ask(Ask::Chat(ask));
     }

@@ -36,7 +36,8 @@
 //! with `"call": "browser.navigate"` makes that call to Sikemux's own tools with
 //! its input, as the agent's tools server would, and answers with what they said; a relative
 //! `path` in it, or one of its `paths`, is the project's, and `"$page"` is the id of the page the session last showed, or
-//! found first with `page.list`, `"$worker"` of the agent it last started. While
+//! found first with `page.list`, `"$worker"` of the agent it last started. `$terminal` anywhere in
+//! a step is the id of the terminal the prompt told it about. While
 //! `FAKE_CLAUDE_CLOCK` names a file holding a time in milliseconds, those
 //! pauses follow that time rather than the real one, so a recording that
 //! draws slower than real time still sees the reply arrive at a steady pace.
@@ -288,7 +289,7 @@ impl Claude {
         };
         self.send(json!({ "type": "command_lifecycle", "command_uuid": uuid, "state": "started" }));
         let message_id = format!("msg-{uuid}");
-        if let Some(steps) = scripted_reply(text) {
+        if let Some(steps) = scripted_reply(text).map(|steps| in_terminal(steps, text)) {
             self.play(uuid, &message_id, &steps);
             return;
         }
@@ -824,6 +825,18 @@ fn with_ids(input: &Value, page: &str, worker: &str) -> Value {
             .collect(),
         other => other.clone(),
     }
+}
+
+/// `steps` with every `$terminal` made the id of the terminal `prompt` told it about last.
+fn in_terminal(steps: Vec<Value>, prompt: &str) -> Vec<Value> {
+    let id: String = (prompt.rsplit("```terminal:").next().unwrap_or_default())
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    let named = (Value::Array(steps).to_string())
+        .replace("\"$terminal\"", &id)
+        .replace("$terminal", &id);
+    serde_json::from_str(&named).unwrap_or_default()
 }
 
 /// A file named beside `FAKE_CLAUDE_SCRIPT`.

@@ -53,6 +53,7 @@ crate::calls! {
     "deleteRecent" DeleteRecent (crate::saved_sessions::RecentChat) -> ();
     "onScreen" OnScreen (crate::seen::OnScreenParams) -> ();
     "reconnectSsh" ReconnectSsh (crate::session::SessionParams) -> serde_json::Value;
+    "stopReading" StopReading (crate::session::ReaderParams) -> ();
     "terminalText" TerminalText (crate::session::TerminalTextParams) -> crate::session::TerminalTextAnswer;
     "typeInTerminal" TypeInTerminal (crate::session::TypeInTerminalParams) -> ();
     "snoozeAgents" SnoozeAgents (crate::settling::SnoozeParams) -> ();
@@ -255,12 +256,14 @@ crate::calls! {
     "vaultStageDocument" VaultStageDocument (crate::vault::VaultStageDocumentParams) -> crate::vault::VaultStagedDocument;
     "setPreference" SetPreference (sikemux_view::prefs::PreferenceChange) -> sikemux_view::prefs::Preferences;
     "newTerminal" NewTerminal (crate::spare::NewTerminal) -> String;
+    "runCommand" RunCommand (crate::spare::RunCommandParams) -> sikemux_wire::protocol::SessionId;
     "showTerminals" ShowTerminals (crate::params::NoParams) -> ();
     "stripShell" StripShell (sikemux_view::layout::At) -> sikemux_wire::protocol::SessionId;
     "openSshTerminal" OpenSshTerminal (crate::spare::SshParams) -> String;
     "themes" Themes (crate::params::NoParams) -> Vec<sikemux_view::theme::ThemeSummary>;
     "outsideAccess" OutsideAccess (crate::params::NoParams) -> crate::outside::OutsideView;
     "hostStats" HostStats (sikemux_view::host_stats::HostStatsParams) -> sikemux_view::host_stats::HostStats;
+    "checkSshHost" CheckSshHost (crate::hosts::AliasParams) -> ();
     "installHost" InstallHost (crate::hosts::InstallParams) -> serde_json::Value;
     "sendSession" SendSession (crate::hosts::SendParams) -> crate::hosts::SessionSent;
     "requireApproval" RequireApproval (crate::params::NoParams) -> crate::remote::ApprovalSetting;

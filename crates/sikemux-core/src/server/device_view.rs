@@ -237,6 +237,8 @@ impl DeviceViewCore for Core {
         self.workspaces().place(&mut sessions);
         let saved = self.workspaces().saved_active_times();
         for info in &mut sessions {
+            info.readers
+                .retain(|id| self.workspaces().agent(id).is_some());
             if let Some(agent_id) = &info.agent_id {
                 let working = info.agent_state == Some(sikemux_wire::protocol::AgentState::Working);
                 info.agent_name = self.names().name(agent_id);

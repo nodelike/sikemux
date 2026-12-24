@@ -397,7 +397,7 @@ fn new_chat_button(
     )
 }
 
-/// The host's own menu, as its row in the rail has it.
+/// The host's own menu.
 fn menu_button(
     bench: &Workbench,
     host: &Listed,
@@ -414,7 +414,7 @@ fn menu_button(
     match &host.place {
         Place::This => {
             let menu =
-                crate::rail::this_host_menu(cx.weak_entity(), bench.feeds.this.approval, false);
+                crate::hosts::menus::this_host_menu(cx.weak_entity(), bench.feeds.this.approval);
             Some(
                 trigger
                     .dropdown_menu_with_anchor(gpui_kit::Anchor::TopRight, ui::menu(menu))
@@ -422,7 +422,7 @@ fn menu_button(
             )
         }
         Place::Account(_) => {
-            let menu = crate::rail::account_host_menu(bench, host.row?, false, cx)?;
+            let menu = crate::hosts::menus::account_host_menu(bench, host.row?, cx)?;
             Some(
                 trigger
                     .dropdown_menu_with_anchor(gpui_kit::Anchor::TopRight, ui::menu(menu))

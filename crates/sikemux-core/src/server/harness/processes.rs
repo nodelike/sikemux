@@ -410,8 +410,8 @@ pub(crate) fn start_served(core: &Arc<Core>, dir: &str, task_id: &str) -> Result
     }
 }
 
-/// The person starts a task, in place of whatever else they run in that
-/// project. Answers the new run's id.
+/// The person starts a task, in place of its own last run. Answers the new
+/// run's id.
 pub(crate) fn start_for_person(
     core: &Arc<Core>,
     project: &str,
@@ -426,20 +426,6 @@ pub(crate) fn start_for_person(
     else {
         return Err("The process did not start".into());
     };
-    let others = core.harness().read(|state| {
-        state.runs.matching(|run| {
-            run.project == project
-                && run.agent_id.is_none()
-                && run.task_id != task_id
-                && run.status.is_active()
-        })
-    });
-    let stopping = core.clone();
-    tokio::spawn(async move {
-        for other in others {
-            let _ = stop_run(&stopping, &other).await;
-        }
-    });
     launch(core, execution_id.clone(), previous, true);
     Ok(execution_id)
 }

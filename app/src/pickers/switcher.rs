@@ -4,9 +4,9 @@
 use crate::ui::Clicks;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, AnyElement, App, Context, FontWeight, Hsla, InteractiveElement, IntoElement,
-    KeyDownEvent, Modifiers, ModifiersChangedEvent, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window,
+    div, px, AnyElement, Context, FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent,
+    Modifiers, ModifiersChangedEvent, ParentElement, SharedString, StatefulInteractiveElement,
+    Styled, Window,
 };
 use sikemux_calls::call;
 
@@ -64,26 +64,20 @@ pub struct PlaceSwitcher {
 }
 
 impl Workbench {
-    /// Every project in the rail's order, then the SSH hosts with a strip open, then the
-    /// terminals of no project when one is open.
+    /// Every project in the rail's order, then the terminals of no project when one is open.
     pub(crate) fn strips_in_order(&self) -> Vec<Strip> {
         let projects = self
             .projects()
             .iter()
             .map(|project| Strip::Project(project.id.clone()));
-        let layout = self.this_view().map(|view| &view.layout);
-        let hosts = layout
-            .map(|layout| layout.hosts.keys().cloned().collect::<Vec<_>>())
-            .unwrap_or_default();
-        let terminals = layout.is_some_and(|layout| !layout.terminals.tabs.is_empty());
+        let terminals =
+            (self.this_view()).is_some_and(|view| !view.layout.terminals.tabs.is_empty());
         projects
-            .chain(hosts.into_iter().map(Strip::Host))
             .chain(terminals.then_some(Strip::Terminals))
             .collect()
     }
 
-    /// Steps `by` places on among those of the kind in front, projects among projects and
-    /// hosts among hosts: in the switcher while a modifier is held, else at once.
+    /// Steps `by` places on among those of the kind in front: in the switcher while a modifier is held, else at once.
     pub fn step_place(&mut self, by: isize, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(switcher) = self.overlays.switcher.as_mut() {
             let count = switcher.places.len();
@@ -116,7 +110,7 @@ impl Workbench {
             }
             None => {
                 if let Some(place) = places.get(at) {
-                    self.show_strip(place, cx);
+                    self.show_strip(place);
                 }
             }
         }
@@ -145,26 +139,16 @@ impl Workbench {
             return;
         };
         if let Some(place) = switcher.places.get(switcher.at).filter(|_| open) {
-            self.show_strip(place, cx);
+            self.show_strip(place);
         }
         self.parts.redraw(&self.parts.finder, cx);
         cx.notify();
     }
 
-    /// Brings a project, or an SSH host's strip, to the front.
-    pub fn show_strip(&self, strip: &Strip, cx: &mut App) {
+    /// Brings a project, or the terminals of no project, to the front.
+    pub fn show_strip(&self, strip: &Strip) {
         match strip {
             Strip::Project(project) => self.activate_project(project),
-            Strip::Host(alias) => {
-                let open = self
-                    .this_view()
-                    .and_then(|view| view.layout.hosts.get(alias))
-                    .and_then(|layout| layout.active.clone());
-                match open {
-                    Some(tab) => self.activate_tab(strip, &tab),
-                    None => self.open_ssh_terminal(alias, cx),
-                }
-            }
             Strip::Terminals => self.target().call_typed::<call::ShowTerminals>(NoParams {}),
         }
     }
@@ -187,11 +171,6 @@ pub fn overlay(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElem
                 ),
                 None => (Icon::Folder, id.clone().into(), SharedString::default()),
             },
-            Strip::Host(alias) => (
-                crate::hosts::host_icon(sikemux_view::device::HostKind::Server),
-                alias.clone().into(),
-                "SSH".into(),
-            ),
             Strip::Terminals => (Icon::Terminal, t!("Terminals").into(), "~".into()),
         };
         let chosen = place == switcher.at;

@@ -16,7 +16,6 @@ use sikemux_view::prefs::{PreferenceChange, ProjectSort};
 use sikemux_view::workspace::{ProjectInfo, ProjectStanding};
 use sikemux_wire::protocol::{AgentGroup, AgentStatus};
 
-use super::hosts::project_glyph;
 use super::Rail;
 use crate::agents::rows::AgentRow;
 use crate::copies::{CopyRows, Folded, HostCopy};
@@ -30,6 +29,11 @@ use crate::toast;
 use crate::ui::{self, Clicks, IconButton, Row};
 use crate::workbench::{Strip, Workbench};
 use crate::{keymap, tabs};
+
+/// The folder a project's row is marked with, wherever a project is named.
+pub(crate) fn project_glyph(size: f32, cx: &App) -> gpui_kit::Svg {
+    ui::icon(Icon::Folder, size).text_color(Tokens::get(cx).live)
+}
 
 pub(super) fn masthead(bench: &Workbench, cx: &mut Context<Workbench>) -> impl IntoElement {
     let t = Tokens::get(cx).clone();

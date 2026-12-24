@@ -5,9 +5,9 @@ use crate::server::serving::ServeParts;
 use serde::Deserialize;
 use serde_json::{json, Value};
 pub use sikemux_calls::session::{
-    SessionParams, TerminalTextAnswer, TerminalTextParams, TypeInTerminalParams,
+    ReaderParams, SessionParams, TerminalTextAnswer, TerminalTextParams, TypeInTerminalParams,
 };
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -128,6 +128,8 @@ pub struct Session {
     pub model_grant: Mutex<Option<ModelGrant>>,
     /// Keeps good the ephemeral token a sandboxed process reaches EgressProxy with.
     pub egress_grant: Mutex<Option<ModelGrant>>,
+    /// The agents the person let read this terminal, by mentioning it to them.
+    readers: Mutex<BTreeSet<String>>,
     _capacity_permit: CapacityPermit,
 }
 
@@ -226,6 +228,7 @@ impl Session {
             setup: AtomicBool::new(parts.setup),
             model_grant: Mutex::new(parts.model_grant),
             egress_grant: Mutex::new(parts.egress_grant),
+            readers: Mutex::default(),
             _capacity_permit: capacity_permit,
         });
         (session, input_jobs)
@@ -233,6 +236,15 @@ impl Session {
 
     pub fn may_type(&self, typist: Typist) -> bool {
         typist != Typist::Other || !self.in_setup()
+    }
+
+    /// Lets `agent_id` read what this terminal shows, until the person ends it.
+    pub fn let_read(&self, agent_id: &str) {
+        self.readers.locked().insert(agent_id.to_owned());
+    }
+
+    pub fn read_by(&self, agent_id: &str) -> bool {
+        self.readers.locked().contains(agent_id)
     }
 
     pub fn in_setup(&self) -> bool {
@@ -343,11 +355,19 @@ impl Session {
     }
 
     pub fn info(&self) -> SessionInfo {
-        let ((rows, cols), ssh, window_title) = {
+        let plain = self.pid.filter(|_| {
+            self.kind == SessionKind::Terminal
+                && self.agent.is_none()
+                && self.owner.task.is_none()
+                && self.owner.ssh_host.is_none()
+                && self.is_running()
+        });
+        let ((rows, cols), ssh, window_title, reported) = {
             let screen = self.screen.locked();
+            let reported = (screen.shell.as_ref()).and_then(|shell| shell.cwd().map(str::to_owned));
             let ssh = screen.shell.as_ref().and_then(|shell| shell.ssh());
             let title = Some(screen.window_title.clone()).filter(|title| !title.is_empty());
-            (screen.terminal.size(), ssh, title)
+            (screen.terminal.size(), ssh, title, reported)
         };
         SessionInfo {
             id: self.id,
@@ -380,6 +400,14 @@ impl Session {
             ssh,
             ssh_alias: self.owner.ssh_host.clone(),
             rail_name: self.owner.rail_number.map(|number| number.to_string()),
+            shell: plain.and_then(sikemux_process::procs::name),
+            folder: plain.and_then(|pid| {
+                reported.or_else(|| {
+                    let folder = sikemux_process::procs::folder(pid)?;
+                    Some(folder.to_string_lossy().into_owned())
+                })
+            }),
+            readers: self.readers.locked().iter().cloned().collect(),
         }
     }
 }
@@ -845,17 +873,17 @@ fn broadcast_output(core: &Arc<Core>, session: &Session, bytes: &[u8]) {
     if session.trimmed.swap(false, Ordering::AcqRel) {
         screen.restore_history();
     }
-    let shell_output = screen
-        .shell
-        .as_mut()
-        .map(|shell| shell.process_for_events(bytes, output_now_ms))
-        .unwrap_or_default();
     let status = screen
         .status
         .as_mut()
         .map(|status| status.process(bytes))
         .unwrap_or_default();
     let mut replies = screen.process(bytes, &(core.above().terminal_colors)(core));
+    let shell_output = screen
+        .shell
+        .as_mut()
+        .map(|shell| shell.process_for_events(bytes, output_now_ms))
+        .unwrap_or_default();
     if status.asked {
         replies.extend_from_slice(program_status::FEATURE_REPLY);
     }
@@ -899,11 +927,8 @@ fn broadcast_output(core: &Arc<Core>, session: &Session, bytes: &[u8]) {
             id: session.id,
             link,
         }));
-        if let Some(alias) = &session.owner.ssh_host {
+        if session.owner.ssh_host.is_some() {
             (core.above().ssh_moved)(core);
-            if link == sikemux_pty::shell_protocol::SshLink::Connected {
-                (core.above().ssh_connected)(core, alias);
-            }
         }
     }
 }
@@ -1432,6 +1457,25 @@ pub async fn terminal_text(
         })
     })
     .await
+}
+
+/// What a terminal still holds, read like a process's output.
+pub fn screen_output(
+    session: &Session,
+    query: &sikemux_pty::output_log::OutputQuery,
+) -> CoreResult<sikemux_pty::output_log::OutputPage> {
+    let text = session.screen.locked().terminal.all_text();
+    let mut log = OutputLog::default();
+    log.push(text.as_bytes());
+    log.query(query).map_err(CoreError::from)
+}
+
+/// Ends an agent's reading of a terminal.
+pub fn stop_reading(core: &Core, params: ReaderParams) -> CoreResult<()> {
+    let session = core.session(params.id).ok_or(NOT_HERE)?;
+    session.readers.locked().remove(&params.agent_id);
+    core.changed(What::ViewNow);
+    Ok(())
 }
 
 /// Starts the terminal's ssh again, off the async threads.

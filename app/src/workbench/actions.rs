@@ -100,9 +100,9 @@ commands! {
     /// work or lose unsaved files.
     ClosePlace = "session.close" (ClosesSettings) acts |bench, _, cx| bench.close_place(cx);
     /// Goes back to the project or host in front before this one.
-    LastPlace = "session.lastUsed" acts |bench, _, cx| bench.go_to_last_place(cx);
+    LastPlace = "session.lastUsed" acts |bench, _, _| bench.go_to_last_place();
     /// Jumps from the projects to the hosts, or back.
-    NextGroup = "session.nextGroup" acts |bench, _, cx| bench.next_group(cx);
+    NextGroup = "session.nextGroup" acts |bench, _, _| bench.next_group();
     /// Starts or ends a live voice call with the active agent or @Chief.
     ToggleLiveCall = "voice.liveCall" acts |bench, window, cx| bench.toggle_live_call(window, cx);
     /// Lets the agent in front run without asking, or has it ask again.
@@ -135,10 +135,7 @@ commands! {
     OpenCommands = "palette.commands" (OverModals) acts |bench, window, cx| {
         bench.toggle_commands(window, cx)
     };
-    ChooseAgent = "agent.choose" acts |bench, window, cx| match bench.chosen_host() {
-        crate::hosts::HostChoice::Ssh(alias) => bench.open_install_pane(&alias),
-        _ => bench.toggle_agent_palette(window, cx),
-    };
+    ChooseAgent = "agent.choose" acts |bench, window, cx| bench.toggle_agent_palette(window, cx);
     OpenProject = "project.open" acts |bench, window, cx| {
         bench.toggle_picker(crate::pickers::picker::Picking::Projects, window, cx)
     };

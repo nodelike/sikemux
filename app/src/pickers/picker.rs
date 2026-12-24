@@ -1,7 +1,6 @@
 //! ⌘O, ⌘⇧S and ⌘⇧O: the projects with the folders under the person's project
 //! roots, the SSH hosts, or both.
 
-use sikemux_calls::params::NoParams;
 use sikemux_calls::project_roots::ScanParams;
 use std::path::{Component, Path};
 
@@ -20,7 +19,7 @@ use crate::theme::{SPACE_2, SPACE_3, TEXT_3XS_H};
 use crate::toast;
 use crate::ui;
 use crate::ui::path::{this_home, tilde};
-use crate::workbench::{Strip, Workbench};
+use crate::workbench::Workbench;
 use sikemux_calls::call;
 use sikemux_calls::move_agent::MoveParams;
 use sikemux_calls::move_agent::MoveToFolder;
@@ -36,7 +35,6 @@ const HOST: &str = "host:";
 const NEW: &str = "new:";
 const CLONE: &str = "clone:";
 const CREATE: &str = "create:";
-const ADD_HOST: &str = "add-host:";
 const SSH_CONFIG: &str = "ssh-config";
 
 /// What happens once a place is picked, past bringing it forward.
@@ -121,18 +119,18 @@ fn typed(query: &str, make: bool) -> Option<Row> {
     })
 }
 
-/// A name no SSH host has yet, offered as a new host in ~/.ssh/config.
+/// An address ~/.ssh/config does not name, offered to connect to as typed.
 fn host_typed(query: &str, known: &[String]) -> Option<Row> {
     let fresh = !query.is_empty()
+        && !query.starts_with('-')
         && !query.contains(char::is_whitespace)
         && !known.iter().any(|alias| alias == query);
     fresh.then(|| {
         Row::new(
-            format!("{ADD_HOST}{query}"),
-            t!("Add “{name}”", name = query),
+            format!("{HOST}{query}"),
+            t!("Connect to “{name}”", name = query),
         )
-        .meta(t!("new Host block in ~/.ssh/config"))
-        .mark(Mark::Place(Icon::Plus))
+        .mark(Mark::Icon(Icon::Server))
         .trailing()
     })
 }
@@ -414,7 +412,7 @@ impl Workbench {
             self.read_project_folders();
         }
         if picking.hosts() {
-            Target::here(&self.asks).answer::<call::SshHosts>(Read::SshHosts, NoParams {});
+            self.read_ssh_hosts();
         }
         let moved = self.moving.as_deref().and_then(|agent| {
             let held = self
@@ -685,9 +683,7 @@ impl Workbench {
                 });
             self.made_project(made, ThenPicked::Open, window, cx);
         } else if let Some(alias) = key.strip_prefix(HOST) {
-            self.show_strip(&Strip::Host(alias.to_owned()), cx);
-        } else if let Some(alias) = key.strip_prefix(ADD_HOST) {
-            self.add_ssh_host(alias.to_owned(), cx);
+            self.open_ssh_terminal(alias, cx);
         } else if key == SSH_CONFIG {
             self.edit_ssh_config(None, cx);
         }

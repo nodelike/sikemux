@@ -386,7 +386,6 @@ fn main() -> anyhow::Result<()> {
                 "host" => {
                     let choice = match rest.split_once(':') {
                         Some(("host", key)) => sikemux_gpui::hosts::HostChoice::Account(key.into()),
-                        Some(("ssh", alias)) => sikemux_gpui::hosts::HostChoice::Ssh(alias.into()),
                         _ => sikemux_gpui::hosts::HostChoice::This,
                     };
                     if let Some(bench) = bench.borrow().clone() {

@@ -63,16 +63,11 @@ pub struct Surface {
     pub command: CommandId,
 }
 
-pub const SURFACES: [Surface; 4] = [
+pub const SURFACES: [Surface; 3] = [
     Surface {
         kind: PaneKind::Files,
         label: n!("Files"),
         command: actions::FocusFiles::ID,
-    },
-    Surface {
-        kind: PaneKind::Terminal,
-        label: n!("Terminal"),
-        command: actions::FocusTerminal::ID,
     },
     Surface {
         kind: PaneKind::Agent,

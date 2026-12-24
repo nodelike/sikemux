@@ -99,7 +99,7 @@ fn session_or_missing(core: &Core, id: SessionId) -> CoreResult<Arc<session::Ses
         .ok_or_else(|| CoreError::from("invalid argument: pty not found"))
 }
 
-async fn send_terminal_bytes(
+pub(super) async fn send_terminal_bytes(
     core: &Arc<Core>,
     target: &session::Session,
     typist: session::Typist,

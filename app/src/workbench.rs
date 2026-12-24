@@ -207,12 +207,10 @@ pub struct Workbench {
     pub(crate) _older: Option<Task<()>>,
 }
 
-/// Whose tabs a strip holds: a project's, those of an SSH host shown instead of one, or
-/// the terminals of no project.
+/// Whose tabs a strip holds: a project's, or the terminals of no project.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Strip {
     Project(String),
-    Host(String),
     Terminals,
 }
 
@@ -221,7 +219,6 @@ impl Strip {
     pub(crate) fn at(&self) -> At {
         match self {
             Strip::Project(project) => At::project(project),
-            Strip::Host(alias) => At::host(alias),
             Strip::Terminals => At::terminals(),
         }
     }
@@ -229,7 +226,6 @@ impl Strip {
     pub(crate) fn borrowed(&self) -> StripRef<'_> {
         match self {
             Strip::Project(project) => StripRef::Project(project),
-            Strip::Host(alias) => StripRef::Host(alias),
             Strip::Terminals => StripRef::Terminals,
         }
     }
@@ -239,7 +235,6 @@ impl Strip {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StripRef<'a> {
     Project(&'a str),
-    Host(&'a str),
     Terminals,
 }
 
@@ -247,7 +242,6 @@ impl StripRef<'_> {
     pub(crate) fn owned(self) -> Strip {
         match self {
             StripRef::Project(project) => Strip::Project(project.to_owned()),
-            StripRef::Host(alias) => Strip::Host(alias.to_owned()),
             StripRef::Terminals => Strip::Terminals,
         }
     }

@@ -97,7 +97,7 @@ impl Render for Foot {
     }
 }
 
-/// The side rail's way in, over the hosts: lit while the page is in front, with a quiet dot
+/// The side rail's way in, over the projects: lit while the page is in front, with a quiet dot
 /// while a thought waits to be told where it goes.
 pub(crate) fn rail_row(bench: &Workbench, cx: &mut Context<Workbench>) -> impl IntoElement {
     let t = Tokens::get(cx);

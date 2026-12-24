@@ -319,6 +319,7 @@ impl Looks {
         };
         let user = Style {
             text_size: px(crate::theme::TEXT_MD),
+            fences: text.fences.clone().map(terminal_card::quoted),
             ..text.clone()
         };
         let text = Style {

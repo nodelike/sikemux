@@ -515,7 +515,7 @@ pub(super) const SPECS: &[(&str, Spec)] = &[
             verb: "tail",
             kind: "read",
             icon: "log-lines",
-            target: &["{processId}", "{executionId}"],
+            target: &["{processId}", "{executionId}", "terminal {terminalId}"],
             detail: &["“{search}”", "last {tail} lines"],
             plugin: None,
         },

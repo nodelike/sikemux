@@ -24,8 +24,6 @@ use super::super::Core;
 
 /// Long enough to connect and ask.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
-/// How soon an alias is asked again when a terminal on it reconnects.
-const ASKED_RECENTLY: Duration = Duration::from_secs(15);
 /// How soon an alias is asked again when the hosts are shown.
 const SHOWN_RECENTLY: Duration = Duration::from_secs(5 * 60);
 /// How much of what ssh printed to stderr a failure keeps.
@@ -102,12 +100,24 @@ pub(crate) struct Probes {
 /// Why an alias is asked, which sets how recently asked is recent enough.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Why {
-    /// A set-up ended or the host's links changed: always ask.
-    Changed,
-    /// A terminal on it connected.
-    Connected,
-    /// The hosts are shown.
+    /// The person asked to set it up, or a set-up ended: always ask.
+    Asked,
+    /// A linked host out of reach is shown.
     Shown,
+}
+
+/// The SSH hosts asked, which are the ones the person set up or asked to.
+pub(crate) fn asked(core: &Core) -> Vec<String> {
+    let probes = core.hosts().probes.locked();
+    let mut asked: Vec<String> = probes
+        .answers
+        .keys()
+        .chain(&probes.asking)
+        .cloned()
+        .collect();
+    asked.sort();
+    asked.dedup();
+    asked
 }
 
 /// Asks the SSH host `alias` what it runs, unless that is being asked now or was answered
@@ -119,8 +129,7 @@ pub(crate) fn ask(core: &Arc<Core>, alias: &str, why: Why) {
             return;
         }
         let recent = match why {
-            Why::Changed => Duration::ZERO,
-            Why::Connected => ASKED_RECENTLY,
+            Why::Asked => Duration::ZERO,
             Why::Shown => SHOWN_RECENTLY,
         };
         if probes

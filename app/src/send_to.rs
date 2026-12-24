@@ -25,6 +25,7 @@ use sikemux_calls::send_teammate::{
     SendArtifactParams, SendBackAskParams, SendChatParams, SendHtmlParams, SendScreenshotParams,
     SendTargetsParams, SendTeammateTarget,
 };
+use sikemux_view::chat::TERMINAL_FENCE;
 use sikemux_view::layout::PaneKind;
 use sikemux_view::teammates::Teammate;
 use sikemux_view::workspace::LauncherInfo;
@@ -101,6 +102,20 @@ pub fn choices(bench: &Workbench) -> Vec<Choice> {
             },
         });
     open.chain(fresh).collect()
+}
+
+/// Who text goes to when the person picks no one: the project's agent that was in front last,
+/// else the first of its [`choices`].
+pub fn nearest(bench: &Workbench) -> Option<Recipient> {
+    let strip = Strip::Project(bench.project()?.id.clone());
+    let tabs = bench.tabs(&strip);
+    let last = (bench.shown()?.layout.recent.iter())
+        .filter_map(|recent| tabs.iter().find(|tab| tab.id == *recent))
+        .find_map(|tab| shows(tab, PaneKind::Agent));
+    match last {
+        Some(agent) => Some(Recipient::Agent(agent.clone())),
+        None => Some(choices(bench).into_iter().next()?.to),
+    }
 }
 
 /// Puts `text` in the composer of the agent `to` names, starting its chat first when it is a
@@ -193,13 +208,22 @@ pub fn submenu_with_text(
 
 /// `text` in a fenced code block whose fence no run of backticks in it can close.
 pub fn code_fence(text: &str) -> String {
+    tagged_fence("", text)
+}
+
+/// The same for text of the terminal `session`, which the block names.
+pub fn terminal_fence(session: u64, text: &str) -> String {
+    tagged_fence(&format!("{TERMINAL_FENCE}:{session}"), text)
+}
+
+fn tagged_fence(tag: &str, text: &str) -> String {
     let longest = text
         .split(|character| character != '`')
         .map(str::len)
         .max()
         .unwrap_or(0);
     let fence = "`".repeat((longest + 1).max(3));
-    format!("{fence}\n{}\n{fence}", text.trim_end_matches('\n'))
+    format!("{fence}{tag}\n{}\n{fence}", text.trim_end_matches('\n'))
 }
 
 // ---------- Send to Teammate modal ----------

@@ -1,0 +1,30 @@
+[
+  {
+    "when": "boot cleanly",
+    "steps": [{ "say": "Web and worker are up. I haven't touched the API yet.", "perSecond": 400 }]
+  },
+  {
+    "when": "econnrefused",
+    "steps": [
+      {
+        "say": "Postgres isn't running, so the API can't reach port 5432. This starts it, then the API:\n\n```terminal:$terminal\nsh scripts/db.sh && sh scripts/api.sh\n```",
+        "perSecond": 400
+      }
+    ]
+  },
+  {
+    "when": "driver",
+    "steps": [
+      {
+        "tool": "mcp__sikemux-tools__process_read",
+        "call": "process.read",
+        "input": { "terminalId": "$terminal", "tail": 40 },
+        "ms": 600
+      },
+      {
+        "say": "The kernel module isn't loaded, so `nvidia-smi` can't see the card. This loads it and checks again:\n\n```terminal:$terminal\nsudo modprobe nvidia && nvidia-smi\n```",
+        "perSecond": 400
+      }
+    ]
+  }
+]

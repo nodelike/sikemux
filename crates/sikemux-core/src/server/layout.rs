@@ -59,11 +59,10 @@ fn asker() -> Option<String> {
     ASKER.try_with(Clone::clone).ok().flatten()
 }
 
-/// The project, host, strip and tabs a client has in front.
+/// The project, linked host, strip and tabs a client has in front.
 #[derive(Clone, Default)]
 struct Front {
     active_project: Option<String>,
-    active_host: Option<String>,
     chosen_host: Option<String>,
     terminals_in_front: bool,
     active: BTreeMap<String, Option<String>>,
@@ -75,17 +74,11 @@ impl Front {
             .projects
             .iter()
             .map(|(id, strip)| (format!("project:{id}"), strip.active.clone()));
-        let hosts = layout
-            .hosts
-            .iter()
-            .map(|(alias, strip)| (format!("ssh:{alias}"), strip.active.clone()));
         Self {
             active_project: layout.active_project.clone(),
-            active_host: layout.active_host.clone(),
             chosen_host: layout.chosen_host.clone(),
             terminals_in_front: layout.terminals_in_front,
             active: projects
-                .chain(hosts)
                 .chain([("terminals".to_owned(), layout.terminals.active.clone())])
                 .collect(),
         }
@@ -93,17 +86,11 @@ impl Front {
 
     fn lay_over(&self, layout: &mut Layout) {
         layout.active_project = self.active_project.clone();
-        layout.active_host = self.active_host.clone();
         layout.chosen_host = self.chosen_host.clone();
         layout.terminals_in_front = self.terminals_in_front;
         let front = |key: String| self.active.get(&key).cloned();
         for (id, strip) in &mut layout.projects {
             if let Some(active) = front(format!("project:{id}")) {
-                strip.active = active;
-            }
-        }
-        for (alias, strip) in &mut layout.hosts {
-            if let Some(active) = front(format!("ssh:{alias}")) {
                 strip.active = active;
             }
         }
@@ -137,21 +124,13 @@ impl Layouts {
             .flat_map(|strip| strip.tabs.iter())
             .map(|tab| count_pane(&tab.pane))
             .sum();
-        let host_panes: u32 = layout
-            .hosts
-            .values()
-            .flat_map(|strip| strip.tabs.iter())
-            .map(|tab| count_pane(&tab.pane))
-            .sum();
         let terminal_panes: u32 = layout
             .terminals
             .tabs
             .iter()
             .map(|tab| count_pane(&tab.pane))
             .sum();
-        project_panes
-            .saturating_add(host_panes)
-            .saturating_add(terminal_panes)
+        project_panes.saturating_add(terminal_panes)
     }
 
     pub(crate) fn rename_project(
@@ -205,7 +184,6 @@ impl Layouts {
             for strip in layout
                 .projects
                 .values_mut()
-                .chain(layout.hosts.values_mut())
                 .chain(std::iter::once(&mut layout.terminals))
             {
                 for tab in &mut strip.tabs {
@@ -235,10 +213,44 @@ fn load(kept: &Kept) -> Layout {
     let Some(saved) = kept.load::<Option<Value>>() else {
         return Layout::default();
     };
-    serde_json::from_value(mods_onto_desks(saved)).unwrap_or_else(|error| {
+    serde_json::from_value(ssh_onto_terminals(mods_onto_desks(saved))).unwrap_or_else(|error| {
         kept.set_aside(&error.to_string());
         Layout::default()
     })
+}
+
+/// Moves the SSH terminals earlier cores kept in a strip per address in with the other terminals.
+fn ssh_onto_terminals(mut saved: Value) -> Value {
+    let Some(layout) = saved.as_object_mut() else {
+        return saved;
+    };
+    let Some(Value::Object(strips)) = layout.remove("hosts") else {
+        return saved;
+    };
+    let moved: Vec<Value> = strips
+        .into_iter()
+        .filter_map(|(_, mut strip)| strip.get_mut("tabs").map(Value::take))
+        .filter_map(|tabs| match tabs {
+            Value::Array(tabs) => Some(tabs),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    if moved.is_empty() {
+        return saved;
+    }
+    let terminals = layout
+        .entry("terminals")
+        .or_insert_with(|| serde_json::json!({}));
+    if let Some(terminals) = terminals.as_object_mut() {
+        match terminals.get_mut("tabs") {
+            Some(Value::Array(tabs)) => tabs.extend(moved),
+            _ => {
+                terminals.insert("tabs".into(), Value::Array(moved));
+            }
+        }
+    }
+    saved
 }
 
 /// Moves the mods earlier cores showed as tabs onto the desk of an agent: the one in the same
@@ -457,28 +469,6 @@ fn fitted(
     if !active_shown {
         layout.active_project = workspace.projects.first().map(|project| project.id.clone());
     }
-    let recent = &layout.recent;
-    layout.hosts.retain(|_, strip| {
-        strip
-            .tabs
-            .retain_mut(|tab| keep_shown(&mut tab.pane, &shown));
-        if !strip
-            .active
-            .as_ref()
-            .is_some_and(|active| strip.tabs.iter().any(|tab| &tab.id == active))
-        {
-            strip.active =
-                latest_in(strip, recent).or_else(|| strip.tabs.first().map(|tab| tab.id.clone()));
-        }
-        !strip.tabs.is_empty()
-    });
-    if !layout
-        .active_host
-        .as_ref()
-        .is_some_and(|host| layout.hosts.contains_key(host))
-    {
-        layout.active_host = None;
-    }
     let terminals = &mut layout.terminals;
     terminals
         .tabs
@@ -492,9 +482,6 @@ fn fitted(
             .or_else(|| terminals.tabs.first().map(|tab| tab.id.clone()));
     }
     layout.terminals_in_front &= !terminals.tabs.is_empty();
-    if layout.terminals_in_front {
-        layout.active_host = None;
-    }
     layout
 }
 
@@ -708,7 +695,6 @@ fn terminal_shown(layout: &Layout, target: &str) -> bool {
     layout
         .projects
         .values()
-        .chain(layout.hosts.values())
         .chain(std::iter::once(&layout.terminals))
         .flat_map(|strip| &strip.tabs)
         .any(|tab| holds(&tab.pane, PaneKind::Terminal, target))
@@ -756,21 +742,18 @@ fn strip_of(layout: &Layout, id: &str) -> Option<At> {
     }
     (layout.projects.iter().find(|(_, strip)| holds(strip)))
         .map(|(project, _)| At::project(project))
-        .or_else(|| {
-            (layout.hosts.iter().find(|(_, strip)| holds(strip))).map(|(alias, _)| At::host(alias))
-        })
 }
 
 fn front_tab(layout: &Layout) -> Option<&String> {
     if layout.chosen_host.is_some() {
         return None;
     }
-    let strip = match (&layout.active_host, layout.terminals_in_front) {
-        (_, true) => Some(&layout.terminals),
-        (Some(host), false) => layout.hosts.get(host),
-        (None, false) => layout.projects.get(layout.active_project.as_ref()?),
+    let strip = if layout.terminals_in_front {
+        &layout.terminals
+    } else {
+        layout.projects.get(layout.active_project.as_ref()?)?
     };
-    strip?.active.as_ref()
+    strip.active.as_ref()
 }
 
 const RECENT_TABS: usize = 32;
@@ -960,13 +943,10 @@ fn strip_at<'a>(
     layout: &'a mut Layout,
     at: &At,
 ) -> CoreResult<&'a mut sikemux_view::layout::ProjectLayout> {
-    match (&at.host, at.terminals) {
-        (_, true) => Ok(&mut layout.terminals),
-        (Some(host), false) => layout
-            .hosts
-            .get_mut(host)
-            .ok_or_else(|| CoreError::from("no terminal is open to that host")),
-        (None, false) => strip(layout, &at.project),
+    if at.terminals {
+        Ok(&mut layout.terminals)
+    } else {
+        strip(layout, &at.project)
     }
 }
 
@@ -975,26 +955,15 @@ fn in_front(layout: &Layout, at: &At) -> bool {
     if layout.chosen_host.is_some() {
         return false;
     }
-    match (&at.host, at.terminals) {
-        (_, true) => layout.terminals_in_front,
-        _ if layout.terminals_in_front => false,
-        (Some(host), false) => layout.active_host.as_ref() == Some(host),
-        (None, false) => {
-            layout.active_host.is_none() && layout.active_project.as_ref() == Some(&at.project)
-        }
-    }
+    layout.terminals_in_front == at.terminals
+        && (at.terminals || layout.active_project.as_ref() == Some(&at.project))
 }
 
 fn bring_forward(layout: &mut Layout, at: &At) {
     layout.chosen_host = None;
     layout.terminals_in_front = at.terminals;
-    match (&at.host, at.terminals) {
-        (_, true) => layout.active_host = None,
-        (Some(host), false) => layout.active_host = Some(host.clone()),
-        (None, false) => {
-            layout.active_project = Some(at.project.clone());
-            layout.active_host = None;
-        }
+    if !at.terminals {
+        layout.active_project = Some(at.project.clone());
     }
 }
 
@@ -1007,26 +976,6 @@ fn tab_in<'a>(
         .iter_mut()
         .find(|held| held.id == tab)
         .ok_or_else(|| CoreError::from("that tab is not open"))
-}
-
-/// Opens a tab on the terminal `id` at the end of the SSH host's strip and
-/// brings the host to the front. Answers the tab's id.
-pub(crate) fn show_ssh_terminal(core: &Core, host: String, id: SessionId) -> CoreResult<String> {
-    edit(core, |layout| {
-        let strip = layout.hosts.entry(host.clone()).or_default();
-        let opened = tab(
-            format!("tab-{}", uuid::Uuid::new_v4().simple()),
-            PaneKind::Terminal,
-            id.to_string(),
-        );
-        let tab_id = opened.id.clone();
-        strip.tabs.push(opened);
-        strip.active = Some(tab_id.clone());
-        layout.active_host = Some(host);
-        layout.chosen_host = None;
-        layout.terminals_in_front = false;
-        Ok(tab_id)
-    })
 }
 
 /// Brings the terminals' strip to the front when it has a tab, answering whether it had one.
@@ -1052,7 +1001,6 @@ pub(crate) fn show_terminal(
         core,
         OpenTab {
             project: at.project,
-            host: at.host,
             terminals: at.terminals,
             kind: PaneKind::Terminal,
             target: id.to_string(),
@@ -1164,7 +1112,7 @@ pub(crate) fn rename_tab(core: &Core, params: TabParams) -> CoreResult<()> {
 /// Opens a copy of a project's tab beside it, with a new shell in place of
 /// each terminal it shows. Answers the copy's id.
 pub(crate) async fn duplicate_tab(core: &Arc<Core>, params: TabParams) -> CoreResult<String> {
-    if params.at.host.is_some() || params.at.terminals {
+    if params.at.terminals {
         return Err("only a project's tabs are copied".into());
     }
     let project = &params.at.project;
@@ -1355,38 +1303,17 @@ pub(crate) fn move_tab(core: &Core, params: TabParams) -> CoreResult<()> {
     })
 }
 
-/// Puts the asking client on a host: this one, another on the account, or an SSH host, whose
-/// strip comes forward, opening a terminal there when it has none.
-pub(crate) async fn choose_host(core: &Arc<Core>, params: HostParams) -> CoreResult<()> {
-    if let Some(alias) = params.host.strip_prefix("ssh:") {
-        let has_tabs = core
-            .layouts()
-            .layout
-            .locked()
-            .hosts
-            .get(alias)
-            .is_some_and(|strip| !strip.tabs.is_empty());
-        if !has_tabs {
-            super::spare::open_ssh_terminal(core, super::spare::SshParams::new(alias)).await?;
-        }
-    }
+/// Puts the asking client on a host: this one, or another on the account.
+pub(crate) fn choose_host(core: &Core, params: HostParams) -> CoreResult<()> {
     edit(core, |layout| {
         layout.terminals_in_front = false;
         match params.host.split_once(':') {
-            None if params.host == "this" => {
-                layout.chosen_host = None;
-                layout.active_host = None;
-            }
+            None if params.host == "this" => layout.chosen_host = None,
             Some(("host", key)) => {
                 if !core.remote().links().iter().any(|link| link.id == key) {
                     return Err("that host is not linked with this one".into());
                 }
                 layout.chosen_host = Some(key.to_owned());
-                layout.active_host = None;
-            }
-            Some(("ssh", alias)) => {
-                layout.chosen_host = None;
-                layout.active_host = Some(alias.to_owned());
             }
             _ => return Err("that is not a host".into()),
         }
@@ -1442,7 +1369,6 @@ async fn open_path(
                 core,
                 OpenTab {
                     project: project.clone(),
-                    host: None,
                     terminals: false,
                     kind: PaneKind::Files,
                     target: target.path.clone(),

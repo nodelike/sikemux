@@ -309,7 +309,6 @@ pub fn kept_running(bench: &mut Workbench, cx: &mut Context<Workbench>) {
     let strips = layout
         .projects
         .values()
-        .chain(layout.hosts.values())
         .chain(std::iter::once(&layout.terminals));
     for strip in strips {
         for tab in &strip.tabs {
