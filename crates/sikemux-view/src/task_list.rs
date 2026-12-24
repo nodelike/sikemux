@@ -183,6 +183,21 @@ pub struct TaskRow {
     /// Number of pending rule graduation suggestions relevant to this work.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub suggested_rule_count: u32,
+    /// Short, secret-scrubbed summary preview of the task's details.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    /// Short, secret-scrubbed completion outcome summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<String>,
+    /// Optional org-defined free-form group label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    /// Optional org-defined free-form stage label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
+    /// Optional openable external URL (e.g. open pull request or ticket link).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_url: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -436,24 +436,37 @@ impl Page {
         });
     }
 
-    /// Opens where a Work is done: a call on the Calls page, a task on its sheet or its chat.
+    /// Opens where a Work is done: a call on the Calls page, a local task on its sheet or chat,
+    /// or a safe external link (such as a teammate's open PR URL). Never opens a local board task
+    /// for a remote teammate item.
     fn open_source(&self, item: &WorkItem, cx: &mut App) {
-        let (agent, call, task) = (self.agent.clone(), item.call.clone(), item.task);
+        let is_teammate = item.key.starts_with("teammate:");
+        let (agent, call, task, external_url) = (
+            self.agent.clone(),
+            item.call.clone(),
+            (!is_teammate).then_some(item.task).flatten(),
+            item.external_url.clone(),
+        );
         self.with_bench(cx, |bench, cx| {
             if let Some(id) = call {
                 return bench.open_in_asks(&id, &agent, cx);
             }
-            let Some(id) = task else {
+            if let Some(id) = task {
+                let row = (crate::task_list::of_desk(bench, &agent)).and_then(|list| {
+                    (list.rows.iter())
+                        .find(|row| row.of == sikemux_view::task_list::TaskOf::Task { id })
+                        .cloned()
+                });
+                if let Some(row) = row {
+                    crate::task_list::open(bench, &agent, &row, cx);
+                }
                 return;
-            };
-            let row = (crate::task_list::of_desk(bench, &agent)).and_then(|list| {
-                (list.rows.iter())
-                    .chain(list.teammates.iter().map(|task| &task.row))
-                    .find(|row| row.of == sikemux_view::task_list::TaskOf::Task { id })
-                    .cloned()
-            });
-            if let Some(row) = row {
-                crate::task_list::open(bench, &agent, &row, cx);
+            }
+            if let Some(url) = external_url
+                .as_deref()
+                .filter(|url| url.starts_with("https://") || url.starts_with("http://"))
+            {
+                cx.open_url(url);
             }
         });
     }

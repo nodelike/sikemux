@@ -7,10 +7,10 @@ use std::collections::{HashMap, HashSet};
 
 use sikemux_view::calls::{CallState, PersonCall};
 use sikemux_view::proof::{ProofBadge, ProofState};
-use sikemux_view::task_list::{TaskOf, TaskSection, TeammateTask};
+use sikemux_view::task_list::{TaskFact, TaskHolder, TaskOf, TaskSection, TeammateTask};
 use sikemux_view::work::{
-    is_done_today, BatonHop, ExternalBlocker, WorkQuickAction, WorkRule, WorkState, WorkStreamItem,
-    WorkStreamView, WorkTrustTier,
+    is_done_today, BatonHop, ExternalBlocker, RunOutcome, WorkQuickAction, WorkRule, WorkState,
+    WorkStreamItem, WorkStreamView, WorkTrustTier,
 };
 use sikemux_view::workspace::PullChecks;
 
@@ -403,6 +403,8 @@ fn fold_card(
         state,
         done_today,
         one_line_summary,
+        details: None,
+        external_url: None,
         owner,
         requester,
         requester_agent,
@@ -807,6 +809,8 @@ fn fold_standalone_call(call: &PersonCall) -> WorkStreamItem {
         state,
         done_today: false,
         one_line_summary,
+        details: None,
+        external_url: None,
         owner,
         requester,
         requester_agent: false,
@@ -839,63 +843,101 @@ fn fold_teammate_task(task: &TeammateTask, now_ms: u64) -> WorkStreamItem {
         TaskOf::Call { id } => format!("call:{id}"),
     };
     let state = match row.section {
-        TaskSection::Finished | TaskSection::Verified | TaskSection::Opened => WorkState::Done,
+        TaskSection::Finished
+        | TaskSection::Verified
+        | TaskSection::Opened
+        | TaskSection::Dropped => WorkState::Done,
         TaskSection::Standing if row.lifecycle.is_standing() => match row.standing {
             Some(ref standing) if standing.paused_at.is_some() => WorkState::Paused,
             _ => WorkState::Watching,
         },
-        TaskSection::ForYou
-        | TaskSection::Standing
-        | TaskSection::Moving
-        | TaskSection::Queued
-        | TaskSection::Dropped => WorkState::WithOthers,
+        TaskSection::ForYou | TaskSection::Standing | TaskSection::Moving | TaskSection::Queued => {
+            WorkState::WithOthers
+        }
     };
     let done_today = is_done_today(state, row.since, now_ms);
     let proof_summary = row.proof.as_ref().map(format_proof_summary);
-    let one_line_summary = match state {
-        WorkState::Done => proof_summary
-            .clone()
-            .unwrap_or_else(|| format!("Completed by {}", task.person.name)),
-        _ => format!("With {}", task.person.name),
-    };
-    let hop_summary = if state == WorkState::Done {
-        "Completed work".to_owned()
-    } else {
-        "Working on item".to_owned()
-    };
+    let holder_label = row.holder.as_ref().and_then(format_holder_label);
+    let fact_text = row.fact.as_ref().and_then(format_task_fact);
+    let summary_text = row
+        .summary
+        .as_deref()
+        .map(one_line)
+        .filter(|text| !text.is_empty());
+    let result_text = row
+        .result
+        .as_deref()
+        .map(one_line)
+        .filter(|text| !text.is_empty());
+    let stage_text = row
+        .stage
+        .as_deref()
+        .map(one_line)
+        .filter(|text| !text.is_empty());
+    let standing_summary = row
+        .standing
+        .as_ref()
+        .and_then(|standing| standing.last_run_summary.as_deref())
+        .map(one_line)
+        .filter(|text| !text.is_empty());
+    let group = row
+        .group
+        .as_deref()
+        .map(one_line)
+        .filter(|text| !text.is_empty());
+
+    let one_line_summary = teammate_one_line_summary(
+        task,
+        state,
+        holder_label.as_deref(),
+        fact_text.as_deref(),
+        proof_summary.as_deref(),
+        summary_text.as_deref(),
+        result_text.as_deref(),
+        stage_text.as_deref(),
+        standing_summary.as_deref(),
+    );
+
+    let details = summary_text
+        .as_deref()
+        .filter(|text| *text != one_line_summary)
+        .map(str::to_owned);
+
+    let baton_history = build_teammate_baton_history(
+        task,
+        state,
+        group.as_deref(),
+        holder_label.as_deref(),
+        fact_text.as_deref(),
+        proof_summary.as_deref(),
+        summary_text.as_deref(),
+        result_text.as_deref(),
+        stage_text.as_deref(),
+        standing_summary.as_deref(),
+    );
 
     WorkStreamItem {
         id: format!("teammate:{}:{suffix}", task.person.member),
-        task_id: match row.of {
-            TaskOf::Task { id } => Some(id),
-            TaskOf::Call { .. } => None,
-        },
+        // Remote teammate task/call IDs are foreign and must never collide with local IDs.
+        task_id: None,
         title: row.title.clone(),
         state,
         done_today,
         one_line_summary,
+        details,
+        external_url: row.external_url.clone(),
         owner: Some(task.person.name.clone()),
         requester: Some(task.person.name.clone()),
         requester_agent: false,
         trust_tier: WorkTrustTier::Internal,
-        group: None,
-        stage: None,
-        ask_id: match &row.of {
-            TaskOf::Call { id } => Some(id.clone()),
-            TaskOf::Task { .. } => None,
-        },
+        group,
+        stage: stage_text,
+        ask_id: None,
         quick_actions: Vec::new(),
         proof_summary,
         artifact_ids: Vec::new(),
         external_blocker: None,
-        baton_history: vec![BatonHop {
-            actor: task.person.name.clone(),
-            agent: false,
-            at: row.since,
-            summary: hop_summary,
-            from_group: None,
-            to_group: None,
-        }],
+        baton_history,
         updated_at: row.since,
         created_at: row.since,
         lifecycle: row.lifecycle,
@@ -907,6 +949,410 @@ fn fold_teammate_task(task: &TeammateTask, now_ms: u64) -> WorkStreamItem {
         rules: Vec::new(),
         execution_host: None,
     }
+}
+
+fn push_distinct_part(parts: &mut Vec<String>, candidate: Option<&str>) {
+    let Some(text) = candidate.map(str::trim).filter(|text| !text.is_empty()) else {
+        return;
+    };
+    if parts
+        .iter()
+        .any(|existing| existing.eq_ignore_ascii_case(text) || existing.contains(text))
+    {
+        return;
+    }
+    parts.push(text.to_owned());
+}
+
+fn format_holder_label(holder: &TaskHolder) -> Option<String> {
+    let bare = holder.name.trim().trim_start_matches('@');
+    if bare.is_empty() {
+        return None;
+    }
+    match holder
+        .cli
+        .as_deref()
+        .map(str::trim)
+        .filter(|cli| !cli.is_empty())
+    {
+        Some(cli) => Some(format!("@{bare} ({cli})")),
+        None => Some(format!("@{bare}")),
+    }
+}
+
+fn format_checks(checks: PullChecks) -> &'static str {
+    match checks {
+        PullChecks::Passing => "checks passing",
+        PullChecks::Failing => "checks failing",
+        PullChecks::Pending => "checks pending",
+    }
+}
+
+fn format_run_outcome(outcome: RunOutcome) -> &'static str {
+    match outcome {
+        RunOutcome::Running => "running",
+        RunOutcome::AutoHandled => "auto-handled",
+        RunOutcome::Escalated => "escalated",
+        RunOutcome::Steered => "steered",
+        RunOutcome::Promoted => "promoted",
+        RunOutcome::Failed => "failed",
+    }
+}
+
+fn format_task_fact(fact: &TaskFact) -> Option<String> {
+    match fact {
+        TaskFact::Landed { sha, checks } => {
+            let short = short_sha(sha);
+            Some(match checks {
+                Some(checks) => format!("Landed {short} ({})", format_checks(*checks)),
+                None => format!("Landed {short}"),
+            })
+        }
+        TaskFact::Pull { number, checks } => Some(match checks {
+            Some(checks) => format!("PR #{number} ({})", format_checks(*checks)),
+            None => format!("PR #{number}"),
+        }),
+        TaskFact::Commits { count, checks } => {
+            let commits = if *count == 1 {
+                "1 commit".to_owned()
+            } else {
+                format!("{count} commits")
+            };
+            Some(match checks {
+                Some(checks) => format!("{commits} ({})", format_checks(*checks)),
+                None => commits,
+            })
+        }
+        TaskFact::NoCommits | TaskFact::NobodySince { .. } => None,
+        TaskFact::Call { choices, .. } => Some(if *choices > 0 {
+            format!(
+                "Needs decision ({choices} {})",
+                if *choices == 1 { "option" } else { "options" }
+            )
+        } else {
+            "Needs review".to_owned()
+        }),
+        TaskFact::LastRun {
+            outcome, summary, ..
+        } => {
+            let text = summary
+                .as_deref()
+                .map(one_line)
+                .filter(|text| !text.is_empty());
+            Some(match text {
+                Some(summary) => clipped(&summary, 120),
+                None => format!("Last run: {}", format_run_outcome(*outcome)),
+            })
+        }
+        TaskFact::NextRun { .. } => Some("Scheduled".to_owned()),
+        TaskFact::Paused { .. } => Some("Paused".to_owned()),
+        TaskFact::StandingStats {
+            runs_30d,
+            auto_handled_30d,
+        } => (*runs_30d > 0).then(|| {
+            format!(
+                "{runs_30d} {} in 30d ({auto_handled_30d} auto-handled)",
+                if *runs_30d == 1 { "run" } else { "runs" }
+            )
+        }),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn teammate_one_line_summary(
+    task: &TeammateTask,
+    state: WorkState,
+    holder_label: Option<&str>,
+    fact_text: Option<&str>,
+    proof_summary: Option<&str>,
+    summary_text: Option<&str>,
+    result_text: Option<&str>,
+    stage_text: Option<&str>,
+    standing_summary: Option<&str>,
+) -> String {
+    let row = &task.row;
+    if row.section == TaskSection::Dropped {
+        if let Some(dropped) = row.dropped.as_ref() {
+            let why = one_line(&dropped.why);
+            if !why.is_empty() {
+                return clipped(&format!("Dropped: {why}"), 140);
+            }
+            if let Some(instead) = dropped
+                .instead
+                .as_deref()
+                .map(one_line)
+                .filter(|text| !text.is_empty())
+            {
+                return clipped(&format!("Dropped in favor of {instead}"), 140);
+            }
+        }
+        return format!("Dropped by {}", task.person.name);
+    }
+
+    match state {
+        WorkState::Done => {
+            let mut parts = Vec::new();
+            push_distinct_part(&mut parts, result_text);
+            push_distinct_part(&mut parts, fact_text);
+            push_distinct_part(&mut parts, proof_summary);
+            if parts.is_empty() {
+                push_distinct_part(&mut parts, summary_text);
+            }
+            if !parts.is_empty() {
+                clipped(&parts.join(" · "), 140)
+            } else if let Some(holder) = holder_label {
+                format!("Completed by {} ({holder})", task.person.name)
+            } else {
+                format!("Completed by {}", task.person.name)
+            }
+        }
+        WorkState::Paused => {
+            let mut parts = vec!["Paused".to_owned()];
+            push_distinct_part(&mut parts, standing_summary.or(summary_text));
+            if parts.len() == 1 {
+                format!("Paused · with {}", task.person.name)
+            } else {
+                clipped(&parts.join(" · "), 140)
+            }
+        }
+        WorkState::Watching => {
+            let mut parts = Vec::new();
+            push_distinct_part(&mut parts, standing_summary);
+            push_distinct_part(&mut parts, fact_text);
+            if parts.is_empty() {
+                push_distinct_part(&mut parts, summary_text);
+            }
+            if !parts.is_empty() {
+                clipped(&parts.join(" · "), 140)
+            } else {
+                format!("Watching · with {}", task.person.name)
+            }
+        }
+        _ => {
+            let mut parts = Vec::new();
+            if row.section == TaskSection::ForYou || row.needs_you {
+                parts.push(format!("Waiting on {}", task.person.name));
+                push_distinct_part(&mut parts, holder_label);
+                push_distinct_part(&mut parts, fact_text);
+                if fact_text.is_none() {
+                    push_distinct_part(&mut parts, summary_text);
+                }
+            } else if row.section == TaskSection::Queued {
+                parts.push("Queued (unassigned)".to_owned());
+                push_distinct_part(&mut parts, stage_text);
+                push_distinct_part(&mut parts, summary_text);
+            } else {
+                push_distinct_part(&mut parts, holder_label);
+                push_distinct_part(&mut parts, fact_text);
+                push_distinct_part(&mut parts, proof_summary);
+                if fact_text.is_none() && proof_summary.is_none() {
+                    push_distinct_part(&mut parts, stage_text);
+                }
+                if parts.is_empty() || (fact_text.is_none() && proof_summary.is_none()) {
+                    push_distinct_part(&mut parts, summary_text);
+                }
+            }
+            if !parts.is_empty() {
+                clipped(&parts.join(" · "), 140)
+            } else {
+                format!("In progress with {}", task.person.name)
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_teammate_baton_history(
+    task: &TeammateTask,
+    state: WorkState,
+    group: Option<&str>,
+    holder_label: Option<&str>,
+    fact_text: Option<&str>,
+    proof_summary: Option<&str>,
+    summary_text: Option<&str>,
+    result_text: Option<&str>,
+    stage_text: Option<&str>,
+    standing_summary: Option<&str>,
+) -> Vec<BatonHop> {
+    let row = &task.row;
+    let to_group = group.map(str::to_owned);
+    let mut hops = Vec::new();
+
+    if row.section == TaskSection::Dropped {
+        let mut parts = Vec::new();
+        if let Some(dropped) = row.dropped.as_ref() {
+            let why = one_line(&dropped.why);
+            if !why.is_empty() {
+                parts.push(format!("Dropped: {why}"));
+            } else if let Some(instead) = dropped
+                .instead
+                .as_deref()
+                .map(one_line)
+                .filter(|text| !text.is_empty())
+            {
+                parts.push(format!("Dropped in favor of {instead}"));
+            }
+        }
+        if parts.is_empty() {
+            parts.push("Dropped task".to_owned());
+        }
+        hops.push(BatonHop {
+            actor: task.person.name.clone(),
+            agent: false,
+            at: row.since,
+            summary: clipped(&parts.join(" · "), 180),
+            from_group: None,
+            to_group,
+        });
+        return normalize_hops(hops);
+    }
+
+    if state == WorkState::Done {
+        let mut parts = Vec::new();
+        push_distinct_part(&mut parts, holder_label);
+        push_distinct_part(&mut parts, result_text);
+        push_distinct_part(&mut parts, fact_text);
+        push_distinct_part(&mut parts, proof_summary);
+        if parts.is_empty() {
+            push_distinct_part(&mut parts, summary_text);
+        }
+        let summary = if parts.is_empty() {
+            "Completed work".to_owned()
+        } else {
+            clipped(&parts.join(" · "), 180)
+        };
+        hops.push(BatonHop {
+            actor: task.person.name.clone(),
+            agent: false,
+            at: row.since,
+            summary,
+            from_group: None,
+            to_group,
+        });
+        return normalize_hops(hops);
+    }
+
+    if state == WorkState::Paused {
+        let mut parts = vec!["Paused standing work".to_owned()];
+        push_distinct_part(&mut parts, standing_summary.or(summary_text));
+        hops.push(BatonHop {
+            actor: task.person.name.clone(),
+            agent: false,
+            at: row.since,
+            summary: clipped(&parts.join(" · "), 180),
+            from_group: None,
+            to_group,
+        });
+        return normalize_hops(hops);
+    }
+
+    if state == WorkState::Watching {
+        let mut parts = Vec::new();
+        push_distinct_part(&mut parts, standing_summary);
+        push_distinct_part(&mut parts, fact_text);
+        if parts.is_empty() {
+            parts.push("Watching standing work".to_owned());
+        }
+        hops.push(BatonHop {
+            actor: task.person.name.clone(),
+            agent: false,
+            at: row.since,
+            summary: clipped(&parts.join(" · "), 180),
+            from_group: None,
+            to_group,
+        });
+        return normalize_hops(hops);
+    }
+
+    if row.section == TaskSection::ForYou || row.needs_you {
+        let mut parts = vec![format!("Waiting on {}", task.person.name)];
+        push_distinct_part(&mut parts, holder_label);
+        push_distinct_part(&mut parts, fact_text);
+        push_distinct_part(&mut parts, proof_summary);
+        hops.push(BatonHop {
+            actor: task.person.name.clone(),
+            agent: false,
+            at: row.since,
+            summary: clipped(&parts.join(" · "), 180),
+            from_group: None,
+            to_group,
+        });
+        return normalize_hops(hops);
+    }
+
+    if row.section == TaskSection::Queued {
+        let mut parts = vec!["Queued (unassigned)".to_owned()];
+        push_distinct_part(&mut parts, stage_text);
+        push_distinct_part(&mut parts, summary_text);
+        hops.push(BatonHop {
+            actor: task.person.name.clone(),
+            agent: false,
+            at: row.since,
+            summary: clipped(&parts.join(" · "), 180),
+            from_group: None,
+            to_group,
+        });
+        return normalize_hops(hops);
+    }
+
+    // Active teammate work (Moving): keep actor as the teammate (agent = false) so `With`
+    // always stays on the teammate rather than folding into the local user's `Agents`, while
+    // naming the teammate's active agent and concrete progress in the activity trail.
+    let mut progress_parts = Vec::new();
+    push_distinct_part(&mut progress_parts, holder_label);
+    push_distinct_part(&mut progress_parts, fact_text);
+    push_distinct_part(&mut progress_parts, proof_summary);
+    push_distinct_part(&mut progress_parts, stage_text);
+
+    if let Some(summary) = summary_text {
+        if !progress_parts.is_empty() {
+            hops.push(BatonHop {
+                actor: task.person.name.clone(),
+                agent: false,
+                at: row.since,
+                summary: clipped(summary, 180),
+                from_group: None,
+                to_group: to_group.clone(),
+            });
+            hops.push(BatonHop {
+                actor: task.person.name.clone(),
+                agent: false,
+                at: task.heard.max(row.since),
+                summary: clipped(&progress_parts.join(" · "), 180),
+                from_group: None,
+                to_group,
+            });
+        } else {
+            hops.push(BatonHop {
+                actor: task.person.name.clone(),
+                agent: false,
+                at: row.since,
+                summary: clipped(summary, 180),
+                from_group: None,
+                to_group,
+            });
+        }
+    } else if !progress_parts.is_empty() {
+        hops.push(BatonHop {
+            actor: task.person.name.clone(),
+            agent: false,
+            at: row.since,
+            summary: clipped(&progress_parts.join(" · "), 180),
+            from_group: None,
+            to_group,
+        });
+    } else {
+        hops.push(BatonHop {
+            actor: task.person.name.clone(),
+            agent: false,
+            at: row.since,
+            summary: "In progress".to_owned(),
+            from_group: None,
+            to_group,
+        });
+    }
+
+    normalize_hops(hops)
 }
 
 /// A call holding an action that runs outside on a yes is behind the Production gate.

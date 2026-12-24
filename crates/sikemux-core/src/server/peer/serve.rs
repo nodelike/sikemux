@@ -445,5 +445,40 @@ fn crossing(core: &Core, mut row: TaskRow) -> Option<TaskRow> {
             .take()
             .filter(|title| !may_hold_secret(title));
     }
+    if let Some(proof) = row.proof.as_mut() {
+        if may_hold_secret(&proof.label) {
+            proof.label.clear();
+        }
+    }
+    if let Some(standing) = row.standing.as_mut() {
+        standing.last_run_summary = standing
+            .last_run_summary
+            .take()
+            .filter(|text| !text.trim().is_empty() && !may_hold_secret(text));
+    }
+    if let Some(sikemux_view::task_list::TaskFact::LastRun { summary, .. }) = row.fact.as_mut() {
+        *summary = summary
+            .take()
+            .filter(|text| !text.trim().is_empty() && !may_hold_secret(text));
+    }
+    row.summary = row
+        .summary
+        .take()
+        .filter(|text| !text.trim().is_empty() && !may_hold_secret(text));
+    row.result = row
+        .result
+        .take()
+        .filter(|text| !text.trim().is_empty() && !may_hold_secret(text));
+    row.group = row
+        .group
+        .take()
+        .filter(|text| !text.trim().is_empty() && !may_hold_secret(text));
+    row.stage = row
+        .stage
+        .take()
+        .filter(|text| !text.trim().is_empty() && !may_hold_secret(text));
+    row.external_url = row.external_url.take().filter(|url| {
+        (url.starts_with("https://") || url.starts_with("http://")) && !may_hold_secret(url)
+    });
     Some(row)
 }

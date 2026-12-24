@@ -101,6 +101,8 @@ pub(crate) struct WorkItem {
     pub task: Option<u64>,
     /// The call it answers, while one is open.
     pub call: Option<String>,
+    /// Optional openable external link (e.g. PR or ticket URL) when there is no local source.
+    pub external_url: Option<String>,
     pub title: String,
     pub state: WorkState,
     pub lifecycle: Lifecycle,
@@ -151,6 +153,9 @@ impl WorkItem {
                 hint: blocker.source_hint.clone(),
             };
             return (outside, blocker.since);
+        }
+        if let (WorkState::WithOthers, Some(owner)) = (self.state, &self.owner) {
+            return (With::Holder(owner.clone()), self.since);
         }
         if let Some(last) = self.trail.last() {
             let since = (self.trail.iter().rev())
@@ -326,6 +331,7 @@ fn of_item(
         key: item.id.clone(),
         task: item.task_id,
         call: item.ask_id.clone().filter(|_| call.is_some()),
+        external_url: item.external_url.clone(),
         title: item.title.clone(),
         state: item.state,
         lifecycle: match item.lifecycle {
@@ -335,7 +341,7 @@ fn of_item(
         production: item.trust_tier == WorkTrustTier::Production,
         since: item.updated_at,
         line: item.one_line_summary.clone(),
-        context: call.and_then(context_of),
+        context: call.and_then(context_of).or_else(|| item.details.clone()),
         ask: (call.filter(|_| item.state == WorkState::NeedsYou)).map(|call| call.question.clone()),
         requester: (item.requester.as_deref())
             .map_or(Holder::You, |name| holder_of(name, item.requester_agent)),
@@ -418,6 +424,7 @@ fn snoozed(from: &Sources) -> Vec<WorkItem> {
                 key: format!("call:{}", call.id),
                 task: None,
                 call: Some(call.id.clone()),
+                external_url: None,
                 title: call.name().to_owned(),
                 state: WorkState::NeedsYou,
                 lifecycle: Lifecycle::Finite,
@@ -471,6 +478,7 @@ fn dropped(from: &Sources) -> Vec<WorkItem> {
                 key: format!("task:{id}"),
                 task: Some(id),
                 call: None,
+                external_url: None,
                 title: row.title.clone(),
                 state: WorkState::Done,
                 lifecycle: Lifecycle::Finite,

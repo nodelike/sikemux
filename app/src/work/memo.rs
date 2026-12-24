@@ -293,12 +293,7 @@ fn ask_card(page: &Page, item: &WorkItem, this: &WeakEntity<Page>, cx: &App) -> 
         .children(runs_line(item, cx))
         .child(answers(item, proof_open, this, cx))
         .when(proof_open, |it| it.child(proof(item, cx)))
-        .child(
-            div()
-                .ml(px(-9.))
-                .flex()
-                .child(source_button(item, &id, this)),
-        )
+        .children(source_button(item, &id, this).map(|btn| div().ml(px(-9.)).flex().child(btn)))
 }
 
 /// What a yes sets off outside, said before the buttons that give it.
@@ -418,17 +413,27 @@ fn proof(item: &WorkItem, cx: &App) -> Div {
         }))
 }
 
-fn source_button(item: &WorkItem, id: &str, this: &WeakEntity<Page>) -> ui::Button {
-    let (this, work) = (this.clone(), item.clone());
-    let words = match item.call {
-        Some(_) => t!("Open in Asks"),
-        None => t!("Open"),
+fn source_button(item: &WorkItem, id: &str, this: &WeakEntity<Page>) -> Option<ui::Button> {
+    let words = if item.call.is_some() {
+        t!("Open in Asks")
+    } else if item.task.is_some()
+        || item
+            .external_url
+            .as_deref()
+            .is_some_and(|url| url.starts_with("https://") || url.starts_with("http://"))
+    {
+        t!("Open")
+    } else {
+        return None;
     };
-    button(&format!("{id}-source"), words, ui::Variant::Ghost)
-        .icon(Icon::Window)
-        .on_click(move |_, _, cx| {
-            let _ = this.update(cx, |page, cx| page.open_source(&work, cx));
-        })
+    let (this, work) = (this.clone(), item.clone());
+    Some(
+        button(&format!("{id}-source"), words, ui::Variant::Ghost)
+            .icon(Icon::Window)
+            .on_click(move |_, _, cx| {
+                let _ = this.update(cx, |page, cx| page.open_source(&work, cx));
+            }),
+    )
 }
 
 /// A one-line card for Work that needs nothing from the person now: its mark, the core's line,
@@ -557,11 +562,9 @@ fn strip(page: &Page, item: &WorkItem, this: &WeakEntity<Page>, cx: &App) -> Div
                         .children(checked),
                 )
                 .children(note.map(|note| div().flex_none().child(note)))
-                .child(
-                    div()
-                        .flex_none()
-                        .mr(px(-6.))
-                        .child(source_button(item, &id, this)),
+                .children(
+                    source_button(item, &id, this)
+                        .map(|btn| div().flex_none().mr(px(-6.)).child(btn)),
                 ),
         )
         .children(context)
