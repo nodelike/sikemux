@@ -31,6 +31,14 @@ pub(super) fn state_words(state: WorkState) -> &'static str {
     }
 }
 
+/// What a row's State column says.
+pub(super) fn state_label(item: &WorkItem) -> &'static str {
+    match item.dropped {
+        Some(_) => t!("Dropped"),
+        None => state_words(item.state),
+    }
+}
+
 pub(super) fn state_color(state: WorkState, t: &Tokens) -> Hsla {
     match state {
         WorkState::NeedsYou => t.warn,

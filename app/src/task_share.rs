@@ -23,6 +23,9 @@ use crate::toast;
 use crate::ui;
 use crate::workbench::Workbench;
 
+/// The button's height, and its width once it is its icon alone.
+const BUTTON: f32 = 24.;
+
 fn sharing(bench: &Workbench) -> Option<&ProjectSharing> {
     let sharing = bench.feeds.at(&bench.place())?.sharing.as_ref()?;
     let folder = bench.project()?.path.to_string_lossy();
@@ -112,7 +115,7 @@ pub(crate) fn button(
         .icon(Icon::Share)
         .icon_only(shown == labels.len())
         .solid(t.surface_raised, t.surface_hover)
-        .sized(24., 8., theme::TEXT_XS_H);
+        .sized(BUTTON, 8., theme::TEXT_XS_H);
     let menu = ui::menu_button(
         "tasks-share",
         Anchor::TopRight,
@@ -406,7 +409,7 @@ pub(crate) fn button(
         });
     let room = div()
         .flex_1()
-        .min_w_0()
+        .min_w(theme::SPACE_3 + px(BUTTON))
         .pl(theme::SPACE_3)
         .child(right)
         .on_children_prepainted(move |bounds, window, cx| {

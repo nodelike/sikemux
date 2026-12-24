@@ -71,7 +71,11 @@ pub(super) fn memo(
                 .when(at > 0, |it| it.pt(px(20.)))
                 .child(block)
         }));
-    super::root(page, cx)
+    div()
+        .relative()
+        .size_full()
+        .flex()
+        .flex_col()
         .bg(surface)
         .child(super::width_probe(page, cx))
         .child(scroll)

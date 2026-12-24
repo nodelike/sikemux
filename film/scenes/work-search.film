@@ -1,0 +1,118 @@
+# Searching the Work list, on the same storefront Work as work-v2: at rest and searching beside
+# the chief's chat, then wide: finding rows (a snoozed call among them), inside the Running chip,
+# and finding nothing. Shot in Dark, then Light.
+stage 1440 900
+window 1440 900
+prefer themeId aura-noir
+prefer starAsked true
+prefer keptRunningNoticeShown true
+replies work-v2.json
+project storefront shop-site
+chat Yuno
+title "Refund wording"
+say "Ask legal about the refund wording for EU orders"
+settle 3
+core openChief {"project":"storefront"}
+settle 5
+key cmd-alt-7
+settle 3
+key cmd-k
+settle 2
+click "Needs you"
+settle 1
+click "Refund wording for EU orders"
+settle 2
+click "Snooze"
+settle 2
+key escape
+settle 2
+click "All"
+settle 1
+key cmd-k
+settle 2
+chat Rimuru
+title "Receipt rounding"
+say "Some receipts are a cent off, fix the receipt rounding"
+settle 3
+chat Senku
+title "Apple Pay review"
+say "Send Apple Pay to the payment provider for review"
+settle 3
+chat Chopper
+title "FAQ shipping"
+say "Update the shipping times in the FAQ"
+settle 3
+chat Kaguya
+title "Gift note"
+say "Write the gift note for the holiday boxes"
+settle 3
+chat Nami
+title "Annual price"
+say "Put the annual plan at $96 on the live store"
+settle 3
+chat Yuki
+title "Spring sale"
+say "Pick a launch day for the spring sale"
+settle 3
+chat Zoro
+title "Order watch"
+say "Watch for failed orders every hour and retry the safe ones"
+settle 4
+core workRunNow {"project":"$project","workId":21}
+settle 4
+chat Robin
+title "Review digest"
+say "Each Monday, gather new store reviews into a short digest"
+settle 4
+core workSetPaused {"project":"$project","workId":23,"paused":true}
+settle 2
+front Chief
+settle 2
+key cmd-alt-7
+settle 62
+snap work-search-split-rest-dark
+click 1000,99
+type "order" 30
+settle 1
+snap work-search-split-dark
+key escape
+key escape
+settle 1
+key cmd-k
+settle 3
+snap work-search-rest-dark
+key cmd-f
+type "order" 30
+settle 1
+snap work-search-found-dark
+click "Running"
+settle 1
+snap work-search-running-dark
+click "Running"
+key cmd-f
+type "invoice" 30
+settle 1
+snap work-search-none-dark
+click "Clear search"
+settle 1
+prefer themeId aura-day
+settle 3
+snap work-search-rest-light
+key cmd-f
+type "order" 30
+settle 1
+snap work-search-found-light
+key cmd-f
+type "invoice" 30
+settle 1
+snap work-search-none-light
+key escape
+key escape
+settle 1
+key cmd-k
+settle 3
+snap work-search-split-rest-light
+click 1000,99
+type "order" 30
+settle 1
+snap work-search-split-light

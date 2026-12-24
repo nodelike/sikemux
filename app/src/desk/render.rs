@@ -145,17 +145,16 @@ fn elsewhere(bench: &Workbench, host: &str, cx: &mut Context<Workbench>) -> AnyE
         .into_any_element()
 }
 
-/// Where the keys go in the agent's desk while it shows a page.
+/// Where the keys go in the agent's desk while it shows a page or its Work.
 pub(crate) fn page_focus(bench: &Workbench, agent: &str, cx: &App) -> Option<FocusHandle> {
-    if bench.desk_kind(agent, cx) != DeskKind::Pages {
-        return None;
+    let desks = bench.desks.read(cx);
+    match bench.desk_kind(agent, cx) {
+        DeskKind::Pages => desks.pages.get(agent).map(|page| page.focus.clone()),
+        DeskKind::Tasks => {
+            (desks.work_pages.get(agent)).map(|page| crate::work::focus_of(page, cx))
+        }
+        _ => None,
     }
-    bench
-        .desks
-        .read(cx)
-        .pages
-        .get(agent)
-        .map(|page| page.focus.clone())
 }
 
 pub fn pane(
@@ -1901,14 +1900,26 @@ fn tasks_desk(bench: &Workbench, agent: &str, cx: &mut Context<Workbench>) -> An
         .flex()
         .flex_col()
         .child(
-            second_row(cx)
-                .pl(SPACE_2)
-                .child(crate::work::band(&page, bench, cx))
-                .child(div().flex_1())
-                .children(crate::task_share::button(bench, agent, cx))
-                .children(crate::work::more(&page, bench, cx)),
+            crate::work::frame(&page, cx)
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .child(
+                    second_row(cx)
+                        .relative()
+                        .px(SPACE_2)
+                        .gap(SPACE_2)
+                        .child(crate::work::band(&page, bench, cx))
+                        .child(
+                            crate::task_share::button(bench, agent, cx)
+                                .unwrap_or_else(|| div().flex_1().into_any_element()),
+                        )
+                        .children(crate::work::search_of(&page, cx))
+                        .children(crate::work::more(&page, bench, cx)),
+                )
+                .child(div().flex_1().min_h_0().child(page)),
         )
-        .child(div().flex_1().min_h_0().child(page))
         .children(sheet)
         .into_any_element()
 }
