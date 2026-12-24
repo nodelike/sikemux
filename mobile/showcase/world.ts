@@ -21,6 +21,7 @@ import type {
   TurnState,
 } from '@shared/wire.generated';
 import ADAPTER_HUNT from './recorded/adapter-hunt.json' with { type: 'json' };
+import ASK_ANSWERED from './recorded/ask-answered.json' with { type: 'json' };
 import LOGIN_FIX from './recorded/login-fix.json' with { type: 'json' };
 import PAGE_SHOWN from './recorded/page-shown.json' with { type: 'json' };
 import QUIET_STRETCH from './recorded/quiet-stretch.json' with { type: 'json' };
@@ -156,7 +157,11 @@ type DemoChat = {
   recorded?: Recorded;
 };
 
-export type Recorded = Pick<ChatView, 'head' | 'rows' | 'subagents'> & { details: Record<string, ToolDetail> };
+export type Recorded = Pick<ChatView, 'head' | 'rows' | 'subagents'> & {
+  details: Record<string, ToolDetail>;
+  /** The pictures its messages carry, in base64 by their path on the host. */
+  files?: Record<string, string>;
+};
 
 const recorded = (agentId: string, name: string, project: string, view: unknown): DemoChat => {
   const chat = view as Recorded;
@@ -180,6 +185,7 @@ export const RECORDED: DemoChat[] = [
   recorded('chat-adapter-hunt', 'Ivy', 'p-shop', ADAPTER_HUNT),
   recorded('chat-page-shown', 'Mira', 'p-shop', PAGE_SHOWN),
   recorded('chat-quiet-stretch', 'Nami', 'p-shop', QUIET_STRETCH),
+  recorded('chat-ask-answered', 'Wren', 'p-shop', ASK_ANSWERED),
 ];
 
 export const CHATS: DemoChat[] = [

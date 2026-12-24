@@ -17,6 +17,7 @@ import uniffi.sikemux_mobile.CoreEvent
 import uniffi.sikemux_mobile.CoreListener
 import uniffi.sikemux_mobile.MobileException
 import java.io.File
+import java.util.Base64
 import java.util.concurrent.atomic.AtomicBoolean
 
 @Immutable
@@ -27,6 +28,7 @@ data class ShowcaseWorld(
     val calls: Map<String, String> = emptyMap(),
     val chats: Map<String, String> = emptyMap(),
     val toolDetails: Map<String, Map<String, String>> = emptyMap(),
+    val files: Map<String, String> = emptyMap(),
 ) {
     fun viewFor(core: String): String = viewsByCore[core] ?: viewsByCore.values.firstOrNull() ?: EMPTY_VIEW_JSON
 
@@ -64,6 +66,7 @@ data class ShowcaseWorld(
                 calls = calls,
                 chats = chats,
                 toolDetails = details,
+                files = filesIn(root),
             )
         }
 
@@ -100,6 +103,10 @@ data class ShowcaseWorld(
                 calls = mapOf("agentCatalog" to "[]", "pages" to "[]"),
             )
         }
+
+        /** The pictures a showcase chat's messages carry, in base64 by their path on the pretend host. */
+        fun filesIn(showcase: JsonObject): Map<String, String> =
+            (showcase["files"] as? JsonObject)?.mapValues { (_, data) -> data.jsonPrimitive.content }.orEmpty()
 
         private val PairedListSerializer =
             kotlinx.serialization.builtins.ListSerializer(PairedDevice.serializer())
@@ -192,7 +199,12 @@ class ShowcaseConnection(
         paramsJson: String,
         field: String,
         path: String,
-    ): String = throw unknown(method)
+    ): String {
+        val params = runCatching { WireJson.parseToJsonElement(paramsJson).jsonObject }.getOrNull()
+        val data = world.files[params?.get("path")?.jsonPrimitive?.contentOrNull] ?: throw unknown(method)
+        File(path).writeBytes(Base64.getDecoder().decode(data))
+        return "{}"
+    }
 
     override suspend fun cancel(agentId: String) = Unit
 
