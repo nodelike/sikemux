@@ -63,6 +63,10 @@ fn shown_orgs(core: &Core) -> Vec<AccountOrg> {
     core.servers().shown_orgs()
 }
 
+fn canonical_path(path: &Path) -> PathBuf {
+    sikemux_process::files::real_path(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
 /// Resolves the `ServerContext` owning `folder` (via its shared org or org-bound workspace space).
 /// If the folder belongs to an org, this NEVER falls back to Cloud or another server when that
 /// org's server is disconnected or missing. Personal/solo folders route to the primary server.
@@ -70,20 +74,27 @@ pub(crate) fn server_for_project(
     core: &Core,
     folder: &Path,
 ) -> crate::server::CoreResult<std::sync::Arc<crate::server::registry::ServerContext>> {
-    let folder_str = folder.to_string_lossy();
-    let org_id = effective_shared_with(core, &folder_str).or_else(|| {
-        let space_id = core
-            .workspaces()
-            .projects()
-            .into_iter()
-            .find(|project| project.path == folder)
-            .and_then(|project| project.space)?;
-        core.workspaces()
-            .spaces()
-            .into_iter()
-            .find(|space| space.id == space_id)
-            .and_then(|space| space.org_id)
-    });
+    let canonical = canonical_path(folder);
+    let resolved = core.workspaces().project_of(&canonical);
+    let canonical_str = canonical.to_string_lossy();
+    let raw_str = folder.to_string_lossy();
+    let org_id = effective_shared_with(core, &resolved)
+        .or_else(|| {
+            (canonical_str.as_ref() != resolved)
+                .then(|| effective_shared_with(core, &canonical_str))
+                .flatten()
+        })
+        .or_else(|| {
+            (raw_str.as_ref() != resolved && raw_str.as_ref() != canonical_str.as_ref())
+                .then(|| effective_shared_with(core, &raw_str))
+                .flatten()
+        })
+        .or_else(|| {
+            core.workspaces()
+                .space_of_path(&canonical)
+                .and_then(|space| space.org_id)
+                .filter(|org| !org.trim().is_empty())
+        });
     match org_id {
         Some(org) => core
             .servers()
@@ -259,12 +270,12 @@ pub(crate) fn org_space_key(org: &str) -> String {
 /// Active org bound to a folderless org space (`space-org-<id>` home project).
 /// Regular local git repos inside an org space still require explicit share opt-in (Decision #94).
 pub(crate) fn space_org_of_folder(core: &Core, folder: &str) -> Option<String> {
-    let folder_path = Path::new(folder);
+    let folder_path = canonical_path(Path::new(folder));
     let known = core
         .workspaces()
         .projects()
         .into_iter()
-        .find(|project| project.path == folder_path)?;
+        .find(|project| canonical_path(&project.path) == folder_path)?;
     if !known.space_home {
         return None;
     }
@@ -287,11 +298,12 @@ pub(crate) fn non_git_share_target(
     if project_identities(core, path).is_some() {
         return None;
     }
+    let canonical = canonical_path(path);
     let known = core
         .workspaces()
         .projects()
         .into_iter()
-        .find(|project| project.path == path)?;
+        .find(|project| canonical_path(&project.path) == canonical)?;
     if known.space_home {
         let folder = path.to_string_lossy();
         let org = org_hint
@@ -391,14 +403,17 @@ fn cached_identities(core: &Core, path: &Path) -> Option<ProjectIdentities> {
 }
 
 fn shared_via_polyrepo_parent(core: &Core, folder: &str) -> Option<(String, String, String)> {
-    let folder_path = Path::new(folder);
-    let child_key = match cached_identities(core, folder_path) {
-        Some(ProjectIdentities::Single(identity)) => Some(key(&identity)),
-        Some(ProjectIdentities::Children(_)) => return None,
-        None => None,
-    };
+    let raw_path = Path::new(folder);
+    let folder_path = canonical_path(raw_path);
+    let child_key =
+        match cached_identities(core, &folder_path).or_else(|| cached_identities(core, raw_path)) {
+            Some(ProjectIdentities::Single(identity)) => Some(key(&identity)),
+            Some(ProjectIdentities::Children(_)) => return None,
+            None => None,
+        };
     for other in core.workspaces().projects() {
-        if other.path == folder_path || core.hosts().copies.home_of(core, &other).is_some() {
+        let other_canonical = canonical_path(&other.path);
+        if other_canonical == folder_path || core.hosts().copies.home_of(core, &other).is_some() {
             continue;
         }
         let other_folder = other.path.to_string_lossy();
@@ -417,7 +432,7 @@ fn shared_via_polyrepo_parent(core: &Core, folder: &str) -> Option<(String, Stri
             if !opted_in {
                 continue;
             }
-            let path_matches = other.path.join(&child.rel_path) == folder_path;
+            let path_matches = canonical_path(&other.path.join(&child.rel_path)) == folder_path;
             let key_matches = child_key
                 .as_deref()
                 .is_some_and(|k| k == key(&child.identity));
