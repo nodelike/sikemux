@@ -46,7 +46,9 @@ struct RootView: View {
                             onEnd: VoiceStore.shared.endCall
                         )
                         .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
+                        .padding(.vertical, 8)
+                        .background(look(call).ground.ignoresSafeArea(edges: .top))
+                        .environment(\.palette, look(call))
                         .transition(.move(edge: .top).combined(with: .opacity))
                     }
                     screens
@@ -68,6 +70,8 @@ struct RootView: View {
                     onMinimize: VoiceStore.shared.minimizeCall,
                     onEnd: VoiceStore.shared.endCall
                 )
+                .environment(\.palette, look(call))
+                .preferredColorScheme(look(call).isLight ? .light : .dark)
             }
         }
         .sheet(shown: Bindable(VoiceStore.shared).settingsShown, tall: true) {
@@ -153,6 +157,11 @@ struct RootView: View {
 
     private var removeFailed: Binding<Bool> {
         Binding(get: { session.removeProblem != nil }, set: { if !$0 { session.removeProblem = nil } })
+    }
+
+    /// The look of the host a call runs on.
+    private func look(_ call: VoiceCallSessionState) -> Palette {
+        HostLook.palette(Hub.shared.live(call.core), Hub.shared.device(call.core))
     }
 
     private var newDeviceShown: Binding<Bool> {

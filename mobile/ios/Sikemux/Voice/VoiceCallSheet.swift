@@ -1,7 +1,6 @@
 import SwiftUI
 
-/// Full chat-first Live Voice Call sheet featuring the Cymatics Chladni orb, thinking pill, toggleable live captions,
-/// and Mute / Chat (Minimize) / End controls.
+/// A live call at full height: the orb, what the agent is doing, the last words said, and three controls.
 struct VoiceCallSheet: View {
     @Environment(\.palette) private var palette
     let call: VoiceCallSessionState
@@ -13,278 +12,165 @@ struct VoiceCallSheet: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            topBar
-                .padding(.horizontal, 20)
-                .padding(.top, 16)
-
+            topLine
             if let notice = call.notice {
-                noticePill(notice)
+                Text(notice)
+                    .font(Theme.ui(12))
+                    .foregroundStyle(palette.warn)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 30)
                     .padding(.top, 10)
-                    .padding(.horizontal, 20)
             }
-
-            Spacer(minLength: 16)
-
+            Spacer(minLength: 0)
             Button(action: onBargeIn) {
-                CymaticsOrbView(phase: call.phase, rmsLevel: call.rmsLevel, diameter: 268)
+                CymaticsOrbView(phase: call.phase, rmsLevel: call.rmsLevel)
             }
             .buttonStyle(.plain)
             .accessibilityLabel(call.phase.label)
             .accessibilityHint("Tap to interrupt or speak now")
-
-            VStack(spacing: 8) {
-                Text(call.phase.label)
-                    .font(Theme.ui(16, .semibold))
-                    .foregroundStyle(phaseColor)
-
-                if let status = call.statusText, !status.isEmpty {
-                    HStack(spacing: 6) {
-                        Circle()
-                            .fill(palette.live)
-                            .frame(width: 6, height: 6)
-                        Text("\(call.displayAgentName) · \(status)")
-                            .font(Theme.ui(12.5, .medium))
-                            .foregroundStyle(palette.secondary)
-                            .lineLimit(1)
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .background(Capsule().fill(palette.composer))
-                    .overlay(Capsule().strokeBorder(palette.border, lineWidth: 1))
-                }
-            }
-            .padding(.top, 10)
-
-            if call.captionsOn {
-                captionsWell
-                    .padding(.horizontal, 20)
-                    .padding(.top, 18)
-            }
-
-            Spacer(minLength: 20)
-
-            controlsBar
-                .padding(.horizontal, 28)
-                .padding(.bottom, 28)
+            stateLine
+            Spacer(minLength: 0)
+            captions
+            controls
         }
+        .padding(.top, 8)
+        .padding(.bottom, 24)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(palette.ground.ignoresSafeArea())
+        .background(backdrop.ignoresSafeArea())
     }
 
-    private var topBar: some View {
-        HStack(spacing: 10) {
-            VStack(alignment: .leading, spacing: 2) {
+    private var backdrop: some View {
+        GeometryReader { room in
+            palette.sunken.overlay(
+                RadialGradient(
+                    colors: [palette.accent.opacity(0.1), palette.accent.opacity(0)],
+                    center: UnitPoint(x: 0.5, y: 0.4), startRadius: 0, endRadius: room.size.width * 0.8))
+        }
+    }
+
+    private var topLine: some View {
+        HStack(spacing: 0) {
+            cornerButton(
+                Icons.chevron, String(localized: "Minimize the call"), tint: palette.secondary, turn: 90,
+                action: onMinimize)
+            HStack(spacing: 8) {
+                VoiceLiveDot()
                 Text(call.displayAgentName)
-                    .font(Theme.ui(16, .semibold))
+                    .font(Theme.ui(15, .semibold))
                     .foregroundStyle(palette.ink)
-                TimelineView(.periodic(from: .now, by: 1.0)) { _ in
-                    Text(formatVoiceElapsed(call.elapsedMs))
-                        .font(Theme.mono(12))
-                        .foregroundStyle(palette.tertiary)
-                }
+                    .lineLimit(1)
+                VoiceClock(started: call.startedAt, size: 12)
             }
-            Spacer()
-            Button(action: onToggleCaptions) {
-                HStack(spacing: 5) {
-                    Image(systemName: "captions.bubble")
-                        .font(.system(size: 13, weight: .medium))
-                    Text("CC")
-                        .font(Theme.ui(12, .semibold))
-                }
-                .foregroundStyle(call.captionsOn ? palette.ink : palette.tertiary)
-                .padding(.horizontal, 11)
-                .frame(height: 34)
-                .background(
-                    Capsule().fill(call.captionsOn ? palette.raised : palette.composer)
-                )
-                .overlay(
-                    Capsule().strokeBorder(call.captionsOn ? palette.borderStrong : palette.border, lineWidth: 1)
-                )
-            }
-            .buttonStyle(PressFade())
-            .accessibilityLabel("Live captions")
+            .frame(maxWidth: .infinity)
+            cornerButton(
+                Icons.captions, String(localized: "Live captions"),
+                tint: call.captionsOn ? palette.accent : palette.tertiary, action: onToggleCaptions
+            )
             .accessibilityValue(call.captionsOn ? "On" : "Off")
         }
+        .padding(.horizontal, 12)
     }
 
-    private var captionsWell: some View {
-        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
-        return VStack(alignment: .leading, spacing: 6) {
-            if let prev = call.captionPrev, !prev.isEmpty {
-                Text(prev)
-                    .font(Theme.ui(13))
-                    .foregroundStyle(palette.tertiary)
-                    .lineLimit(2)
-            }
-            if let now = call.captionNow, !now.isEmpty {
-                Text(now)
-                    .font(Theme.ui(14, .medium))
-                    .foregroundStyle(palette.ink)
-                    .fixedSize(horizontal: false, vertical: true)
-            } else {
-                Text(
-                    call.muted
-                        ? String(localized: "Microphone muted. Tap Unmute to speak.")
-                        : String(localized: "Speak naturally. Tap the orb anytime to interrupt.")
-                )
-                .font(Theme.ui(13))
-                .foregroundStyle(palette.tertiary)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 14)
-        .padding(.vertical, 12)
-        .background(shape.fill(palette.composer))
-        .overlay(shape.strokeBorder(palette.border, lineWidth: 1))
-    }
-
-    private var controlsBar: some View {
-        HStack(spacing: 22) {
-            callButton(
-                systemIcon: call.muted ? "mic.slash.fill" : "mic.fill",
-                label: call.muted ? String(localized: "Unmute") : String(localized: "Mute"),
-                fill: call.muted ? palette.warn.opacity(0.22) : palette.raised,
-                stroke: call.muted ? palette.warn.opacity(0.5) : palette.border,
-                tint: call.muted ? palette.warn : palette.ink,
-                action: onToggleMute
-            )
-            callButton(
-                systemIcon: "bubble.left.and.bubble.right",
-                label: String(localized: "Chat"),
-                fill: palette.raised,
-                stroke: palette.border,
-                tint: palette.ink,
-                action: onMinimize
-            )
-            callButton(
-                systemIcon: "xmark",
-                label: String(localized: "End"),
-                fill: palette.danger,
-                stroke: palette.danger,
-                tint: .white,
-                action: onEnd
-            )
-        }
-    }
-
-    private func callButton(
-        systemIcon: String,
-        label: String,
-        fill: Color,
-        stroke: Color,
-        tint: Color,
-        action: @escaping () -> Void
+    private func cornerButton(
+        _ icon: IconDef, _ label: String, tint: Color, turn: Double = 0, action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
-            VStack(spacing: 7) {
-                Image(systemName: systemIcon)
-                    .font(.system(size: 19, weight: .semibold))
-                    .foregroundStyle(tint)
-                    .frame(width: 58, height: 58)
-                    .background(Circle().fill(fill))
-                    .overlay(Circle().strokeBorder(stroke, lineWidth: 1))
-                Text(label)
-                    .font(Theme.ui(12, .medium))
-                    .foregroundStyle(palette.secondary)
-            }
+            IconView(icon: icon, size: 20)
+                .rotationEffect(.degrees(turn))
+                .foregroundStyle(tint)
+                .frame(width: 44, height: 44)
+                .contentShape(Circle())
         }
         .buttonStyle(PressFade())
         .accessibilityLabel(label)
     }
 
-    private func noticePill(_ text: String) -> some View {
-        Text(text)
-            .font(Theme.ui(12))
-            .foregroundStyle(palette.warn)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-            .background(Capsule().fill(palette.raised))
-            .overlay(Capsule().strokeBorder(palette.border, lineWidth: 1))
+    /// One word for what the call is doing, or the work the agent has gone off to do.
+    private var stateLine: some View {
+        Group {
+            if let work = call.statusText, !work.isEmpty {
+                HStack(spacing: 8) {
+                    Text(work).font(Theme.ui(12.5)).foregroundStyle(palette.secondary).lineLimit(1)
+                    WorkingDots()
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(Capsule().fill(palette.raised))
+                .overlay(Capsule().strokeBorder(palette.borderStrong, lineWidth: 1))
+            } else {
+                Text(call.phase.label).font(Theme.ui(13.5, .medium)).foregroundStyle(palette.tertiary)
+            }
+        }
+        .frame(minHeight: 30)
+        .padding(.horizontal, 30)
     }
 
-    private var phaseColor: Color {
-        switch call.phase {
-        case .listening, .unknown: palette.ink
-        case .thinking: palette.warn
-        case .speaking: palette.accent
-        case .bargeIn: palette.live
-        case .muted: palette.tertiary
+    private var captions: some View {
+        VStack(spacing: 8) {
+            if call.captionsOn, let now = call.captionNow, !now.isEmpty {
+                if let before = call.captionPrev, !before.isEmpty {
+                    Text(before).font(Theme.ui(13.5)).foregroundStyle(palette.tertiary).lineLimit(1)
+                }
+                Text(now).font(Theme.ui(17)).lineSpacing(3).foregroundStyle(palette.ink).lineLimit(4)
+            }
         }
+        .multilineTextAlignment(.center)
+        .frame(maxWidth: .infinity, minHeight: 74, alignment: .bottom)
+        .padding(.horizontal, 30)
+    }
+
+    private var controls: some View {
+        HStack(spacing: 34) {
+            control(
+                call.muted ? Icons.micOff : Icons.mic,
+                call.muted ? String(localized: "Unmute") : String(localized: "Mute"),
+                fill: call.muted ? palette.ink : palette.raised, edge: call.muted ? .clear : palette.borderStrong,
+                tint: call.muted ? palette.ground : palette.ink, action: onToggleMute)
+            control(
+                Icons.message, String(localized: "Chat"), fill: palette.raised, edge: palette.borderStrong,
+                tint: palette.ink, action: onMinimize)
+            control(
+                Icons.close, String(localized: "End"), fill: palette.danger, edge: .clear, tint: palette.sunken,
+                action: onEnd)
+        }
+        .padding(.top, 28)
+    }
+
+    private func control(
+        _ icon: IconDef, _ label: String, fill: Color, edge: Color, tint: Color, action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            VStack(spacing: 8) {
+                IconView(icon: icon, size: 24)
+                    .foregroundStyle(tint)
+                    .frame(width: 62, height: 62)
+                    .background(Circle().fill(fill))
+                    .overlay(Circle().strokeBorder(edge, lineWidth: 1))
+                Text(label).font(Theme.ui(11.5, .medium)).foregroundStyle(palette.tertiary)
+            }
+        }
+        .buttonStyle(PressFade())
+        .accessibilityLabel(label)
     }
 }
 
-/// Slim floating/docked call bar shown when a Live Voice Call is minimized so the user can browse chats & Asks.
-struct VoiceMinimizedBar: View {
+private struct WorkingDots: View {
     @Environment(\.palette) private var palette
-    let call: VoiceCallSessionState
-    let onOpen: () -> Void
-    let onToggleMute: () -> Void
-    let onEnd: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
-        HStack(spacing: 10) {
-            Button(action: onOpen) {
-                HStack(spacing: 10) {
-                    VoiceWaveformBars(
-                        heights: [5, 11, 14, 8, 5],
-                        barWidth: 2,
-                        gap: 1.8,
-                        color: call.muted ? palette.tertiary : palette.live,
-                        active: !call.muted,
-                        rmsLevel: call.rmsLevel
-                    )
-                    .frame(height: 16)
-
-                    VStack(alignment: .leading, spacing: 1) {
-                        HStack(spacing: 6) {
-                            Text(call.displayAgentName)
-                                .font(Theme.ui(13, .semibold))
-                                .foregroundStyle(palette.ink)
-                                .lineLimit(1)
-                            TimelineView(.periodic(from: .now, by: 1.0)) { _ in
-                                Text(formatVoiceElapsed(call.elapsedMs))
-                                    .font(Theme.mono(11))
-                                    .foregroundStyle(palette.tertiary)
-                            }
-                        }
-                        Text(call.statusText ?? call.phase.label)
-                            .font(Theme.ui(11.5))
-                            .foregroundStyle(palette.secondary)
-                            .lineLimit(1)
-                    }
-                    Spacer(minLength: 4)
+        TimelineView(.animation(minimumInterval: 1 / 20, paused: reduceMotion)) { timeline in
+            let seconds = timeline.date.timeIntervalSinceReferenceDate
+            HStack(spacing: 3) {
+                ForEach(0..<3, id: \.self) { dot in
+                    let wave = 0.5 + 0.5 * sin(seconds * 5.2 - Double(dot) * 1.05)
+                    Circle()
+                        .fill(palette.accent)
+                        .frame(width: 4, height: 4)
+                        .opacity(reduceMotion ? 0.7 : 0.25 + 0.75 * wave)
                 }
-                .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Return to live voice call with \(call.displayAgentName)")
-
-            Button(action: onToggleMute) {
-                Image(systemName: call.muted ? "mic.slash.fill" : "mic.fill")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(call.muted ? palette.warn : palette.secondary)
-                    .frame(width: 32, height: 32)
-                    .background(Circle().fill(palette.raised))
-                    .overlay(Circle().strokeBorder(palette.border, lineWidth: 1))
-            }
-            .buttonStyle(PressFade())
-            .accessibilityLabel(call.muted ? "Unmute" : "Mute")
-
-            Button(action: onEnd) {
-                Image(systemName: "xmark")
-                    .font(.system(size: 12, weight: .bold))
-                    .foregroundStyle(.white)
-                    .frame(width: 32, height: 32)
-                    .background(Circle().fill(palette.danger))
-            }
-            .buttonStyle(PressFade())
-            .accessibilityLabel("End live call")
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(shape.fill(palette.composer))
-        .overlay(shape.strokeBorder(palette.borderStrong, lineWidth: 1))
-        .shadow(color: .black.opacity(0.35), radius: 12, y: 4)
+        .accessibilityHidden(true)
     }
 }
