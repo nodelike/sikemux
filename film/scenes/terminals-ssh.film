@@ -1,4 +1,4 @@
-# A terminal over SSH, picked from Connect…, that an agent reads and suggests a command for.
+# A terminal over SSH, picked from New SSH terminal, that an agent reads and suggests a command for.
 stage 1440 900
 window 1440 900
 prefer starAsked true
