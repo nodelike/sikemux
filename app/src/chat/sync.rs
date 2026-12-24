@@ -571,6 +571,7 @@ mod tests {
     use sikemux_view::chat::{ChatCapabilities, ChatConnection, ChatHead};
     use sikemux_view::device::DeviceView;
     use sikemux_view::layout::{Layout, Pane, PaneKind, ProjectLayout, Tab};
+    use sikemux_view::prefs::Motion;
     use sikemux_wire::protocol::{ChatAttachment, ChatMark};
     use tokio::sync::mpsc;
 
@@ -836,23 +837,20 @@ mod tests {
         );
     }
 
-    /// Row `at` of one long running turn, whose work is thoughts but for a failed call every
-    /// `fails` rows, which stays out of the fold.
-    fn worked(at: u64, fails: u64) -> serde_json::Value {
-        let part = match at.is_multiple_of(fails) {
-            true => json!({
-                "kind": "tool",
-                "id": format!("p{at}"),
-                "tool": {
-                    "toolCallId": format!("p{at}"),
-                    "title": "read",
-                    "status": "failed",
-                    "row": { "action": "read", "target": "a.rs", "family": "files" },
-                },
-                "failure": "No such file",
-            }),
-            false => json!({ "kind": "thought", "id": format!("p{at}"), "text": "Hm." }),
+    /// Row `at` of one long running turn, whose work is thoughts but for a line the agent wrote
+    /// every `writes` rows, which stays out of the fold.
+    fn worked(at: u64, writes: u64) -> serde_json::Value {
+        let (kind, text) = match at.is_multiple_of(writes) {
+            true => ("text", "Reading on."),
+            false => ("thought", "Hm."),
         };
+        row(
+            at,
+            json!({ "kind": kind, "id": format!("p{at}"), "text": text }),
+        )
+    }
+
+    fn row(at: u64, part: serde_json::Value) -> serde_json::Value {
         json!({ "id": format!("m{at}"), "role": "assistant", "parts": [part], "fromEvent": at })
     }
 
@@ -861,19 +859,30 @@ mod tests {
         updates: &mpsc::UnboundedSender<Update>,
         whole: u64,
         held: u64,
-        fails: u64,
+        writes: u64,
         window: &mut VisualTestContext,
     ) {
-        let head = ChatHead {
-            connection: ChatConnection::Ready,
-            running: true,
-            ..ChatHead::default()
-        };
         updates
             .send(Update::Connected("test".into()))
             .expect("connected");
         let from = whole - held;
-        let rows: Vec<_> = (from..whole).map(|at| worked(at, fails)).collect();
+        let rows = (from..whole).map(|at| worked(at, writes)).collect();
+        attach(updates, true, rows, (from > 0).then_some(from), window);
+    }
+
+    /// Hands the chat `rows`, as the core does when it attaches.
+    fn attach(
+        updates: &mpsc::UnboundedSender<Update>,
+        running: bool,
+        rows: Vec<serde_json::Value>,
+        older_before: Option<u64>,
+        window: &mut VisualTestContext,
+    ) {
+        let head = ChatHead {
+            connection: ChatConnection::Ready,
+            running,
+            ..ChatHead::default()
+        };
         updates
             .send(Update::Chat(
                 "worker-1".into(),
@@ -882,7 +891,7 @@ mod tests {
                         "head": head,
                         "rows": rows,
                         "subagents": {},
-                        "olderBefore": (from > 0).then_some(from),
+                        "olderBefore": older_before,
                     }),
                     mark: ChatMark {
                         feed: "f1".into(),
@@ -898,7 +907,7 @@ mod tests {
     fn answer_older(
         updates: &mpsc::UnboundedSender<Update>,
         asked: &mut mpsc::UnboundedReceiver<Ask>,
-        fails: u64,
+        writes: u64,
         most: usize,
         window: &mut VisualTestContext,
     ) -> usize {
@@ -910,7 +919,7 @@ mod tests {
             };
             let from = before.saturating_sub(15);
             let page = serde_json::from_value(json!({
-                "rows": (from..before).map(|at| worked(at, fails)).collect::<Vec<_>>(),
+                "rows": (from..before).map(|at| worked(at, writes)).collect::<Vec<_>>(),
                 "olderBefore": (from > 0).then_some(from),
             }))
             .expect("page");
@@ -998,5 +1007,75 @@ mod tests {
             assert_eq!(reading.live_work.as_deref(), Some("m3001"));
             assert!(!reading.live_open, "the next message's work starts folded");
         });
+    }
+
+    /// How many calls the transcript draws.
+    fn calls_drawn(window: &mut VisualTestContext) -> usize {
+        settle(window);
+        window.update(|window, _| {
+            let mut calls: Vec<String> = (gpui_base::test_support::snapshots(window).iter())
+                .filter(|element| element.visible())
+                .filter_map(|element| Some(element.path().last()?.to_string()))
+                .filter(|id| id.starts_with("trace-call:"))
+                .collect();
+            calls.sort();
+            calls.dedup();
+            calls.len()
+        })
+    }
+
+    #[gpui::test]
+    fn failed_calls_stay_inside_a_shut_fold(cx: &mut gpui::TestAppContext) {
+        let (bench, updates, _asked, window) = chatting(cx);
+        window.update(|_, cx| crate::motion::set_motion(Motion::Off, cx));
+        updates
+            .send(Update::Connected("test".into()))
+            .expect("connected");
+        let failed = |at: u64| {
+            let id = format!("p{at}");
+            row(
+                at,
+                json!({
+                    "kind": "tool",
+                    "id": id,
+                    "tool": {
+                        "toolCallId": id,
+                        "title": "read",
+                        "status": "failed",
+                        "row": { "action": "read", "target": "a.rs", "family": "files" },
+                    },
+                    "failure": "No such file",
+                }),
+            )
+        };
+        let rows = vec![failed(0), worked(1, 2), failed(2)];
+        attach(&updates, true, rows.clone(), None, window);
+        let reader = window.update(|_, cx| {
+            let chat = bench.read(cx).chats.open.get("worker-1").expect("chat");
+            chat.reader.clone()
+        });
+        assert_eq!(calls_drawn(window), 0, "a running turn's shut fold");
+        reader.update(window, |reading, cx| {
+            reading.live_open = true;
+            cx.notify();
+        });
+        assert_eq!(calls_drawn(window), 2, "a running turn's open fold");
+
+        let fold = json!({
+            "id": "m0", "last": "m2", "from": 1, "shown": [], "calls": 2, "thought": false,
+        });
+        let folded = (rows.into_iter())
+            .map(|mut row| {
+                row["fold"] = fold.clone();
+                row
+            })
+            .collect();
+        attach(&updates, false, folded, None, window);
+        assert_eq!(calls_drawn(window), 0, "a finished turn's shut fold");
+        reader.update(window, |reading, cx| {
+            reading.opened.insert("m0".into());
+            cx.notify();
+        });
+        assert_eq!(calls_drawn(window), 2, "a finished turn's open fold");
     }
 }

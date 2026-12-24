@@ -52,11 +52,11 @@ fn is_reply_or_sent(part: &ChatPart) -> bool {
     is_reply(part) || is_sent(part)
 }
 
-/// A page the agent showed, an MCP app a call opened, a GIF it sent, a failed tool call,
-/// an account/session divider, a warning/error/closed-card notice, where a goal began or ended,
-/// a rule kept from the person's words, a decision or its Overrule, a week's count, a sign-in
-/// card, a subagent still at work and the line of background tasks that ended stay in view when
-/// the turn around them folds.
+/// A page the agent showed, an MCP app a call opened, a GIF it sent, an account/session divider,
+/// a warning/error/closed-card notice, where a goal began or ended, a rule kept from the person's
+/// words, a decision or its Overrule, a week's count, a sign-in card, a subagent still at work
+/// and the line of background tasks that ended stay in view when the turn around them folds. A
+/// call that failed folds with the rest.
 fn outlives(part: &ChatPart) -> bool {
     match part {
         ChatPart::Tool {
@@ -64,15 +64,8 @@ fn outlives(part: &ChatPart) -> bool {
             deliverables,
             app,
             gif,
-            failure,
             ..
-        } => {
-            page.is_some()
-                || deliverables.is_some()
-                || app.is_some()
-                || gif.is_some()
-                || failure.is_some()
-        }
+        } => page.is_some() || deliverables.is_some() || app.is_some() || gif.is_some(),
         ChatPart::Subagent { subagent, .. } => subagent.state == SubagentState::Running,
         ChatPart::Tasks { .. }
         | ChatPart::Account { .. }

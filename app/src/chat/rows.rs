@@ -61,7 +61,7 @@ pub(super) fn live_from(rows: &[ChatRow], running: bool) -> Option<usize> {
 }
 
 /// Parts tucked while an agent is actively streaming in `Quiet` mode until the reader clicks the
-/// live bar to expand them (replies, artifacts, failures, and system dividers always stay visible).
+/// live bar to expand them (replies, artifacts, and system dividers always stay visible).
 pub(super) fn tucked_while_live(part: &ChatPart) -> bool {
     matches!(
         part,
@@ -71,7 +71,6 @@ pub(super) fn tucked_while_live(part: &ChatPart) -> bool {
                 deliverables: None,
                 app: None,
                 gif: None,
-                failure: None,
                 ..
             }
     )
