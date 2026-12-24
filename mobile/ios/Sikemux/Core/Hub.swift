@@ -89,6 +89,15 @@ struct HostOverlayHandle {
     let rollback: @MainActor () -> Void
 }
 
+/// Resolves per-server device identity and relay directory planes for `Hub` without coupling Core to Account.
+@MainActor
+protocol ServerDeviceResolver: AnyObject {
+    func identity(for serverId: ServerId) -> Identity
+    func network(for serverId: ServerId) -> Network
+    var allIdentities: [Identity] { get }
+    var allNetworks: [Network] { get }
+}
+
 /// The paired hosts and a live connection to each one a screen is watching. The core pushes its `DeviceView`
 /// whenever it changes; nothing here polls.
 @MainActor @Observable
@@ -120,6 +129,25 @@ final class Hub {
     private(set) var devices: [PairedDevice] = []
     private(set) var loaded = false
     private(set) var problem: String?
+    /// Multi-server device & relay resolver; nil falls back to Cloud (`Identity.shared` / `Network.shared`).
+    @ObservationIgnored var deviceResolver: (any ServerDeviceResolver)?
+
+    private func serverId(for core: String) -> ServerId {
+        device(core)?.owningServerId ?? .cloud
+    }
+
+    private func identity(for core: String) -> Identity {
+        let id = serverId(for: core)
+        return deviceResolver?.identity(for: id) ?? Identity.shared
+    }
+
+    private var allIdentities: [Identity] {
+        deviceResolver?.allIdentities ?? [Identity.shared]
+    }
+
+    private var allNetworks: [Network] {
+        deviceResolver?.allNetworks ?? [Network.shared]
+    }
 
     private var hosts: [String: HostLive] = [:]
     private var nextOverlayId = 0
@@ -319,9 +347,13 @@ final class Hub {
         }
     }
 
-    /// The shared endpoint may only be torn down when no host on it is live or waiting on its own probe.
-    private func canRefreshEndpoint(excluding: Set<String> = []) -> Bool {
-        !hosts.values.contains { !excluding.contains($0.core) && ($0.status == .open || $0.probing) }
+    /// The server's endpoint may only be torn down when no host on that same server plane is live or probing.
+    private func canRefreshEndpoint(for serverId: ServerId, excluding: Set<String> = []) -> Bool {
+        !hosts.values.contains {
+            !excluding.contains($0.core)
+                && self.serverId(for: $0.core) == serverId
+                && ($0.status == .open || $0.probing)
+        }
     }
 
     /// Gives up any try under way and starts a fresh one now.
@@ -330,10 +362,12 @@ final class Hub {
         found.retrying?.cancel()
         found.attempt = 0
         found.tryingSince = Date()
-        if canRefreshEndpoint(excluding: [core]) {
-            Identity.shared.refreshDevice()
+        let owner = serverId(for: core)
+        let ownerIdentity = identity(for: core)
+        if canRefreshEndpoint(for: owner, excluding: [core]) {
+            ownerIdentity.refreshDevice()
         } else {
-            Identity.shared.notifyNetworkChange()
+            ownerIdentity.notifyNetworkChange()
         }
         open(core, again: true)
     }
@@ -404,7 +438,10 @@ final class Hub {
             guard let self, found.current === box, found.connection == nil else { return }
             Self.log.info("host \(String(found.core.prefix(8)), privacy: .public) dial stalled")
             drop(found, reason: String(localized: "The host did not answer in time."))
-            if canRefreshEndpoint(excluding: [found.core]) { Identity.shared.refreshDevice() }
+            let owner = serverId(for: found.core)
+            if canRefreshEndpoint(for: owner, excluding: [found.core]) {
+                identity(for: found.core).refreshDevice()
+            }
         }
         Task { [weak self] in await self?.connect(found, box) }
     }
@@ -416,10 +453,10 @@ final class Hub {
                 if let showcase = Showcase.current {
                     connection = ShowcaseConnection(showcase, listener: box)
                 } else {
-                    connection = try await Identity.shared.device().connect(core: found.core, listener: box)
+                    connection = try await identity(for: found.core).device().connect(core: found.core, listener: box)
                 }
             #else
-                connection = try await Identity.shared.device().connect(core: found.core, listener: box)
+                connection = try await identity(for: found.core).device().connect(core: found.core, listener: box)
             #endif
         } catch {
             if found.current === box { drop(found, reason: Sikemux.problem(error), error: error) }
@@ -604,7 +641,10 @@ final class Hub {
     /// Drops a connection that may be dead and makes a new one now, as on a fresh start.
     private func reconnect(_ found: HostLive, reason: String) {
         close(found, reason: reason)
-        if canRefreshEndpoint(excluding: [found.core]) { Identity.shared.refreshDevice() }
+        let owner = serverId(for: found.core)
+        if canRefreshEndpoint(for: owner, excluding: [found.core]) {
+            identity(for: found.core).refreshDevice()
+        }
         found.attempt = 0
         found.tryingSince = Date()
         open(found.core, again: true)
@@ -632,7 +672,7 @@ final class Hub {
             for found in hosts.values {
                 close(found, reason: String(localized: "Paused while the app is away."))
             }
-            Identity.shared.goOffline()
+            for id in allIdentities { id.goOffline() }
         }
     }
 
@@ -644,12 +684,12 @@ final class Hub {
         let wasAway = away || elapsed > Self.awayAfter
         away = false
         Self.log.info("resume after \(Int(elapsed * 1000))ms (away=\(wasAway))")
-        Network.shared.askAgain()
+        for net in allNetworks { net.askAgain() }
         if wasAway {
             for found in hosts.values where found.connection != nil {
                 close(found, reason: String(localized: "Reconnecting."))
             }
-            Identity.shared.refreshDevice()
+            for id in allIdentities { id.refreshDevice() }
             for found in hosts.values {
                 guard found.watchers > 0 else { continue }
                 if case .closed(_, .unpaired) = found.status { continue }
@@ -660,7 +700,7 @@ final class Hub {
             return
         }
         tellForeground(true)
-        Identity.shared.notifyNetworkChange()
+        for id in allIdentities { id.notifyNetworkChange() }
         var toOpen: [HostLive] = []
         for found in hosts.values {
             if let connection = found.connection {
@@ -671,10 +711,11 @@ final class Hub {
             if case .closed(_, .unpaired) = found.status { continue }
             toOpen.append(found)
         }
-        if toOpen.contains(where: { $0.current != nil }),
-            canRefreshEndpoint(excluding: Set(toOpen.map(\.core)))
-        {
-            Identity.shared.refreshDevice()
+        let excluded = Set(toOpen.map(\.core))
+        for server in Set(toOpen.filter { $0.current != nil }.map { serverId(for: $0.core) }) {
+            if canRefreshEndpoint(for: server, excluding: excluded) {
+                (deviceResolver?.identity(for: server) ?? Identity.shared).refreshDevice()
+            }
         }
         for found in toOpen {
             found.attempt = 0
@@ -687,7 +728,7 @@ final class Hub {
         defer { lastPath = key }
         guard lastPath != nil, key != lastPath, status == .satisfied, !away, !backgrounded else { return }
         Self.log.info("network changed (\(key, privacy: .public))")
-        Identity.shared.notifyNetworkChange()
+        for id in allIdentities { id.notifyNetworkChange() }
         var toOpen: [HostLive] = []
         for found in hosts.values {
             if let connection = found.connection {
@@ -696,7 +737,12 @@ final class Hub {
                 toOpen.append(found)
             }
         }
-        if !toOpen.isEmpty, canRefreshEndpoint(excluding: Set(toOpen.map(\.core))) { Identity.shared.refreshDevice() }
+        let excluded = Set(toOpen.map(\.core))
+        for server in Set(toOpen.map { serverId(for: $0.core) }) {
+            if canRefreshEndpoint(for: server, excluding: excluded) {
+                (deviceResolver?.identity(for: server) ?? Identity.shared).refreshDevice()
+            }
+        }
         for found in toOpen {
             found.attempt = 0
             open(found.core, again: true)

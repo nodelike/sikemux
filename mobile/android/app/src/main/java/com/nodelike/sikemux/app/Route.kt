@@ -3,6 +3,8 @@ package com.nodelike.sikemux.app
 import android.net.Uri
 import androidx.compose.runtime.Immutable
 import com.nodelike.sikemux.core.FoundLine
+import com.nodelike.sikemux.core.ServerInvite
+import com.nodelike.sikemux.core.ServerInviteUri
 import com.nodelike.sikemux.home.HomeTab
 
 @Immutable
@@ -44,11 +46,13 @@ sealed interface Route {
 
     data class HostSignIn(
         val code: String? = null,
+        val serverOrigin: String? = null,
     ) : Route
 
     data class ShareChat(
         val shareId: String,
         val key: String?,
+        val serverOrigin: String? = null,
     ) : Route
 
     data object DeleteAccount : Route
@@ -65,6 +69,10 @@ internal sealed interface DeepLinkTarget {
     ) : DeepLinkTarget
 
     data object OpenStash : DeepLinkTarget
+
+    data class OpenServerInvite(
+        val invite: ServerInvite,
+    ) : DeepLinkTarget
 }
 
 internal object DeepLinkParser {
@@ -99,13 +107,21 @@ internal object DeepLinkParser {
                         projectId = uri.getQueryParameter("project"),
                     ),
                 )
-            "host-sign-in" -> DeepLinkTarget.OpenRoute(Route.HostSignIn(code = uri.getQueryParameter("code")))
+            "server" -> ServerInviteUri.parse(uri.toString())?.let(DeepLinkTarget::OpenServerInvite)
+            "host-sign-in" ->
+                DeepLinkTarget.OpenRoute(
+                    Route.HostSignIn(
+                        code = uri.getQueryParameter("code"),
+                        serverOrigin = ServerInviteUri.extractServerOrigin(uri.toString()),
+                    ),
+                )
             "delete-account" -> DeepLinkTarget.OpenRoute(Route.DeleteAccount)
             "sign-in" -> DeepLinkTarget.OpenRoute(Route.SignIn)
             "share" -> {
                 val id = segments.firstOrNull()?.takeIf { it.isNotBlank() } ?: return null
                 val key = uri.fragment?.takeIf { it.isNotBlank() } ?: uri.getQueryParameter("key")
-                DeepLinkTarget.OpenRoute(Route.ShareChat(shareId = id, key = key))
+                val origin = ServerInviteUri.extractServerOrigin(uri.toString())
+                DeepLinkTarget.OpenRoute(Route.ShareChat(shareId = id, key = key, serverOrigin = origin))
             }
             "device" -> parseDeviceLink(segments, uri)
             else -> null

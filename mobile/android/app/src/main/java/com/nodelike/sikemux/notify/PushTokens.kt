@@ -7,6 +7,7 @@ import com.google.firebase.messaging.FirebaseMessaging
 import com.nodelike.sikemux.auth.AccountApi
 import com.nodelike.sikemux.auth.AccountProblem
 import com.nodelike.sikemux.core.DeviceIdentityStore
+import com.nodelike.sikemux.core.ServerId
 import com.nodelike.sikemux.core.WireJson
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
@@ -55,8 +56,11 @@ class PushTokens(
     private val identityStore: DeviceIdentityStore,
     private val prefs: NotifyPrefsStore,
     private val scope: CoroutineScope,
+    private val serverId: ServerId = ServerId.CLOUD,
+    private val pushAllowed: () -> Boolean = { true },
 ) {
     private val stored = context.getSharedPreferences(FILE, Context.MODE_PRIVATE)
+    private val sentKey = if (serverId.isCloud) SENT else "$SENT.${serverId.value}"
     private val syncing = Mutex()
     private val app = if (context.packageName.endsWith(".dev")) "dev" else "production"
 
@@ -74,21 +78,21 @@ class PushTokens(
     suspend fun sync() =
         syncing.withLock {
             val sent = readSent()
-            val wanted = prefs.choice.value == NotifyChoice.ON && Notifier.allowed(context)
+            val wanted = pushAllowed() && prefs.choice.value == NotifyChoice.ON && Notifier.allowed(context)
             if (!wanted) {
                 if (sent != null) stop()
                 return@withLock
             }
             val device = identityStore.deviceIdentity()
             val id = device.id()
-            NotifyKeys(context).phone = id
+            if (serverId.isCloud) NotifyKeys(context).phone = id
             val token = FirebaseMessaging.getInstance().token.awaited()
             val next = SentToken(id, sha256(token), app, System.currentTimeMillis())
             if (sent?.stillGood(next, next.at) == true) return@withLock
             val nonce = api.challenge().nonce
             val registration = PushRegistration("fcm", token, app, nonce, device.signPush(nonce, next.tokenSha256))
             api.send("PUT", "/v1/devices/$id/push", AccountApi.encode(PushRegistration.serializer(), registration))
-            stored.edit { putString(SENT, AccountApi.encode(SentToken.serializer(), next).toString()) }
+            stored.edit { putString(sentKey, AccountApi.encode(SentToken.serializer(), next).toString()) }
         }
 
     /** Takes this phone's token off the server; throws when the server can't be reached, so signing out can ask first. */
@@ -99,28 +103,30 @@ class PushTokens(
         } catch (problem: AccountProblem) {
             if (problem.status != AccountProblem.NOT_FOUND) throw problem
         }
-        stored.edit { remove(SENT) }
+        stored.edit { remove(sentKey) }
     }
 
     /** Forgets everything notifications kept here, as signing out does, and has the system drop its token. */
     fun forget() {
-        LiveAgents(context).forget()
-        Notifier(context).cancelAll()
-        stored.edit { remove(SENT) }
-        FirebaseMessaging.getInstance().deleteToken()
+        if (serverId.isCloud) {
+            LiveAgents(context).forget()
+            Notifier(context).cancelAll()
+            FirebaseMessaging.getInstance().deleteToken()
+        }
+        stored.edit { remove(sentKey) }
     }
 
     /** The server drops a phone's token when the phone leaves the account, so one sent before it was added goes again. */
     fun phoneAdded(createdAtMs: Long) {
         val sent = readSent() ?: return
         if (sent.at < createdAtMs) {
-            stored.edit { remove(SENT) }
+            stored.edit { remove(sentKey) }
             syncSoon()
         }
     }
 
     private fun readSent(): SentToken? =
-        stored.getString(SENT, null)?.let { text ->
+        stored.getString(sentKey, null)?.let { text ->
             try {
                 WireJson.decodeFromString(SentToken.serializer(), text)
             } catch (_: IllegalArgumentException) {

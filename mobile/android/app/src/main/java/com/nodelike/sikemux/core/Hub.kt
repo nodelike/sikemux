@@ -29,6 +29,7 @@ class Hub(
     private val mainDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
     private val defaultDispatcher: CoroutineDispatcher = Dispatchers.Default,
     private val clockMs: () -> Long = System::currentTimeMillis,
+    private val deviceResolver: ServerDeviceResolver = SingleServerDeviceResolver(identityStore, relayDirectory),
 ) : Closeable {
     private val _paired = MutableStateFlow(PairedHostsState())
     val paired: StateFlow<PairedHostsState> = _paired.asStateFlow()
@@ -48,9 +49,8 @@ class Hub(
 
     private val platformBridge =
         HubPlatformBridge(
-            identityStore = identityStore,
+            deviceResolver = deviceResolver,
             keptView = keptView,
-            relayDirectory = relayDirectory,
             networkMonitor = networkMonitor,
             scope = scope,
             mainDispatcher = mainDispatcher,
@@ -71,7 +71,7 @@ class Hub(
                 canRefreshEndpoint(hosts.values, excluding)
 
             override fun refreshEndpoint() {
-                identityStore.refreshDevice()
+                deviceResolver.allIdentityStores().forEach { it.refreshDevice() }
             }
 
             override suspend fun dial(
@@ -82,7 +82,8 @@ class Hub(
                 return if (activeShowcase != null) {
                     ShowcaseConnection(activeShowcase, core, listener, scope, defaultDispatcher)
                 } else {
-                    identityStore.device().connect(core = core, listener = listener)
+                    val serverId = device(core)?.owningServerId ?: ServerId.CLOUD
+                    deviceResolver.identityStoreFor(serverId).device().connect(core = core, listener = listener)
                 }
             }
 
@@ -241,11 +242,8 @@ class Hub(
         found.retryJob?.cancel()
         found.attempt = 0
         found.tryingSinceMs = clockMs()
-        if (canRefreshEndpoint(hosts.values, setOf(core))) {
-            identityStore.refreshDevice()
-        } else {
-            identityStore.notifyNetworkChange()
-        }
+        val store = deviceResolver.identityStoreFor(device(core)?.owningServerId ?: ServerId.CLOUD)
+        if (canRefreshEndpoint(hosts.values, setOf(core))) store.refreshDevice() else store.notifyNetworkChange()
         found.open(again = true)
     }
 

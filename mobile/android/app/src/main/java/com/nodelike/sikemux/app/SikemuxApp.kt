@@ -23,6 +23,8 @@ class SikemuxApp : Application(), NotifyGraph, StashGraph {
     override val stashApi: StashApi get() = container.stashApi
     override val stashStore: StashStore get() = container.stashStore
 
+    override fun stashApiForHost(hostKey: String?): StashApi = container.stashApiForHost(hostKey)
+
     override fun onCreate() {
         super.onCreate()
         container = AppContainer(this)

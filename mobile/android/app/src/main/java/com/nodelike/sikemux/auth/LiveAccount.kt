@@ -61,7 +61,9 @@ class LiveAccount(
         wake.trySend(Unit)
     }
 
-    fun forgetCursor() = secrets.write(CURSOR, null)
+    private val cursorKey: String = config.secretKey(CURSOR)
+
+    fun forgetCursor() = secrets.write(cursorKey, null)
 
     private suspend fun loop() {
         while (!ended) {
@@ -156,9 +158,9 @@ class LiveAccount(
         socket: WebSocket,
         events: List<AccountEvent>,
     ): Boolean {
-        val mark = secrets.read(CURSOR)?.toLongOrNull() ?: 0L
+        val mark = secrets.read(cursorKey)?.toLongOrNull() ?: 0L
         val news = readLiveEvents(events, mark, signer.key, now())
-        if (news.mark > mark) secrets.write(CURSOR, news.mark.toString())
+        if (news.mark > mark) secrets.write(cursorKey, news.mark.toString())
         events.maxOfOrNull { it.id }?.takeIf { it > 0 }?.let { socket.send(liveAck(it)) }
         if (news.hostsChanged) listener.hostsChanged()
         if (news.stashChanged) listener.stashChanged()

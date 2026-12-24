@@ -40,6 +40,7 @@ fun problemText(error: Throwable): String = error.message ?: "Something went wro
 
 object ApiCode {
     const val ADDRESS_PROVEN = "address_proven"
+    const val DEVICE_PENDING_APPROVAL = "device_pending_approval"
     const val SAME_ACCOUNT = "same_account"
     const val UNAUTHORIZED = "unauthorized"
 }

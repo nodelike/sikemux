@@ -3,9 +3,10 @@ import Network
 import Observation
 
 /// How far adding this phone to the account has got, so a screen can say why it stopped.
-enum AccountStatus: Equatable {
+enum AccountStatus: Equatable, Sendable {
     case registering
     case registered
+    case pendingApproval(message: String)
     case failed(problem: String, retrying: Bool)
     case deleting(deletesAt: String)
 }
@@ -103,7 +104,9 @@ final class AccountSession {
 
     private func network(_ online: Bool) {
         defer { wasOnline = online }
-        guard online, !wasOnline, userId != nil else { return }
+        guard online, !wasOnline else { return }
+        ServerRegistry.shared.networkBackAll()
+        guard userId != nil else { return }
         if !registered { return retryNow() }
         live?.nudge()
         AccountHosts.shared.retry()
@@ -149,6 +152,10 @@ final class AccountSession {
                 }
                 let problem = error as? ApiProblem
                 if problem?.code == .addressProven { return later { Fold.shared.askAgain() } }
+                if problem?.code == .devicePendingApproval {
+                    status = .pendingApproval(message: problem!.message)
+                    return
+                }
                 let retryable = problem == nil || problem!.unreachable || problem!.status == 429
                 status = .failed(problem: Sikemux.problem(error), retrying: retryable)
                 guard retryable else { return }
@@ -198,17 +205,21 @@ extension RevokeReason {
     }
 }
 
-/// The hosts on the account, read on signing in and again whenever the live connection hears one change.
+/// The hosts across signed-in accounts, read on signing in and again whenever a live connection hears one change.
 @MainActor @Observable
 final class AccountHosts {
     static let shared = AccountHosts()
 
     private(set) var hosts: [WireDevice] = []
+    /// Cloud hosts only, before merging additional self-hosted server planes.
+    private(set) var cloudHosts: [WireDevice] = []
     /// The server has answered since signing in.
     private(set) var loaded = false
     /// Why the last read failed, while it has.
     private(set) var problem: String?
     @ObservationIgnored private var reading = 0
+    @ObservationIgnored private var cloudLoaded = false
+    @ObservationIgnored private var externalHosts: [WireDevice] = []
 
     func read() {
         reading += 1
@@ -217,9 +228,11 @@ final class AccountHosts {
             do {
                 let found = try await AccountCalls.hosts()
                 guard current == reading else { return }
-                hosts = found
-                loaded = true
+                cloudHosts = found
+                cloudLoaded = true
                 problem = nil
+                recompute()
+                ServerRegistry.shared.syncSnapshot()
                 HostJoins.shared.joinNew()
             } catch {
                 guard current == reading else { return }
@@ -230,14 +243,32 @@ final class AccountHosts {
 
     /// Reads the hosts again, unless the last read worked; the live connection keeps a good list current.
     func retry() {
-        if !loaded || problem != nil { read() }
+        if !cloudLoaded || problem != nil { read() }
+    }
+
+    /// Merges hosts from additional self-hosted `ServerRegistry` planes so existing screens see every host.
+    func setExternalHosts(_ extra: [WireDevice]) {
+        externalHosts = extra
+        recompute()
     }
 
     fileprivate func clear() {
         reading += 1
-        hosts = []
-        loaded = false
+        cloudHosts = []
+        cloudLoaded = false
         problem = nil
+        recompute()
+        ServerRegistry.shared.syncSnapshot()
+    }
+
+    private func recompute() {
+        var seen = Set<String>()
+        var merged: [WireDevice] = []
+        for host in cloudHosts + externalHosts where seen.insert(host.key).inserted {
+            merged.append(host)
+        }
+        hosts = merged
+        loaded = cloudLoaded || !externalHosts.isEmpty
     }
 }
 
@@ -256,20 +287,30 @@ enum Leave {
         if let leaving { return await leaving.value }
         let run = Task {
             AccountSession.shared.follow(nil)
-            await Notify.shared.forget()
-            ShareExtension.signOut()
-            Glances.signOut()
-            StashStore.shared.forget()
-            await Lock.shared.turnOff()
+            let othersSignedIn = ServerRegistry.shared.planes.contains { !$0.serverId.isCloud && $0.isSignedIn }
+            if othersSignedIn {
+                await Notify.shared.forget(serverId: .cloud)
+            } else {
+                await Notify.shared.forget()
+                ShareExtension.signOut()
+                Glances.signOut()
+                StashStore.shared.forget()
+                await Lock.shared.turnOff()
+            }
             await withTaskGroup(of: Void.self) { group in
-                for device in Hub.shared.devices {
+                for device in Hub.shared.devices where device.owningServerId.isCloud {
                     group.addTask { await Hub.shared.forget(device.core) }
                 }
             }
-            LiveAccount.forgetCursor()
+            LiveAccount.forgetCursor(for: .cloud)
             if !confirmed { await Identity.shared.rotateKey() }
             await Account.shared.signOut()
-            Router.shared.root()
+            ServerRegistry.shared.syncSnapshot()
+            if othersSignedIn {
+                ShareExtension.signIn()
+            } else {
+                Router.shared.root()
+            }
         }
         leaving = run
         await run.value

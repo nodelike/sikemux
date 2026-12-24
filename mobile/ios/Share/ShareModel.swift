@@ -33,6 +33,8 @@ final class ShareModel: ObservableObject {
     /// Called once the confirmation has shown, to close the sheet.
     var onFinish: (() -> Void)?
     private(set) var chiefs: [ShareSnapshot.Chief] = []
+    private var defaultApiUrl: String?
+    private var defaultKeyHex: String?
     private var upload: StashUpload?
     private var lastSend: (() -> Void)?
     private var pendingInputs: [NSExtensionItem] = []
@@ -60,6 +62,8 @@ final class ShareModel: ObservableObject {
             phase = .signedOut
             return
         }
+        self.defaultApiUrl = snapshot.apiUrl
+        self.defaultKeyHex = key
         self.upload = upload
         chiefs = snapshot.locked ? [] : snapshot.chiefs
         if snapshot.locked {
@@ -123,10 +127,15 @@ final class ShareModel: ObservableObject {
         if case .link(let url)? = items.first { await describe(url) }
     }
 
-    func send(to target: StashTarget?, done: (title: String, detail: String)) {
-        lastSend = { [weak self] in self?.send(to: target, done: done) }
+    func send(
+        to target: StashTarget?,
+        apiUrl: String? = nil,
+        serverId: String? = nil,
+        done: (title: String, detail: String)
+    ) {
+        lastSend = { [weak self] in self?.send(to: target, apiUrl: apiUrl, serverId: serverId, done: done) }
         guard case .ready = phase else { return }
-        start(target: target, done: done)
+        start(target: target, apiUrl: apiUrl, serverId: serverId, done: done)
     }
 
     /// Sends again after a failed send; nil when nothing was sent, as a share that could not be read has nothing to send.
@@ -150,6 +159,8 @@ final class ShareModel: ObservableObject {
             : String(localized: "Unsent, in \(chief.project)")
         send(
             to: StashTarget(hostKey: chief.host, chatId: chief.chatId),
+            apiUrl: chief.apiUrl,
+            serverId: chief.serverId,
             done: (String(localized: "Added to @Chief's draft"), detail))
     }
 
@@ -167,8 +178,36 @@ final class ShareModel: ObservableObject {
         }
     }
 
-    private func start(target: StashTarget?, done: (title: String, detail: String)) {
-        guard let upload else { return }
+    private func resolveUpload(apiUrl: String?, serverId: String?) -> StashUpload? {
+        if let apiUrl {
+            let keyHex: String? =
+                if let serverId, !serverId.isEmpty {
+                    StashShared.key(serverId: serverId)
+                } else if apiUrl == defaultApiUrl {
+                    defaultKeyHex
+                } else {
+                    nil
+                }
+            guard let keyHex, let scoped = StashUpload(api: apiUrl, keyHex: keyHex) else {
+                phase = .signedOut
+                return nil
+            }
+            if apiUrl != defaultApiUrl || keyHex != defaultKeyHex {
+                upload?.invalidate()
+                upload = scoped
+            }
+            return scoped
+        }
+        return upload
+    }
+
+    private func start(
+        target: StashTarget?,
+        apiUrl: String?,
+        serverId: String?,
+        done: (title: String, detail: String)
+    ) {
+        guard let upload = resolveUpload(apiUrl: apiUrl, serverId: serverId) else { return }
         let items = sendable
         guard !items.isEmpty else { return }
         let note = note.trimmingCharacters(in: .whitespacesAndNewlines)

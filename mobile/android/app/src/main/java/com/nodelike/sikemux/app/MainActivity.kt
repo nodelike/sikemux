@@ -67,9 +67,10 @@ class MainActivity : FragmentActivity() {
         super.onResume()
         container.setForegroundActivity(this)
         container.providerSignIn.resumed()
+        container.serverRegistry.resumedOidc()
         if (!container.showcaseMode.value) {
             container.lockStore.onAppForeground()
-            container.accountStore.foreground()
+            container.serverRegistry.foregroundAll()
             container.updateController.onForegroundResume()
             container.syncNotifications()
         }
@@ -87,7 +88,7 @@ class MainActivity : FragmentActivity() {
     override fun onStop() {
         if (!container.showcaseMode.value) {
             container.lockStore.onAppBackground()
-            container.accountStore.background()
+            container.serverRegistry.backgroundAll()
         }
         container.hub.onAppBackground()
         super.onStop()
@@ -101,6 +102,7 @@ class MainActivity : FragmentActivity() {
         }
         val uri = intent?.data ?: return
         if (container.providerSignIn.handBack(uri)) return
+        if (container.serverRegistry.handBackOidc(uri)) return
         container.router.openUri(uri)
     }
 

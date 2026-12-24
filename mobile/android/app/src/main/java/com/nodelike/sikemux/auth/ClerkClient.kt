@@ -53,7 +53,9 @@ class ClerkClient(
 
     @Volatile private var minted = 0L
 
-    val hasClientToken: Boolean get() = secrets.read(CLIENT_TOKEN) != null
+    private val clientTokenKey: String = config.secretKey(CLIENT_TOKEN)
+
+    val hasClientToken: Boolean get() = secrets.read(clientTokenKey) != null
 
     suspend fun call(
         method: String,
@@ -80,13 +82,13 @@ class ClerkClient(
                     .url(url)
                     .method(method, body)
                     .header("x-mobile", "1")
-                    .apply { secrets.read(CLIENT_TOKEN)?.let { header("Authorization", it) } }
+                    .apply { secrets.read(clientTokenKey)?.let { header("Authorization", it) } }
                     .build()
             val (status, text) =
                 try {
                     http.await(request, ioDispatcher) { response ->
                         val clientToken = response.header("Authorization")
-                        if (!clientToken.isNullOrEmpty()) secrets.write(CLIENT_TOKEN, clientToken)
+                        if (!clientToken.isNullOrEmpty()) secrets.write(clientTokenKey, clientToken)
                         response.code to response.body?.string().orEmpty()
                     }
                 } catch (error: IOException) {
@@ -131,7 +133,7 @@ class ClerkClient(
 
     fun forget() {
         cached = null
-        secrets.write(CLIENT_TOKEN, null)
+        secrets.write(clientTokenKey, null)
     }
 
     companion object {

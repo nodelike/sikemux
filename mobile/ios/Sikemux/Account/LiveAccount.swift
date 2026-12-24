@@ -15,12 +15,18 @@ final class LiveAccount {
         var gone: (RevokeReason) -> Void
     }
 
-    private static let cursorItem = "sikemux.account-event"
+    private static let cursorItemPrefix = "sikemux.account-event"
     /// How long after a device joins the account the person still hears of it; a phone back from days offline is not
     /// told of every one.
     private static let newsFor: TimeInterval = 10 * 60
 
     private let handlers: Handlers
+    private let serverId: ServerId
+    private let apiUrl: URL
+    private let identity: Identity
+    private let tokenProvider: @MainActor () async throws -> String
+    private let isSignedInProvider: @MainActor () -> Bool
+    private let cursorItem: String
     private var socket: URLSessionWebSocketTask?
     private var running = false
     private var ended = false
@@ -31,11 +37,32 @@ final class LiveAccount {
     private var silence: Task<Void, Never>?
     private var ownKey = ""
 
-    init(handlers: Handlers) {
+    init(
+        handlers: Handlers,
+        serverId: ServerId = .cloud,
+        apiUrl: URL = Config.apiUrl,
+        identity: Identity = .shared,
+        tokenProvider: @escaping @MainActor () async throws -> String = { try await Account.shared.token() },
+        isSignedInProvider: @escaping @MainActor () -> Bool = { Account.shared.isSignedIn }
+    ) {
         self.handlers = handlers
+        self.serverId = serverId
+        self.apiUrl = apiUrl
+        self.identity = identity
+        self.tokenProvider = tokenProvider
+        self.isSignedInProvider = isSignedInProvider
+        self.cursorItem = Self.cursorKey(for: serverId)
     }
 
-    static func forgetCursor() {
+    static func cursorKey(for serverId: ServerId) -> String {
+        serverId.isCloud ? cursorItemPrefix : "\(cursorItemPrefix).\(serverId.rawValue)"
+    }
+
+    static func forgetCursor(for serverId: ServerId = .cloud) {
+        Keychain.app.delete(cursorKey(for: serverId))
+    }
+
+    func forgetCursor() {
         Keychain.app.delete(cursorItem)
     }
 
@@ -64,7 +91,7 @@ final class LiveAccount {
 
     private func open() {
         retrying?.cancel()
-        var parts = URLComponents(url: Config.apiUrl.appending(path: "v1/live"), resolvingAgainstBaseURL: false)!
+        var parts = URLComponents(url: apiUrl.appending(path: "v1/live"), resolvingAgainstBaseURL: false)!
         parts.scheme = parts.scheme == "https" ? "wss" : "ws"
         let task = URLSession.shared.webSocketTask(with: parts.url!)
         socket = task
@@ -128,8 +155,8 @@ final class LiveAccount {
         switch message {
         case .challenge(let challenge):
             do {
-                let me = try Identity.shared.deviceIdentity()
-                let token = try await Account.shared.token()
+                let me = try identity.deviceIdentity()
+                let token = try await tokenProvider()
                 ownKey = me.id()
                 guard socket === task else { return }
                 send(
@@ -140,7 +167,7 @@ final class LiveAccount {
                     ))
             } catch {
                 print("sikemux: could not answer the account connection's challenge: \(error)")
-                if !Account.shared.isSignedIn { stop() }
+                if !isSignedInProvider() { stop() }
             }
         case .ready(let ready):
             attempt = 0
@@ -166,7 +193,7 @@ final class LiveAccount {
     }
 
     private func read(_ events: [AccountEvent]) -> (ack: EventId, gone: RevokeReason?) {
-        let mark = (try? Keychain.app.read(Self.cursorItem)).flatMap { $0 }.flatMap(Int.init) ?? 0
+        let mark = (try? Keychain.app.read(cursorItem)).flatMap { $0 }.flatMap(Int.init) ?? 0
         var newest = 0
         var handled = mark
         var hosts = false
@@ -195,7 +222,7 @@ final class LiveAccount {
         }
         if handled > mark {
             do {
-                try Keychain.app.write(Self.cursorItem, String(handled))
+                try Keychain.app.write(cursorItem, String(handled))
             } catch {
                 print("sikemux: could not keep the account's event cursor: \(error)")
             }

@@ -13,11 +13,17 @@ struct JoinFailure: Error, Equatable, Codable {
 /// at once or once someone there allows it.
 @MainActor
 enum Joining {
-    /// Joins the account's host `core`; an allowed phone keeps the host as paired.
-    static func join(core: String, name: String, onDialing: (@MainActor () -> Void)? = nil) async throws {
+    /// Joins the account's host `core` on `serverId`; an allowed phone keeps the host as paired.
+    static func join(
+        core: String,
+        name: String,
+        serverId: ServerId = .cloud,
+        onDialing: (@MainActor () -> Void)? = nil
+    ) async throws {
+        let plane = ServerRegistry.shared.plane(forServerId: serverId)
         let ticket: JoinTicket
         do {
-            ticket = try await AccountCalls.joinTicket(host: core)
+            ticket = try await plane.api.joinTicket(host: core, identity: plane.identity)
         } catch {
             throw ticketFailure(name, error)
         }
@@ -28,7 +34,7 @@ enum Joining {
         let answer: JoinAnswer
         do {
             answer = try await BackgroundTime.run("Joining a host") {
-                try await Identity.shared.whileJoining { device in
+                try await plane.identity.whileJoining { device in
                     try await device.join(core: core, ticket: encoded, name: UIDevice.current.name, platform: "ios")
                 }
             }
@@ -52,7 +58,7 @@ enum Joining {
             await Hub.shared.remember(
                 PairedDevice(
                     core: core, access: DeviceAccess(rawValue: access) ?? .unknown,
-                    pairedAt: Date().timeIntervalSince1970 * 1000, name: name))
+                    pairedAt: Date().timeIntervalSince1970 * 1000, name: name, serverId: serverId.rawValue))
             Hub.shared.rejoined(core)
         }
     }
@@ -130,79 +136,125 @@ final class HostJoins {
     static let askingAfter: TimeInterval = TimeInterval(WireWaits.stepTimeoutSeconds + 1)
 
     private(set) var states: [String: State] = [:]
-    @ObservationIgnored private var account: String?
+    @ObservationIgnored private var accountsByServer: [ServerId: String] = [:]
+    @ObservationIgnored private var hostServers: [String: ServerId] = [:]
     @ObservationIgnored private var running: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private let file = URL.documentsDirectory.appending(path: "held-hosts.json")
 
     func follow(_ account: String?) {
-        guard account != self.account else { return }
-        for task in running.values { task.cancel() }
-        running = [:]
-        self.account = account
-        states = (account.flatMap(readHeld) ?? [:]).mapValues { .stopped($0) }
+        follow(serverId: .cloud, account: account)
+    }
+
+    func follow(serverId: ServerId, account: String?) {
+        let previous = accountsByServer[serverId]
+        guard previous != account else { return }
+        // Cancel in-flight joins owned by this server only.
+        for (core, owner) in hostServers where owner == serverId {
+            running.removeValue(forKey: core)?.cancel()
+            states.removeValue(forKey: core)
+            hostServers.removeValue(forKey: core)
+        }
+        if let account {
+            accountsByServer[serverId] = account
+            if let held = readHeld(serverId: serverId, account: account) {
+                for (core, failure) in held {
+                    states[core] = .stopped(failure)
+                    hostServers[core] = serverId
+                }
+            }
+        } else {
+            accountsByServer.removeValue(forKey: serverId)
+        }
         joinNew()
     }
 
-    /// Starts joining each listed host that is neither paired nor already joined or stopped.
+    func forgetServer(_ serverId: ServerId) {
+        follow(serverId: serverId, account: nil)
+        try? FileManager.default.removeItem(at: heldFile(for: serverId))
+    }
+
+    /// Starts joining each listed host across all signed-in servers that is neither paired nor already joined/stopped.
     func joinNew() {
-        let hosts = AccountHosts.shared
-        guard account != nil, Hub.shared.loaded, hosts.loaded, UIApplication.shared.applicationState != .background
+        guard !accountsByServer.isEmpty, Hub.shared.loaded, UIApplication.shared.applicationState != .background
         else { return }
+        let entries = ServerRegistry.shared.allHosts
+        if !entries.isEmpty {
+            for entry in entries
+            where accountsByServer[entry.serverId] != nil
+                && states[entry.device.key] == nil && Hub.shared.device(entry.device.key) == nil
+            {
+                join(entry.device, serverId: entry.serverId)
+            }
+            return
+        }
+        let hosts = AccountHosts.shared
+        guard accountsByServer[.cloud] != nil, hosts.loaded else { return }
         for host in hosts.hosts where states[host.key] == nil && Hub.shared.device(host.key) == nil {
-            join(host)
+            join(host, serverId: .cloud)
         }
     }
 
     func retry(_ host: WireDevice) {
         guard running[host.key] == nil else { return }
-        join(host)
+        let serverId = ServerRegistry.shared.serverId(forHost: host.key)
+        join(host, serverId: serverId)
     }
 
     /// The person forgot this host here, so it is not joined again by itself.
     func forgot(_ core: String) {
+        let serverId = hostServers[core] ?? ServerRegistry.shared.serverId(forHost: core)
         running.removeValue(forKey: core)?.cancel()
         stop(
             core,
+            serverId: serverId,
             JoinFailure(
                 title: String(localized: "Forgotten on this phone"),
                 detail: String(localized: "Try again to use it here."), held: true))
     }
 
-    private func join(_ host: WireDevice) {
-        let account = self.account
+    private func join(_ host: WireDevice, serverId: ServerId) {
+        let account = accountsByServer[serverId]
+        hostServers[host.key] = serverId
         states[host.key] = .joining(dialingSince: nil)
-        saveHeld()
+        saveHeld(for: serverId)
         running[host.key] = Task {
             do {
-                try await Joining.join(core: host.key, name: host.name) {
-                    guard !Task.isCancelled, self.account == account else { return }
+                try await Joining.join(core: host.key, name: host.name, serverId: serverId) {
+                    guard !Task.isCancelled, self.accountsByServer[serverId] == account else { return }
                     self.states[host.key] = .joining(dialingSince: .now)
                 }
-                guard !Task.isCancelled, self.account == account else { return }
+                guard !Task.isCancelled, self.accountsByServer[serverId] == account else { return }
                 running[host.key] = nil
                 states[host.key] = nil
                 Notify.shared.offer()
             } catch {
-                guard !Task.isCancelled, self.account == account else { return }
+                guard !Task.isCancelled, self.accountsByServer[serverId] == account else { return }
                 running[host.key] = nil
                 stop(
                     host.key,
+                    serverId: serverId,
                     error as? JoinFailure
                         ?? JoinFailure(title: String(localized: "Connecting stopped"), detail: Sikemux.problem(error)))
             }
         }
     }
 
-    private func stop(_ core: String, _ failure: JoinFailure) {
-        guard account != nil else { return }
+    private func stop(_ core: String, serverId: ServerId, _ failure: JoinFailure) {
+        guard accountsByServer[serverId] != nil else { return }
+        hostServers[core] = serverId
         states[core] = .stopped(failure)
-        if failure.held { saveHeld() }
+        if failure.held { saveHeld(for: serverId) }
     }
 
-    private func readHeld(_ account: String) -> [String: JoinFailure]? {
-        guard FileManager.default.fileExists(atPath: file.path) else { return nil }
+    private func heldFile(for serverId: ServerId) -> URL {
+        serverId.isCloud ? file : URL.documentsDirectory.appending(path: "held-hosts-\(serverId.rawValue).json")
+    }
+
+    private func readHeld(serverId: ServerId, account: String) -> [String: JoinFailure]? {
+        let target = heldFile(for: serverId)
+        guard FileManager.default.fileExists(atPath: target.path) else { return nil }
         do {
-            let held = try JSONDecoder().decode(Held.self, from: Data(contentsOf: file))
+            let held = try JSONDecoder().decode(Held.self, from: Data(contentsOf: target))
             return held.account == account ? held.hosts : nil
         } catch {
             print("sikemux: could not read the hosts held back from joining: \(error)")
@@ -210,12 +262,15 @@ final class HostJoins {
         }
     }
 
-    private func saveHeld() {
-        guard let account else { return }
+    private func saveHeld(for serverId: ServerId) {
+        guard let account = accountsByServer[serverId] else { return }
         var hosts: [String: JoinFailure] = [:]
-        for case (let core, .stopped(let failure)) in states where failure.held { hosts[core] = failure }
+        for case (let core, .stopped(let failure)) in states where failure.held && hostServers[core] == serverId {
+            hosts[core] = failure
+        }
         do {
-            try JSONEncoder().encode(Held(account: account, hosts: hosts)).write(to: file, options: .atomic)
+            try JSONEncoder().encode(Held(account: account, hosts: hosts)).write(
+                to: heldFile(for: serverId), options: .atomic)
         } catch {
             print("sikemux: could not keep the hosts held back from joining: \(error)")
         }

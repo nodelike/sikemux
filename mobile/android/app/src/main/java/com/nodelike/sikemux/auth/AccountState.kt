@@ -68,6 +68,10 @@ sealed interface Registration {
 
     data object Registered : Registration
 
+    data class PendingApproval(
+        val message: String,
+    ) : Registration
+
     data class Failed(
         val problem: String,
         val retrying: Boolean,

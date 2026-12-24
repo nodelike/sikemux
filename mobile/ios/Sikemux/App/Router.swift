@@ -18,7 +18,7 @@ enum Route: Hashable {
     case pairing(core: String)
     case hostSignIn
     case deleteAccount
-    case share(id: String, key: String?)
+    case share(id: String, key: String?, serverOrigin: String? = nil)
     case signIn
 
     /// The route a link names, from its path and query, without the scheme.
@@ -49,7 +49,8 @@ enum Route: Hashable {
         case "share":
             guard words.count >= 2 else { return nil }
             // A shared chat's key rides in the link's fragment, which never reaches a server.
-            self = .share(id: words[1], key: query["key"] ?? parts?.fragment)
+            let serverOrigin = query["server"].flatMap { ServerId.canonicalOrigin($0) }
+            self = .share(id: words[1], key: query["key"] ?? parts?.fragment, serverOrigin: serverOrigin)
         case "sign-in": self = .signIn
         default: return nil
         }
@@ -88,6 +89,10 @@ final class Router {
 
     /// Opens what a link names over the devices list, unless the app is locked; it opens once it is not.
     func open(_ url: URL) {
+        if let invite = ServerInviteLink.parse(url) {
+            ServerRegistry.shared.onInvite(invite)
+            return
+        }
         guard let route = Route(url: url) else { return }
         open(route)
     }
