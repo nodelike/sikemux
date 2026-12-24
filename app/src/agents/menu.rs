@@ -1,7 +1,10 @@
-//! What right-clicking an agent offers, wherever it is shown: its tab, its rail row or its header.
+//! What can be done to an agent, wherever it is shown: its rail row or its header.
+
+use std::rc::Rc;
 
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::WindowExt;
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{App, ClickEvent, ClipboardItem, Context, WeakEntity, Window};
 use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 
@@ -13,6 +16,7 @@ use crate::core::Target;
 use crate::hosts::Place;
 use crate::icons::Icon;
 use crate::toast;
+use crate::ui;
 use crate::workbench::Workbench;
 use sikemux_calls::call;
 use sikemux_calls::names::{HireAgentParams, RenameAgentParams};
@@ -32,6 +36,13 @@ const COMPONENT: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'\'')
     .remove(b'(')
     .remove(b')');
+
+/// How the agent shows under the header whose menu this is.
+pub struct HeaderView {
+    pub in_terminal: bool,
+    pub has_chat: bool,
+    pub working: bool,
+}
 
 /// The agent's menu as it was when it was drawn.
 pub struct AgentMenu {
@@ -178,8 +189,89 @@ impl AgentMenu {
         })
     }
 
+    /// The menu in the agent's own header: what its header had no room for, then every other
+    /// choice under More, then leaving the chat and ending its agent.
+    pub fn in_header(
+        self: &Rc<Self>,
+        view: &HeaderView,
+        mut popup: PopupMenu,
+        window: &mut Window,
+        cx: &mut Context<PopupMenu>,
+    ) -> PopupMenu {
+        if view.has_chat {
+            let (id, terminal) = (self.id.clone(), !view.in_terminal);
+            let (label, icon) = match terminal {
+                true => (t!("Switch to TUI"), Icon::Terminal),
+                false => (t!("Switch to GUI"), Icon::Agent),
+            };
+            let row = ui::MenuRow::new(label).icon(icon);
+            popup = popup.item(
+                (row.when(view.working, |row| row.hint(t!("when the turn ends"))))
+                    .item(cx)
+                    .disabled(view.working)
+                    .on_click(self.on_bench(move |bench, _| bench.switch_view(&id, terminal))),
+            );
+            let (bench, id) = (self.bench.clone(), self.id.clone());
+            popup = popup.submenu_with_icon(
+                Some(Icon::HandOff.into()),
+                t!("Hand off"),
+                window,
+                cx,
+                ui::menu(move |popup, _, cx| match bench.upgrade() {
+                    Some(shown) => crate::batons::handoff_menu(
+                        shown.read(cx),
+                        &id,
+                        sikemux_calls::baton::BatonReason::Manual,
+                        bench.clone(),
+                        popup,
+                    ),
+                    None => popup,
+                }),
+            );
+        }
+        popup = match self.pin_item() {
+            Some(pin) => popup.item(pin),
+            None => popup,
+        };
+        let rest = self.clone();
+        popup = popup.submenu_with_icon(
+            Some(Icon::More.into()),
+            t!("More"),
+            window,
+            cx,
+            ui::menu(move |popup, window, cx| rest.fill(true, popup, window, cx)),
+        );
+        let (left, ended) = (self.id.clone(), self.id.clone());
+        let end = ui::MenuRow::new(t!("End {name}", name = self.called()))
+            .icon(Icon::Close)
+            .danger(true)
+            .item(cx);
+        popup
+            .separator()
+            .item(
+                PopupMenuItem::new(t!("Leave chat"))
+                    .icon(Icon::ArrowLeft)
+                    .action(Box::new(crate::workbench::actions::CloseTab))
+                    .on_click(self.on_bench(move |bench, cx| bench.leave_agent(&left, cx))),
+            )
+            .item(end.on_click(
+                self.on_bench(move |bench, cx| bench.close_agents(vec![ended.clone()], cx)),
+            ))
+    }
+
     pub fn build(
         &self,
+        popup: PopupMenu,
+        window: &mut Window,
+        cx: &mut Context<PopupMenu>,
+    ) -> PopupMenu {
+        self.fill(false, popup, window, cx)
+    }
+
+    /// Every choice, or `under_header` those the header's own menu doesn't lead with.
+    fn fill(
+        &self,
+        under_header: bool,
         mut popup: PopupMenu,
         window: &mut Window,
         cx: &mut Context<PopupMenu>,
@@ -269,36 +361,8 @@ impl AgentMenu {
                     }),
             );
         }
-        let resumed = record.and_then(|agent| Some((agent, agent.resume_id.as_ref()?)));
-        if let Some((agent, resume)) = resumed {
-            let pin = PinnedChat {
-                provider: agent.provider.clone(),
-                session_id: resume.clone(),
-                title: agent.title.clone(),
-                project: agent.cwd.clone(),
-            };
-            let is_pin = |kept: &PinnedChat| {
-                kept.provider == pin.provider && kept.session_id == pin.session_id
-            };
-            let pinned = self.pinned.iter().any(is_pin);
-            let mut chats: Vec<PinnedChat> = self
-                .pinned
-                .iter()
-                .filter(|kept| !is_pin(kept))
-                .cloned()
-                .collect();
-            if !pinned {
-                chats.push(pin.clone());
-            }
-            popup = popup.item(
-                PopupMenuItem::new(if pinned { t!("Unpin") } else { t!("Pin") })
-                    .icon(if pinned { Icon::PinOff } else { Icon::Pin })
-                    .on_click(self.on_bench(move |bench, _| {
-                        Target::here(&bench.asks).call_typed::<call::SetPinnedChats>(PinnedParams {
-                            chats: chats.clone(),
-                        })
-                    })),
-            );
+        if let Some(pin) = self.pin_item().filter(|_| !under_header) {
+            popup = popup.item(pin);
         }
         if record.is_some() && !self.chief {
             popup = popup.item(self.hire_item());
@@ -375,7 +439,7 @@ impl AgentMenu {
                 }),
             );
         }
-        if record.is_some() {
+        if record.is_some() && !(under_header && self.can_share) {
             let (bench, baton_agent) = (self.bench.clone(), id.clone());
             popup = popup.item(
                 PopupMenuItem::new(t!("Hand off baton"))
@@ -391,6 +455,8 @@ impl AgentMenu {
                         });
                     }),
             );
+        }
+        if record.is_some() {
             let (bench, moved) = (self.bench.clone(), id.clone());
             popup = popup.item(
                 PopupMenuItem::new(t!("Move to Project…"))
@@ -419,7 +485,7 @@ impl AgentMenu {
         let Some(agent) = record else {
             let row = self.elsewhere.clone();
             return popup.separator().item(
-                PopupMenuItem::new(t!("Close"))
+                PopupMenuItem::new(t!("End {name}", name = self.called()))
                     .icon(Icon::Close)
                     .on_click(self.on_bench(move |bench, cx| {
                         if let Some(row) = &row {
@@ -428,26 +494,26 @@ impl AgentMenu {
                     })),
             );
         };
-        popup = popup
-            .separator()
-            .item(
-                PopupMenuItem::new(t!("Close"))
+        popup = popup.separator();
+        if !under_header {
+            popup = popup.item(
+                PopupMenuItem::new(t!("End {name}", name = self.called()))
                     .icon(Icon::Close)
-                    .action(Box::new(crate::workbench::actions::CloseTab))
                     .on_click(self.on_bench({
                         let id = id.clone();
                         move |bench, cx| bench.close_agents(vec![id.clone()], cx)
                     })),
-            )
-            .item(
-                PopupMenuItem::new(t!("Close Others"))
-                    .icon(Icon::Close)
-                    .disabled(self.others.is_empty())
-                    .on_click(self.on_bench({
-                        let others = self.others.clone();
-                        move |bench, cx| bench.close_agents(others.clone(), cx)
-                    })),
             );
+        }
+        popup = popup.item(
+            PopupMenuItem::new(t!("End Others"))
+                .icon(Icon::Close)
+                .disabled(self.others.is_empty())
+                .on_click(self.on_bench({
+                    let others = self.others.clone();
+                    move |bench, cx| bench.close_agents(others.clone(), cx)
+                })),
+        );
         if self.can_skip_permissions {
             let yolo = agent.permission_mode == PermissionMode::Bypass;
             let mode = if yolo {
@@ -469,7 +535,7 @@ impl AgentMenu {
             );
         }
         popup = popup.separator();
-        if self.can_share {
+        if self.can_share && !under_header {
             let (bench, shared) = (self.bench.clone(), id.clone());
             popup = popup.item(
                 PopupMenuItem::new(t!("Share Read-Only…"))
@@ -495,6 +561,45 @@ impl AgentMenu {
                     }
                 }),
         )
+    }
+
+    /// Pins the chat to the rail, or takes its pin away; none for a chat not started yet.
+    fn pin_item(&self) -> Option<PopupMenuItem> {
+        let agent = self.record.as_ref()?;
+        let pin = PinnedChat {
+            provider: agent.provider.clone(),
+            session_id: agent.resume_id.clone()?,
+            title: agent.title.clone(),
+            project: agent.cwd.clone(),
+        };
+        let is_pin =
+            |kept: &PinnedChat| kept.provider == pin.provider && kept.session_id == pin.session_id;
+        let pinned = self.pinned.iter().any(is_pin);
+        let mut chats: Vec<PinnedChat> = (self.pinned.iter())
+            .filter(|kept| !is_pin(kept))
+            .cloned()
+            .collect();
+        if !pinned {
+            chats.push(pin.clone());
+        }
+        let (label, icon) = match pinned {
+            true => (t!("Unpin from the rail"), Icon::PinOff),
+            false => (t!("Pin to the rail"), Icon::Pin),
+        };
+        Some(
+            PopupMenuItem::new(label)
+                .icon(icon)
+                .on_click(self.on_bench(move |bench, _| {
+                    Target::here(&bench.asks).call_typed::<call::SetPinnedChats>(PinnedParams {
+                        chats: chats.clone(),
+                    })
+                })),
+        )
+    }
+
+    /// `@name`, or its title when it has none.
+    fn called(&self) -> String {
+        (self.name.as_ref()).map_or_else(|| self.title.clone(), |name| format!("@{name}"))
     }
 
     /// "Hire…": asks for the role's name and what it covers, as "Marketer: reach and growth".

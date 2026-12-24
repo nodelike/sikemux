@@ -484,6 +484,7 @@ pub struct Confirm {
     title: SharedString,
     body: SharedString,
     yes: SharedString,
+    no: SharedString,
     destructive: bool,
     marked: bool,
     on_yes: Answer,
@@ -501,6 +502,7 @@ impl Confirm {
             title: title.into(),
             body: body.into(),
             yes: yes.into(),
+            no: t!("Cancel").into(),
             destructive: false,
             marked: false,
             on_yes: Rc::new(|_, _| {}),
@@ -511,6 +513,12 @@ impl Confirm {
 
     pub fn destructive(mut self, destructive: bool) -> Self {
         self.destructive = destructive;
+        self
+    }
+
+    /// What the button that changes nothing says, in place of Cancel.
+    pub fn no(mut self, label: impl Into<SharedString>) -> Self {
+        self.no = label.into();
         self
     }
 
@@ -560,7 +568,7 @@ impl RenderOnce for Confirm {
             let foot = hinted_foot(escape(t!("cancel"), cx), cx)
                 .child(button(
                     "confirm-no",
-                    t!("Cancel").into(),
+                    self.no.clone(),
                     None,
                     on_no.clone(),
                     cx,

@@ -68,6 +68,7 @@
 //!   js "SCRIPT"                 runs SCRIPT in every web page showing, as a hand on it would
 //!   type "TEXT" [PER_SECOND]    types at a person's pace
 //!   key NAME                    presses a key such as enter or cmd-k
+//!   modifiers cmd|ctrl|none     holds those keys down alone, or lets them go
 //!   zoom P SCALE [S] / zoom BOX [S] / zoom out [S]    moves the camera
 //!   pinch FACTOR [S]            pinches at the cursor, above 1 to zoom in
 //!   pan DX,DY [S] / scroll DY [S]          two-finger scrolls at the cursor

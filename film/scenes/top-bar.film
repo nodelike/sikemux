@@ -1,4 +1,4 @@
-# The top bar with more tabs than fit: the window buttons, the tabs and the chips on one row.
+# The top bar with many things open: the window buttons and the chips, with no tabs between.
 stage 1440 900
 window 1440 900
 prefer themeId aura-noir

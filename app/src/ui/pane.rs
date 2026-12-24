@@ -1,18 +1,14 @@
-use crate::ui::Clicks;
-use std::rc::Rc;
-
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, relative, AnyElement, App, ClickEvent, Div, ElementId, FontWeight, Hsla,
-    InteractiveElement, IntoElement, ParentElement, RenderOnce, SharedString, Stateful,
-    StatefulInteractiveElement, Styled, Window,
+    div, px, relative, AnyElement, App, Div, ElementId, FontWeight, Hsla, InteractiveElement,
+    IntoElement, ParentElement, RenderOnce, SharedString, Stateful, StatefulInteractiveElement,
+    Styled, Window,
 };
 use smallvec::SmallVec;
 
 use super::{mark_box, text};
 use crate::theme::{
-    radius_3, radius_4, Tokens, SPACE_0, SPACE_1H, SPACE_2, SPACE_2H, SPACE_3, SPACE_3H, TEXT_SM,
-    TEXT_XS,
+    radius_3, radius_4, Tokens, SPACE_0, SPACE_1H, SPACE_2, SPACE_2H, SPACE_3, TEXT_SM, TEXT_XS,
 };
 
 /// How far an agent pane's contents sit inside its frame, as on the Mac.
@@ -106,10 +102,9 @@ pub struct PaneHeader {
     back: Option<AnyElement>,
     mark: Option<AnyElement>,
     title: SharedString,
-    /// What shows in the title's place, such as a field editing it.
+    /// What shows in the title's place, such as one that opens a list or the field editing it.
     title_view: Option<AnyElement>,
-    on_title_double_click: Option<super::controls::OnClick>,
-    name: Option<AnyElement>,
+    name: Option<SharedString>,
     fact: Option<AnyElement>,
     actions: SmallVec<[AnyElement; 2]>,
     controls: Option<AnyElement>,
@@ -123,7 +118,6 @@ impl PaneHeader {
             mark: None,
             title: title.into(),
             title_view: None,
-            on_title_double_click: None,
             name: None,
             fact: None,
             actions: SmallVec::new(),
@@ -132,16 +126,8 @@ impl PaneHeader {
         }
     }
 
-    pub fn title_view(mut self, view: Option<impl IntoElement>) -> Self {
-        self.title_view = view.map(IntoElement::into_any_element);
-        self
-    }
-
-    pub fn on_title_double_click(
-        mut self,
-        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    ) -> Self {
-        self.on_title_double_click = Some(Rc::new(handler));
+    pub fn title_view(mut self, view: impl IntoElement) -> Self {
+        self.title_view = Some(view.into_any_element());
         self
     }
 
@@ -156,9 +142,9 @@ impl PaneHeader {
         self
     }
 
-    /// The agent's name after its title.
-    pub fn name(mut self, name: Option<AnyElement>) -> Self {
-        self.name = name;
+    /// The agent's name after its title, which goes first when room runs out.
+    pub fn name(mut self, name: impl Into<SharedString>) -> Self {
+        self.name = Some(name.into());
         self
     }
 
@@ -188,7 +174,7 @@ impl PaneHeader {
 impl RenderOnce for PaneHeader {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = Tokens::get(cx);
-        let (primary, border) = (t.text_primary, t.border);
+        let (primary, tertiary, border) = (t.text_primary, t.text_tertiary, t.border);
         let rule = || {
             div()
                 .flex_none()
@@ -205,25 +191,30 @@ impl RenderOnce for PaneHeader {
             .flex()
             .items_center()
             .gap(SPACE_2)
-            .pl(px(18.))
-            .pr(SPACE_3H)
+            .pl(px(16.))
+            .pr(px(10.))
             .children(self.back)
             .children(self.mark.map(|mark| mark_box(18., mark).flex_none()))
-            .children(self.title_view.or_else(|| {
-                let double_click = self.on_title_double_click;
-                (!self.title.is_empty()).then(|| {
-                    pane_title(self.title, primary)
-                        .when_some(double_click, |title, handler| {
-                            title.clicks_keep_cursor(move |event, window, cx| {
-                                if event.click_count() == 2 {
-                                    handler(event, window, cx)
-                                }
-                            })
-                        })
-                        .into_any_element()
-                })
+            .child(match self.title_view {
+                Some(view) => div().flex().min_w(px(60.)).child(view).into_any_element(),
+                None => pane_title(self.title, primary).into_any_element(),
+            })
+            .children(self.name.map(|name| {
+                // The name wraps whole to a second line that is cut off, so it is never clipped.
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .min_w_0()
+                    .h(px(18.))
+                    .overflow_hidden()
+                    .child(div().w(px(1.)).h_full())
+                    .child(
+                        text(name, 12.5, FontWeight::NORMAL)
+                            .flex_none()
+                            .line_height(px(18.))
+                            .text_color(tertiary),
+                    )
             }))
-            .children(self.name)
             .children(self.fact.map(|fact| {
                 div()
                     .min_w_0()

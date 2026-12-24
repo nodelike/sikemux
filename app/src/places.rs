@@ -12,7 +12,6 @@ use crate::hosts::Place;
 use crate::tabs;
 use crate::workbench::{Strip, Workbench};
 use sikemux_calls::call;
-use sikemux_calls::workspace::CloseAgentsParams;
 use sikemux_calls::workspace::RemoveProjectParams;
 use sikemux_view::prefs::TabRailPage;
 
@@ -158,8 +157,9 @@ impl Workbench {
         }
     }
 
-    /// Closes the view in front: a desk's page, the focused view of a split tab, else the tab.
-    /// It asks first when that would stop an agent mid-turn or lose a file's unsaved changes.
+    /// Closes the view in front: a desk's page, the focused view of a split tab, else the tab,
+    /// asking first when a file would lose unsaved changes. A chat is only left: its agent
+    /// keeps working, and ending it is a separate act.
     pub fn close_front(&mut self, window: &Window, cx: &mut Context<Self>) {
         if self.close_shown_page(window, cx) {
             return self.parts.redraw_stage(cx);
@@ -181,6 +181,9 @@ impl Workbench {
         else {
             return;
         };
+        if kind == PaneKind::Agent {
+            return self.leave_agent(&target, cx);
+        }
         let place = self.place();
         let closing = match split {
             true => crate::editor::files_of(
@@ -199,32 +202,7 @@ impl Workbench {
             true => bench.close_pane(&target_core, &strip, &tab_id, &pane),
             false => bench.close_tabs_on(&target_core, &strip, std::slice::from_ref(&tab_id)),
         };
-        if kind == PaneKind::Agent {
-            let title = t!(
-                "Close {name}?",
-                name = self
-                    .saved_title(&target)
-                    .unwrap_or_else(|| t!("the agent").to_owned())
-            );
-            let workers_target = self.target();
-            return self.ask_to_stop(vec![target], title, cx, move |bench, workers| {
-                close(bench);
-                if !workers.is_empty() {
-                    workers_target
-                        .call_typed::<call::CloseAgents>(CloseAgentsParams { agent_ids: workers });
-                }
-            });
-        }
         crate::editor::close_unsaved(self, closing, move |bench, _| close(bench), cx);
-    }
-
-    fn saved_title(&self, agent: &str) -> Option<String> {
-        self.shown()?
-            .workspace
-            .agents
-            .iter()
-            .find(|saved| saved.id == agent)
-            .map(|saved| saved.title.clone())
     }
 
     pub fn open_rail_on(&mut self, page: TabRailPage, cx: &mut Context<Self>) {

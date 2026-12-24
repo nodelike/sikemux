@@ -1045,6 +1045,9 @@ impl Workbench {
             return;
         };
         let Some(desk) = self.desk_of(tab, agent) else {
+            if let Some(other) = self.pane_beside(tab, view) {
+                return self.desk_for_pane(&other, view, agent, cx);
+            }
             self.split_desk(&self.target(), &strip, tab, view, agent, false);
             return self.open_first_page(agent, cx);
         };
@@ -1058,6 +1061,36 @@ impl Workbench {
             }
             false => self.shut_desk(self.target(), strip, tab.to_owned(), desk, cx),
         }
+    }
+
+    /// The other view of the tab in front, when it is split in two.
+    fn pane_beside(&self, tab: &str, view: &str) -> Option<String> {
+        let tab = self.tab().filter(|front| front.id == tab)?;
+        let mut others = crate::panes::views(&tab.pane)
+            .filter(|other| other.kind != PaneKind::Desk && other.id != view);
+        let other = others.next()?.id.clone();
+        others.next().is_none().then_some(other)
+    }
+
+    /// Puts `agent`'s desk where `other` is in a split, which has no room for a third pane, and
+    /// `other` back on Undo.
+    fn desk_for_pane(&mut self, other: &str, view: &str, agent: &str, cx: &mut Context<Self>) {
+        let (Some(strip), Some(tab)) = (self.strip(), self.tab()) else {
+            return;
+        };
+        let (tab, view, agent) = (tab.id.clone(), view.to_owned(), agent.to_owned());
+        let target = self.target();
+        self.take_out(other, cx, move |bench, undo, cx| {
+            bench.split_desk(&target, &strip, &tab, &view, &agent, false);
+            bench.open_first_page(&agent, cx);
+            let title = bench.agent_by_id(&agent).map(|row| row.title);
+            let words = match title {
+                Some(title) => t!("Opened the desk for {title}.", title = title),
+                None => t!("Opened the desk.").to_string(),
+            };
+            let note = crate::toast::undoable(words, move |_, cx| undo(cx));
+            bench.notify(note, cx);
+        });
     }
 
     /// Slides the agent `owner` back beside `desk` if the desk fills its tab or is on its way

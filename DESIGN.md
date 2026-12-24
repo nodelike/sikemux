@@ -20,6 +20,21 @@ made for other apps.
 - The project tree stays a tree: spine, tick, bare icons, and the current page
   in the accent, not filled pills.
 - Picker rows stay one line.
+- There are no tabs over the workbench. The top bar is 36 tall: the window buttons, back and
+  forward, open space that drags the window, and the status chips. The rail says what is open.
+- A chat's header is 44 tall: its title and `@handle`, then Share, `⋯` and Desk, the same
+  in a split. The title opens the recent chats and leads with the project only when both
+  rails are shut; it gives way first, then the handle, never the buttons. Everything about the
+  chat that is not Share or Desk sits in `⋯`, Switch to TUI first.
+- Leaving and ending are two words. `⌘W` leaves a chat, whose agent keeps working, and never
+  asks. End stops the agent, and asks only mid-turn. Both say so in a toast with Undo.
+- `⌃Tab` lists the recent chats while Ctrl is held. Held for 180 ms, `⌘` swaps the handles of
+  the rail's first nine chats for `⌘1` to `⌘9` at the row's right edge; at rest no row
+  shows a number.
+- A chat dragged from the rail over the stage shows one accent-tinted zone that says what letting
+  go does: open on the left or right, open here, or swap in here. Over the composer it goes in
+  the draft instead. Two chats is the most a split takes, so Desk in a split takes the place of the
+  other chat, with Undo.
 - The left rail is Thoughts, then PROJECTS. Hosts live only in the top bar's Devices gauge: a dot
   under strain, no count, faded with one healthy device. Its popover is a glance card,
   one-line device rows and Open Devices, never load tables.
@@ -173,9 +188,9 @@ the palette the core resolves from it (`theme::apply`), and every token above de
 - **Window transparency & pane backdrops.** Below full opacity (`window_opacity < 1.0`)
   every surface follows the shared four-tier opacity ladder in `app/src/see_through.rs` (applied to
   `Tokens` by `app/src/theme.rs`): window ground at `t`, every primary pane (`ui::panel`,
-  `ui::pane_frame` / `app/assets/shaders/pane_fill.wgsl`, `desk::frame`, Settings, Playbook) and inactive tab
-  at one unified step deeper (`t^3`) with zero double-stacking (`rows::card_fill` clears),
-  lifted/inset in-pane surfaces (composer, bubbles, active tab, cards, inputs, wells) one
+  `ui::pane_frame` / `app/assets/shaders/pane_fill.wgsl`, `desk::frame`, Settings, Playbook) and inactive desk
+  page at one unified step deeper (`t^3`) with zero double-stacking (`rows::card_fill` clears),
+  lifted/inset in-pane surfaces (composer, bubbles, active page, cards, inputs, wells) one
   step denser (`t^1.5`), and floating overlays (`--surface-overlay`, tooltips, toasts,
   sticky headers) kept dense (`0.90 + 0.10 * t`, with backdrop blur on small floating
   popovers) for legibility. All tiers converge to

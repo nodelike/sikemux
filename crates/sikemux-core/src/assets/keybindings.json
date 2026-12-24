@@ -281,8 +281,8 @@
     },
     {
         "id": "pane.close",
-        "label": "Close",
-        "detail": "Close the page, file, pane or tab in front, asking first if an agent is mid-turn",
+        "label": "Leave or close",
+        "detail": "Leave the chat in front, whose agent keeps working, or close the page, file or terminal",
         "category": "Panes",
         "mac": "Meta+KeyW",
         "other": "Ctrl+KeyW",
@@ -306,104 +306,104 @@
     },
     {
         "id": "window.previous",
-        "label": "Previous tab",
-        "detail": "Move one tab left along the strip",
+        "label": "Previous page or tab",
+        "detail": "The desk's previous page when the desk is in front, else the project's previous tab",
         "category": "Navigation",
         "mac": "Meta+Shift+BracketLeft",
         "other": "Ctrl+PageUp"
     },
     {
         "id": "window.next",
-        "label": "Next tab",
-        "detail": "Move one tab right along the strip",
+        "label": "Next page or tab",
+        "detail": "The desk's next page when the desk is in front, else the project's next tab",
         "category": "Navigation",
         "mac": "Meta+Shift+BracketRight",
         "other": "Ctrl+PageDown"
     },
     {
         "id": "tab.previous",
-        "label": "Previous of the same kind",
-        "detail": "The previous desk page, agent, file or terminal, whichever is in front",
+        "label": "Previous recent chat",
+        "detail": "Step back up the list of recent chats and tabs while Ctrl is held",
         "category": "Navigation",
         "mac": "Ctrl+Shift+Tab",
         "other": "Ctrl+Shift+Tab"
     },
     {
         "id": "tab.next",
-        "label": "Next of the same kind",
-        "detail": "The next desk page, agent, file or terminal, whichever is in front",
+        "label": "Next recent chat",
+        "detail": "List recent chats and tabs, and step down them while Ctrl is held",
         "category": "Navigation",
         "mac": "Ctrl+Tab",
         "other": "Ctrl+Tab"
     },
     {
         "id": "tab.goto1",
-        "label": "Tab 1",
-        "detail": "Jump to tab 1 in the strip",
+        "label": "Chat 1 in the rail",
+        "detail": "Open the first chat in the agent rail",
         "category": "Navigation",
         "mac": "Meta+Digit1",
         "other": "Ctrl+Digit1"
     },
     {
         "id": "tab.goto2",
-        "label": "Tab 2",
-        "detail": "Jump to tab 2 in the strip",
+        "label": "Chat 2 in the rail",
+        "detail": "Open the second chat in the agent rail",
         "category": "Navigation",
         "mac": "Meta+Digit2",
         "other": "Ctrl+Digit2"
     },
     {
         "id": "tab.goto3",
-        "label": "Tab 3",
-        "detail": "Jump to tab 3 in the strip",
+        "label": "Chat 3 in the rail",
+        "detail": "Open the third chat in the agent rail",
         "category": "Navigation",
         "mac": "Meta+Digit3",
         "other": "Ctrl+Digit3"
     },
     {
         "id": "tab.goto4",
-        "label": "Tab 4",
-        "detail": "Jump to tab 4 in the strip",
+        "label": "Chat 4 in the rail",
+        "detail": "Open the fourth chat in the agent rail",
         "category": "Navigation",
         "mac": "Meta+Digit4",
         "other": "Ctrl+Digit4"
     },
     {
         "id": "tab.goto5",
-        "label": "Tab 5",
-        "detail": "Jump to tab 5 in the strip",
+        "label": "Chat 5 in the rail",
+        "detail": "Open the fifth chat in the agent rail",
         "category": "Navigation",
         "mac": "Meta+Digit5",
         "other": "Ctrl+Digit5"
     },
     {
         "id": "tab.goto6",
-        "label": "Tab 6",
-        "detail": "Jump to tab 6 in the strip",
+        "label": "Chat 6 in the rail",
+        "detail": "Open the sixth chat in the agent rail",
         "category": "Navigation",
         "mac": "Meta+Digit6",
         "other": "Ctrl+Digit6"
     },
     {
         "id": "tab.goto7",
-        "label": "Tab 7",
-        "detail": "Jump to tab 7 in the strip",
+        "label": "Chat 7 in the rail",
+        "detail": "Open the seventh chat in the agent rail",
         "category": "Navigation",
         "mac": "Meta+Digit7",
         "other": "Ctrl+Digit7"
     },
     {
         "id": "tab.goto8",
-        "label": "Tab 8",
-        "detail": "Jump to tab 8 in the strip",
+        "label": "Chat 8 in the rail",
+        "detail": "Open the eighth chat in the agent rail",
         "category": "Navigation",
         "mac": "Meta+Digit8",
         "other": "Ctrl+Digit8"
     },
     {
         "id": "tab.goto9",
-        "label": "Last tab",
-        "detail": "Jump to the last tab in the strip",
+        "label": "Chat 9 in the rail",
+        "detail": "Open the ninth chat in the agent rail",
         "category": "Navigation",
         "mac": "Meta+Digit9",
         "other": "Ctrl+Digit9"

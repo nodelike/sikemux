@@ -5,6 +5,7 @@ use gpui_kit::{
 };
 use sikemux_calls::agent_view::{AgentViewKind, AgentViewParams};
 use sikemux_calls::call;
+use sikemux_view::device::RecentInfo;
 use sikemux_view::prefs::TabRailPage;
 use sikemux_wire::protocol::SessionId;
 
@@ -34,6 +35,7 @@ mod derive;
 pub(crate) mod limits;
 pub(crate) mod marble;
 pub mod menu;
+pub(crate) mod numbers;
 pub mod palette;
 mod picker;
 mod recent_row;
@@ -47,7 +49,6 @@ pub(crate) mod tags;
 pub(crate) mod terminal_pages;
 pub(crate) mod tree;
 
-pub use agent_row::counts;
 pub(crate) use agent_row::project_agents_list;
 pub(crate) use chrome::{faded, page_header, page_header_with, rail_empty, EDGE_FADE};
 pub(crate) use derive::{project_agents, DerivedAgents, ProjectAgents};
@@ -114,9 +115,9 @@ fn page_panel(bench: &Workbench, page: TabRailPage, cx: &mut Context<Workbench>)
     }
 }
 
-fn agents_page(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
-    let project = bench.project();
-    let pins = project
+/// The pinned chats the rail lists, once its trees are worked out for what it shows now.
+fn derived_pins(bench: &Workbench) -> Vec<&RecentInfo> {
+    let pins = (bench.project())
         .filter(|_| !bench.rails.all_projects)
         .map(|project| bench.pinned_of(&project.id))
         .unwrap_or_default();
@@ -131,6 +132,13 @@ fn agents_page(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
         let derived = derive_agents(bench, &pins, key);
         *bench.rails.derived.borrow_mut() = Some(derived);
     }
+    pins
+}
+
+fn agents_page(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
+    let project = bench.project();
+    let pins = derived_pins(bench);
+    numbers::count_rows(bench);
     let (unseen, snoozed, copy, rows, pinned) = {
         let derived_guard = bench.rails.derived.borrow();
         let Some(derived) = derived_guard.as_ref() else {
@@ -325,6 +333,24 @@ fn agents_page(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
                     .pb(px(EDGE_FADE))
                     .overflow_y_scroll()
                     .children(empty)
+                    .when(!pinned.is_empty(), |scroll| {
+                        scroll
+                            .child(
+                                folding(Group::new(t!("Pinned"), ""), PINNED, bench, cx)
+                                    .first()
+                                    .children(pinned),
+                            )
+                            .when(!quiet, |scroll| {
+                                scroll.child(
+                                    div()
+                                        .flex_none()
+                                        .h(px(1.))
+                                        .mx(SPACE_2)
+                                        .my(SPACE_2)
+                                        .bg(Tokens::get(cx).border),
+                                )
+                            })
+                    })
                     .child({
                         let glide = bench.rails.glide.borrow();
                         let skip = usize::from(copy.is_some());
@@ -343,12 +369,6 @@ fn agents_page(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
                         scroll.child(
                             folding(Group::new(t!("Snoozed"), ""), SNOOZED, bench, cx)
                                 .children(snoozed),
-                        )
-                    })
-                    .when(!pinned.is_empty(), |scroll| {
-                        scroll.child(
-                            folding(Group::new(t!("Pinned"), ""), PINNED, bench, cx)
-                                .children(pinned),
                         )
                     })
                     .when(!batons.is_empty(), |scroll| {

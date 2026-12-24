@@ -8,6 +8,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{div, AnyElement, Context, IntoElement, ParentElement, Styled};
 use sikemux_calls::call;
 use sikemux_calls::layout::TabParams;
+use sikemux_view::layout::ProjectLayout;
 
 use crate::core::Target;
 use crate::hosts::{HostChoice, Place};
@@ -38,6 +39,8 @@ pub struct Visits {
     back: Vec<Visit>,
     now: Option<Visit>,
     forward: Vec<Visit>,
+    /// Every tab had in front, latest first and each once, which ⌃Tab goes through.
+    latest: Vec<Visit>,
     /// When a step back or forward asked for `now` to come to the front.
     stepping: Option<Instant>,
     /// The ask Back closed, which Forward opens again while its agent's tab stays in front.
@@ -45,6 +48,15 @@ pub struct Visits {
     /// Whether going back, and forward, would reach a tab still open.
     can_go_back: bool,
     can_go_forward: bool,
+}
+
+impl Visits {
+    fn shows(&mut self, visit: Visit) -> Option<Visit> {
+        self.latest.retain(|had| *had != visit);
+        self.latest.insert(0, visit.clone());
+        self.latest.truncate(KEPT);
+        self.now.replace(visit)
+    }
 }
 
 impl Workbench {
@@ -129,7 +141,7 @@ impl Workbench {
         };
         let visits = &mut self.visits;
         visits.ask_forward = None;
-        if let Some(was) = visits.now.replace(visit) {
+        if let Some(was) = visits.shows(visit) {
             visits.back.push(was);
             if visits.back.len() > KEPT {
                 visits.back.remove(0);
@@ -163,6 +175,59 @@ impl Workbench {
         self.tab_at(visit).is_some() && !self.closing(&visit.tab)
     }
 
+    /// The open tabs the person had in front, latest first: this window's own, then those the
+    /// core remembers from before it opened.
+    pub(crate) fn recent_visits(&self) -> Vec<Visit> {
+        let mut recent: Vec<Visit> = Vec::new();
+        let mut add = |visit: Visit| {
+            if !recent.contains(&visit) && self.is_open(&visit) {
+                recent.push(visit);
+            }
+        };
+        self.stage_visit().into_iter().for_each(&mut add);
+        self.visits.latest.iter().cloned().for_each(&mut add);
+        if let Some(layout) = self.shown().map(|view| &view.layout) {
+            let place = self.place();
+            let strip_of = |tab: &str| {
+                let holds = |strip: &ProjectLayout| strip.tabs.iter().any(|open| open.id == tab);
+                match holds(&layout.terminals) {
+                    true => Some(Strip::Terminals),
+                    false => (layout.projects.iter())
+                        .find(|(_, strip)| holds(strip))
+                        .map(|(project, _)| Strip::Project(project.clone())),
+                }
+            };
+            for tab in &layout.recent {
+                if let Some(strip) = strip_of(tab) {
+                    add(Visit {
+                        place: place.clone(),
+                        strip,
+                        tab: tab.clone(),
+                    });
+                }
+            }
+        }
+        recent
+    }
+
+    /// Puts `visit` behind every other recent tab, as leaving it asks.
+    pub(crate) fn visit_last(&mut self, visit: &Visit) {
+        let mut latest = self.recent_visits();
+        latest.retain(|had| had != visit);
+        latest.push(visit.clone());
+        self.visits.latest = latest;
+    }
+
+    pub(crate) fn bring_forward(&mut self, visit: &Visit, cx: &mut Context<Self>) {
+        if let Place::Account(host) = &visit.place {
+            if self.place() != visit.place {
+                self.choose_host(HostChoice::Account(host.clone()), cx);
+            }
+        }
+        Target::new(&self.asks, visit.place.clone())
+            .call_typed::<call::ActivateTab>(TabParams::new(visit.strip.at(), visit.tab.as_str()));
+    }
+
     /// Brings forward the tab visited before the one in front, or after it for `by` of 1,
     /// passing over tabs closed since.
     pub(crate) fn step_visit(&mut self, by: isize, cx: &mut Context<Self>) {
@@ -182,20 +247,15 @@ impl Workbench {
             if !self.leads_to(&visit) {
                 continue;
             }
-            if let Place::Account(host) = &visit.place {
-                if self.place() != visit.place {
-                    self.choose_host(HostChoice::Account(host.clone()), cx);
-                }
-            }
-            Target::new(&self.asks, visit.place.clone()).call_typed::<call::ActivateTab>(
-                TabParams::new(visit.strip.at(), visit.tab.as_str()),
-            );
+            self.bring_forward(&visit, cx);
             let visits = &mut self.visits;
             let to = match by < 0 {
                 true => &mut visits.forward,
                 false => &mut visits.back,
             };
-            to.extend(visits.now.replace(visit));
+            let was = visits.now.clone();
+            to.extend(was);
+            visits.shows(visit);
             visits.stepping = Some(Instant::now());
             self.note_visit();
             self.parts.redraw(&self.parts.bar, cx);

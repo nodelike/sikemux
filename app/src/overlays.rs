@@ -74,6 +74,7 @@ overlays! {
     palette: crate::palette::Palette => Palette, Finder, true;
     finder: crate::pickers::finder::Finder => Finder, Finder, true;
     switcher: crate::pickers::switcher::PlaceSwitcher => Switcher, Finder, true;
+    recents: crate::recents::RecentSwitcher => RecentSwitcher, Finder, true;
     /// The process the person is writing in the Add a process dialog, while it is open.
     adding_task: crate::tasks::add_task::AddTask => AddingTask, Dialog, true, crate::tasks::add_task::view;
     adding_provider: crate::add_provider::AddProvider => AddingProvider, Dialog, true, crate::add_provider::view;

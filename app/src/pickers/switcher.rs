@@ -18,14 +18,14 @@ use sikemux_calls::params::NoParams;
 
 /// The modifier the person holds while stepping, which opens the place when let go.
 #[derive(Clone, Copy, PartialEq)]
-enum Held {
+pub(crate) enum Held {
     Control,
     Alt,
     Command,
 }
 
 impl Held {
-    fn of(modifiers: &Modifiers) -> Option<Self> {
+    pub(crate) fn of(modifiers: &Modifiers) -> Option<Self> {
         if modifiers.control {
             Some(Held::Control)
         } else if modifiers.alt {
@@ -37,7 +37,7 @@ impl Held {
         }
     }
 
-    fn held(self, modifiers: &Modifiers) -> bool {
+    pub(crate) fn held(self, modifiers: &Modifiers) -> bool {
         match self {
             Held::Control => modifiers.control,
             Held::Alt => modifiers.alt,
@@ -45,7 +45,7 @@ impl Held {
         }
     }
 
-    fn glyph(self) -> &'static str {
+    pub(crate) fn glyph(self) -> &'static str {
         match (self, cfg!(target_os = "macos")) {
             (Held::Control, true) => "⌃",
             (Held::Alt, true) => "⌥",
@@ -104,6 +104,7 @@ impl Workbench {
         let at = crate::ui::list_picker::stepped(here, by, places.len());
         match Held::of(&window.modifiers()) {
             Some(held) => {
+                self.overlays.recents = None;
                 self.overlays.switcher = Some(PlaceSwitcher { places, at, held });
                 self.parts.redraw(&self.parts.finder, cx);
                 cx.notify();
@@ -117,6 +118,8 @@ impl Workbench {
     }
 
     pub fn modifiers_changed(&mut self, event: &ModifiersChangedEvent, cx: &mut Context<Self>) {
+        self.number_rows(&event.modifiers, cx);
+        self.recents_let_go(&event.modifiers, cx);
         if self
             .overlays
             .switcher
@@ -132,6 +135,7 @@ impl Workbench {
             self.end_switch(false, cx);
             cx.stop_propagation();
         }
+        self.recents_key(&event.keystroke, cx);
     }
 
     fn end_switch(&mut self, open: bool, cx: &mut Context<Self>) {
