@@ -19,6 +19,7 @@ fn main() {
         "opencode.svg",
         "grok.svg",
         "hermes.svg",
+        "empryo.svg",
         "muse.svg",
         "omp.svg",
         "pi.svg",

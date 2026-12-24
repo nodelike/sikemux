@@ -51,6 +51,8 @@ pub fn service_mark(href: &str) -> Option<Icon> {
         Icon::Grok
     } else if on("antigravity.google") {
         Icon::Antigravity
+    } else if on("empryo.com") {
+        Icon::Empryo
     } else if on("apple.com") {
         Icon::Apple
     } else if on("play.google.com") {

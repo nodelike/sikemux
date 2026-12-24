@@ -363,6 +363,7 @@ impl AgentKind {
             AgentKind::Omp => &sessions::omp::Omp,
             AgentKind::Antigravity => &sessions::antigravity::Antigravity,
             AgentKind::Grok => &sessions::grok::Grok,
+            AgentKind::Empryo => &sessions::empryo::Empryo,
             AgentKind::Muse => &sessions::muse::Muse,
         }
     }

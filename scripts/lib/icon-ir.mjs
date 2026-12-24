@@ -13,6 +13,7 @@ export const MARK_LOGO_FILES = {
   omp: "omp.svg",
   muse: "muse.svg",
   antigravity: "antigravity.svg",
+  empryo: "empryo.svg",
 };
 
 export const SERVICE_ICON_FILES = {

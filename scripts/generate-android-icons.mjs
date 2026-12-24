@@ -43,6 +43,7 @@ const LOGO_FILES = {
   IconOmp: MARK_LOGO_FILES.omp,
   IconMuse: MARK_LOGO_FILES.muse,
   IconAntigravity: MARK_LOGO_FILES.antigravity,
+  IconEmpryo: MARK_LOGO_FILES.empryo,
 };
 
 const SERVICE_FILES = {
@@ -70,6 +71,7 @@ const AGENT_MARK_PROVIDERS = {
   omp: "IconOmp",
   muse: "IconMuse",
   antigravity: "IconAntigravity",
+  empryo: "IconEmpryo",
   pi: "IconPi",
   opencode: "IconOpenCode",
   grok: "IconGrok",

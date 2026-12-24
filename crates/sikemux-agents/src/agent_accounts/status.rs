@@ -466,6 +466,51 @@ pub(crate) async fn pi_sign_in(program: &Path, config_path: Option<&str>) -> Age
     }
 }
 
+pub(crate) async fn empryo_sign_in(
+    program: &Path,
+    config_path: Option<&str>,
+    providers: BTreeMap<String, String>,
+) -> AgentStatus {
+    let command = cli("empryo", program, config_path, providers);
+    let Some((Some(0), said)) = answered(command, &["--list-providers"]).await else {
+        return AgentStatus::Unknown;
+    };
+    let mut subscription_ready = false;
+    let mut any_ready = false;
+    let mut any_no_key = false;
+    for line in said.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(name) = parts.next() else {
+            continue;
+        };
+        match (parts.next(), parts.next()) {
+            (Some("Ready"), _) => {
+                any_ready = true;
+                if name.eq_ignore_ascii_case("subscriptions") {
+                    subscription_ready = true;
+                }
+            }
+            (Some("No"), Some("key")) => {
+                any_no_key = true;
+            }
+            _ => {}
+        }
+    }
+    if any_ready {
+        AgentStatus::Ready {
+            account: Some(if subscription_ready {
+                "subscription".into()
+            } else {
+                "apiKey".into()
+            }),
+        }
+    } else if any_no_key {
+        AgentStatus::SignedOut
+    } else {
+        AgentStatus::Unknown
+    }
+}
+
 /// `agy models` answers only when agy is signed in with Google, and a failure that does not
 /// say so, such as no network, is `Unknown`; a Gemini key Sikemux
 /// passes in `providers` stands in for it otherwise. An added account answers only by its own

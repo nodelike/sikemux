@@ -258,6 +258,7 @@ const PHONE_ICONS = [
   "IconCube",
   "IconDashboard",
   "IconDownload",
+  "IconEmpryo",
   "IconExternal",
   "IconEye",
   "IconFile",
@@ -366,6 +367,7 @@ const MARK_NAMES = {
   IconOmp: "omp",
   IconMuse: "muse",
   IconAntigravity: "antigravity",
+  IconEmpryo: "empryo",
 };
 
 function paintedShapes(element, context) {
