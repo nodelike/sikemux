@@ -184,7 +184,6 @@ private struct ChatPane: View {
                 onStop: watchOnly || session.attached != .live ? nil : { await session.stopChat() })
         }
         .onChange(of: provider) { _, provider in context.provider = provider }
-        .onChange(of: info?.name, initial: true) { _, name in context.chatName = name }
         .onChange(of: ChatDetailStore.shared.detail, initial: true) { old, now in
             context.detail = now
             if old != now {

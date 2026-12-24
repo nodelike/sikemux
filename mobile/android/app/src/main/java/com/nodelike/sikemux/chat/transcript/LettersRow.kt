@@ -41,7 +41,6 @@ internal fun LettersMessageRow(
     followsTeamLetter: Boolean,
     ctx: TranscriptRowContext,
     callbacks: MessageRowCallbacks,
-    hasResumed: Boolean = false,
 ) {
     val palette = SikemuxTheme.palette
     val typography = SikemuxTheme.typography
@@ -62,7 +61,7 @@ internal fun LettersMessageRow(
                 }
                 .padding(top = if (followsTeamLetter) 6.dp else 10.dp, bottom = 6.dp),
     ) {
-        groups.forEachIndexed { groupIndex, group ->
+        groups.forEach { group ->
             when (group) {
                 is LetterGroup.Answers -> {
                     prevWasMessage = false
@@ -70,7 +69,6 @@ internal fun LettersMessageRow(
                         foldKey = FoldKeys.answer("${message.id}/${group.at}"),
                         answers = group.answers,
                         atMs = message.sentAt,
-                        hasResumed = hasResumed && groupIndex == groups.lastIndex,
                         crew = crew,
                         ctx = ctx,
                         mdCallbacks = mdCallbacks,

@@ -32,7 +32,6 @@ struct RowLook: Equatable {
     var followedByOwn = false
     var followsTeamLetter = false
     var detail: ChatDetail = .quiet
-    var hasResumed = false
 }
 
 struct RowEntry: Equatable {

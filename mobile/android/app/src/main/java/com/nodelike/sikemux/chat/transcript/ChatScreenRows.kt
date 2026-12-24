@@ -83,7 +83,6 @@ internal fun buildRowContext(
 ): TranscriptRowContext {
     val subagentLookup: (String) -> SubagentCard? =
         remember(state.rows) { { sessionId -> findSubagentCard(state.rows, sessionId) } }
-    val agentName = header.handle ?: header.heading
     return remember(
         session,
         header.provider,
@@ -91,7 +90,6 @@ internal fun buildRowContext(
         header.watchOnly,
         header.face,
         header.crew,
-        agentName,
         detail,
         finding,
         state.rows.subagentRows,
@@ -106,7 +104,6 @@ internal fun buildRowContext(
             agentId = session.agentId,
             provider = header.provider,
             chief = header.isChief,
-            agentName = agentName,
             detail = detail,
             face = header.face,
             crew = header.crew,

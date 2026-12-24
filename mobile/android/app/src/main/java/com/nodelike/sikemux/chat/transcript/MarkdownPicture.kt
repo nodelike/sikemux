@@ -316,6 +316,43 @@ private fun StripPictureTile(
     }
 }
 
+private val SENT_PICTURE_MAX = PictureSize(widthDp = 192f, heightDp = 108f)
+
+/** A picture the person sent along, small and at its own shape; a tap opens it over the chat. */
+@Composable
+internal fun SentPicture(
+    path: String,
+    pictures: MarkdownPictures,
+    callbacks: MarkdownCallbacks,
+) {
+    val item =
+        remember(path) { StripPicture(MdElement.Img(src = path, alt = ""), HostPicture.OnHost(path), link = null) }
+    val key = item.cacheKey(pictures.core)
+    var natural by remember(key) { mutableStateOf(PictureNaturalSizes.get(key)) }
+    var failed by remember(key) { mutableStateOf(false) }
+    if (failed) {
+        ResourceChipView(
+            name = item.label,
+            isImage = true,
+            modifier = Modifier.clickable { openStripPicture(item, null, callbacks) },
+        )
+        return
+    }
+    val size = natural ?: SENT_PICTURE_MAX
+    val scale = minOf(SENT_PICTURE_MAX.widthDp / size.widthDp, SENT_PICTURE_MAX.heightDp / size.heightDp, 1f)
+    StripPictureTile(
+        item = item,
+        pictures = pictures,
+        callbacks = callbacks,
+        modifier = Modifier.size((size.widthDp * scale).dp, (size.heightDp * scale).dp),
+        onMeasured = {
+            PictureNaturalSizes.put(key, it)
+            natural = it
+        },
+        onFailed = { failed = true },
+    )
+}
+
 private fun explicitSize(img: MdElement.Img): PictureSize? {
     val w = img.width?.toFloat() ?: return null
     val h = img.height?.toFloat() ?: return null

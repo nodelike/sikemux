@@ -67,23 +67,6 @@ enum ChatDetailFolding {
         return "\(clipped)…"
     }
 
-    /// First clean headline line extracted from an answered question.
-    static func questionHeadline(_ question: String, maxChars: Int = 72) -> String? {
-        for raw in question.components(separatedBy: .newlines) {
-            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { continue }
-            let cleaned = trimmed.drop(while: { $0 == "#" || $0 == ">" || $0 == "*" || $0 == "-" || $0 == " " })
-            let line = String(cleaned).trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !line.isEmpty else { continue }
-            return thoughtPreview(line, maxChars: maxChars)
-        }
-        return nil
-    }
-
-    static func attachmentCountLabel(_ count: Int) -> String {
-        count == 1 ? String(localized: "1 attachment") : String(localized: "\(count) attachments")
-    }
-
     static func isToolFailure(_ part: ToolPart) -> Bool {
         part.tool.status == .failed || part.failure != nil
     }

@@ -174,7 +174,6 @@ private fun WatchingShareScreen(
             agentId = null,
             provider = state.provider,
             chief = false,
-            agentName = state.title,
             detail = detail,
             crew = TranscriptCrew.Empty,
             finding = null,
