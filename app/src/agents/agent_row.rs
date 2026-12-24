@@ -365,6 +365,10 @@ pub(super) fn agent_row(
     let worker = !agent.chief
         && (bench.project_on(&agent.place, &agent.project))
             .is_some_and(|project| project.chief.is_some());
+    let number = in_rail
+        .then(|| bench.rails.numbers.badge(&agent.id, cx))
+        .flatten();
+    let numbered = number.is_some();
     let away = agent.snoozed_until.is_some() || agent.settled_at.is_some();
     let mark = match away {
         true => div().opacity(0.55).child(mark).into_any_element(),
@@ -409,6 +413,7 @@ pub(super) fn agent_row(
         (None, Some(host)) => Some(t!("on {host}", host = host)),
         (None, None) => None,
     }
+    .filter(|_| !numbered)
     .map(|name| ui::meta(name, cx).when(first, |name| name.pl(SPACE_2)));
     let wake = (agent.snoozed_until).map(|until| crate::agents::settled::wake_label(until, cx));
     let turn_time = ui::turn_time(&agent.id, agent.turn.as_ref());
@@ -416,6 +421,7 @@ pub(super) fn agent_row(
     let shut_fold = fold.as_ref().filter(|fold| !fold.open);
     // Hover buttons cover name and counts, which fade in place so nothing shifts horizontally.
     let covered = fades
+        && !numbered
         && (place_name.is_some() || name.is_some() || counts.is_some())
         && shut_fold.is_none()
         && wake.is_none()
@@ -471,7 +477,7 @@ pub(super) fn agent_row(
         row.subtitle(crate::pickers::recent::said_line(said, cx))
     })
     .mark(22., mark)
-    .when(!covered, |row| {
+    .when(!covered && !numbered, |row| {
         row.hover_padding(AGENT_ROW, if pin.is_some() { 48. } else { 28. })
     })
     .chosen(chosen)
@@ -513,7 +519,8 @@ pub(super) fn agent_row(
     .children(fold_count_pill(fold.as_ref(), cx))
     .children(wake)
     .children(turn_time)
-    .children(counts);
+    .children(counts)
+    .children(number);
     let lines = hang_lines(hang, cx);
     let card = in_rail
         .then(|| crate::agents::card::view(bench, agent, project.as_deref(), cx))
@@ -542,7 +549,7 @@ pub(super) fn agent_row(
         }))
         .child(ui::close_button(
             surface.id(format!("close-{}", agent.id)),
-            t!("Close {title}", title = agent.title),
+            t!("End {name}", name = crate::recents::called(agent)),
             cx.listener({
                 let row = agent.clone();
                 move |bench, _, _, cx| match elsewhere {
@@ -554,6 +561,7 @@ pub(super) fn agent_row(
         ));
     let chat = bench.chat_of(&agent.id);
     let dragged = crate::drag::DraggedChat {
+        open: (!elsewhere).then(|| agent.id.clone()),
         agent: (agent.name.clone())
             .filter(|_| !elsewhere)
             .map(|name| (agent.id.clone(), name)),
@@ -588,7 +596,7 @@ pub(super) fn agent_row(
         })
         .child(row)
         .children(called(surface, agent, cx))
-        .child(actions)
+        .when(!numbered, |wrap| wrap.child(actions))
         .children(lines)
         .when(card.is_some(), |wrap| {
             wrap.child(crate::agents::card::follow_row(cx.entity()))
@@ -616,6 +624,38 @@ fn project_place(name: String, cx: &App) -> gpui_kit::Div {
         .text_color(t.text_tertiary)
         .child(ui::icon(Icon::Folder, 11.))
         .child(ui::text(name, TEXT_2XS, FontWeight::MEDIUM))
+}
+
+/// Where a chief's row leads: the chief at work, or the core that would start it.
+pub(super) struct ChiefLink {
+    chief: Option<(String, Place)>,
+    home: Option<(String, String)>,
+    project: String,
+}
+
+impl ChiefLink {
+    pub(super) fn of(section: &HeadSection) -> Self {
+        let project = &section.project;
+        Self {
+            chief: (section.chief.as_ref()).map(|chief| (chief.id.clone(), chief.place.clone())),
+            home: project.chief_home.as_ref().and_then(|home| {
+                let copy = (project.copies.iter()).find(|copy| copy.host == home.host)?;
+                Some((home.host.clone(), copy.project.clone()))
+            }),
+            project: project.id.clone(),
+        }
+    }
+
+    pub(super) fn open(&self, bench: &mut Workbench, cx: &mut Context<Workbench>) {
+        match (&self.chief, &self.home) {
+            (Some((id, place)), _) => bench.open_agent_at(id, place.clone(), cx),
+            (None, Some((host, project))) => {
+                let on = Target::new(&bench.asks, bench.place_of(host));
+                bench.open_chief_on(on, project, cx);
+            }
+            (None, None) => bench.open_chief(&self.project, cx),
+        }
+    }
 }
 
 fn chief_row(
@@ -694,12 +734,10 @@ fn chief_row(
         );
         Some(ui::text(said, TEXT_2XS, FontWeight::NORMAL).text_color(t.text_tertiary))
     });
-    let (id, project_id) = (chief.map(|chief| chief.id.clone()), project.id.clone());
-    let home_project = project.chief_home.as_ref().and_then(|home| {
-        let copy = (project.copies.iter()).find(|copy| copy.host == home.host)?;
-        Some((home.host.clone(), copy.project.clone()))
-    });
-    let chief_place = chief.map(|chief| chief.place.clone());
+    let link = ChiefLink::of(section);
+    let number = (surface == RowSurface::Rail)
+        .then(|| bench.rails.numbers.badge(&section.fold_id, cx))
+        .flatten();
     let live_badge = bench
         .is_agent_live_call(chief.map_or("", |c| c.id.as_str()), true, cx)
         .then(|| crate::voice::call::rail_live_badge(cx));
@@ -711,29 +749,15 @@ fn chief_row(
     .chosen(chosen)
     .compact(bench.rail_compact())
     .status(status)
-    .detail(rows::chief_role())
+    .when(number.is_none(), |row| row.detail(rows::chief_role()))
     .children(live_badge)
     .children(fold_count_pill(fold, cx))
     .tip(home)
     .children(place)
     .children(take_over)
     .when_some(away, |row, away| row.subtitle(away))
-    .on_click(
-        cx.listener(move |bench, _, _, cx| match (&id, &home_project) {
-            (Some(id), _) => {
-                let place = chief_place
-                    .clone()
-                    .or_else(|| home_project.as_ref().map(|(host, _)| bench.place_of(host)))
-                    .unwrap_or_else(|| bench.place());
-                bench.open_agent_at(id, place, cx);
-            }
-            (None, Some((host, project))) => {
-                let on = Target::new(&bench.asks, bench.place_of(host));
-                bench.open_chief_on(on, project, cx);
-            }
-            (None, None) => bench.open_chief(&project_id, cx),
-        }),
-    )
+    .children(number)
+    .on_click(cx.listener(move |bench, _, _, cx| link.open(bench, cx)))
     .into_any_element()
 }
 

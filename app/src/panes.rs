@@ -8,13 +8,12 @@ use std::time::{Duration, Instant};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     canvas, div, px, relative, AnyElement, App, AppContext, Bounds, Context, CursorStyle, Div,
-    DragMoveEvent, EmptyView, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    Pixels, Point, SharedString, Stateful, StatefulInteractiveElement, Styled, Window,
+    DragMoveEvent, EmptyView, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels,
+    Point, SharedString, Stateful, StatefulInteractiveElement, Styled, Window,
 };
 use sikemux_view::layout::{Pane, PaneKind, SplitDir, Tab};
 
 use crate::core::Target;
-use crate::drag::DraggedTab;
 use crate::hosts::Place;
 use crate::pane_kind::Separable;
 use crate::text_size::Surface;
@@ -50,8 +49,6 @@ pub struct Panes {
     /// The view the person last clicked into, by id.
     pub focused: Option<String>,
     resizing: Option<Resizing>,
-    /// Where a tab dragged over a view would go beside it.
-    aimed: Option<Aimed>,
     /// The view that fills its tab for now, by id.
     pub zoomed: Option<String>,
     /// The desk on its way to filling its tab while the agent beside it slides shut.
@@ -89,52 +86,6 @@ impl DeskSlide {
     }
 }
 
-/// A tab dragged over a view: the side of the view it would take, which the view lights.
-#[derive(Clone, PartialEq)]
-struct Aimed {
-    tab: String,
-    pane: String,
-    side: Side,
-    from: String,
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum Side {
-    Left,
-    Right,
-    Top,
-    Bottom,
-}
-
-impl Side {
-    fn in_core(self) -> layout::Side {
-        match self {
-            Side::Left => layout::Side::Left,
-            Side::Right => layout::Side::Right,
-            Side::Top => layout::Side::Top,
-            Side::Bottom => layout::Side::Bottom,
-        }
-    }
-}
-
-/// A split tab holds at most three views side by side, or two stacked.
-const MOST_SIDE_BY_SIDE: usize = 3;
-
-/// Where one more view can go: any side of a lone view, then only across while a row of
-/// views has room.
-fn open_sides(root: &Pane) -> Vec<Side> {
-    match root {
-        Pane::View { .. } => vec![Side::Left, Side::Right, Side::Top, Side::Bottom],
-        Pane::Split { dir, panes, .. } => {
-            let flat = panes.iter().all(|pane| matches!(pane, Pane::View { .. }));
-            match *dir == SplitDir::Row && flat && panes.len() < MOST_SIDE_BY_SIDE {
-                true => vec![Side::Left, Side::Right],
-                false => Vec::new(),
-            }
-        }
-    }
-}
-
 /// A divider being dragged, and the sizes it gives its split until the core keeps them.
 struct Resizing {
     tab: String,
@@ -154,6 +105,11 @@ struct Divider {
 }
 
 impl Panes {
+    /// Where the view `id` of the tab in front was last drawn.
+    pub(crate) fn drawn_at(&self, id: &str) -> Option<Bounds<Pixels>> {
+        self.drawn.borrow().get(id).copied()
+    }
+
     /// Slides `view` open or shut from wherever it shows now, answering how long that takes.
     pub(crate) fn slide_view(&self, view: &str, open: bool) -> Duration {
         let now = crate::motion::now();
@@ -264,7 +220,11 @@ pub fn tab(
         .zoomed
         .as_deref()
         .and_then(|id| view_in(&drawn.tab.pane, id));
-    pane(bench, drawn, zoomed.unwrap_or(&drawn.tab.pane), window, cx)
+    let views = pane(bench, drawn, zoomed.unwrap_or(&drawn.tab.pane), window, cx);
+    match drawn.in_front {
+        true => crate::chat_drops::stage(views, bench, cx),
+        false => views,
+    }
 }
 
 /// A view in a tab's pane tree: its id, its kind and what it shows.
@@ -378,13 +338,6 @@ fn pane(
     match pane {
         Pane::View { id, kind, target } => {
             let focused = id.clone();
-            let (aiming, dropping) = ((drawn.tab.id.clone(), id.clone()), id.clone());
-            let aimed = bench
-                .panes
-                .aimed
-                .as_ref()
-                .filter(|aimed| aimed.pane == *id && cx.has_active_drag())
-                .map(|aimed| aimed.side);
             div()
                 .id(SharedString::from(id.clone()))
                 .relative()
@@ -396,15 +349,6 @@ fn pane(
                     cx.listener(move |bench, _, _, cx| bench.focus_pane(focused.clone(), cx)),
                 )
                 .children(ui::spot(|| format!("pane-{kind:?}-{target}")))
-                .on_drag_move(cx.listener(
-                    move |bench, event: &DragMoveEvent<DraggedTab>, _, cx| {
-                        let (tab, pane) = &aiming;
-                        bench.aim_split(tab, pane, event, cx);
-                    },
-                ))
-                .on_drop(cx.listener(move |bench, dropped: &DraggedTab, _, cx| {
-                    bench.drop_split(&dropping, dropped, cx);
-                }))
                 .child(crate::pane_kind::draw(
                     *kind, bench, drawn, id, target, window, cx,
                 ))
@@ -421,7 +365,6 @@ fn pane(
                         .size_full(),
                     )
                 })
-                .children(aimed.map(|side| gpui_kit::deferred(preview(side, cx))))
                 .into_any_element()
         }
         Pane::Split {
@@ -499,30 +442,6 @@ fn stack(
                 .child(pane(bench, drawn, child, window, cx))
         }))
         .into_any_element()
-}
-
-/// The part of a view a dropped tab would take, lit while the tab is over it.
-fn preview(side: Side, cx: &App) -> impl IntoElement {
-    let t = crate::theme::Tokens::get(cx);
-    let across = matches!(side, Side::Left | Side::Right);
-    div()
-        .absolute()
-        .when(side != Side::Right, |half| half.left_0())
-        .when(side == Side::Right, |half| half.right_0())
-        .when(side != Side::Bottom, |half| half.top_0())
-        .when(side == Side::Bottom, |half| half.bottom_0())
-        .when(across, |half| half.w(gpui_kit::relative(0.5)).h_full())
-        .when(!across, |half| half.h(gpui_kit::relative(0.5)).w_full())
-        .rounded(crate::theme::radius_3())
-        .bg(Hsla {
-            a: 0.14,
-            ..t.accent
-        })
-        .border_2()
-        .border_color(Hsla {
-            a: 0.55,
-            ..t.accent
-        })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1037,82 +956,6 @@ impl Workbench {
         to.call_typed::<call::SplitPane>(desk_split(strip, tab, pane, agent, keep_front));
     }
 
-    /// Notes the side of the view `pane` of `tab` that a tab dragged over it would take: the
-    /// edge the pointer is nearest that the layout still has room on.
-    fn aim_split(
-        &mut self,
-        tab: &str,
-        pane: &str,
-        event: &DragMoveEvent<DraggedTab>,
-        cx: &mut Context<Self>,
-    ) {
-        let over = event.bounds.contains(&event.event.position);
-        let dragged = event.drag(cx).clone();
-        let open = self
-            .tab()
-            .filter(|shown| shown.id == tab)
-            .map(|shown| open_sides(&shown.pane))
-            .unwrap_or_default();
-        let aimable = over
-            && dragged.tab != tab
-            && self.strip().as_ref() == Some(&dragged.strip)
-            && !open.is_empty();
-        let next = aimable.then(|| {
-            let (bounds, at) = (event.bounds, event.event.position);
-            let distance = |side: Side| match side {
-                Side::Left => f32::from(at.x - bounds.left()) / f32::from(bounds.size.width),
-                Side::Right => f32::from(bounds.right() - at.x) / f32::from(bounds.size.width),
-                Side::Top => f32::from(at.y - bounds.top()) / f32::from(bounds.size.height),
-                Side::Bottom => f32::from(bounds.bottom() - at.y) / f32::from(bounds.size.height),
-            };
-            let side = open
-                .iter()
-                .copied()
-                .min_by(|a, b| distance(*a).total_cmp(&distance(*b)))
-                .unwrap_or(Side::Right);
-            Aimed {
-                tab: tab.to_owned(),
-                pane: pane.to_owned(),
-                side,
-                from: dragged.tab.clone(),
-            }
-        });
-        let leaving = !over
-            && self
-                .panes
-                .aimed
-                .as_ref()
-                .is_some_and(|aimed| aimed.pane == pane);
-        if (next.is_some() || leaving) && self.panes.aimed != next {
-            self.panes.aimed = next;
-            self.parts.redraw_stage(cx);
-        }
-    }
-
-    /// Moves the dropped tab's view beside the view `pane`, on the side it was aimed at.
-    fn drop_split(&mut self, pane: &str, dropped: &DraggedTab, cx: &mut Context<Self>) {
-        let Some(aimed) = self
-            .panes
-            .aimed
-            .take()
-            .filter(|aimed| aimed.pane == pane && aimed.from == dropped.tab)
-        else {
-            return;
-        };
-        self.target()
-            .call_typed::<call::SplitPane>(layout::SplitPane {
-                at: dropped.strip.at(),
-                tab: aimed.tab,
-                pane: aimed.pane,
-                side: aimed.side.in_core(),
-                kind: None,
-                target: None,
-                from_tab: Some(aimed.from),
-                keep_front: false,
-            });
-        self.parts.redraw_stage(cx);
-    }
-
     pub fn close_pane(&self, to: &Target, strip: &Strip, tab: &str, pane: &str) {
         to.call_typed::<call::ClosePane>(layout::PaneParams {
             at: strip.at(),
@@ -1152,10 +995,11 @@ impl Workbench {
 
     pub fn separate_pane(&self, strip: &Strip, tab: &str, pane: &str) {
         self.target()
-            .call_typed::<call::SeparatePane>(layout::PaneParams {
+            .call_typed::<call::SeparatePane>(layout::SeparatePane {
                 at: strip.at(),
                 tab: tab.to_owned(),
                 pane: pane.to_owned(),
+                keep_front: false,
             });
     }
 }

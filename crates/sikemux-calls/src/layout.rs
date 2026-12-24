@@ -72,6 +72,31 @@ pub struct PaneParams {
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SeparatePane {
+    #[serde(flatten)]
+    pub at: At,
+    pub tab: String,
+    pub pane: String,
+    /// Leaves the split in front, instead of the tab the view gets.
+    #[serde(default)]
+    pub keep_front: bool,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MovePane {
+    #[serde(flatten)]
+    pub at: At,
+    pub tab: String,
+    pub pane: String,
+    pub to_tab: String,
+    pub to_pane: String,
+    /// The side of `to_pane` the view goes to; with none, the two views change places.
+    pub side: Option<Side>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DeskModParams {
     pub agent: String,
     pub id: String,

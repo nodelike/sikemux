@@ -32,6 +32,8 @@ pub enum Asking {
         body: SharedString,
         yes: SharedString,
         other: Option<SharedString>,
+        /// What its way out says, when not Cancel.
+        no: Option<SharedString>,
         destructive: bool,
         then: Confirmed,
     },
@@ -84,8 +86,32 @@ impl Workbench {
             body: body.into(),
             yes: yes.into(),
             other,
+            no: None,
             destructive,
             then: Rc::new(then),
+        });
+        cx.notify();
+    }
+
+    /// Asks whether to end an agent that is partway through a turn.
+    pub(crate) fn confirm_end(
+        &mut self,
+        called: &str,
+        then: impl Fn(&mut Workbench, &mut Context<Workbench>) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        self.overlays.asking = Some(Asking::Confirm {
+            title: t!("End {name}?", name = called).into(),
+            body: t!("It is partway through a turn and would stop now. The chat stays in Recent, so you can pick it up later.").into(),
+            yes: t!("End it").into(),
+            other: None,
+            no: Some(t!("Keep it running").into()),
+            destructive: true,
+            then: Rc::new(move |bench, choice, _, cx| {
+                if choice == Choice::Yes {
+                    then(bench, cx);
+                }
+            }),
         });
         cx.notify();
     }
@@ -184,6 +210,7 @@ impl Workbench {
                 body,
                 yes,
                 other,
+                no,
                 destructive,
                 ..
             } => crate::ui::Confirm::new(title.clone(), body.clone(), yes.clone())
@@ -191,6 +218,7 @@ impl Workbench {
                 .destructive(*destructive)
                 .on_yes(answered(Choice::Yes))
                 .on_no(answered(Choice::No))
+                .when_some(no.clone(), crate::ui::Confirm::no)
                 .when_some(other.clone(), |confirm, other| {
                     confirm.other(other, answered(Choice::Other))
                 })

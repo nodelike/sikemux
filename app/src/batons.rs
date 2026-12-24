@@ -345,36 +345,6 @@ pub(crate) fn handoff_menu(
     popup
 }
 
-/// Compact dropdown trigger in the chat pane header.
-pub(crate) fn header_button(agent_id: &str, cx: &mut Context<Workbench>) -> AnyElement {
-    let t = Tokens::get(cx).clone();
-    let weak = cx.weak_entity();
-    let agent = agent_id.to_owned();
-    KitButton::new("agent-baton")
-        .ghost()
-        .compact()
-        .w(px(24.))
-        .h(px(24.))
-        .tooltip(t!("Hand off baton"))
-        .child(ui::icon(Icon::HandOff, 13.).text_color(t.text_secondary))
-        .dropdown_menu_with_anchor(
-            Anchor::TopRight,
-            ui::menu(move |popup, _, cx| {
-                let Some(bench) = weak.upgrade() else {
-                    return popup;
-                };
-                handoff_menu(
-                    bench.read(cx),
-                    &agent,
-                    BatonReason::Manual,
-                    weak.clone(),
-                    popup,
-                )
-            }),
-        )
-        .into_any_element()
-}
-
 /// Inline 1-tap baton handoff button shown on quota/rate-limit banners.
 pub(crate) fn quota_banner_button(agent_id: &str, weak: &WeakEntity<Workbench>) -> AnyElement {
     let agent = agent_id.to_owned();

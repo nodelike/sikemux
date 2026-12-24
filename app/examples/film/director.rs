@@ -1041,6 +1041,22 @@ impl Director {
                     .map_err(|error| anyhow!("{error}"))??;
                 self.wait(0.2)?;
             }
+            "modifiers" => {
+                let mut modifiers = Modifiers::none();
+                for held in step.text(0)?.split('-') {
+                    match held {
+                        "cmd" => modifiers.platform = true,
+                        "ctrl" => modifiers.control = true,
+                        "none" => {}
+                        _ => bail!("line {}: modifiers cmd, ctrl or none", step.line),
+                    }
+                }
+                self.dispatch(PlatformInput::ModifiersChanged(ModifiersChangedEvent {
+                    modifiers,
+                    capslock: Capslock::default(),
+                }))?;
+                self.wait(0.3)?;
+            }
             "zoom" => {
                 if step.text(0)? == "out" {
                     let full = View {

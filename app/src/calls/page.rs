@@ -736,10 +736,7 @@ pub(crate) fn takes_files(
 ) -> AnyElement {
     let area = crate::chat::takes_drops(area.occlude(), owner, bench.clone());
     area.when(cx.has_active_drag(), |area| {
-        let hint = bench
-            .upgrade()
-            .map(|bench| crate::chat::drop_hint(words, owner, bench.read(cx), cx));
-        area.children(hint.map(gpui_kit::deferred))
+        area.child(gpui_kit::deferred(crate::chat::drop_hint(words, cx)))
     })
     .into_any_element()
 }

@@ -183,7 +183,8 @@ crate::calls! {
     "openPaths" OpenPaths (crate::layout::OpenPaths) -> Vec<crate::layout::PathOpened>;
     "chooseHost" ChooseHost (crate::layout::HostParams) -> ();
     "closePane" ClosePane (crate::layout::PaneParams) -> ();
-    "separatePane" SeparatePane (crate::layout::PaneParams) -> String;
+    "separatePane" SeparatePane (crate::layout::SeparatePane) -> String;
+    "movePane" MovePane (crate::layout::MovePane) -> ();
     "openDeskMod" OpenDeskMod (crate::layout::DeskModParams) -> ();
     "closeDeskMod" CloseDeskMod (crate::layout::DeskModParams) -> ();
     "resizeSplit" ResizeSplit (crate::layout::ResizeSplit) -> ();

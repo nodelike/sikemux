@@ -164,7 +164,7 @@ pub fn pane(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
                 }))
                 .when(cx.has_active_drag(), |pane| {
                     let words = t!("Drop files to send with your thought");
-                    let hint = crate::chat::drop_hint(words, OWNER, bench, cx);
+                    let hint = crate::chat::drop_hint(words, cx);
                     pane.child(gpui_kit::deferred(hint))
                 }),
         )

@@ -12,7 +12,6 @@ use super::Workbench;
 use crate::core::Ask;
 use crate::keymap::{Minimize, RunProjectAction, ToggleFullScreen, Zoom};
 use crate::panes::Towards;
-use crate::tabs::same_kind;
 use sikemux_calls::params::NoParams;
 
 /// A command's id, made only by its row below, so naming a command that is not there does not
@@ -192,29 +191,28 @@ commands! {
         bench.front_simulator(cx);
         bench.parts.redraw_stage(cx);
     };
-    PreviousTab = "window.previous" acts |bench, _, _| bench.step_tab(-1, |_, _| true);
-    NextTab = "window.next" acts |bench, _, _| bench.step_tab(1, |_, _| true);
-    /// The previous tab showing the same kind of pane as the one in front.
-    PreviousOfKind = "tab.previous" acts |bench, window, cx| {
+    PreviousTab = "window.previous" acts |bench, window, cx| {
         if !bench.step_desk_page(-1, window, cx) {
-            bench.step_tab(-1, same_kind);
+            bench.step_tab(-1);
         }
     };
-    NextOfKind = "tab.next" acts |bench, window, cx| {
+    NextTab = "window.next" acts |bench, window, cx| {
         if !bench.step_desk_page(1, window, cx) {
-            bench.step_tab(1, same_kind);
+            bench.step_tab(1);
         }
     };
-    GoToTab1 = "tab.goto1" acts |bench, _, _| bench.go_to_tab(Some(1));
-    GoToTab2 = "tab.goto2" acts |bench, _, _| bench.go_to_tab(Some(2));
-    GoToTab3 = "tab.goto3" acts |bench, _, _| bench.go_to_tab(Some(3));
-    GoToTab4 = "tab.goto4" acts |bench, _, _| bench.go_to_tab(Some(4));
-    GoToTab5 = "tab.goto5" acts |bench, _, _| bench.go_to_tab(Some(5));
-    GoToTab6 = "tab.goto6" acts |bench, _, _| bench.go_to_tab(Some(6));
-    GoToTab7 = "tab.goto7" acts |bench, _, _| bench.go_to_tab(Some(7));
-    GoToTab8 = "tab.goto8" acts |bench, _, _| bench.go_to_tab(Some(8));
-    /// The last tab, wherever it is.
-    GoToLastTab = "tab.goto9" acts |bench, _, _| bench.go_to_tab(None);
+    /// The chat in front before this one, through a list while ⌃ is held.
+    PreviousRecent = "tab.previous" acts |bench, window, cx| bench.step_recent(-1, window, cx);
+    NextRecent = "tab.next" acts |bench, window, cx| bench.step_recent(1, window, cx);
+    GoToRow1 = "tab.goto1" acts |bench, _, cx| bench.open_numbered(1, cx);
+    GoToRow2 = "tab.goto2" acts |bench, _, cx| bench.open_numbered(2, cx);
+    GoToRow3 = "tab.goto3" acts |bench, _, cx| bench.open_numbered(3, cx);
+    GoToRow4 = "tab.goto4" acts |bench, _, cx| bench.open_numbered(4, cx);
+    GoToRow5 = "tab.goto5" acts |bench, _, cx| bench.open_numbered(5, cx);
+    GoToRow6 = "tab.goto6" acts |bench, _, cx| bench.open_numbered(6, cx);
+    GoToRow7 = "tab.goto7" acts |bench, _, cx| bench.open_numbered(7, cx);
+    GoToRow8 = "tab.goto8" acts |bench, _, cx| bench.open_numbered(8, cx);
+    GoToRow9 = "tab.goto9" acts |bench, _, cx| bench.open_numbered(9, cx);
     GoToSpace1 = "space.goto1" acts |bench, _, cx| bench.go_to_space(0, cx);
     GoToSpace2 = "space.goto2" acts |bench, _, cx| bench.go_to_space(1, cx);
     GoToSpace3 = "space.goto3" acts |bench, _, cx| bench.go_to_space(2, cx);

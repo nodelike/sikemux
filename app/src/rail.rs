@@ -122,6 +122,7 @@ impl Rails {
             folded_groups: Vec::new(),
             seen: Default::default(),
             derived: Default::default(),
+            numbers: Default::default(),
             scroll,
             glide: Default::default(),
             frame: Rc::default(),
@@ -204,6 +205,8 @@ pub struct Rails {
     /// The agent rows the rail drew last, for telling the rows that have just arrived.
     pub(crate) seen: std::cell::RefCell<crate::agents::RailSeen>,
     pub(crate) derived: std::cell::RefCell<Option<crate::agents::DerivedAgents>>,
+    /// The numbers on the tab rail's first rows while ⌘ is held.
+    pub(crate) numbers: crate::agents::numbers::Numbers,
     /// The tab rail's list of agents and chats, whose foot brings older chats into view.
     pub(crate) scroll: gpui_kit::ScrollHandle,
     /// Where the rail's agent rows were drawn, for the chosen surface to glide between them.

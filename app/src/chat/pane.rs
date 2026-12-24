@@ -253,11 +253,10 @@ pub fn pane(
         .children(permissions)
         .children(notice)
         .children(dock)
-        .children(
-            chat.composer
-                .as_ref()
-                .map(|composing| composing.view.clone().into_element().isolated()),
-        )
+        .children(chat.composer.as_ref().map(|composing| {
+            let composer = composing.view.clone().into_element().isolated();
+            attach::takes_chats(composer.into_any_element(), id, bench, cx)
+        }))
         .when(
             bench
                 .live_call
@@ -288,8 +287,7 @@ pub fn pane(
             )
         })
         .when(composing && cx.has_active_drag(), |pane| {
-            let hint =
-                attach::drop_hint(t!("Drop files or folders into this session"), id, bench, cx);
+            let hint = attach::drop_hint(t!("Drop files or folders into this session"), cx);
             pane.child(gpui_kit::deferred(hint))
         });
     let subagent = super::subagent::pane(agent, chat, cx);

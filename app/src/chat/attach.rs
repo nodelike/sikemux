@@ -13,10 +13,10 @@ use gpui_kit::component::attachment::{
 use gpui_kit::component::{Sizable, WindowExt};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, AnimationExt, App, AppContext, Axis, ClipboardEntry, ClipboardItem, Context, Div,
-    ExternalPaths, FontStyle, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, PathPromptOptions, Pixels, SharedString, Styled, StyledImage, WeakEntity,
-    Window,
+    div, px, AnimationExt, AnyElement, App, AppContext, Axis, ClipboardEntry, ClipboardItem,
+    Context, Div, DragMoveEvent, ExternalPaths, FontStyle, FontWeight, Hsla, InteractiveElement,
+    IntoElement, MouseButton, ParentElement, PathPromptOptions, Pixels, SharedString, Styled,
+    StyledImage, WeakEntity, Window,
 };
 use gpui_transcript::FilePress;
 use sikemux_view::chat::{
@@ -707,25 +707,11 @@ pub fn on_paste(
 }
 
 /// Files dropped on a composer's pane, from Finder or from the file tree, go with its next
-/// message, and a chat dragged from the agent rail goes in it as context.
+/// message.
 pub fn takes_drops(pane: Div, agent: &str, this: WeakEntity<Workbench>) -> Div {
     let agent = agent.to_owned();
     let (from_tree, from_tree_agent) = (this.clone(), agent.clone());
-    let (from_rail, from_rail_agent) = (this.clone(), agent.clone());
-    let own = agent.clone();
-    pane.can_drop(move |value, _, _| {
-        value
-            .downcast_ref::<DraggedChat>()
-            .is_none_or(|chat| takes_chat(chat, &own))
-    })
-    .on_drop(move |dropped: &DraggedChat, window, cx| {
-        from_rail
-            .update(cx, |bench, cx| {
-                bench.mention_chat(&from_rail_agent, dropped, window, cx)
-            })
-            .ok();
-    })
-    .on_drop(move |dropped: &ExternalPaths, window, cx| {
+    pane.on_drop(move |dropped: &ExternalPaths, window, cx| {
         this.update(cx, |bench, cx| {
             bench.attach(&agent, dropped.paths().to_vec(), window, cx)
         })
@@ -740,6 +726,53 @@ pub fn takes_drops(pane: Div, agent: &str, this: WeakEntity<Workbench>) -> Div {
     })
 }
 
+/// `agent`'s composer, where a chat dragged from the agent rail goes in the draft as context
+/// instead of opening on the stage behind.
+pub fn takes_chats(
+    composer: AnyElement,
+    agent: &str,
+    bench: &Workbench,
+    cx: &mut Context<Workbench>,
+) -> Div {
+    let hint = crate::drag::dragged_chat(bench)
+        .filter(|chat| cx.has_active_drag() && takes_chat(chat, agent))
+        .map(|chat| {
+            let title = chat.label.clone();
+            let (words, under) = match &chat.agent {
+                Some((_, name)) => (t!("Add @{name} as context", name = name), Some(title)),
+                None => (t!("Add \"{title}\" as context", title = title), None),
+            };
+            hint(words.into(), under, cx)
+                .inset_0()
+                .drag_over::<DraggedChat>(|style, _, _, _| style.visible())
+        });
+    let (own, to) = (agent.to_owned(), agent.to_owned());
+    div()
+        .relative()
+        .flex_none()
+        .can_drop(move |value, _, _| {
+            value
+                .downcast_ref::<DraggedChat>()
+                .is_some_and(|chat| takes_chat(chat, &own))
+        })
+        .on_drag_move::<DraggedChat>(cx.listener({
+            let agent = agent.to_owned();
+            move |bench, event: &DragMoveEvent<DraggedChat>, _, cx| {
+                let over = event.bounds.contains(&event.event.position);
+                if over && takes_chat(event.drag(cx), &agent) {
+                    bench.aim_chat(None, cx);
+                }
+            }
+        }))
+        .on_drop(
+            cx.listener(move |bench, dropped: &DraggedChat, window, cx| {
+                bench.mention_chat(&to, dropped, window, cx)
+            }),
+        )
+        .child(composer)
+        .children(hint.map(gpui_kit::deferred))
+}
+
 /// Whether `agent`'s composer takes `chat` as context: any chat but its own that names an
 /// agent or a saved chat. A composer outside a chat takes none.
 fn takes_chat(chat: &DraggedChat, agent: &str) -> bool {
@@ -748,24 +781,15 @@ fn takes_chat(chat: &DraggedChat, agent: &str) -> bool {
         && chat.agent.as_ref().is_none_or(|(id, _)| id != agent)
 }
 
-/// What shows over a composer's pane while files or a chat are dragged over it, saying where
-/// they go: `words` for files, and whose chat goes in as context for a chat.
-pub fn drop_hint(words: &'static str, agent: &str, bench: &Workbench, cx: &App) -> Div {
+/// What shows over a composer's pane while files are dragged over it, saying where they go.
+pub fn drop_hint(words: &'static str, cx: &App) -> Div {
+    hint(words.into(), None, cx)
+        .drag_over::<ExternalPaths>(|style, _, _, _| style.visible())
+        .drag_over::<DraggedPath>(|style, _, _, _| style.visible())
+}
+
+fn hint(words: SharedString, under: Option<SharedString>, cx: &App) -> Div {
     let t = Tokens::get(cx).clone();
-    let dragged = crate::drag::dragged_chat(bench);
-    let takes = dragged.is_some_and(|chat| takes_chat(chat, agent));
-    let chat = dragged.filter(|_| takes).map(|chat| {
-        let named = chat.agent.as_ref().map(|(_, name)| format!("@{name}"));
-        let title = chat.label.clone();
-        match named {
-            Some(named) => (t!("Add {named} as context", named = named), Some(title)),
-            None => (t!("Add \"{title}\" as context", title = title), None),
-        }
-    });
-    let (words, under) = match chat {
-        Some((words, under)) => (SharedString::from(words), under),
-        None => (SharedString::from(words), None),
-    };
     div()
         .absolute()
         .inset(px(10.))
@@ -783,11 +807,6 @@ pub fn drop_hint(words: &'static str, agent: &str, bench: &Workbench, cx: &App) 
         .invisible()
         .flex_col()
         .gap(SPACE_1)
-        .drag_over::<ExternalPaths>(|style, _, _, _| style.visible())
-        .drag_over::<DraggedPath>(|style, _, _, _| style.visible())
-        .when(takes, |hint| {
-            hint.drag_over::<DraggedChat>(|style, _, _, _| style.visible())
-        })
         .child(ui::text(words, TEXT_SM, FontWeight::MEDIUM).text_color(t.text_primary))
         .children(under.map(|under| {
             ui::text(under, TEXT_XS, FontWeight::NORMAL)

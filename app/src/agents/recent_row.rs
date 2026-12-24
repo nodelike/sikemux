@@ -28,7 +28,10 @@ pub(super) fn recent_row(
 ) -> AnyElement {
     let t = Tokens::get(cx).clone();
     let waiting = recent.triggers.len();
-    let tail = match recent.pinned {
+    let number = bench.rails.numbers.badge(&recent.id, cx);
+    let numbered = number.is_some();
+    let tail = match (number, recent.pinned) {
+        (Some(number), _) => number,
         _ if waiting > 0 => div()
             .flex()
             .items_center()
@@ -37,12 +40,12 @@ pub(super) fn recent_row(
             .child(ui::icon(Icon::Timer, 11.).text_color(t.text_tertiary))
             .child(ui::mono(waiting.to_string(), TEXT_2XS, cx))
             .into_any_element(),
-        true => ui::gives_way(
+        (_, true) => ui::gives_way(
             RECENT_ROW,
             ui::icon(Icon::Pin, 11.).text_color(t.text_tertiary),
         )
         .into_any_element(),
-        false => ui::mono(ui::time::age(recent.active_at), TEXT_2XS, cx).into_any_element(),
+        (_, false) => ui::mono(ui::time::age(recent.active_at), TEXT_2XS, cx).into_any_element(),
     };
     let elsewhere = (bench.found_host(&recent.id))
         .map(|key| SharedString::from(t!("On {host}", host = bench.host_name(key))));
@@ -68,7 +71,7 @@ pub(super) fn recent_row(
             .into_any_element();
     }
     let pin = pin_chat(&cx.entity(), recent);
-    let unpin = recent.pinned.then(|| {
+    let unpin = (recent.pinned && !numbered).then(|| {
         let unpin = pin.1.clone();
         ui::hover_actions(RECENT_ROW)
             .top_0()
@@ -97,6 +100,7 @@ pub(super) fn recent_row(
     let key = crate::agents::card::paused_key(&recent.id);
     let card = crate::agents::card::paused(bench, recent, cx);
     let dragged = crate::drag::DraggedChat {
+        open: None,
         agent: None,
         recent: Some(recent.id.clone()),
         pinned: recent.pinned,

@@ -75,7 +75,7 @@ pub struct Workbench {
     pub minimized_call_bar: Entity<crate::voice::call::MinimizedCallBar>,
     /// Unified voice config shared across desktop and mobile, once read from the core.
     pub voice_config: Option<sikemux_view::voice::VoiceConfigView>,
-    _voice_heard: [Subscription; 5],
+    _voice_heard: [Subscription; 6],
     pub keys: Keyboard,
     window_active: bool,
     /// The agents last told to the core as on screen, and whether the window was in front.
@@ -118,10 +118,10 @@ pub struct Workbench {
     pub accounts: crate::accounts::Accounts,
     /// The number the Dock icon's badge shows.
     pub badge: usize,
-    /// A tab being dragged along its strip, and where it would land.
-    pub reorder: Option<crate::drag::Reorder>,
     /// A pinned chat being dragged among the others, and where it would land.
     pub pin_move: Option<crate::drag::PinMove>,
+    /// Where on the stage a chat being dragged would go.
+    pub chat_aim: Option<crate::chat_drops::Aim>,
     /// A chat of the agent rail being dragged, and the ghost that lives as long as its drag.
     pub chat_drag: Option<(WeakEntity<crate::drag::Ghost>, crate::drag::DraggedChat)>,
     /// The project or host in front, and the one in front before it.
@@ -135,7 +135,6 @@ pub struct Workbench {
     /// The task the Tasks view shows on its sheet, while it does.
     pub(crate) task_sheet: Option<crate::task_sheet::Sheet>,
     pub rails: crate::rail::Rails,
-    pub(crate) strip: crate::tabs::StripMotion,
     /// Tabs asked to close that the layout still lists, and when, so a second click or ⌘W
     /// before the core's answer does not ask for a tab it has already closed.
     pub(crate) closing_tabs: std::cell::RefCell<HashMap<String, std::time::Instant>>,
@@ -364,6 +363,7 @@ impl Workbench {
             cx.subscribe_in(&live_call, window, |bench, _, event, window, cx| {
                 bench.on_live_call_event(event, window, cx)
             }),
+            cx.observe_keystrokes(|bench, _, _, _| bench.keep_numbers_away()),
             cx.observe_window_activation(window, |bench, window, cx| {
                 bench.window_active = window.is_window_active();
                 crate::hang_watch::in_front(bench.window_active);
@@ -371,6 +371,7 @@ impl Workbench {
                 match window.is_window_active() {
                     true => crate::accounts::check_on_return(bench, cx),
                     false => {
+                        bench.hide_numbers(cx);
                         bench.voice.update(cx, |voice, cx| voice.abandon_hold(cx));
                         crate::track::cancel_active(cx);
                     }
@@ -478,9 +479,9 @@ impl Workbench {
             remote: None,
             accounts: Default::default(),
             badge: 0,
-            reorder: None,
             pin_move: None,
             chat_drag: None,
+            chat_aim: None,
             place: None,
             last_place: None,
             front_copy_noted: None,
@@ -488,7 +489,6 @@ impl Workbench {
             opened_task: None,
             task_sheet: None,
             rails,
-            strip: Default::default(),
             closing_tabs: Default::default(),
             agent_card: crate::agents::card::Card::default(),
             stage_frame: Rc::default(),
@@ -1071,6 +1071,7 @@ impl Parts {
             finder: part(
                 |bench, window, cx| {
                     crate::pickers::switcher::overlay(bench, cx)
+                        .or_else(|| crate::recents::overlay(bench, cx))
                         .or_else(|| crate::palette::overlay(bench, window, cx))
                         .or_else(|| crate::pickers::finder::overlay(bench, window, cx))
                         .unwrap_or_else(|| div().into_any_element())

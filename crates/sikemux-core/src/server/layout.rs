@@ -11,8 +11,8 @@ use crate::server::serving::ServeCore;
 use crate::server::workspace::AddProjectParamsExt;
 use crate::server::workspace_state::WorkspaceParts;
 pub use sikemux_calls::layout::{
-    ActivateProjectParams, DeskModParams, HostParams, OpenPaths, PaneParams, PathOpened,
-    ResizeSplit, TabParams, TabsParams,
+    ActivateProjectParams, DeskModParams, HostParams, MovePane, OpenPaths, PaneParams, PathOpened,
+    ResizeSplit, SeparatePane, TabParams, TabsParams,
 };
 pub use sikemux_calls::layout::{Side, SplitPane};
 use sikemux_view::layout::At;
@@ -27,7 +27,7 @@ use serde_json::{json, Value};
 use sikemux_process::sync::Locked;
 
 use crate::cli::protocol::{CliOpenTarget, CliTargetKind};
-use sikemux_view::layout::{Layout, Pane, PaneKind, SplitDir, Tab};
+use sikemux_view::layout::{Layout, Pane, PaneKind, ProjectLayout, SplitDir, Tab};
 use sikemux_view::workspace::Workspace;
 use sikemux_wire::protocol::{SessionId, SessionInfo};
 
@@ -1447,13 +1447,7 @@ pub(crate) fn split_pane(core: &Core, params: SplitPane) -> CoreResult<String> {
         };
         let added = first_view_id(&new);
         let tab = tab_in(strip, &params.tab)?;
-        let (dir, after) = match params.side {
-            Side::Left => (SplitDir::Row, false),
-            Side::Right => (SplitDir::Row, true),
-            Side::Top => (SplitDir::Column, false),
-            Side::Bottom => (SplitDir::Column, true),
-            Side::Stack => (SplitDir::Stack, true),
-        };
+        let (dir, after) = placing(params.side);
         let mut new = Some(new);
         if !insert_beside(&mut tab.pane, &params.pane, dir, after, &mut new) {
             return Err("that view is not in the tab".into());
@@ -1544,37 +1538,126 @@ pub(crate) fn close_pane(core: &Arc<Core>, params: PaneParams) -> CoreResult<()>
 }
 
 /// Takes one view of a split tab out into a tab of its own, beside the tab it was in, and
-/// brings that one to the front. Answers the new tab's id.
-pub(crate) fn separate_pane(core: &Core, params: PaneParams) -> CoreResult<String> {
+/// brings that one to the front unless `keep_front`. An agent's desk shuts as it leaves.
+/// Answers the new tab's id.
+pub(crate) fn separate_pane(core: &Core, params: SeparatePane) -> CoreResult<String> {
     edit(core, |layout| {
         let strip = strip_at(layout, &params.at)?;
-        let at = strip
-            .tabs
-            .iter()
-            .position(|tab| tab.id == params.tab)
-            .ok_or("that tab is not open")?;
+        let at = place_of(strip, &params.tab)?;
         let tab = strip.tabs.get_mut(at).ok_or("that tab is not open")?;
         if matches!(tab.pane, Pane::View { .. }) {
             return Err("that tab shows only that view".into());
         }
-        let view = find_view(&tab.pane, &params.pane)
-            .cloned()
-            .ok_or("that view is not in the tab")?;
-        let keep = |pane: &Pane| !matches!(pane, Pane::View { id, .. } if id == &params.pane);
-        prune(&mut tab.pane, &keep);
-        let id = format!("tab-{}", uuid::Uuid::new_v4().simple());
-        strip.tabs.insert(
-            at + 1,
-            Tab {
-                id: id.clone(),
-                title: None,
-                pane: view,
-                preview: false,
-            },
-        );
-        strip.active = Some(id.clone());
+        let view = take_view(&mut tab.pane, &params.pane)?.0;
+        let id = add_tab(strip, at + 1, view);
+        if !params.keep_front {
+            strip.active = Some(id.clone());
+        }
         Ok(id)
     })
+}
+
+/// Moves a view from its tab into another of the strip, beside one of that tab's views or in
+/// exchange for it, and brings that tab to the front. Desks shut: a split of chats has none.
+pub(crate) fn move_pane(core: &Core, params: MovePane) -> CoreResult<()> {
+    edit(core, |layout| {
+        let strip = strip_at(layout, &params.at)?;
+        if params.tab == params.to_tab {
+            return Err("that view is in the tab already".into());
+        }
+        let from = place_of(strip, &params.tab)?;
+        let to = &mut tab_in(strip, &params.to_tab)?.pane;
+        prune(
+            to,
+            &|pane| !matches!(pane, Pane::View { id, kind: PaneKind::Desk, .. } if id != &params.to_pane),
+        );
+        if find_view(to, &params.to_pane).is_none() {
+            return Err("that view is not in the tab".into());
+        }
+        let source = strip.tabs.get_mut(from).ok_or("that tab is not open")?;
+        let (view, emptied) = take_view(&mut source.pane, &params.pane)?;
+        let to = &mut tab_in(strip, &params.to_tab)?.pane;
+        let back = match params.side {
+            Some(side) => {
+                let (dir, after) = placing(side);
+                insert_beside(to, &params.to_pane, dir, after, &mut Some(view));
+                None
+            }
+            None => {
+                let back = find_view(to, &params.to_pane).cloned();
+                replace_view(to, &params.to_pane, &mut Some(view));
+                back
+            }
+        };
+        match (emptied, back) {
+            (true, Some(back)) => {
+                if let Some(source) = strip.tabs.get_mut(from) {
+                    source.pane = back;
+                    source.title = None;
+                }
+            }
+            (true, None) => {
+                strip.tabs.remove(from);
+            }
+            (false, Some(back)) => {
+                add_tab(strip, from + 1, back);
+            }
+            (false, None) => {}
+        }
+        strip.active = Some(params.to_tab.clone());
+        Ok(())
+    })
+}
+
+fn place_of(strip: &ProjectLayout, tab: &str) -> CoreResult<usize> {
+    let at = strip.tabs.iter().position(|open| open.id == tab);
+    Ok(at.ok_or("that tab is not open")?)
+}
+
+fn add_tab(strip: &mut ProjectLayout, at: usize, pane: Pane) -> String {
+    let id = format!("tab-{}", uuid::Uuid::new_v4().simple());
+    let tab = Tab {
+        id: id.clone(),
+        title: None,
+        pane,
+        preview: false,
+    };
+    strip.tabs.insert(at, tab);
+    id
+}
+
+/// Takes a view out of a tab, and its desk with it when it is an agent's. Answers the view, and
+/// whether the tab has nothing left.
+fn take_view(pane: &mut Pane, view: &str) -> CoreResult<(Pane, bool)> {
+    let taken = find_view(pane, view)
+        .cloned()
+        .ok_or("that view is not in the tab")?;
+    let agent = match &taken {
+        Pane::View {
+            kind: PaneKind::Agent,
+            target,
+            ..
+        } => Some(target.as_str()),
+        _ => None,
+    };
+    let keep = |pane: &Pane| match pane {
+        Pane::View { id, kind, target } => {
+            id != view && !(*kind == PaneKind::Desk && Some(target.as_str()) == agent)
+        }
+        Pane::Split { .. } => true,
+    };
+    let left = keep(pane) && prune(pane, &keep);
+    Ok((taken, !left))
+}
+
+fn placing(side: Side) -> (SplitDir, bool) {
+    match side {
+        Side::Left => (SplitDir::Row, false),
+        Side::Right => (SplitDir::Row, true),
+        Side::Top => (SplitDir::Column, false),
+        Side::Bottom => (SplitDir::Column, true),
+        Side::Stack => (SplitDir::Stack, true),
+    }
 }
 
 pub(crate) fn resize_split(core: &Core, params: ResizeSplit) -> CoreResult<()> {
