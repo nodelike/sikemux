@@ -41,6 +41,11 @@ made for other apps.
 - Work's STATE column is one plain label. Standing work that is watching or paused stays
   quiet (secondary and tertiary ink, no accent); its Triggers, Playbook and Runs show only
   when they hold something, so finite work wears none of that chrome.
+- Thoughts is a capture transcript, never an inbox: under each thought sits one quiet receipt
+  line (`→`, the agent's mark, `@Chief · Project`, or `Saved`) that opens where it went. No
+  standing buttons, filter chips or counts; what else can be done shows on hover. Every menu
+  there opens under a spaced-capital heading that says what picking does (`ROUTE TO`,
+  `SEND NOTE TO`), never a bare list of projects.
 - Chat transcript text is reading text at full ink; don't mute it.
 - An agent's work in a chat has three levels and never a fourth: one line, the flat trace it
   opens onto in place, and one opened output under a call. Nothing opens itself, and once a

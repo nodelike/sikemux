@@ -204,7 +204,7 @@ impl Workbench {
         self.reload_playbook(folder, cx);
     }
 
-    pub(super) fn project_at(&self, folder: &str) -> Option<&ProjectInfo> {
+    pub(crate) fn project_at(&self, folder: &str) -> Option<&ProjectInfo> {
         self.projects()
             .iter()
             .find(|project| project.path == Path::new(folder))

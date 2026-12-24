@@ -120,7 +120,11 @@ pub(crate) fn owner_draft_key(owner: &str) -> Option<String> {
     match crate::calls::reply::About::of(owner) {
         None => Some(chat_draft_key(owner)),
         Some(crate::calls::reply::About::Page { id, .. }) => Some(page_draft_key(id)),
-        Some(crate::calls::reply::About::Call(_) | crate::calls::reply::About::Work { .. }) => None,
+        Some(
+            crate::calls::reply::About::Call(_)
+            | crate::calls::reply::About::Work { .. }
+            | crate::calls::reply::About::Thoughts,
+        ) => None,
     }
 }
 

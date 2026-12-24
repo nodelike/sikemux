@@ -806,6 +806,9 @@ impl crate::workbench::Workbench {
                     };
                     draft.replace(words, window, cx);
                 });
+                if agent == crate::thoughts::OWNER {
+                    self.thoughts.dictated = true;
+                }
                 let steer = self
                     .voice
                     .update(cx, |voice, _| voice.take_send_after(&agent));

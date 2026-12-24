@@ -97,6 +97,7 @@ mod text_size;
 pub mod theme;
 mod theme_install;
 mod theme_palette;
+mod thoughts;
 mod thread_priority;
 pub mod toast;
 mod track;

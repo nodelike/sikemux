@@ -175,6 +175,8 @@ const DRAWN = {
   actions: [ICONS, "IconActions"],
   "arrow-left": [ICONS, "IconArrowLeft"],
   "arrow-right": [ICONS, "IconArrowRight"],
+  lightbulb: [ICONS, "IconLightbulb"],
+  forward: [ICONS, "IconForward"],
   "bolt-fill": [ICONS, "IconBoltFill"],
   checkout: [ICONS, "IconCheckout"],
   commit: [ICONS, "IconCommit"],

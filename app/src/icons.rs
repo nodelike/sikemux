@@ -47,6 +47,8 @@ icons!(
     ArrowDown => "arrow-down",
     ArrowLeft => "arrow-left",
     ArrowRight => "arrow-right",
+    Lightbulb => "lightbulb",
+    Forward => "forward",
     ArrowUp => "arrow-up",
     Aws => "aws",
     BatteryBolt => "battery-bolt",

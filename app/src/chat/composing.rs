@@ -1746,6 +1746,7 @@ impl Workbench {
             Some(About::Call(call)) => return self.reply(call, window, cx),
             Some(About::Page { .. }) => return self.write_about_page(agent, primary, window, cx),
             Some(About::Work { .. }) => return self.write_about_work(agent, primary, window, cx),
+            Some(About::Thoughts) => return self.dump_thought(window, cx),
             None => {}
         }
         let waits = self
