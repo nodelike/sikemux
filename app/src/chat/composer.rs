@@ -640,12 +640,10 @@ impl RenderOnce for Composer {
         let has_strip = self.strip.is_some();
         let offline = self.strip.as_mut().and_then(|strip| strip.offline.take());
         // While words are spoken in, the line under the box says dictation works elsewhere too.
-        let context = match dictating {
-            true => Some(crate::voice::dictation::anywhere(full_width, cx).into_any_element()),
-            false => {
-                (self.strip).map(|strip| context_line(strip, full_width, cx).into_any_element())
-            }
-        };
+        let context = self.strip.map(|strip| match dictating {
+            true => crate::voice::dictation::anywhere(full_width, cx).into_any_element(),
+            false => context_line(strip, full_width, cx).into_any_element(),
+        });
         div()
             .w_full()
             .px(SPACE_4)

@@ -127,7 +127,7 @@ pub(super) fn deck_actions(
     let later = later_button(call, page, sending, t);
 
     let main_btn: Option<AnyElement> = if composer_busy {
-        let (bench_send, id_send) = (bench.clone(), call.id.clone());
+        let (bench_send, owner) = (bench.clone(), reply::owner(&call.id));
         let label = if let Some(opt) = chosen
             .first()
             .and_then(|id| call.options.iter().find(|o| &o.id == id))
@@ -145,7 +145,7 @@ pub(super) fn deck_actions(
                 t,
             )
             .on_click(move |_, window, cx| {
-                let _ = bench_send.update(cx, |bench, cx| bench.reply(&id_send, window, cx));
+                let _ = bench_send.update(cx, |bench, cx| bench.send(&owner, false, window, cx));
             })
             .into_any_element(),
         )

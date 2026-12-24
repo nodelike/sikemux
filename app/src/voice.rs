@@ -57,12 +57,20 @@ enum HoldKey {
 
 /// What the window does with what dictation heard or has to say.
 pub enum Heard {
+    /// Dictation `take` listens, and wants a Core session to clean its words up.
+    Started {
+        take: u64,
+        target: Option<Target>,
+    },
     /// Raw words ready for Core contextual cleanup + delivery (chat, terminal, or clipboard).
     Words {
+        take: u64,
         target: Option<Target>,
         raw_text: String,
         core_session_id: Option<String>,
     },
+    /// A Core session no words will come for.
+    Unused(String),
     Say(SharedString),
 }
 
@@ -77,28 +85,36 @@ pub struct Dictation {
     /// Going offline paused the model's download, which starts again once it is back.
     waiting_for_network: bool,
     target: Option<Target>,
-    last_chat: Option<String>,
+    /// The composer dictation last wrote into, which still has to redraw without it.
+    last: Option<String>,
     partial: SharedString,
     recording: bool,
     hold_key: Option<HoldKey>,
     starting: Option<Task<()>>,
-    /// The chat whose message goes once the words are in, and whether it steers.
-    send_after: Option<(String, bool)>,
+    /// Counts dictations, so an answer that comes late finds its own.
+    take: u64,
+    /// Set to send the message once the words being spoken are in; whether it steers.
+    send_after: Option<bool>,
+    /// The composer whose mic was clicked during another dictation, which listens next.
+    next: Option<String>,
     /// Active Core unified dictation session for glossary extraction + contextual polish.
     core_session_id: Option<String>,
     polish_enabled: bool,
     started_at: Option<Instant>,
     /// When words were being heard, for the strip of bars under them.
     speech: Speech,
-    /// Words that are in and wait on the Core to clean them up before they reach a chat's draft.
-    cleaning: Option<Cleaning>,
+    /// Words that are in and wait on the Core to clean them up before they reach their drafts.
+    cleaning: Vec<Cleaning>,
     _heard: Option<Task<()>>,
 }
 
 struct Cleaning {
-    agent: String,
+    take: u64,
+    owner: String,
     words: SharedString,
     started_at: Option<Instant>,
+    /// As [`Dictation::send_after`], for these words.
+    send_after: Option<bool>,
 }
 
 impl EventEmitter<Heard> for Dictation {}
@@ -147,7 +163,13 @@ impl Dictation {
                 if let Some(voice) = self.voice.take() {
                     voice.shutdown();
                 }
-                *self = Dictation::default();
+                self.settle(Phase::Off, cx);
+                *self = Dictation {
+                    take: self.take,
+                    last: self.last.take(),
+                    cleaning: std::mem::take(&mut self.cleaning),
+                    ..Dictation::default()
+                };
                 cx.notify();
             }
             _ => {}
@@ -161,12 +183,17 @@ impl Dictation {
         }
     }
 
+    /// The Core opened `session_id` for dictation `take`, which may be over by now.
     pub fn set_core_session(
         &mut self,
+        take: u64,
         session_id: String,
         polish_enabled: bool,
         cx: &mut Context<Self>,
     ) {
+        if take != self.take || !self.is_going() {
+            return cx.emit(Heard::Unused(session_id));
+        }
         self.core_session_id = Some(session_id);
         self.polish_enabled = polish_enabled;
         cx.notify();
@@ -199,7 +226,7 @@ impl Dictation {
             VoiceEvent::Ready => {
                 (self.phase, self.downloading, self.reason) = (Phase::Ready, None, None)
             }
-            VoiceEvent::Listening if self.phase == Phase::Ready => {
+            VoiceEvent::Listening if self.recording && self.phase == Phase::Ready => {
                 self.phase = Phase::Listening;
                 self.partial = SharedString::default();
                 self.started_at = Some(Instant::now());
@@ -211,21 +238,22 @@ impl Dictation {
                 self.partial = text.clone().into();
                 self.speech.hear();
             }
-            VoiceEvent::Transcript { text } => {
-                self.phase = Phase::Ready;
+            VoiceEvent::Transcript { text } if self.phase == Phase::Transcribing => {
+                let next = self.next.take();
                 self.deliver(text.clone(), cx);
-                self.started_at = None;
+                if let Some(owner) = next {
+                    self.listen_to(owner, cx);
+                }
             }
-            VoiceEvent::Cancelled => self.settle(Phase::Ready),
             VoiceEvent::Exited => {
-                self.settle(Phase::Off);
+                self.settle(Phase::Off, cx);
                 self.reason =
                     Some(t!("The voice helper stopped. Hold Fn or right ⌥ to restart it.").into());
             }
             VoiceEvent::Error { reason, message } => {
                 let message: SharedString = message.clone().into();
                 let lost = reason.stops_dictation();
-                self.settle(if lost { Phase::Off } else { Phase::Ready });
+                self.settle(if lost { Phase::Off } else { Phase::Ready }, cx);
                 if lost {
                     (self.downloading, self.reason) = (None, Some(message.clone()));
                 }
@@ -234,72 +262,91 @@ impl Dictation {
                 }
                 cx.emit(Heard::Say(message));
             }
-            VoiceEvent::Listening | VoiceEvent::Partial { .. } => return,
+            // Late news of a dictation already discarded.
+            VoiceEvent::Listening
+            | VoiceEvent::Partial { .. }
+            | VoiceEvent::Transcript { .. }
+            | VoiceEvent::Cancelled => return,
         }
         cx.notify();
     }
 
-    /// Back to `phase` with nothing on its way.
-    fn settle(&mut self, phase: Phase) {
+    /// Whether words are being spoken, or written down.
+    fn is_going(&self) -> bool {
+        self.recording || self.phase == Phase::Transcribing
+    }
+
+    /// Back to `phase` with nothing being spoken. Words already being cleaned up still arrive.
+    fn settle(&mut self, phase: Phase, cx: &mut Context<Self>) {
         (self.phase, self.recording) = (phase, false);
-        (self.target, self.partial, self.send_after) = (None, SharedString::default(), None);
-        self.core_session_id = None;
-        self.started_at = None;
+        self.partial = SharedString::default();
+        if let Some(Target::Chat(owner)) = self.target.take() {
+            self.last = Some(owner);
+        }
+        (self.send_after, self.next, self.started_at) = (None, None, None);
+        if let Some(session_id) = self.core_session_id.take() {
+            cx.emit(Heard::Unused(session_id));
+        }
+    }
+
+    /// Stops listening and drops what was said.
+    fn cancel(&mut self, cx: &mut Context<Self>) {
+        self.hold_key = None;
+        self.settle(Phase::Ready, cx);
+        if let Some(voice) = &self.voice {
+            let _ = voice.cancel();
+        }
+        cx.notify();
     }
 
     fn deliver(&mut self, raw_text: String, cx: &mut Context<Self>) {
-        let target = self.target.take();
-        let core_session_id = self.core_session_id.take();
-        self.partial = SharedString::default();
         if !raw_text.is_empty() {
-            if let (Some(Target::Chat(agent)), Some(_)) = (&target, &core_session_id) {
-                self.cleaning = Some(Cleaning {
-                    agent: agent.clone(),
+            let target = self.target.clone();
+            if let Some(Target::Chat(owner)) = &target {
+                self.cleaning.push(Cleaning {
+                    take: self.take,
+                    owner: owner.clone(),
                     words: raw_text.clone().into(),
                     started_at: self.started_at,
+                    send_after: self.send_after,
                 });
             }
             cx.emit(Heard::Words {
+                take: self.take,
                 target,
                 raw_text,
-                core_session_id,
+                core_session_id: self.core_session_id.take(),
             });
         }
+        self.settle(Phase::Ready, cx);
     }
 
-    /// The Core is done with the words on their way to `agent`'s draft; whether they are still
-    /// wanted there, which they are not once discarded.
-    pub fn cleaned(&mut self, agent: &str, cx: &mut Context<Self>) -> bool {
-        let wanted = (self.cleaning.as_ref()).is_some_and(|cleaning| cleaning.agent == agent);
-        if wanted {
-            self.cleaning = None;
-            cx.notify();
-        }
-        wanted
+    /// Takes the words of dictation `take`, now cleaned up, off the way to their draft: `None`
+    /// once they were discarded, else whether the message goes with them and if it steers.
+    fn cleaned(&mut self, take: u64) -> Option<Option<bool>> {
+        let at = (self.cleaning.iter()).position(|cleaning| cleaning.take == take)?;
+        Some(self.cleaning.remove(at).send_after)
     }
 
-    /// Takes the chat whose message waits on the words just delivered into it.
-    pub fn take_send_after(&mut self, agent: &str) -> Option<bool> {
-        let (waiting, steer) = self.send_after.take()?;
-        (waiting == agent).then_some(steer)
-    }
-
-    fn start_when_ready(&mut self, cx: &mut Context<Self>) -> bool {
+    fn start_when_ready(&mut self, cx: &mut Context<Self>) {
         let Some(voice) = &self.voice else {
-            return false;
+            return;
         };
-        let started = match self.phase {
+        match self.phase {
             Phase::Ready => {
+                self.take += 1;
                 self.recording = true;
                 self.started_at = Some(Instant::now());
                 self.speech = Speech::default();
                 self.polish_enabled = true;
                 match voice.start() {
-                    Ok(()) => true,
+                    Ok(()) => cx.emit(Heard::Started {
+                        take: self.take,
+                        target: self.target.clone(),
+                    }),
                     Err(error) => {
-                        self.settle(Phase::Ready);
+                        self.settle(Phase::Ready, cx);
                         cx.emit(Heard::Say(error.into()));
-                        false
                     }
                 }
             }
@@ -309,7 +356,6 @@ impl Dictation {
                     t!("Loading the speech model. Try again in a moment.").into(),
                 ));
                 self.prepare(cx);
-                false
             }
             Phase::Preparing => {
                 self.target = None;
@@ -321,96 +367,63 @@ impl Dictation {
                     None => t!("The speech model is still loading.").to_owned(),
                 };
                 cx.emit(Heard::Say(said.into()));
-                false
             }
-            _ => {
-                self.target = None;
-                false
-            }
-        };
+            _ => self.target = None,
+        }
         cx.notify();
-        started
     }
 
-    /// The mic in `agent`'s composer: first click listens, next click finishes & cleans up.
-    /// Returns `(turned_on_from_off, started_recording)`.
-    pub fn toggle(&mut self, agent: &str, cx: &mut Context<Self>) -> (bool, bool) {
+    fn listen_to(&mut self, owner: String, cx: &mut Context<Self>) {
+        self.target = Some(Target::Chat(owner));
+        self.start_when_ready(cx);
+    }
+
+    /// The mic in the composer `owner`: the first click listens and the next one finishes and
+    /// cleans up. During a dictation into another composer, it finishes that one and then
+    /// listens. Returns whether dictation is off, for the click to turn on.
+    pub fn toggle(&mut self, owner: &str, cx: &mut Context<Self>) -> bool {
         if self.voice.is_none() {
-            return (true, false);
+            return true;
         }
-        if self.recording {
-            self.finish(cx);
-            return (false, false);
+        if self.is_going() {
+            self.next = (!self.writes_into(owner)).then(|| owner.to_owned());
+            if self.recording {
+                self.finish(cx);
+            }
+        } else if self.starting.is_none() {
+            self.listen_to(owner.to_owned(), cx);
         }
-        if self.starting.is_none() && self.phase != Phase::Transcribing {
-            self.target = Some(Target::Chat(agent.to_owned()));
-            self.last_chat = Some(agent.to_owned());
-            let started = self.start_when_ready(cx);
-            return (false, started);
-        }
-        (false, false)
+        false
     }
 
-    /// Discards the dictation going on, and words the Core is still cleaning up, without
-    /// changing the draft.
-    pub fn discard(&mut self, cx: &mut Context<Self>) -> Option<String> {
-        let session = self.core_session_id.take();
-        self.hold_key = None;
-        self.starting = None;
-        self.recording = false;
-        self.target = None;
-        self.partial = SharedString::default();
-        self.send_after = None;
-        self.started_at = None;
-        self.cleaning = None;
-        if self.phase == Phase::Listening || self.phase == Phase::Transcribing {
-            self.phase = Phase::Ready;
+    /// Discards what is being spoken into the composer `owner`, else its words still being
+    /// cleaned up, without changing its draft.
+    pub fn discard(&mut self, owner: &str, cx: &mut Context<Self>) {
+        if self.writes_into(owner) {
+            return self.cancel(cx);
         }
-        if let Some(voice) = &self.voice {
-            let _ = voice.cancel();
-        }
+        self.cleaning.retain(|cleaning| cleaning.owner != owner);
         cx.notify();
-        session
     }
 
     /// Stops recording and inserts cleaned text into the draft (without sending).
-    pub fn keep_in_draft(&mut self, cx: &mut Context<Self>) {
-        self.send_after = None;
-        if self.recording {
-            self.finish(cx);
-        }
+    pub fn keep_in_draft(&mut self, owner: &str, cx: &mut Context<Self>) {
+        self.after_words(owner, None, cx);
     }
 
     /// Hold-to-talk (Fn or right ⌥) went down on its own.
-    fn begin_hold(
-        &mut self,
-        key: HoldKey,
-        target: Option<Target>,
-        on_started: Rc<dyn Fn(&mut App)>,
-        cx: &mut Context<Self>,
-    ) {
-        if self.voice.is_none()
-            || self.starting.is_some()
-            || self.recording
-            || self.phase == Phase::Transcribing
-        {
+    fn begin_hold(&mut self, key: HoldKey, target: Option<Target>, cx: &mut Context<Self>) {
+        if self.voice.is_none() || self.starting.is_some() || self.is_going() {
             return;
-        }
-        if let Some(Target::Chat(id)) = &target {
-            self.last_chat = Some(id.clone());
         }
         (self.hold_key, self.target) = (Some(key), target);
         self.starting = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(START_DELAY).await;
-            let started = this
-                .update(cx, |this, cx| {
-                    this.starting = None;
-                    this.start_when_ready(cx)
-                })
-                .unwrap_or(false);
-            if started {
-                cx.update(|cx| on_started(cx));
-            }
+            this.update(cx, |this, cx| {
+                this.starting = None;
+                this.start_when_ready(cx)
+            })
+            .ok();
         }));
     }
 
@@ -437,17 +450,9 @@ impl Dictation {
         if self.starting.take().is_some() {
             self.target = None;
         }
-        if !self.recording {
-            return;
+        if self.recording {
+            self.cancel(cx);
         }
-        self.recording = false;
-        (self.target, self.partial) = (None, SharedString::default());
-        self.core_session_id = None;
-        self.started_at = None;
-        if let Some(voice) = &self.voice {
-            let _ = voice.cancel();
-        }
-        cx.notify();
     }
 
     fn hold_key(&self) -> Option<HoldKey> {
@@ -463,26 +468,30 @@ impl Dictation {
         cx.notify();
     }
 
-    /// Stops dictating into `agent`'s chat so what was said goes into its draft, and has
+    /// Stops dictating into the composer `owner` so what was said goes into its draft, and has
     /// its message sent once it has; whether words are on their way.
-    pub fn send_after_words(&mut self, agent: &str, steer: bool, cx: &mut Context<Self>) -> bool {
-        if !(self.writes_into(agent) || self.cleans_for(agent).is_some()) {
-            return false;
-        }
-        if self.recording {
-            self.finish(cx);
-        }
-        self.send_after = Some((agent.to_owned(), steer));
-        true
+    pub fn send_after_words(&mut self, owner: &str, steer: bool, cx: &mut Context<Self>) -> bool {
+        self.after_words(owner, Some(steer), cx)
     }
 
-    fn cleans_for(&self, agent: &str) -> Option<&Cleaning> {
-        (self.cleaning.as_ref()).filter(|cleaning| cleaning.agent == agent)
+    /// Stops listening for the composer `owner` and says whether its message goes once its words
+    /// are in; whether any are on their way.
+    fn after_words(&mut self, owner: &str, send: Option<bool>, cx: &mut Context<Self>) -> bool {
+        if self.writes_into(owner) {
+            self.send_after = send;
+            if self.recording {
+                self.finish(cx);
+            }
+            return true;
+        }
+        let cleaning = (self.cleaning.iter_mut()).rfind(|cleaning| cleaning.owner == owner);
+        cleaning
+            .map(|cleaning| cleaning.send_after = send)
+            .is_some()
     }
 
-    fn writes_into(&self, agent: &str) -> bool {
-        matches!(&self.target, Some(Target::Chat(into)) if into == agent)
-            && (self.recording || self.phase == Phase::Transcribing)
+    fn writes_into(&self, owner: &str) -> bool {
+        self.is_going() && matches!(&self.target, Some(Target::Chat(into)) if into == owner)
     }
 
     /// Whether there is a mic to show: dictation runs on this Mac.
@@ -490,26 +499,15 @@ impl Dictation {
         self.phase != Phase::Unsupported && cfg!(target_os = "macos")
     }
 
-    /// When words were being heard, while they are spoken into `agent`'s chat.
-    pub fn speech_into(&self, agent: &str) -> Option<&Speech> {
-        (self.recording && self.writes_into(agent)).then_some(&self.speech)
+    /// When words were being heard, while they are spoken into the composer `owner`.
+    pub fn speech_into(&self, owner: &str) -> Option<&Speech> {
+        (self.recording && self.writes_into(owner)).then_some(&self.speech)
     }
 
-    /// What `agent`'s composer shows in place of its draft and its bar while words are spoken
+    /// What the composer `owner` shows in place of its draft and its bar while words are spoken
     /// into it, and while they are cleaned up on their way to the draft.
-    pub fn inline_for(
-        &self,
-        agent: &str,
-        on_discard: dictation::Act,
-        on_keep: dictation::Act,
-        on_send: dictation::Act,
-    ) -> Option<InlineDictation> {
-        let acts = dictation::Acts {
-            on_discard,
-            on_keep,
-            on_send,
-        };
-        if self.writes_into(agent) {
+    pub fn inline_for(&self, owner: &str, acts: dictation::Acts) -> Option<InlineDictation> {
+        if self.writes_into(owner) {
             return Some(InlineDictation {
                 heard: self.partial.clone(),
                 cleaning: !self.recording,
@@ -519,7 +517,8 @@ impl Dictation {
                 acts,
             });
         }
-        self.cleans_for(agent).map(|cleaning| InlineDictation {
+        let cleaning = (self.cleaning.iter()).rfind(|cleaning| cleaning.owner == owner)?;
+        Some(InlineDictation {
             heard: cleaning.words.clone(),
             cleaning: true,
             polish: self.polish_enabled,
@@ -529,12 +528,14 @@ impl Dictation {
         })
     }
 
-    /// The chat whose composer should redraw when dictation changes or settles.
-    pub fn affected_chat(&self) -> Option<&str> {
-        match &self.target {
-            Some(Target::Chat(id)) => Some(id.as_str()),
-            _ => self.last_chat.as_deref(),
-        }
+    /// The composers that should redraw when dictation changes or settles.
+    pub fn affected(&self) -> impl Iterator<Item = &str> {
+        let now = match &self.target {
+            Some(Target::Chat(owner)) => Some(owner),
+            _ => None,
+        };
+        let cleaning = self.cleaning.iter().map(|cleaning| &cleaning.owner);
+        (now.into_iter().chain(&self.last).chain(cleaning)).map(String::as_str)
     }
 }
 
@@ -570,17 +571,26 @@ impl crate::workbench::Workbench {
         .detach();
     }
 
-    /// Opens a Core unified dictation session so glossary extraction and contextual polish run
-    /// automatically when speech finishes.
-    pub fn open_core_dictation_session(&self, agent_id: Option<String>, cx: &mut Context<Self>) {
-        let project = agent_id
-            .as_deref()
-            .and_then(|id| self.agent_by_id(id))
-            .map(|row| row.project)
-            .or_else(|| {
+    /// Opens a Core session for dictation `take`, so glossary extraction and contextual polish
+    /// run once speech finishes. It knows the agent the words are for; Thoughts has none.
+    fn open_core_dictation_session(
+        &self,
+        take: u64,
+        target: Option<&Target>,
+        cx: &mut Context<Self>,
+    ) {
+        let agent = match target {
+            Some(Target::Chat(owner)) => self.agent_by_id(self.written_to(owner)),
+            _ => self.agent(),
+        };
+        let (agent_id, project) = match agent {
+            Some(agent) => (Some(agent.id), Some(agent.project)),
+            None => (
+                None,
                 self.project()
-                    .map(|p| p.path.to_string_lossy().into_owned())
-            });
+                    .map(|project| project.path.to_string_lossy().into_owned()),
+            ),
+        };
         let polish_enabled = self
             .voice_config
             .as_ref()
@@ -597,34 +607,32 @@ impl crate::workbench::Workbench {
         cx.spawn(async move |_, cx| {
             if let Ok(session) = req.await {
                 voice.update(cx, |voice, cx| {
-                    voice.set_core_session(session.session_id, polish_enabled, cx);
+                    voice.set_core_session(take, session.session_id, polish_enabled, cx);
                 });
             }
         })
         .detach();
     }
 
-    pub fn discard_dictation(&mut self, cx: &mut Context<Self>) {
-        if let Some(session_id) = self.voice.update(cx, |voice, cx| voice.discard(cx)) {
-            CoreTarget::here(&self.asks).call_quietly::<rpc::VoiceDictationStop>(
-                VoiceDictationStopParams {
-                    session_id,
-                    cancel: true,
-                    polish: Some(false),
-                    draft_context: None,
-                    transcript_override: None,
-                },
-            );
+    /// What discard, keep and send in the composer `owner` do to the words spoken into it.
+    pub fn dictation_acts(&self, owner: &str, cx: &mut Context<Self>) -> dictation::Acts {
+        let act = |run: fn(&mut Dictation, &str, &mut Context<Dictation>)| -> dictation::Act {
+            let (this, owner) = (cx.weak_entity(), owner.to_owned());
+            Rc::new(move |_: &mut Window, cx: &mut App| {
+                this.update(cx, |bench, cx| {
+                    bench.voice.update(cx, |voice, cx| run(voice, &owner, cx));
+                    bench.redraw_composer(&owner, cx);
+                })
+                .ok();
+            })
+        };
+        dictation::Acts {
+            on_discard: act(Dictation::discard),
+            on_keep: act(Dictation::keep_in_draft),
+            on_send: act(|voice, owner, cx| {
+                voice.send_after_words(owner, false, cx);
+            }),
         }
-    }
-
-    pub fn keep_dictation(&mut self, cx: &mut Context<Self>) {
-        self.voice.update(cx, |voice, cx| voice.keep_in_draft(cx));
-    }
-
-    pub fn send_dictation(&mut self, agent: &str, cx: &mut Context<Self>) {
-        self.voice
-            .update(cx, |voice, cx| voice.send_after_words(agent, false, cx));
     }
 
     /// Fn held on its own, or right ⌥ held on its own, starts dictation into what holds the
@@ -659,20 +667,8 @@ impl crate::workbench::Workbench {
                     HoldKey::RightAlt
                 };
                 let target = self.typing_into(window, cx);
-                let agent_for_core = match &target {
-                    Some(Target::Chat(agent)) => Some(agent.clone()),
-                    _ => self.agent().map(|row| row.id),
-                };
-                let this = cx.weak_entity();
-                let on_started: Rc<dyn Fn(&mut App)> = Rc::new(move |cx| {
-                    this.update(cx, |bench, cx| {
-                        bench.open_core_dictation_session(agent_for_core.clone(), cx);
-                    })
-                    .ok();
-                });
-                self.voice.update(cx, |voice, cx| {
-                    voice.begin_hold(key, target, on_started, cx)
-                });
+                self.voice
+                    .update(cx, |voice, cx| voice.begin_hold(key, target, cx));
             }
             Some(HoldKey::RightAlt) if !modifiers.alt => {
                 self.voice.update(cx, |voice, cx| voice.end_hold(cx));
@@ -711,16 +707,28 @@ impl crate::workbench::Workbench {
     ) {
         match heard {
             Heard::Say(said) => window.push_notification(said.clone(), cx),
+            Heard::Started { take, target } => {
+                self.open_core_dictation_session(*take, target.as_ref(), cx)
+            }
+            Heard::Unused(session_id) => CoreTarget::here(&self.asks)
+                .call_quietly::<rpc::VoiceDictationStop>(VoiceDictationStopParams {
+                    session_id: session_id.clone(),
+                    cancel: true,
+                    polish: Some(false),
+                    draft_context: None,
+                    transcript_override: None,
+                }),
             Heard::Words {
+                take,
                 target,
                 raw_text,
                 core_session_id,
             } => {
-                let target = target.clone();
+                let (take, target) = (*take, target.clone());
                 let raw_text = raw_text.clone();
                 let draft_context = match &target {
-                    Some(Target::Chat(agent)) => self
-                        .composing(agent)
+                    Some(Target::Chat(owner)) => self
+                        .composing(owner)
                         .map(|c| c.draft.read(cx).value().to_string())
                         .filter(|s| !s.trim().is_empty()),
                     _ => None,
@@ -742,34 +750,32 @@ impl crate::workbench::Workbench {
                             _ => raw_text,
                         };
                         let _ = this.update_in(cx, |bench, window, cx| {
-                            let wanted = match &target {
-                                Some(Target::Chat(agent)) => {
-                                    (bench.voice).update(cx, |voice, cx| voice.cleaned(agent, cx))
-                                }
-                                _ => true,
-                            };
-                            if wanted {
-                                bench.deliver_cleaned_dictation(target, final_text, window, cx);
-                            }
+                            bench.deliver_dictation(take, target, final_text, window, cx);
                         });
                     })
                     .detach();
                 } else {
-                    self.deliver_cleaned_dictation(target, raw_text, window, cx);
+                    self.deliver_dictation(take, target, raw_text, window, cx);
                 }
             }
         }
     }
 
-    fn deliver_cleaned_dictation(
+    fn deliver_dictation(
         &mut self,
+        take: u64,
         target: Option<Target>,
         text: String,
         window: &mut gpui_kit::Window,
         cx: &mut Context<Self>,
     ) {
-        if text.trim().is_empty() {
-            return;
+        let mut send_after = None;
+        if let Some(Target::Chat(owner)) = &target {
+            let Some(send) = self.voice.update(cx, |voice, _| voice.cleaned(take)) else {
+                return;
+            };
+            send_after = send;
+            self.redraw_composer(owner, cx);
         }
         // If a live call is currently active on this chat and not muted, also reflect the turn in
         // live call captions.
@@ -786,9 +792,9 @@ impl crate::workbench::Workbench {
             }
         }
         match target {
-            Some(Target::Chat(agent)) => {
+            Some(Target::Chat(owner)) => {
                 let Some(draft) = self
-                    .composing(&agent)
+                    .composing(&owner)
                     .map(|composing| composing.draft.clone())
                 else {
                     return self.copy_dictation(&text, window, cx);
@@ -806,14 +812,11 @@ impl crate::workbench::Workbench {
                     };
                     draft.replace(words, window, cx);
                 });
-                if agent == crate::thoughts::OWNER {
+                if owner == crate::thoughts::OWNER {
                     self.thoughts.dictated = true;
                 }
-                let steer = self
-                    .voice
-                    .update(cx, |voice, _| voice.take_send_after(&agent));
-                if let Some(steer) = steer {
-                    self.send(&agent, steer, window, cx);
+                if let Some(steer) = send_after {
+                    self.send(&owner, steer, window, cx);
                 }
             }
             Some(Target::Terminal(id)) => {
@@ -892,7 +895,6 @@ pub fn stage(
             };
             bench.voice.update(cx, |voice, cx| {
                 voice.phase = Phase::Listening;
-                voice.last_chat = Some(owner.clone());
                 voice.target = Some(Target::Chat(owner));
                 voice.recording = true;
                 voice.speech = match words.is_empty() {
@@ -912,7 +914,7 @@ pub fn stage(
             cx.notify();
         }),
         Some("off") => bench.voice.update(cx, |voice, cx| {
-            voice.settle(Phase::Ready);
+            voice.settle(Phase::Ready, cx);
             cx.notify();
         }),
         Some("call") => {
@@ -964,3 +966,7 @@ pub fn stage(
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "voice_tests.rs"]
+mod tests;

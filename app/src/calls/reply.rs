@@ -89,13 +89,8 @@ pub(crate) fn composer(
     let on_send: Act = {
         let (this, owner) = (cx.weak_entity(), owner.to_owned());
         Rc::new(move |window: &mut Window, cx: &mut App| {
-            this.update(cx, |bench, cx| match About::of(&owner) {
-                Some(About::Call(id)) => bench.reply(id, window, cx),
-                Some(About::Work { .. }) => bench.write_about_work(&owner, false, window, cx),
-                Some(About::Thoughts) => bench.dump_thought(window, cx),
-                _ => bench.write_about_page(&owner, false, window, cx),
-            })
-            .ok();
+            this.update(cx, |bench, cx| bench.send(&owner, false, window, cx))
+                .ok();
         })
     };
     let on_stop: Act = Rc::new(|_: &mut Window, _: &mut App| {});
