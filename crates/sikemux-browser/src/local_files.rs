@@ -26,6 +26,10 @@ pub(crate) fn set_dark_pages(dark: bool) {
     DARK_PAGES.store(dark, Ordering::Relaxed);
 }
 
+pub(crate) fn dark_pages() -> bool {
+    DARK_PAGES.load(Ordering::Relaxed)
+}
+
 /// An in-memory page served over loopback until dropped.
 pub struct TemporaryPage {
     url: String,
@@ -78,78 +82,55 @@ impl LocalFiles {
         media: Option<&Path>,
         written_in: Option<&Path>,
     ) -> Result<String, String> {
-        let resolved = if path.exists() {
-            path.to_path_buf()
-        } else if let Some((id, dir)) = sikemux_pages::page_id_of(path).zip(path.parent()) {
-            sikemux_pages::page_file(dir, id).unwrap_or_else(|| path.to_path_buf())
-        } else {
-            path.to_path_buf()
+        let resolved = resolve_page_file(path, allowed_roots, media, written_in)?;
+        let (port, token) = self.share(
+            &resolved.root,
+            resolved.only,
+            resolved.media,
+            resolved.written_in,
+        )?;
+        share_url(port, &token, &resolved.name)
+    }
+
+    /// Serves a local file over an ephemeral loopback listener until the returned
+    /// [`TemporaryPage`] is dropped, without consuming a persistent share slot.
+    pub fn temporary_page_file(
+        &self,
+        path: &Path,
+        media: Option<&Path>,
+        written_in: Option<&Path>,
+    ) -> Result<TemporaryPage, String> {
+        let resolved = resolve_page_file(path, None, media, written_in)?;
+        let listener =
+            std::net::TcpListener::bind(("127.0.0.1", 0)).map_err(|error| error.to_string())?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|error| error.to_string())?;
+        let port = listener
+            .local_addr()
+            .map_err(|error| error.to_string())?
+            .port();
+        let token = uuid::Uuid::new_v4().simple().to_string();
+        let folder = Folder {
+            root: resolved.root,
+            only: resolved.only,
+            memory: None,
+            media: resolved.media,
+            written_in: resolved.written_in,
+            token: token.clone(),
+            port,
         };
-        let mut path = sikemux_process::files::real_path(&resolved)
-            .map_err(|_| format!("{} does not exist", path.display()))?;
-        if path.is_dir() {
-            path = path.join("index.html");
-            if !path.is_file() {
-                return Err(format!(
-                    "{} has no index.html to show; open a file inside it",
-                    path.parent().unwrap_or(&path).display()
-                ));
-            }
-        }
-        if let Some(roots) = allowed_roots {
-            let canonical_roots: Vec<PathBuf> = roots
-                .iter()
-                .filter_map(|root| sikemux_process::files::real_path(root).ok())
-                .collect();
-            let matching_root = canonical_roots
-                .iter()
-                .find(|root| path.starts_with(root))
-                .ok_or_else(|| {
-                    format!(
-                        "{} is outside the project folder and cannot be opened in the browser",
-                        path.display()
-                    )
-                })?;
-            if let Ok(rel) = path.strip_prefix(matching_root) {
-                if rel.components().any(|component| {
-                    component
-                        .as_os_str()
-                        .to_str()
-                        .is_some_and(|part| part.starts_with('.'))
-                }) {
-                    return Err("hidden files are not shown in a tab".into());
-                }
-            }
-        }
-        let root = path
-            .parent()
-            .ok_or("that file has no folder")?
-            .to_path_buf();
-        let name = path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .ok_or("that file has no name")?;
-        if name.starts_with('.') {
-            return Err("hidden files are not shown in a tab".into());
-        }
-        let only = (sikemux_pages::page_id_of(&path).is_some() || !serves_its_folder(&root))
-            .then(|| path.clone());
-        let media = media.and_then(|media| {
-            let name = media.file_name()?.to_string_lossy().into_owned();
-            Some((name, sikemux_process::files::real_path(media).ok()?))
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        crate::spawn(async move {
+            let Ok(listener) = TcpListener::from_std(listener) else {
+                return;
+            };
+            let serving = tokio::spawn(folder.serve(listener));
+            let _ = stopped.await;
+            serving.abort();
         });
-        let written_in = written_in
-            .and_then(|folder| sikemux_process::files::real_path(folder).ok())
-            .filter(|folder| !is_broad(folder));
-        let (port, token) = self.share(&root, only, media, written_in)?;
-        let mut url =
-            Url::parse(&format!("http://127.0.0.1:{port}/")).map_err(|error| error.to_string())?;
-        url.path_segments_mut()
-            .map_err(|()| "the loopback address has no path")?
-            .pop_if_empty()
-            .push(&token)
-            .push(&name);
-        Ok(url.into())
+        let url = share_url(port, &token, &resolved.name)?;
+        Ok(TemporaryPage { url, _stop: stop })
     }
 
     /// Serves `html` directly from memory over loopback, with relative assets from `written_in`.
@@ -292,6 +273,103 @@ impl LocalFiles {
     }
 }
 
+struct ResolvedPageFile {
+    root: PathBuf,
+    name: String,
+    only: Option<PathBuf>,
+    media: Option<(String, PathBuf)>,
+    written_in: Option<PathBuf>,
+}
+
+fn resolve_page_file(
+    path: &Path,
+    allowed_roots: Option<&[PathBuf]>,
+    media: Option<&Path>,
+    written_in: Option<&Path>,
+) -> Result<ResolvedPageFile, String> {
+    let resolved = if path.exists() {
+        path.to_path_buf()
+    } else if let Some((id, dir)) = sikemux_pages::page_id_of(path).zip(path.parent()) {
+        sikemux_pages::page_file(dir, id).unwrap_or_else(|| path.to_path_buf())
+    } else {
+        path.to_path_buf()
+    };
+    let mut path = sikemux_process::files::real_path(&resolved)
+        .map_err(|_| format!("{} does not exist", path.display()))?;
+    if path.is_dir() {
+        path = path.join("index.html");
+        if !path.is_file() {
+            return Err(format!(
+                "{} has no index.html to show; open a file inside it",
+                path.parent().unwrap_or(&path).display()
+            ));
+        }
+    }
+    if let Some(roots) = allowed_roots {
+        let canonical_roots: Vec<PathBuf> = roots
+            .iter()
+            .filter_map(|root| sikemux_process::files::real_path(root).ok())
+            .collect();
+        let matching_root = canonical_roots
+            .iter()
+            .find(|root| path.starts_with(root))
+            .ok_or_else(|| {
+                format!(
+                    "{} is outside the project folder and cannot be opened in the browser",
+                    path.display()
+                )
+            })?;
+        if let Ok(rel) = path.strip_prefix(matching_root) {
+            if rel.components().any(|component| {
+                component
+                    .as_os_str()
+                    .to_str()
+                    .is_some_and(|part| part.starts_with('.'))
+            }) {
+                return Err("hidden files are not shown in a tab".into());
+            }
+        }
+    }
+    let root = path
+        .parent()
+        .ok_or("that file has no folder")?
+        .to_path_buf();
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .ok_or("that file has no name")?;
+    if name.starts_with('.') {
+        return Err("hidden files are not shown in a tab".into());
+    }
+    let only = (sikemux_pages::page_id_of(&path).is_some() || !serves_its_folder(&root))
+        .then(|| path.clone());
+    let media = media.and_then(|media| {
+        let name = media.file_name()?.to_string_lossy().into_owned();
+        Some((name, sikemux_process::files::real_path(media).ok()?))
+    });
+    let written_in = written_in
+        .and_then(|folder| sikemux_process::files::real_path(folder).ok())
+        .filter(|folder| !is_broad(folder));
+    Ok(ResolvedPageFile {
+        root,
+        name,
+        only,
+        media,
+        written_in,
+    })
+}
+
+fn share_url(port: u16, token: &str, name: &str) -> Result<String, String> {
+    let mut url =
+        Url::parse(&format!("http://127.0.0.1:{port}/")).map_err(|error| error.to_string())?;
+    url.path_segments_mut()
+        .map_err(|()| "the loopback address has no path")?
+        .pop_if_empty()
+        .push(token)
+        .push(name);
+    Ok(url.into())
+}
+
 /// The port, token and path under it of a loopback address a share could answer.
 fn share_address(url: &str) -> Option<(u16, String, String)> {
     let url = Url::parse(url).ok()?;
@@ -313,35 +391,8 @@ fn serves_its_folder(folder: &Path) -> bool {
 /// Whether `folder` gathers files from anywhere: home or above it, a folder such as Downloads,
 /// or a temporary folder's root.
 fn is_broad(folder: &Path) -> bool {
-    let Some(home) = std::env::var("HOME")
-        .ok()
-        .and_then(|home| sikemux_process::files::real_path(&home).ok())
-    else {
-        return true;
-    };
-    let temporary = sikemux_process::files::temp_roots_for(None);
-    folder.parent().is_none()
-        || home.starts_with(folder)
-        || CATCH_ALL_FOLDERS
-            .iter()
-            .any(|name| home.join(name) == folder)
-        || TEMPORARY_FOLDERS
-            .iter()
-            .any(|path| Path::new(path) == folder)
-        || temporary.iter().any(|temp| temp == folder)
+    sikemux_pages::is_broad_folder(folder)
 }
-
-const CATCH_ALL_FOLDERS: &[&str] = &[
-    "Desktop",
-    "Documents",
-    "Downloads",
-    "Library",
-    "Movies",
-    "Music",
-    "Pictures",
-    "Public",
-];
-const TEMPORARY_FOLDERS: &[&str] = &["/tmp", "/private/tmp", "/private/var/folders"];
 
 #[derive(Clone)]
 struct Folder {

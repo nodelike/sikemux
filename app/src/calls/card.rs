@@ -14,6 +14,7 @@ use sikemux_view::calls::{
     CallAnswer, CallClient, CallFront, CallResult, CallTab, CallWhy, PersonCall,
 };
 
+use super::answered::{self, Answered};
 use super::popover::{snooze_control, snoozed_pill, teammate_chip};
 use super::prose;
 use super::{
@@ -1242,8 +1243,6 @@ pub(super) fn strip(
         .into_any_element()
 }
 
-/// What came of a call, in one quiet line where its card stood: what the person said and what
-/// it led to.
 /// How the person answered `call`, as the line left in its place words it; never the words of a
 /// call that keeps them private.
 pub(super) fn answer_words(call: &PersonCall, answer: &CallAnswer) -> String {
@@ -1266,7 +1265,13 @@ pub(super) fn answer_words(call: &PersonCall, answer: &CallAnswer) -> String {
     }
 }
 
-pub(super) fn notice(call: &PersonCall, t: &Tokens) -> Option<AnyElement> {
+/// What came of a call, where its card stood: what the person said and what it led to. `mark`
+/// draws who asked.
+pub(super) fn notice(
+    call: &PersonCall,
+    mark: impl FnOnce() -> AnyElement,
+    t: &Tokens,
+) -> Option<AnyElement> {
     let answered = (call.answer.as_ref()).map(|answer| answer_words(call, answer));
     let outcome = call.outcome.as_ref().and_then(|outcome| {
         Some(match (outcome.result, outcome.healthy) {
@@ -1285,29 +1290,88 @@ pub(super) fn notice(call: &PersonCall, t: &Tokens) -> Option<AnyElement> {
             (CallResult::Heard | CallResult::HandedBack | CallResult::Unknown, _) => return None,
         })
     });
-    let said = match (answered, outcome) {
-        (Some(answered), Some(outcome)) => format!("{answered} · {outcome}"),
-        (Some(said), None) | (None, Some(said)) => said,
-        (None, None) => return None,
+    if answered.is_none() && outcome.is_none() {
+        return None;
+    }
+    let result = call.outcome.as_ref().map(|outcome| outcome.result);
+    let lost = matches!(result, Some(CallResult::Failed));
+    let withdrawn = matches!(result, Some(CallResult::Withdrawn));
+    let headline = crate::calls::plain_line(&call.question);
+    let when = crate::chat::clock(settled_at(call)).map(|when| answered::clock(when, t));
+    if lost || withdrawn {
+        let accent = if lost { t.danger } else { t.text_tertiary };
+        let icon = if lost { Icon::Close } else { Icon::InfoCircle };
+        let said = match (answered, outcome) {
+            (Some(answered), Some(outcome)) => format!("{answered} · {outcome}"),
+            (Some(said), None) | (None, Some(said)) => said,
+            (None, None) => String::new(),
+        };
+        return Some(
+            div()
+                .w_full()
+                .px(px(11.))
+                .py(px(8.))
+                .rounded(theme::radius_3())
+                .bg(t.surface_raised)
+                .border(crate::theme::border())
+                .border_color(if lost {
+                    t.danger.opacity(0.32)
+                } else {
+                    t.border
+                })
+                .flex()
+                .items_center()
+                .gap(SPACE_2)
+                .text_size(theme::ui_text(12.))
+                .text_color(t.text_secondary)
+                .child(ui::icon(icon, 12.).flex_none().text_color(accent))
+                .child(div().flex_1().min_w_0().truncate().child(said))
+                .children(when)
+                .into_any_element(),
+        );
+    }
+
+    let picked: Vec<&str> = (call.answer.iter())
+        .flat_map(|answer| answer.option.iter())
+        .filter_map(|id| call.options.iter().find(|option| &option.id == id))
+        .map(|option| option.label.as_str())
+        .collect();
+    let words = match picked.is_empty() {
+        true => answered,
+        false => Some(picked.join(", ")),
     };
-    let lost = matches!(
-        call.outcome.as_ref().map(|outcome| outcome.result),
-        Some(CallResult::Failed)
-    );
-    Some(
+    let came = outcome.map(|outcome| {
         div()
-            .flex()
-            .items_center()
-            .gap(SPACE_1H)
-            .text_size(theme::ui_text(12.))
+            .text_size(theme::ui_text(11.5))
             .text_color(t.text_tertiary)
-            .child(
-                ui::icon(if lost { Icon::Close } else { Icon::Check }, 11.)
-                    .text_color(t.text_tertiary),
-            )
-            .child(div().min_w_0().truncate().child(said))
-            .child(div().text_color(t.text_disabled).child("·"))
-            .children(crate::chat::clock(settled_at(call)))
-            .into_any_element(),
+            .child(outcome)
+    });
+    let said = div()
+        .min_w_0()
+        .flex()
+        .flex_wrap()
+        .items_baseline()
+        .gap_x(SPACE_2)
+        .children(words.map(|words| answered::said(words, t)))
+        .children(came);
+    let asked = div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap(SPACE_2)
+        .child(answered::asked_line(headline, t).flex_1())
+        .children(when);
+    Some(
+        answered::card(
+            vec![Answered {
+                mark: mark(),
+                asked: asked.into_any_element(),
+                said: Some(said.into_any_element()),
+                files: Vec::new(),
+            }],
+            t,
+        )
+        .into_any_element(),
     )
 }

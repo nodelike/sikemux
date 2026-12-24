@@ -1175,12 +1175,54 @@ async fn run(
             .await
         }
         "browser.dialog" => {
+            let has_dialog_input = params.get("text").is_some()
+                || params.get("vaultRef").is_some()
+                || params.get("username").is_some()
+                || params.get("password").is_some();
             let accept = params
                 .get("accept")
                 .and_then(Value::as_bool)
+                .or_else(|| has_dialog_input.then_some(true))
                 .ok_or("accept is required")?;
-            let (tab_id, view) = resolve_tab(manager, agent_id, req_tab)?;
-            let Some(dialog) = manager.dialog(&tab_id) else {
+            let (mut tab_id, mut view) = resolve_tab(manager, agent_id, req_tab)?;
+            // Brief settle wait so a JS alert/confirm/prompt fired by the previous click/nav can arrive.
+            let dialog_wait_until = Instant::now() + Duration::from_millis(1500);
+            let dialog = loop {
+                if let Some(d) = manager.dialog(&tab_id) {
+                    break Some(d);
+                }
+                if req_tab.is_none() {
+                    if let Some(other_id) = tab_ids(manager, agent_id)
+                        .into_iter()
+                        .find(|id| id != &tab_id && manager.dialog(id).is_some())
+                    {
+                        if let Ok((found_id, found_view)) =
+                            resolve_tab(manager, agent_id, Some(&other_id))
+                        {
+                            if let Some(d) = manager.dialog(&found_id) {
+                                tab_id = found_id;
+                                view = found_view;
+                                break Some(d);
+                            }
+                        }
+                    }
+                }
+                if Instant::now() >= dialog_wait_until {
+                    break None;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            };
+            let Some(dialog) = dialog else {
+                if req_tab.is_some() {
+                    if let Some(other_id) = tab_ids(manager, agent_id)
+                        .into_iter()
+                        .find(|id| id != &tab_id && manager.dialog(id).is_some())
+                    {
+                        return Err(format!(
+                            "no dialog is open in tab {tab_id}; an open dialog is waiting in tab {other_id} (pass tabId: \"{other_id}\")"
+                        ));
+                    }
+                }
                 if params.get("vaultRef").is_some()
                     || params.get("username").is_some()
                     || params.get("password").is_some()
@@ -1706,15 +1748,25 @@ async fn run(
             if !source.is_absolute() {
                 return Err(format!("{} is not an absolute path", source.display()));
             }
+            let prebuilt = params.get("_prebuilt").and_then(Value::as_bool) == Some(true);
             let roots = allowed_page_roots(project, Some(agent_id), &source);
             let width = params
                 .get("width")
                 .and_then(Value::as_u64)
                 .unwrap_or(PAGE_PREVIEW_WIDTH);
-            let written_in = source.parent().unwrap_or(&source).to_path_buf();
+            let written_in = (!prebuilt).then(|| source.parent().unwrap_or(&source).to_path_buf());
             let built = tokio::task::spawn_blocking(move || {
                 let root_refs: Vec<&std::path::Path> = roots.iter().map(PathBuf::as_path).collect();
-                sikemux_pages::build_report(&source, None, Some(&root_refs))
+                if prebuilt {
+                    sikemux_pages::read_prebuilt(&source, &root_refs).map(|html| {
+                        sikemux_pages::BuiltPage {
+                            html,
+                            inlined_assets: Vec::new(),
+                        }
+                    })
+                } else {
+                    sikemux_pages::build_report(&source, None, Some(&root_refs))
+                }
             })
             .await
             .map_err(|error| error.to_string())??;
@@ -1722,7 +1774,7 @@ async fn run(
             let preview_page = manager.temporary_page(
                 &format!("preview-{}.html", agent_id.replace(':', "-")),
                 prepared,
-                Some(&written_in),
+                written_in.as_deref(),
             )?;
             let mut preview = crate::preview::Preview::open(
                 manager.host(),
@@ -1804,6 +1856,7 @@ async fn run(
                         },
                         true,
                         false,
+                        None,
                     );
                     call_page_settle(view).await;
                     let area =
@@ -1853,6 +1906,7 @@ async fn run(
                     },
                     true,
                     false,
+                    None,
                 );
                 let script = preview_mobile_check_script(true);
                 native::wait_helper(view, &script, MOBILE_CHECK_TIMEOUT)

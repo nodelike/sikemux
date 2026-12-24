@@ -30,6 +30,7 @@ import com.nodelike.sikemux.design.BrandMark
 import com.nodelike.sikemux.design.Hairline
 import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxTheme
+import com.nodelike.sikemux.design.StatusDot
 import com.nodelike.sikemux.design.WorkingSquares
 import java.util.Locale
 
@@ -103,6 +104,7 @@ internal fun SidebarAllProjectsRow(
 @Composable
 internal fun SidebarProjectRow(
     project: SidebarProject,
+    under: SidebarOrg?,
     selected: Boolean,
     onClick: () -> Unit,
 ) {
@@ -125,11 +127,11 @@ internal fun SidebarProjectRow(
                     .semantics { this.selected = selected }
                     .padding(horizontal = 10.dp),
         ) {
-            ProjectGlyph(shared = project.shared, size = 17.dp)
+            ProjectGlyph(shared = project.shared.takeIf { under == null }, size = 17.dp)
             Text(
                 text = project.name,
                 style = SikemuxTheme.typography.ui(14.5f, FontWeight.Medium).copy(letterSpacing = (-0.15).sp),
-                color = palette.ink,
+                color = if (under?.offline == true) palette.secondary else palette.ink,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),

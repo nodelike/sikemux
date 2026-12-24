@@ -20,7 +20,7 @@ mod transcript;
 
 pub use draw::{
     Chip, CodeCard, CodeColours, CodeIcon, CodeRuns, DrawFence, DrawImage, Fence, FenceReply,
-    Fences, FileIcon, FileKind, FileOf, FilePress, LinkIcon, OnFile, OnLink, OnTask, Pen,
+    Fences, FileChip, FileIcon, FileKind, FileOf, FilePress, LinkIcon, OnFile, OnLink, OnTask, Pen,
     PictureSize, Reply, Style, Tints,
 };
 pub use find::{DocFind, FoundChanged, Query};

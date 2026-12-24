@@ -17,9 +17,10 @@ use sikemux_wire::protocol::SessionId;
 
 #[cfg(unix)]
 use super::handover::{self, Recovery};
+use super::host_mode::HostMode;
 use super::{ServerConfig, ServerError, DEFAULT_IDLE_EXIT, NEVER_IDLE_EXIT};
 
-const USAGE: &str = "usage: sikemux core [--socket <path>] [--cli-endpoint <path>] [--data-dir <path>] [--idle-exit-secs N | --no-idle-exit] | --upgrade-info";
+const USAGE: &str = "usage: sikemux core [--socket <path>] [--cli-endpoint <path>] [--data-dir <path>] [--mode <personal|org-shed>] [--org-id <id>] [--health-bind <addr>] [--idle-exit-secs N | --no-idle-exit] | --upgrade-info";
 
 #[derive(Default)]
 struct CoreArgs {
@@ -29,6 +30,9 @@ struct CoreArgs {
     update_patience: Option<Duration>,
     cli_endpoint: Option<PathBuf>,
     data_dir: Option<PathBuf>,
+    mode: HostMode,
+    org_id: Option<String>,
+    health_bind: Option<String>,
     /// A core a film starts for a while: it reaches other hosts on this computer alone, keeps
     /// its key beside its socket, out of the person's Keychain, shows no island over the notch
     /// and stops everything with the process that started it.
@@ -47,6 +51,8 @@ struct CoreArgs {
     tools_fd: Option<RawFd>,
     #[cfg(unix)]
     model_proxy_fd: Option<RawFd>,
+    #[cfg(unix)]
+    egress_proxy_fd: Option<RawFd>,
     #[cfg(unix)]
     sessions: Vec<(SessionId, RawFd, Option<u32>)>,
     #[cfg(unix)]
@@ -89,6 +95,19 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<CoreArgs, String
             "--data-dir" => {
                 parsed.data_dir = Some(args.next().ok_or("--data-dir needs a path")?.into());
             }
+            "--mode" => {
+                let raw = args.next().ok_or("--mode needs 'personal' or 'org-shed'")?;
+                parsed.mode = HostMode::parse(&raw)?;
+            }
+            flag if flag.starts_with("--mode=") => {
+                parsed.mode = HostMode::parse(flag.trim_start_matches("--mode="))?;
+            }
+            "--org-id" => {
+                parsed.org_id = Some(args.next().ok_or("--org-id needs an org id")?);
+            }
+            "--health-bind" => {
+                parsed.health_bind = Some(args.next().ok_or("--health-bind needs host:port")?);
+            }
             "--idle-exit-secs" => {
                 parsed.idle_exit = Some(Duration::from_secs(number(
                     args.next(),
@@ -129,6 +148,10 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<CoreArgs, String
             #[cfg(unix)]
             "--model-proxy-fd" => {
                 parsed.model_proxy_fd = Some(number(args.next(), "--model-proxy-fd")?)
+            }
+            #[cfg(unix)]
+            "--egress-proxy-fd" => {
+                parsed.egress_proxy_fd = Some(number(args.next(), "--egress-proxy-fd")?)
             }
             #[cfg(unix)]
             "--session" => parsed.sessions.push(handed_over_session(args.next())?),
@@ -213,6 +236,7 @@ pub fn main(
             lock_fd: args.lock_fd,
             tools_fd: args.tools_fd,
             model_proxy_fd: args.model_proxy_fd,
+            egress_proxy_fd: args.egress_proxy_fd,
             cli_endpoint: args.cli_endpoint,
             data_dir: args.data_dir,
             idle_exit: args.idle_exit.unwrap_or(DEFAULT_IDLE_EXIT),
@@ -246,15 +270,26 @@ pub fn main(
     sikemux_process::jobs::own();
     #[cfg(debug_assertions)]
     let throwaway = args.throwaway;
+    let default_idle = match args.mode {
+        HostMode::OrgShed => NEVER_IDLE_EXIT,
+        HostMode::Personal => DEFAULT_IDLE_EXIT,
+    };
     let production = ServerConfig::production(
         socket,
-        args.idle_exit.unwrap_or(DEFAULT_IDLE_EXIT),
+        args.idle_exit.unwrap_or(default_idle),
         args.cli_endpoint
             .or_else(crate::cli::endpoint::default_endpoint_path),
         args.data_dir,
         build,
         plugins,
     );
+    let production = ServerConfig {
+        notch: production.notch && args.mode != HostMode::OrgShed,
+        host_mode: args.mode,
+        shed_org_id: args.org_id,
+        shed_health_bind: args.health_bind,
+        ..production
+    };
     #[cfg(debug_assertions)]
     let production = ServerConfig {
         remote_direct_only: production.remote_direct_only || throwaway,

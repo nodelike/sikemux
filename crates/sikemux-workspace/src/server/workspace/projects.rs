@@ -8,9 +8,15 @@ impl Workspaces {
         id: Option<String>,
         space: Option<String>,
     ) -> CoreResult<ProjectInfo> {
+        let path = canonical_path(&path);
         let (path, name) = normalize_project_input(path, name);
+        let path = canonical_path(&path);
         let project = self.change(|saved| {
-            if let Some(project) = saved.projects.iter().find(|project| project.path == path) {
+            if let Some(project) = saved
+                .projects
+                .iter()
+                .find(|project| canonical_path(&project.path) == path)
+            {
                 return Ok(project.clone());
             }
             if saved.projects.len() >= MAX_PROJECTS {
@@ -64,6 +70,8 @@ impl Workspaces {
                 shared: None,
                 browser_profile: None,
                 space_home: false,
+                execution_lease: None,
+                work_badge: None,
             };
             check_project(&project, saved)?;
             saved.projects.push(project.clone());
@@ -170,6 +178,8 @@ impl Workspaces {
                 shared: None,
                 browser_profile: None,
                 space_home: true,
+                execution_lease: None,
+                work_badge: None,
             };
             saved.projects.push(project.clone());
             Ok(project)
@@ -223,10 +233,16 @@ impl Workspaces {
     pub fn space_of_path(&self, path: &Path) -> Option<SpaceInfo> {
         let mut projects = self.projects();
         self.reaches.follow(&mut projects);
-        let resolved = self.project_of(path);
-        let project = projects
-            .iter()
-            .find(|p| p.path == path || p.path.to_string_lossy() == resolved || p.id == resolved)?;
+        let canonical = canonical_path(path);
+        let resolved = self.project_of(&canonical);
+        let project = projects.iter().find(|p| {
+            let known = canonical_path(&p.path);
+            p.path == path
+                || known == canonical
+                || p.path.to_string_lossy() == resolved
+                || known.to_string_lossy() == resolved
+                || p.id == resolved
+        })?;
         let space_id = project.space.as_deref()?;
         self.space_info(space_id)
     }
@@ -768,14 +784,16 @@ pub fn is_managed_host_mirror(path: &Path) -> bool {
     false
 }
 
+fn canonical_path(path: &Path) -> PathBuf {
+    sikemux_process::files::real_path(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
 pub fn project_of(cwd: &Path, projects: &[PathBuf]) -> String {
-    let canonical =
-        |path: &Path| sikemux_process::files::real_path(path).unwrap_or_else(|_| path.to_owned());
-    let cwd = canonical(cwd);
+    let cwd = canonical_path(cwd);
     let path = in_main_checkout(&cwd).unwrap_or(cwd);
     projects
         .iter()
-        .map(|project| canonical(project))
+        .map(|project| canonical_path(project))
         .filter(|project| path.starts_with(project))
         .max_by_key(|project| project.as_os_str().len())
         .unwrap_or(path)
@@ -1066,7 +1084,11 @@ pub fn remove_project(core: &Core, params: RemoveProjectParams) -> CoreResult<()
 /// Renames, pins or moves a project to a space.
 pub fn update_project(core: &Core, params: UpdateProjectParams) -> CoreResult<ProjectInfo> {
     let picks_changed = params.patch.contains_key("codeHosts");
+    let space_changed = params.patch.contains_key("space");
     let project = core.workspaces().update_project(&params.id, params.patch)?;
+    if space_changed {
+        (core.workspace_above().projects_changed)(core);
+    }
     if let (true, Some(core)) = (picks_changed, core.arc()) {
         (core.workspace_above().code_hosts_picked)(&core, &project.path.to_string_lossy());
     }
@@ -1111,7 +1133,9 @@ pub fn sort_projects(
 }
 
 pub fn set_spaces(core: &Core, params: SpacesParams) -> CoreResult<()> {
-    core.workspaces().set_spaces(params.spaces)
+    core.workspaces().set_spaces(params.spaces)?;
+    (core.workspace_above().projects_changed)(core);
+    Ok(())
 }
 
 /// Keeps the mode agents start in, and offers the launchers in it.

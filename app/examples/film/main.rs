@@ -20,7 +20,7 @@
 //!                               each project step without its own REMOTE gets ORIGIN
 //!   project NAME FOLDER [REMOTE] copies FOLDER, beside the scene, into a new git project
 //!   signed-in                   signs the film's core in to a local accounts API, as the
-//!                               person, host and orgs the world's sikemuxAccount names; a
+//!                               person and host the world's sikemuxAccount names; a
 //!                               scene with a host step and none of these signs in first
 //!   signed-out                  signs Antigravity out; its sign-in in a terminal asks for a
 //!                               code: 4821 signs it in, 0000 ends well but leaves it signed out
@@ -65,6 +65,7 @@
 //!   click [P] / dclick [P] / rclick [P]    clicks, gliding to P first
 //!   press / release / drag P [S]           holds the button, lets it go, or drags to P
 //!   drop P FILE...              drops FILEs, as from Finder, at P
+//!   js "SCRIPT"                 runs SCRIPT in every web page showing, as a hand on it would
 //!   type "TEXT" [PER_SECOND]    types at a person's pace
 //!   key NAME                    presses a key such as enter or cmd-k
 //!   zoom P SCALE [S] / zoom BOX [S] / zoom out [S]    moves the camera
@@ -88,9 +89,19 @@
 //!                               as NAME and the milliseconds it took, failing if its placeholder,
 //!                               trust mode or model changes
 //!   toast "TEXT"                shows a toast saying TEXT, as a finished download does
+//!   voice dictate "WORDS" / voice cleaning / voice off
+//!                               dictation into the chat in front as the mic hears WORDS, then as
+//!                               they are cleaned up, then done
+//!   voice call STATE ["STATUS"] a live call with the chat in front that is listening, thinking
+//!                               (doing STATUS), speaking, barge or muted; minimized, open or end;
+//!                               or `says WHO "NOW" ["BEFORE"]` for its captions
 //!   calls FILE                  puts the calls FILE lists, as the core's view writes them, to
 //!                               the person: each asked by the agent of its asker's name, in the
 //!                               project of its project's name, raised its raisedAt ms ago
+//!   servers FILE                shows the servers FILE lists, as the core lists them, in place of
+//!                               the core's own
+//!   server-card CARD FILE       opens the add-server card on what FILE says a server answered:
+//!                               found, trust or waiting; no browser opens
 
 mod director;
 mod linked;
@@ -402,6 +413,8 @@ fn main() -> anyhow::Result<()> {
         #[cfg(target_os = "macos")]
         stand_in,
         calls: Vec::new(),
+        servers: Vec::new(),
+        scenes: (scene_dir, args.scenes_dir.clone()),
         update: None,
         signed_in: (world.account.is_none())
             .then(|| args.world.pointer("/signedIn/name"))
@@ -420,6 +433,8 @@ fn main() -> anyhow::Result<()> {
                 features: None,
                 orgs: Vec::new(),
                 last_fold_id: None,
+                pending_approval: false,
+                pending_approval_reason: None,
             }),
         compositor,
         output: (output_width, output_height),

@@ -737,10 +737,13 @@ fn local_day_offset(epoch_ms: u64) -> (u16, u64) {
 
 pub fn plugin_slug(plugin: &str) -> &str {
     let trimmed = plugin.trim();
-    trimmed
+    let without_prefix = trimmed
         .strip_prefix("sikemux.")
         .or_else(|| trimmed.strip_prefix("mcp."))
-        .unwrap_or(trimmed)
+        .unwrap_or(trimmed);
+    without_prefix
+        .split_once(':')
+        .map_or(without_prefix, |(base, _)| base)
 }
 
 pub fn is_dev_or_ops_plugin(plugin: &str) -> bool {
@@ -761,6 +764,8 @@ pub fn is_dev_or_ops_plugin(plugin: &str) -> bool {
             | "figma"
             | "canva"
             | "google_drive"
+            | "google_docs"
+            | "google_sheets"
             | "webflow"
             | "context7"
             | "rundeck"

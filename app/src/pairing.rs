@@ -4,7 +4,6 @@
 //! notification and a bounce. Right after signing in, it first asks once about every phone
 //! already on the account, as the Mac does.
 
-use crate::reads::Read;
 use crate::ui::Clicks;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -635,63 +634,7 @@ pub fn overlay(
     )
 }
 
-/// The box over the window while this host signs in to the person's Sikemux account in the
-/// browser.
-pub fn sign_in_box(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElement> {
-    if !bench.signing_in {
-        return None;
-    }
-    let t = Tokens::get(cx).clone();
-    let this = cx.entity();
-    let cancel = {
-        let this = this.clone();
-        move |_: &gpui_kit::ClickEvent, _: &mut Window, cx: &mut App| this.update(cx, stop_sign_in)
-    };
-    let screen = ui::sign_in::Screen::new(
-        "sikemux-sign-in",
-        ui::picture(Icon::Logo, 26., t.text_primary),
-        t!("Sign in to Sikemux"),
-    )
-    .lede(t!("Your phone finds this host through it."))
-    .child(ui::sign_in::waiting(
-        "sikemux-sign-in-waiting",
-        t!("Finish signing in in your browser"),
-        cancel,
-        cx,
-    ));
-    let no: ui::dialog::Answer = std::rc::Rc::new(move |_, cx| this.update(cx, stop_sign_in));
-    let body = div().px(px(4.)).pt(px(4.)).child(screen);
-    Some(ui::dialog::floating(px(440.), body, std::rc::Rc::new(|_, _| {}), no).into_any_element())
-}
-
-fn stop_sign_in(bench: &mut Workbench, cx: &mut Context<Workbench>) {
-    bench.cancel_sign_in();
-    bench.redraw(
-        crate::workbench::PartSet::SIDE
-            | crate::workbench::PartSet::STAGE
-            | crate::workbench::PartSet::SHELL,
-        cx,
-    );
-}
-
 impl Workbench {
-    pub fn sign_in(&mut self, cx: &mut Context<Self>) {
-        self.signing_in = true;
-        self.redraw(
-            crate::workbench::PartSet::SIDE
-                | crate::workbench::PartSet::STAGE
-                | crate::workbench::PartSet::SHELL,
-            cx,
-        );
-        Target::here(&self.asks).answer::<call::AccountSignIn>(Read::SignIn, NoParams {});
-    }
-
-    /// Ends a sign-in the browser has not finished, which settles the one waiting on it.
-    pub fn cancel_sign_in(&mut self) {
-        self.signing_in = false;
-        Target::here(&self.asks).call_typed::<call::AccountSignInCancel>(NoParams {});
-    }
-
     pub fn sign_out(&self) {
         Target::here(&self.asks).call_typed::<call::AccountSignOut>(NoParams {});
     }
@@ -756,10 +699,9 @@ impl Workbench {
         if self.adding_account.as_ref().is_some_and(|state| state.busy) {
             return;
         }
-        let baseline_orgs =
-            sikemux_accounts::shown_orgs(self.this_view().and_then(|view| view.account.as_deref()))
-                .map(|org| org.id.clone())
-                .collect();
+        let baseline_orgs = (crate::servers::orgs(self).into_iter())
+            .map(|org| org.id)
+            .collect();
         let generation = ADD_ACCOUNT_GEN.fetch_add(1, Ordering::Relaxed);
         self.adding_account = Some(AddAccount {
             busy: true,
@@ -986,6 +928,8 @@ mod add_account_tests {
             features: None,
             orgs,
             last_fold_id: last_fold_id.map(str::to_owned),
+            pending_approval: false,
+            pending_approval_reason: None,
         }
     }
 

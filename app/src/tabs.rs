@@ -9,6 +9,7 @@ use sikemux_view::layout::At;
 use sikemux_view::layout::Layout;
 use sikemux_view::layout::OpenTab;
 use sikemux_view::layout::ProjectLayout;
+use sikemux_view::prefs::TabRailPage;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::Path;
@@ -151,7 +152,6 @@ fn strip_with_tabs(bench: &Workbench) -> Option<Strip> {
 pub(crate) fn strip_layout<'a>(layout: &'a Layout, strip: &Strip) -> Option<&'a ProjectLayout> {
     match strip {
         Strip::Project(id) => layout.projects.get(id),
-        Strip::Host(alias) => layout.hosts.get(alias),
         Strip::Terminals => Some(&layout.terminals),
     }
 }
@@ -198,7 +198,6 @@ pub fn bar(bench: &Workbench, window: &Window, cx: &mut Context<Workbench>) -> i
                             SPACE_2H
                         })
                         .children(crate::tasks::cards(bench, cx))
-                        .children(crate::hosts::bar::set_up_offer(bench, cx))
                         .children(crate::team_presence::pile(bench, cx))
                         .children(crate::calls::chip(bench, cx))
                         .child(crate::swarm::chip(bench, cx))
@@ -616,13 +615,17 @@ fn strip_tab(
     let shown = match view {
         Some((PaneKind::Agent, target)) => match match strip {
             Strip::Project(project) => bench.agent_in(project, target),
-            Strip::Host(_) | Strip::Terminals => None,
+            Strip::Terminals => None,
         } {
             Some(agent) => base
                 .mark(agent.mark(19., cx))
                 .note(agent.beside().filter(|_| fit.named).map(SharedString::from))
                 .counts(crate::agents::counts(&agent, cx))
-                .tail(ui::turn_mark(&agent.id, agent.turn.as_ref())),
+                .tail(
+                    bench
+                        .sound_mark(format!("tab-sound-{}", tab.id), &agent.id, cx)
+                        .or_else(|| ui::turn_mark(&agent.id, agent.turn.as_ref())),
+                ),
             None => base,
         },
         Some((kind, target)) => {
@@ -637,14 +640,15 @@ fn strip_tab(
                 .and_then(|name| crate::file_icons::icon(&name.to_string_lossy(), cx));
             base.mark(match file_icon {
                 Some(icon) => gpui_kit::img(icon).size(px(14.)).into_any_element(),
-                None => ui::picture(
-                    crate::pane_kind::of(kind).icon,
-                    13.,
-                    crate::pane_kind::tint(kind, &t),
-                )
-                .into_any_element(),
+                None => {
+                    let (icon, tint) = view_mark(bench, kind, target, &t);
+                    ui::picture(icon, 13., tint).into_any_element()
+                }
             })
             .tail(match ssh_link(bench, kind, target) {
+                _ if kind == PaneKind::Desk => {
+                    bench.sound_mark(format!("tab-sound-{}", tab.id), target, cx)
+                }
                 Some(link) => Some(ui::dot(link, cx).into_any_element()),
                 None if unsaved => Some(
                     div()
@@ -688,6 +692,27 @@ fn strip_tab(
         .as_ref()
         .filter(|reorder| reorder.strip == *strip && cx.has_active_drag());
     crate::drag::tab(drawn, dragged, index, reorder, &cx.entity()).into_any_element()
+}
+
+/// A view's icon and its colour: a terminal over SSH shows a server, and one whose process
+/// failed is red.
+pub(crate) fn view_mark(
+    bench: &Workbench,
+    kind: PaneKind,
+    target: &str,
+    t: &Tokens,
+) -> (Icon, Hsla) {
+    let session = (kind == PaneKind::Terminal)
+        .then(|| bench.session(target))
+        .flatten();
+    match session {
+        Some(session) if session.ssh_alias.is_some() => (Icon::Server, t.ssh),
+        Some(session) if crate::terminal::process_failed(session) => (Icon::Terminal, t.danger),
+        _ => (
+            crate::pane_kind::of(kind).icon,
+            crate::pane_kind::tint(kind, t),
+        ),
+    }
 }
 
 /// How an SSH terminal's connection stands, for its tab's dot.
@@ -759,6 +784,8 @@ struct TabMenu {
     /// The file a Files tab shows, and that path inside its project.
     file: Option<(String, String)>,
     named: bool,
+    /// The address an SSH terminal connects to.
+    ssh: Option<String>,
     label: SharedString,
     /// The other tabs Close Others closes, which leaves agents' tabs open.
     others: Vec<String>,
@@ -775,7 +802,7 @@ impl TabMenu {
                 .iter()
                 .find(|project| &project.id == id)
                 .map(|project| project.path.clone()),
-            Strip::Host(_) | Strip::Terminals => None,
+            Strip::Terminals => None,
         };
         let file = view
             .filter(|(kind, _)| *kind == PaneKind::Files)
@@ -796,6 +823,9 @@ impl TabMenu {
             kind: view.map(|(kind, _)| kind),
             file,
             named: tab.title.is_some(),
+            ssh: view
+                .filter(|(kind, _)| *kind == PaneKind::Terminal)
+                .and_then(|(_, id)| bench.session(id)?.ssh_alias.clone()),
             label: label(bench, tab),
             others: bench
                 .tabs(strip)
@@ -850,6 +880,15 @@ impl TabMenu {
                     .icon(Icon::Wand)
                     .on_click(on_bench(&self.bench, move |bench, _| {
                         bench.rename_tab(&strip, &tab, "")
+                    })),
+            );
+        }
+        if let Some(alias) = self.ssh.clone() {
+            popup = popup.item(
+                PopupMenuItem::new(t!("Set up Sikemux here…"))
+                    .icon(Icon::Server)
+                    .on_click(on_bench(&self.bench, move |bench, _| {
+                        bench.open_install_pane(&alias)
                     })),
             );
         }
@@ -992,15 +1031,10 @@ pub fn view_label(bench: &Workbench, pane: &Pane) -> SharedString {
         Some((PaneKind::Agent, target)) => bench
             .agent_by_id(target)
             .map_or_else(|| t!("Agent").into(), |agent| agent.title.into()),
-        Some((PaneKind::Terminal, target)) => bench
-            .session(target)
-            .and_then(|session| {
-                session
-                    .window_title
-                    .clone()
-                    .or_else(|| session.title.clone())
-            })
-            .map_or_else(|| t!("Terminal").into(), SharedString::from),
+        Some((PaneKind::Terminal, target)) => bench.session(target).map_or_else(
+            || t!("Terminal").into(),
+            |session| crate::terminal::name_of(session).into(),
+        ),
         Some((PaneKind::Files, target)) => Path::new(target).file_name().map_or_else(
             || t!("Files").into(),
             |name| SharedString::from(name.to_string_lossy().into_owned()),
@@ -1096,8 +1130,10 @@ impl Workbench {
         }
     }
 
-    /// Brings forward the first terminal tab in the strip in front, else opens a terminal.
-    pub(crate) fn focus_terminal(&self, cx: &mut App) {
+    /// Turns the tab rail to its terminals, and brings forward the first one in the strip in
+    /// front, else opens one.
+    pub(crate) fn focus_terminal(&mut self, cx: &mut Context<Self>) {
+        self.show_rail_page(TabRailPage::Terminals, cx);
         let terminal = self.strip().and_then(|strip| {
             let tab = self.tabs(&strip).iter().find(|tab| {
                 tabs::first_view(&tab.pane).is_some_and(|(kind, _)| kind == PaneKind::Terminal)
@@ -1127,7 +1163,7 @@ impl Workbench {
         }
     }
 
-    /// The strip in front: the terminals or SSH host shown instead of a project, else the
+    /// The strip in front: the terminals shown instead of a project, else the
     /// project in front.
     pub fn strip(&self) -> Option<Strip> {
         self.strip_ref().map(StripRef::owned)
@@ -1138,14 +1174,7 @@ impl Workbench {
         if layout.terminals_in_front {
             return Some(StripRef::Terminals);
         }
-        match layout
-            .active_host
-            .as_ref()
-            .filter(|host| layout.hosts.contains_key(*host))
-        {
-            Some(host) => Some(StripRef::Host(host)),
-            None => self.project().map(|project| StripRef::Project(&project.id)),
-        }
+        self.project().map(|project| StripRef::Project(&project.id))
     }
 
     pub(crate) fn layout_of(&self, strip: &Strip) -> Option<&ProjectLayout> {
@@ -1209,7 +1238,6 @@ impl Workbench {
         let listed = |id: &str| {
             std::iter::once(&layout.terminals)
                 .chain(layout.projects.values())
-                .chain(layout.hosts.values())
                 .any(|strip| strip.tabs.iter().any(|tab| tab.id == id))
         };
         self.closing_tabs
@@ -1509,6 +1537,9 @@ mod tests {
             host_kind: Default::default(),
             attention: None,
             swarm_safety: None,
+            shed: None,
+            voice_call: None,
+            thoughts_need_you: 0,
         }
     }
 

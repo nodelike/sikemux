@@ -25,7 +25,7 @@ use super::super::permission;
 use super::super::states::{self, Subagent, UNNAMED_TASK};
 use super::mcp_calls::split;
 use super::session::Sink;
-use crate::acp::failure::{sounds_offline, Failure, FailureKind};
+use crate::acp::failure::{sounds_auth_required, sounds_offline, Failure, FailureKind};
 use crate::launch::tools::TOOLS_SERVER;
 use crate::launch::PermissionMode;
 use crate::sessions::antigravity::{
@@ -37,12 +37,11 @@ const MAX_GATEWAY_CALLS: usize = 256;
 const MAX_ASKED_QUESTIONS: usize = 16;
 
 /// Appended to Antigravity's system prompt so Sikemux's tools win over colliding Antigravity
-/// built-ins (`ask_question`, `schedule`, `<artifacts>`/`brain/`, `file://` links, `swarm`).
+/// built-ins (`schedule`, `<artifacts>`/`brain/`, `file://` links, `send_message`, `swarm`).
 pub const COLLISIONS: &str = "Sikemux overrides these Antigravity built-ins:\n\
-- Questions: call Sikemux `ask` (not `ask_question`) so choices reach Story Deck, your lead, notch, and mobile.\n\
-- Waits and schedules: call Sikemux `trigger` (`action: \"add\"`, not `schedule`) for waits >1 min or recurring schedules so they survive close and show in the rail.\n\
-- Artifacts and links: ignore `<artifacts>`/`brain/` and `file://` links; use bare file paths, `page` (`action: \"show\"`; `action: \"preview\"` first for `.html`) Artifacts + brief summary for plans/specs/reports/mockups, and inline `![caption](/abs/path.png)` for standalone images.\n\
-- Teammates: reach Sikemux agents with `agent` tools (prefix `@`), never `send_message` or `swarm`.";
+- Waits & schedules: call Sikemux `trigger` (`action: \"add\"`, not `schedule`) for waits >1 min or recurring schedules so they survive close.\n\
+- Artifacts & links: ignore `<artifacts>`/`brain/` and `file://`; use bare paths and Sikemux `page`.\n\
+- Teammates: reach Sikemux agents with `agent` (prefix `@`), never `send_message` or `swarm`.";
 
 /// Remembers recent live `ask_question` tool inputs so the matching `elicitation/create`
 /// request carries the full original choices and headers into Sikemux's question deck.
@@ -815,12 +814,39 @@ pub(super) fn step_failure(error: TurnError) -> Failure {
             verify_at: Some(url),
             ..Failure::other("Google wants to confirm this account is yours")
         },
-        None if error.after_answer => Failure {
-            details: Some(error.said),
-            ..Failure::other(DROPPED_ANSWER)
-        },
+        None if error.after_answer => {
+            if sounds_offline(&error.said) {
+                Failure::lost_connection(error.said)
+            } else {
+                Failure {
+                    details: Some(error.said),
+                    ..Failure::other(DROPPED_ANSWER)
+                }
+            }
+        }
         None => turn_failure(error.said),
     }
+}
+
+/// Canned text Antigravity streams into `agent_message_chunk` right before ending a turn
+/// with a network error step.
+pub(super) const NETWORK_ISSUE_NOTICE: &str =
+    "⚠ There was a network issue connecting to the server, please try again.";
+
+pub(super) fn is_network_issue_notice(update: &Value) -> bool {
+    if update.get("sessionUpdate").and_then(Value::as_str) != Some("agent_message_chunk") {
+        return false;
+    }
+    let Some(text) = update
+        .pointer("/content/text")
+        .and_then(Value::as_str)
+        .map(str::trim)
+    else {
+        return false;
+    };
+    text == NETWORK_ISSUE_NOTICE
+        || (text.starts_with("⚠ There was a network issue connecting to the server")
+            && text.len() <= 120)
 }
 
 /// What the person reads when Google's server cut off an answer it had already given in full.
@@ -841,7 +867,7 @@ pub(super) const NOT_FOUND_AGAIN: &str = "Google's server returned a transient 4
 pub(super) fn retry_prompt(error: &TurnError) -> Option<&'static str> {
     if is_validation_required(error) {
         Some(VERIFY_AGAIN)
-    } else if error.after_answer {
+    } else if error.after_answer && !sounds_offline(&error.said) {
         Some(ANSWER_AGAIN)
     } else if is_mid_turn_not_found(error) {
         Some(NOT_FOUND_AGAIN)
@@ -873,13 +899,20 @@ pub(super) fn is_mid_turn_not_found(error: &TurnError) -> bool {
 
 pub(super) const CATALOG_RESTART_BACKOFF: Duration = Duration::from_secs(2);
 
+/// Backoffs between retries when an already-authenticated Antigravity session hits ACP `-32000`
+/// on `session/load` / `session/new` right after a restart or host wake before OAuth refresh settles.
+pub(super) const AUTH_RETRY_BACKOFFS: [Duration; 3] = [
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+    Duration::from_secs(6),
+];
+
 /// agy flips `UseAICodeMendel` and kicks off its async remote flags fetch right before answering
 /// `session/new` and `session/load`. Waiting briefly before the first prompt prevents Turn 1 from
 /// building an executor while `enable-customization-kind-mcp` is still false.
 pub(super) const MCP_SETTLE: Duration = Duration::from_secs(1);
 pub(super) const MCP_RETRY_BACKOFF: Duration = Duration::from_secs(1);
 pub(super) const MCP_PRELOAD_FAILED_ERROR: &str = "Antigravity could not attach Sikemux's tools (sikemux-tools MCP preload failed). Try starting the chat again.";
-pub(super) const MCP_ATTACHED_AGAIN: &str = "Sikemux's MCP tools (sikemux-tools: guide and call) are now attached. Continue your task from where you left off without repeating completed work.";
 
 pub(super) fn is_missing_sikemux_tools_error(update: &Value) -> bool {
     if update.get("status").and_then(Value::as_str) != Some("failed") {
@@ -911,7 +944,9 @@ pub(super) fn is_missing_sikemux_tools_error(update: &Value) -> bool {
         (lower.contains("unknown tool:")
             && (lower.contains("mcp_sikemux-tools_") || lower.contains("\"call_mcp_tool\"")))
             || ((lower.contains("server sikemux is not allowed")
-                || lower.contains("server sikemux-tools is not allowed"))
+                || lower.contains("server \"sikemux\" is not allowed")
+                || lower.contains("server sikemux-tools is not allowed")
+                || lower.contains("server \"sikemux-tools\" is not allowed"))
                 && lower.contains("not allowed in this context"))
     })
 }
@@ -947,6 +982,7 @@ pub(super) fn turn_failure(line: String) -> Failure {
         return Failure::lost_connection(line);
     }
     let lower = line.to_lowercase();
+    let sign_in = sounds_auth_required(&line);
     let limited = [
         "(code 429)",
         "error 429",
@@ -961,6 +997,7 @@ pub(super) fn turn_failure(line: String) -> Failure {
         "rate limit",
         "rate_limit",
         "too many requests",
+        "usage limit",
     ]
     .iter()
     .any(|sign| lower.contains(sign));
@@ -973,7 +1010,9 @@ pub(super) fn turn_failure(line: String) -> Failure {
         .unwrap_or(&line)
         .to_owned();
     Failure {
-        kind: if limited {
+        kind: if sign_in {
+            FailureKind::SignIn
+        } else if limited {
             FailureKind::Limit
         } else {
             FailureKind::Other

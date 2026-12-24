@@ -235,12 +235,13 @@ pub fn live_server_exists(key: &ServerKey) -> bool {
 
 /// Stops every server as the core exits, so none outlives it.
 pub fn drain_all() {
-    let _start_guard = start_lock().locked();
+    let start_guard = start_lock().try_lock().ok();
     let servers = registry()
         .locked()
         .drain()
         .map(|(_, server)| server)
         .collect::<Vec<_>>();
+    drop(start_guard);
     for server in servers {
         shutdown_server(server);
     }

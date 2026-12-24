@@ -1,7 +1,19 @@
-//! Windows tokens and process starts that keep the person's other programs out of a High core:
-//! everything a High core starts runs on a Medium copy of its token. On an install with the
-//! Sikemux service, the service starts each person's core from their own lowered token. Nothing
-//! here exists on other systems.
+//! Host-signed single-use exact-call authorization and Windows trust primitives.
+//!
+//! On all platforms, [`exact_call`] binds human tool-approval grants cryptographically to the
+//! exact `(agent_scope, server_registration_fingerprint, tool_name, tool_schema_digest,
+//! canonical_args_digest)` tuple at the host boundary.
+//!
+//! On Windows, the remaining modules keep a High core's child processes on a Medium copy of
+//! its token.
+
+pub mod exact_call;
+
+pub use exact_call::{
+    canonical_json_bytes, canonical_json_digest, canonicalize_json,
+    server_registration_fingerprint, ExactCallAuthError, ExactCallAuthGate, ExactCallBinding,
+    ExactCallToken, DEFAULT_GRANT_TTL_MS,
+};
 
 #[cfg(windows)]
 mod child;

@@ -10,7 +10,7 @@ use crate::sessions::context::read_session_context;
 use crate::sessions::roots::account_root;
 use sikemux_fold::ChatEventKind;
 
-use super::native::saved_window;
+use super::native::{chosen_compact_window, saved_window};
 use super::Chat;
 use sikemux_drivers::server::chat::cap::{claude_window, compact_at};
 
@@ -45,12 +45,21 @@ impl Chat {
             };
             let mut update = sikemux_fold::update::usage(saved.used, size);
             if let (AgentKind::Claude, Some(fields)) = (kind, update.as_object_mut()) {
-                let effective = launch
+                let account = account_root(kind, None, &launch.env);
+                let picked = launch
                     .model
                     .as_deref()
                     .filter(|model| *model != "default")
                     .or(saved.model.as_deref());
-                let compact = compact_at(size, claude_window(effective));
+                let resolved = picked.and_then(|model| {
+                    (launch.model_provider.is_none())
+                        .then(|| claude_windows::named(account.as_deref()?, model))
+                        .flatten()
+                });
+                let effective = resolved.as_deref().or(picked);
+                let window = chosen_compact_window(account.as_deref(), &launch.env, effective)
+                    .unwrap_or_else(|| claude_window(effective));
+                let compact = compact_at(size, window);
                 fields.insert("compactAt".to_owned(), json!(compact));
             }
             if chat.generation == generation {

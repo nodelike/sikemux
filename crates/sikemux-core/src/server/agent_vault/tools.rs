@@ -296,31 +296,105 @@ pub(crate) fn fill_browser_method(entry: &StoredEntry, field_key: Option<&str>) 
     }
 }
 
+pub(crate) fn resolve_secrets_page_field(
+    entry: &StoredEntry,
+    field_hint: Option<&str>,
+    selector_hint: Option<&str>,
+) -> Result<String, String> {
+    if let [only] = entry.fields.as_slice() {
+        return Ok(only.key.clone());
+    }
+    let hint = field_hint
+        .or(selector_hint)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if !hint.is_empty() {
+        let matched = if hint.contains("totp")
+            || hint.contains("otp")
+            || hint.contains("2fa")
+            || hint.contains("mfa")
+            || hint.contains("authenticator")
+            || hint.contains("verification code")
+        {
+            entry
+                .fields
+                .iter()
+                .find(|f| f.kind == VaultFieldKind::Totp || f.key.eq_ignore_ascii_case("totp"))
+        } else if hint.contains("pass") || hint.contains("pwd") {
+            entry.fields.iter().find(|f| {
+                f.kind == VaultFieldKind::Password || f.key.eq_ignore_ascii_case("password")
+            })
+        } else if hint.contains("email") || hint.contains("e-mail") {
+            entry
+                .fields
+                .iter()
+                .find(|f| f.kind == VaultFieldKind::Email || f.key.eq_ignore_ascii_case("email"))
+                .or_else(|| {
+                    entry
+                        .fields
+                        .iter()
+                        .find(|f| f.key.eq_ignore_ascii_case("username"))
+                })
+        } else if hint.contains("user") || hint.contains("login") || hint.contains("account") {
+            entry
+                .fields
+                .iter()
+                .find(|f| f.key.eq_ignore_ascii_case("username"))
+                .or_else(|| {
+                    entry.fields.iter().find(|f| {
+                        f.kind == VaultFieldKind::Email || f.key.eq_ignore_ascii_case("email")
+                    })
+                })
+        } else {
+            entry.fields.iter().find(|f| {
+                let key = f.key.to_ascii_lowercase();
+                let label = f.label.to_ascii_lowercase();
+                hint.contains(&key) || (!label.is_empty() && hint.contains(&label))
+            })
+        };
+        if let Some(field) = matched {
+            return Ok(field.key.clone());
+        }
+    }
+    let keys: Vec<&str> = entry.fields.iter().map(|f| f.key.as_str()).collect();
+    Err(format!(
+        "vault entry '{}' has multiple fields; pass vault:{}.<field> with one of [{}] (omit field/selector/index only for HTTP Basic auth dialogs)",
+        entry.title,
+        entry.id,
+        keys.join(", ")
+    ))
+}
+
 /// Blind-fills a Vault reference (`vault:<id>.<field>` for text inputs or `vault:<id>` for file uploads)
 /// into the active/target browser tab strictly inside the host without exposing plaintext to the agent.
 pub(crate) async fn tool_fill(core: &Arc<Core>, request: HarnessRequest) -> Result<Value, String> {
     let params = &request.params;
-    let reference = if let Some(r) = params
+    let mut reference = if let Some(r) = params
         .get("ref")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|r| !r.is_empty())
     {
-        r.to_owned()
+        if r.starts_with("vlt_") {
+            format!("vault:{r}")
+        } else {
+            r.to_owned()
+        }
     } else if let Some(entry_id) = params
         .get("entryId")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|id| !id.is_empty())
     {
+        let clean_id = entry_id.strip_prefix("vault:").unwrap_or(entry_id);
         match params
             .get("fieldKey")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|f| !f.is_empty())
         {
-            Some(field_key) => format!("vault:{entry_id}.{field_key}"),
-            None => format!("vault:{entry_id}"),
+            Some(field_key) => format!("vault:{clean_id}.{field_key}"),
+            None => format!("vault:{clean_id}"),
         }
     } else {
         return Err("ref (vault:<id>.<field> or vault:<id>) is required".into());
@@ -345,7 +419,21 @@ pub(crate) async fn tool_fill(core: &Arc<Core>, request: HarnessRequest) -> Resu
         }
     }
 
-    let browser_method = fill_browser_method(&entry, parsed.field_key.as_deref());
+    let has_page_target = forwarded_params.contains_key("field")
+        || forwarded_params.contains_key("selector")
+        || forwarded_params.contains_key("index");
+    let mut effective_field = parsed.field_key.clone();
+    if effective_field.is_none() && entry.category == VaultCategory::Secrets && has_page_target {
+        let resolved_key = resolve_secrets_page_field(
+            &entry,
+            forwarded_params.get("field").and_then(Value::as_str),
+            forwarded_params.get("selector").and_then(Value::as_str),
+        )?;
+        reference = format!("vault:{}.{resolved_key}", parsed.entry_id);
+        effective_field = Some(resolved_key);
+    }
+
+    let browser_method = fill_browser_method(&entry, effective_field.as_deref());
     match browser_method {
         "browser.dialog" => {
             forwarded_params.insert("accept".to_owned(), json!(true));

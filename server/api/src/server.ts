@@ -1,20 +1,12 @@
-import { resolveTxt } from "node:dns/promises";
 import { mkdirSync } from "node:fs";
 import { serve } from "@hono/node-server";
 import type { Server } from "node:http";
 import type { Duplex } from "node:stream";
 
 import { appleSignIn } from "./account/apple.ts";
-import { clerkMacSignIn } from "./devices/mac-sign-in.ts";
-import { workGoogle } from "./account/work-google.ts";
-import { clerkBackend } from "./account/clerk.ts";
-import { sweepClerk } from "./account/clerk-sweeper.ts";
+import { CLERK_API, clerkBackend, type ClerkBackend } from "./account/clerk.ts";
 import { ReviewAccount } from "./account/review-sign-in.ts";
-import { makeDueCalls } from "./billing/calls.ts";
-import { sweepDeletedBilling } from "./billing/deleted.ts";
-import { PaddleProvider } from "./billing/paddle.ts";
-import { PaddleApi } from "./billing/paddle-api.ts";
-import { endSandboxPlans } from "./billing/sandbox.ts";
+import { createClerkAuthProvider, type AuthProvider } from "./auth-provider.ts";
 import { GitHubBugBot } from "./bugs/githubApp.ts";
 import {
   cloudflareTurnstileVerifier,
@@ -23,12 +15,12 @@ import {
 import { createApp } from "./app.ts";
 import {
   attachStandingCache,
-  clerkVerifier,
   purgeTakenSignatures,
   StandingCache,
 } from "./auth.ts";
 import type { Config } from "./config.ts";
 import { openDatabase } from "./db.ts";
+import type { ServerExtension } from "./extension.ts";
 import { RateLimiter } from "./limits.ts";
 import { HookHosts } from "./hooks/hosts.ts";
 import { attachHooks } from "./hooks/server.ts";
@@ -37,7 +29,6 @@ import { attachLive } from "./live/server.ts";
 import { createOauthBroker } from "./oauth-broker/providers.ts";
 import { openPreviews } from "./pages/preview/previews.ts";
 import { PageViewBatcher } from "./pages/store.ts";
-import { resendInviteMailer } from "./orgs/mail.ts";
 import { NO_PLACES, openPlaces } from "./places.ts";
 import type { Logger } from "./log.ts";
 import { ApnsProvider } from "./push/apns.ts";
@@ -47,7 +38,6 @@ import { RelayAccess } from "./relay/access.ts";
 import { attachShares } from "./share/server.ts";
 import { StashFiles } from "./stash/files.ts";
 import { R2Client } from "./storage/r2.ts";
-import { StandInProvider } from "./billing/stand-in.ts";
 
 /** How long a stop waits for requests in flight before closing them anyway. */
 const DRAIN_MS = 25_000;
@@ -55,31 +45,83 @@ const DRAIN_MS = 25_000;
 const GOODBYE_MS = 1_000;
 const SWEEP_MS = 60_000;
 
-export async function startServer(config: Config, log: Logger) {
+export async function startServer(
+  config: Config,
+  log: Logger,
+  extension?: ServerExtension,
+) {
   const database = openDatabase(config.databaseUrl, log);
-  const verifier = clerkVerifier({
-    issuer: config.clerkIssuer,
-    macClientId: config.macClientId,
-    authorizedParties: [config.appOrigin],
-  });
+  const standing = new StandingCache();
+  attachStandingCache(database.db, standing);
+  await extension?.onStart?.(database, log);
+
   const limiter = new RateLimiter();
-  const clerk = config.clerkSecretKey
-    ? clerkBackend(config.clerkSecretKey, fetch, config.clerkApi)
-    : null;
-  if (!clerk)
-    log.warn(
-      "CLERK_SECRET_KEY is not set: deleted accounts and removed phones' sessions wait to be deleted in Clerk",
-    );
-  const review =
-    config.reviewAccountUserId && clerk
-      ? new ReviewAccount(config.reviewAccountUserId)
+  let clerk: ClerkBackend | null = null;
+  let review: ReviewAccount | null = null;
+  let authProvider: AuthProvider;
+
+  if (config.authProvider === "oidc") {
+    if (!extension?.createAuthProvider) {
+      throw new Error(
+        "The API cannot start: AUTH_PROVIDER=oidc requires a ServerExtension providing createAuthProvider (e.g. sikemux-ee).",
+      );
+    }
+    authProvider = await extension.createAuthProvider({
+      config,
+      db: database.db,
+      log,
+      standingCache: standing,
+    });
+  } else {
+    clerk = config.clerkSecretKey
+      ? clerkBackend(config.clerkSecretKey, fetch, config.clerkApi ?? CLERK_API)
       : null;
-  if (review && clerk) {
-    review.keepLoading(clerk, log);
-    log.info(
-      "the store reviewers' demo account signs in without an emailed code",
-    );
+    if (!clerk)
+      log.warn(
+        "CLERK_SECRET_KEY is not set: deleted accounts and removed phones' sessions wait to be deleted in Clerk",
+      );
+    review =
+      config.reviewAccountUserId && clerk
+        ? new ReviewAccount(config.reviewAccountUserId)
+        : null;
+    if (review && clerk) {
+      review.keepLoading(clerk, log);
+      log.info(
+        "the store reviewers' demo account signs in without an emailed code",
+      );
+    }
+    if (!config.clerkWebhookSecret)
+      log.warn("CLERK_WEBHOOK_SECRET is not set: Clerk's webhooks are refused");
+    if (
+      !extension?.createAuthProvider &&
+      (!config.clerkIssuer || !config.macClientId)
+    ) {
+      throw new Error(
+        "The API cannot start: CLERK_ISSUER and CLERK_MAC_CLIENT_ID are required when AUTH_PROVIDER=clerk.",
+      );
+    }
+    authProvider = extension?.createAuthProvider
+      ? await extension.createAuthProvider({
+          config,
+          db: database.db,
+          log,
+          standingCache: standing,
+        })
+      : createClerkAuthProvider({
+          serverName: config.serverName,
+          iconUrl: config.serverIconUrl,
+          apiOrigin: config.apiOrigin,
+          appOrigin: config.appOrigin,
+          issuer: config.clerkIssuer ?? "",
+          macClientId: config.macClientId ?? "",
+          publishableKey: config.clerkPublishableKey,
+          network: config.network,
+          clerk,
+          log,
+        });
   }
+
+  const { verifier, macSignIn } = authProvider;
   const apple = config.appleSignIn ? appleSignIn(config.appleSignIn) : null;
   if (apple)
     log.info(
@@ -90,8 +132,6 @@ export async function startServer(config: Config, log: Logger) {
     log.warn(
       "APPLE_SIGNIN_KEY_FILE is not set: deleting an account cannot revoke Sign in with Apple",
     );
-  if (!config.clerkWebhookSecret)
-    log.warn("CLERK_WEBHOOK_SECRET is not set: Clerk's webhooks are refused");
   const fcm = config.push.fcm ? new FcmProvider(config.push.fcm) : null;
   if (fcm)
     log.info(
@@ -165,9 +205,6 @@ export async function startServer(config: Config, log: Logger) {
     log.info(
       "PAGE_PREVIEW_ENABLED is off: shared page titles and preview metadata are suppressed",
     );
-  const inviteMail = config.resend ? resendInviteMailer(config.resend) : null;
-  if (!inviteMail)
-    log.warn("RESEND_API_KEY is not set: email org invites answer unavailable");
   const configuredBrokerProviders = Object.keys(config.oauthBroker);
   if (configuredBrokerProviders.length > 0)
     log.info(
@@ -198,42 +235,18 @@ export async function startServer(config: Config, log: Logger) {
     log.warn(
       "TURNSTILE_SECRET_KEY is not set: web Turnstile bug reports answer unavailable",
     );
-  const standing = new StandingCache();
-  attachStandingCache(database.db, standing);
   const pageViews = new PageViewBatcher(database.db, log);
-  const relayAccess = new RelayAccess(database.db);
+  const relayAccess = new RelayAccess(database.db, Date.now, extension);
   const hookHosts = new HookHosts();
   const presence = config.presenceLiveOnly
     ? new Presence({ reconnectMs: 0, seenMs: 0 })
     : new Presence();
-  const billing = config.billing;
-  const provider =
-    billing.provider === "stand-in"
-      ? new StandInProvider(config.apiOrigin)
-      : billing.provider === "paddle"
-        ? new PaddleProvider({
-            api: new PaddleApi(billing.paddleKey, log),
-            apiOrigin: config.apiOrigin,
-            log,
-          })
-        : null;
-  if (provider instanceof PaddleProvider)
-    log.info(
-      { sandbox: provider.sandbox },
-      provider.sandbox
-        ? "billing goes through Paddle's sandbox"
-        : "billing goes through Paddle's live account",
-    );
-  if (provider instanceof PaddleProvider && !provider.sandbox)
-    await endSandboxPlans(database.db, log);
   const app = createApp({
     database,
     log,
     appOrigin: config.appOrigin,
     apiOrigin: config.apiOrigin,
     verifier,
-    addressProofKey: config.addressProofKey,
-    workGoogle: config.workGoogle ? workGoogle(config.workGoogle) : null,
     oauthBroker,
     bugBot,
     bugReportGate: config.bugReportGate,
@@ -247,9 +260,12 @@ export async function startServer(config: Config, log: Logger) {
     pagePreviewEnabled: config.pagePreviewEnabled,
     relayAccess,
     clerk,
+    authProvider,
+    identityDirectory: authProvider.directory,
+    sessionRevoker: authProvider.sessions,
     review,
     appleSignIn: apple,
-    macSignIn: clerkMacSignIn(config.clerkIssuer, config.macClientId),
+    macSignIn,
     webhookSecret: config.clerkWebhookSecret,
     network: config.network,
     push: config.push,
@@ -261,10 +277,7 @@ export async function startServer(config: Config, log: Logger) {
     pageViews,
     hookHosts,
     presence,
-    txtRecords: async (name) =>
-      (await resolveTxt(name)).map((chunks) => chunks.join("")),
-    inviteMail,
-    billing: { provider, live: config.billing.live },
+    extension,
   });
   const server = serve(
     { fetch: app.fetch, hostname: config.host, port: config.port },
@@ -278,6 +291,7 @@ export async function startServer(config: Config, log: Logger) {
     trustedProxyHops: config.trustedProxyHops,
     log,
     appOrigin: config.appOrigin,
+    extension,
   });
 
   const hooks = config.featureHooks
@@ -288,6 +302,7 @@ export async function startServer(config: Config, log: Logger) {
         trustedProxyHops: config.trustedProxyHops,
         log,
         hosts: hookHosts,
+        extension,
       })
     : null;
 
@@ -302,30 +317,23 @@ export async function startServer(config: Config, log: Logger) {
     pusher,
     presence,
     watchers: [shares, relayAccess, ...(hooks ? [hooks] : []), standing],
+    extension,
   });
   let sweeping = false;
   const sweep = setInterval(() => {
     if (sweeping) return;
     sweeping = true;
     Promise.all([
-      clerk &&
-        sweepClerk(database.db, clerk, config.addressProofKey, log).catch(
-          (error: unknown) =>
-            log.error({ err: error }, "retrying calls to Clerk failed"),
+      authProvider
+        .sweep?.(database.db)
+        .catch((error: unknown) =>
+          log.error({ err: error }, "auth provider background sweep failed"),
         ),
-      provider &&
-        makeDueCalls(database.db, provider, log).catch((error: unknown) =>
-          log.error(
-            { err: error },
-            "making the calls billing owes the payment provider failed",
-          ),
+      extension
+        ?.onSweep?.(database, log)
+        .catch((error: unknown) =>
+          log.error({ err: error }, "extension background sweep failed"),
         ),
-      sweepDeletedBilling(database.db, provider, log).catch((error: unknown) =>
-        log.error(
-          { err: error },
-          "ending deleted accounts' billing with the payment provider failed",
-        ),
-      ),
       purgeTakenSignatures(database.db, log).catch((error: unknown) =>
         log.error({ err: error }, "purging expired auth signatures failed"),
       ),

@@ -25,34 +25,162 @@ use crate::settings::index::{row, section, within, Entry};
 use crate::settings::rows::{self, Choice};
 use crate::theme::SPACE_4;
 use crate::ui::{self, Clicks, Tone};
-use crate::voice::Phase;
 use crate::workbench::Workbench;
 
-/// What a search finds of the island, dictation and the simulators, wherever they now live.
+/// What a search finds of the island and the simulators, wherever they now live.
 pub(in crate::settings) const ENTRIES: &[Entry] = &[
-    row(General, "Basics", "Hold right ⌥ to dictate", "dictate with right option voice dictation microphone speech push to talk hold speech model parakeet download neural engine"),
-    row(General, "Notifications", "Play a sound", "sound when an agent needs you notch sound alert"),
-    row(General, "Notifications", "Notch island", "notch dynamic island menu bar overlay agents running"),
+    row(
+        General,
+        "Notifications",
+        "Play a sound",
+        "sound when an agent needs you notch sound alert",
+    ),
+    row(
+        General,
+        "Notifications",
+        "Notch island",
+        "notch dynamic island menu bar overlay agents running",
+    ),
     within(Notch, section(General, "Island", "notch dynamic island")),
-    within(Notch, row(General, "Island", "Show the island", "notch dynamic island enable disable")),
-    within(Notch, row(General, "Island", "Peek open when", "peek when finished needs you notch")),
-    within(Notch, row(General, "Island", "Answer permissions there", "answer permissions in the notch allow deny permission")),
-    within(Notch, section(General, "Advanced", "notch display opening full screen trackpad")),
-    within(Notch, row(General, "Advanced", "Show on", "notch display monitor external screen")),
-    within(Notch, row(General, "Advanced", "Open by", "open with notch hover click")),
-    within(Notch, row(General, "Advanced", "In full-screen apps", "notch fullscreen hide")),
-    within(Notch, row(General, "Advanced", "Trackpad feedback", "haptic feedback haptics trackpad force touch tick vibration swipe")),
-    within(Notch, row(General, "Advanced", "Step aside for Sikemux Dev", "notch dev build development")),
-    section(Developer, "Phones and simulators", "ios simulator android emulator iphone ipad xcode devicehub phone mobile avd pixel sdk adb"),
-    row(Developer, "Phones and simulators", "Let agents drive simulators and Android devices", "iphone android tap swipe app test mobile simulator"),
-    row(Developer, "Phones and simulators", "Show the device's frame", "bezel frame buttons"),
-    row(Developer, "iPhone and iPad", "iPhone and iPad", "phones and simulators ios simulator xcode runtime idb helper"),
-    row(Developer, "Android", "Android", "phones and simulators android emulator sdk avd adb"),
-    row(Developer, "iPhone and iPad", "Xcode", "phones and simulators xcode-select developer tools"),
-    row(Developer, "iPhone and iPad", "iOS runtimes", "phones and simulators ios version runtime"),
-    row(Developer, "iPhone and iPad", "Simulator helper", "phones and simulators download idb"),
-    row(Developer, "Android", "Android SDK", "phones and simulators emulator sdk android_home set up install download"),
-    row(Developer, "Android", "Virtual devices", "phones and simulators emulator avd pixel"),
+    within(
+        Notch,
+        row(
+            General,
+            "Island",
+            "Show the island",
+            "notch dynamic island enable disable",
+        ),
+    ),
+    within(
+        Notch,
+        row(
+            General,
+            "Island",
+            "Peek open when",
+            "peek when finished needs you notch",
+        ),
+    ),
+    within(
+        Notch,
+        row(
+            General,
+            "Island",
+            "Answer permissions there",
+            "answer permissions in the notch allow deny permission",
+        ),
+    ),
+    within(
+        Notch,
+        section(
+            General,
+            "Advanced",
+            "notch display opening full screen trackpad",
+        ),
+    ),
+    within(
+        Notch,
+        row(
+            General,
+            "Advanced",
+            "Show on",
+            "notch display monitor external screen",
+        ),
+    ),
+    within(
+        Notch,
+        row(
+            General,
+            "Advanced",
+            "Open by",
+            "open with notch hover click",
+        ),
+    ),
+    within(
+        Notch,
+        row(
+            General,
+            "Advanced",
+            "In full-screen apps",
+            "notch fullscreen hide",
+        ),
+    ),
+    within(
+        Notch,
+        row(
+            General,
+            "Advanced",
+            "Trackpad feedback",
+            "haptic feedback haptics trackpad force touch tick vibration swipe",
+        ),
+    ),
+    within(
+        Notch,
+        row(
+            General,
+            "Advanced",
+            "Step aside for Sikemux Dev",
+            "notch dev build development",
+        ),
+    ),
+    section(
+        Developer,
+        "Phones and simulators",
+        "ios simulator android emulator iphone ipad xcode devicehub phone mobile avd pixel sdk adb",
+    ),
+    row(
+        Developer,
+        "Phones and simulators",
+        "Let agents drive simulators and Android devices",
+        "iphone android tap swipe app test mobile simulator",
+    ),
+    row(
+        Developer,
+        "Phones and simulators",
+        "Show the device's frame",
+        "bezel frame buttons",
+    ),
+    row(
+        Developer,
+        "iPhone and iPad",
+        "iPhone and iPad",
+        "phones and simulators ios simulator xcode runtime idb helper",
+    ),
+    row(
+        Developer,
+        "Android",
+        "Android",
+        "phones and simulators android emulator sdk avd adb",
+    ),
+    row(
+        Developer,
+        "iPhone and iPad",
+        "Xcode",
+        "phones and simulators xcode-select developer tools",
+    ),
+    row(
+        Developer,
+        "iPhone and iPad",
+        "iOS runtimes",
+        "phones and simulators ios version runtime",
+    ),
+    row(
+        Developer,
+        "iPhone and iPad",
+        "Simulator helper",
+        "phones and simulators download idb",
+    ),
+    row(
+        Developer,
+        "Android",
+        "Android SDK",
+        "phones and simulators emulator sdk android_home set up install download",
+    ),
+    row(
+        Developer,
+        "Android",
+        "Virtual devices",
+        "phones and simulators emulator avd pixel",
+    ),
 ];
 
 pub struct Fields {
@@ -434,43 +562,6 @@ fn android_rows(
         ));
     }
     found
-}
-
-/// The row that turns dictation on, saying how its speech model is coming along.
-pub fn dictation(bench: &Workbench, this: &Entity<Workbench>, cx: &App) -> Div {
-    let dictating = bench.preferences().voice_dictation;
-    let (phase, downloading, reason) = {
-        let voice = bench.voice.read(cx);
-        (voice.phase(), voice.downloading(), voice.reason().cloned())
-    };
-    let model: SharedString = match (dictating, phase, downloading, reason) {
-        (_, Phase::Unsupported, _, reason) => {
-            reason.unwrap_or_else(|| t!("Not available on this host.").into())
-        }
-        (_, _, _, Some(reason)) => reason,
-        (false, _, _, _) => t!("Let go to type what you said. Speech never leaves this host. Parakeet by NVIDIA, about 600 MB, downloads when you turn it on.").into(),
-        (true, Phase::Preparing, Some(fraction), _) => {
-            t!("Downloading… {percent}%", percent = (fraction * 100.).round()).into()
-        }
-        (true, Phase::Preparing, None, _) => {
-            t!("Preparing for the Neural Engine. The first time takes about half a minute.").into()
-        }
-        (true, Phase::Off, _, _) => t!("Not loaded.").into(),
-        (true, _, _, _) => t!("Let go to type what you said. Speech never leaves this host.").into(),
-    };
-    rows::row_with(
-        None,
-        t!("Hold right ⌥ to dictate"),
-        Some(model),
-        rows::switch(
-            "voice-dictation",
-            PreferenceChange::VoiceDictation,
-            dictating,
-            this,
-        )
-        .disabled(phase == Phase::Unsupported),
-        cx,
-    )
 }
 
 /// The row that opens the notch island's own view, saying whether it shows.

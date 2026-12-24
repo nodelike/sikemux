@@ -4,6 +4,7 @@
 
 use sikemux_process::command::Stdio;
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -57,18 +58,30 @@ impl TestInput {
 
 /// Writes one message per line to the agent. Clones share the same pipe.
 #[derive(Clone)]
-pub struct Writer(mpsc::UnboundedSender<Input>);
+pub struct Writer {
+    tx: mpsc::UnboundedSender<Input>,
+    open: Arc<AtomicBool>,
+}
 
 impl Writer {
     #[cfg(test)]
     pub fn test_pipe() -> (Self, TestInput) {
         let (tx, rx) = mpsc::unbounded_channel();
-        (Self(tx), TestInput(rx))
+        (
+            Self {
+                tx,
+                open: Arc::new(AtomicBool::new(true)),
+            },
+            TestInput(rx),
+        )
     }
 
     pub fn send(&self, message: &Value) -> Result<(), String> {
+        if !self.open.load(Ordering::Acquire) {
+            return Err("The agent is no longer reading its input".to_owned());
+        }
         let line = serde_json::to_string(message).map_err(|error| error.to_string())?;
-        self.0
+        self.tx
             .send(Input::Line(line))
             .map_err(|_| "The agent is no longer reading its input".to_owned())
     }
@@ -185,7 +198,8 @@ impl Process {
             stderr,
         } = pipes;
         let (input, queue) = mpsc::unbounded_channel();
-        tokio::spawn(write_lines(stdin, queue));
+        let open = Arc::new(AtomicBool::new(true));
+        tokio::spawn(write_lines(stdin, queue, open.clone()));
 
         let tail = Arc::new(Mutex::new(VecDeque::from(stderr_tail)));
         let (stop_stderr, stopped) = oneshot::channel();
@@ -210,7 +224,7 @@ impl Process {
                 private: !withheld(&launch.provider, &launch.env).is_empty(),
                 grace: None,
             },
-            Writer(input),
+            Writer { tx: input, open },
             Lines {
                 pipe: stdout,
                 buffer: unread,
@@ -251,8 +265,12 @@ impl Process {
 
     /// Stops the agent and waits until it has exited.
     pub async fn stop(&self) {
+        let leaf = sikemux_process::cgroups::leaf_of(self.pid);
         kill_group(self.pid);
         self.exited().await;
+        if let Some(leaf) = leaf {
+            sikemux_process::cgroups::kill_leaf(&leaf);
+        }
     }
 
     /// The last lines the agent wrote to its error stream.
@@ -309,9 +327,13 @@ impl Drop for Process {
         if self.released {
             return;
         }
+        let leaf = sikemux_process::cgroups::leaf_of(self.pid);
         let waits = self.grace.zip(tokio::runtime::Handle::try_current().ok());
         let Some((grace, runtime)) = waits else {
             kill_group(self.pid);
+            if let Some(leaf) = leaf {
+                sikemux_process::cgroups::kill_leaf(&leaf);
+            }
             return;
         };
         sikemux_process::terminate_tree(self.pid, false);
@@ -323,6 +345,10 @@ impl Drop for Process {
             {
                 kill_group(pid);
             }
+            // Mop up any detached `start_new_session` descendants that survived the agent's exit.
+            if let Some(leaf) = leaf {
+                sikemux_process::cgroups::kill_leaf(&leaf);
+            }
         });
     }
 }
@@ -333,18 +359,25 @@ pub fn kill_group(pid: u32) {
     sikemux_process::terminate_tree(pid, true);
 }
 
-async fn write_lines(mut pipe: AgentInput, mut queue: mpsc::UnboundedReceiver<Input>) {
-    let mut open = true;
+async fn write_lines(
+    mut pipe: AgentInput,
+    mut queue: mpsc::UnboundedReceiver<Input>,
+    open: Arc<AtomicBool>,
+) {
     while let Some(input) = queue.recv().await {
         match input {
             Input::Line(mut line) => {
+                if !open.load(Ordering::Acquire) {
+                    continue;
+                }
                 line.push('\n');
-                if open && pipe.write_all(line.as_bytes()).await.is_err() {
-                    open = false;
+                if let Err(error) = pipe.write_all(line.as_bytes()).await {
+                    eprintln!("sikemux: agent stdin write failed: {error}");
+                    open.store(false, Ordering::Release);
                 }
             }
             Input::Release(reply) => {
-                let _ = reply.send(open.then_some(pipe));
+                let _ = reply.send(open.load(Ordering::Acquire).then_some(pipe));
                 return;
             }
         }
@@ -466,21 +499,31 @@ impl Lines {
     /// The next message, skipping lines that are not one, with what is wrong
     /// with them. None once the agent's output has closed.
     pub async fn next<M: DeserializeOwned>(&mut self) -> Option<M> {
+        self.next_with(|line| match serde_json::from_slice(line) {
+            Ok(message) => Some(message),
+            Err(error) => {
+                eprintln!(
+                    "sikemux core: an agent wrote a line Sikemux cannot read ({error}): {}",
+                    String::from_utf8_lossy(line)
+                        .chars()
+                        .take(200)
+                        .collect::<String>()
+                );
+                None
+            }
+        })
+        .await
+    }
+
+    pub(super) async fn next_with<M>(&mut self, parse: impl Fn(&[u8]) -> Option<M>) -> Option<M> {
         loop {
             while let Some(line) = self.take_line() {
                 let trimmed = line.trim_ascii();
                 if trimmed.is_empty() {
                     continue;
                 }
-                match serde_json::from_slice(trimmed) {
-                    Ok(message) => return Some(message),
-                    Err(error) => eprintln!(
-                        "sikemux core: an agent wrote a line Sikemux cannot read ({error}): {}",
-                        String::from_utf8_lossy(trimmed)
-                            .chars()
-                            .take(200)
-                            .collect::<String>()
-                    ),
+                if let Some(message) = parse(trimmed) {
+                    return Some(message);
                 }
             }
             if self.closed {
@@ -578,4 +621,43 @@ pub async fn hand_over<R: Reads, State: Serialize>(
     let state = serde_json::to_value(state(reader)).map_err(|error| error.to_string())?;
     let released = process.release(lines).await?;
     Ok((state, released))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn writer_reports_error_after_stdin_pipe_breaks() {
+        let (stdin, reader) = tokio::net::unix::pipe::pipe().expect("unix pipe");
+        drop(reader);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let open = Arc::new(AtomicBool::new(true));
+        let task = tokio::spawn(write_lines(stdin, rx, open.clone()));
+        let writer = Writer {
+            tx,
+            open: open.clone(),
+        };
+
+        // First write triggers EPIPE inside `write_lines` and closes `open`.
+        let _ = writer.send(&serde_json::json!({ "type": "user", "text": "first" }));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while open.load(Ordering::Acquire) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("broken stdin pipe should mark writer closed");
+
+        let error = writer
+            .send(&serde_json::json!({ "type": "user", "text": "second" }))
+            .expect_err("subsequent send must fail instead of silently discarding");
+        assert!(
+            error.contains("no longer reading its input"),
+            "unexpected error: {error}"
+        );
+
+        drop(writer);
+        let _ = task.await;
+    }
 }

@@ -2,18 +2,17 @@ package com.nodelike.sikemux.notify
 
 import android.content.Context
 import androidx.compose.runtime.Stable
-import com.nodelike.sikemux.auth.AccountProblem
 import com.nodelike.sikemux.core.DeviceView
 import com.nodelike.sikemux.core.Hub
 
-/** Turns notifications on and off across the system, every connected host and the account server. */
+/** Turns notifications on and off across the system, every connected host and every server signed in to. */
 @Stable
 class NotifySwitch(
     private val context: Context,
     private val hub: Hub,
     private val hooks: NotifyHooks,
     private val prefs: NotifyPrefsStore,
-    private val pushTokens: PushTokens,
+    private val syncPushTokens: () -> Unit,
 ) {
     fun adoptSystemPermissionIfUnset(): Boolean {
         if (prefs.choice.value != NotifyChoice.UNSET || !Notifier.allowed(context)) return false
@@ -26,9 +25,9 @@ class NotifySwitch(
             turnOn()
             return
         }
+        syncPushTokens()
         if (prefs.choice.value == NotifyChoice.ON && Notifier.allowed(context)) {
             Notifier(context).ensureChannels()
-            pushTokens.syncSoon()
             hooks.syncLiveAgents(currentViews())
         }
     }
@@ -38,7 +37,7 @@ class NotifySwitch(
         prefs.choose(NotifyChoice.ON)
         if (!Notifier.allowed(context)) return false
         Notifier(context).ensureChannels()
-        pushTokens.syncSoon()
+        syncPushTokens()
         shareAll(repost = true)
         return true
     }
@@ -48,10 +47,7 @@ class NotifySwitch(
         hooks.clearLiveAgents()
         hub.openConnections().forEach { (core, connection) -> hooks.withdraw(core, connection) }
         Notifier(context).cancelAll()
-        try {
-            pushTokens.stop()
-        } catch (_: AccountProblem) {
-        }
+        syncPushTokens()
     }
 
     /** Sends every connected host the prefs again, after the person changed them. */

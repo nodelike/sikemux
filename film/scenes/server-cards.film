@@ -1,0 +1,24 @@
+# The add-server card: by email, by URL, the server found, a link to trust, and the wait on the browser.
+stage 1440 900
+window 1440 900
+prefer themeId aura-noir
+project storefront shop
+servers servers-cloud.json
+settle 4
+settings Servers
+settle 2
+click "Add server"
+settle 2
+snap server-email
+click "Use a server URL"
+settle 2
+snap server-url
+server-card found servers-found.json
+settle 2
+snap server-found
+server-card trust servers-found.json
+settle 2
+snap server-trust
+server-card waiting servers-found.json
+settle 2
+snap server-waiting

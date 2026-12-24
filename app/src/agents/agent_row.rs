@@ -370,7 +370,9 @@ pub(super) fn agent_row(
         true => div().opacity(0.55).child(mark).into_any_element(),
         false => mark,
     };
-    let status = ui::turn_mark(&agent.id, agent.turn.as_ref());
+    let status = bench
+        .sound_mark(format!("row-sound-{}", agent.id), &agent.id, cx)
+        .or_else(|| ui::turn_mark(&agent.id, agent.turn.as_ref()));
     let fades = status.is_none();
     let pin = (bench.chat_of(&agent.id))
         .filter(|_| !elsewhere)
@@ -457,6 +459,9 @@ pub(super) fn agent_row(
             }),
         ),
     };
+    let live_badge = bench
+        .is_agent_live_call(&agent.id, agent.chief, cx)
+        .then(|| crate::voice::call::rail_live_badge(cx));
     let row = Row::new(
         surface.id(format!("agent-{}", agent.id)),
         agent.title.clone(),
@@ -501,6 +506,7 @@ pub(super) fn agent_row(
             }
         }
     }))
+    .children(live_badge)
     .children(place)
     .children(lead_apart)
     .children(name)
@@ -636,7 +642,11 @@ fn chief_row(
         cx,
     );
     let status = chief
-        .and_then(|chief| ui::turn_mark(&chief.id, chief.turn.as_ref()))
+        .and_then(|chief| {
+            bench
+                .sound_mark(format!("row-sound-{}", chief.id), &chief.id, cx)
+                .or_else(|| ui::turn_mark(&chief.id, chief.turn.as_ref()))
+        })
         .or_else(|| {
             team_needs_you.then(|| {
                 div()
@@ -690,6 +700,9 @@ fn chief_row(
         Some((home.host.clone(), copy.project.clone()))
     });
     let chief_place = chief.map(|chief| chief.place.clone());
+    let live_badge = bench
+        .is_agent_live_call(chief.map_or("", |c| c.id.as_str()), true, cx)
+        .then(|| crate::voice::call::rail_live_badge(cx));
     Row::new(
         surface.id(format!("chief-{}", project.id)),
         rows::CHIEF.to_owned(),
@@ -699,6 +712,7 @@ fn chief_row(
     .compact(bench.rail_compact())
     .status(status)
     .detail(rows::chief_role())
+    .children(live_badge)
     .children(fold_count_pill(fold, cx))
     .tip(home)
     .children(place)

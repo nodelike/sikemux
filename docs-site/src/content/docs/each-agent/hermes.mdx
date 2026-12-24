@@ -3,40 +3,30 @@ title: Hermes
 description: "Install Nous Research's Hermes coding agent (hermes acp) in Sikemux, choose models and effort levels, and run parallel chats with MCP tools."
 ---
 
-Hermes is the coding agent from Nous Research.
+Hermes is Nous Research's coding agent.
 
 ## At a glance
 
 | | |
 |---|---|
 | Command | `hermes` |
-| Chat in Sikemux | Yes, and its own TUI |
+| Interface | Structured chat (`hermes acp`) and TUI |
 | Permission modes | Normal and YOLO |
-| Effort levels | none, minimal, low, medium, high, xhigh, max, ultra |
-| Several accounts | No |
+| Effort levels | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra` |
+| Multi-account | No |
 
-## Install
-
-```bash
-curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash
-```
-
-It installs to `~/.local/bin/hermes` and brings its own Python.
-
-## Sign in
-
-Hermes is set up by choosing its provider and model:
+## Install & sign in
 
 ```bash
-hermes model
+curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash   # ~/.local/bin/hermes (bundles Python)
+hermes model                                                          # pick provider and model
 ```
 
-Hermes has no sign-in check Sikemux can ask, so Sikemux marks it signed out only when a chat is refused for want of a sign-in. The chat then offers **Sign in to Hermes**.
+Hermes has no auth-status probe, so Sikemux marks it signed out only when a chat is rejected for auth, offering **Sign in to Hermes**.
 
 ## How Sikemux runs it
 
-A chat runs `hermes acp`. Hermes lists its models with the session, and the chat's model picker shows them.
+- **Protocol:** Runs `hermes acp` and populates the chat model picker from the models Hermes advertises.
+- **Private home:** Runs in a Sikemux-prepared home to provide the shared skills library and shared-checkout `git` safety checks without writing into your own Hermes config.
 
-Hermes runs in a private home that Sikemux prepares for it. That's how it gets the Sikemux skills library and the check that stops sweeping `git` commands in a shared checkout, without anything being written to your own Hermes folders.
-
-See [Hermes on sikemux.com](https://sikemux.com/agents/hermes) for an overview of running Hermes in Sikemux.
+See [Hermes on sikemux.com](https://sikemux.com/agents/hermes).

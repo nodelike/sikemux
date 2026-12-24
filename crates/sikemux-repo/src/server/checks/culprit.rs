@@ -116,10 +116,14 @@ async fn passes(
     };
     let checkout = crate::server::worktree::agent::integration(core, &search.dir, sha).await?;
     let search = search.clone();
-    tokio::task::spawn_blocking(move || {
-        refresh(&checkout)?;
-        run_check(&checkout, &search.command, search.seed, left)
-    })
+    sikemux_process::lanes::run(
+        sikemux_process::lanes::Lane::Git,
+        "culprit.passes",
+        move || {
+            refresh(&checkout)?;
+            run_check(&checkout, &search.command, search.seed, left)
+        },
+    )
     .await
     .map_err(|error| error.to_string())?
 }
@@ -128,9 +132,13 @@ async fn passes(
 /// and the time running out each end the search with none.
 pub async fn hunt(core: &Arc<Core>, search: Search) -> Hunted {
     let listing = search.clone();
-    let found = tokio::task::spawn_blocking(move || commits_after(&listing))
-        .await
-        .unwrap_or_else(|error| Err(error.to_string()));
+    let found = sikemux_process::lanes::run(
+        sikemux_process::lanes::Lane::Git,
+        "culprit.commits_after",
+        move || commits_after(&listing),
+    )
+    .await
+    .unwrap_or_else(|error| Err(error.to_string()));
     let (base, known, commits) = match found {
         Ok(found) => found,
         Err(why) => return Hunted::Unknown { why },
@@ -192,12 +200,16 @@ pub async fn hunt(core: &Arc<Core>, search: Search) -> Hunted {
     )]
     let sha = commits[bad as usize].clone();
     let (owner, reading, found_sha) = (core.clone(), search.clone(), sha.clone());
-    let (subject, agents) = tokio::task::spawn_blocking(move || {
-        let subject = Git::quick(&reading.dir)
-            .trimmed(&["log", "-1", "--format=%s", &found_sha])
-            .unwrap_or_default();
-        (subject, reading.agents_of(&owner, &found_sha))
-    })
+    let (subject, agents) = sikemux_process::lanes::run(
+        sikemux_process::lanes::Lane::Git,
+        "culprit.describe",
+        move || {
+            let subject = Git::quick(&reading.dir)
+                .trimmed(&["log", "-1", "--format=%s", &found_sha])
+                .unwrap_or_default();
+            (subject, reading.agents_of(&owner, &found_sha))
+        },
+    )
     .await
     .unwrap_or_default();
     Hunted::Found {

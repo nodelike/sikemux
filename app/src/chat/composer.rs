@@ -97,6 +97,8 @@ pub struct Strip {
     /// Why smart accounts started this new chat on its account, said beside the account until
     /// the first message.
     pub picked: Option<SharedString>,
+    /// What a new chat still does while its org's server cannot be reached.
+    pub offline: Option<SharedString>,
     /// Nothing is sent yet, so the line sits on a new chat's glow and is drawn in full ink.
     pub fresh: bool,
     /// The project is on its way to another host, where the chat goes next: the host says so.
@@ -149,9 +151,11 @@ pub struct Composer {
     notice: Option<Notice>,
     /// What takes a SnapShot of another app's window into the draft.
     snapshot: Option<Act>,
-    /// The mic, and what it has heard so far.
+    /// The mic, what the box shows in place of its draft and bar while words are spoken into
+    /// it, and whether a live call is on with what its button does.
     dictation: Option<AnyView>,
-    heard: Option<SharedString>,
+    inline_dictation: Option<crate::voice::dictation::InlineDictation>,
+    live_call: Option<(bool, Act)>,
     /// A control of the composer's owner at the end of the bar, before the mic and send, told
     /// whether it keeps its words.
     aside: Option<(AsideRoom, DrawAside)>,
@@ -211,7 +215,8 @@ impl Composer {
             notice: None,
             snapshot: None,
             dictation: None,
-            heard: None,
+            inline_dictation: None,
+            live_call: None,
             aside: None,
             leading: None,
             header: None,
@@ -340,8 +345,21 @@ impl Composer {
         self
     }
 
-    pub fn dictation(mut self, mic: impl Into<AnyView>, heard: Option<SharedString>) -> Self {
-        (self.dictation, self.heard) = (Some(mic.into()), heard);
+    pub fn dictation(mut self, mic: impl Into<AnyView>) -> Self {
+        self.dictation = Some(mic.into());
+        self
+    }
+
+    pub fn inline_dictation(
+        mut self,
+        inline: Option<crate::voice::dictation::InlineDictation>,
+    ) -> Self {
+        self.inline_dictation = inline;
+        self
+    }
+
+    pub fn live_call(mut self, active: bool, toggle: Act) -> Self {
+        self.live_call = Some((active, toggle));
         self
     }
 
@@ -393,7 +411,7 @@ impl Composer {
 }
 
 impl RenderOnce for Composer {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(mut self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = Tokens::get(cx).clone();
         let fill = Hsla {
             a: t.surface_composer.a * COMPOSER_SOLID,
@@ -427,10 +445,32 @@ impl RenderOnce for Composer {
             cx,
         );
         let focused = self.draft.focus_handle(cx).contains_focused(window, cx);
+        let dictation = self.inline_dictation.map(|dictation| {
+            let draft = self.draft.read(cx);
+            let (value, caret) = (draft.value(), draft.selected_range().start);
+            let (before, after) = value.split_at_checked(caret).unwrap_or((&value, ""));
+            let key =
+                ElementId::NamedInteger("composer-heard".into(), self.draft.entity_id().as_u64());
+            (
+                dictation.promise(cx),
+                dictation.words(
+                    (before, after),
+                    text_size,
+                    if self.slim { 1. } else { 2. },
+                    cx,
+                ),
+                dictation.controls(key, cx),
+            )
+        });
+        let dictating = dictation.is_some();
         let edge = crate::motion::fade(
             &ElementId::NamedInteger("composer-edge".into(), self.draft.entity_id().as_u64()),
             "border",
-            if focused { t.border_selected } else { t.border },
+            match (focused, dictating) {
+                (true, _) => t.border_selected,
+                (false, true) => t.border_strong,
+                (false, false) => t.border,
+            },
             FOCUS_EDGE,
             window,
             cx,
@@ -540,6 +580,31 @@ impl RenderOnce for Composer {
                 )
             }));
         }
+        let morph_live =
+            !stopping && !drafted && self.send_label.is_none() && self.live_call.is_some();
+        let (aux_live, primary_live) = match (self.live_call, morph_live) {
+            (Some((active, act)), true) => (
+                None,
+                Some(crate::voice::call::live_call_button(
+                    "composer-live-call",
+                    true,
+                    active,
+                    act,
+                    cx,
+                )),
+            ),
+            (Some((active, act)), false) => (
+                Some(crate::voice::call::live_call_button(
+                    "composer-live-call-aux",
+                    false,
+                    active,
+                    act,
+                    cx,
+                )),
+                None,
+            ),
+            (None, _) => (None, None),
+        };
         let bar = bar
             .children(self.usage.map(|usage| {
                 context_meter(usage, self.compactions, self.expired, &self.provider, cx)
@@ -549,8 +614,10 @@ impl RenderOnce for Composer {
             .children(self.aside.map(|(_, aside)| aside(labelled)))
             .children(self.snapshot.map(|take| snapshot_button(take, cx)))
             .children(self.dictation)
-            .child(match self.send_label {
-                Some(label) => {
+            .children(aux_live)
+            .child(match (primary_live, self.send_label) {
+                (Some(live_btn), _) => live_btn,
+                (None, Some(label)) => {
                     let on_send = self.on_send;
                     ui::Button::new("composer-labelled-send", label, ui::Variant::Primary)
                         .icon(Icon::Send)
@@ -558,7 +625,7 @@ impl RenderOnce for Composer {
                         .on_click(move |_, window, cx| on_send(window, cx))
                         .into_any_element()
                 }
-                None => send(
+                (None, None) => send(
                     stopping,
                     drafted,
                     self.running.then_some(self.steers),
@@ -571,7 +638,14 @@ impl RenderOnce for Composer {
             });
         let full_width = self.full_width;
         let has_strip = self.strip.is_some();
-        let context = self.strip.map(|strip| context_line(strip, full_width, cx));
+        let offline = self.strip.as_mut().and_then(|strip| strip.offline.take());
+        // While words are spoken in, the line under the box says dictation works elsewhere too.
+        let context = match dictating {
+            true => Some(crate::voice::dictation::anywhere(full_width, cx).into_any_element()),
+            false => {
+                (self.strip).map(|strip| context_line(strip, full_width, cx).into_any_element())
+            }
+        };
         div()
             .w_full()
             .px(SPACE_4)
@@ -596,6 +670,10 @@ impl RenderOnce for Composer {
                     .map(|notice| notice_line_row(notice, full_width, cx)),
             )
             .child({
+                let (promise, words, controls) = match dictation {
+                    Some((promise, words, controls)) => (promise, Some(words), Some(controls)),
+                    None => (None, None, None),
+                };
                 let card = div()
                     .relative()
                     .w_full()
@@ -603,7 +681,7 @@ impl RenderOnce for Composer {
                     .rounded(theme::radius_3());
                 #[cfg(test)]
                 let card = card.debug_selector(|| "composer-card".into());
-                card.child(
+                card.children(promise).child(
                     div()
                         .relative()
                         .w_full()
@@ -632,39 +710,41 @@ impl RenderOnce for Composer {
                                     * self.text_scale
                                     * 1.75
                                     * if self.slim { 1. } else { 2.5 }))
-                                .children(suggestion)
+                                .children(suggestion.filter(|_| !dictating))
+                                .children(words)
+                                // The draft keeps the keyboard under the words heard, unseen.
                                 .child(
-                                    Textarea::new(&self.draft)
-                                        .appearance(false)
-                                        .text_size(px(14.5 * self.text_scale))
-                                        .line_height(gpui_kit::relative(1.75))
-                                        .text_color(t.text_primary)
-                                        .when_some(on_paste, |draft, on_paste| {
-                                            draft.on_paste(move |item, window, cx| {
-                                                on_paste(item, window, cx)
-                                            })
-                                        })
-                                        .when_some(chip, |draft, chip| {
-                                            draft.token(move |token, window, cx| {
-                                                chip(token, window, cx)
-                                            })
-                                        }),
+                                    div()
+                                        .when(dictating, |draft| draft.h_0().overflow_hidden())
+                                        .child(
+                                            Textarea::new(&self.draft)
+                                                .appearance(false)
+                                                .text_size(px(14.5 * self.text_scale))
+                                                .line_height(gpui_kit::relative(1.75))
+                                                .text_color(t.text_primary)
+                                                .when_some(on_paste, |draft, on_paste| {
+                                                    draft.on_paste(move |item, window, cx| {
+                                                        on_paste(item, window, cx)
+                                                    })
+                                                })
+                                                .when_some(chip, |draft, chip| {
+                                                    draft.token(move |token, window, cx| {
+                                                        chip(token, window, cx)
+                                                    })
+                                                }),
+                                        ),
                                 ),
                         )
-                        .children(self.heard.map(|heard| {
-                            div()
-                                .px(SPACE_2H)
-                                .pb(SPACE_1)
-                                .text_size(px(14.5 * self.text_scale))
-                                .text_color(t.text_disabled)
-                                .child(heard)
-                        }))
-                        .child(bar)
+                        .child(match controls {
+                            Some(controls) => controls.into_any_element(),
+                            None => bar.into_any_element(),
+                        })
                         .children(self.menu)
                         .children(self.tray.map(|tray| ui::dock_shell(cx).child(tray))),
                 )
             })
             .children(context)
+            .children(offline.map(|words| offline_line(words, cx)))
     }
 }
 
@@ -746,6 +826,19 @@ fn notice_line_row(notice: Notice, full_width: bool, cx: &App) -> gpui_kit::Div 
                     .clicks(move |_, window, cx| act(window, cx)),
             ),
     }
+}
+
+/// Under a new chat whose org's server cannot be reached: what the chat still does.
+fn offline_line(words: SharedString, cx: &App) -> gpui_kit::Div {
+    div()
+        .pt(SPACE_2)
+        .flex()
+        .items_center()
+        .gap(SPACE_2)
+        .text_size(crate::theme::ui_text(TEXT_XS))
+        .text_color(Tokens::get(cx).text_tertiary)
+        .child(ui::dot(ui::Tone::Idle, cx))
+        .child(words)
 }
 
 /// Where the chat runs, quietly under the box: its host, project and branch on the left,

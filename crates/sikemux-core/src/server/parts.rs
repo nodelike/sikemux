@@ -18,10 +18,11 @@ use tokio::sync::Notify;
 use super::{streams, themes, ServerConfig};
 
 use super::{
-    agent_vault, batons, bug_reports, chief, device_view, finished, git, goal_summary, goals,
-    harness, hooks, host_stats, hosts, inbox, layout, lifecycle, line, memory, mods, now, outside,
+    agent_vault, auto_classifier, batons, bug_reports, chief, device_view, egress_proxy,
+    evidence_gate, finished, git, goal_summary, goals, harness, hooks, host_mode, host_stats,
+    hosts, inbox, intake, layout, lifecycle, line, mail, mcp_discovery, memory, mods, now, outside,
     pictures, pins, project_cards, remote_image, session_watch, settling, space, spare, stalls,
-    swarm_safety, tasks, tools, triggers, updates, Core,
+    swarm_safety, tasks, tool_wal, tools, triggers, updates, voice, Core,
 };
 
 pub(crate) struct Fields {
@@ -50,6 +51,7 @@ pub(crate) struct Fields {
     pub(super) host_watch: host_stats::HostWatch,
     pub(super) goal_summaries: goal_summary::Summaries,
     pub(super) goals: goals::Goals,
+    pub(super) mail: mail::Mail,
     pub(super) memory: memory::Memory,
     pub(super) triggers: triggers::Triggers,
     pub(super) pictures: pictures::Pictures,
@@ -73,6 +75,16 @@ pub(crate) struct Fields {
     pub(super) batons: batons::Batons,
     pub(super) project_cards: project_cards::ProjectCards,
     pub(super) swarm_safety: swarm_safety::SwarmSafety,
+    pub(super) auto_classifier: auto_classifier::AutoClassifier,
+    pub(super) egress_proxy: egress_proxy::EgressProxy,
+    pub(super) voice: voice::Voice,
+    pub(super) host_mode: host_mode::HostModeState,
+    pub(super) leases: hosts::lease::LeaseStore,
+    pub(super) tool_wal: tool_wal::ToolWal,
+    pub(super) evidence_gate: evidence_gate::EvidenceLedger,
+    pub(super) intake: intake::Intake,
+    pub(super) exact_call_auth: sikemux_trust::ExactCallAuthGate,
+    pub(super) mcp_discovery: mcp_discovery::McpDiscoveryIndex,
 }
 
 pub(crate) trait Parts {
@@ -96,6 +108,7 @@ pub(crate) trait Parts {
     fn host_watch(&self) -> &host_stats::HostWatch;
     fn goal_summaries(&self) -> &goal_summary::Summaries;
     fn goals(&self) -> &goals::Goals;
+    fn mail(&self) -> &mail::Mail;
     fn memory(&self) -> &memory::Memory;
     fn triggers(&self) -> &triggers::Triggers;
     fn pictures(&self) -> &pictures::Pictures;
@@ -118,6 +131,16 @@ pub(crate) trait Parts {
     fn batons(&self) -> &batons::Batons;
     fn project_cards(&self) -> &project_cards::ProjectCards;
     fn swarm_safety(&self) -> &swarm_safety::SwarmSafety;
+    fn auto_classifier(&self) -> &auto_classifier::AutoClassifier;
+    fn egress_proxy(&self) -> &egress_proxy::EgressProxy;
+    fn voice(&self) -> &voice::Voice;
+    fn host_mode(&self) -> &host_mode::HostModeState;
+    fn leases(&self) -> &hosts::lease::LeaseStore;
+    fn tool_wal(&self) -> &tool_wal::ToolWal;
+    fn evidence_gate(&self) -> &evidence_gate::EvidenceLedger;
+    fn intake(&self) -> &intake::Intake;
+    fn exact_call_auth(&self) -> &sikemux_trust::ExactCallAuthGate;
+    fn mcp_discovery(&self) -> &mcp_discovery::McpDiscoveryIndex;
 }
 
 impl Parts for Core {
@@ -199,6 +222,10 @@ impl Parts for Core {
 
     fn goals(&self) -> &goals::Goals {
         &self.kept::<Fields>().goals
+    }
+
+    fn mail(&self) -> &mail::Mail {
+        &self.kept::<Fields>().mail
     }
 
     fn memory(&self) -> &memory::Memory {
@@ -288,11 +315,51 @@ impl Parts for Core {
     fn swarm_safety(&self) -> &swarm_safety::SwarmSafety {
         &self.kept::<Fields>().swarm_safety
     }
+
+    fn auto_classifier(&self) -> &auto_classifier::AutoClassifier {
+        &self.kept::<Fields>().auto_classifier
+    }
+
+    fn egress_proxy(&self) -> &egress_proxy::EgressProxy {
+        &self.kept::<Fields>().egress_proxy
+    }
+
+    fn voice(&self) -> &voice::Voice {
+        &self.kept::<Fields>().voice
+    }
+
+    fn host_mode(&self) -> &host_mode::HostModeState {
+        &self.kept::<Fields>().host_mode
+    }
+
+    fn leases(&self) -> &hosts::lease::LeaseStore {
+        &self.kept::<Fields>().leases
+    }
+
+    fn tool_wal(&self) -> &tool_wal::ToolWal {
+        &self.kept::<Fields>().tool_wal
+    }
+
+    fn evidence_gate(&self) -> &evidence_gate::EvidenceLedger {
+        &self.kept::<Fields>().evidence_gate
+    }
+
+    fn intake(&self) -> &intake::Intake {
+        &self.kept::<Fields>().intake
+    }
+
+    fn exact_call_auth(&self) -> &sikemux_trust::ExactCallAuthGate {
+        &self.kept::<Fields>().exact_call_auth
+    }
+
+    fn mcp_discovery(&self) -> &mcp_discovery::McpDiscoveryIndex {
+        &self.kept::<Fields>().mcp_discovery
+    }
 }
 
 /// Walking every part of the core.
 pub(crate) trait PartCore {
-    fn parts(&self) -> [&dyn Part; 49];
+    fn parts(&self) -> [&dyn Part; 54];
 
     /// Every feature's tasks, to end when the core stops.
     fn start_parts(self: &Arc<Self>) -> Vec<JoinHandle<()>>;
@@ -300,11 +367,15 @@ pub(crate) trait PartCore {
     /// Waits until everything every feature changed is on disk.
     fn flush_parts(&self);
 
+    /// Like [`PartCore::flush_parts`], bounded by `deadline`. Returns how many parts were still
+    /// pending when `deadline` expired.
+    fn flush_parts_until(&self, deadline: std::time::Instant) -> usize;
+
     fn tell_parts_client_gone(self: &Arc<Self>, client: GoneClient);
 }
 
 impl PartCore for Core {
-    fn parts(&self) -> [&dyn Part; 49] {
+    fn parts(&self) -> [&dyn Part; 54] {
         [
             self.harness(),
             self.outside(),
@@ -322,6 +393,11 @@ impl PartCore for Core {
             self.batons(),
             self.project_cards(),
             self.swarm_safety(),
+            self.voice(),
+            self.leases(),
+            self.tool_wal(),
+            self.evidence_gate(),
+            self.intake(),
             self.waits(),
             self.inbox(),
             self.collisions(),
@@ -369,6 +445,21 @@ impl PartCore for Core {
         for part in self.parts() {
             part.flush();
         }
+    }
+
+    fn flush_parts_until(&self, deadline: std::time::Instant) -> usize {
+        let parts = self.parts();
+        let mut unfinished = 0;
+        for (index, part) in parts.iter().enumerate() {
+            if std::time::Instant::now() >= deadline {
+                unfinished += parts.len() - index;
+                break;
+            }
+            if !part.flush_until(deadline) {
+                unfinished += 1;
+            }
+        }
+        unfinished
     }
 
     fn tell_parts_client_gone(self: &Arc<Self>, client: GoneClient) {

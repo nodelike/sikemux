@@ -40,7 +40,9 @@ pub(crate) use delivery::{
     drop_waiting, from_person, person_wrote, prompt_settled, prompt_taken, seed, settle, used_tool,
     worked,
 };
-pub(crate) use format::{task, Answered, Answering, Carried, Sender};
+#[cfg(test)]
+pub(crate) use format::with_brief_and_tail;
+pub(crate) use format::{task, task_with_tail, Answered, Answering, Carried, Sender};
 pub(crate) use mailbox::Mailbox;
 pub(crate) use reports::{
     calm_reports, recheck_calm_for_child, report, report_as, report_calm, report_ci, report_land,
@@ -93,9 +95,6 @@ pub(super) const REPORT_DUE_MS: u64 = 10_000;
 pub(super) const REMOTE_UNREAD_MAX_MS: u64 = 10 * 60 * 1000;
 /// How long Sikemux remembers that an agent reported, so the chief's digest does not repeat it.
 pub(super) const REPORTED_MS: u64 = 24 * 60 * 60_000;
-/// Turns in a row an agent may start on messages nobody waits on before the rest wait for the
-/// person, its lead or its chief to write to it.
-pub(super) const MAX_AUTO_TURNS: u32 = 20;
 /// How long after waking an asleep chat failed before it is tried again.
 pub(super) const WAKE_RETRY_MS: u64 = 60_000;
 /// A terminal agent takes the Enter that sends a pasted message only once it
@@ -115,6 +114,7 @@ pub(crate) async fn hand_task(
     agent_id: &str,
     task: String,
 ) -> Result<(), String> {
+    super::mail::taint_for_untrusted_envelope(core, agent_id, &task);
     let mailbox = &core.harness().mailbox;
     let from = core
         .names()
@@ -131,6 +131,7 @@ pub(crate) async fn hand_task(
         }),
         mark: None,
         paths: Vec::new(),
+        after_turn: false,
     };
     if mailbox.has_waiting(agent_id) {
         log(core, agent_id, [&queued], MessageOutcome::Waiting);
@@ -500,6 +501,7 @@ pub(crate) async fn send(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
     if target.reach == Reach::Remote {
         return carry(core, &target, letter, answers, run_on.map(str::to_owned)).await;
     }
+    let mut target = target;
     let switched = match run_on {
         Some(run_on) => {
             let shown = target
@@ -507,8 +509,13 @@ pub(crate) async fn send(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
                 .as_deref()
                 .map(at_name)
                 .unwrap_or_else(|| target.agent_id.clone());
-            let switched = super::chat::switch::switch(core, &target.agent_id, run_on).await;
-            Some(switched.map_err(|why| format!("{shown} was not switched or sent this: {why}"))?)
+            let switched = super::chat::switch::switch(core, &target.agent_id, run_on)
+                .await
+                .map_err(|why| format!("{shown} was not switched or sent this: {why}"))?;
+            if core.chats().get(&target.agent_id).is_some() {
+                target.reach = Reach::Chat;
+            }
+            Some(switched)
         }
         None => None,
     };
@@ -737,6 +744,7 @@ async fn carry(
         }),
         mark: None,
         paths: Vec::new(),
+        after_turn: false,
     };
     let sent = super::hosts::route::deliver(
         core,
@@ -792,6 +800,36 @@ async fn carry(
     sent
 }
 
+fn resting_target(core: &Core, agent_id: &str) -> Option<Listed> {
+    let (launch, origin, feed) = core.chats().resting_snapshot(agent_id)?;
+    let named = core.names().get(agent_id);
+    let project = named
+        .as_ref()
+        .map(|named| named.project.clone())
+        .unwrap_or_else(|| core.workspaces().project_of(&launch.cwd));
+    let resumable = launch.resume_id.is_some();
+    Some(Listed {
+        agent_id: agent_id.to_owned(),
+        name: named.as_ref().map(|named| named.name.clone()),
+        project,
+        cli: launch.provider,
+        title: feed.title(),
+        status: if resumable {
+            sikemux_wire::protocol::AgentStatus::Asleep
+        } else {
+            sikemux_wire::protocol::AgentStatus::Stopped
+        },
+        parent: named.and_then(|named| named.parent).or(origin.started_by),
+        active_at: core.seen().active_at(agent_id),
+        rank: 0,
+        reach: if resumable {
+            Reach::Asleep
+        } else {
+            Reach::Stopped
+        },
+    })
+}
+
 /// A letter a linked host carried here for one of this host's agents, sent
 /// by an agent on `host`, or the person's
 /// answer to a question that went to a lead here first. `landed` names the
@@ -803,12 +841,13 @@ pub(crate) async fn from_host(
     landed: Option<(String, usize)>,
 ) -> Result<Value, String> {
     let to = carried.to.clone();
-    let target = {
+    let mut target = {
         let core = core.clone();
         blocking(move || {
             listed(&core)
                 .into_iter()
                 .find(|agent| agent.agent_id == to && agent.reach != Reach::Remote)
+                .or_else(|| resting_target(&core, &to))
                 .ok_or_else(|| "that agent is not on this host".into())
         })
         .await
@@ -857,9 +896,13 @@ pub(crate) async fn from_host(
     }
     let switched = match carried.run_on.as_deref() {
         Some(run_on) => {
-            let shown = at_name(&name);
-            let switched = super::chat::switch::switch(core, &target.agent_id, run_on).await;
-            Some(switched.map_err(|why| format!("{shown} was not switched or sent this: {why}"))?)
+            let switched = super::chat::switch::switch(core, &target.agent_id, run_on)
+                .await
+                .map_err(|why| why.to_string())?;
+            if core.chats().get(&target.agent_id).is_some() {
+                target.reach = Reach::Chat;
+            }
+            Some(switched)
         }
         None => None,
     };
@@ -1049,6 +1092,7 @@ pub(crate) async fn from_board(
     note: String,
 ) -> Result<Value, String> {
     let target = running(core, to).await?;
+    super::mail::taint_for_untrusted_envelope(core, &target.agent_id, &text);
     let letter = Letter::from_sender(Sender::Board, MessageKind::Message, text, Some(note));
     deliver(core, &target, letter).await
 }
@@ -1068,6 +1112,7 @@ pub(crate) async fn from_trigger(
             .map_err(|error| format!("it is asleep and did not wake: {error}"))?;
         target = running(core, to).await?;
     }
+    super::mail::taint_for_untrusted_envelope(core, &target.agent_id, &text);
     let letter = Letter::from_sender(Sender::Trigger, MessageKind::Message, text, Some(note));
     deliver(core, &target, letter).await
 }

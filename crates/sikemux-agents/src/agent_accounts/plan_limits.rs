@@ -238,8 +238,16 @@ fn antigravity_usage(answer: &Value) -> Option<Usage> {
                 Some("weekly") => ("7d", WEEK),
                 _ => continue,
             };
-            let Some(left) = bucket.get("remaining_fraction").and_then(Value::as_f64) else {
-                continue;
+            let reset_time = bucket
+                .get("reset_time")
+                .and_then(Value::as_str)
+                .filter(|reset| !reset.trim().is_empty());
+            let left = match bucket.get("remaining_fraction").and_then(Value::as_f64) {
+                Some(left) => left.clamp(0.0, 1.0),
+                // Proto3/Go JSON encoders omit float zero; a bucket with a reset timer and no
+                // remaining_fraction is exhausted rather than absent.
+                None if reset_time.is_some() => 0.0,
+                None => continue,
             };
             let label = match scope {
                 Some(scope) => format!("{scope} · {duration}"),
@@ -247,12 +255,7 @@ fn antigravity_usage(answer: &Value) -> Option<Usage> {
             };
             windows.push(UsageWindow {
                 scope: scope.map(str::to_owned),
-                ..window(
-                    &label,
-                    minutes,
-                    (1.0 - left) * 100.0,
-                    bucket.get("reset_time").and_then(Value::as_str),
-                )
+                ..window(&label, minutes, (1.0 - left) * 100.0, reset_time)
             });
         }
     }
@@ -285,5 +288,57 @@ mod tests {
 
         assert_eq!(read.err().as_deref(), Some(super::super::usage::SIGNED_OUT));
         assert!(!opened.exists(), "agy's print mode ran while signed out");
+    }
+
+    #[test]
+    fn antigravity_usage_keeps_exhausted_third_party_buckets_when_remaining_fraction_omitted() {
+        let payload = serde_json::json!({
+            "command": {
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "buckets": [
+                                {
+                                    "window": "weekly",
+                                    "remaining_fraction": 0.84,
+                                    "reset_time": "2026-12-28T02:26:18Z"
+                                },
+                                {
+                                    "window": "5h",
+                                    "remaining_fraction": 0.89,
+                                    "reset_time": "2026-12-23T00:45:31Z"
+                                }
+                            ]
+                        },
+                        {
+                            "name": "Claude and GPT models",
+                            "buckets": [
+                                {
+                                    "window": "weekly",
+                                    "reset_time": "2026-12-29T22:25:53Z"
+                                },
+                                {
+                                    "window": "5h",
+                                    "remaining_fraction": 0,
+                                    "reset_time": "2026-12-23T03:25:53Z"
+                                }
+                            ]
+                        }
+                    ]
+                }
+            }
+        });
+
+        let parsed = antigravity_usage(&payload).expect("antigravity usage");
+        let third_party: Vec<_> = parsed
+            .windows
+            .iter()
+            .filter(|window| window.scope.as_deref() == Some("Claude and GPT"))
+            .collect();
+        assert_eq!(third_party.len(), 2);
+        assert!(third_party
+            .iter()
+            .all(|window| window.used_percent == 100.0));
     }
 }

@@ -47,6 +47,7 @@ import androidx.compose.ui.unit.dp
 @Immutable
 enum class ButtonKind {
     Primary,
+    Accent,
     Neutral,
     Danger,
     Text,
@@ -65,6 +66,7 @@ private fun resolveActionButtonColors(
 ): ActionButtonColors =
     when (kind) {
         ButtonKind.Primary -> ActionButtonColors(palette.ink, palette.ink, palette.ground)
+        ButtonKind.Accent -> ActionButtonColors(palette.accent, palette.accent, palette.ground)
         ButtonKind.Neutral -> ActionButtonColors(palette.raised, palette.border, palette.ink)
         ButtonKind.Danger -> ActionButtonColors(palette.raised, palette.border, palette.danger)
         ButtonKind.Text -> ActionButtonColors(Color.Transparent, Color.Transparent, palette.secondary)
@@ -85,6 +87,7 @@ fun ActionButton(
     kind: ButtonKind = ButtonKind.Neutral,
     busy: Boolean = false,
     enabled: Boolean = true,
+    roomy: Boolean = false,
     leadingIcon: (@Composable () -> Unit)? = null,
 ) {
     val palette = SikemuxTheme.palette
@@ -93,26 +96,32 @@ fun ActionButton(
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
     val scale by animateFloatAsState(
-        targetValue = if (isTactilePressActive(pressed, enabled, busy, reduced)) 0.985f else 1f,
+        targetValue = if (isTactilePressActive(pressed, enabled, busy, reduced || roomy)) 0.985f else 1f,
         animationSpec = SikemuxMotion.tactile(reduced),
         label = "actionButtonScale",
     )
     val colors = resolveActionButtonColors(kind, palette)
-    val shape = RoundedCornerShape(SikemuxRadius.row)
+    val shape = RoundedCornerShape(if (roomy) SikemuxRadius.card else SikemuxRadius.row)
+    val minHeight =
+        when {
+            roomy -> if (kind == ButtonKind.Text) 48.dp else 52.dp
+            kind == ButtonKind.Text -> 44.dp
+            else -> 50.dp
+        }
 
     Box(
         contentAlignment = Alignment.Center,
         modifier =
             modifier
                 .fillMaxWidth()
-                .defaultMinSize(minHeight = if (kind == ButtonKind.Text) 44.dp else 50.dp)
+                .defaultMinSize(minHeight = minHeight)
                 .graphicsLayer {
                     scaleX = scale
                     scaleY = scale
                 }
                 .alpha(
                     when {
-                        !enabled -> 0.5f
+                        !enabled || (busy && kind == ButtonKind.Accent) -> 0.5f
                         pressed -> 0.78f
                         else -> 1f
                     },

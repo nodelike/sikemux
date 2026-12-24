@@ -16,7 +16,7 @@ use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;
 
 use crate::agent_accounts::status::AgentStatus as AccountStatus;
-use crate::agent_accounts::{by_hand, usage};
+use crate::agent_accounts::{allocate, by_hand, usage};
 use crate::cli::protocol::{is_tool_agent_id, HarnessRequest};
 use crate::server::agent_accounts::{placement, Placing};
 use crate::server::workspace::LauncherId;
@@ -168,7 +168,21 @@ pub(crate) async fn spawn_on(
                         .and_then(|status| {
                             plan.candidates.iter().find(|candidate| {
                                 candidate.provider.is_none()
+                                    && crate::server::yolo_policy::allows_cli_provider(
+                                        &core,
+                                        &cwd,
+                                        &candidate.cli,
+                                    )
                                     && status.cli_room(&candidate.cli).is_some_and(|room| room > 0)
+                            })
+                        })
+                        .or_else(|| {
+                            plan.candidates.iter().find(|candidate| {
+                                crate::server::yolo_policy::allows_cli_provider(
+                                    &core,
+                                    &cwd,
+                                    &candidate.cli,
+                                )
                             })
                         })
                         .or_else(|| plan.candidates.first())
@@ -186,6 +200,12 @@ pub(crate) async fn spawn_on(
                     (provider, explicit_model, explicit_effort, None)
                 }
             };
+            if let Some(reason) =
+                crate::server::yolo_policy::check_cli_provider(&core, &cwd, &provider)
+                    .denied_reason()
+            {
+                return Err(reason.to_owned().into());
+            }
             if core
                 .hosts()
                 .machines
@@ -779,9 +799,16 @@ pub(super) async fn start_here(
     )
     .await?;
     let host_name = name_of(core, host);
+    let cli = params.cli.trim().to_lowercase();
+    {
+        let book = core.workspaces().accounts().unwrap_or_default();
+        if book.smart_for(&cli) {
+            super::super::agent_accounts::freshen(core.clone(), book, cli.clone()).await;
+        }
+    }
     let launcher = {
-        let (core, cli) = (core.clone(), params.cli.trim().to_lowercase());
-        blocking(move || Ok(account_here(&core, &cli))).await
+        let (core, model) = (core.clone(), params.model.clone());
+        blocking(move || Ok(account_here(&core, &cli, model.as_deref()))).await
     }
     .map_err(|error| error.to_string())?
     .map_err(|why| format!("{why}; {}", can_start_here(core, &params.cli)))?;
@@ -886,7 +913,7 @@ pub(super) async fn start_here(
 /// Refuses only when no account is signed in. When every one is at its limit it starts on the
 /// one free soonest, where it waits for the reset as any chat does, which its lead never hears
 /// of. An account whose sign-in or usage was not read yet counts as able to start.
-fn account_here(core: &Core, cli: &str) -> Result<Option<String>, String> {
+fn account_here(core: &Core, cli: &str, model: Option<&str>) -> Result<Option<String>, String> {
     let of_cli: Vec<_> = (core.workspaces().chat_launchers().into_iter())
         .filter(|launcher| launcher.agent.provider == cli)
         .collect();
@@ -896,18 +923,29 @@ fn account_here(core: &Core, cli: &str) -> Result<Option<String>, String> {
     if core.hosts().machines.is_local_auth_expired(cli) {
         return Err(format!("{cli} auth expired there"));
     }
+    let is_unpaid = |launcher: &crate::server::workspace::Launcher| {
+        let config_path = launcher.agent.config_path.as_deref();
+        crate::agent_accounts::unpaid::is_unpaid(cli, config_path)
+            || usage::last_reading(cli, config_path)
+                .is_some_and(|reading| reading.usage.is_subscription_inactive())
+    };
     let startable: Vec<_> = (of_cli.iter())
-        .filter(|launcher| match &launcher.status {
-            None => true,
-            Some(status) => status.refusal(&launcher.label).is_none(),
+        .filter(|launcher| {
+            !is_unpaid(launcher)
+                && match &launcher.status {
+                    None => true,
+                    Some(status) => status.refusal(&launcher.label).is_none(),
+                }
         })
         .collect();
     if startable.is_empty() {
+        let any_unpaid = of_cli.iter().any(is_unpaid);
         let signed_out = (of_cli.iter())
-            .any(|launcher| matches!(launcher.status, Some(AccountStatus::SignedOut)));
-        return Err(match signed_out {
-            true => format!("{cli} is signed out there"),
-            false => format!("{cli} does not start there"),
+            .any(|launcher| matches!(launcher.status, Some(AccountStatus::SignedOut { .. })));
+        return Err(match (any_unpaid, signed_out) {
+            (true, _) => format!("{cli}'s plan is unpaid there"),
+            (false, true) => format!("{cli} is signed out there"),
+            (false, false) => format!("{cli} does not start there"),
         });
     }
     let book = core.workspaces().accounts().unwrap_or_default();
@@ -921,17 +959,14 @@ fn account_here(core: &Core, cli: &str) -> Result<Option<String>, String> {
         };
     }
     let now = epoch_ms();
+    let chat = allocate::Chat {
+        model,
+        person: true,
+    };
     let limit_ends = |config_path: Option<&str>| -> Option<Option<u64>> {
         let reading = usage::last_reading(cli, config_path)?;
-        let full: Vec<_> = (reading.usage.windows.iter())
-            .filter(|window| window.scope.is_none() && window.used_at(now) >= 100.0)
-            .collect();
-        (!full.is_empty()).then(|| {
-            (full.iter())
-                .map(|window| window.resets_at.as_ref()?.unix_ms())
-                .collect::<Option<Vec<u64>>>()
-                .and_then(|ends| ends.into_iter().max())
-        })
+        allocate::full(&reading.usage, chat, now)
+            .then(|| allocate::back_at(&reading.usage, chat, now))
     };
     let (full, room): (Vec<_>, Vec<_>) = (startable.into_iter())
         .map(|launcher| (launcher, limit_ends(launcher.agent.config_path.as_deref())))
@@ -943,8 +978,16 @@ fn account_here(core: &Core, cli: &str) -> Result<Option<String>, String> {
     let room: Vec<&str> = (room.iter())
         .map(|(launcher, _)| launcher.id.as_str())
         .collect();
-    let placed = placement(&book, cli, &Placing::default(), |profile| {
+    let placing = Placing {
+        model: model.map(str::to_owned),
+        ..Placing::default()
+    };
+    let placed = placement(&book, cli, &placing, |profile| {
         room.contains(&LauncherId::on(cli, &profile.id).to_string().as_str())
+    })
+    .or_else(|| {
+        super::super::agent_accounts::with_quota(&book, cli, &placing)
+            .filter(|pick| room.contains(&LauncherId::on(cli, &pick.id).to_string().as_str()))
     })
     .map(|placed| LauncherId::on(cli, &placed.id).to_string());
     Ok(placed

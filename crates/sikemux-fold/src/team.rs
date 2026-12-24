@@ -20,9 +20,11 @@ pub const CALM_HEADING: &str =
 /// A run this quick says nothing by how long it lasted.
 const MIN_TOOK_MS: u64 = 1000;
 
-/// A message from another agent, rather than something the person sent or a trigger fired.
+/// A message from another agent, rather than something the person sent or a trigger fired,
+/// and not already absorbed into a Quiet-mode background work stretch.
 fn from_an_agent(row: &Row) -> bool {
     row.msg.role == ChatRole::User
+        && row.msg.fold.is_none()
         && !row.msg.letters.is_empty()
         && (row.msg.letters.iter()).all(|letter| letter.kind == LetterKind::Message)
 }

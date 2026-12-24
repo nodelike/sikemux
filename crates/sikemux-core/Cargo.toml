@@ -33,6 +33,8 @@ sentry-core = { version = "0.49", default-features = false }
 sha2 = "0.11"
 zstd = { version = "0.14.3", default-features = false }
 sikemux-pty = { path = "../sikemux-pty" }
+sikemux-sandbox = { path = "../sikemux-sandbox" }
+sikemux-trust = { path = "../sikemux-trust" }
 sikemux-plugin-api = { path = "../sikemux-plugin-api" }
 sikemux-grid = { path = "../sikemux-grid" }
 sikemux-wire = { path = "../sikemux-wire" }
@@ -48,6 +50,7 @@ sikemux-git = { path = "../sikemux-git" }
 sikemux-kernel = { path = "../sikemux-kernel" }
 sikemux-serve = { path = "../sikemux-serve" }
 sikemux-workspace = { path = "../sikemux-workspace" }
+sikemux-drivers = { path = "../sikemux-drivers" }
 sikemux-chat = { path = "../sikemux-chat" }
 sikemux-remote = { path = "../sikemux-remote" }
 sikemux-repo = { path = "../sikemux-repo" }
@@ -72,7 +75,6 @@ toml = "1"
 trash = "5"
 
 [target.'cfg(windows)'.dependencies]
-sikemux-trust = { path = "../sikemux-trust" }
 sikemux-trust-service = { path = "../sikemux-trust-service" }
 
 [target.'cfg(unix)'.dependencies]

@@ -3,7 +3,7 @@
 //! and bringing forward a project's files, agents or terminals.
 
 use crate::workbench::actions;
-use gpui_kit::{App, Context, Window};
+use gpui_kit::{Context, Window};
 use sikemux_view::layout::{Pane, PaneKind};
 use sikemux_view::workspace::ProjectInfo;
 
@@ -25,28 +25,24 @@ impl Workbench {
         }
     }
 
-    pub fn go_to_last_place(&self, cx: &mut App) {
+    pub fn go_to_last_place(&self) {
         let open = self.strips_in_order();
         if let Some(last) = self.last_place.as_ref().filter(|last| open.contains(last)) {
-            self.show_strip(last, cx);
+            self.show_strip(last);
         }
     }
 
-    /// The first place of the next group the rail shows: projects, hosts, then terminals.
-    pub fn next_group(&self, cx: &mut App) {
+    /// The first place of the other group: projects, or the terminals of no project.
+    pub fn next_group(&self) {
         let group = |strip: &Strip| match strip {
             Strip::Project(_) => 0,
-            Strip::Host(_) => 1,
-            Strip::Terminals => 2,
+            Strip::Terminals => 1,
         };
         let open = self.strips_in_order();
         let now = self.strip().as_ref().map_or(0, group);
-        let next = open
-            .iter()
-            .filter(|strip| group(strip) != now)
-            .min_by_key(|strip| (group(strip) + 3 - now) % 3);
+        let next = open.iter().find(|strip| group(strip) != now);
         if let Some(next) = next {
-            self.show_strip(next, cx);
+            self.show_strip(next);
         }
     }
 
@@ -55,7 +51,7 @@ impl Workbench {
             return;
         };
         let project = match &strip {
-            Strip::Host(_) | Strip::Terminals => {
+            Strip::Terminals => {
                 let tabs: Vec<String> =
                     self.tabs(&strip).iter().map(|tab| tab.id.clone()).collect();
                 return self.close_tabs_asking(strip, tabs, cx);

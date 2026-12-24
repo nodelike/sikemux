@@ -2487,7 +2487,7 @@ esac
         };
         call("sim.attach", json!({ "device": "avd:Pixel_10_Pro_XL" })).expect("attach");
 
-        // 1. Happy path: populated screen does zero extra retries and sends no refresh flag.
+        // 1. Happy path: populated screen does zero extra retries and always requests a fresh tree.
         std::fs::write(&tree_log, "").unwrap();
         let ready = call("sim.state", json!({})).expect("ready state");
         assert_eq!(ready["app"], json!("com.example.app"));
@@ -2497,7 +2497,12 @@ esac
             2,
             "happy path should do only normal 2 settle reads: {happy_log}"
         );
-        assert!(!happy_log.contains(r#""refresh":true"#), "{happy_log}");
+        assert!(
+            happy_log
+                .lines()
+                .all(|line| line.contains(r#""refresh":true"#)),
+            "every Android tree read should clear stale accessibility cache: {happy_log}"
+        );
 
         // 2. Post-transition transient empty tree (container-only FrameLayout for 3 reads) settles onto Home controls.
         std::fs::write(&mode, "transition").unwrap();
@@ -2532,6 +2537,152 @@ esac
         assert_eq!(
             blank_reads, 10,
             "2 settle passes x (1 initial + 4 retries) = 10 bounded tree reads"
+        );
+        manager.android().drain();
+    }
+
+    #[test]
+    fn android_sim_tap_and_state_bypass_stale_accessibility_cache() {
+        let state_dir = tempfile::tempdir().unwrap();
+        let screen = state_dir.path().join("screen");
+        let cached = state_dir.path().join("cached");
+        std::fs::write(&screen, "collapsed").unwrap();
+        std::fs::write(&cached, "").unwrap();
+
+        let adb_script = format!(
+            r#"#!/bin/sh
+if [ "$1" = "-s" ]; then shift 2; fi
+case "$1" in
+  devices)
+    echo "List of devices attached"
+    echo "emulator-5554          device product:sdk_gphone64_arm64 model:Pixel_10_Pro_XL"
+    ;;
+  get-state) echo "device" ;;
+  exec-in) cat >/dev/null ;;
+  logcat) sleep 10 ;;
+  shell)
+    shift
+    case "$*" in
+      *"settings get system font_scale"*)
+        echo "Physical size: 1344x2992"
+        echo "---"
+        echo "Physical density: 480"
+        echo "---"
+        echo "1.0"
+        echo "---"
+        echo "1"
+        ;;
+      *"wm size"*"wm density"*)
+        echo "Physical size: 1344x2992"
+        echo "---"
+        echo "Physical density: 480"
+        ;;
+      *"user_rotation"*) echo "0" ;;
+      *"df -k /data"*)
+        echo "Filesystem 1K-blocks Used Available Use% Mounted on"
+        echo "/dev/block/dm-5 6082144 2000000 4082144 33% /data"
+        ;;
+      *"resolve-activity"*"HOME"*) echo "com.google.android.apps.nexuslauncher/.NexusLauncherActivity" ;;
+      *"com.sikemux.device.Main"*)
+        echo '{{"type":"ready"}}'
+        while IFS= read -r line; do
+          id=$(printf '%s' "$line" | sed -E 's/.*"id":([0-9]+).*/\1/')
+          case "$line" in
+            *'"type":"gesture"'*)
+              printf 'expanded' > '{screen}'
+              echo "{{\"id\":$id,\"type\":\"result\"}}"
+              ;;
+            *'"type":"tree"'*)
+              cur=$(cat '{cached}')
+              case "$line" in
+                *'"refresh":true'*)
+                  cur=$(cat '{screen}')
+                  printf '%s' "$cur" > '{cached}'
+                  ;;
+                *)
+                  if [ -z "$cur" ]; then
+                    cur=$(cat '{screen}')
+                    printf '%s' "$cur" > '{cached}'
+                  fi
+                  ;;
+              esac
+              if [ "$cur" = "expanded" ]; then
+                echo "{{\"id\":$id,\"type\":\"result\",\"package\":\"com.nodelike.sikemux.mobile\",\"bounds\":[0,0,1344,2992],\"nodes\":[{{\"class\":\"android.widget.Button\",\"description\":\"Collapse 11 agents\",\"enabled\":true,\"clickable\":true,\"editable\":false,\"password\":false,\"checkable\":false,\"checked\":false,\"selected\":false,\"focused\":false,\"scrollable\":false,\"bounds\":[60,320,900,440]}},{{\"class\":\"android.widget.TextView\",\"text\":\"@Batou\",\"enabled\":true,\"clickable\":false,\"editable\":false,\"password\":false,\"checkable\":false,\"checked\":false,\"selected\":false,\"focused\":false,\"scrollable\":false,\"bounds\":[60,480,900,560]}}],\"display\":{{\"width\":1344,\"height\":2992,\"density\":480,\"rotation\":0}}}}"
+              else
+                echo "{{\"id\":$id,\"type\":\"result\",\"package\":\"com.nodelike.sikemux.mobile\",\"bounds\":[0,0,1344,2992],\"nodes\":[{{\"class\":\"android.widget.Button\",\"description\":\"Expand 11 agents\",\"enabled\":true,\"clickable\":true,\"editable\":false,\"password\":false,\"checkable\":false,\"checked\":false,\"selected\":false,\"focused\":false,\"scrollable\":false,\"bounds\":[60,320,900,440]}}],\"display\":{{\"width\":1344,\"height\":2992,\"density\":480,\"rotation\":0}}}}"
+              fi
+              ;;
+            *) echo "{{\"id\":$id,\"type\":\"result\"}}" ;;
+          esac
+        done
+        ;;
+    esac
+    ;;
+esac
+"#,
+            screen = screen.display(),
+            cached = cached.display(),
+        );
+        let (_dir, manager) = android_manager(&adb_script);
+        let call = |method: &str, params: serde_json::Value| {
+            run_now(
+                &manager,
+                "agent-yubel",
+                "/work/sikemux-mobile",
+                method,
+                &params,
+            )
+        };
+        call("sim.attach", json!({ "device": "avd:Pixel_10_Pro_XL" })).expect("attach");
+
+        let before = call("sim.state", json!({})).expect("initial state");
+        let before_elements: Vec<&str> = before["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|el| el.as_str().unwrap())
+            .collect();
+        assert!(
+            before_elements
+                .iter()
+                .any(|el| el.contains("Expand 11 agents")),
+            "expected collapsed state before tap: {before}"
+        );
+
+        let tapped = call("sim.tap", json!({ "label": "Expand 11 agents" })).expect("tap");
+        assert_ne!(
+            tapped["changes"],
+            json!("none"),
+            "sim.tap must detect Compose tree updates instead of returning stale cache: {tapped}"
+        );
+        let changed: Vec<&str> = tapped["changes"]["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|el| el.as_str().unwrap())
+            .collect();
+        assert!(
+            changed.iter().any(|el| el.contains("Collapse 11 agents"))
+                && changed.iter().any(|el| el.contains("@Batou")),
+            "sim.tap changes should include newly revealed elements: {tapped}"
+        );
+
+        let after = call("sim.state", json!({})).expect("post-tap state");
+        let after_elements: Vec<&str> = after["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|el| el.as_str().unwrap())
+            .collect();
+        assert!(
+            after_elements
+                .iter()
+                .any(|el| el.contains("Collapse 11 agents"))
+                && after_elements.iter().any(|el| el.contains("@Batou"))
+                && !after_elements
+                    .iter()
+                    .any(|el| el.contains("Expand 11 agents")),
+            "subsequent sim.state must reflect updated Compose tree: {after}"
         );
         manager.android().drain();
     }

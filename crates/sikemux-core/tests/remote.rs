@@ -562,6 +562,23 @@ async fn a_picture_pasted_into_a_sleeping_chat_is_kept_for_it() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_picture_pasted_into_a_thought_is_kept_without_an_agent() {
+    let core = start_core(&SecretKey::generate(), &[]);
+    let (app, _app_events) = CoreClient::connect(&core.socket).await.expect("app");
+    let picture = vec![0x89u8, b'P', b'N', b'G', 1, 2, 3];
+    let path = app
+        .attach_file(
+            sikemux_view::intake::THOUGHTS_OWNER.into(),
+            "pasted.png".into(),
+            "image/png".into(),
+            &picture,
+        )
+        .await
+        .expect("a thought takes a pasted picture");
+    assert_eq!(std::fs::read(&path).expect("the host keeps it"), picture);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_prompt_reaches_everyone_watching_and_stays_in_the_replay() {
     let core_key = SecretKey::generate();
     let phone = Device::new("Phone", DeviceAccess::Full);

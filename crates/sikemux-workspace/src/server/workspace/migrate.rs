@@ -204,6 +204,8 @@ fn from_app(saved: &mut Saved, app: &Value, earlier: &Earlier) {
                 shared: None,
                 browser_profile: None,
                 space_home: false,
+                execution_lease: None,
+                work_badge: None,
             })
         })
         .filter(|project| project.path.is_absolute())

@@ -69,10 +69,15 @@ pub(crate) fn ask<T: serde::de::DeserializeOwned + 'static>(
 
 /// The connector's mark, as the rest of the app draws it.
 pub(crate) fn mark(id: &str) -> Icon {
-    id.strip_prefix("sikemux.")
+    let base = id
+        .strip_prefix("sikemux.")
         .or_else(|| id.strip_prefix("mcp."))
-        .and_then(Icon::named)
-        .unwrap_or(Icon::Plug)
+        .unwrap_or(id);
+    let slug = base.split_once(':').map_or(base, |(head, _)| head);
+    Icon::named(slug).unwrap_or(match slug {
+        "google_docs" | "google_sheets" => Icon::GoogleDrive,
+        _ => Icon::Plug,
+    })
 }
 
 /// Draws a connector's brand mark: a disk-cached Remote MCP icon (with a dark-mode contrast plate

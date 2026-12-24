@@ -1,0 +1,18 @@
+# The side rail with the orgs of two servers, then with one server out of reach, on a light theme.
+stage 1440 900
+window 1440 900
+prefer themeId aura-day
+project storefront shop
+servers servers-both.json
+settle 3
+core setSpaces servers-spaces.json
+core updateProject "{\"id\":\"payments-api\",\"patch\":{\"space\":\"northwind\"}}"
+core updateProject "{\"id\":\"infra\",\"patch\":{\"space\":\"northwind\"}}"
+settle 4
+snap servers-rail-light
+servers servers-offline.json
+settle 2
+snap servers-rail-offline-light
+click "All workspaces"
+settle 2
+snap servers-switcher-light

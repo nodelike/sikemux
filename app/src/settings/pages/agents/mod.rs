@@ -284,5 +284,5 @@ pub(super) fn dialogs(
 }
 
 pub(crate) use accounts::dialog as account_dialog;
-pub(super) use device::{dictation, notch_nav, notch_sound};
+pub(super) use device::{notch_nav, notch_sound};
 pub(super) use providers::{add_models_action, rebuild_choices};

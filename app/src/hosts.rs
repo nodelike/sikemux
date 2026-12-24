@@ -3,10 +3,10 @@
 
 pub(crate) mod bar;
 pub mod install_pane;
+mod menus;
 pub mod page;
 
 use std::collections::HashMap;
-use std::path::Path;
 
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::WindowExt;
@@ -54,17 +54,14 @@ pub enum HostChoice {
     This,
     /// Another host on the account, by its core's key.
     Account(String),
-    /// An alias from ~/.ssh/config that no host on the account was installed on.
-    Ssh(String),
 }
 
 impl HostChoice {
-    /// The same across launches: "this", "host:<key>" or "ssh:<alias>".
+    /// The same across launches: "this" or "host:<key>".
     pub fn key(&self) -> SharedString {
         match self {
             HostChoice::This => "this".into(),
             HostChoice::Account(key) => format!("host:{key}").into(),
-            HostChoice::Ssh(alias) => format!("ssh:{alias}").into(),
         }
     }
 }
@@ -163,8 +160,6 @@ pub struct Feeds {
     pub unavailable: Option<String>,
     /// This app's own key on the network, empty until it is there.
     pub app_key: String,
-    /// An SSH host just set up, whose terminals follow it onto its linked host once it is one.
-    following: Option<String>,
 }
 
 impl Feeds {
@@ -289,6 +284,14 @@ pub struct HostOption {
     pub kind: HostKind,
 }
 
+/// What the person calls the computer Sikemux is running on.
+pub fn this_device() -> &'static str {
+    match cfg!(target_os = "macos") {
+        true => t!("This Mac"),
+        false => t!("This host"),
+    }
+}
+
 /// The icon for a host's shape: laptop or server.
 pub fn host_icon(kind: HostKind) -> Icon {
     match kind {
@@ -341,24 +344,20 @@ impl Workbench {
         match choice {
             HostChoice::This => self.this_host_kind(),
             HostChoice::Account(key) => self.host_kind_by_key(key),
-            HostChoice::Ssh(_) => HostKind::Server,
         }
     }
 
-    /// This host, then the account's hosts in the order they were linked, then the SSH hosts
-    /// no account host was installed on, as the core lists them.
+    /// The account's hosts as the core lists them, without an address still being set up.
+    pub fn linked_hosts(&self) -> impl Iterator<Item = (&str, &HostRow)> {
+        (self.reads.hosts.iter()).filter_map(|host| Some((host.id.as_deref()?, host)))
+    }
+
+    /// This host, then the account's hosts in the order they were linked.
     pub fn host_choices(&self) -> Vec<HostOption> {
-        let listed = self.reads.hosts.iter().filter_map(|host| {
-            let (choice, kind) = match (&host.id, &host.ssh) {
-                (Some(key), _) => (HostChoice::Account(key.clone()), self.host_kind_by_key(key)),
-                (None, Some(alias)) => (HostChoice::Ssh(alias.clone()), HostKind::Server),
-                (None, None) => return None,
-            };
-            Some(HostOption {
-                choice,
-                label: host.name.clone().into(),
-                kind,
-            })
+        let listed = self.linked_hosts().map(|(key, host)| HostOption {
+            choice: HostChoice::Account(key.to_owned()),
+            label: host.name.clone().into(),
+            kind: self.host_kind_by_key(key),
         });
         std::iter::once(HostOption {
             choice: HostChoice::This,
@@ -379,16 +378,9 @@ impl Workbench {
 
     /// The host in front, as the core's layout says.
     pub fn chosen_host(&self) -> HostChoice {
-        if let Some(key) = self
-            .this_view()
+        (self.this_view())
             .and_then(|view| view.layout.chosen_host.clone())
-        {
-            return HostChoice::Account(key);
-        }
-        match self.strip() {
-            Some(Strip::Host(alias)) => HostChoice::Ssh(alias),
-            _ => HostChoice::This,
-        }
+            .map_or(HostChoice::This, HostChoice::Account)
     }
 
     /// The home folder of the host at `place`, once its core has said it.
@@ -676,8 +668,7 @@ impl Workbench {
     }
 
     /// Sets Sikemux up on the SSH host `alias` as `set_up` says, over the person's own ssh;
-    /// its row says how it goes. When it ends short a toast says why, and when it brings the
-    /// alias onto a linked host with its terminals in front, the window moves to that host.
+    /// its pane says how it goes, and a toast says how it ended.
     pub fn set_up_host(
         &mut self,
         alias: &str,
@@ -688,6 +679,7 @@ impl Workbench {
         let params = InstallParams {
             alias: alias.clone(),
             work: set_up,
+            at: self.strip_here(),
         };
         cx.spawn(async move |bench, cx| {
             let here = core::Target::here(&asks);
@@ -723,32 +715,10 @@ impl Workbench {
                             cx,
                         );
                     }
-                    bench.feeds.following = Some(alias.clone());
-                    bench.follow_folded(cx);
                 }
             });
         })
         .detach();
-    }
-
-    /// Moves the window to the linked host the SSH host just set up became, once the core lists
-    /// it as one, when that SSH host's terminals are in front.
-    pub(crate) fn follow_folded(&mut self, cx: &mut Context<Self>) {
-        let Some(alias) = self.feeds.following.clone() else {
-            return;
-        };
-        if self.strip() != Some(Strip::Host(alias.clone())) {
-            self.feeds.following = None;
-            return;
-        }
-        let linked = (self.reads.hosts.iter())
-            .find(|host| host.id.is_some() && host.ssh.as_deref() == Some(alias.as_str()))
-            .and_then(|host| host.id.clone());
-        let Some(key) = linked else {
-            return;
-        };
-        self.feeds.following = None;
-        self.choose_host(HostChoice::Account(key), cx);
     }
 
     /// Takes a set-up that stopped short off `alias`'s row.
@@ -952,41 +922,6 @@ impl Workbench {
         .detach();
     }
 
-    /// Appends a `Host` block for `alias` to ~/.ssh/config and opens the file on it, or on the
-    /// block already there.
-    pub fn add_ssh_host(&mut self, alias: String, cx: &mut Context<Self>) {
-        if self.reads.ssh_hosts.iter().any(|host| host.alias == alias) {
-            return self.edit_ssh_config(Some(alias), cx);
-        }
-        let file = core::Target::here(&self.asks).request_typed::<call::SshConfigFile>(NoParams {});
-        cx.spawn(async move |bench, cx| {
-            let added = match file.await {
-                Ok(path) => {
-                    let written = path.clone();
-                    let line = cx
-                        .background_executor()
-                        .spawn(async move { append_ssh_host(Path::new(&written), &alias) })
-                        .await;
-                    line.map(|line| (path, line))
-                        .map_err(|error| error.to_string())
-                }
-                Err(error) => Err(error.to_string()),
-            };
-            let _ = bench.update(cx, |bench, cx| match added {
-                Ok((path, line)) => {
-                    core::Target::here(&bench.asks)
-                        .answer::<call::SshHosts>(crate::reads::Read::SshHosts, NoParams {});
-                    bench.open_ssh_config(path, line, cx);
-                }
-                Err(error) => bench.notify(
-                    toast::error(t!("No host added: {error}", error = error)),
-                    cx,
-                ),
-            });
-        })
-        .detach();
-    }
-
     fn open_ssh_config(&mut self, path: String, line: u32, cx: &mut Context<Self>) {
         self.choose_host(HostChoice::This, cx);
         let at = crate::editor::OpenAt {
@@ -1088,7 +1023,6 @@ impl Workbench {
                     self.feeds.host(&key).is_some_and(|feed| feed.reached),
                     HostChoice::Account(key),
                 )),
-                HostChoice::Ssh(_) => None,
             })
             .collect()
     }
@@ -1341,34 +1275,4 @@ fn named(device: String) -> String {
     } else {
         device
     }
-}
-
-/// Writes a `Host` block for `alias` at the end of the SSH config at `path`, making the file if
-/// there is none, and gives the line its `Host` is on, from 0.
-fn append_ssh_host(path: &Path, alias: &str) -> std::io::Result<u32> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(error) => return Err(error),
-    };
-    let mut before = String::new();
-    if !text.is_empty() && !text.ends_with('\n') {
-        before.push('\n');
-    }
-    if !text.trim().is_empty() {
-        before.push('\n');
-    }
-    let line = (text.matches('\n').count() + before.matches('\n').count()) as u32;
-    if let Some(folder) = path.parent() {
-        std::fs::create_dir_all(folder)?;
-    }
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)?;
-    std::io::Write::write_all(
-        &mut file,
-        format!("{before}Host {alias}\n    HostName {alias}\n").as_bytes(),
-    )?;
-    Ok(line)
 }

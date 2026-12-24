@@ -10,7 +10,7 @@ use sikemux_wire::protocol::SessionId;
 
 use crate::agents::limits::limits;
 use crate::agents::rows::AgentRow;
-use crate::agents::terminal_pages::{ssh_page, terminals_page};
+use crate::agents::terminal_pages::terminals_page;
 use crate::hosts::Place;
 use crate::icons::Icon;
 use crate::rail::{Rail, RailWidth};
@@ -44,7 +44,7 @@ pub(crate) mod searched;
 pub mod settled;
 pub mod setup;
 pub(crate) mod tags;
-mod terminal_pages;
+pub(crate) mod terminal_pages;
 pub(crate) mod tree;
 
 pub use agent_row::counts;
@@ -102,16 +102,15 @@ pub(crate) fn page_body() -> gpui_kit::Div {
 }
 
 fn page_panel(bench: &Workbench, page: TabRailPage, cx: &mut Context<Workbench>) -> AnyElement {
-    match (page, bench.chosen_host()) {
-        (TabRailPage::Files, _) => page_body()
+    match page {
+        TabRailPage::Files => page_body()
             .child(files_header(bench, cx))
             .child(crate::files::page(bench, cx))
             .into_any_element(),
-        (TabRailPage::Terminals, _) => terminals_page(bench, cx),
-        (TabRailPage::Pages, _) => crate::pages::list::page(bench, cx),
-        (TabRailPage::Mods, _) => crate::mods::list::page(bench, cx),
-        (TabRailPage::Agents, crate::hosts::HostChoice::Ssh(alias)) => ssh_page(bench, alias, cx),
-        (TabRailPage::Agents, _) => agents_page(bench, cx),
+        TabRailPage::Terminals => terminals_page(bench, cx),
+        TabRailPage::Pages => crate::pages::list::page(bench, cx),
+        TabRailPage::Mods => crate::mods::list::page(bench, cx),
+        TabRailPage::Agents => agents_page(bench, cx),
     }
 }
 
@@ -301,17 +300,6 @@ fn agents_page(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
                 )
                 .child(
                     new_row(
-                        "new-terminal",
-                        Icon::Terminal,
-                        t!("New terminal"),
-                        actions::NewTerminal::ID,
-                        cx,
-                    )
-                    .children(elsewhere_chip("new-terminal-copy", bench, cx))
-                    .on_click(cx.listener(|bench, _, _, cx| bench.new_terminal(cx))),
-                )
-                .child(
-                    new_row(
                         "new-browser",
                         Icon::Globe,
                         t!("New browser"),
@@ -397,7 +385,7 @@ pub(crate) fn folding(
     )
 }
 
-fn elsewhere_chip(
+pub(crate) fn elsewhere_chip(
     id: &'static str,
     bench: &Workbench,
     cx: &Context<Workbench>,

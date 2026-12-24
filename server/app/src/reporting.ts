@@ -1,4 +1,4 @@
-import { useAuth } from "@clerk/react";
+import { useAppAuth } from "./auth/context.tsx";
 import { externalValue, useExternalValue } from "@shared/lib/externalValue";
 import { useEffect } from "react";
 import type { ErrorInfo } from "react";
@@ -73,7 +73,7 @@ export const rootOptions: RootOptions = reporting
 
 /** Marks what is reported as the signed-in account's, by a pseudonym. */
 export function ReportedAccount() {
-  const { userId } = useAuth();
+  const { userId } = useAppAuth();
   const on = useCrashReportsShared();
   useEffect(() => {
     if (on) void sentry?.then((loaded) => loaded.setAccount(userId ?? null));

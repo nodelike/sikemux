@@ -6,16 +6,17 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import com.nodelike.sikemux.core.ChatDetail
 import com.nodelike.sikemux.core.ChatMessage
 import com.nodelike.sikemux.core.ChatPart
 import com.nodelike.sikemux.core.ChatRole
 import com.nodelike.sikemux.core.PartTree
-import com.nodelike.sikemux.core.SubagentCard
-import com.nodelike.sikemux.core.SubagentState
 import com.nodelike.sikemux.core.WhyChip
+import com.nodelike.sikemux.core.normalized
 import com.nodelike.sikemux.design.SikemuxTheme
 import com.nodelike.sikemux.haptics.Haptics
 
@@ -37,20 +38,10 @@ fun MessageRow(
                 onShowAll = { callbacks.onShowTeamAll(look.teamId) },
                 onOpenAgent = callbacks.onOpenAgent,
                 crew = ctx.crew,
+                detail = ctx.detail,
             )
         }
-        if (look.summary != null) {
-            WorkSummaryRow(
-                tookMs = look.summary.took,
-                calls = look.summary.calls,
-                thought = look.summary.thought,
-                open = look.workOpen,
-                provider = ctx.provider,
-                chief = ctx.chief,
-                onToggle = { callbacks.onToggleWork(look.summary.id) },
-                face = ctx.face,
-            )
-        }
+        WorkFoldBlock(look = look, ctx = ctx, callbacks = callbacks)
         if (!look.hidden) {
             val message = entry.message
             when {
@@ -94,6 +85,7 @@ private fun AssistantMessageRow(
                 message.parts.mapIndexedNotNull { idx, p -> if (idx in shownIdx) p.partId else null }.toHashSet()
             }
         }
+    val tucked = remember(message.parts, message.fold, look.underLine) { tuckedParts(message, look.underLine) }
     val whyChips = remember(message.chips, ctx.agentId) { WhyLink.forChat(message.chips.orEmpty(), ctx.agentId) }
     val rowCrew = remember(ctx.crew, message.named) { ctx.crew.naming(message.named.orEmpty()) }
     val restoredMap = ctx.leftOutRestored[message.id]
@@ -108,9 +100,10 @@ private fun AssistantMessageRow(
                 },
     ) {
         MessagePartsColumn(
-            id = message.id,
             parts = shownParts,
             apart = apart,
+            tucked = tucked,
+            verbChars = look.verbChars,
             live = look.live,
             restored = restoredMap,
             rowCrew = rowCrew,
@@ -132,11 +125,32 @@ private fun AssistantMessageRow(
     }
 }
 
+// The parts of a row that hang off its work's line where the line is open: what it would fold, and the calls that
+// failed among them.
+private fun tuckedParts(
+    message: ChatMessage,
+    underLine: Boolean,
+): Set<String> {
+    if (!underLine) return emptySet()
+    val shown = message.fold?.shown?.mapTo(HashSet()) { it.toInt() }
+    return message.parts
+        .filterIndexed { index, part ->
+            val folds = if (shown == null) ChatDetailFolding.partTuckedWhileLive(part) else index !in shown
+            folds || (part is ChatPart.Tool && ChatDetailFolding.isToolFailure(part))
+        }
+        .mapTo(HashSet()) { it.partId }
+}
+
+// Keeps what the agent says clear of the work above and below it, which is often a message of its own.
+private val PROSE_GAP = 6.dp
+private val PROSE_TOP_AFTER_PART = 10.dp
+
 @Composable
-fun MessagePartsColumn(
-    id: String,
+private fun MessagePartsColumn(
     parts: List<ChatPart>,
     apart: Set<String>,
+    tucked: Set<String>,
+    verbChars: Int,
     live: Boolean,
     restored: Map<String, PartTree>?,
     rowCrew: TranscriptCrew,
@@ -145,46 +159,35 @@ fun MessagePartsColumn(
     callbacks: MessageRowCallbacks,
 ) {
     val groups =
-        remember(parts, apart, restored) {
-            PartGroup.of(parts, apart).filter { group ->
-                group !is PartGroup.Single || partHasVisibleContent(group.part, restored)
-            }
+        remember(parts, apart, tucked, restored) {
+            PartGroup.of(parts.filter { partHasVisibleContent(it, restored) }, apart, tucked)
         }
     val mdCallbacks =
         remember(callbacks, ctx.core, ctx.fileCache) { callbacks.markdownCallbacks(ctx) }
+    val scope =
+        remember(ctx, callbacks, mdCallbacks, rowCrew, whyChips, verbChars) {
+            TraceScope(ctx, callbacks, mdCallbacks, rowCrew, whyChips, verbWidth(verbChars))
+        }
 
     Column(modifier = Modifier.fillMaxWidth()) {
         groups.forEachIndexed { index, group ->
             val isLast = live && index == groups.lastIndex
             when (group) {
-                is PartGroup.Tools ->
-                    ToolGroupView(
-                        id = "$id/${group.id}",
-                        parts = group.parts,
-                        live = isLast,
-                        provider = ctx.provider,
-                        crew = rowCrew,
-                        isFoldOpen = ctx.isFoldOpen,
-                        setFold = ctx.setFold,
-                        loadDetail = ctx.loadToolDetail,
-                        onOpenAgent = callbacks.onOpenAgent,
-                        onOpenImage = callbacks.onOpenImage,
-                    )
+                is PartGroup.Trace ->
+                    TraceGroup(group = group, live = isLast, scope = scope) { part ->
+                        SinglePartView(part = part, last = false, restored = restored, scope = scope)
+                    }
                 is PartGroup.Pages -> PageCardView(group.pages, callbacks.onOpenArtifact, ctx.core, ctx.fileCache)
                 is PartGroup.Deliverables -> DeliverableCardView(group.id, group.set, ctx, callbacks)
                 is PartGroup.Single -> {
-                    val topPad =
-                        if (index > 0 && group.part is ChatPart.Text && group.part.text.isNotBlank()) 10.dp else 0.dp
+                    val prose = group.part is ChatPart.Text && group.part.text.isNotBlank()
+                    val topPad = if (index > 0) PROSE_TOP_AFTER_PART else PROSE_GAP
                     SinglePartView(
                         part = group.part,
                         last = isLast,
                         restored = restored,
-                        rowCrew = rowCrew,
-                        whyChips = whyChips,
-                        ctx = ctx,
-                        mdCallbacks = mdCallbacks,
-                        callbacks = callbacks,
-                        modifier = Modifier.padding(top = topPad),
+                        scope = scope,
+                        modifier = if (prose) Modifier.padding(top = topPad, bottom = PROSE_GAP) else Modifier,
                     )
                 }
             }
@@ -197,56 +200,34 @@ private fun SinglePartView(
     part: ChatPart,
     last: Boolean,
     restored: Map<String, PartTree>?,
-    rowCrew: TranscriptCrew,
-    whyChips: List<WhyChip>,
-    ctx: TranscriptRowContext,
-    mdCallbacks: MarkdownCallbacks,
-    callbacks: MessageRowCallbacks,
+    scope: TraceScope,
     modifier: Modifier = Modifier,
 ) {
+    val ctx = scope.ctx
     val palette = SikemuxTheme.palette
     Box(modifier = modifier.fillMaxWidth()) {
         when (part) {
             is ChatPart.Text ->
-                if (partHasVisibleContent(part, restored)) {
-                    ProsePartView(
-                        partId = part.id,
-                        text = part.text,
-                        tree = restored?.get(part.id) ?: part.md,
-                        last = last,
-                        style = ProseStyle.reply(palette),
-                        rowCrew = rowCrew,
-                        whyChips = whyChips,
-                        ctx = ctx,
-                        mdCallbacks = mdCallbacks,
-                    )
-                }
-            is ChatPart.Thought -> {
-                val words = part.text.trim()
-                if (words.isNotEmpty()) {
-                    ProsePartView(
-                        partId = part.id,
-                        text = words,
-                        tree = part.md,
-                        last = last,
-                        style = ProseStyle.thought(palette),
-                        rowCrew = rowCrew,
-                        whyChips = whyChips,
-                        ctx = ctx,
-                        mdCallbacks = mdCallbacks,
-                        modifier = Modifier.padding(vertical = 6.dp),
-                    )
-                }
-            }
-            is ChatPart.Subagent -> SubagentPartItem(part.subagent, rowCrew, ctx, callbacks)
-            is ChatPart.Notice -> NoticeOrSubagentPart(part, rowCrew, ctx, callbacks)
+                ProsePartView(
+                    partId = part.id,
+                    text = part.text,
+                    tree = restored?.get(part.id) ?: part.md,
+                    last = last,
+                    style = ProseStyle.reply(palette),
+                    rowCrew = scope.crew,
+                    whyChips = scope.whyChips,
+                    ctx = ctx,
+                    mdCallbacks = scope.mdCallbacks,
+                )
+            is ChatPart.Notice -> NoticeOrSubagentPart(part, scope)
             is ChatPart.Tasks -> EndedTasksRow(tasks = part.tasks)
-            is ChatPart.Content -> ContentBlockView(part.content, ctx.core, ctx.fileCache, callbacks.onOpenImage)
+            is ChatPart.Content -> ContentBlockView(part.content, ctx.core, ctx.fileCache, scope.callbacks.onOpenImage)
             is ChatPart.AgentNotice -> AgentNoticeRow(part.notice, ctx)
             is ChatPart.Account -> AccountMoveRow(part.move)
             is ChatPart.ContextHandoff -> ContextHandoffRow(part.handoff)
-            is ChatPart.Tool -> part.gif?.let { GifPartView(it) } ?: SentToolPartView(part, rowCrew, ctx, mdCallbacks)
-            is ChatPart.Rotation, is ChatPart.Unknown -> Unit
+            is ChatPart.Tool ->
+                part.gif?.let { GifPartView(it) } ?: SentToolPartView(part, scope.crew, ctx, scope.mdCallbacks)
+            is ChatPart.Thought, is ChatPart.Subagent, is ChatPart.Rotation, is ChatPart.Unknown -> Unit
         }
     }
 }
@@ -255,6 +236,7 @@ private fun partHasVisibleContent(
     part: ChatPart,
     restored: Map<String, PartTree>?,
 ): Boolean {
+    if (part is ChatPart.Thought) return part.text.isNotBlank()
     if (part !is ChatPart.Text) return true
     val tree = restored?.get(part.id) ?: part.md
     return tree?.blocks?.isNotEmpty() ?: part.text.isNotBlank()
@@ -273,7 +255,9 @@ private fun ProsePartView(
     mdCallbacks: MarkdownCallbacks,
     modifier: Modifier = Modifier,
 ) {
-    if (last) ctx.markWatched(partId, true)
+    LaunchedEffect(partId, last) {
+        if (last) ctx.markWatched(partId, true)
+    }
     LongMarkdownText(
         id = partId,
         text = text,
@@ -294,16 +278,15 @@ private fun ProsePartView(
 @Composable
 private fun NoticeOrSubagentPart(
     part: ChatPart.Notice,
-    rowCrew: TranscriptCrew,
-    ctx: TranscriptRowContext,
-    callbacks: MessageRowCallbacks,
+    scope: TraceScope,
 ) {
+    val ctx = scope.ctx
     val card = part.notice.subagent?.let { ctx.subagentLookup(it) }
     if (card != null) {
-        SubagentPartItem(card, rowCrew, ctx, callbacks)
+        TraceSubagentRow(card = card, scope = scope)
     } else {
         val key = FoldKeys.notice(part.id)
-        val open = ctx.isFoldOpen(key, false)
+        val open = ctx.isFoldOpen(key, ctx.detail.normalized() == ChatDetail.FULL)
         TaskNoticeRow(notice = part.notice, open = open, onToggle = { ctx.setFold(key, !open) })
     }
 }
@@ -317,7 +300,7 @@ private fun SentToolPartView(
 ) {
     val sent = part.sent ?: return
     val key = FoldKeys.sent(part.id)
-    val open = ctx.isFoldOpen(key, false)
+    val open = ctx.isFoldOpen(key, ctx.detail.normalized() == ChatDetail.FULL)
     SentInterAgentLine(
         row = part.tool.row,
         sent = sent,
@@ -326,38 +309,5 @@ private fun SentToolPartView(
         open = open,
         onToggle = { ctx.setFold(key, !open) },
         mdCallbacks = mdCallbacks,
-    )
-}
-
-@Composable
-private fun SubagentPartItem(
-    card: SubagentCard,
-    rowCrew: TranscriptCrew,
-    ctx: TranscriptRowContext,
-    callbacks: MessageRowCallbacks,
-) {
-    val key = FoldKeys.subagent(card.sessionId)
-    val open = ctx.isFoldOpen(key, false)
-    SubagentCardRow(
-        subagent = card,
-        provider = ctx.provider,
-        subagentRows = ctx.subagentRows[card.sessionId].orEmpty(),
-        open = open,
-        onToggle = { ctx.setFold(key, !open) },
-        onOpenSubagentChat = callbacks.onOpenSubagent,
-        expandedContent = { rows ->
-            val flattened = remember(rows) { rows.flatMap { it.parts } }
-            MessagePartsColumn(
-                id = "subagent/${card.sessionId}",
-                parts = flattened,
-                apart = emptySet(),
-                live = card.state == SubagentState.RUNNING,
-                restored = null,
-                rowCrew = rowCrew,
-                whyChips = emptyList(),
-                ctx = ctx,
-                callbacks = callbacks,
-            )
-        },
     )
 }

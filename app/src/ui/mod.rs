@@ -1,6 +1,24 @@
 //! The shared component set. Screens are built from these; one a screen needs
 //! that is missing belongs here, once.
 
+/// A program the build made of `assets/shaders/<name>.wgsl`, for `Window::paint_raw_shader`.
+macro_rules! shader_program {
+    ($name:literal) => {
+        gpui::RawShaderProgram {
+            name: $name,
+            #[cfg(target_os = "macos")]
+            wgsl: "",
+            #[cfg(not(target_os = "macos"))]
+            wgsl: include_str!(concat!(env!("OUT_DIR"), "/shaders/", $name, ".wgsl")),
+            #[cfg(target_os = "macos")]
+            msl: include_str!(concat!(env!("OUT_DIR"), "/shaders/", $name, ".metal")),
+            #[cfg(not(target_os = "macos"))]
+            msl: "",
+        }
+    };
+}
+pub(crate) use shader_program;
+
 pub mod clock;
 mod controls;
 pub(crate) mod dialog;
@@ -24,7 +42,7 @@ pub mod selectable;
 pub mod shimmer;
 pub mod sign_in;
 pub(crate) mod slice_state;
-mod state_mark;
+pub(crate) mod state_mark;
 mod stepper;
 pub mod time;
 pub mod welcome_dots;
@@ -44,20 +62,24 @@ pub use floats::{
 };
 pub use gpui_clicks::Clicks;
 pub(crate) use lists::relist;
-pub use lists::{close_button, gives_way, hover_actions, tab_height, Group, Row, Tab, ROW};
+pub use lists::{
+    close_button, gives_way, hover_actions, tab_height, with_buttons, with_menu, Group, Row, Tab,
+    ROW,
+};
 pub use model_name::model_name;
 pub use pane::{floating_panel, notice_bar, pane, pane_frame, pane_title, PaneHeader, AGENT_INSET};
 pub(crate) use pinned_foot::pinned_foot;
 pub use select::{select, select_across, Pick};
-pub use state_mark::{status_mark, turn_mark, turn_time};
+pub use state_mark::{speaker_mark, status_mark, turn_mark, turn_time, twinkle};
 pub use stepper::stepper;
 
 use std::f32::consts::TAU;
 
 use gpui_kit::{
     canvas, div, img, point, px, svg, AnyElement, App, Context, Div, ElementId, FontWeight,
-    HighlightStyle, Hsla, InteractiveElement, IntoElement, ObjectFit, ParentElement, PathBuilder,
-    Render, SharedString, Stateful, Styled, StyledImage, StyledText, Svg, Window,
+    HighlightStyle, Hsla, ImageSource, Img, InteractiveElement, IntoElement, ObjectFit,
+    ParentElement, PathBuilder, Render, SharedString, Stateful, Styled, StyledImage, StyledText,
+    Svg, Window,
 };
 
 use sikemux_view::workspace::AgentFace;
@@ -258,6 +280,16 @@ pub fn still_mark(
     }
 }
 
+/// A person's picture, cropped to a circle. GPUI clips a parent to its rectangle only, so
+/// the picture has to round itself.
+pub fn photo(source: impl Into<ImageSource>, size: f32) -> Img {
+    gpui_kit::img(source)
+        .size(px(size))
+        .flex_none()
+        .rounded_full()
+        .object_fit(ObjectFit::Cover)
+}
+
 /// Someone's initials on a colour of their own, picked by `key` when there is one, else
 /// their name, as today's history and code host draw people without a picture.
 pub fn initials(name: &str, key: &str, size: f32, cx: &App) -> Div {
@@ -320,7 +352,7 @@ pub fn org_mark(name: &str, id: &str, size: f32, cx: &App) -> Div {
             .rounded(theme::radius_2())
             .overflow_hidden()
             .child(
-                img(logo)
+                img(crate::picture::sharp_cover(logo, size))
                     .size_full()
                     .rounded(theme::radius_2())
                     .object_fit(ObjectFit::Cover),
@@ -346,7 +378,9 @@ pub fn org_role_name(role: sikemux_view::device::OrgRole) -> &'static str {
     match role {
         sikemux_view::device::OrgRole::Owner => t!("Owner"),
         sikemux_view::device::OrgRole::Admin => t!("Admin"),
-        sikemux_view::device::OrgRole::User => t!("Member"),
+        sikemux_view::device::OrgRole::ProjectManager => t!("Project manager"),
+        sikemux_view::device::OrgRole::Member => t!("Member"),
+        sikemux_view::device::OrgRole::Guest => t!("Guest"),
     }
 }
 
@@ -358,7 +392,10 @@ pub fn plan_lapsed_mark(size: f32, cx: &App) -> Svg {
 /// A page's site icon, or a globe while the page has none.
 pub fn favicon(site: Option<std::sync::Arc<gpui_kit::Image>>, size: f32, cx: &App) -> AnyElement {
     match site {
-        Some(site) => img(site).size(px(size)).flex_none().into_any_element(),
+        Some(site) => img(crate::picture::sharp_contain(site, size))
+            .size(px(size))
+            .flex_none()
+            .into_any_element(),
         None => icon(Icon::Globe, size)
             .text_color(Tokens::get(cx).text_tertiary)
             .flex_none()

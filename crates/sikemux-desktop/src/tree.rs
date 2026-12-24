@@ -79,8 +79,33 @@ pub struct StoredSnapshot {
 }
 
 impl StoredSnapshot {
+    pub fn state_id(&self) -> String {
+        format!("s{}", self.generation)
+    }
+
     pub fn token_for(&self, id: u32) -> String {
         format!("s{}:{id}", self.generation)
+    }
+
+    pub fn validate_state_id(&self, state_id: &str) -> Result<(), String> {
+        let trimmed = state_id.trim();
+        let gen_str = trimmed.strip_prefix('s').ok_or_else(|| {
+            format!(
+                "[stale_state] invalid stateId '{state_id}'; expected s<gen> from desktop state"
+            )
+        })?;
+        let gen: u64 = gen_str.parse().map_err(|_| {
+            format!(
+                "[stale_state] invalid stateId generation in '{state_id}'; expected s<gen> from desktop state"
+            )
+        })?;
+        if gen != self.generation {
+            return Err(format!(
+                "[stale_state] stale stateId '{state_id}' (current snapshot is s{}); call desktop state again before dispatching actions",
+                self.generation
+            ));
+        }
+        Ok(())
     }
 
     pub fn resolve_token(&self, token: &str) -> Result<&AxNode, String> {
@@ -333,6 +358,7 @@ pub fn diff_snapshots(previous: &StoredSnapshot, current: &StoredSnapshot) -> Va
             "fallbackReason": "delta_exceeded_40_percent",
             "baseGeneration": format!("s{}", previous.generation),
             "generation": format!("s{}", current.generation),
+            "stateId": current.state_id(),
             "nodeCount": total,
             "tree": format_tree_text(current),
         });
@@ -344,6 +370,7 @@ pub fn diff_snapshots(previous: &StoredSnapshot, current: &StoredSnapshot) -> Va
         "unchanged": unchanged,
         "baseGeneration": format!("s{}", previous.generation),
         "generation": format!("s{}", current.generation),
+        "stateId": current.state_id(),
         "summary": {
             "added": added,
             "changed": changed,

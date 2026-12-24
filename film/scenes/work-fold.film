@@ -1,0 +1,56 @@
+# A turn's work behind one line, the flat trace it opens onto and one of its calls opened, the
+# same turn in Compact and in Full, then by day. After it a turn still running: its line shut,
+# then opened, then stopped by the person. Last, a turn that waits on a question.
+stage 1440 1280
+window 1440 1280
+replies work-fold.json
+prefer themeId aura-noir
+project storefront shop
+chat Mira
+title "Fix the login button"
+say "On phones the login button is cut off. Fix the layout."
+settle 14
+snap work-fold
+click "edited 2 files, ran 2 commands, 2 more"
+move 1300,820 0.2
+settle 2
+snap work-fold-open
+click "shell, test pnpm"
+move 1300,820 0.2
+settle 2
+snap work-fold-call
+click "shell, test pnpm"
+click "edited 2 files, ran 2 commands, 2 more"
+move 1300,820 0.2
+prefer chatDetail compact
+settle 2
+snap work-fold-compact
+prefer chatDetail full
+settle 2
+snap work-fold-full
+prefer chatDetail quiet
+settle 2
+prefer themeId aura-day
+settle 2
+click "edited 2 files, ran 2 commands, 2 more"
+move 1300,820 0.2
+settle 3
+snap work-fold-light
+click "edited 2 files, ran 2 commands, 2 more"
+move 1300,820 0.2
+prefer themeId aura-noir
+settle 2
+say "Check the signup form for the same width problem."
+settle 8
+snap work-live
+click "Running pnpm"
+move 1300,820 0.2
+settle 2
+snap work-live-open
+click "Running pnpm"
+click "Stop agent"
+settle 14
+snap work-stopped
+say "Should the two forms share one width?"
+settle 8
+snap work-waiting

@@ -3,16 +3,6 @@ title: Databases
 description: "Give coding agents safe read-only or approved write access to PostgreSQL, MySQL, and SQLite databases with Keychain and encrypted vault storage."
 ---
 
-Agents reach the databases you saved by name: they list them, read their tables and run SQL. Each agent gets a connection of its own, read-only unless you switch on **Agents may change data** for that database in **Settings → Connectors**. That page also lists every saved database, with **Remove** beside each.
+Agents can list tables and query saved PostgreSQL, MySQL, and SQLite databases by name. Every connection starts **read-only**; only you can toggle **Agents may change data** or remove a database in **Settings → Connectors**.
 
-## When an agent adds one
-
-An agent can't save a database itself. When it sets one up for you, such as a read-only role, it proposes it instead, and Sikemux asks you first:
-
-1. Sikemux reads the agent's connection URL and tries it. A URL it can't read, a server URL without its password, a server it can't reach or a name you already use goes back to the agent, and you're asked nothing.
-2. A card asks you whether to add it, showing its name, engine, `user@host:port/database` and how many tables it found. It never shows the password.
-3. **Add** saves it, with any password in the Keychain. **Don't add** turns it down.
-
-A database an agent adds opens read-only and agents can't change its data. Only you can change that, in **Settings → Connectors**.
-
-The card goes to you, never to another agent, and you can answer it in the app, on the notch or on your phone.
+Agents cannot save databases themselves: when an agent proposes a connection URL, Sikemux tests it first and shows you a confirmation card with the engine, `user@host:port/database`, and table count (never the password). Clicking **Add** stores credentials in Keychain and your encrypted account vault, read-only by default.

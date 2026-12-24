@@ -1135,28 +1135,32 @@ impl Collisions {
     /// agents its footer names.
     pub fn head_moved(&self, core: &Arc<Core>, project: &str) {
         let (core, project) = (core.clone(), project.to_owned());
-        tokio::task::spawn_blocking(move || {
-            let dir = PathBuf::from(&project);
-            let Ok(repo) = git2::Repository::discover(&dir) else {
-                return;
-            };
-            let at = repo
-                .head()
-                .ok()
-                .and_then(|head| head.target())
-                .map(|id| id.to_string())
-                .unwrap_or_default();
-            let before = core
-                .collisions()
-                .state
-                .locked()
-                .heads
-                .insert(project.clone(), at.clone());
-            if before.is_some_and(|before| before != at) {
-                (core.repo_above().harness_note_repository)(&core, &project, "git.moved");
-            }
-            super::checks::head_moved(&core, &project, &dir);
-        });
+        sikemux_process::lanes::spawn(
+            sikemux_process::lanes::Lane::Git,
+            "collisions.head_moved",
+            move || {
+                let dir = PathBuf::from(&project);
+                let Ok(repo) = git2::Repository::discover(&dir) else {
+                    return;
+                };
+                let at = repo
+                    .head()
+                    .ok()
+                    .and_then(|head| head.target())
+                    .map(|id| id.to_string())
+                    .unwrap_or_default();
+                let before = core
+                    .collisions()
+                    .state
+                    .locked()
+                    .heads
+                    .insert(project.clone(), at.clone());
+                if before.is_some_and(|before| before != at) {
+                    (core.repo_above().harness_note_repository)(&core, &project, "git.moved");
+                }
+                super::checks::head_moved(&core, &project, &dir);
+            },
+        );
     }
 }
 
@@ -1337,11 +1341,14 @@ fn uncommitted(path: &Path, text: &str) -> Option<HashSet<u64>> {
 }
 
 fn off_thread(work: impl FnOnce() + Send + 'static) {
-    match tokio::runtime::Handle::try_current() {
-        Ok(runtime) => {
-            runtime.spawn_blocking(work);
-        }
-        Err(_) => work(),
+    if tokio::runtime::Handle::try_current().is_ok() {
+        sikemux_process::lanes::spawn(
+            sikemux_process::lanes::Lane::Git,
+            "collisions.off_thread",
+            work,
+        );
+    } else {
+        work();
     }
 }
 
@@ -1463,11 +1470,15 @@ pub fn settle(core: &Arc<Core>) {
     }
     if !unclaimed.is_empty() {
         let core = core.clone();
-        tokio::task::spawn_blocking(move || {
-            for change in unclaimed {
-                core.collisions().unclaimed(&core, change);
-            }
-        });
+        sikemux_process::lanes::spawn(
+            sikemux_process::lanes::Lane::Git,
+            "collisions.unclaimed",
+            move || {
+                for change in unclaimed {
+                    core.collisions().unclaimed(&core, change);
+                }
+            },
+        );
     }
     if publish {
         core.changed(What::View);

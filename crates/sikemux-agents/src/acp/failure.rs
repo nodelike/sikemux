@@ -9,24 +9,194 @@ use serde_json::{json, Value};
 
 pub const LOST_CONNECTION: &str = "Lost the connection to the model provider";
 
-/// Words an agent's error uses when the network, not the request, was at fault.
-const CONNECTION_WORDS: [&str; 11] = [
+/// Words an agent's error uses when the network or transport, not the request or account, was at fault.
+const CONNECTION_WORDS: &[&str] = &[
     "connection error",
     "connection refused",
     "connection reset",
+    "connection timed out",
+    "connection dropped",
+    "connection aborted",
+    "connection lost",
+    "connection closed by",
+    "connection closed before",
+    "connection was closed",
+    "closed network connection",
+    "peer closed connection",
+    "server closed idle connection",
+    "lost the connection",
     "econnreset",
     "econnrefused",
+    "econnaborted",
+    "ehostunreach",
+    "enetunreach",
+    "enetdown",
+    "ehostdown",
     "enotfound",
     "etimedout",
+    "epipe",
+    "eai_again",
+    "eai_noname",
+    "broken pipe",
     "fetch failed",
     "no such host",
+    "no route to host",
     "socket hang up",
     "network is unreachable",
+    "network error",
+    "network changed",
+    "network issue connecting to the server",
+    "err_network",
+    "err_internet_disconnected",
+    "err_connection_",
+    "err_name_not_resolved",
+    "unexpected eof",
+    "early eof",
+    "error reading a body from connection",
+    "tls handshake",
+    "handshake timeout",
+    "remote error: tls",
+    "ssl_error",
+    "i/o timeout",
+    "io timeout",
+    "connect timeout",
+    "read timeout",
+    "client.timeout exceeded",
+    "context deadline exceeded",
+    "dial tcp",
+    "dial udp",
+    "temporary failure in name resolution",
+    "name resolution",
+    "dns error",
+    "dns lookup",
+    "failed to lookup address",
+    "getaddrinfo",
+    "http2: client connection lost",
+    "http2: server sent goaway",
+    "stream error:",
+    "transport is closing",
+    "error sending request for url",
+    "client error (connect)",
+    "wsarecv",
+    "wsasend",
 ];
 
+/// Words that identify auth, quota/billing, invalid request, or policy errors that must never
+/// be retried as transient network errors.
+const NON_NETWORK_WORDS: &[&str] = &[
+    "unauthorized",
+    "forbidden",
+    "unauthenticated",
+    "permission_denied",
+    "validation_required",
+    "verify your account",
+    "authentication_failed",
+    "failed to authenticate",
+    "invalid api key",
+    "invalid_api_key",
+    "api key not valid",
+    "please run /login",
+    "claude auth login",
+    "oauth token has expired",
+    "oauth token expired",
+    "login reached its time limit",
+    "auth required",
+    "resource_exhausted",
+    "quota_exhausted",
+    "quota exceeded",
+    "insufficient_quota",
+    "rate limit",
+    "rate_limit",
+    "too many requests",
+    "payment is past due",
+    "usage limit",
+    "out of usage",
+    "out of extra usage",
+    "billing",
+    "invalid_argument",
+    "bad request",
+    "invalid request",
+    "prompt is too long",
+    "context length",
+    "context_length_exceeded",
+    "model not found",
+    "unknown model key",
+    "content_filter",
+    "policy violation",
+    "blocked by policy",
+    "safety filter",
+];
+
+const NON_NETWORK_HTTP_STATUSES: &[&str] = &[
+    "code 400",
+    "code: 400",
+    "code=400",
+    "status 400",
+    "status: 400",
+    "status=400",
+    "error 400",
+    "http 400",
+    "(400)",
+    "400 bad request",
+    "code 401",
+    "code: 401",
+    "code=401",
+    "status 401",
+    "status: 401",
+    "status=401",
+    "error 401",
+    "http 401",
+    "(401)",
+    "401 unauthorized",
+    "code 402",
+    "code: 402",
+    "code=402",
+    "status 402",
+    "status: 402",
+    "status=402",
+    "error 402",
+    "http 402",
+    "(402)",
+    "code 403",
+    "code: 403",
+    "code=403",
+    "status 403",
+    "status: 403",
+    "status=403",
+    "error 403",
+    "http 403",
+    "(403)",
+    "403 forbidden",
+    "code 429",
+    "code: 429",
+    "code=429",
+    "status 429",
+    "status: 429",
+    "status=429",
+    "error 429",
+    "http 429",
+    "(429)",
+    "429 too many",
+];
+
+pub fn sounds_non_network(said: &str) -> bool {
+    let lower = said.to_lowercase();
+    NON_NETWORK_WORDS.iter().any(|word| lower.contains(word))
+        || NON_NETWORK_HTTP_STATUSES
+            .iter()
+            .any(|status| lower.contains(status))
+}
+
 pub fn sounds_offline(said: &str) -> bool {
-    let said = said.to_lowercase();
-    CONNECTION_WORDS.iter().any(|words| said.contains(words))
+    let lower = said.to_lowercase();
+    if NON_NETWORK_WORDS.iter().any(|word| lower.contains(word))
+        || NON_NETWORK_HTTP_STATUSES
+            .iter()
+            .any(|status| lower.contains(status))
+    {
+        return false;
+    }
+    CONNECTION_WORDS.iter().any(|words| lower.contains(words))
 }
 
 /// Whether `said` says the CLI no longer has the saved conversation/session to resume.
@@ -38,6 +208,18 @@ pub fn session_gone(said: &str) -> bool {
         || lower.contains("no session found")
         || lower.contains("thread not found")
         || lower.contains("no rollout found for thread id")
+        || missing_trajectory(&lower)
+}
+
+fn missing_trajectory(lower: &str) -> bool {
+    let trajectory = lower.contains("failed to ensure trajectory loaded")
+        || lower.contains("failed to load trajectory")
+        || lower.contains("load trajectory");
+    trajectory
+        && (lower.contains("no such file or directory")
+            || lower.contains("cannot find the file")
+            || lower.contains("cannot find the path")
+            || lower.contains("trajectory not found"))
 }
 
 /// Text Claude Code shows instead of an answer when the account is out of
@@ -57,13 +239,35 @@ const USAGE_LIMIT_PREFIXES: [&str; 12] = [
     "Your seat type doesn't include extra usage",
 ];
 
-/// Whether `said` is the text Claude Code writes in place of an answer when the account is out
-/// of usage.
+/// Whether `said` is a usage-limit message written in place of an answer (Claude Code's
+/// synthetic limit lines or provider third-party/plan usage limit walls).
 pub fn out_of_usage(said: &str) -> bool {
-    let said = said.trim_start();
-    USAGE_LIMIT_PREFIXES
+    let trimmed = said.trim_start();
+    if USAGE_LIMIT_PREFIXES
         .iter()
-        .any(|prefix| said.starts_with(prefix))
+        .any(|prefix| trimmed.starts_with(prefix))
+    {
+        return true;
+    }
+    let lower = trimmed.to_lowercase();
+    lower.contains("usage limit reached")
+        || lower.contains("usage limit exceeded")
+        || lower.contains("third-party usage limit")
+}
+
+/// Whether `said` says the provider rejected the turn for missing or expired authentication.
+pub fn sounds_auth_required(said: &str) -> bool {
+    let lower = said.to_lowercase();
+    [
+        "authentication required",
+        "not authenticated",
+        "sign in required",
+        "sign-in required",
+        "unauthenticated",
+        "auth required",
+    ]
+    .iter()
+    .any(|sign| lower.contains(sign))
 }
 
 /// What another agent is told of one a usage limit stopped. Agents never see limits, reset times
@@ -194,7 +398,82 @@ mod tests {
         assert!(sounds_offline(
             "dial tcp: lookup daily-cloudcode-pa.googleapis.com: no such host"
         ));
+        assert!(sounds_offline(
+            r#"agent executor error: generating and executing: request failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse": dial tcp [2001:4860:4844:400::]:443: connect: no route to host"#
+        ));
+        assert!(sounds_offline(
+            "connect: network is unreachable (ENETUNREACH)"
+        ));
+        assert!(sounds_offline(
+            "write tcp 10.0.0.2:54321->1.2.3.4:443: broken pipe"
+        ));
+        assert!(sounds_offline("net/http: TLS handshake timeout"));
+        assert!(sounds_offline("read tcp: i/o timeout"));
+        assert!(sounds_offline("unexpected EOF while reading stream"));
+        assert!(sounds_offline("http2: client connection lost"));
+        assert!(sounds_offline("Lost the connection to the model provider"));
+        assert!(sounds_offline(
+            "⚠ There was a network issue connecting to the server, please try again."
+        ));
+
         assert!(!sounds_offline("Invalid request: prompt is too long"));
+        assert!(!sounds_offline("401 Unauthorized: invalid api key"));
+        assert!(!sounds_offline("403 Forbidden: VALIDATION_REQUIRED"));
+        assert!(!sounds_offline("429 RESOURCE_EXHAUSTED: quota exceeded"));
+        assert!(!sounds_offline(
+            "INVALID_ARGUMENT (code 400): Request contains an invalid argument"
+        ));
+        assert!(!sounds_offline("insufficient_quota: billing required"));
+        assert!(!sounds_offline(
+            "400 Bad Request: invalid dial tcp target in user prompt"
+        ));
+        assert!(!sounds_offline(
+            "403 Forbidden: connection refused by organization policy"
+        ));
+    }
+
+    #[test]
+    fn lost_connection_payload_hides_raw_transport_dump_in_details() {
+        let raw = r#"agent executor error: generating and executing: request failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse": dial tcp [2001:4860:4844:400::]:443: connect: no route to host"#;
+        let payload = Failure::lost_connection(raw).payload(None);
+        assert_eq!(payload["message"], LOST_CONNECTION);
+        assert_eq!(payload["failure"]["kind"], "network");
+        assert_eq!(payload["failure"]["title"], LOST_CONNECTION);
+        assert_eq!(payload["failure"]["details"], raw);
+    }
+
+    #[test]
+    fn antigravity_missing_trajectory_db_counts_as_session_gone() {
+        let issue_355 = "Failed to load session e22abc87-b3a3-455e-8000-07b03f9f1ce6: \
+            failed to ensure trajectory loaded: \
+            failed to load trajectory e22abc87-b3a3-455e-8000-07b03f9f1ce6 on-demand: \
+            failed to load trajectory e22abc87-b3a3-455e-8000-07b03f9f1ce6: \
+            load trajectory e22abc87-b3a3-455e-8000-07b03f9f1ce6: \
+            open backend /Users/person/.gemini/antigravity-cli/conversations/e22abc87-b3a3-455e-8000-07b03f9f1ce6.db: \
+            unable to open database file: no such file or directory";
+        assert!(session_gone(issue_355));
+        assert!(session_gone(&format!(
+            "{issue_355}: I1208 20:50:38.075683 68 server.go:1310] Starting conversation update stream"
+        )));
+        assert!(session_gone(
+            "Failed to load session abc: load trajectory abc: open backend C:\\Users\\u\\.gemini\\antigravity-cli\\conversations\\abc.db: \
+             unable to open database file: The system cannot find the file specified."
+        ));
+
+        assert!(!session_gone(
+            "Failed to load session abc: load trajectory abc: open backend /tmp/abc.db: \
+             unable to open database file: permission denied"
+        ));
+        assert!(!session_gone(
+            "Failed to load session abc: load trajectory abc: database is locked"
+        ));
+        assert!(!session_gone(
+            "open /tmp/foo.txt: no such file or directory"
+        ));
+        assert!(!session_gone(
+            "failed to construct executor: unknown model key MODEL_PLACEHOLDER_M532: model not found"
+        ));
+        assert!(!session_gone("API Error: Connection error."));
     }
 
     #[test]

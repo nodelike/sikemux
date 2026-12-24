@@ -4,7 +4,7 @@ extension DeviceView {
     static let empty = DeviceView(
         workspace: Workspace(projects: [], launchers: [], palette: [:]), attentions: [],
         inbox: Inbox(items: [], working: 0, remoteAgents: [], agents: [], rollup: nil, teamNeedsYou: nil), calls: [], now: nil,
-        faceStyle: FaceStyle(motion: true), load: nil
+        faceStyle: FaceStyle(motion: true), load: nil, voiceCall: nil
     )
 }
 

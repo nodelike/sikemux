@@ -204,6 +204,8 @@ impl Raise {
             deck_release_at: None,
             outbound_hold: false,
             work: None,
+            task_id: None,
+            work_id: None,
         };
         Entry::Raised {
             call: Box::new(call),
@@ -392,6 +394,12 @@ fn apply_with(book: &mut Book, entry: Entry, prune: bool) {
             call.more_pages = edited.more_pages;
             call.link = edited.link;
             call.front = edited.front;
+            if edited.task_id.is_some() {
+                call.task_id = edited.task_id;
+            }
+            if edited.work_id.is_some() {
+                call.work_id = edited.work_id;
+            }
             call.snoozed_until = None;
         }
         Entry::Snoozed { until, .. } => {
@@ -635,9 +643,19 @@ impl PersonCalls {
         }
     }
 
-    fn note_outcome(&self, outcome: Option<AskOutcome>) {
+    fn note_outcome(&self, outcome: Option<AskOutcome>, had_choices: bool) {
         if let Some(outcome) = outcome {
             self.activity.ask_outcome("ask", outcome);
+            match outcome {
+                AskOutcome::Withdrawn => self.activity.record_ask_withdrawn("all"),
+                AskOutcome::PickedFirst if had_choices => {
+                    self.activity.record_ask_taste("all", true);
+                }
+                AskOutcome::PickedOther | AskOutcome::CustomReply if had_choices => {
+                    self.activity.record_ask_taste("all", false);
+                }
+                _ => {}
+            }
         }
     }
 
@@ -655,11 +673,16 @@ impl PersonCalls {
         let open_entries = still_open(book, &project);
         let closes = closing(book, &entry);
         let ask_outcome = ask_outcome_of(book, &entry);
+        let raised = matches!(entry, Entry::Raised { .. });
+        let had_choices = kept(book, entry.id()).is_some_and(|k| !k.call.options.is_empty());
         self.history_cache.locked().remove(&project);
         self.writer.enqueue(project, entry.clone(), open_entries);
         apply(book, entry);
+        if raised {
+            self.activity.record_ask_opened("all");
+        }
         self.note_closed(closes);
-        self.note_outcome(ask_outcome);
+        self.note_outcome(ask_outcome, had_choices);
     }
 
     /// Writes `entry` durably to disk via the serialized writer WITHOUT holding `self.book`.
@@ -678,9 +701,14 @@ impl PersonCalls {
     fn apply_recorded(&self, book: &mut Book, entry: Entry) {
         let closes = closing(book, &entry);
         let ask_outcome = ask_outcome_of(book, &entry);
+        let raised = matches!(entry, Entry::Raised { .. });
+        let had_choices = kept(book, entry.id()).is_some_and(|k| !k.call.options.is_empty());
         apply(book, entry);
+        if raised {
+            self.activity.record_ask_opened("all");
+        }
         self.note_closed(closes);
-        self.note_outcome(ask_outcome);
+        self.note_outcome(ask_outcome, had_choices);
     }
 
     pub(super) fn changed(&self, core: &Core) {
@@ -867,7 +895,7 @@ impl PersonCalls {
     }
 
     /// The questions waiting on the call `id`: the one that raised it, then those that joined.
-    pub(super) fn questions_of(&self, id: &str) -> Vec<String> {
+    pub fn questions_of(&self, id: &str) -> Vec<String> {
         let book = self.book.locked();
         let Some(kept) = kept(&book, id) else {
             return Vec::new();
@@ -1158,23 +1186,26 @@ pub fn snooze(core: &Core, peer: &Peer, params: SnoozeCallParams) -> CoreResult<
         return Err("that time has already passed".into());
     }
     let calls = core.person_calls();
-    let (project, entry, open_entries) = {
+    let call_id = params.id.clone();
+    let (project, task_id, entry, open_entries) = {
         let book = calls.book.locked();
         let kept = open(&book, &params.id)?;
         let project = kept.call.project.clone();
+        let task_id = kept.call.task_id;
         let open_entries = still_open(&book, &project);
         let entry = Entry::Snoozed {
             id: params.id,
             until: params.until,
             at: now,
         };
-        (project, entry, open_entries)
+        (project, task_id, entry, open_entries)
     };
-    calls.append_sure_off_lock(project, entry.clone(), open_entries)?;
+    calls.append_sure_off_lock(project.clone(), entry.clone(), open_entries)?;
     {
         let mut book = calls.book.locked();
         calls.apply_recorded(&mut book, entry);
     }
+    (core.repo_above().board_ask_snooze_changed)(core, &project, task_id, &call_id);
     calls.changed(core);
     Ok(())
 }
@@ -1186,21 +1217,27 @@ pub fn sweep_snoozes(core: &Core) -> (bool, Option<u64>) {
 }
 
 pub fn sweep_snoozes_at(core: &Core, now: u64) -> (bool, Option<u64>) {
-    let (resurfaced, next) = {
+    let (resurfaced, due_linked, next) = {
         let mut book = core.person_calls().book.locked();
-        let due: Vec<String> = (book.iter())
+        let due: Vec<(String, String, Option<u64>)> = (book.iter())
             .filter(|kept| {
                 kept.call.state == CallState::Open
                     && kept.call.snoozed_until.is_some_and(|until| until <= now)
             })
-            .map(|kept| kept.call.id.clone())
+            .map(|kept| {
+                (
+                    kept.call.id.clone(),
+                    kept.call.project.clone(),
+                    kept.call.task_id,
+                )
+            })
             .collect();
         let resurfaced = !due.is_empty();
-        for id in due {
+        for (id, _, _) in &due {
             core.person_calls().write(
                 &mut book,
                 Entry::Snoozed {
-                    id,
+                    id: id.clone(),
                     until: None,
                     at: now,
                 },
@@ -1211,9 +1248,12 @@ pub fn sweep_snoozes_at(core: &Core, now: u64) -> (bool, Option<u64>) {
             .filter_map(|kept| kept.call.snoozed_until)
             .filter(|&until| until > now)
             .min();
-        (resurfaced, next)
+        (resurfaced, due, next)
     };
     if resurfaced {
+        for (ask_id, project, task_id) in &due_linked {
+            (core.repo_above().board_ask_snooze_changed)(core, project, *task_id, ask_id);
+        }
         core.person_calls().changed(core);
     }
     (resurfaced, next)
@@ -1744,6 +1784,8 @@ pub fn raise_teammate_share(core: &Core, share: TeammateShare) -> String {
             deck_release_at: None,
             outbound_hold: false,
             work: share.work,
+            task_id: None,
+            work_id: None,
         };
         let raised = Entry::Raised {
             call: Box::new(call.clone()),
@@ -1892,6 +1934,8 @@ pub fn raise_teammate_work_request(core: &Core, req: TeammateWorkRequest) -> Str
                 files: req.files,
                 from_agent: req.from_agent,
             }),
+            task_id: None,
+            work_id: None,
         };
         let raised = Entry::Raised {
             call: Box::new(call.clone()),
@@ -2079,8 +2123,11 @@ pub async fn answer_from_teammate(
     let (call, source) = core.person_calls().take_answer(&call.id, answer)?;
     core.person_calls().changed(core);
     let reached = Box::pin(delivery::deliver(core, &call, &source, typed, Vec::new())).await;
-    if reached.is_err() {
+    if let Err(ref error) = reached {
         core.person_calls().reopen(&call.id);
+        if error.kind == Some(ErrorKind::NotPending) {
+            core.person_calls().settle(&call.id, CallResult::Withdrawn);
+        }
         core.person_calls().changed(core);
     }
     reached
@@ -2143,6 +2190,8 @@ mod tests {
             deck_release_at: None,
             outbound_hold: false,
             work: None,
+            task_id: None,
+            work_id: None,
         }
     }
 

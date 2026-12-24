@@ -11,8 +11,8 @@ use super::super::workspace::{Held, HeldChat};
 use super::super::Core;
 use super::dispatch::next_after;
 use super::{
-    check, on_mod, park, rundeck, Due, Firing, FiringGuard, Late, ReplicatedTrigger, Saved,
-    Trigger, Triggers, FILE, LATE_GRACE_MS, MIRRORED_FILE, SEEN_REQUESTS,
+    check, dedupe, on_mod, park, rundeck, Due, Firing, FiringGuard, Late, ReplicatedTrigger, Saved,
+    Trigger, Triggers, FILE, LATE_GRACE_MS, MIRRORED_FILE,
 };
 
 impl Triggers {
@@ -49,6 +49,12 @@ impl Triggers {
                 if let Some(board) = trigger.board.as_mut() {
                     if let Some(next) = rebase_str(board) {
                         *board = next;
+                        changed = true;
+                    }
+                }
+                if let Some(work_project) = trigger.work_project.as_mut() {
+                    if let Some(next) = rebase_str(work_project) {
+                        *work_project = next;
                         changed = true;
                     }
                 }
@@ -106,13 +112,17 @@ impl Triggers {
         let mirrored: HashMap<String, Vec<ReplicatedTrigger>> = mirrored_kept.load();
         let watched = Mutex::new(on_mod::watched(&saved));
         let parked = Mutex::new(park::index(&saved));
+        let mail_state = super::mail::MailTriggerStore::new(data_dir);
+        let dedupe = dedupe::DedupeStore::new(data_dir);
         Self {
             kept,
             state: Mutex::new(saved),
             mirrored_kept,
             mirrored: Mutex::new(mirrored),
             wake: Wake::default(),
-            seen: Mutex::default(),
+            mail_wake: Arc::new(tokio::sync::Notify::new()),
+            mail_state,
+            dedupe,
             watched,
             gathering: Mutex::default(),
             parked,
@@ -121,16 +131,19 @@ impl Triggers {
         }
     }
 
-    pub(super) fn first_time(&self, delivery_id: &str) -> bool {
-        let mut seen = self.seen.locked();
-        if seen.iter().any(|seen| seen == delivery_id) {
-            return false;
-        }
-        if seen.len() >= SEEN_REQUESTS {
-            seen.pop_front();
-        }
-        seen.push_back(delivery_id.to_owned());
-        true
+    pub(crate) fn dedupe(&self) -> &dedupe::DedupeStore {
+        &self.dedupe
+    }
+
+    pub(super) fn first_time(
+        &self,
+        project_identity: &str,
+        trigger_id: u64,
+        delivery_id: &str,
+        now: u64,
+    ) -> bool {
+        self.dedupe
+            .check_and_record(project_identity, trigger_id, delivery_id, now)
     }
 
     pub(crate) fn shown(&self, agent_id: &str) -> Vec<ChatTrigger> {
@@ -138,7 +151,47 @@ impl Triggers {
     }
 
     pub(crate) fn on_board(&self, project: &str) -> Vec<ChatTrigger> {
-        self.shown_where(|trigger| trigger.board.as_deref() == Some(project))
+        self.shown_where(|trigger| trigger.project_folder() == Some(project))
+    }
+
+    pub(crate) fn work_summary(&self, project: &str, work_id: u64) -> (u32, Option<u64>) {
+        let state = self.state.locked();
+        let mut count: u32 = 0;
+        let mut next_at: Option<u64> = None;
+        for trigger in &state.triggers {
+            if trigger.work_project.as_deref() == Some(project) && trigger.work_id == Some(work_id)
+            {
+                count = count.saturating_add(1);
+                if !trigger.rests() {
+                    if let Some(at) = trigger.shown_next_at() {
+                        next_at = Some(next_at.map_or(at, |prev| prev.min(at)));
+                    }
+                }
+            }
+        }
+        (count, next_at)
+    }
+
+    pub(crate) fn for_work(&self, project: &str, work_id: u64) -> Vec<ChatTrigger> {
+        self.shown_where(|trigger| {
+            trigger.work_project.as_deref() == Some(project) && trigger.work_id == Some(work_id)
+        })
+    }
+
+    pub(crate) fn pause_for_work(&self, project: &str, work_id: u64, now: u64) -> u32 {
+        self.change(|state| {
+            let mut paused: u32 = 0;
+            for trigger in &mut state.triggers {
+                if trigger.work_project.as_deref() == Some(project)
+                    && trigger.work_id == Some(work_id)
+                    && trigger.stopped.is_none()
+                {
+                    trigger.stopped = Some(now);
+                    paused = paused.saturating_add(1);
+                }
+            }
+            paused
+        })
     }
 
     fn shown_where(&self, keep: impl Fn(&Trigger) -> bool) -> Vec<ChatTrigger> {
@@ -168,6 +221,38 @@ impl Triggers {
             .min()
     }
 
+    /// Whether any active trigger is set to wake this agent's chat, including repeating schedules.
+    pub(crate) fn has_wake(&self, agent_id: &str) -> bool {
+        let state = self.state.locked();
+        let active = state
+            .triggers
+            .iter()
+            .filter(|trigger| trigger.prompts(agent_id) && !trigger.rests())
+            .any(|trigger| {
+                if let Some(check) = &trigger.check {
+                    return !check.fired();
+                }
+                if trigger.ci.is_some() || trigger.park.is_some() {
+                    return true;
+                }
+                match trigger.when {
+                    TriggerWhen::Once { .. }
+                    | TriggerWhen::Every { .. }
+                    | TriggerWhen::Daily { .. } => trigger.next_at.is_some(),
+                    TriggerWhen::Ci { .. }
+                    | TriggerWhen::Webhook { .. }
+                    | TriggerWhen::Mod { .. }
+                    | TriggerWhen::Mail { .. } => true,
+                }
+            });
+        active
+            || state.firing.iter().any(|in_flight| {
+                in_flight.trigger.agent_id == agent_id
+                    && in_flight.trigger.board.is_none()
+                    && !in_flight.trigger.after_push()
+            })
+    }
+
     /// Returns the agent's active self-set wait: CI, park, soonest one-shot timer, or unfired check.
     pub(crate) fn wait_of(
         &self,
@@ -186,7 +271,9 @@ impl Triggers {
                         .firing
                         .iter()
                         .map(|in_flight| &in_flight.trigger)
-                        .filter(|trigger| trigger.agent_id == agent_id && trigger.board.is_none()),
+                        .filter(|trigger| {
+                            trigger.agent_id == agent_id && !trigger.is_project_scoped()
+                        }),
                 )
         };
         if let Some(trigger) = mine().find(|trigger| trigger.ci.is_some()) {
@@ -242,7 +329,7 @@ impl Triggers {
                 .firing
                 .iter()
                 .map(|in_flight| &in_flight.trigger)
-                .find(|trigger| trigger.agent_id == agent_id && trigger.board.is_none())?;
+                .find(|trigger| trigger.agent_id == agent_id && !trigger.is_project_scoped())?;
             return Some(TurnWait {
                 kind: match trigger.check.is_some() {
                     true => TurnWaitKind::Watch,
@@ -300,7 +387,7 @@ impl Triggers {
             .iter()
             .filter(|in_flight| {
                 in_flight.trigger.agent_id == agent_id
-                    && in_flight.trigger.board.is_none()
+                    && !in_flight.trigger.is_project_scoped()
                     && !in_flight.trigger.waits_in_line()
             })
             .count();
@@ -359,6 +446,7 @@ impl Triggers {
         *self.parked.locked() = park::index(&state);
         drop(state);
         self.wake.now();
+        self.mail_wake.notify_waiters();
         out
     }
 

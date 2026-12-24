@@ -6,7 +6,7 @@ use gpui_kit::{
     div, px, AnyView, Context, Entity, IntoElement, ParentElement, Render, SharedString, Styled,
     Subscription, WeakEntity, Window,
 };
-use sikemux_view::chat::ChatPart;
+use sikemux_view::chat::{ChatPart, WorkFold, WorkStretch, WorkWake};
 
 use super::{bug_cards, edit, status, tools, vault_cards, ChatRow};
 use crate::workbench::Workbench;
@@ -15,6 +15,9 @@ use crate::workbench::Workbench;
 pub(super) struct RowIndex {
     subagent_cards: HashMap<String, (usize, usize)>,
     prev_ended_at: Vec<u64>,
+    /// Each wake of a quiet stretch by the row it is drawn on: the row holding the stretch, and
+    /// which of its wakes.
+    wakes: HashMap<String, (usize, usize)>,
     pub(super) dirty: bool,
 }
 
@@ -25,6 +28,7 @@ impl RowIndex {
         }
         self.dirty = false;
         self.subagent_cards.clear();
+        self.wakes.clear();
         self.prev_ended_at.clear();
         self.prev_ended_at.reserve(rows.len());
         let mut prev_ended = 0u64;
@@ -32,6 +36,13 @@ impl RowIndex {
             self.prev_ended_at.push(prev_ended);
             if let Some(end) = row.message.ended_at {
                 prev_ended = end;
+            }
+            let stretch = (row.message.fold.as_ref()).and_then(|fold| fold.stretch.as_ref());
+            for (wake_ix, wake) in stretch
+                .iter()
+                .flat_map(|stretch| stretch.wakes.iter().enumerate())
+            {
+                self.wakes.insert(wake.id.clone(), (row_ix, wake_ix));
             }
             for (part_ix, part) in row.message.parts.iter().enumerate() {
                 if let ChatPart::Subagent { subagent, .. } = part {
@@ -55,11 +66,43 @@ impl RowIndex {
     pub(super) fn prev_ended_at(&self) -> &[u64] {
         &self.prev_ended_at
     }
+
+    /// The quiet stretch `fold` is part of, read off the row that holds it.
+    pub(super) fn stretch<'a>(
+        &self,
+        rows: &'a [ChatRow],
+        fold: &WorkFold,
+    ) -> Option<&'a WorkStretch> {
+        let &(row, _) = self.wakes.get(&fold.id)?;
+        let held = rows.get(row)?.message.fold.as_ref()?;
+        held.stretch.as_deref().filter(|_| held.id == fold.id)
+    }
+
+    /// The wake drawn on the row `id`, and whether it is its stretch's first and its last.
+    pub(super) fn wake<'a>(
+        &self,
+        rows: &'a [ChatRow],
+        fold: &WorkFold,
+        id: &str,
+    ) -> Option<(&'a WorkWake, bool, bool)> {
+        let &(_, at) = self.wakes.get(id)?;
+        let stretch = self.stretch(rows, fold)?;
+        let wake = stretch.wakes.get(at).filter(|wake| wake.id == id)?;
+        Some((wake, at == 0, at + 1 == stretch.wakes.len()))
+    }
 }
 
 #[derive(Default)]
 pub(super) struct Reading {
     pub(super) opened: HashSet<String>,
+    pub(super) folds: HashMap<String, bool>,
+    /// The first row of the work the running turn folds away in `Quiet`, when it has any.
+    pub(super) live_work: Option<String>,
+    /// Whether the reader opened that work, which folds again once it is over or another
+    /// message takes over from it.
+    pub(super) live_open: bool,
+    /// The line that heads the running turn's work, saying what the agent is doing.
+    pub(super) live_head: Option<AnyView>,
     pub(super) tools: tools::Opened,
     pub(super) subagents: HashMap<String, Vec<ChatRow>>,
     pub(super) running: Rc<Cell<bool>>,
@@ -88,6 +131,15 @@ impl Reading {
         }
     }
 
+    pub(super) fn fold_open(&self, key: &str, default_open: bool) -> bool {
+        self.folds.get(key).copied().unwrap_or(default_open)
+    }
+
+    pub(super) fn toggle_fold(&mut self, key: &str, default_open: bool) {
+        let open = self.fold_open(key, default_open);
+        self.folds.insert(key.to_owned(), !open);
+    }
+
     pub(super) fn toggle_team(&mut self, id: &str) {
         if self.teams.remove(id).is_none() {
             self.teams.insert(id.to_owned(), false);
@@ -98,8 +150,40 @@ impl Reading {
         self.teams.contains_key(id)
     }
 
+    pub(super) fn team_open_with(&self, id: &str, default_open: bool) -> bool {
+        if let Some(&open) = self.folds.get(&format!("team-open:{id}")) {
+            return open;
+        }
+        if default_open {
+            true
+        } else {
+            self.teams.contains_key(id)
+        }
+    }
+
+    pub(super) fn toggle_team_with(&mut self, id: &str, default_open: bool) {
+        if default_open {
+            let key = format!("team-open:{id}");
+            let open = self.team_open_with(id, true);
+            self.folds.insert(key, !open);
+            if !open {
+                self.teams.entry(id.to_owned()).or_insert(false);
+            }
+        } else {
+            self.folds.remove(&format!("team-open:{id}"));
+            self.toggle_team(id);
+        }
+    }
+
     pub(super) fn team_all(&self, id: &str) -> bool {
         self.teams.get(id).copied().unwrap_or(false)
+    }
+
+    pub(super) fn clear_detail_overrides(&mut self) {
+        self.opened.clear();
+        self.folds.clear();
+        self.teams.clear();
+        self.live_open = false;
     }
 }
 
@@ -107,9 +191,10 @@ pub(super) struct Footer {
     bench: WeakEntity<Workbench>,
     agent: String,
     calls: Entity<crate::calls::InChat>,
-    activity: AnyView,
+    activity: Entity<status::Activity>,
     _calls: Subscription,
     _vault: Subscription,
+    _activity: Subscription,
 }
 
 impl Footer {
@@ -117,12 +202,13 @@ impl Footer {
         bench: WeakEntity<Workbench>,
         agent: String,
         calls: Entity<crate::calls::InChat>,
-        activity: AnyView,
+        activity: Entity<status::Activity>,
         vault: &Entity<()>,
         cx: &mut Context<Self>,
     ) -> Self {
         let _calls = cx.observe(&calls, |_, _, cx| cx.notify());
         let _vault = cx.observe(vault, |_, _, cx| cx.notify());
+        let _activity = cx.observe(&activity, |_, _, cx| cx.notify());
         Self {
             bench,
             agent,
@@ -130,6 +216,7 @@ impl Footer {
             activity,
             _calls,
             _vault,
+            _activity,
         }
     }
 }
@@ -165,7 +252,7 @@ impl Render for Footer {
             .flex_col()
             .pb(px(status::END_SPACE))
             .children(settled)
-            .child(self.activity.clone())
+            .children((!self.activity.read(cx).heads_rows()).then(|| self.activity.clone()))
             .children(open)
             .children(vault)
     }

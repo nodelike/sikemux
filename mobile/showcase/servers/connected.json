@@ -1,0 +1,68 @@
+{
+  "signedOut": false,
+  "servers": [
+    {
+      "origin": "cloud",
+      "state": "connected",
+      "hosts": [
+        "main"
+      ]
+    },
+    {
+      "origin": "https://sikemux.fernhill.example",
+      "name": "Fernhill",
+      "icon": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAGAAAABgCAIAAABt+uBvAAACkUlEQVR42u3bsUoDQRAG4LyHD+AD+AJinVpSiYUgWEVIJcHGJhZpAloJIY2kCQS7aHtYprCJlYilrS/gDwchRHO57M7MZTY/TJXcBfKxOzO7e1fbOzliFESNBAQiEIEIRCACEYhADAIRiEAEIhCBCEQgBoEIRCACEYhABCLQFkb95gJxdn/dHvbm0ei28s93EQh/GwSj6fPb9/vHz9fa2Amg/fM6xsggG5cRWQrZcbR1QIdXp3cvjyUHy24B4Y9hHgW7zAP5KDWgg8tjEZo8kLDSAUKuuX16kKJJDQjp5vVzKquTDlCz3wkmKJ6P7oEwrVCngnVwL34ETcCqC/CVYyDoTGZZpE4eq8aR4zIvqFMwBr0C2eh4XWqY6aAFdwkUn5VL/g4Skz+gmIq+kY54jbcAQjdopiOeodWBkHqCe+UAHfEMrQ4UvM4K0xlkY09AWKNb6oj30OpAYTsYwToo8JjRboCQLC11lu51ABQwfGJ0ECiXboACSnukjnh/qAsUMzvCem6NEzEtIGTKjc4k4nX0ho8KUMFWloYOAv2EJ6Dyp30iOuhFnZ3NW+pgHaPR+ygClWx/RHT0SrsiUHvYM9Np9jv+Hn9Z2x9K6Sj1zepAxQVeSmcyy7RTjxZQYjrCQAUZ2qmOEZBfHWGgf3towaxsryMM9LfG+6ro1kBSvbJBN1gBkNQ6q5JppQ4ksoOhukavBqjRbYnsDertflVf5mPOJHB9tenGAijstA/9QeW5Rh0ob4JKPqGCeYSEtVVTSRdosUXMXypBPlp82QQXKL1s4gBoUUfj8Nc3UNo6sUDJ68QCzR87TFUnFih/NDNhHb6zSiACEYhABCIQgQjEIBCBCEQgAhGIQARiEIhABDKMX3lBDz9fe7m5AAAAAElFTkSuQmCC",
+      "provider": "microsoft",
+      "state": "connected",
+      "hosts": [
+        {
+          "core": "b6d50429777697df182f83e7c47f0542364c2e7fb5a36942c54e95de7e33caa5",
+          "name": "fern-build-01",
+          "projects": [
+            {
+              "name": "payments-api",
+              "org": {
+                "org": "org_fernhill",
+                "name": "Fernhill"
+              }
+            },
+            {
+              "name": "field-reports",
+              "org": {
+                "org": "org_fernhill",
+                "name": "Fernhill"
+              }
+            }
+          ]
+        },
+        {
+          "core": "9210d491cd6cf7cbf6d91538cd0123d60a0a4fd16f77366df777b56c210563b1",
+          "name": "fern-gpu-01",
+          "projects": [
+            {
+              "name": "crop-models",
+              "org": {
+                "org": "org_fernhill",
+                "name": "Fernhill"
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "discover": {
+    "fernhill.example": {
+      "origin": "https://sikemux.fernhill.example",
+      "name": "Fernhill",
+      "icon": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAGAAAABgCAIAAABt+uBvAAACkUlEQVR42u3bsUoDQRAG4LyHD+AD+AJinVpSiYUgWEVIJcHGJhZpAloJIY2kCQS7aHtYprCJlYilrS/gDwchRHO57M7MZTY/TJXcBfKxOzO7e1fbOzliFESNBAQiEIEIRCACEYhADAIRiEAEIhCBCEQgBoEIRCACEYhABCLQFkb95gJxdn/dHvbm0ei28s93EQh/GwSj6fPb9/vHz9fa2Amg/fM6xsggG5cRWQrZcbR1QIdXp3cvjyUHy24B4Y9hHgW7zAP5KDWgg8tjEZo8kLDSAUKuuX16kKJJDQjp5vVzKquTDlCz3wkmKJ6P7oEwrVCngnVwL34ETcCqC/CVYyDoTGZZpE4eq8aR4zIvqFMwBr0C2eh4XWqY6aAFdwkUn5VL/g4Skz+gmIq+kY54jbcAQjdopiOeodWBkHqCe+UAHfEMrQ4UvM4K0xlkY09AWKNb6oj30OpAYTsYwToo8JjRboCQLC11lu51ABQwfGJ0ECiXboACSnukjnh/qAsUMzvCem6NEzEtIGTKjc4k4nX0ho8KUMFWloYOAv2EJ6Dyp30iOuhFnZ3NW+pgHaPR+ygClWx/RHT0SrsiUHvYM9Np9jv+Hn9Z2x9K6Sj1zepAxQVeSmcyy7RTjxZQYjrCQAUZ2qmOEZBfHWGgf3towaxsryMM9LfG+6ro1kBSvbJBN1gBkNQ6q5JppQ4ksoOhukavBqjRbYnsDertflVf5mPOJHB9tenGAijstA/9QeW5Rh0ob4JKPqGCeYSEtVVTSRdosUXMXypBPlp82QQXKL1s4gBoUUfj8Nc3UNo6sUDJ68QCzR87TFUnFih/NDNhHb6zSiACEYhABCIQgQjEIBCBCEQgAhGIQARiEIhABDKMX3lBDz9fe7m5AAAAAElFTkSuQmCC",
+      "provider": "microsoft"
+    },
+    "oakline.example": {
+      "origin": "https://sikemux.oakline.example",
+      "name": "Oakline",
+      "icon": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAGAAAABgCAIAAABt+uBvAAACWUlEQVR42u2cLU8DQRCG5w/h8fwAPJIEhanAEWwlAlNFgsWCJEEhCJAgSBEVDSEhBFeBIEHAKy+kobs3O3e9uycZ1e5Xn9t5d2Zvt3azu4H9YwYCAAEIQAACEIAABCAMQAACEIAABCAAAQgDUCcA3e5vPo13Xs/Hbxcni4fLP6YP9ZUKqNiwAD0ebevHf06vfxYviabCqqKKPQc0m4yyuCwlpUZ6CGh+dvj9PvWgqZqaUoM9ASQR+ZrflUJTNTWrxjsMSOIq4YhAUzV1EariFqfETrnJEqY4/bYgOgUVJ1GVghhZD+iEMrJ+0IljZL2hE8TICq5ZjanySs0uuK4VA+Rc0RXUVBMxZ+ikwawXIAVs9dzh4+r0+Xhv6QPXh/pKBeq5bakYsgyg3Aeu36xMPdERVEyFczFpSOsCSGlR1tDlQfcHW7m9qIoqZnVUJF8rACjr2WouePpS9ax52j6g2WSUPuIiOxUN9+gFlL60O+dOvXmk4bUJSCFZuu6UDXDT9cgZN1oDsY+0oIYqr9TsRO1zxkTWgH8VdK4ajub0MvPkFonTJ2hDS80mTiLPACw6elYoHLfdp8ajo2qLnuFKF+IAqfFoH7dohQ7dME50c49OW+hCWyohcqaBniAjFlDx8Kf5YQAIQADqMKBBizTLPIEiqQbJapvJKtsdbJix5cqmfcub9rz24cUhr545vMDxly4cf+EAFUfwOMTJMWAOknfhIDlXEbjMwnUoLtRxJZNLvVwLH+i1cP5YgL+mABAGIAABCEAAAhCAAIQBCEAAAhCAAAQgAA3afgF++O/4J5WiTwAAAABJRU5ErkJggg==",
+      "provider": "okta"
+    }
+  }
+}

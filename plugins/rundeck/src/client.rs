@@ -20,7 +20,7 @@ pub const API_VERSION: u32 = 41;
 /// Job definitions are only served as JSON from API v44 on.
 pub const JOB_DEFINITION_API_VERSION: u32 = 44;
 const MAX_REQUESTS_IN_FLIGHT: usize = 12;
-const ITEM_UNAUTHORIZED: &str = "api.error.item.unauthorized";
+const TOKEN_AUTH_ERROR_CODES: &[&str] = &["api.error.invalid.token", "api.error.auth.required"];
 const REDIRECTED: &str = "Rundeck redirected the API call — a proxy or SSO login is in front of it";
 const NOT_API_DATA: &str =
     "Rundeck answered with a web page instead of API data — a proxy or SSO login is in front of it";
@@ -213,10 +213,10 @@ fn classify(status: StatusCode, bytes: &[u8]) -> RundeckResult<Value> {
         });
         return Err(match status.as_u16() {
             401 => RundeckError::Auth(message),
-            403 if details.code.as_deref() == Some(ITEM_UNAUTHORIZED) => {
-                RundeckError::Forbidden(message)
+            403 if is_token_auth_error(details.code.as_deref(), &message) => {
+                RundeckError::Auth(message)
             }
-            403 => RundeckError::Auth(message),
+            403 => RundeckError::Forbidden(message),
             status => RundeckError::Http { status, message },
         });
     }
@@ -224,6 +224,17 @@ fn classify(status: StatusCode, bytes: &[u8]) -> RundeckResult<Value> {
         return Ok(Value::Null);
     }
     serde_json::from_slice(bytes).map_err(|_| RundeckError::Auth(NOT_API_DATA.into()))
+}
+
+fn is_token_auth_error(code: Option<&str>, message: &str) -> bool {
+    if code.is_some_and(|code| TOKEN_AUTH_ERROR_CODES.contains(&code)) {
+        return true;
+    }
+    let lower = message.to_ascii_lowercase();
+    lower.contains("invalid token")
+        || lower.contains("token has expired")
+        || lower.contains("token is expired")
+        || lower.contains("unauthenticated")
 }
 
 fn looks_like_html(body: &str) -> bool {
@@ -267,12 +278,18 @@ mod tests {
     }
 
     #[test]
-    fn a_denied_item_is_forbidden_but_a_rejected_token_is_auth() {
+    fn acl_denials_are_forbidden_and_invalid_tokens_are_auth() {
         let item = r#"{"error":true,"errorCode":"api.error.item.unauthorized","message":"Not authorized for action Run"}"#;
-        let token = r#"{"error":true,"errorCode":"api.error.item.forbidden","message":"no"}"#;
+        let export_acl = r#"{"error":true,"errorCode":"unauthorized","message":"(Token:Abcd1****) is not authorized for: /api/44/project/demo/jobs/export"}"#;
+        let forbidden_code =
+            r#"{"error":true,"errorCode":"api.error.item.forbidden","message":"no"}"#;
+        let invalid_token =
+            r#"{"error":true,"errorCode":"api.error.invalid.token","message":"Invalid API Token"}"#;
         assert_eq!(category(403, item), "forbidden");
-        assert_eq!(category(403, token), "auth");
-        assert_eq!(category(403, ""), "auth");
+        assert_eq!(category(403, export_acl), "forbidden");
+        assert_eq!(category(403, forbidden_code), "forbidden");
+        assert_eq!(category(403, ""), "forbidden");
+        assert_eq!(category(403, invalid_token), "auth");
         assert_eq!(category(401, "{}"), "auth");
     }
 

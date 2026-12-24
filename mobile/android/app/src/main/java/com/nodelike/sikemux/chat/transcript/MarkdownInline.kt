@@ -280,21 +280,33 @@ internal class InlineMarkdownBuilder(
         el: MdElement.Path,
         allowPaths: Boolean,
     ) {
-        val imagePath = if (allowPaths) HostFileRules.imagePath(el.href) else null
+        val written = { FindText.words(MdElement.P(el.c), false) }
         if (allowPaths && HostFileRules.namesFile(el.href)) {
-            val iconId = registerIcon(vector = PhoneIcons.File, tint = palette.inkDim)
-            appendInline(iconId, "")
-        }
-        val plainCode = { FindText.words(MdElement.P(el.c), false) }
-        if (imagePath != null) {
-            appendHostImageLink(imagePath) {
-                if (el.code == true) appendCodeChip(plainCode()) else appendNodes(el.c, false)
-            }
+            appendPathChip(written = written(), path = el.href)
         } else if (el.code == true) {
-            appendCodeChip(plainCode())
+            appendCodeChip(written())
         } else {
             withSpan(SpanStyle(letterSpacing = 0.sp)) { appendNodes(el.c, false) }
         }
+    }
+
+    // One placeholder holds the icon and the name, so a line break can never fall between them.
+    private fun AnnotatedString.Builder.appendPathChip(
+        written: String,
+        path: String,
+    ) {
+        val name = HostFileRules.fileName(written.ifBlank { path })
+        val imagePath = HostFileRules.imagePath(path)
+        cursor?.let { it.at += written.length }
+        val id =
+            registerInline(pillSizer.pathPlaceholder(name)) {
+                InlinePathChip(
+                    name = name,
+                    path = path,
+                    onOpenImage = imagePath?.let { image -> { callbacks.onOpenHostImage(image) } },
+                )
+            }
+        appendInline(id, name)
     }
 
     private fun AnnotatedString.Builder.appendImage(

@@ -257,14 +257,7 @@ fn infer_interactive_caps(
     caps
 }
 
-fn has_heavy_cargo_test(text: &str) -> bool {
-    const LIGHT_CRATES: [&str; 5] = [
-        "sikemux-wire",
-        "sikemux-client",
-        "sikemux-process",
-        "sikemux-view",
-        "sikemux-protocol",
-    ];
+fn has_heavy_cargo_test(text: &str, light_packages: &[String]) -> bool {
     for (pos, matched) in text.match_indices("cargo test") {
         let Some(rest) = text.get(pos + matched.len()..) else {
             continue;
@@ -286,7 +279,10 @@ fn has_heavy_cargo_test(text: &str) -> bool {
             Some(name) => {
                 let clean = name
                     .trim_matches(|ch: char| !ch.is_ascii_alphanumeric() && ch != '-' && ch != '_');
-                if !LIGHT_CRATES.contains(&clean) {
+                if !light_packages
+                    .iter()
+                    .any(|pkg| pkg.eq_ignore_ascii_case(clean))
+                {
                     return true;
                 }
             }
@@ -296,45 +292,48 @@ fn has_heavy_cargo_test(text: &str) -> bool {
     false
 }
 
+#[cfg(test)]
 pub(crate) fn infer_heavy_build(prompt: &str, title: Option<&str>, role: Option<&str>) -> bool {
+    infer_heavy_build_with_profile(prompt, title, role, None)
+}
+
+pub(crate) fn infer_heavy_build_with_profile(
+    prompt: &str,
+    title: Option<&str>,
+    role: Option<&str>,
+    profile: Option<&crate::tasks::config::ComputeProfile>,
+) -> bool {
     let text = combined_text(prompt, title);
+    let light_packages = profile
+        .map(|profile| profile.light_packages.as_slice())
+        .unwrap_or(&[]);
     let direct_build = [
         "cargo build",
         "cargo clippy",
         "cargo check",
         "cargo nextest",
-        "check-rust",
-        "scripts/release.sh",
         "xcodebuild",
         "gradlew",
         "swift build",
         "docker build",
         "make build",
-        "pnpm build:app",
     ]
     .iter()
     .any(|needle| text.contains(needle))
-        || has_heavy_cargo_test(&text);
+        || has_heavy_cargo_test(&text, light_packages);
     if direct_build {
         return true;
     }
-    if matches!(role, Some("research" | "writing" | "triage")) {
+    if role_routing::is_light_role(role) {
         return false;
     }
-    let touches_heavy_target = [
-        "crates/sikemux-core",
-        "crates/sikemux-app",
-        "crates/sikemux-chat",
-        "crates/sikemux-cli",
-        "sikemux-core",
-        "sikemux-app",
-        "rust core",
-        "native app",
-        "mobile/android",
-        "mobile/ios",
-    ]
-    .iter()
-    .any(|needle| text.contains(needle));
+    let Some(profile) = profile else {
+        return false;
+    };
+    let touches_heavy_target = profile.heavy_patterns.iter().any(|pattern| {
+        let lower = pattern.trim().to_ascii_lowercase();
+        !lower.is_empty() && text.contains(&lower)
+    });
     if !touches_heavy_target {
         return false;
     }
@@ -351,6 +350,7 @@ pub(crate) fn infer_heavy_build(prompt: &str, title: Option<&str>, role: Option<
         "add",
         "edit",
         "update",
+        "run",
     ]
     .iter()
     .any(|verb| contains_token(&text, verb));
@@ -409,6 +409,22 @@ pub(crate) fn infer_os_affinity(prompt: &str, title: Option<&str>) -> Option<&'s
 
 fn is_small_ram(status: &HostStatus) -> bool {
     status.memory_total > 0 && status.memory_total <= SMALL_RAM_LIMIT
+}
+
+fn small_ram_busy_reason(
+    status: &HostStatus,
+    active: u32,
+    heavy_build: bool,
+    role: Option<&str>,
+) -> Option<String> {
+    if !is_small_ram(status) {
+        return None;
+    }
+    let needs_exclusive = heavy_build || !role_routing::is_light_role(role);
+    if needs_exclusive && (active >= 1 || status.builds_in_use >= 1) {
+        return Some("<=8 GB RAM concurrency cap (1 active worker/build)".into());
+    }
+    None
 }
 
 pub(crate) enum Target {
@@ -738,6 +754,16 @@ fn select_host(
             rejected.push(format!("{}: {why}", host.name));
             continue;
         }
+        let host_active = host.active_load.saturating_add(host.pending);
+        if let Some(why) = small_ram_busy_reason(
+            &host.status,
+            host_active,
+            params.heavy_build,
+            params.plan.role.as_deref(),
+        ) {
+            rejected.push(format!("{}: {why}", host.name));
+            continue;
+        }
         match pick_cli_for_host(&host.status, params.plan, is_remote) {
             Ok(picked) => {
                 candidates.push(Candidate {
@@ -1001,8 +1027,13 @@ pub(crate) fn resolve(core: &Arc<Core>, request: PlaceRequest<'_>) -> Result<Tar
         }
     }
     let inferred_os = infer_os_affinity(request.prompt, request.title);
-    let heavy_build =
-        infer_heavy_build(request.prompt, request.title, request.plan.role.as_deref());
+    let workspace_checks = crate::tasks::config::load_workspace_checks(request.cwd);
+    let heavy_build = infer_heavy_build_with_profile(
+        request.prompt,
+        request.title,
+        request.plan.role.as_deref(),
+        workspace_checks.compute_profile.as_ref(),
+    );
 
     let cwd_str = request.cwd.to_string_lossy();
     let identity = crate::git::remote::project_identity(&cwd_str).or_else(|| {

@@ -41,7 +41,7 @@ use super::process::{self, Lines, Process, Reading, Released, Writer};
 use super::servers;
 use super::session::{Backend, Opened, Prompt, Sink, Steered, Telling};
 use crate::sessions::for_agent::context_text;
-pub use config::{saved_window, terminal_cache_env};
+pub use config::{chosen_compact_window, saved_window, terminal_cache_env};
 use control::Control;
 use reader::{Asking, Reader, ReaderState, Shared, Turn};
 
@@ -357,13 +357,18 @@ fn effective_autocompact_model(
     model: Option<&str>,
     account: Option<&std::path::Path>,
 ) -> Option<String> {
-    model
-        .filter(|model| *model != config::DEFAULT)
-        .map(str::to_owned)
-        .or_else(|| {
-            let config_path = account.and_then(|root| root.to_str());
-            crate::agent_accounts::defaults::configured_default_model("claude", config_path)
-        })
+    model.map(str::to_owned).or_else(|| {
+        let config_path = account.and_then(|root| root.to_str());
+        crate::agent_accounts::defaults::configured_default_model("claude", config_path)
+    })
+}
+
+/// The full id behind a short name such as `opus`, which is what the person's settings and the
+/// learned windows go by. A name not run on the account yet stays as it is.
+fn full_model(picked: &str, account: Option<&std::path::Path>) -> String {
+    account
+        .and_then(|account| claude_windows::named(account, picked))
+        .unwrap_or_else(|| picked.to_owned())
 }
 
 impl Claude {
@@ -401,7 +406,14 @@ impl Claude {
         let rotates = sink.rotates();
         shared.locked().tool_hook = rotates;
         let account = account_root(AgentKind::Claude, None, &launch.env);
-        let autocompact_model = effective_autocompact_model(model, account.as_deref());
+        let picked = effective_autocompact_model(model, account.as_deref())
+            .unwrap_or_else(|| config::DEFAULT.to_owned());
+        let routed = launch.model_provider.is_some();
+        let autocompact_model = Some(match routed {
+            true => picked.clone(),
+            false => full_model(&picked, account.as_deref()),
+        });
+        shared.locked().picked = (!routed).then_some(picked);
         let learned_size = autocompact_model.as_deref().and_then(|model| {
             if claude_model::names_long_window(model) {
                 Some(claude_model::LONG_WINDOW)
@@ -411,22 +423,26 @@ impl Claude {
                     .and_then(|root| claude_windows::of(root, model))
             }
         });
-        args.extend([
-            "--autocompact".to_owned(),
-            format!(
-                "{}k",
-                cap::claude_compact_window(autocompact_model.as_deref(), learned_size) / 1000
-            ),
-        ]);
+        let chosen_window = config::chosen_compact_window(
+            account.as_deref(),
+            &launch.env,
+            autocompact_model.as_deref(),
+        );
+        if chosen_window.is_none() {
+            args.extend([
+                "--autocompact".to_owned(),
+                format!(
+                    "{}k",
+                    cap::claude_compact_window(autocompact_model.as_deref(), learned_size) / 1000
+                ),
+            ]);
+        }
         if let Some(model) = model {
             args.extend(["--model".to_owned(), model.to_owned()]);
         }
         let tools = servers::tool_servers(launch);
         let sikemux_lines: &[&str] = if servers::offers_sikemux_tools(&tools) {
-            &[
-                crate::server::gestures::PERSONALITY,
-                crate::server::gestures::CHAT_VISUALS,
-            ]
+            crate::server::gestures::prompt_lines(sink.gifs_enabled())
         } else {
             &[]
         };
@@ -492,10 +508,8 @@ impl Claude {
             apps.clone(),
         );
         reader.on_account(account);
+        reader.chose_window(chosen_window);
         reader.launched_with(autocompact_model.as_deref());
-        if let Some(model) = model {
-            reader.note_model(model);
-        }
         let asking = reader.asking();
         let (reading, task_stops) = Reading::start(reader, lines);
         apps.nudges(task_stops.clone());
@@ -736,7 +750,7 @@ impl Backend for Claude {
                 model
             })
         });
-        let resumed = match (&chosen, launch.resume_id.as_ref().filter(|_| !lost)) {
+        let saved_resumed = match (&chosen, launch.resume_id.as_ref().filter(|_| !lost)) {
             (None, Some(id)) => {
                 let (launch, id) = (launch.clone(), id.clone());
                 tokio::task::spawn_blocking(move || saved_model(&launch, &id))
@@ -745,9 +759,30 @@ impl Backend for Claude {
                     .flatten()
             }
             _ => None,
-        }
-        .and_then(|resolved| config::row_for_resolved(&models, &resolved));
+        };
+        let resumed = saved_resumed
+            .as_deref()
+            .and_then(|resolved| config::row_for_resolved(&models, resolved));
         let switch_to = resumed.clone().filter(|_| chosen.is_none());
+        if !routed && chosen.is_none() && switch_to.is_none() {
+            let env_model = launch
+                .env
+                .get("ANTHROPIC_MODEL")
+                .is_some_and(|value| !value.is_empty())
+                || settings
+                    .pointer("/env/ANTHROPIC_MODEL")
+                    .and_then(Value::as_str)
+                    .is_some_and(|value| !value.is_empty())
+                || sikemux_process::user_environment::var("ANTHROPIC_MODEL")
+                    .is_some_and(|value| !value.is_empty());
+            if env_model || saved_resumed.is_some() {
+                shared.locked().picked = None;
+            } else if let Some(named) = settings_model {
+                shared.locked().picked = Some(named.to_owned());
+            } else if settings.is_object() {
+                shared.locked().picked = Some(config::DEFAULT.to_owned());
+            }
+        }
         shared.locked().long_picked = launched_long && switch_to.is_none();
         let model = chosen
             .or(resumed)
@@ -803,6 +838,7 @@ impl Backend for Claude {
                 .control
                 .request(json!({ "subtype": "set_model", "model": model }))
                 .await?;
+            claude.shared.locked().picked = (!routed).then_some(model);
         }
         if apply_effort {
             let level = if claude.kept.effort == config::DEFAULT {
@@ -825,6 +861,10 @@ impl Backend for Claude {
                 applied?;
             }
         }
+        let _ = claude.running.control.send_for(
+            json!({ "subtype": "get_context_usage", "detail": "summary" }),
+            Purpose::Usage,
+        );
         if lost {
             sink.loaded();
             sink.update(
@@ -940,7 +980,12 @@ impl Backend for Claude {
                     .request(json!({ "subtype": "set_model", "model": value }))
                     .await?;
                 self.kept.model = value.to_owned();
-                self.shared.locked().long_picked = claude_model::names_long_window(value);
+                {
+                    let mut shared = self.shared.locked();
+                    shared.long_picked = claude_model::names_long_window(value);
+                    shared.picked =
+                        (self.launch.model_provider.is_none()).then(|| value.to_owned());
+                }
                 let levels = config::effort_levels(&self.kept.models, value);
                 if self.kept.effort != config::DEFAULT && !levels.contains(&self.kept.effort) {
                     self.kept.effort = config::DEFAULT.to_owned();
@@ -975,7 +1020,10 @@ impl Backend for Claude {
         let uuid = Uuid::new_v4().to_string();
         {
             let mut shared = self.shared.locked();
-            if shared.turn.is_some() || shared.quiet.is_some() {
+            if shared.turn.is_some() {
+                return Err("the chat is working".to_owned());
+            }
+            if shared.quiet.is_some() {
                 return Ok(());
             }
             shared.note_sent(uuid.clone());
@@ -1317,7 +1365,7 @@ mod tests {
     }
 
     #[test]
-    fn autocompact_model_reads_accounts_configured_default_when_unset_or_default() {
+    fn autocompact_model_reads_accounts_configured_default_only_when_unset() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("settings.json"),
@@ -1329,7 +1377,7 @@ mod tests {
         assert_eq!(cap::claude_window(resolved.as_deref()), 283_000);
         assert_eq!(
             effective_autocompact_model(Some(config::DEFAULT), Some(dir.path())).as_deref(),
-            Some("claude-fable-5-2")
+            Some(config::DEFAULT)
         );
         assert_eq!(
             effective_autocompact_model(Some("claude-opus-5-5"), Some(dir.path())).as_deref(),

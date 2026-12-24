@@ -3,6 +3,7 @@ use sikemux_view::model_providers::AnthropicApi;
 use sikemux_view::model_providers::Helper;
 use sikemux_view::model_providers::KeySpec;
 use sikemux_view::model_providers::Kind;
+use sikemux_view::model_providers::LocalRunnerMeta;
 use sikemux_view::model_providers::ProviderOrg;
 use std::collections::BTreeMap;
 
@@ -131,6 +132,8 @@ pub struct ModelProvider {
     pub runs_with: Option<String>,
     pub speaks: Vec<String>,
     pub checks: BTreeMap<String, Check>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_meta: Option<LocalRunnerMeta>,
     #[serde(flatten)]
     pub choices: Choices,
 }

@@ -95,7 +95,7 @@ impl PageIndex {
                     .map_err(|error| error.to_string())?,
             };
             if changed == 0 {
-                return Err("that page is gone".into());
+                return Err("that artifact could not be found".into());
             }
             tx.commit().map_err(|error| error.to_string())
         })

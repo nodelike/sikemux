@@ -82,7 +82,7 @@ fn rate(rate: f64) -> String {
 }
 
 /// The line under row `ix`, shown while the pointer is on `group`. An agent's row has one only
-/// where it closes an answer.
+/// where it closes an answer, so never under notices alone.
 pub fn line(
     rows: &[ChatRow],
     ix: usize,
@@ -96,8 +96,14 @@ pub fn line(
     if !user && meta.is_none() {
         return None;
     }
+    let text = copied(rows, ix);
+    let only_notices =
+        (message.parts.iter()).all(|part| matches!(part, ChatPart::AgentNotice { .. }));
+    if !user && text.is_none() && only_notices {
+        return None;
+    }
     let t = Tokens::get(cx);
-    let copy = copied(rows, ix).map(|text| {
+    let copy = text.clone().map(|text| {
         let label = if user {
             t!("Copy message")
         } else {
@@ -112,7 +118,7 @@ pub fn line(
         .width(24.)
         .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(text.clone())))
     });
-    let reply = copied(rows, ix).map(|quote| {
+    let reply = text.map(|quote| {
         let (bench, agent, row) = (looks.bench.clone(), looks.agent.clone(), message.id.clone());
         IconButton::new(
             SharedString::from(format!("reply:{}", message.id)),

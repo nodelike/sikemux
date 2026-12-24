@@ -1,0 +1,156 @@
+# Work on the Tasks desk beside the chief's chat (split-pane 2-line rows) and expanded wide
+# (4-column table): three calls need the person (a live-store price behind the Production gate,
+# a wording pick handed from Support to Marketing, a launch day), and the rest run, wait outside
+# or are done today, in one feed. One call waits snoozed, shown under the Needs you chip. Then
+# the one-column memo of the Production gate (plus its ... overflow menu), Gift note with
+# Handoffs toggled, the blocked review and a running fix.
+# Two standing works follow: an hourly failed order watch with a manual run and a playbook rule,
+# and a weekly digest that is paused. Shot in Dark, then Light.
+stage 1440 900
+window 1440 900
+prefer themeId aura-noir
+prefer starAsked true
+prefer keptRunningNoticeShown true
+replies work-v2.json
+project storefront shop-site
+chat Yuno
+title "Refund wording"
+say "Ask legal about the refund wording for EU orders"
+settle 3
+core openChief {"project":"storefront"}
+settle 5
+key cmd-alt-7
+settle 3
+key cmd-k
+settle 2
+click "Needs you"
+settle 1
+click "Refund wording for EU orders"
+settle 2
+click "Snooze"
+settle 2
+key escape
+settle 2
+click "All"
+settle 1
+key cmd-k
+settle 2
+chat Rimuru
+title "Receipt rounding"
+say "Some receipts are a cent off, fix the receipt rounding"
+settle 3
+chat Senku
+title "Apple Pay review"
+say "Send Apple Pay to the payment provider for review"
+settle 3
+chat Chopper
+title "FAQ shipping"
+say "Update the shipping times in the FAQ"
+settle 3
+chat Kaguya
+title "Gift note"
+say "Write the gift note for the holiday boxes"
+settle 3
+chat Nami
+title "Annual price"
+say "Put the annual plan at $96 on the live store"
+settle 3
+chat Yuki
+title "Spring sale"
+say "Pick a launch day for the spring sale"
+settle 3
+chat Zoro
+title "Order watch"
+say "Watch for failed orders every hour and retry the safe ones"
+settle 4
+core workRunNow {"project":"$project","workId":21}
+settle 4
+chat Robin
+title "Review digest"
+say "Each Monday, gather new store reviews into a short digest"
+settle 4
+core workSetPaused {"project":"$project","workId":23,"paused":true}
+settle 2
+front Chief
+settle 2
+key cmd-alt-7
+settle 62
+snap work-v2-split-dark
+key cmd-k
+settle 3
+snap work-v2-wide-dark
+click "Needs you"
+settle 1
+click "1 snoozed"
+settle 2
+snap work-v2-needs-you-dark
+click "Needs you"
+settle 1
+click "Annual price"
+settle 2
+snap work-v2-gate-memo-dark
+click "More"
+settle 2
+snap work-v2-more-menu-dark
+key escape
+settle 2
+click "Work"
+settle 2
+click "Gift note copy for the holiday boxes"
+settle 2
+click "Handoffs"
+settle 2
+snap work-v2-gift-handoffs-dark
+key escape
+settle 2
+click "Payment provider review for Apple Pay"
+settle 2
+snap work-v2-blocked-memo-dark
+key escape
+settle 2
+click "Receipt rounding on multi-currency orders"
+settle 2
+snap work-v2-running-memo-dark
+key escape
+settle 2
+click "Standing"
+settle 2
+snap work-v2-standing-list-dark
+click "Failed order watch"
+settle 2
+snap work-v2-standing-memo-dark
+click "Triggers"
+settle 1
+click "Playbook"
+settle 2
+snap work-v2-standing-strips-dark
+click "More"
+settle 2
+snap work-v2-standing-more-menu-dark
+key escape
+settle 2
+click "Work"
+settle 2
+click "Weekly review digest"
+settle 2
+snap work-v2-paused-memo-dark
+key escape
+settle 2
+click "Standing"
+settle 1
+prefer themeId aura-day
+settle 3
+snap work-v2-wide-light
+key cmd-k
+settle 3
+snap work-v2-split-light
+key cmd-k
+settle 3
+click "Annual price"
+settle 2
+snap work-v2-gate-memo-light
+key escape
+settle 2
+click "Payment provider review for Apple Pay"
+settle 2
+snap work-v2-blocked-memo-light

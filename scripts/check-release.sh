@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.."
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
-bash -n scripts/build-mac.sh scripts/release.sh scripts/sign-helper.sh scripts/sign-mac.sh scripts/mac-entitlements.sh scripts/verify-release.sh scripts/publish-release.sh scripts/publish-windows.sh scripts/ship-release.sh scripts/ship-gate.sh scripts/sign-host.sh scripts/icons.sh scripts/check-release.sh scripts/check-rust.sh scripts/sentry-release.sh scripts/keep-linux-symbols.sh scripts/is-runner-shortage.sh
+bash -n scripts/build-mac.sh scripts/release.sh scripts/sign-helper.sh scripts/sign-mac.sh scripts/mac-entitlements.sh scripts/verify-release.sh scripts/publish-release.sh scripts/publish-windows.sh scripts/ship-release.sh scripts/ship-gate.sh scripts/sign-host.sh scripts/icons.sh scripts/check-release.sh scripts/check-rust.sh scripts/sentry-release.sh scripts/keep-linux-symbols.sh scripts/is-runner-shortage.sh scripts/inspect-ci-run.sh scripts/dispatch-mac-release.sh scripts/probe-mac-runner.sh
 bash -n packaging/arch/PKGBUILD packaging/arch/prepare.sh packaging/arch/build-release.sh packaging/homebrew/push-cask.sh
 node --check scripts/verify-updater-signature.mjs
 node --check scripts/app-metadata.mjs
@@ -19,6 +19,8 @@ node --check scripts/build-notch-helper.mjs
 node --check scripts/build-sim-helper.mjs
 node --check scripts/build-desktop-helper.mjs
 python3 -c 'import plistlib, sys; plistlib.load(open(sys.argv[1], "rb"))' packaging/Info.plist
+python3 -c 'import plistlib, sys; plistlib.load(open(sys.argv[1], "rb"))' packaging/icons/compiled/PartialInfo.plist
+./scripts/icons.sh --check
 
 if scripts/release.sh 0.2.0 fixture --nightly >/dev/null 2>&1; then
   echo "release tooling accepted a stable semver for the nightly channel" >&2
@@ -95,6 +97,23 @@ if (!macBuild.includes('"$ROOT/packaging/dmg/DS_Store" "$LAYOUT/.DS_Store"')) fa
 if (!fs.existsSync("packaging/dmg/DS_Store")) fail("packaging/dmg/DS_Store is missing");
 const macSign = fs.readFileSync("scripts/sign-mac.sh", "utf8");
 if (!macSign.includes('"$MOUNT/.DS_Store" "$ROOT/packaging/dmg/DS_Store"')) fail("macOS signing does not verify the DMG's .DS_Store layout");
+const verifyRelease = fs.readFileSync("scripts/verify-release.sh", "utf8");
+for (const snippet of [
+  "cdhash H\"",
+  'certificate leaf[subject.OU] = $expected_team',
+  'check_designated_requirement "$ARCHIVE_APP" "$APP_IDENTIFIER" "$APP_TEAM"',
+  'check_designated_requirement "$CORE_APP" "$APP_IDENTIFIER.core" "$APP_TEAM"',
+  'check_designated_requirement "$NOTCH_APP" "$APP_IDENTIFIER.notch" "$APP_TEAM"',
+  'check_designated_requirement "$helper" "$APP_IDENTIFIER.${base#sikemux-}" "$APP_TEAM"',
+]) {
+  if (!verifyRelease.includes(snippet)) {
+    fail(`scripts/verify-release.sh lost macOS designated-requirement TCC guard: ${snippet}`);
+  }
+}
+const signHelper = fs.readFileSync("scripts/sign-helper.sh", "utf8");
+if (!signHelper.includes('--identifier "$identifier" --options runtime')) {
+  fail("scripts/sign-helper.sh no longer signs helpers with an explicit identifier and hardened runtime");
+}
 if (!macBuild.includes("_aarch64.dmg")) fail("the DMG's name lost the _aarch64.dmg suffix sikemux.com finds its Download button by");
 if (!macBuild.includes('"$ROOT/packaging/icons/build/Assets.car" "$APP_PATH/Contents/Resources/Assets.car"')) fail("Assets.car is not bundled");
 if (!macBuild.includes('-c "Merge $ROOT/packaging/Info.plist"')) fail("pre-signing Info.plist merge is not configured");
@@ -256,7 +275,7 @@ for (const buildRs of ["app/build.rs", "crates/sikemux-host/build.rs"]) {
 const winReleaseWorkflow = fs.readFileSync(".github/workflows/windows-release.yml", "utf8");
 if (!winReleaseWorkflow.includes("packaging\\windows\\check-icon.ps1")) fail("Windows download workflow no longer checks embedded binary icons");
 if (!winReleaseWorkflow.includes("packaging\\windows\\check-runtime.ps1")) fail("Windows download workflow no longer checks static CRT linkage");
-for (const secret of ["BITBUCKET_OAUTH_SECRET", "JIRA_OAUTH_SECRET", "VERCEL_OAUTH_SECRET", "KLIPY_API_KEY"]) {
+for (const secret of ["BITBUCKET_OAUTH_SECRET", "KLIPY_API_KEY"]) {
   if (!winReleaseWorkflow.includes(`secrets.${secret}`)) fail(`Windows download workflow does not pass ${secret}`);
 }
 if (!fs.readFileSync("packaging/windows/build.ps1", "utf8").includes("check-icon.ps1")) fail("Windows installer build no longer checks the setup exe icon");

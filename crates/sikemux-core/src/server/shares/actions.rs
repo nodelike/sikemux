@@ -44,8 +44,12 @@ pub(crate) async fn share(
                 .into(),
         );
     }
-    let host = (core.remote().core_id())
-        .ok_or("this computer isn't signed in to the account, so the board can't be shared")?;
+    let (server, _) = core
+        .servers()
+        .for_org_str(&params.org)
+        .ok_or("no connected server owns that organization")?;
+    let host = (server.remote.core_id())
+        .ok_or("this computer isn't signed in to that server, so the board can't be shared")?;
     let running = core.peer().shares.running.lock().await;
     let prev_keys = share_keys(core, Path::new(&folder));
     let prev_org = shared_with(core, &folder);

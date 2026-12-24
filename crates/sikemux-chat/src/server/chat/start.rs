@@ -143,8 +143,7 @@ pub fn launch(
             ending.fail_for_good(serde_json::json!({ "message": error }));
         }
         ending.end(result.err());
-        if owner.chats().remove_if_current(&ending) {
-            owner.chats().rest(&ending);
+        if owner.chats().rest_if_current(&ending) {
             (owner.chat_above().note_agent_gone)(&owner, ending.agent_id());
         }
         ending.cancel_permissions();
@@ -631,6 +630,8 @@ pub fn carry_on(
                 signed_in_again: false,
                 poisoned_recovered: false,
                 catalog_restarted: false,
+                mcp_restarted: false,
+                network_retry: None,
                 notice,
             })),
             notice: None,
@@ -691,5 +692,8 @@ pub fn adopt(
             asked: live.asked,
         })),
     );
+    if !chat.turn_running() && chat.feed.has_queued() {
+        chat.send_queued_later();
+    }
     Ok(())
 }

@@ -1,0 +1,41 @@
+---
+title: Living Work
+description: "How Sikemux tracks finite and standing work, tasks, asks, decisions, and handoffs in one org-agnostic view."
+---
+
+Living Work is Sikemux's unified control plane for everything your humans and agents are doing, whether a two-minute request, a vendor review, a legal redline, a release, or a recurring weekly check.
+
+## One-column Living Work & universal states
+
+Every Work item (across projects, hosts, and orgs) folds into one list with seven clean states (sorted by what needs attention first):
+
+| State | Meaning |
+|---|---|
+| **Needs you** | Waiting on your decision, approval, credential, or live takeover (with inline 1-tap actions) |
+| **Blocked** | Waiting on an external party, service, webhook, or check (with **Check now** when refreshable) |
+| **Running** | Actively held by an agent or running process |
+| **Waiting** | Handed to another teammate or waiting on a downstream dependency |
+| **Watching** | Calm rest state for a **Standing** Work between scheduled or event-driven runs |
+| **Paused** | Standing Work temporarily paused |
+| **Done** | Completed finite Work (counted in **Done today** for the current UTC day) |
+
+## Org-agnostic by design
+
+Sikemux never hardcodes departments, org charts, dev stages, or software-only workflows:
+
+- **Groups & stages are optional free-form strings:** Define whatever groups or stages fit your team, or leave them blank.
+- **One structural trust gate:** Only `Internal` vs `Production` (external/customer-facing) is structural in the core.
+- **No repo required:** Work runs identically in folderless spaces, document folders, browser-driven ops, or Git repositories.
+
+## Finite vs. Standing Work
+
+- **Finite Work** aims for **Done** (a one-off deliverable, fix, investigation, or request).
+- **Standing Work** runs continuously on triggers (schedules, webhooks, CI, or watches) and never closes into Done. Each run appends an entry (`auto_handled`, `escalated`, `steered`, `promoted`, or `failed`) to the sidecar run ledger (`runs/<project>/<work_id>.jsonl`) and rolls up 30-day counts onto the card. Any escalated run can be promoted into its own finite Work item.
+- **Persistent working state:** Each Work keeps a bounded structured checkpoint (`working/<project>/<work_id>.json`, max 4 KB) holding watermarks, active beliefs, open commitments, suppressed keys, and `next_focus` so Standing Work survives months of session rotations and host failovers without prompt bloat.
+
+## Tasks, asks, decisions, and handoffs
+
+- **Tasks (`task`):** Agents add, claim, and update tasks (`open`, `done`, `dropped`) with optional parent/child links and `dependsOn`. Top-level tasks act as **goals** that carry goal-scoped rules and decisions.
+- **Asks (`ask`):** When an agent needs a human choice, payment, approval, or live browser takeover (`tabId`), it opens a concise ask (≤80 words, detail linked in an Artifact). Asks surface inline on the Work item, Story Deck, notch, and mobile.
+- **Decisions (`decide`):** Agents record autonomous calls with a rationale (`why`). Decisions attach to the project (and active goal) and can be overruled with one click in [Project Home](/agents/playbook/#decisions).
+- **Baton handoffs:** Core automatically derives who currently holds the baton (internal owner, open ask, active worker, or external party) and records each handoff hop (`actor`, timestamp, summary, optional group transition). When a worker hands off or resumes a card, Sikemux passes its checkout, commits, uncommitted state, and last note automatically.

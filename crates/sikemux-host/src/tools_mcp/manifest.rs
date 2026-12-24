@@ -10,7 +10,7 @@ use sikemux_core::cli::manifest::{
     compact_family_action_signature, compact_tool_signature, format_tool_line_with_signature,
     gateway_instructions_with_list, is_tool_offered, GATEWAY_CALL, GUIDE, TOOLS,
 };
-use sikemux_core::cli::protocol::RESOURCES_OFFER;
+use sikemux_core::cli::protocol::{ADVISOR_OFFER, GIT_OFFER, RESOURCES_OFFER};
 
 use super::family::{self, Chosen, Family};
 
@@ -41,6 +41,10 @@ pub struct Tool {
     /// instead of spending a round trip to look each one up.
     #[serde(default, rename = "alwaysLoad")]
     always_load: bool,
+    /// Set on lower-frequency tools or folded family actions omitted from the upfront
+    /// Hybrid Gateway `tools/list`; still callable directly or via `call` and inspectable via `guide`.
+    #[serde(default, rename = "gatewayOnly")]
+    pub gateway_only: bool,
 }
 
 #[derive(Default, Deserialize)]
@@ -149,6 +153,34 @@ impl Manifest {
         self
     }
 
+    /// Offers Git-specific tools (`git_commit`, `who_wrote`, `why`) only inside a Git repository
+    /// so non-Git org workspaces never pay for Git tool schemas (Rule #134).
+    pub fn with_git(mut self, git: bool) -> Self {
+        self.tools.retain_mut(|tool| match tool.offered.as_deref() {
+            Some(GIT_OFFER) if git => {
+                tool.offered = None;
+                true
+            }
+            Some(GIT_OFFER) => false,
+            _ => true,
+        });
+        self
+    }
+
+    /// Offers the mid-turn frontier advisor (`consult`) only for eligible fast-tier executors or
+    /// standing work; frontier executors never pay for the tool schema unless explicitly opted in.
+    pub fn with_advisor(mut self, advisor: bool) -> Self {
+        self.tools.retain_mut(|tool| match tool.offered.as_deref() {
+            Some(ADVISOR_OFFER) if advisor => {
+                tool.offered = None;
+                true
+            }
+            Some(ADVISOR_OFFER) => false,
+            _ => true,
+        });
+        self
+    }
+
     fn offers_simulator(&self) -> bool {
         self.tools
             .iter()
@@ -169,33 +201,39 @@ impl Manifest {
                     .first()
                     .map_or(guide, |(_, start)| guide.get(..*start).unwrap_or(guide)),
             )),
-            Some(wanted) => sections
-                .iter()
-                .enumerate()
-                .find(|(_, (name, _))| *name == wanted)
-                .or_else(|| {
-                    [true, false].into_iter().find_map(|whole| {
-                        let close: Vec<_> = sections
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, (name, _))| near(name, wanted, whole))
-                            .collect();
-                        match close.as_slice() {
-                            [one] => Some(*one),
-                            _ => None,
-                        }
+            Some(wanted) => {
+                let alias = match wanted.trim().to_ascii_lowercase().as_str() {
+                    "agents-spawn" | "agents-team" => "agents",
+                    _ => wanted,
+                };
+                sections
+                    .iter()
+                    .enumerate()
+                    .find(|(_, (name, _))| *name == wanted || *name == alias)
+                    .or_else(|| {
+                        [true, false].into_iter().find_map(|whole| {
+                            let close: Vec<_> = sections
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, (name, _))| near(name, alias, whole))
+                                .collect();
+                            match close.as_slice() {
+                                [one] => Some(*one),
+                                _ => None,
+                            }
+                        })
                     })
-                })
-                .map(|(index, (_, start))| {
-                    let end = sections
-                        .get(index + 1)
-                        .map_or(guide.len(), |(_, next)| *next);
-                    guide.get(*start..end).unwrap_or_default().trim_end()
-                })
-                .ok_or_else(|| {
-                    let names: Vec<&str> = sections.iter().map(|(name, _)| *name).collect();
-                    format!("No guide topic '{wanted}'. Topics: {}", names.join(", "))
-                }),
+                    .map(|(index, (_, start))| {
+                        let end = sections
+                            .get(index + 1)
+                            .map_or(guide.len(), |(_, next)| *next);
+                        guide.get(*start..end).unwrap_or_default().trim_end()
+                    })
+                    .ok_or_else(|| {
+                        let names: Vec<&str> = sections.iter().map(|(name, _)| *name).collect();
+                        format!("No guide topic '{wanted}'. Topics: {}", names.join(", "))
+                    })
+            }
         }
     }
 
@@ -226,29 +264,39 @@ impl Manifest {
         )
     }
 
-    pub fn gateway_declarations(&self) -> Vec<Value> {
+    fn guide_declaration(&self) -> Value {
         let mut guide_props = guide_properties(&self.guide_text);
         guide_props.insert(
             "tool".into(),
             json!({
                 "type": "string",
-                "description": "Tool name to inspect its parameters and description."
+                "description": "Tool name to inspect parameters."
             }),
         );
         guide_props.insert(
             "connector".into(),
             json!({
                 "type": "string",
-                "description": "Connector/family name (e.g. notion, sentry, aws) to list its actions and parameters."
+                "description": "Connector/family name to list actions."
             }),
         );
         guide_props.insert(
             "query".into(),
             json!({
                 "type": "string",
-                "description": "Search available tools and connected connectors by keyword."
+                "description": "Search tools and connectors by keyword."
             }),
         );
+        declaration(
+            None,
+            &self.guide.name,
+            &self.guide.description,
+            &guide_props,
+            &[],
+        )
+    }
+
+    fn call_declaration(&self) -> Value {
         let mut call_props = Map::new();
         call_props.insert(
             "name".into(),
@@ -258,29 +306,27 @@ impl Manifest {
             "arguments".into(),
             json!({ "type": "object", "description": "Arguments for that tool." }),
         );
+        declaration(
+            None,
+            GATEWAY_CALL,
+            &format!(
+                "Invoke any Sikemux tool or folded action by name. Use {} with tool/query if unsure of parameters.",
+                self.guide.name
+            ),
+            &call_props,
+            &["name".to_owned()],
+        )
+    }
+
+    pub fn gateway_declarations(&self) -> Vec<Value> {
         vec![
-            always_load_antigravity(declaration(
-                None,
-                &self.guide.name,
-                "Read Sikemux workflow topics, search tools (query), inspect a connector's actions (connector), or inspect one tool's parameters (tool) before calling it.",
-                &guide_props,
-                &[],
-            )),
-            always_load_antigravity(declaration(
-                None,
-                GATEWAY_CALL,
-                &format!(
-                    "Invoke a Sikemux tool by name. Call {} with tool: \"<name>\" first if unsure of its parameters.",
-                    self.guide.name
-                ),
-                &call_props,
-                &["name".to_owned()],
-            )),
+            always_load_antigravity(self.guide_declaration()),
+            always_load_antigravity(self.call_declaration()),
         ]
     }
 
     pub fn offered_summary(&self, plugins: &[Tool], setup: bool) -> String {
-        self.declarations(plugins, setup)
+        self.all_declarations(plugins, setup)
             .into_iter()
             .filter_map(|decl| {
                 let name = decl.get("name")?.as_str()?;
@@ -349,8 +395,9 @@ impl Manifest {
 
     pub fn is_offered(&self, plugins: &[Tool], setup: bool, name: &str) -> bool {
         name != self.guide.name
+            && name != GATEWAY_CALL
             && self
-                .declarations(plugins, setup)
+                .all_declarations(plugins, setup)
                 .iter()
                 .any(|decl| decl.get("name").and_then(Value::as_str) == Some(name))
     }
@@ -362,7 +409,7 @@ impl Manifest {
         name: &str,
     ) -> Option<(String, String)> {
         let name = strip_mcp_prefix(name);
-        self.declarations(plugins, setup)
+        self.all_declarations(plugins, setup)
             .into_iter()
             .find_map(|decl| {
                 let family = decl.get("name")?.as_str()?;
@@ -550,6 +597,7 @@ impl Manifest {
     /// nor join one of these families.
     pub fn declares(&self, name: &str) -> bool {
         name == self.guide.name
+            || name == GATEWAY_CALL
             || self.tool(name).is_some()
             || self.families.iter().any(|family| family.owns(name))
     }
@@ -593,20 +641,32 @@ impl Manifest {
         )
     }
 
-    /// What `tools/list` gives: each family as one tool and the rest as they are, the
-    /// built-in ones and the guide before the plugins'.
-    pub fn declarations(&self, plugins: &[Tool], _setup: bool) -> Vec<Value> {
+    /// Every offered built-in tool/family (including `gatewayOnly` tools and folded actions),
+    /// the guide, and plugin tools. Used for gateway summaries, lookup, and full-surface checks.
+    pub fn all_declarations(&self, plugins: &[Tool], _setup: bool) -> Vec<Value> {
         let tools = self.with(plugins);
         let (built_in, theirs) = tools.split_at(self.tools.len());
         let families = self.families_with(plugins);
         let mut declared = family::declarations(&families, built_in);
-        declared.push(declaration(
-            None,
-            &self.guide.name,
-            &self.guide.description,
-            &guide_properties(&self.guide_text),
-            &[],
-        ));
+        declared.push(self.guide_declaration());
+        declared.extend(family::declarations(&families, theirs));
+        declared
+    }
+
+    /// What `tools/list` gives in Hybrid Gateway mode: the eager core tools/actions,
+    /// `call` for gateway-only tools and folded actions, `guide`, and plugin tools.
+    pub fn declarations(&self, plugins: &[Tool], _setup: bool) -> Vec<Value> {
+        let tools = self.with(plugins);
+        let (built_in, theirs) = tools.split_at(self.tools.len());
+        let eager_built_in: Vec<&Tool> = built_in
+            .iter()
+            .copied()
+            .filter(|tool| !tool.gateway_only)
+            .collect();
+        let families = self.families_with(plugins);
+        let mut declared = family::declarations(&families, &eager_built_in);
+        declared.push(self.call_declaration());
+        declared.push(self.guide_declaration());
         for decl in &mut declared {
             if decl
                 .get("name")
@@ -616,7 +676,12 @@ impl Manifest {
                 merge_always_load_antigravity(decl);
             }
         }
-        declared.extend(family::declarations(&families, theirs));
+        let eager_plugins: Vec<&Tool> = theirs
+            .iter()
+            .copied()
+            .filter(|tool| !tool.gateway_only && !tool.is_external_mcp())
+            .collect();
+        declared.extend(family::declarations(&families, &eager_plugins));
         declared
     }
 }
@@ -769,6 +834,10 @@ fn declaration(
 }
 
 impl Tool {
+    pub fn is_external_mcp(&self) -> bool {
+        self.method.starts_with("run:")
+    }
+
     pub fn description(&self) -> &str {
         &self.description
     }
@@ -999,6 +1068,14 @@ impl Tool {
                 }
             }
             "agent_spawn" => {
+                if !object.contains_key("role") {
+                    for alias in ["capability", "focus"] {
+                        if let Some(value) = object.remove(alias) {
+                            object.insert("role".into(), value);
+                            break;
+                        }
+                    }
+                }
                 if object
                     .get("resume")
                     .and_then(Value::as_str)
@@ -1011,6 +1088,18 @@ impl Tool {
                     .is_some_and(|mode| mode.eq_ignore_ascii_case("inherit"))
                 {
                     object.insert("checkout".into(), json!("shared"));
+                }
+            }
+            "browser_dialog" => {
+                if !object.contains_key("accept") {
+                    if let Some(Value::Bool(dismiss)) = object.remove("dismiss") {
+                        object.insert("accept".into(), json!(!dismiss));
+                    } else if object.contains_key("text")
+                        || object.contains_key("username")
+                        || object.contains_key("password")
+                    {
+                        object.insert("accept".into(), json!(true));
+                    }
                 }
             }
             "task_update" | "task_claim" | "task_list" if !object.contains_key("task") => {
@@ -1135,8 +1224,8 @@ fn numeric_f64(value: &Value) -> Option<f64> {
 
 /// Whether a timeout given under another name counts seconds. A bare `timeout` under 1000
 /// does too: nobody waits less than a second on purpose, and shells and Python taught seconds.
-/// Top-8 hot core tools/families plus `guide` stamped with `antigravity/alwaysLoad`
-/// so Antigravity gets native typed schemas while long-tail core tools and plugins stay lazy.
+/// Eager Hybrid Gateway core tools/families plus `call` and `guide` stamped with
+/// `antigravity/alwaysLoad` so Antigravity gets native typed schemas while plugins stay lazy.
 pub const ANTIGRAVITY_ALWAYS_LOAD: &[&str] = &[
     "browser",
     "agent",
@@ -1146,6 +1235,8 @@ pub const ANTIGRAVITY_ALWAYS_LOAD: &[&str] = &[
     "task",
     "decide",
     "ask",
+    "events_wait",
+    "call",
     "guide",
 ];
 

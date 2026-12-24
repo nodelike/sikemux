@@ -15,7 +15,7 @@ mod tabs;
 mod versions;
 mod width;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
@@ -68,6 +68,8 @@ pub struct Desks {
     call_pages: HashMap<String, Entity<crate::calls::Page>>,
     /// The composer over each desk's artifacts, made the first time one shows.
     page_feet: HashMap<String, Entity<crate::calls::Foot>>,
+    /// Each desk's Work page, made the first time the desk shows its tasks.
+    pub(crate) work_pages: HashMap<String, Entity<crate::work::Page>>,
     pub(crate) task_views: HashMap<String, crate::task_list::View>,
     /// The agents in the view as last heard, so those that leave it are let go.
     present: HashSet<String>,
@@ -436,6 +438,9 @@ impl Desks {
         if let Some(engine) = &engine {
             let _ = page_files.engine.set(Arc::downgrade(engine));
             engine.set_dark_pages(cx.try_global::<Tokens>().is_some_and(|t| t.dark));
+            if let Some(tokens) = cx.try_global::<Tokens>() {
+                engine.set_quote_look(crate::theme::quote_look(tokens));
+            }
         }
         let theming = cx.observe_global::<Tokens>({
             let page_files = page_files.clone();
@@ -444,6 +449,9 @@ impl Desks {
             move |_, cx| {
                 let tokens = Tokens::get(cx);
                 *page_files.ground.locked() = crate::theme::page_ground_rgb(tokens);
+                if let Some(engine) = engine.as_ref().and_then(Weak::upgrade) {
+                    engine.set_quote_look(crate::theme::quote_look(tokens));
+                }
                 if dark.replace(tokens.dark) != Some(tokens.dark) {
                     if let Some(engine) = engine.as_ref().and_then(Weak::upgrade) {
                         engine.set_dark_pages(tokens.dark);
@@ -462,6 +470,7 @@ impl Desks {
             kinds: HashMap::new(),
             call_pages: HashMap::new(),
             page_feet: HashMap::new(),
+            work_pages: HashMap::new(),
             task_views: HashMap::new(),
             present: HashSet::new(),
             awaited: HashMap::new(),
@@ -536,6 +545,9 @@ impl Desks {
         for page in self.call_pages.values() {
             page.update(cx, |_, cx| cx.notify());
         }
+        for page in self.work_pages.values() {
+            page.update(cx, |_, cx| cx.notify());
+        }
         self.redraw_page_feet(cx);
     }
 
@@ -567,6 +579,7 @@ impl Desks {
         self.kinds.remove(agent);
         self.call_pages.remove(agent);
         self.page_feet.remove(agent);
+        self.work_pages.remove(agent);
         self.task_views.remove(agent);
         if let Some(items) = self.items.remove(agent) {
             for item in items {
@@ -748,6 +761,26 @@ impl Desks {
 
     pub(crate) fn projected_to(&self, tab_id: &str) -> Option<&str> {
         self.borrowed_to.get(tab_id).map(String::as_str)
+    }
+
+    /// The page making sound on this desk, whether its own or one lent to it.
+    pub(crate) fn audible_tab(&self, desk: &str) -> Option<&str> {
+        let own = (self.strips.get(desk).into_iter())
+            .flat_map(|strip| &strip.tabs)
+            .find(|tab| tab.playing_audio && self.projected_to(&tab.id).is_none());
+        let lent = (self.projected.get(desk).into_iter())
+            .flatten()
+            .map(|projected| &projected.tab)
+            .find(|tab| tab.playing_audio);
+        own.or(lent).map(|tab| tab.id.as_str())
+    }
+
+    /// The desks with a page making sound, so the bars redraw only when that changes.
+    pub(crate) fn audible_desks(&self) -> BTreeSet<String> {
+        (self.strips.keys().chain(self.projected.keys()))
+            .filter(|desk| self.audible_tab(desk).is_some())
+            .cloned()
+            .collect()
     }
 
     pub(crate) fn live_tab(
@@ -1041,6 +1074,7 @@ mod tests {
             artifact_group: None,
             handoff: None,
             person_locked: false,
+            playing_audio: false,
         }
     }
 

@@ -30,7 +30,6 @@ pub(super) enum Case {
     Vault,
     BugReport,
     Looping,
-    Stopped,
     NoProgress,
     Colliding,
     CheckFailing,
@@ -60,7 +59,7 @@ impl Case {
             Case::Question => (InboxKind::Question, Wants::Person(Decide)),
             Case::Input => (InboxKind::Input, Wants::Person(Unblock)),
             Case::SignIn => (InboxKind::SignIn, Wants::Person(Unblock)),
-            Case::Stopped | Case::NoProgress => (InboxKind::Held, Wants::Person(Unblock)),
+            Case::NoProgress => (InboxKind::Held, Wants::Person(Unblock)),
             Case::Looping | Case::CheckFailing | Case::StaleMemory => {
                 (InboxKind::Held, Wants::Person(Fix))
             }
@@ -480,23 +479,6 @@ fn needs(core: &Core, agents: &[Agent], sessions: &[SessionInfo]) -> Vec<InboxIt
         .by(agent, find(agent));
         item.detail = Some(
             "Sikemux holds their messages to each other until one of them does other work or you write to one of them.".to_owned(),
-        );
-        items.push(item);
-    }
-    for stopped in core.harness().mailbox.stopped_agents() {
-        let agent = &stopped.agent_id;
-        let mut item = item(
-            format!("stopped:{agent}"),
-            Case::Stopped,
-            format!(
-                "Took {} turns in a row with nobody writing to it",
-                stopped.turns
-            ),
-            stopped.since,
-        )
-        .by(agent, find(agent));
-        item.detail = Some(
-            "Triggers and other agents' messages wait until you, its lead or its chief write to it; anything written lets it go on.".to_owned(),
         );
         items.push(item);
     }

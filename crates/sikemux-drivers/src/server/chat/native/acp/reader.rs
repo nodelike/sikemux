@@ -14,21 +14,13 @@ use super::super::pending::{Answered, Purpose};
 use super::super::process::Reads;
 use super::super::rpc::Incoming;
 use super::super::session::Steered;
-use super::helpers::{
-    advertises_compact, describe, is_cancelling_prompt_error, offer_compact, UNPROMPTED_QUIET,
-};
+use super::helpers::{advertises_compact, describe, offer_compact, UNPROMPTED_QUIET};
 use super::prompt::Driver;
-use super::turns::MidTurnCompact;
 use super::Asked;
 
 impl Driver {
     pub(super) fn ask(&self, id: Value, mut request: Value) {
         if self.antigravity {
-            {
-                let mut turns = self.turns.locked();
-                turns.pending_permissions = turns.pending_permissions.saturating_add(1);
-                turns.boundary_token = turns.boundary_token.wrapping_add(1);
-            }
             antigravity::as_common_permission(&mut request, &self.servers, &self.gateway_calls);
         }
         self.sink
@@ -59,17 +51,6 @@ impl Driver {
         };
         self.rpc
             .respond(reply.id, json!(RequestPermissionResponse::new(outcome)));
-        if self.antigravity {
-            let should_cancel = {
-                let mut turns = self.turns.locked();
-                turns.pending_permissions = turns.pending_permissions.saturating_sub(1);
-                turns.boundary_token = turns.boundary_token.wrapping_add(1);
-                turns.mid_turn_compact == MidTurnCompact::Pending && turns.at_clean_boundary()
-            };
-            if should_cancel {
-                self.begin_mid_turn_cancel();
-            }
-        }
     }
 
     pub(super) fn purpose_answered(&self, purpose: Purpose, result: Answered) {
@@ -97,6 +78,7 @@ impl Driver {
                     turns.prompt_settled.notify_waiters();
                     let was = std::mem::take(&mut turns.compacting);
                     if was {
+                        turns.start_post_compact_drain();
                         turns.compact_done.notify_waiters();
                     }
                     (was, turns.last_used)
@@ -108,32 +90,6 @@ impl Driver {
                         self.sink.compacted(used);
                     }
                     self.sink.compaction_over();
-                }
-            }
-            Purpose::MidTurnCompact(turn) => {
-                let (active, carried_on, session_id) = {
-                    let turns = self.turns.locked();
-                    (
-                        turns.mid_turn_compact == MidTurnCompact::Compacting { turn },
-                        turns.prompted == turn && turns.unanswered > 0,
-                        turns.session_id.clone(),
-                    )
-                };
-                if !active {
-                    self.turns.locked().prompt_settled.notify_waiters();
-                    return;
-                }
-                let driver = self.clone();
-                if !carried_on && result.as_ref().is_err_and(is_cancelling_prompt_error) {
-                    tokio::spawn(async move {
-                        driver.run_mid_turn_compact(turn, session_id).await;
-                    });
-                } else {
-                    tokio::spawn(async move {
-                        driver
-                            .finish_mid_turn_compact(turn, session_id, result)
-                            .await;
-                    });
                 }
             }
             _ => {}
@@ -162,8 +118,7 @@ impl Driver {
                             | UpdateKind::ToolCall
                     )
                 );
-                if !output || turns.unanswered > 0 || turns.mid_turn_compact != MidTurnCompact::Idle
-                {
+                if !output || turns.unanswered > 0 || turns.compacting {
                     return;
                 }
                 turns.said += 1;
@@ -191,6 +146,62 @@ impl Driver {
                 driver.sink.work_ended(StopReason::EndTurn);
             }
         });
+    }
+
+    pub(super) fn deliver_update(&self, session_id: &str, mut update: Value) {
+        if self.antigravity {
+            if !self.sink.reloading() {
+                if antigravity::is_network_issue_notice(&update) {
+                    self.turns.locked().saw_network_notice = true;
+                    return;
+                }
+                if matches!(
+                    UpdateKind::of(&update),
+                    Some(
+                        UpdateKind::AgentMessageChunk
+                            | UpdateKind::AgentThoughtChunk
+                            | UpdateKind::ToolCall
+                    )
+                ) {
+                    self.turns.locked().saw_network_notice = false;
+                }
+            }
+            self.track_antigravity_tool(&update);
+            if !self.sink.reloading()
+                && UpdateKind::of(&update) == Some(UpdateKind::AgentMessageChunk)
+            {
+                if let Some(text) = update
+                    .pointer("/content/text")
+                    .and_then(Value::as_str)
+                    .filter(|text| antigravity::is_unknown_model_key_text(text))
+                {
+                    self.turns.locked().unknown_model_key = Some(text.trim().to_owned());
+                }
+            }
+            if !self.sink.reloading() {
+                self.asked_questions.record(&update);
+            }
+            if let Some((card, prompt)) = antigravity::spawn(&update) {
+                if card.is_null() {
+                    return;
+                }
+                if let Some(prompt) = prompt.filter(|_| !self.sink.reloading()) {
+                    self.follow_subagent(session_id, &card, prompt);
+                }
+                return self.sink.update(session_id, card);
+            }
+            if let Some(plan) = antigravity::plan_update(&update) {
+                if plan.is_null() {
+                    return;
+                }
+                return self.sink.update(session_id, plan);
+            }
+            antigravity::as_common_call(&mut update, &self.servers, Some(&self.gateway_calls));
+        }
+        mcp_calls::as_mcp_call(&mut update, &self.servers);
+        offer_compact(&mut update, self.compact);
+        self.follow_unprompted(&update);
+        self.sink.update(session_id, update);
     }
 
     fn follow_subagent(&self, parent: &str, card: &Value, prompt: String) {
@@ -250,95 +261,99 @@ impl Reads for Driver {
                             .and_then(Value::as_u64)
                             .filter(|size| *size > 0);
                         if let Some(used) = update.get("used").and_then(Value::as_u64) {
-                            let (compacting, continued, schedule_boundary) = {
+                            let compacting = {
                                 let mut turns = self.turns.locked();
                                 turns.last_used = used;
                                 if let Some(size) = reported_size {
                                     turns.context_window = size;
                                 }
-                                let schedule = if !self.sink.reloading()
-                                    && !turns.compacting
-                                    && turns.mid_turn_compact_due(used)
-                                {
-                                    turns.mid_turn_compact = MidTurnCompact::Pending;
-                                    turns
-                                        .at_clean_boundary()
-                                        .then_some((turns.prompted, turns.boundary_token))
-                                } else {
-                                    None
-                                };
-                                (turns.compacting, turns.mid_turn_compact_continued, schedule)
+                                turns.compacting
                             };
-                            if !self.sink.reloading() && (!compacting || continued) {
+                            if !self.sink.reloading() && !compacting {
                                 self.sink.called(used);
-                            }
-                            if let Some((turn, token)) = schedule_boundary {
-                                self.schedule_mid_turn_boundary(turn, token);
                             }
                             if compacting {
                                 return self.sink.update(session_id, update);
                             }
                         }
                     } else {
-                        let should_flush = {
+                        enum Delivery {
+                            Single(Value),
+                            Many(Vec<(String, Value)>),
+                            Drop,
+                        }
+                        let kind = UpdateKind::of(&update);
+                        let chunk_text = (kind == Some(UpdateKind::AgentMessageChunk))
+                            .then(|| update.pointer("/content/text").and_then(Value::as_str))
+                            .flatten();
+                        let delivery = {
                             let mut turns = self.turns.locked();
-                            if turns.hides_updates() {
-                                return;
-                            }
-                            if UpdateKind::of(&update) == Some(UpdateKind::UserMessageChunk)
-                                && !turns.session_id.is_empty()
+                            if turns.hides_updates()
+                                || (kind == Some(UpdateKind::UserMessageChunk)
+                                    && !turns.session_id.is_empty())
                             {
-                                return;
-                            }
-                            if turns.mid_turn_compacting()
-                                && matches!(
-                                    UpdateKind::of(&update),
-                                    Some(
-                                        UpdateKind::AgentMessageChunk
-                                            | UpdateKind::AgentThoughtChunk
-                                            | UpdateKind::ToolCall
-                                    )
-                                )
+                                Delivery::Drop
+                            } else if !self.sink.reloading() && turns.in_post_compact_drain() {
+                                if matches!(
+                                    kind,
+                                    Some(UpdateKind::ToolCall | UpdateKind::ToolCallUpdate)
+                                ) && sikemux_fold::update::is_compaction(&update)
+                                {
+                                    Delivery::Drop
+                                } else if let Some(text) = chunk_text {
+                                    turns.post_compact_text.push_str(text);
+                                    turns
+                                        .post_compact_chunks
+                                        .push((session_id.to_owned(), update));
+                                    if sikemux_fold::update::may_be_compact_ack_prefix(
+                                        &turns.post_compact_text,
+                                    ) {
+                                        Delivery::Drop
+                                    } else {
+                                        Delivery::Many(turns.take_post_compact_chunks())
+                                    }
+                                } else if matches!(
+                                    kind,
+                                    Some(UpdateKind::AgentThoughtChunk | UpdateKind::ToolCall)
+                                ) {
+                                    let mut drained = if sikemux_fold::update::is_compact_ack(
+                                        &turns.post_compact_text,
+                                    ) {
+                                        turns.clear_post_compact_drain();
+                                        Vec::new()
+                                    } else {
+                                        turns.take_post_compact_chunks()
+                                    };
+                                    drained.push((session_id.to_owned(), update));
+                                    Delivery::Many(drained)
+                                } else {
+                                    Delivery::Single(update)
+                                }
+                            } else if !self.sink.reloading()
+                                && turns.unanswered == 0
+                                && !turns.unprompted
+                                && chunk_text.is_some_and(sikemux_fold::update::is_compact_ack)
                             {
-                                turns.mid_turn_compact_continued = true;
-                                !turns.steered_during_compact.is_empty()
+                                Delivery::Drop
                             } else {
-                                false
+                                Delivery::Single(update)
                             }
                         };
-                        if should_flush {
-                            self.flush_steered_after_compact();
+                        match delivery {
+                            Delivery::Drop => return,
+                            Delivery::Many(drained) => {
+                                for (sid, item) in drained {
+                                    self.deliver_update(&sid, item);
+                                }
+                                return;
+                            }
+                            Delivery::Single(item) => {
+                                return self.deliver_update(session_id, item);
+                            }
                         }
                     }
-                    self.track_antigravity_tool(&update);
-                    if !self.sink.reloading() {
-                        self.asked_questions.record(&update);
-                    }
-                    if let Some((card, prompt)) = antigravity::spawn(&update) {
-                        if card.is_null() {
-                            return;
-                        }
-                        if let Some(prompt) = prompt.filter(|_| !self.sink.reloading()) {
-                            self.follow_subagent(session_id, &card, prompt);
-                        }
-                        return self.sink.update(session_id, card);
-                    }
-                    if let Some(plan) = antigravity::plan_update(&update) {
-                        if plan.is_null() {
-                            return;
-                        }
-                        return self.sink.update(session_id, plan);
-                    }
-                    antigravity::as_common_call(
-                        &mut update,
-                        &self.servers,
-                        Some(&self.gateway_calls),
-                    );
                 }
-                mcp_calls::as_mcp_call(&mut update, &self.servers);
-                offer_compact(&mut update, self.compact);
-                self.follow_unprompted(&update);
-                self.sink.update(session_id, update);
+                self.deliver_update(session_id, update);
             }
             Some(Incoming::Request { id, method, params })
                 if method == CLIENT_METHOD_NAMES.session_request_permission =>
@@ -362,14 +377,13 @@ impl Reads for Driver {
         let was_compacting = {
             let mut turns = self.turns.locked();
             turns.gone = true;
-            turns.mid_turn_compact = MidTurnCompact::Idle;
-            turns.mid_turn_compact_continued = false;
-            turns.in_flight_tools.clear();
+            turns.clear_post_compact_drain();
             turns.turn_had_tools = false;
             turns.started_tool_ids.clear();
             turns.missing_mcp_tool_ids.clear();
             turns.missing_sikemux_tools = false;
-            turns.pending_permissions = 0;
+            turns.unknown_model_key = None;
+            turns.saw_network_notice = false;
             turns.prompt_settled.notify_waiters();
             let was = std::mem::take(&mut turns.compacting);
             if was {

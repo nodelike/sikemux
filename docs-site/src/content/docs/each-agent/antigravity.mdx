@@ -3,43 +3,34 @@ title: Antigravity
 description: "Set up Google's Antigravity coding agent (agy acp) in Sikemux with multi-account sign-in, plan limits, parallel git worktrees, and MCP tools."
 ---
 
-Antigravity is Google's coding agent, run as `agy`.
+Antigravity is Google's coding agent (`agy`).
 
 ## At a glance
 
 | | |
 |---|---|
 | Command | `agy` |
-| Chat in Sikemux | Yes, and its own TUI |
+| Interface | Structured chat (`agy acp`) and TUI |
 | Permission modes | Normal and YOLO |
-| Several accounts | Yes, picked by hand; one on Windows |
+| Multi-account | Yes on macOS/Linux (manual pick); single account on Windows |
 
-## Install
+## Install & sign in
 
 ```bash
-curl -fsSL https://antigravity.google/cli/install.sh | bash
+curl -fsSL https://antigravity.google/cli/install.sh | bash   # ~/.local/bin/agy
 ```
 
-It installs to `~/.local/bin/agy`. **Settings → Agents** runs the same installer from its **Install** button.
+You can also click **Install** in **Settings → Agents**.
 
-## Sign in
-
-`agy` keeps its own Google sign-in, and Sikemux never reads it. A chat opens on that sign-in. When `agy` is signed out and Google AI Studio is connected in **Settings → Models**, the chat signs in with that Gemini API key instead. Otherwise it offers `agy`'s own login in a terminal.
-
-On a Mac or Linux you can [add more accounts](/agents/accounts/#add-an-account) and pick one for each chat. Adding one takes a single trip to the browser, with no code to paste; **Use a code instead** in the dialog signs in with a pasted code. Its models and efforts show as soon as it is signed in: while they are read the model picker says so, and if reading them fails it says why, with **Try again**. An added account keeps its sign-in as a file in a folder of its own, apart from the one `agy` already has, and a chat on it stops with the reason rather than run on another account. When an account runs out, the chat offers the others; it never switches by itself. If Google asks to verify a request, Antigravity chats retry once silently before showing the **Verify account** button next to **Retry** (recovering missing verification links strictly from `accounts.google.com`).
+- **Default login:** Uses `agy`'s own Google sign-in (Sikemux never reads it). If signed out and Google AI Studio is connected in **Settings → Models**, chats fall back to that Gemini API key; otherwise Sikemux offers `agy` login in a terminal.
+- **Extra accounts (macOS/Linux):** [Add accounts](/agents/accounts/#add-an-account) via browser OAuth (or **Use a code instead**). Each added account keeps its own isolated credential folder. Chats stop with a reason rather than silently switching accounts; when one hits a limit, Sikemux offers the others.
+- **Verification challenges:** Retries once silently before showing **Verify account** beside **Retry** (accepting verification links only from `accounts.google.com`).
 
 ## How Sikemux runs it
 
-A chat runs `agy acp`, the Agent Client Protocol. Its tool calls fold like other agents', and its subagents show as cards with their own work. Antigravity chats load Sikemux tools eagerly, receive Sikemux's skills library (with unmodified bundled defaults refreshed automatically on upgrade), and route Antigravity's `ask_question` prompts into Sikemux's Asks deck. The model picker shows each model's maker's mark, such as Gemini's on Gemini models and Claude's on Antigravity's Claude models. While a new chat starts, the picker shows the models it listed last time.
+- **Protocol & tools:** Runs `agy acp` with Sikemux tools loaded eagerly, Sikemux's skills library (unmodified bundled defaults refresh on upgrade), folded tool calls, subagent cards, and `ask_question` routed into Asks.
+- **Steering & YOLO:** Messages sent mid-turn steer the active turn. In YOLO, Sikemux auto-approves `agy` permission prompts; TUI runs `agy --dangerously-skip-permissions`.
+- **Auto-recovery:** Retries once on mid-stream drops or transient 404s, recovers once into a fresh text-only session on pre-generation 400s, and restarts/retries once online if waking early leaves the model catalog empty.
+- **Limits:** 5-hour and weekly quotas from `agy` `/usage` appear under **Limits** per account; shared Claude/GPT limits appear as **Claude and GPT · 5h** and **Claude and GPT · week**.
 
-Antigravity chats recover automatically from transient failures: they retry once when Google drops an answer mid-stream (otherwise noting that nothing in it ran) or returns a transient mid-turn 404 error, recover once into a fresh session with text-only history after a pre-generation 400 error, and restart once (then retry automatically once back online) if waking before the network is ready leaves the model catalog empty.
-
-A message you send while `agy` works goes into the running turn, steering it, rather than waiting for the turn to end.
-
-Under bypass, the chat answers `agy`'s permission asks itself, and the terminal runs `agy --dangerously-skip-permissions`.
-
-## Limits
-
-Antigravity's 5-hour and weekly limits show under **Limits** in the rail for each account, as `agy`'s own `/usage` prints them. The limit Antigravity's Claude and GPT models share reads **Claude and GPT · 5h** and **Claude and GPT · week**.
-
-See [Antigravity on sikemux.com](https://sikemux.com/agents/antigravity) for an overview of running Antigravity in Sikemux.
+See [Antigravity on sikemux.com](https://sikemux.com/agents/antigravity).

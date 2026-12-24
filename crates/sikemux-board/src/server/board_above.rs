@@ -66,10 +66,12 @@ pub struct BoardAbove {
     pub trigger_letter: fn(String, String) -> String,
     /// Hands an agent the person's overruling of a decision as an answer.
     pub messages_overruled: for<'a> fn(&'a Arc<Core>, Overruled) -> Told<'a>,
-    /// Whether a question the agent asked the person blocks it.
+    /// Whether an unlinked question/hold the agent raised blocks it on the person.
     pub questions_blocks_on_person: fn(&Core, &str) -> bool,
-    /// The question of the agent's that blocks it on the person.
+    /// The unlinked question of the agent's that blocks it on the person.
     pub questions_blocking: fn(&Core, &str) -> Option<String>,
+    /// Whether ask/question `id` is currently open, routed to the person, and not snoozed.
+    pub ask_waits_on_person: fn(&Core, &str) -> bool,
     /// The boards changed, so open questions are looked at again.
     pub questions_boards_changed: fn(&Core),
     /// The short name a goal was given, once it has one.
@@ -80,6 +82,14 @@ pub struct BoardAbove {
     pub triggers_next_after: fn(&TriggerWhen, u64, u64) -> Option<u64>,
     /// The triggers that add cards to the project's board.
     pub triggers_on_board: fn(&Core, &str) -> Vec<ChatTrigger>,
+    /// Count of active triggers bound to `(project, work_id)` and their soonest next fire timestamp.
+    pub work_trigger_summary: fn(&Core, &str, u64) -> (u32, Option<u64>),
+    /// The triggers bound to `(project, work_id)`, soonest first.
+    pub work_triggers: fn(&Core, &str, u64) -> Vec<ChatTrigger>,
+    /// Auto-pauses (without deleting) all triggers bound to `(project, work_id)` and returns how many paused.
+    pub work_pause_triggers: fn(&Core, &str, u64) -> u32,
+    /// Count of pending suggested playbook rules for `(project, work_id)`.
+    pub work_rule_suggestion_count: fn(&Core, &str, u64) -> u32,
     /// An agent recorded a decision itself: its chat shows it, with Overrule.
     pub chief_decided: fn(&Core, &str, Option<u64>, &sikemux_view::slice::Decision),
     /// The person overruled a decision: the chief keeps what that undid.

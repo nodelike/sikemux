@@ -32,6 +32,7 @@ const SVG_CODEX: &str = include_str!("../../../app/assets/icons/codex.svg");
 const SVG_OPENCODE: &str = include_str!("../../../app/assets/icons/opencode.svg");
 const SVG_GROK: &str = include_str!("../../../app/assets/icons/grok.svg");
 const SVG_HERMES: &str = include_str!("../../../app/assets/icons/hermes.svg");
+const SVG_EMPRYO: &str = include_str!("../../../app/assets/icons/empryo.svg");
 const SVG_MUSE: &str = include_str!("../../../app/assets/icons/muse.svg");
 const SVG_OMP: &str = include_str!("../../../app/assets/icons/omp.svg");
 const SVG_PI: &str = include_str!("../../../app/assets/icons/pi.svg");
@@ -137,7 +138,7 @@ impl CellMetrics {
     }
 }
 
-/// The 11 official Sikemux agent and harness brand marks.
+/// The 12 official Sikemux agent and harness brand marks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BrandMark {
     Sikemux,
@@ -147,6 +148,7 @@ pub enum BrandMark {
     OpenCode,
     Grok,
     Hermes,
+    Empryo,
     Muse,
     Omp,
     Pi,
@@ -154,7 +156,7 @@ pub enum BrandMark {
 }
 
 impl BrandMark {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Sikemux,
         Self::Claude,
         Self::Antigravity,
@@ -162,6 +164,7 @@ impl BrandMark {
         Self::OpenCode,
         Self::Grok,
         Self::Hermes,
+        Self::Empryo,
         Self::Muse,
         Self::Omp,
         Self::Pi,
@@ -184,6 +187,8 @@ impl BrandMark {
             Self::Grok
         } else if lower.contains("hermes") {
             Self::Hermes
+        } else if lower.contains("empryo") {
+            Self::Empryo
         } else if lower.contains("muse") {
             Self::Muse
         } else if lower.contains("oh-my-pi") || lower == "omp" || lower.contains("omp-") {
@@ -204,6 +209,7 @@ impl BrandMark {
             Self::OpenCode => SVG_OPENCODE,
             Self::Grok => SVG_GROK,
             Self::Hermes => SVG_HERMES,
+            Self::Empryo => SVG_EMPRYO,
             Self::Muse => SVG_MUSE,
             Self::Omp => SVG_OMP,
             Self::Pi => SVG_PI,
@@ -219,7 +225,7 @@ impl BrandMark {
             Self::Sikemux | Self::Antigravity => "◆",
             Self::OpenCode => "◇",
             Self::Hermes => "▲",
-            Self::Grok | Self::Muse | Self::Omp | Self::Pi | Self::Agent => "●",
+            Self::Grok | Self::Empryo | Self::Muse | Self::Omp | Self::Pi | Self::Agent => "●",
         }
     }
 
@@ -235,6 +241,7 @@ impl BrandMark {
             Self::Grok if dark => (0xfc, 0xfc, 0xfc),
             Self::Grok => (0x1c, 0x1c, 0x22),
             Self::Hermes => (0xe0, 0xa0, 0x50),
+            Self::Empryo => (0xa6, 0xdc, 0xf0),
             Self::Muse => (0x00, 0x81, 0xfb),
             Self::Omp => (0xf9, 0x73, 0x16),
             Self::Pi => (0x7d, 0xd3, 0xfc),

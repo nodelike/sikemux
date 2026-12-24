@@ -280,6 +280,46 @@ pub fn snapshot_jpeg(
     });
 }
 
+/// Captures the visible viewport scaled to at most `max_width` pixels as a JPEG.
+pub fn snapshot_jpeg_at(
+    page: &Page,
+    max_width: u32,
+    quality: f64,
+    done: Box<dyn FnOnce(Result<Vec<u8>, String>) + Send>,
+) {
+    let quality = (quality * 100.0).round().clamp(35.0, 92.0) as u8;
+    let page_now = page.clone();
+    devtools(page, "Page.getLayoutMetrics", &json!({}), move |metrics| {
+        let (width, height) = match metrics {
+            Ok(metrics) => (
+                metrics
+                    .pointer("/cssLayoutViewport/clientWidth")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(1024.0)
+                    .max(1.0),
+                metrics
+                    .pointer("/cssLayoutViewport/clientHeight")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(640.0)
+                    .max(1.0),
+            ),
+            Err(why) => return done(Err(why)),
+        };
+        let scale = (f64::from(max_width.max(1)) / width).min(1.0);
+        let params = json!({
+            "format": "jpeg",
+            "quality": quality,
+            "clip": { "x": 0, "y": 0, "width": width, "height": height, "scale": scale },
+        });
+        devtools(
+            &page_now,
+            "Page.captureScreenshot",
+            &params,
+            move |picture| done(picture.and_then(decoded)),
+        );
+    });
+}
+
 /// The whole page down to `height` CSS pixels, at most `most` of them.
 pub fn full_page_jpeg(
     page: &Page,

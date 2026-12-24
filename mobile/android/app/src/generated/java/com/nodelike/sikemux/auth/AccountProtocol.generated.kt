@@ -210,6 +210,7 @@ enum class ErrorCode(
     ReverifyRequired("reverify_required"),
     AddressProven("address_proven"),
     SameAccount("same_account"),
+    DevicePendingApproval("device_pending_approval"),
 
     /** A value added after this build, which it cannot act on. */
     Unknown("unknown"),

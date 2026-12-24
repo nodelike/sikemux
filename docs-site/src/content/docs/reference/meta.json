@@ -4,6 +4,7 @@
   "pages": [
     "keyboard-shortcuts",
     "cli",
-    "mcp-tools"
+    "mcp-tools",
+    "system-prompts"
   ]
 }

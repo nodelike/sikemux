@@ -34,6 +34,9 @@ import com.nodelike.sikemux.design.SikemuxRadius
 import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.design.SikemuxTheme
 import com.nodelike.sikemux.haptics.LocalHaptics
+import com.nodelike.sikemux.voice.LocalVoiceStore
+import com.nodelike.sikemux.voice.VoiceLiveBadge
+import com.nodelike.sikemux.voice.shown
 
 @Composable
 fun ChatAgentRow(
@@ -45,7 +48,7 @@ fun ChatAgentRow(
     leadName: String? = null,
     projectTag: String? = null,
     foldCount: Int? = null,
-    foldOpen: Boolean = true,
+    foldOpen: Boolean = false,
     onToggleFold: (() -> Unit)? = null,
     teamNeedsYou: Boolean = false,
     faceMotion: Boolean = true,
@@ -99,6 +102,11 @@ private fun ChatAgentRowEnd(
         WakeTime(atMs = wakeAt, nowMs = nowMs)
         return
     }
+    val voice = LocalVoiceStore.current
+    val voiceState = voice?.shown()
+    if (voiceState?.call?.active == true && voiceState.call.agentId == shown.agentId) {
+        VoiceLiveBadge()
+    }
     if (shown.subagents > 0L) SubagentCount(count = shown.subagents.toInt())
     if (shown.tasks > 0L) ShellCount(count = shown.tasks.toInt())
     if (teamNeedsYou && shown.turn?.state != TurnPhase.NEEDS_YOU) NeedsYouDot()
@@ -115,7 +123,7 @@ fun TerminalAgentRow(
     leadName: String? = null,
     projectTag: String? = null,
     foldCount: Int? = null,
-    foldOpen: Boolean = true,
+    foldOpen: Boolean = false,
     onToggleFold: (() -> Unit)? = null,
     teamNeedsYou: Boolean = false,
     faceMotion: Boolean = true,
@@ -173,8 +181,9 @@ fun WorkerAgentRow(
     leadName: String? = null,
     projectTag: String? = null,
     foldCount: Int? = null,
-    foldOpen: Boolean = true,
+    foldOpen: Boolean = false,
     onToggleFold: (() -> Unit)? = null,
+    teamNeedsYou: Boolean = false,
     faceMotion: Boolean = true,
 ) {
     val palette = SikemuxTheme.palette
@@ -214,6 +223,7 @@ fun WorkerAgentRow(
             end = {
                 if (worker.subagents > 0L) SubagentCount(count = worker.subagents.toInt())
                 if (worker.tasks > 0L) ShellCount(count = worker.tasks.toInt())
+                if (teamNeedsYou && worker.turn?.state != TurnPhase.NEEDS_YOU) NeedsYouDot()
                 TurnMark(turn = worker.turn, nowMs = nowMs)
             },
             after = foldAfter(foldCount, foldOpen, onToggleFold),

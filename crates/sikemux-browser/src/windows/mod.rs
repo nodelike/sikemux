@@ -23,9 +23,9 @@ use webview2_com::{
     CallDevToolsProtocolMethodCompletedHandler, CoreWebView2EnvironmentOptions,
     CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
     DocumentTitleChangedEventHandler, DownloadStartingEventHandler, ExecuteScriptCompletedHandler,
-    NavigationCompletedEventHandler, NavigationStartingEventHandler,
-    NewWindowRequestedEventHandler, ProcessFailedEventHandler, SourceChangedEventHandler,
-    StateChangedEventHandler, WindowCloseRequestedEventHandler,
+    IsDocumentPlayingAudioChangedEventHandler, NavigationCompletedEventHandler,
+    NavigationStartingEventHandler, NewWindowRequestedEventHandler, ProcessFailedEventHandler,
+    SourceChangedEventHandler, StateChangedEventHandler, WindowCloseRequestedEventHandler,
 };
 use windows::core::{w, Interface, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HWND, RECT};
@@ -861,6 +861,27 @@ fn listen(
                         };
                         download_starting(&args, saving.clone())
                     })),
+                    &mut token,
+                )
+                .map_err(|error| error.message())?;
+        }
+        if let Ok(sound) = webview.cast::<ICoreWebView2_8>() {
+            let audible = events.clone();
+            sound
+                .add_IsDocumentPlayingAudioChanged(
+                    &IsDocumentPlayingAudioChangedEventHandler::create(Box::new(
+                        move |webview, _| {
+                            let Some(webview) =
+                                webview.and_then(|w| w.cast::<ICoreWebView2_8>().ok())
+                            else {
+                                return Ok(());
+                            };
+                            let mut playing = windows::core::BOOL::default();
+                            webview.IsDocumentPlayingAudio(&mut playing)?;
+                            audible.audible(playing.as_bool());
+                            Ok(())
+                        },
+                    )),
                     &mut token,
                 )
                 .map_err(|error| error.message())?;

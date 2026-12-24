@@ -4,10 +4,136 @@ use crate::agent_accounts::sign_in;
 use crate::server::chat_state::ChatParts;
 use crate::server::workspace::{launcher_of, ModelPick, OfferRead};
 use crate::server::workspace_state::WorkspaceParts;
-use sikemux_view::workspace::ConfigPicker;
+use sikemux_view::workspace::{ConfigPicker, WorkspaceAgent};
 
 use super::native::ReadsOptions;
 use super::*;
+
+/// The launcher id for `chat` on `launch`: the active account when set, else the launcher the
+/// chat began on, else the provider itself.
+pub fn launcher_for(chat: &Chat, launch: &ChatLaunch) -> String {
+    match &launch.account {
+        Some(account) => {
+            crate::server::workspace::LauncherId::on(&launch.provider, &account.id).to_string()
+        }
+        None => chat
+            .origin
+            .launcher
+            .clone()
+            .unwrap_or_else(|| launch.provider.clone()),
+    }
+}
+
+/// Attaches the catalog's effort levels when an agent's options have models but no effort row
+/// (for example on a cold cache or degraded Antigravity session).
+fn attach_catalog_efforts(provider: &str, options: &mut Value, picked: Option<&str>) {
+    if pickers::options_offer_effort(options)
+        || !pickers::options_offer_any(options, "model")
+        || pickers::current_model_declares_efforts(options)
+    {
+        return;
+    }
+    let Some(agent) = crate::agent_catalog::agent(provider) else {
+        return;
+    };
+    let Some(&first_effort) = agent.efforts.first() else {
+        return;
+    };
+    let offered =
+        agent.chat.as_ref().is_some_and(|chat| chat.offers_effort()) || provider == "antigravity";
+    if !offered {
+        return;
+    }
+    let Some(rows) = options.as_array_mut() else {
+        return;
+    };
+    let id = if provider == "antigravity" {
+        "thought_level"
+    } else {
+        "effort"
+    };
+    let current = picked
+        .filter(|level| agent.efforts.contains(level))
+        .unwrap_or(first_effort);
+    let choices = agent
+        .efforts
+        .iter()
+        .map(|level| pickers::choice(level, &pickers::level_name(level), None))
+        .collect();
+    let row = pickers::effort_select(
+        id,
+        "Effort",
+        "Available effort levels for this model",
+        current,
+        choices,
+    );
+    let model_at = rows
+        .iter()
+        .position(|row| row["id"] == "model")
+        .unwrap_or(0);
+    rows.insert(model_at + 1, row);
+}
+
+/// Hydrates a degraded session's `configOptions` (e.g. mode-only options from an unauthenticated
+/// ACP session) with cached launcher models and efforts while preserving existing rows like `mode`.
+pub fn hydrate_degraded_options(core: &Core, chat: &Chat, raw_options: &Value) -> Option<Value> {
+    if !pickers::options_need_hydration(raw_options) {
+        return None;
+    }
+    let launch = chat.current_launch();
+    let launcher = launcher_for(chat, &launch);
+    let mut options = if raw_options.is_array() {
+        raw_options.clone()
+    } else {
+        Value::Array(Vec::new())
+    };
+    if let Some(fallback) = core.workspaces().launcher_options(&launcher) {
+        pickers::hydrate_missing_pickers(&mut options, &fallback);
+    }
+    if let Some(model) = &launch.model {
+        offer_model(core, &launch, &mut options, model);
+        pickers::pick(&mut options, |row| row["id"] == "model", model);
+    }
+    if !pickers::options_offer_any(&options, "model") {
+        return None;
+    }
+    pickers::fit_effort(&mut options);
+    attach_catalog_efforts(&launch.provider, &mut options, launch.effort.as_deref());
+    if let Some(effort) = &launch.effort {
+        pickers::pick(&mut options, sikemux_fold::pickers::is_effort, effort);
+    }
+    Some(options)
+}
+
+/// Hydrates a sleeping/saved agent's `configOptions` from cached launcher options when the feed
+/// has no selectable models.
+pub fn sleeping_options(
+    core: &Core,
+    agent: &WorkspaceAgent,
+    existing: Option<&Value>,
+) -> Option<Value> {
+    let mut options = existing
+        .filter(|value| value.is_array())
+        .cloned()
+        .unwrap_or_else(|| Value::Array(Vec::new()));
+    if pickers::options_need_hydration(&options) {
+        if let Some(fallback) = core.workspaces().launcher_options(&launcher_of(agent)) {
+            pickers::hydrate_missing_pickers(&mut options, &fallback);
+        }
+    }
+    if !pickers::options_offer_any(&options, "model") {
+        return None;
+    }
+    if let Some(model) = &agent.model {
+        pickers::pick(&mut options, |row| row["id"] == "model", model);
+    }
+    pickers::fit_effort(&mut options);
+    attach_catalog_efforts(&agent.provider, &mut options, agent.effort.as_deref());
+    if let Some(effort) = &agent.effort {
+        pickers::pick(&mut options, sikemux_fold::pickers::is_effort, effort);
+    }
+    Some(options)
+}
 
 /// The options a chat that waits for the person offers: those its launcher's agent last
 /// offered, on the model it will start with and that model's efforts, but not its speed,
@@ -15,11 +141,13 @@ use super::*;
 /// a provider serves is not among its agent's own.
 pub fn waiting_options(core: &Core, chat: &Chat) -> Option<Value> {
     let launch = chat.current_launch();
+    let launcher = launcher_for(chat, &launch);
     let mut options = core
         .workspaces()
-        .launcher_options(chat.origin.launcher.as_deref()?)
+        .launcher_options(&launcher)
         .filter(Value::is_array)
         .unwrap_or_else(|| Value::Array(Vec::new()));
+    let had_cached_models = pickers::options_offer_any(&options, "model");
     if let Some(model) = &launch.model {
         offer_model(core, &launch, &mut options, model);
     }
@@ -33,6 +161,9 @@ pub fn waiting_options(core: &Core, chat: &Chat) -> Option<Value> {
         pickers::pick(&mut options, |row| row["id"] == "model", model);
     }
     pickers::fit_effort(&mut options);
+    if !had_cached_models {
+        attach_catalog_efforts(&launch.provider, &mut options, launch.effort.as_deref());
+    }
     if let Some(effort) = &launch.effort {
         pickers::pick(&mut options, sikemux_fold::pickers::is_effort, effort);
     }
@@ -164,27 +295,64 @@ fn swapped(shown: Option<ConfigPicker>, runs: Option<ConfigPicker>) -> Option<Sw
 /// before a session starts.
 pub fn offer_options(core: &Arc<Core>, chat: &Arc<Chat>) {
     show_options(core, chat);
-    if let Some(launcher) = chat.origin.launcher.clone() {
-        ask_offers(core, launcher, chat.current_launch());
-    }
+    let launch = chat.current_launch();
+    let launcher = launcher_for(chat, &launch);
+    ask_offers(core, launcher, launch);
 }
 
 /// Asks a waiting chat's agent again what it offers, when the last ask failed or its program
-/// or sign-in changed since, as the person opens its model picker.
+/// or sign-in changed since, as the person opens its model picker. Also hydrates stopped or
+/// degraded chats whose feed has no selectable models.
 pub fn read_models(core: &Arc<Core>, agent_id: &str) {
-    let Some(chat) = core.chats().get(agent_id).filter(|chat| chat.unstarted()) else {
+    if let Some(chat) = core.chats().get(agent_id) {
+        let launch = chat.current_launch();
+        let launcher = launcher_for(&chat, &launch);
+        if chat.unstarted() {
+            let current = core
+                .workspaces()
+                .last_offer_read(&launcher)
+                .is_some_and(|read| read.unread.is_none() && read.asked_of == asked_of(&launch));
+            if !current {
+                ask_offers(core, launcher, launch);
+            }
+            return;
+        }
+        let existing = chat.feed.config_options().unwrap_or(Value::Null);
+        if pickers::options_need_hydration(&existing) {
+            if let Some(hydrated) = hydrate_degraded_options(core, &chat, &existing) {
+                tell_options(&chat, hydrated);
+            }
+            if !core.workspaces().keeps_options(&launcher) {
+                ask_offers(core, launcher, launch);
+            }
+        }
+        return;
+    }
+    let (Some(agent), Some(feed)) = (
+        core.workspaces().agent(agent_id),
+        core.chats().heard(agent_id),
+    ) else {
         return;
     };
-    let Some(launcher) = chat.origin.launcher.clone() else {
+    let existing = feed.config_options();
+    if existing
+        .as_ref()
+        .is_some_and(|options| !pickers::options_need_hydration(options))
+    {
         return;
-    };
-    let launch = chat.current_launch();
-    let current = core
-        .workspaces()
-        .last_offer_read(&launcher)
-        .is_some_and(|read| read.unread.is_none() && read.asked_of == asked_of(&launch));
-    if !current {
-        ask_offers(core, launcher, launch);
+    }
+    if let Some(hydrated) = sleeping_options(core, &agent, existing.as_ref()) {
+        let session = agent.resume_id.unwrap_or_else(|| agent_id.to_owned());
+        feed.emit(
+            ChatEventKind::SessionUpdate,
+            serde_json::json!({
+                "sessionId": session,
+                "update": {
+                    "sessionUpdate": UpdateKind::ConfigOptionUpdate,
+                    "configOptions": hydrated,
+                },
+            }),
+        );
     }
 }
 
@@ -231,11 +399,10 @@ pub fn ask_offers(core: &Arc<Core>, launcher: String, launch: ChatLaunch) {
 
 /// Tells the chats of `launcher` that wait what they offer to pick.
 fn tell_waiting(core: &Core, launcher: &str) {
-    let waiting = core
-        .chats()
-        .all()
-        .into_iter()
-        .filter(|chat| chat.unstarted() && chat.origin.launcher.as_deref() == Some(launcher));
+    let waiting =
+        core.chats().all().into_iter().filter(|chat| {
+            chat.unstarted() && launcher_for(chat, &chat.current_launch()) == launcher
+        });
     for chat in waiting {
         let options = waiting_options(core, &chat).unwrap_or(Value::Array(Vec::new()));
         tell_options(&chat, options);
@@ -283,9 +450,9 @@ fn unread(launch: &ChatLaunch, error: Option<&String>) -> Option<Value> {
 
 /// Tells `chat` what it offers to pick, and why its agent could not say, if it could not.
 pub fn tell_options(chat: &Chat, options: Value) {
-    let unread = (chat.core.upgrade())
-        .zip(chat.origin.launcher.as_deref())
-        .and_then(|(core, launcher)| core.workspaces().last_offer_read(launcher)?.unread);
+    let launcher = launcher_for(chat, &chat.current_launch());
+    let unread =
+        (chat.core.upgrade()).and_then(|core| core.workspaces().last_offer_read(&launcher)?.unread);
     tell_update(
         chat,
         serde_json::json!({
@@ -317,11 +484,10 @@ pub fn choose_before_start(
     value: String,
 ) -> CoreResult<Value> {
     let options = waiting_options(core, chat).unwrap_or(Value::Null);
-    let row = options
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|row| row["id"] == config_id);
+    let row = options.as_array().into_iter().flatten().find(|row| {
+        row["id"] == config_id
+            || (sikemux_fold::pickers::is_effort(row) && pickers::is_effort_id(config_id))
+    });
     let mut launch = chat.current_launch();
     match row {
         Some(row) if row["id"] == "model" => launch.model = Some(value),
@@ -343,32 +509,63 @@ pub fn choose_while_asleep(
     config_id: &str,
     value: String,
 ) -> CoreResult<Value> {
-    let (Some(agent), Some(feed)) = (
-        core.workspaces().agent(agent_id),
-        core.chats().heard(agent_id),
-    ) else {
+    let Some(agent) = core.workspaces().agent(agent_id) else {
         return Err(NOT_RUNNING.into());
     };
+    let feed = core.chats().heard(agent_id);
     let its_own = core.chats().rests_as(agent_id, &agent.provider);
-    let mut options = feed
-        .config_options()
-        .filter(|_| its_own)
-        .or_else(|| core.workspaces().launcher_options(&launcher_of(&agent)))
-        .unwrap_or(Value::Null);
-    let row = (options.as_array_mut().into_iter().flatten())
-        .find(|row| row["id"] == config_id)
-        .filter(|row| row["id"] == "model" || sikemux_fold::pickers::is_effort(row))
-        .ok_or_else(|| CoreError::from(format!("{config_id} is chosen once the chat starts")))?;
-    row["currentValue"] = Value::String(value);
+    let own_options = feed
+        .as_ref()
+        .and_then(|feed| feed.config_options())
+        .filter(|_| its_own);
+    let mut options = match own_options {
+        Some(options) if !pickers::options_need_hydration(&options) => options,
+        other => sleeping_options(core, &agent, other.as_ref()).unwrap_or(Value::Null),
+    };
+    let is_model = {
+        if let Some(row) = (options.as_array_mut().into_iter().flatten())
+            .find(|row| {
+                row["id"] == config_id
+                    || (sikemux_fold::pickers::is_effort(row) && pickers::is_effort_id(config_id))
+            })
+            .filter(|row| row["id"] == "model" || sikemux_fold::pickers::is_effort(row))
+        {
+            let is_model = row["id"] == "model";
+            row["currentValue"] = Value::String(value);
+            is_model
+        } else if config_id == "model" {
+            let pick = ModelPick {
+                model: Some(value),
+                effort: None,
+            };
+            let kept = core
+                .workspaces()
+                .edit_agent(agent_id, |agent| {
+                    agent.model = pick.model.clone();
+                })
+                .and_then(|_| core.workspaces().keep_model_pick(&agent.provider, pick));
+            if let Err(error) = kept {
+                eprintln!("sikemux core: the agent's model choice was not kept: {error}");
+            }
+            return Ok(serde_json::json!({ "configOptions": options }));
+        } else {
+            return Err(format!("{config_id} is chosen once the chat starts").into());
+        }
+    };
+    if is_model {
+        pickers::fit_effort(&mut options);
+    }
     keep_model_choice(core, agent_id, &options);
-    let session = agent.resume_id.unwrap_or_else(|| agent_id.to_owned());
-    feed.emit(
-        ChatEventKind::SessionUpdate,
-        serde_json::json!({
-            "sessionId": session,
-            "update": { "sessionUpdate": UpdateKind::ConfigOptionUpdate, "configOptions": options },
-        }),
-    );
+    if let Some(feed) = feed {
+        let session = agent.resume_id.unwrap_or_else(|| agent_id.to_owned());
+        feed.emit(
+            ChatEventKind::SessionUpdate,
+            serde_json::json!({
+                "sessionId": session,
+                "update": { "sessionUpdate": UpdateKind::ConfigOptionUpdate, "configOptions": options },
+            }),
+        );
+    }
     Ok(serde_json::json!({ "configOptions": options }))
 }
 

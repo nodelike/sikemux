@@ -2199,3 +2199,345 @@ async fn chief_deliverable_artifact_and_casual_prose_offer_bounces_once() {
     );
     assert_eq!(super::escalation::prose_ask_candidate(&core, "chief"), None);
 }
+
+/// A worker that replaces an active `every` trigger before ending a waiting turn has a live wake
+/// and must not be flagged as unwoken or spam its lead while waiting; a board-only trigger or a
+/// finished non-waiting turn still behaves as before.
+#[tokio::test(flavor = "multi_thread")]
+async fn repeating_every_trigger_counts_as_a_wake_for_waiting_worker() {
+    use crate::cli::protocol::HarnessRequest;
+    use crate::server::chat_state::ChatParts;
+    use crate::server::follow::TerminalAnswer;
+    use crate::server::names::Adopted;
+    use crate::server::parts::Parts;
+    use crate::server::spawn::Ending;
+    use crate::server::workspace::{AddProjectParams, AddProjectParamsExt};
+    use crate::server::workspace_state::WorkspaceParts;
+    use crate::server::{Core, ServerCore};
+    use serde_json::{json, Value};
+    use std::collections::HashSet;
+
+    let core = Core::new(Default::default(), None).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let project =
+        crate::server::workspace::add_project(&core, AddProjectParams::at(dir.path().to_owned()))
+            .await
+            .expect("project");
+    let project_path = dir.path().to_string_lossy().into_owned();
+    let live: HashSet<String> = ["chief".to_owned(), "kozume".to_owned()].into();
+    core.names().adopt(
+        Adopted {
+            agent_id: "chief",
+            name: "Chief",
+            project: project.id.clone(),
+            parent: None,
+            provider: "antigravity",
+            reports: false,
+            task: None,
+        },
+        live.clone(),
+    );
+    core.names().adopt(
+        Adopted {
+            agent_id: "kozume",
+            name: "Kozume",
+            project: project.id.clone(),
+            parent: Some("chief"),
+            provider: "claude",
+            reports: true,
+            task: None,
+        },
+        live,
+    );
+    crate::server::chat::idle(&core, "chief", "antigravity", &project_path);
+    crate::server::chat::idle(&core, "kozume", "claude", &project_path);
+    let waiting_reply = "Still waiting for the sync; checking again in 3 minutes.";
+    let chat = core.chats().get("kozume").expect("kozume chat");
+    chat.feed.emit(
+        sikemux_fold::ChatEventKind::SessionUpdate,
+        sikemux_chat::server::chat::feed::replay::testing::text(
+            "agent_message_chunk",
+            Some("answer"),
+            waiting_reply,
+        ),
+    );
+
+    assert_eq!(
+        super::escalation::unwoken(&core, "kozume").as_deref(),
+        Some("chief")
+    );
+    // Simulate a prior turn having sent @Kozume back once already.
+    core.harness()
+        .questions
+        .state
+        .locked()
+        .unwoken
+        .insert("kozume".to_owned(), false);
+
+    let add = |id: &str, params: Value| {
+        let core = core.clone();
+        let project = project_path.clone();
+        let id = id.to_owned();
+        async move {
+            crate::server::triggers::add(
+                &core,
+                &HarnessRequest {
+                    id,
+                    project,
+                    agent_id: Some("kozume".into()),
+                    method: "trigger_add".into(),
+                    params,
+                },
+            )
+            .await
+            .expect("trigger_add")
+        }
+    };
+
+    // Add initial repeating trigger, then replace it in the same turn before ending.
+    let first = add(
+        "t1",
+        json!({ "title": "Poll sync", "prompt": "Check sync status.", "every": 180 }),
+    )
+    .await;
+    let first_id = first["trigger"].as_u64().expect("first trigger id");
+    assert!(crate::server::triggers::remove(&core, first_id));
+    let second = add(
+        "t3",
+        json!({ "title": "Poll sync v2", "prompt": "Check sync status again.", "every": 180 }),
+    )
+    .await;
+    let second_id = second["trigger"].as_u64().expect("second trigger id");
+
+    assert!(core.triggers().has_wake("kozume"));
+    assert!(!crate::server::turn_state::set_a_wake(&core, "kozume"));
+    assert_eq!(super::escalation::unwoken(&core, "kozume"), None);
+
+    super::reply_read(&core, "kozume");
+    assert!(!super::waits_unwoken(&core, "kozume"));
+    assert!(!super::sent_back_unwoken(&core, "kozume"));
+
+    let waiting = TerminalAnswer::Said(waiting_reply.to_owned());
+    assert!(crate::server::spawn::quiet(
+        &core,
+        "kozume",
+        &Ending::Finished,
+        Some(&waiting),
+        false
+    ));
+    let done = TerminalAnswer::Said("Done, pushed the fix.".to_owned());
+    assert!(!crate::server::spawn::quiet(
+        &core,
+        "kozume",
+        &Ending::Finished,
+        Some(&done),
+        false
+    ));
+
+    // Removing the chat wake and leaving only a board trigger must still be caught as unwoken.
+    assert!(crate::server::triggers::remove(&core, second_id));
+    add(
+        "t5",
+        json!({ "title": "Board poll", "prompt": "File card.", "every": 180, "board": true }),
+    )
+    .await;
+    assert!(!core.triggers().has_wake("kozume"));
+    assert_eq!(
+        super::escalation::unwoken(&core, "kozume").as_deref(),
+        Some("chief")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn joined_call_answers_remaining_open_questions_when_sibling_already_answered() {
+    use crate::cli::protocol::HarnessRequest;
+    use crate::server::access::Peer;
+    use crate::server::parts::Parts;
+    use crate::server::person_calls;
+    use crate::server::workspace::{AddProjectParams, AddProjectParamsExt};
+    use crate::server::workspace_state::WorkspaceParts;
+    use crate::server::{Core, ServerCore};
+    use sikemux_calls::questions::{AnswerParams, ALREADY_ANSWERED};
+    use sikemux_view::calls::{AnswerCallParams, CallResult, CallState};
+    use sikemux_wire::protocol::ErrorKind;
+
+    let core = Core::new(Default::default(), None).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let project =
+        crate::server::workspace::add_project(&core, AddProjectParams::at(dir.path().to_owned()))
+            .await
+            .expect("the project");
+    let path = project.path.to_string_lossy().into_owned();
+    for agent in ["agent-a", "agent-b"] {
+        let draft: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_value(serde_json::json!({
+                "id": agent,
+                "provider": "claude",
+                "project": project.id,
+                "cwd": dir.path(),
+                "title": agent,
+                "permissionMode": "auto",
+            }))
+            .expect("draft");
+        core.workspaces().put_agent_draft(draft).expect("agent");
+    }
+
+    let ask_joined_pair = |tag: &str, question: &str| {
+        let core = core.clone();
+        let path = path.clone();
+        let tag = tag.to_owned();
+        let question = question.to_owned();
+        async move {
+            let ask = |agent: &str, suffix: &str| {
+                let core = core.clone();
+                let req = HarnessRequest {
+                    id: format!("{tag}-{suffix}"),
+                    project: path.clone(),
+                    agent_id: Some(agent.into()),
+                    method: "agent.ask".into(),
+                    params: serde_json::json!({
+                        "title": tag,
+                        "question": question,
+                        "choices": ["Ship it", "Hold"],
+                    }),
+                };
+                async move {
+                    super::ask(&core, &req)
+                        .await
+                        .expect("ask")
+                        .get("questionId")
+                        .and_then(|v| v.as_str())
+                        .expect("questionId")
+                        .to_owned()
+                }
+            };
+            let primary = ask("agent-a", "a").await;
+            super::settle(&core);
+            let joined = ask("agent-b", "b").await;
+            super::settle(&core);
+            let call = person_calls::shown(&core)
+                .into_iter()
+                .find(|c| c.id == primary)
+                .expect("joined call");
+            assert_eq!(call.state, CallState::Open);
+            assert_eq!(call.joined.len(), 1);
+            assert_eq!(call.joined[0].agent_id, "agent-b");
+            (primary, joined)
+        }
+    };
+
+    // 1. Primary source already answered; joined sibling is still open.
+    let (primary, joined) = ask_joined_pair("pair-1", "Deploy release candidate 1?").await;
+    super::answer(
+        &core,
+        AnswerParams {
+            id: primary.clone(),
+            choice: Some(0),
+            ..AnswerParams::default()
+        },
+    )
+    .await
+    .expect("pre-answer primary");
+    person_calls::answer(
+        &core,
+        &Peer::App,
+        AnswerCallParams {
+            id: primary.clone(),
+            option: Some("1".into()),
+            ..AnswerCallParams::default()
+        },
+    )
+    .await
+    .expect("answering joined call with one already-answered primary must succeed");
+    assert!(
+        !core.harness().questions.is_open(&joined),
+        "remaining open joined sibling must be answered"
+    );
+    assert!(core.harness().mailbox.has_waiting("agent-b"));
+    super::settle(&core);
+    let call = person_calls::shown(&core)
+        .into_iter()
+        .find(|c| c.id == primary)
+        .expect("settled call");
+    assert_eq!(call.state, CallState::Answered);
+    assert_eq!(
+        call.outcome.as_ref().map(|o| o.result),
+        Some(CallResult::Heard)
+    );
+
+    // 2. Joined sibling already answered; primary source is still open.
+    let (primary, joined) = ask_joined_pair("pair-2", "Deploy release candidate 2?").await;
+    super::answer(
+        &core,
+        AnswerParams {
+            id: joined.clone(),
+            choice: Some(0),
+            ..AnswerParams::default()
+        },
+    )
+    .await
+    .expect("pre-answer joined sibling");
+    person_calls::answer(
+        &core,
+        &Peer::App,
+        AnswerCallParams {
+            id: primary.clone(),
+            option: Some("1".into()),
+            ..AnswerCallParams::default()
+        },
+    )
+    .await
+    .expect("answering joined call with one already-answered sibling must succeed");
+    assert!(
+        !core.harness().questions.is_open(&primary),
+        "remaining open primary must be answered"
+    );
+    super::settle(&core);
+    let call = person_calls::shown(&core)
+        .into_iter()
+        .find(|c| c.id == primary)
+        .expect("settled call");
+    assert_eq!(call.state, CallState::Answered);
+    assert_eq!(
+        call.outcome.as_ref().map(|o| o.result),
+        Some(CallResult::Heard)
+    );
+
+    // 3. All joined questions already answered -> returns ALREADY_ANSWERED error and closes call.
+    let (primary, joined) = ask_joined_pair("pair-3", "Deploy release candidate 3?").await;
+    for id in [&primary, &joined] {
+        super::answer(
+            &core,
+            AnswerParams {
+                id: id.clone(),
+                choice: Some(0),
+                ..AnswerParams::default()
+            },
+        )
+        .await
+        .expect("pre-answer both");
+    }
+    let err = person_calls::answer(
+        &core,
+        &Peer::App,
+        AnswerCallParams {
+            id: primary.clone(),
+            option: Some("1".into()),
+            ..AnswerCallParams::default()
+        },
+    )
+    .await
+    .expect_err("answering joined call when all questions already closed must fail");
+    assert_eq!(err.message, ALREADY_ANSWERED);
+    assert_eq!(err.kind, Some(ErrorKind::NotPending));
+    let call = person_calls::shown(&core)
+        .into_iter()
+        .find(|c| c.id == primary)
+        .expect("closed call");
+    assert_eq!(call.state, CallState::Closed);
+    assert!(call.answer.is_none());
+    assert_eq!(
+        call.outcome.as_ref().map(|o| o.result),
+        Some(CallResult::Withdrawn)
+    );
+}

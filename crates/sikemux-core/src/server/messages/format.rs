@@ -247,7 +247,7 @@ pub(super) fn note(letter: &Letter) -> String {
         Some(_) => String::new(),
         None => {
             let sender = called(&letter.from_name, &letter.from_id);
-            format!("Sent by {sender}, another agent in Sikemux, not by the person. Reply with agent_send only with an answer, a decision or a blocker, never just to acknowledge.")
+            format!("Sent by {sender}, another agent in Sikemux, not by the person. Reply with `agent` (`send`) only with an answer, a decision or a blocker, never just to acknowledge.")
         }
     })
 }
@@ -288,14 +288,32 @@ pub(crate) fn task(
     reports: bool,
     text: String,
 ) -> String {
+    task_with_tail(
+        core, agent_id, lead_id, lead_name, lead_cli, reports, text, None,
+    )
+}
+
+/// The task a lead gives an agent it started, with an optional Turn-1 Dynamic Tail appended
+/// strictly after the frozen memory brief so static prefix caching is preserved.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn task_with_tail(
+    core: &Core,
+    agent_id: &str,
+    lead_id: &str,
+    lead_name: &str,
+    lead_cli: &str,
+    reports: bool,
+    text: String,
+    dynamic_tail: Option<String>,
+) -> String {
     let lead = called(lead_name, lead_id);
     let lead_shown = at_name(lead_name);
     let answer = if reports {
         format!(
-            "When your turn ends, your final answer goes to {lead} by itself, unless you end it on something set to wake you, such as a trigger, a land in line or a worker of yours still at work, and ask nothing: then {lead} hears only how your land went, so send it a milestone meanwhile with agent_send. An answer of only a dash is not sent either. Use agent_send to {lead} only mid-turn for a question or milestone, not for your final report — write your final report as your answer and end your turn."
+            "Your final answer auto-sends to {lead} when your turn ends (unless you are waiting on a trigger, land, or worker). Use `agent` (`send`) to {lead} only mid-turn for questions or milestones, not for your final report."
         )
     } else {
-        format!("Your answers do not go to {lead} by themselves: send it what it needs with agent_send when you are done.")
+        format!("Your answers do not go to {lead} by themselves: send it what it needs with `agent` (`send`) when you are done.")
     };
     let brief = crate::server::memory::brief(core, agent_id, Some(&text));
     wrapped(&Letter {
@@ -303,7 +321,7 @@ pub(crate) fn task(
         from_id: lead_id.to_owned(),
         from_name: lead_name.to_owned(),
         cli: lead_cli.to_owned(),
-        text: with_brief(text, brief),
+        text: with_brief_and_tail(text, brief, dynamic_tail),
         at: epoch_ms(),
         answers: None,
         puts: None,
@@ -313,18 +331,27 @@ pub(crate) fn task(
         calm: None,
         consult_hop: None,
         note: Some(format!(
-            "{lead_shown}, another agent in Sikemux, started you to do this; it is your lead, not the person: report to it. If blocked on the person (missing credentials/secrets → vault_request; access, manual step or choice → ask), call the tool and end your turn instead of writing a prose blocker. {answer}"
+            "{lead_shown} (another Sikemux agent) started you; it is your lead, not the person: report to it. {answer}"
         )),
     })
 }
 
-/// A new agent's task with what Sikemux keeps for its project after it, in
-/// the same letter.
-fn with_brief(task: String, brief: Option<String>) -> String {
-    match brief {
+/// A new agent's task with what Sikemux keeps for its project after it, followed by any
+/// Turn-1 Dynamic Tail (never mutating the frozen static prefix inside `brief`).
+pub(crate) fn with_brief_and_tail(
+    task: String,
+    brief: Option<String>,
+    dynamic_tail: Option<String>,
+) -> String {
+    let mut out = match brief {
         Some(brief) => format!("{task}\n\n{brief}"),
         None => task,
+    };
+    if let Some(tail) = dynamic_tail.filter(|t| !t.trim().is_empty()) {
+        out.push_str("\n\n");
+        out.push_str(tail.trim());
     }
+    out
 }
 
 pub(super) fn letter_from(

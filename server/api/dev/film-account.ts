@@ -1,5 +1,4 @@
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
 import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { dirname, join, resolve } from "node:path";
@@ -11,21 +10,14 @@ import joinVector from "../../protocol/vectors/join.json" with { type: "json" };
 
 /**
  * The accounts API a film's cores sign in to: a throwaway Postgres, the stand-in sign-in and the
- * real API, all in the folder it is given and gone when its input closes. It prints the API's
+ * real solo API, all in the folder it is given and gone when its input closes. It prints the API's
  * address, then answers lines on its input: `approve CODE [PERSON]` approves that host sign-in as
- * the person or another stand-in person, `member PERSON ORG` has the person bring PERSON into an
- * org they own as a member, `role ROLE ORG` has the owner of an org the person doesn't own give them ROLE in it,
- * `plan active|lapsed ORG` sets the org's plan, which hosts read at their next role change, and
- * `policy every_member|admins_approve ORG` has the org's owner set who may add its rules.
+ * the person or another stand-in person.
  *
- *   node dev/film-account.ts FOLDER '{"person":"ines","orgs":[...]}'
- *
- * Each org is `{ name, role: "admin" | "user", plan: "active" | "lapsed" }`; the person owns the
- * ones they administer, and another stand-in person owns and invites them to the rest.
+ *   node dev/film-account.ts FOLDER '{"person":"ines"}'
  */
 
-type Org = { name: string; role: "admin" | "user"; plan: "active" | "lapsed" };
-type Account = { person?: string; orgs?: Org[] };
+type Account = { person?: string };
 
 const API = dirname(dirname(fileURLToPath(import.meta.url)));
 const [folderArg, given] = process.argv.slice(2);
@@ -33,7 +25,6 @@ if (!folderArg) throw new Error("usage: film-account.ts FOLDER [ACCOUNT_JSON]");
 const folder: string = folderArg;
 const account: Account = given ? JSON.parse(given) : {};
 const person = account.person ?? "ines";
-const other = person === "tomas" ? "priya" : "tomas";
 mkdirSync(folder, { recursive: true });
 
 const children: ReturnType<typeof spawn>[] = [];
@@ -156,13 +147,9 @@ startNode(
     PORT: String(apiPort),
     API_ORIGIN: api,
     APP_ORIGIN: appOrigin,
-    BILLING_PROVIDER: "stand-in",
     PRESENCE_LIVE_ONLY: "1",
-    ADDRESS_PROOF_KEY: "0".repeat(64),
     STASH_DIR: join(resolve(folder), "stash"),
     STASH_KEY: "0".repeat(64),
-    GOOGLE_WORK_ADDRESS_CLIENT_ID: "stand-in-work-address",
-    GOOGLE_WORK_ADDRESS_CLIENT_SECRET: "stand-in",
     LOG_LEVEL: "warn",
   },
   "api.log",
@@ -206,128 +193,19 @@ async function as<Answer = unknown>(
   return (response.status === 204 ? null : response.json()) as Promise<Answer>;
 }
 
-const seeded = new Map<
-  string,
-  { id: string; owner: string; customer: string }
->();
-for (const org of account.orgs ?? []) {
-  const owner = org.role === "admin" ? person : other;
-  // Each org's id comes from its name, so the hue a client draws it in holds from run to run.
-  const fixed = createHash("sha256")
-    .update(org.name)
-    .digest("hex")
-    .slice(0, 32);
-  await db.query(
-    `alter table orgs alter column id set default '${fixed}'::uuid`,
-  );
-  const { id } = await as<{ id: string }>(owner, "/v1/orgs", {
-    method: "POST",
-    body: JSON.stringify({ name: org.name }),
-  });
-  const { rows } = await db.query(
-    "insert into billing_customers (org_id, provider) values ($1, 'stand-in') returning id",
-    [id],
-  );
-  const now = new Date();
-  await db.query(
-    `insert into subscriptions (customer_id, provider_subscription_id, product, interval, quantity,
-       status, current_period_end, cancel_at_period_end, started_at, ended_at, provider_updated_at)
-     values ($1, $2, 'team', 'month', 5, 'active', $3, false, $4, null, $4)`,
-    [
-      rows[0].id,
-      `sub_film_${id}`,
-      new Date(now.getTime() + 30 * 86_400_000),
-      now,
-    ],
-  );
-  if (owner !== person) {
-    const { token } = await as<{ token: string }>(
-      other,
-      `/v1/orgs/${id}/invites`,
-      {
-        method: "POST",
-        body: JSON.stringify({ role: org.role }),
-      },
-    );
-    await as(person, "/v1/orgs/join", {
-      method: "POST",
-      body: JSON.stringify({ token }),
-    });
-  }
-  seeded.set(org.name, { id, owner, customer: rows[0].id });
-  await db.query(
-    "alter table orgs alter column id set default gen_random_uuid()",
-  );
-  if (org.plan === "lapsed") await setPlan(org.name, "lapsed");
-}
-
 console.log(JSON.stringify({ api }));
-
-async function setRole(name: string, role: string) {
-  const org = seeded.get(name);
-  if (!org || org.owner === person)
-    throw new Error(`${name} is not an org another person owns`);
-  const { rows } = await db.query(
-    "select id from org_users where org_id = $1 and role <> 'owner'",
-    [org.id],
-  );
-  await as(org.owner, `/v1/orgs/${org.id}/members/${rows[0].id}/role`, {
-    method: "PUT",
-    body: JSON.stringify({ role }),
-  });
-}
-
-async function setPlan(name: string, plan: string) {
-  const org = seeded.get(name);
-  if (!org) throw new Error(`no org named ${name}`);
-  await db.query("update orgs set preview_seats = null where id = $1", [
-    org.id,
-  ]);
-  await db.query(
-    plan === "lapsed"
-      ? "update subscriptions set status = 'ended', ended_at = now() where customer_id = $1"
-      : "update subscriptions set status = 'active', ended_at = null where customer_id = $1",
-    [org.customer],
-  );
-}
-
-async function addMember(member: string, name: string) {
-  const org = seeded.get(name);
-  if (!org || org.owner !== person)
-    throw new Error(`${name} is not an org the person owns`);
-  const { token } = await as<{ token: string }>(
-    person,
-    `/v1/orgs/${org.id}/invites`,
-    { method: "POST", body: JSON.stringify({ role: "user" }) },
-  );
-  await as(member, "/v1/orgs/join", {
-    method: "POST",
-    body: JSON.stringify({ token }),
-  });
-}
-
-async function setPolicy(name: string, ruleAdding: string) {
-  const org = seeded.get(name);
-  if (!org) throw new Error(`no org named ${name}`);
-  await as(org.owner, `/v1/orgs/${org.id}/policy`, {
-    method: "PUT",
-    body: JSON.stringify({ ruleAdding, asking: true, dailyQuestions: 30 }),
-  });
-}
 
 for await (const line of createInterface({ input: process.stdin })) {
   const [verb, arg, ...rest] = line.trim().split(" ");
   if (!verb || !arg) continue;
-  if (verb === "approve")
+  if (verb === "approve") {
     await as(rest[0] ?? person, `/v1/host-sign-ins/${arg}/approve`, {
       method: "POST",
     });
-  else if (verb === "member") await addMember(arg, rest.join(" "));
-  else if (verb === "role") await setRole(rest.join(" "), arg);
-  else if (verb === "plan") await setPlan(rest.join(" "), arg);
-  else if (verb === "policy") await setPolicy(rest.join(" "), arg);
-  else continue;
-  console.log(`${verb === "approve" ? "approved" : "done"} ${arg}`);
+    console.log(`approved ${arg}`);
+  } else {
+    console.log(`error ${verb} is unavailable on the solo accounts API`);
+  }
 }
 await db.end();
 process.exit(0);

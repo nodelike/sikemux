@@ -54,9 +54,7 @@ pub async fn send(
     }
     let answer = HTTP.ask(request, Read::ALL).await?;
     if !answer.status.is_success() {
-        if matches!(answer.status.as_u16(), 401 | 403)
-            && matches!(credentials.auth, Auth::ApiKey(_))
-        {
+        if answer.status.as_u16() == 401 && matches!(credentials.auth, Auth::ApiKey(_)) {
             auth::forget_api_key();
             return Err(SignozError::Auth(format!(
                 "SigNoz turned down the API key: {}",

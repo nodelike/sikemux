@@ -10,10 +10,28 @@ use gpui_kit::{
     Styled,
 };
 
+use crate::core::RestartPhase;
 use crate::icons::Icon;
-use crate::theme::{Tokens, SPACE_1H, SPACE_3H, TEXT_SM};
+use crate::theme::{Tokens, SPACE_1H, SPACE_2, SPACE_3H, TEXT_SM};
 use crate::ui;
 use crate::workbench::Workbench;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum StuckStatus {
+    Idle,
+    Restarting(RestartPhase),
+    Failed(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Stuck {
+    pub(crate) pid: u32,
+    pub(crate) status: StuckStatus,
+    pub(crate) generation: u64,
+}
+
+/// How long a stuck-core restart may stay in progress before the button re-enables for retry.
+const RESTART_TIMEOUT: Duration = Duration::from_secs(12);
 
 /// How the window stands with its core: which version answered, and why it does not now.
 #[derive(Default)]
@@ -22,9 +40,8 @@ pub struct Connection {
     pub(crate) lost: Option<String>,
     /// The core stopped on purpose, so it waits for the person to start it again.
     pub(crate) stopped: bool,
-    /// The core holding the socket stopped answering, by its process id, and whether the
-    /// person asked to restart it.
-    pub(crate) stuck: Option<(u32, bool)>,
+    /// The core holding the socket stopped answering, by its process id and restart progress.
+    pub(crate) stuck: Option<Stuck>,
     /// Opening has taken long enough to show the mark.
     pub(crate) boot_shown: bool,
     /// Opening has taken long enough to say what the window waits for.
@@ -53,7 +70,65 @@ impl Connection {
 
     pub fn hang(&mut self, pid: u32) {
         self.lost = None;
-        self.stuck = Some((pid, false));
+        let generation = self
+            .stuck
+            .as_ref()
+            .map_or(0, |stuck| stuck.generation.wrapping_add(1));
+        self.stuck = Some(Stuck {
+            pid,
+            status: StuckStatus::Idle,
+            generation,
+        });
+    }
+
+    pub fn begin_restart(&mut self) -> Option<u64> {
+        let stuck = self.stuck.as_mut()?;
+        stuck.generation = stuck.generation.wrapping_add(1);
+        stuck.status = StuckStatus::Restarting(RestartPhase::Stopping);
+        Some(stuck.generation)
+    }
+
+    pub fn restart_phase(&mut self, pid: u32, phase: RestartPhase) {
+        self.lost = None;
+        match &mut self.stuck {
+            Some(stuck) => {
+                stuck.pid = pid;
+                stuck.status = StuckStatus::Restarting(phase);
+            }
+            None => {
+                self.stuck = Some(Stuck {
+                    pid,
+                    status: StuckStatus::Restarting(phase),
+                    generation: 0,
+                });
+            }
+        }
+    }
+
+    pub fn restart_failed(&mut self, pid: u32, reason: String) {
+        self.lost = None;
+        let generation = self
+            .stuck
+            .as_ref()
+            .map_or(0, |stuck| stuck.generation.wrapping_add(1));
+        self.stuck = Some(Stuck {
+            pid,
+            status: StuckStatus::Failed(reason),
+            generation,
+        });
+    }
+
+    pub fn restart_timed_out(&mut self, generation: u64) -> bool {
+        let Some(stuck) = &mut self.stuck else {
+            return false;
+        };
+        if stuck.generation != generation || !matches!(stuck.status, StuckStatus::Restarting(_)) {
+            return false;
+        }
+        stuck.status = StuckStatus::Failed(
+            t!("Restart timed out. Open core.log or try restarting again.").to_owned(),
+        );
+        true
     }
 }
 
@@ -251,7 +326,31 @@ pub fn stopped(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElem
 /// Covers the window while a core that stopped answering holds the socket, with the one way
 /// out: ending it so another starts.
 pub fn stuck(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElement> {
-    let (pid, restarting) = bench.connection.stuck?;
+    let stuck = bench.connection.stuck.as_ref()?;
+    let pid = stuck.pid;
+    let restarting = matches!(stuck.status, StuckStatus::Restarting(_));
+    let button_label = match &stuck.status {
+        StuckStatus::Idle => t!("Restart Sikemux"),
+        StuckStatus::Restarting(RestartPhase::Stopping) => t!("Stopping core…"),
+        StuckStatus::Restarting(RestartPhase::ForceStopping) => t!("Force-stopping core…"),
+        StuckStatus::Restarting(RestartPhase::Starting) => t!("Starting Sikemux…"),
+        StuckStatus::Failed(_) => t!("Try restarting again"),
+    };
+    let detail = match &stuck.status {
+        StuckStatus::Failed(reason) => reason.clone(),
+        _ => t!(
+            "Its core (pid {pid}) is still running but stopped responding. Restarting it ends its terminals; chats pick up where they were.",
+            pid = pid
+        ),
+    };
+    let log_path = crate::core::logs_dir().map(|dir| {
+        let file = dir.join("core.log");
+        if file.exists() {
+            file
+        } else {
+            dir
+        }
+    });
     let t = Tokens::get(cx).clone();
     Some(
         div()
@@ -267,27 +366,84 @@ pub fn stuck(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElemen
             .occlude()
             .child(mark_with(
                 Some(t!("Sikemux is not answering").to_owned()),
-                Some(t!(
-                    "Its core (pid {pid}) is still running but stopped responding. Restarting it ends its terminals; chats pick up where they were.",
-                    pid = pid
-                )),
+                Some(detail),
                 cx,
             ))
             .child(
-                ui::Button::new(
-                    "restart-core",
-                    if restarting { t!("Restarting…") } else { t!("Restart Sikemux") },
-                    ui::Variant::Primary,
-                )
-                .disabled(restarting)
-                .on_click(cx.listener(|bench, _, _, cx| {
-                    if let Some((_, restarting)) = &mut bench.connection.stuck {
-                        *restarting = true;
-                    }
-                    let _ = bench.asks.send(crate::core::Ask::StartCore);
-                    cx.notify();
-                })),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(SPACE_2)
+                    .child(
+                        ui::Button::new("restart-core", button_label, ui::Variant::Primary)
+                            .disabled(restarting)
+                            .on_click(cx.listener(|bench, _, _, cx| {
+                                let Some(generation) = bench.connection.begin_restart() else {
+                                    return;
+                                };
+                                let _ = bench.asks.send(crate::core::Ask::StartCore);
+                                cx.spawn(async move |this, cx| {
+                                    cx.background_executor().timer(RESTART_TIMEOUT).await;
+                                    let _ = this.update(cx, |bench, cx| {
+                                        if bench.connection.restart_timed_out(generation) {
+                                            cx.notify();
+                                        }
+                                    });
+                                })
+                                .detach();
+                                cx.notify();
+                            })),
+                    )
+                    .when_some(log_path, |row, path| {
+                        row.child(
+                            ui::Button::new(
+                                "open-core-log",
+                                t!("Open core.log"),
+                                ui::Variant::Outline,
+                            )
+                            .on_click(move |_, _, cx| cx.reveal_path(&path)),
+                        )
+                    }),
             )
             .into_any_element(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stuck_restart_transitions_and_ignores_stale_timeouts() {
+        let mut conn = Connection::default();
+        conn.hang(892);
+        let gen1 = conn.begin_restart().expect("first restart");
+        assert_eq!(
+            conn.stuck.as_ref().map(|s| &s.status),
+            Some(&StuckStatus::Restarting(RestartPhase::Stopping))
+        );
+
+        conn.restart_phase(892, RestartPhase::ForceStopping);
+        assert_eq!(
+            conn.stuck.as_ref().map(|s| &s.status),
+            Some(&StuckStatus::Restarting(RestartPhase::ForceStopping))
+        );
+
+        assert!(conn.restart_timed_out(gen1));
+        assert!(matches!(
+            conn.stuck.as_ref().map(|s| &s.status),
+            Some(StuckStatus::Failed(_))
+        ));
+
+        let gen2 = conn.begin_restart().expect("retry restart");
+        assert_ne!(gen1, gen2);
+        assert!(!conn.restart_timed_out(gen1));
+        assert_eq!(
+            conn.stuck.as_ref().map(|s| &s.status),
+            Some(&StuckStatus::Restarting(RestartPhase::Stopping))
+        );
+
+        conn.connected("0.6.2".into());
+        assert!(conn.stuck.is_none());
+    }
 }

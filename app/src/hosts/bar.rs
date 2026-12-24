@@ -1,24 +1,28 @@
-//! The hosts in the top bar: the Devices button, which opens the chosen host's glance and the
-//! hosts to switch to, and the offer to set up an SSH host while one applies.
+//! The Devices button in the top bar, which opens the chosen host's glance and the account's
+//! hosts to go to.
 
-use gpui_kit::base::Button as BaseButton;
+use std::collections::HashSet;
+
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, Anchor, AnyElement, AppContext, Context, FontWeight, Hsla, InteractiveElement,
-    IntoElement, ParentElement, Styled, WeakEntity,
+    div, px, Anchor, AnyElement, AppContext, Context, Hsla, InteractiveElement, IntoElement,
+    ParentElement, Role, SharedString, Styled, WeakEntity,
 };
+use gpui_kit::{StatefulInteractiveElement as _, TestSupportExt as _};
+use sikemux_calls::hosts::{Found as HostFound, HostRow, Reach as HostReach};
+use sikemux_view::device::DeviceView;
+use sikemux_view::host_stats::{AlertLevel, HostAlert};
 
-use crate::hosts::install_pane::Words;
+use crate::hosts::install_pane::SetUp;
 use crate::hosts::page::glance::Glance;
 use crate::hosts::HostChoice;
 use crate::icons::Icon;
 use crate::keymap;
-use crate::theme::{Tokens, SPACE_1H, SPACE_2H, TEXT_XS};
-use crate::ui;
+use crate::theme::Tokens;
+use crate::ui::{self, Tone};
 use crate::workbench::actions;
 use crate::workbench::Workbench;
-use sikemux_calls::hosts::Unanswered as HostUnanswered;
 
 /// The Devices button: the chosen host's glance, the hosts to switch to, then the Devices page.
 /// A dot on its corner says this host is short of memory, disk or CPU, coloured as the rail
@@ -27,6 +31,7 @@ pub fn devices(workbench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement
     let t = Tokens::get(cx).clone();
     let strain =
         (workbench.host_alert(None, true)).map(|alert| crate::hosts::alert_tint(alert.level, &t));
+    let alone = workbench.linked_hosts().next().is_none() && strain.is_none();
     let bench = cx.entity().downgrade();
     let trigger = crate::tabs::glyph_chip(
         "devices",
@@ -42,28 +47,32 @@ pub fn devices(workbench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement
         Anchor::TopRight,
         trigger,
         move |popup, _, cx| {
-            let Ok((chosen, hosts)) = bench.update(cx, |bench, _| {
-                let hosts: Vec<_> = bench.host_choices();
-                (bench.chosen_host(), hosts)
-            }) else {
+            let Ok((chosen, devices)) =
+                bench.update(cx, |bench, _| (bench.chosen_host(), listed(bench, &t)))
+            else {
                 return popup;
             };
             let mut popup = glance(popup.max_h(px(560.)).scrollable(true), bench.clone(), cx);
-            for host in hosts {
-                let (glyph, choice, picking) = (
-                    host_mark(&host.choice, host.kind, &t),
-                    host.choice,
-                    bench.clone(),
-                );
+            for device in devices {
+                let Device {
+                    choice,
+                    label,
+                    glyph,
+                    detail,
+                    tone,
+                } = device;
+                let (lit, picking) = (choice == chosen, bench.clone());
                 popup = popup.item(
-                    ui::MenuRow::new(host.label)
+                    ui::MenuRow::new(label)
                         .mark(move || mark(glyph))
+                        .when_some(detail, |row, detail| row.hint(detail))
+                        .tail(move |cx| ui::dot(tone, cx))
+                        .chosen(lit)
                         .item(cx)
-                        .checked(choice == chosen)
                         .on_click(move |_, _, cx| {
                             let choice = choice.clone();
                             picking
-                                .update(cx, |bench, cx| bench.choose_host(choice, cx))
+                                .update(cx, |bench, cx| bench.go_to_host(choice, cx))
                                 .ok();
                         }),
                 );
@@ -83,106 +92,128 @@ pub fn devices(workbench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement
     )
     .into_any_element();
     div()
+        .id("devices-gauge")
+        .role(Role::Button)
+        .aria_label(t!("Devices"))
+        .test_support()
         .relative()
+        .when(alone, |gauge| {
+            gauge.opacity(0.55).hover(|gauge| gauge.opacity(1.))
+        })
         .child(menu)
         .children(strain.map(|color| ui::corner_dot(color, cx)))
         .into_any_element()
 }
 
-fn host_mark(
-    choice: &HostChoice,
-    kind: sikemux_view::device::HostKind,
-    t: &Tokens,
-) -> (Icon, Hsla) {
-    let icon = crate::hosts::host_icon(kind);
-    match choice {
-        HostChoice::This => (icon, t.text_primary),
-        HostChoice::Account(_) => (icon, t.host),
-        HostChoice::Ssh(_) => (icon, t.ssh),
+/// One device's row under the glance.
+struct Device {
+    choice: HostChoice,
+    label: SharedString,
+    glyph: (Icon, Hsla),
+    detail: Option<String>,
+    tone: Tone,
+}
+
+/// This host and the account's others, each with its agents and how it stands.
+fn listed(bench: &Workbench, t: &Tokens) -> Vec<Device> {
+    let danger =
+        |alert: Option<&HostAlert>| alert.is_some_and(|alert| alert.level == AlertLevel::Danger);
+    let here = bench.this_view();
+    let this = Device {
+        choice: HostChoice::This,
+        label: crate::hosts::this_device().into(),
+        glyph: (
+            crate::hosts::host_icon(bench.this_host_kind()),
+            t.text_primary,
+        ),
+        detail: agents_label(here.map_or(0, |view| view.workspace.agents.len())),
+        tone: match danger(bench.host_alert(None, true)) {
+            true => Tone::Failed,
+            false => Tone::Ok,
+        },
+    };
+    let others = bench.linked_hosts().map(|(key, host)| {
+        let reach = crate::hosts::reach(bench, host);
+        let connected = reach == HostReach::Connected;
+        let there = bench.feeds.host(key).and_then(|feed| feed.view.as_ref());
+        let tone = match reach {
+            _ if danger(bench.host_alert(Some(key), connected)) => Tone::Failed,
+            HostReach::Connected => Tone::Ok,
+            HostReach::Connecting => Tone::Pending,
+            HostReach::Failed => Tone::Failed,
+            HostReach::Away => Tone::Idle,
+        };
+        Device {
+            choice: HostChoice::Account(key.to_owned()),
+            label: host.name.clone().into(),
+            glyph: (crate::hosts::host_icon(bench.host_kind_by_key(key)), t.host),
+            detail: row_detail(
+                host,
+                reach,
+                agents_on(there, here, key),
+                bench.feeds.unavailable.is_some(),
+            ),
+            tone,
+        }
+    });
+    std::iter::once(this).chain(others).collect()
+}
+
+fn agents_label(agents: usize) -> Option<String> {
+    match agents {
+        0 => None,
+        1 => Some(t!("1 agent").to_owned()),
+        count => Some(t!("{count} agents", count = count)),
     }
 }
 
-/// The button that sets Sikemux up on the chosen SSH host as it needs, saying so while it runs
-/// (ADR 0019); none while the chosen host needs nothing set up.
-pub fn set_up_offer(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElement> {
-    let alias = match bench.chosen_host() {
-        HostChoice::Ssh(alias) => alias,
-        HostChoice::Account(key) => bench
-            .reads
-            .hosts
-            .iter()
-            .find(|host| host.id.as_ref() == Some(&key))
-            .and_then(|host| host.ssh.clone())
-            .filter(|alias| {
-                bench.set_up_of(alias).is_some()
-                    || bench.setting_up(alias).is_some()
-                    || bench.set_up_problem(alias).is_some()
-            })?,
-        HostChoice::This => return None,
+/// How many agents run on the host `key`: those its own core keeps, and the workers this host's
+/// teams started there, which its core runs for this host's projects without keeping.
+fn agents_on(there: Option<&DeviceView>, here: Option<&DeviceView>, key: &str) -> usize {
+    let mut agents: HashSet<&str> = (there.into_iter())
+        .flat_map(|view| &view.workspace.agents)
+        .map(|agent| agent.id.as_str())
+        .collect();
+    agents.extend(
+        (here.into_iter().flat_map(|view| &view.inbox.remote_agents))
+            .filter(|worker| worker.host_id == key)
+            .map(|worker| worker.shown.agent_id.as_str()),
+    );
+    agents.len()
+}
+
+/// What `host`'s row says beside its name: how a set-up there goes, what keeps it from use, or
+/// how many agents run on it.
+fn row_detail(
+    host: &HostRow,
+    reach: HostReach,
+    agents: usize,
+    hosts_unavailable: bool,
+) -> Option<String> {
+    let standing = match (host.found.as_ref(), reach) {
+        (Some(HostFound::SignedOut), _) => Some(t!("not signed in")),
+        (Some(HostFound::Other), _) => Some(t!("on another account")),
+        (Some(HostFound::Stopped), _) => Some(t!("stopped")),
+        (Some(HostFound::Outdated), _) => Some(t!("older release")),
+        _ if hosts_unavailable => Some(t!("needs the signed app")),
+        (_, HostReach::Away) => Some(t!("out of reach")),
+        (_, HostReach::Connecting) => Some(t!("connecting")),
+        _ => None,
     };
-    let t = Tokens::get(cx).clone();
-    let running = bench.setting_up(&alias);
-    let problem = bench.set_up_problem(&alias);
-    let checking = bench
-        .ssh_row(&alias)
-        .and_then(|row| row.unanswered.as_ref())
-        .is_some_and(|unanswered| *unanswered == HostUnanswered::Checking);
-    let offered = bench.set_up_offered(&alias);
-    let (mark_of, set_up, label) = match (running, problem, offered) {
-        (Some(running), _, _) => (running, None, running.running(&alias)),
-        (None, Some((work, problem)), offered) => (
-            work,
-            offered,
-            t!(
-                "{work} stopped short: {problem}",
-                work = work.menu_label(),
-                problem = problem
-            ),
-        ),
-        (None, None, Some(set_up)) => (set_up, Some(set_up), set_up.offer(&alias)),
-        (None, None, None) if checking => {
-            return Some(
-                div()
-                    .h(px(26.))
-                    .px(SPACE_2H)
-                    .flex()
-                    .items_center()
-                    .text_size(crate::theme::ui_text(TEXT_XS))
-                    .text_color(t.text_tertiary)
-                    .child(t!("Checking {alias}…", alias = alias))
-                    .into_any_element(),
-            )
-        }
-        (None, None, None) => return None,
+    let said = match host.setup.as_ref() {
+        Some(setup) if setup.problem.is_some() => Some(t!("set-up stopped")),
+        Some(setup) => Some(match setup.work {
+            SetUp::Install => t!("installing"),
+            SetUp::Update => t!("updating"),
+            SetUp::Start => t!("starting"),
+            SetUp::SignIn => t!("signing in"),
+        }),
+        None => standing,
     };
-    Some(
-        BaseButton::new("set-up-offer")
-            .accessibility_label(label.clone())
-            .disabled(set_up.is_none())
-            .h(px(26.))
-            .max_w(px(260.))
-            .px(SPACE_2H)
-            .flex()
-            .items_center()
-            .gap(SPACE_1H)
-            .rounded_full()
-            .text_size(crate::theme::ui_text(TEXT_XS))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(if set_up.is_none() {
-                t.text_tertiary
-            } else {
-                t.text_primary
-            })
-            .hover(move |style| style.bg(t.surface_hover))
-            .child(mark((mark_of.icon(), t.text_secondary)))
-            .child(div().min_w_0().truncate().child(label))
-            .on_click(cx.listener(move |bench, _, _, cx| {
-                if let Some(set_up) = set_up {
-                    bench.set_up_host(&alias, set_up, cx)
-                }
-            }))
-            .into_any_element(),
-    )
+    match said {
+        Some(said) => Some(said.to_owned()),
+        None => agents_label(agents),
+    }
 }
 
 /// The chosen host's glance above the hosts, its stats watched only while the menu is open.
@@ -222,4 +253,48 @@ fn glance(
 
 fn mark((icon, color): (Icon, Hsla)) -> impl IntoElement {
     ui::icon(icon, 13.).text_color(color)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sikemux_calls::hosts::Unanswered;
+    use sikemux_view::device::HostKind;
+
+    fn host_row(id: Option<&str>, ssh: Option<&str>, reach: HostReach) -> HostRow {
+        HostRow {
+            id: id.map(str::to_owned),
+            name: "sanctum".to_owned(),
+            platform: Some("macos".to_owned()),
+            kind: HostKind::Laptop,
+            reach,
+            ssh: ssh.map(str::to_owned),
+            setup: None,
+            found: None,
+            unanswered: None,
+            set_up: None,
+        }
+    }
+
+    #[test]
+    fn linked_host_keeps_out_of_reach_when_ssh_probe_cannot_check() {
+        let mut row = host_row(Some("sanctum-key"), Some("sanctum"), HostReach::Away);
+        row.unanswered = Some(Unanswered::Unreachable {
+            detail: "Connection refused".to_owned(),
+        });
+        assert_eq!(
+            row_detail(&row, HostReach::Away, 0, false).as_deref(),
+            Some("out of reach")
+        );
+    }
+
+    #[test]
+    fn linked_host_shows_concrete_found_state_over_out_of_reach() {
+        let mut row = host_row(Some("sanctum-key"), Some("sanctum"), HostReach::Away);
+        row.found = Some(HostFound::Stopped);
+        assert_eq!(
+            row_detail(&row, HostReach::Away, 0, false).as_deref(),
+            Some("stopped")
+        );
+    }
 }

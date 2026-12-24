@@ -3,68 +3,52 @@ title: Project Home
 description: "View active agents, rules, knowledge, architectural decisions, processes, worktree landing rules, and scheduled triggers in one Project Home."
 ---
 
-Each project has a Home: open it from **Home** at the end of the project's tree in the side rail, **Project Home** in the project's menu, or `⌘⌥6`. It shows how the project stands and holds what you decided once that every later agent goes by. Nothing on it has to be set before work starts: agents fill it in as you talk to them, and Sikemux reads the rest from the repository.
+Open a project's Home via **Home** in the project tree, right-click → **Project Home**, or `⌘⌥6`. It holds live status plus every rule, decision, and setting agents inherit automatically. Every entry shows who created it with **Open** (jump to the source chat) and **Undo**.
 
-Every line says who said it and where. **Open** jumps to that moment in the chat, opening the chat again if it has closed, and **Undo** takes it back. A rule or note that changed after the line was written stays as it is, and Undo says **That has changed since, so nothing was undone**.
-
-A strip at the top holds the project's name, its branch and four tabs: **Overview**, **Memory**, **Decisions** and **Settings**, with a dot on **Overview** while an ask waits. **Filter…** narrows the open tab, and **Also in** jumps to the other tabs that match.
+Project Home has four tabs (**Overview**, **Memory**, **Decisions**, and **Settings**), plus **Filter…** with cross-tab **Also in** jumps.
 
 ## Overview
 
-A strip of three cells sums the project up: its agents at work; its decisions, with how many are open and yours; and its memory, with its rules and notes and how many entries are stale. Under it come the asks waiting on you, the agents open in the project, drawn as the same tree as the tab rail, with its rows, order and folding, and the project's processes, each of which you can start, stop, restart, edit or remove, with **Add a process**.
+Top summary strip shows active agents, decisions, and memory counts (including stale items), followed by:
+- Asks waiting on you
+- Open agents in tree order
+- Project processes (start, stop, restart, edit, remove, **Add a process**)
 
 ## Memory
 
-**Project**, **Yours** and **All** pick whose memory the tab shows: this project's, the rules you keep everywhere, or both. **Pinned** and **Stale** narrow the list. It holds two sheets, **Rules** and **Knowledge**. Click an entry to open it in a panel beside the list, which stays open while you move on: its kind, scope, whether it is private, where it was learned and, once it changed, what it was. **Make it a rule** turns knowledge into a rule every agent follows, and **Add to memory** adds an entry in your own words.
+Filter by scope (**Project**, **Yours**, **All**) and status (**Pinned**, **Stale**) across two sheets (**Rules** and **Knowledge**), with a side detail panel, **Add to memory**, and **Make it a rule**.
 
-The Rules sheet has two groups of your rules. **Yours** are the rules you keep for how you like to work everywhere; every project follows them. Under the project's name are the rules for this project alone, which Sikemux keeps and never puts in the repository.
+- **Rules:** hard standing constraints captured from your own words (global **Yours** or project-only). Chats show a quiet **Kept as a rule · Undo** line. Only you (or a turn started by your words) can edit or remove a rule, and Overrule-created rules are never altered by agents. Repeated corrections can be graduated into a lint/CI check (**Now a check · Undo**). Move rules between project and personal scopes, or export eligible project rules via **… → Write into AGENTS.md**.
+- **Knowledge:** non-binding notes agents learn while working; anchored notes get a **Stale** pill when their Git paths change (**Check now** / **Still stands**). Durable markdown notes in `.sikemux/space/memory/` (with `index.md` under 200 lines) are auto-linted for broken links and secrets.
 
-Both are kept from your own words. When you tell an agent how agents should always or never work, here or everywhere, it keeps that as your rule without asking, and the chat shows one quiet line, **Kept as a rule · Undo**. Removing it, there or here, turns that line into **Kept as a rule, then undone**, on your phone too, and the agent hears with its next turn that you removed it. Only you change these. An agent may remove or reword one only in a turn your own words started, and never the rule an Overrule kept. A line then says **Rule removed** or **Rule changed** with **Undo**, in the project's @Chief chat, or in that agent's chat when the project has no chief. A reword stays your rule only when the new words are yours; otherwise your rule is set aside and the new words are the agent's note. When you repeat a correction one of your rules already makes, the @Chief may have a worker land a check that catches it, such as a lint or a CI step, and take the rule off the list; its chat shows **Now a check · Undo**. Undo brings the rule back as it was, and so does asking an agent to. Your phone shows the same lines in the chat (**Now a check**, **Rule changed**, **Rule removed** and **Rule back**) without Undo; ask an agent to bring a rule back from there. A rule an Overrule kept never becomes a check, and none of this moves a level or a gate.
-
-Point at a rule for its actions, which float over the row; a long line of tags under a rule wraps. **Move to** and the project's name moves one of yours that names this checkout or a path in it to the project, and **Move to yours** moves a project rule you keep in other projects too into yours. The @Chief offers the same move in its chat, under a **Rule moved** line with **Undo**; **Not now** hides the offer for good. A rule moved or added says who and when, with **Undo** in the project it moved between, and a sensitive rule is marked. The **…** menu of the project's group holds **Write into AGENTS.md**, which writes the project's rules that can go there into the repository.
-
-**Knowledge** lists what agents noticed while working, and the knowledge Sikemux keeps of how things are. It guides agents, and never widens what they may do. **Remove** drops a note. [What Sikemux remembers](/agents/memory/) says how agents are handed both.
-
-A note tied to files in the repository gets a **Stale** pill once those anchored paths change in Git; **Check now** re-checks the note against the repository and **Still stands** clears the pill. Durable project notes can also live as plain Markdown in `.sikemux/space/memory/` with an `index.md` under 200 lines: Sikemux runs a deterministic linter over that tree (checking for a missing or oversized `index.md`, broken relative links and possible secrets) and reports any issues to agents. Your own rules are never touched.
+See [Memory](/agents/memory/) for scopes, pinning, FTS5 retrieval, and post-compaction keep-lists.
 
 ## Decisions
 
-Every decision made in the project, grouped by day, with who made it. **All**, **Agents decided**, **You picked** and **Overruled** narrow the list. **Overrule** opens under a decision to say what should happen instead, and **Undo overrule** takes that back. A decision whose code has changed since is marked **Stale** and stays in force until someone reviews it.
+Chronological log of every decision made in the project, filterable by **All**, **Agents decided**, **You picked**, and **Overruled**. Use **Overrule** (and **Undo overrule**) to correct any decision in place. Decisions whose anchored files changed show **Stale** until reviewed.
 
 ## Settings
 
-Settings come in seven groups, with **Remove from Sikemux** at the foot, which forgets the project's chats, memory and settings on this host and leaves the folder:
+Seven groups plus **Remove from Sikemux** (forgets chats, memory, and settings without deleting the folder):
 
-- **General**: the folder (with **Rename folder…**), its workspace, the browser profile it pins, whether it starts language servers (on automatically for open projects, and toggleable here or from the command palette) and, when its folder holds several, its default Git repository.
-- **Attention**: when agents may reach you.
-- **Outbound**: what agents may send outside the project, and how often.
-- **Trust**: what agents decide without asking you.
-- **Work & landing**: whether new chats start in a worktree, who lands and what counts as landed, and the check run when a turn ends.
-- **Checkouts & setup**: what a new checkout runs, what runs when one is removed, its ports, heavy commands and what agents use one at a time, and whether that was verified on a fresh checkout.
-- **Automation**: the project's triggers.
+- **General:** folder (**Rename folder…**), workspace, browser profile, language servers toggle, default Git repo.
+- **Attention, Outbound, Trust:** notification pacing, external send limits, and `@Chief` delegation (below).
+- **Work & landing:** default worktree mode, who lands (**agents once checks pass** or **you**), landing status text, and post-turn check.
+- **Checkouts & setup:** `sikemux.json` hooks, ports, heavy commands, exclusive resources, and `setup_check` status.
+- **Automation:** scheduled and event-driven triggers (below).
 
 ### Attention, Outbound and Trust
 
-**Attention** holds the project's **Decision decks**, the two times a day, 10:30 and 17:30 by default, when asks past the daily cap reach you together; click a time to change it. **Quiet hours**, with its switch, keeps your phone silent overnight. **Always rings** lists urgent asks that reach you at once whatever the time (such as live takeovers, sends over limit and failed checks). **Daily cap** is how many routine asks a day reach you at once, 12 by default; the rest wait for the next deck.
-
-**Outbound** opens with the **Outbound limits** switch, which turns the limits on or off for every project on this host. Below it are what agents send outside the project, **Email**, **Slack**, **Discord** and **Stable releases**, each with its limit and what happens over it: **ask me** holds the send as an ask, **digest** gathers it into one, **reject** turns it back to the agent to try later. **Reset defaults** puts the limits back. Developer tools such as GitHub, Jira or your cloud have no limit.
-
-**Trust** offers to let @Chief decide a kind of ask for you once your picks keep matching the agents' own: it says how many of your last picks matched, with **Let @Chief decide** and **Keep asking**. A rule it makes shows here with **View rule**. **Offer to delegate** sets after how many matching picks, 8 by default, at 90% agreement, it makes the offer. The same controls are on your phone, under **Settings → Preferences → Attention and Playbook**. [When asks reach you](/agents/chats/#when-asks-reach-you) says how they shape your asks.
-
-### Landing
-
-**Who lands** says who puts work on the project's branch: agents, once their checks pass, or you. The line under each chat ends a turn with these words, such as **Done · landed · checks pass**.
+- **Attention:** **Decision decks** (default `10:30` and `17:30`) batch routine asks once the **Daily cap** (default `12`) is hit. **Quiet hours** silences mobile overnight. **Always rings** lets urgent asks (live takeovers, over-limit sends, failed checks) break through immediately.
+- **Outbound:** global **Outbound limits** switch plus per-channel caps for **Email**, **Slack**, **Discord**, and **Stable releases** with overflow actions: **ask me**, **digest**, or **reject**. Dev tools (GitHub, Jira, cloud) are uncapped.
+- **Trust:** once your answers match agents' recommendations (default `8` picks at `90%` agreement), Sikemux offers **Let @Chief decide** for that category, creating a visible rule. Also configurable on mobile (**Settings → Preferences → Attention and Playbook**). See [When asks reach you](/agents/chats/#when-asks-reach-you).
 
 ### Automation
 
-What runs in the project with nobody asking, one line each: the triggers agents set up when you asked, such as "when main's checks fail, find the commit that broke them". A trigger can wake its agent at a time, when a CI run ends in any of the project's repositories, or when a Rundeck run ends; one that adds a card to the board starts an agent on that card. Each line says when it next runs and who set it up. **Pause** stops it until you **Resume** it; a trigger that came due while paused runs once when you resume it, and a repeating one skips the times it missed. The bin removes a trigger.
+Lists every scheduled or event-driven trigger in the project (cron/daily/one-shot schedules, CI runs, Rundeck runs, board cards, or webhooks) with **Pause**/**Resume** and delete. Click **New trigger** to create a schedule or webhook targeting an open chat or new chat. GitHub PR webhooks bind one agent per PR and ignore bot/CI/edit noise.
 
-**New trigger** sets one up yourself. Its form opens with the prompt ready to type: **When** is a schedule (every so often, daily at a time on the weekdays you tick, or once) or a webhook; **Sends** is the prompt; **Wakes** is an open chat of the project or a new chat in it. A trigger you made reads **You set this up**, and a webhook's row shows its address with a copy button. A GitHub webhook that starts new chats gives each pull request one agent, which hears each later event on it; events from bots, CI and edits start nothing.
+## Workspace @Chief & Playbook
 
-## Workspace @Chief and Workspace Playbook
+Each workspace has its own `@Chief` and **Workspace Playbook** (at the top of the side rail or workspace right-click menu). Workspace `@Chief` coordinates across every project in the workspace, and Workspace Playbook stores shared workspace memory, a collapsible **@Chief sees** token-counted context preview, and per-project mission cards.
 
-A workspace has a Home of its own too. While you look at a workspace, its @Chief sits at the top of the side rail, with a **Workspace Playbook** button beside it; both are also in the workspace's right-click menu beside **Workspace Settings…**, as **Open @Chief** and **Workspace Playbook**. The workspace's @Chief can look into, message and start agents in every project of the workspace. Its Playbook keeps memory for the whole workspace, which every project in it reads alongside its own.
-
-Opening **Memory** on a workspace's Playbook shows which projects share that workspace (and which orgs never read it), a collapsible **@Chief sees** preview of the exact context handed to @Chief with its token count, and editable **Projects** cards for each project's mission and owned names (with where each came from, pinning, and a one-click **Back to auto**). **Settings → Workspaces** links straight to it as **Shared context**.
-
-**Read-only overlap**, inside a workspace's expanded row in **Settings → Workspaces**, lets agents in this workspace read a few notes from another workspace you tick, without writing to it. Secrets and vault entries never cross.
+Enable **Read-only overlap** in **Settings → Workspaces** to let agents read selected notes from another workspace without write access (secrets and vault entries never cross).

@@ -23,7 +23,17 @@ pub fn set_access(core: &Core, id: &str, access: DeviceAccess) -> CoreResult<Rem
 
 /// Gives the device `id` paired here the name the account now has for it.
 pub fn rename_paired(core: &Core, id: &str, name: &str) -> CoreResult<()> {
-    let renamed = core.remote().change(|stored| {
+    rename_paired_on(core, &core.servers().primary(), id, name)
+}
+
+/// Gives the device `id` paired on `server` the name its account now has for it.
+pub fn rename_paired_on(
+    core: &Core,
+    server: &crate::server::registry::ServerContext,
+    id: &str,
+    name: &str,
+) -> CoreResult<()> {
+    let renamed = server.remote.change(|stored| {
         let device = stored.devices.iter_mut().find(|device| device.id == id);
         Ok(device.map(|device| device.name = name.to_owned()).is_some())
     })?;

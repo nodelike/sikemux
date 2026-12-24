@@ -230,37 +230,88 @@ impl Found {
 }
 
 fn line_range(spec: &str) -> Option<(u64, u64)> {
-    let (start, end) = match spec.split_once(['-', ',']) {
-        Some((start, end)) => (start.trim().parse().ok()?, end.trim().parse().ok()?),
+    let clean = spec.trim();
+    let parse_num = |s: &str| s.trim().trim_start_matches(['L', 'l']).parse::<u64>().ok();
+    let (start, end) = match clean.split_once(['-', ',']) {
+        Some((start, end)) => (parse_num(start)?, parse_num(end)?),
         None => {
-            let line = spec.trim().parse().ok()?;
+            let line = parse_num(clean)?;
             (line, line)
         }
     };
     (start >= 1 && end >= start).then_some((start, end.min(start + MAX_BLAMED_LINES - 1)))
 }
 
+/// Splits `path:line`, `path:line:col`, `path:start-end`, or `path#L10-L20` into `(path, range)`.
+fn split_path_and_range(target: &str) -> Option<(&str, (u64, u64))> {
+    let trimmed = target.trim();
+    if let Some((path, hash)) = trimmed.rsplit_once('#') {
+        if let Some(range) = line_range(hash) {
+            return Some((path, range));
+        }
+    }
+    if let Some((path, spec)) = trimmed.rsplit_once(':') {
+        // Handle `path:line:col` (including 0-indexed columns like `path:10:0`).
+        if !spec.contains(['-', ',']) && spec.trim().parse::<u64>().is_ok() {
+            if let Some((inner_path, inner_line)) = path.rsplit_once(':') {
+                if !inner_line.contains(['-', ',']) {
+                    if let Some(inner_range) = line_range(inner_line) {
+                        return Some((inner_path, inner_range));
+                    }
+                }
+            }
+        }
+        if let Some(range) = line_range(spec) {
+            return Some((path, range));
+        }
+    }
+    None
+}
+
 /// A file of the checkout `top` that `path` names, relative to `top`.
 fn file_in(top: &Path, dir: &Path, path: &str) -> Option<String> {
-    let path = Path::new(path.trim());
-    let full = if path.is_absolute() {
-        path.to_owned()
-    } else {
-        dir.join(path)
+    let raw = path.trim().trim_matches(['"', '\'', '`']);
+    let clean = raw.strip_prefix("./").unwrap_or(raw);
+    let try_candidate = |candidate: &str| -> Option<String> {
+        let p = Path::new(candidate);
+        let candidates: Vec<PathBuf> = if p.is_absolute() {
+            vec![p.to_owned()]
+        } else if dir == top {
+            vec![dir.join(p)]
+        } else {
+            vec![dir.join(p), top.join(p)]
+        };
+        for full in candidates {
+            let Ok(real) = sikemux_process::files::real_path(full) else {
+                continue;
+            };
+            if !real.is_file() {
+                continue;
+            }
+            if let Ok(rel) = real.strip_prefix(top) {
+                return Some(
+                    rel.to_string_lossy()
+                        .replace(std::path::MAIN_SEPARATOR, "/"),
+                );
+            }
+        }
+        None
     };
-    let full = sikemux_process::files::real_path(full).ok()?;
-    if !full.is_file() {
-        return None;
+    if let Some(found) = try_candidate(clean) {
+        return Some(found);
     }
-    let path = full.strip_prefix(top).ok()?.to_string_lossy();
-    Some(path.replace(std::path::MAIN_SEPARATOR, "/"))
+    for prefix in ["a/", "b/"] {
+        if let Some(stripped) = clean.strip_prefix(prefix) {
+            if let Some(found) = try_candidate(stripped) {
+                return Some(found);
+            }
+        }
+    }
+    None
 }
 
 fn resolve(dir: &Path, top: &Path, target: &str) -> Result<Found, String> {
-    if let Some((path, range)) = target
-        .rsplit_once(':')
-        .and_then(|(path, spec)| Some((path, line_range(spec)?)))
-    {
+    if let Some((path, range)) = split_path_and_range(target) {
         let file = file_in(top, dir, path)
             .ok_or_else(|| format!("{path} is not a file in this checkout"))?;
         let mut found = blame(top, &file, range)?;

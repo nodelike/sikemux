@@ -14,12 +14,11 @@ use std::sync::Arc;
 
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, img, px, relative, AnyElement, App, AsyncApp, Context, Entity, FocusHandle, FontWeight,
-    Hsla, Image, ImageFormat, InteractiveElement, IntoElement, ParentElement, SharedString,
+    div, px, relative, AnyElement, App, AsyncApp, Context, Entity, FocusHandle, FontWeight, Hsla,
+    Image, ImageFormat, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, WeakEntity, Window,
 };
 use gpui_transcript::{Markdown, Pen, Style};
-use serde::Deserialize;
 use sikemux_view::updates::{UpdateRelease, UpdateStatus};
 
 use crate::core::Target;
@@ -95,7 +94,7 @@ pub fn opened(bench: &mut Workbench, cx: &mut Context<Workbench>) {
                 Some(_) => None,
                 None => running.since,
             };
-            let bundled = available.and_then(|release| Bundled::of(release, &version));
+            let bundled = available.and_then(|release| Bundled::of(release, since.as_deref()));
             if let Some(news) = news_of(bench) {
                 news.running = Some(version);
                 news.version = Some(shown.clone());
@@ -223,27 +222,19 @@ struct Bundled {
     complete: bool,
 }
 
-#[derive(Deserialize)]
-struct BundledCredits {
-    commits: u32,
-    compare: String,
-    contributors: Vec<Contributor>,
-    avatars: HashMap<String, String>,
-}
-
 impl Bundled {
-    fn of(release: &UpdateRelease, running: &str) -> Option<Self> {
-        let credits = release
-            .credits
-            .as_ref()
-            .and_then(|credits| serde_json::to_value(credits).ok())
-            .and_then(|credits| serde_json::from_value::<BundledCredits>(credits).ok());
+    fn of(release: &UpdateRelease, since: Option<&str>) -> Option<Self> {
+        let credits = release.credits.clone();
         if release.notes.is_none() && credits.is_none() {
             return None;
         }
-        let complete = credits
-            .as_ref()
-            .is_some_and(|credits| credits.compare.contains(&format!("/compare/v{running}...")));
+        let complete = credits.as_ref().is_some_and(|credits| {
+            let tag = format!("v{}", release.version);
+            match since {
+                Some(since) => credits.compare == format!("{REPO}/compare/v{since}...{tag}"),
+                None => credits.compare.ends_with(&format!("...{tag}")),
+            }
+        });
         let (commits, compare, contributors, avatars) = match credits {
             Some(credits) => (
                 Some(credits.commits),
@@ -530,11 +521,9 @@ fn side(
 fn avatar(news: &WhatsNew, person: &Contributor, size: f32, cx: &App) -> AnyElement {
     let t = Tokens::get(cx);
     match news.avatars.get(&person.avatar) {
-        Some(face) => img(face.clone())
-            .size(px(size))
-            .flex_none()
-            .rounded_full()
-            .into_any_element(),
+        Some(face) => {
+            ui::photo(crate::picture::sharp_cover(face.clone(), size), size).into_any_element()
+        }
         None => div()
             .size(px(size))
             .flex_none()

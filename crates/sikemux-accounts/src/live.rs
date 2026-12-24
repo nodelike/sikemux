@@ -236,6 +236,18 @@ pub async fn run<A: Account>(
     url: String,
     app: LiveApp,
     outbox: Arc<Outbox>,
+    changed: watch::Receiver<()>,
+) {
+    run_with_tls(account, url, None, app, outbox, changed).await;
+}
+
+/// Like [`run`], using an optional per-server TLS config for custom enterprise CAs.
+pub async fn run_with_tls<A: Account>(
+    account: Arc<A>,
+    url: String,
+    tls: Option<Arc<tokio_rustls::rustls::ClientConfig>>,
+    app: LiveApp,
+    outbox: Arc<Outbox>,
     mut changed: watch::Receiver<()>,
 ) {
     let mut failures = Failures::default();
@@ -244,7 +256,7 @@ pub async fn run<A: Account>(
         if changed.has_changed().is_err() || account.want() == Want::Stop {
             return;
         }
-        let ended = session(&*account, &url, &app, &outbox, &mut changed).await;
+        let ended = session(&*account, &url, tls.clone(), &app, &outbox, &mut changed).await;
         outbox.unanswered();
         let wait = match ended {
             Ended::Done => continue,
@@ -320,6 +332,7 @@ async fn flush(socket: &mut Socket, outbox: &Outbox, pace: &mut Pace) -> bool {
 async fn session<A: Account>(
     account: &A,
     url: &str,
+    tls: Option<Arc<tokio_rustls::rustls::ClientConfig>>,
     app: &LiveApp,
     outbox: &Outbox,
     changed: &mut watch::Receiver<()>,
@@ -329,7 +342,7 @@ async fn session<A: Account>(
         was_live,
         why: why.to_owned(),
     };
-    let Some(mut socket) = socket::connect(url).await else {
+    let Some(mut socket) = socket::connect_with_tls(url, tls).await else {
         return retry(None, false, "could not connect");
     };
     let nonce = socket::challenge(&mut socket, |message| match message {

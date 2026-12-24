@@ -468,9 +468,7 @@ impl Android {
                 break;
             }
             let mut asked = Map::new();
-            if attempt > 0 {
-                asked.insert("refresh".into(), true.into());
-            }
+            asked.insert("refresh".into(), true.into());
             let read = self.device(serial, "tree", asked, remaining).await?;
             let display = match read.get("display").and_then(display_from_value) {
                 Some((display, rotation)) => {

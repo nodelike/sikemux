@@ -152,6 +152,8 @@ fn main() -> anyhow::Result<()> {
             features: None,
             orgs: Vec::new(),
             last_fold_id: None,
+            pending_approval: false,
+            pending_approval_reason: None,
         };
         cx.update(|cx| {
             bench.update(cx, |bench, cx| {
@@ -384,7 +386,6 @@ fn main() -> anyhow::Result<()> {
                 "host" => {
                     let choice = match rest.split_once(':') {
                         Some(("host", key)) => sikemux_gpui::hosts::HostChoice::Account(key.into()),
-                        Some(("ssh", alias)) => sikemux_gpui::hosts::HostChoice::Ssh(alias.into()),
                         _ => sikemux_gpui::hosts::HostChoice::This,
                     };
                     if let Some(bench) = bench.borrow().clone() {

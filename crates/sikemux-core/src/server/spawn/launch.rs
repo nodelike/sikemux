@@ -187,6 +187,12 @@ pub(crate) struct ForHost {
 
 pub(crate) fn start_for_host(core: &Arc<Core>, plan: ForHost) -> Result<Value, String> {
     let _one_at_a_time = core.harness().spawning.one_at_a_time();
+    if let Some(reason) =
+        crate::server::yolo_policy::check_cli_provider(core, &plan.cwd, &plan.provider)
+            .denied_reason()
+    {
+        return Err(reason.to_owned());
+    }
     let lead = Lead {
         provider: String::new(),
         launch: None,
@@ -219,6 +225,9 @@ pub(crate) fn start_for_host(core: &Arc<Core>, plan: ForHost) -> Result<Value, S
     {
         launch.permission_mode = PermissionMode::parse(mode)?;
     }
+    let (clamped_mode, _) =
+        crate::server::yolo_policy::enforce_launch(core, &launch.cwd, launch.permission_mode);
+    launch.permission_mode = clamped_mode;
     let project = core.workspaces().project_of(&launch.cwd);
     let named = core.names().adopt(
         Adopted {
@@ -267,7 +276,7 @@ pub(crate) fn start_for_host(core: &Arc<Core>, plan: ForHost) -> Result<Value, S
     };
     let reports = started.reports;
     let core = core.clone();
-    tokio::spawn(async move { hand_task(&core, started, plan.prompt).await });
+    tokio::spawn(async move { hand_task(&core, started, plan.prompt, None).await });
     Ok(woken_by_answers(answer, reports))
 }
 
@@ -347,10 +356,8 @@ pub(super) fn start(
         let prompt = text_param(params, "prompt", MAX_PROMPT_BYTES)?.unwrap_or_default();
         let branch = checkout_branch(branch, Some(&task), prompt);
         let from = repo.map_or_else(|| cwd.clone(), |repo| cwd.join(repo));
-        let (checkout, tree_cwd) = match repo {
-            Some(_) => worktree::agent::cut_for_with(&from, &cwd, &branch, uncommitted)?,
-            None => worktree::agent::cut_or_snapshot_with(&from, &cwd, &branch, uncommitted)?,
-        };
+        let (checkout, tree_cwd) =
+            worktree::agent::cut_or_snapshot_with(&from, &cwd, &branch, uncommitted)?;
         (Unclaimed(Some(checkout)), tree_cwd)
     } else {
         (Unclaimed(None), cwd)
@@ -368,6 +375,11 @@ pub(super) fn start(
         .or_else(|| helper.as_ref().map(|helper| helper.agent.clone()))
         .or_else(|| lead.cli().map(str::to_owned))
         .ok_or("cli must name the agent to start, such as claude or codex")?;
+    if let Some(reason) =
+        crate::server::yolo_policy::check_cli_provider(core, &cwd, &provider).denied_reason()
+    {
+        return Err(reason.to_owned());
+    }
     if let (Some(model), None) = (&model, &named_provider) {
         known_model(core, &provider, model)?;
     }
@@ -396,6 +408,9 @@ pub(super) fn start(
         launch.effort = was.effort.clone();
         launch.permission_mode = was.permission_mode.min(launch.permission_mode);
     }
+    let (clamped_mode, _) =
+        crate::server::yolo_policy::enforce_launch(core, &launch.cwd, launch.permission_mode);
+    launch.permission_mode = clamped_mode;
     if let Some(effort) = effort_param(params, &provider)? {
         launch.effort = Some(effort);
     } else if let Some(role_effort) = resolved_role
@@ -636,7 +651,12 @@ fn place_worker(
     *launcher = Some(id);
 }
 
-pub(super) async fn hand_task(core: &Arc<Core>, started: Started, prompt: String) {
+pub(super) async fn hand_task(
+    core: &Arc<Core>,
+    started: Started,
+    prompt: String,
+    dynamic_tail: Option<String>,
+) {
     let Started {
         agent_id,
         name,
@@ -664,8 +684,15 @@ pub(super) async fn hand_task(core: &Arc<Core>, started: Started, prompt: String
     chat.keep_task(&prompt);
     let failed = match chat::until_started(core, chat).await {
         Ok(_) => {
-            let task = messages::task(
-                core, &agent_id, &lead_id, &lead_name, &lead_cli, reports, prompt,
+            let task = messages::task_with_tail(
+                core,
+                &agent_id,
+                &lead_id,
+                &lead_name,
+                &lead_cli,
+                reports,
+                prompt,
+                dynamic_tail,
             );
             match messages::hand_task(core, &agent_id, task).await {
                 Ok(()) => return,

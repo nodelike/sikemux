@@ -185,6 +185,166 @@ pub fn build_report(
     })
 }
 
+/// Builds a self-contained HTML preview page for cross-host transfer: enforces `allowed_roots`,
+/// renders Markdown, inlines local images/fonts, and inlines relative `<script src>` /
+/// `<link rel="stylesheet">` assets when the source folder is a non-broad directory inside
+/// `allowed_roots`.
+pub fn build_preview(source: &Path, allowed_roots: &[&Path]) -> Result<String, String> {
+    let page = build(source, None, Some(allowed_roots))?;
+    let canonical_roots: Vec<PathBuf> = allowed_roots
+        .iter()
+        .filter_map(|root| sikemux_process::files::real_path(root).ok())
+        .collect();
+    let Some(folder) = source
+        .parent()
+        .and_then(|parent| sikemux_process::files::real_path(parent).ok())
+        .filter(|folder| !is_broad_folder(folder))
+        .filter(|folder| canonical_roots.iter().any(|root| folder.starts_with(root)))
+    else {
+        return Ok(page);
+    };
+    let mut total = page.len();
+    crate::share::inline_local_scripts_and_styles(
+        &page,
+        &folder,
+        &mut total,
+        MAX_PAGE_BYTES,
+        &crate::share::PREVIEW_LIMIT,
+    )
+}
+
+/// Reads an already-built preview page transferred from another host, enforcing path containment,
+/// UTF-8 text, and the 15 MiB page budget without re-inlining local assets or re-rendering Markdown.
+pub fn read_prebuilt(source: &Path, allowed_roots: &[&Path]) -> Result<String, String> {
+    let canonical_roots: Vec<PathBuf> = allowed_roots
+        .iter()
+        .filter_map(|root| sikemux_process::files::real_path(root).ok())
+        .collect();
+    let canon_source = sikemux_process::files::real_path(source)
+        .map_err(|_| format!("{} does not exist", source.display()))?;
+    if !canonical_roots
+        .iter()
+        .any(|root| canon_source.starts_with(root))
+    {
+        return Err(format!(
+            "{} is outside the allowed folder",
+            source.display()
+        ));
+    }
+    let size = std::fs::metadata(&canon_source)
+        .map_err(|_| format!("{} does not exist", source.display()))?
+        .len();
+    if size > MAX_PAGE_BYTES as u64 {
+        return Err(format!(
+            "with its pictures and fonts inlined the page is {:.1} MiB; the limit is 15 MiB",
+            size as f64 / MIB as f64
+        ));
+    }
+    let page = std::fs::read_to_string(&canon_source)
+        .map_err(|_| format!("{} is not UTF-8 text", source.display()))?;
+    if page.len() > MAX_PAGE_BYTES {
+        return Err(format!(
+            "with its pictures and fonts inlined the page is {:.1} MiB; the limit is 15 MiB",
+            page.len() as f64 / MIB as f64
+        ));
+    }
+    Ok(page)
+}
+
+pub fn allowed_local_roots(
+    project: &str,
+    agent_id: Option<&str>,
+    include_temp: bool,
+) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if !project.is_empty() {
+        let project_path = PathBuf::from(project);
+        if let Ok(real) = sikemux_process::files::real_path(&project_path) {
+            if let Some(repo) = sikemux_process::files::repo_root(&real) {
+                if let Ok(real_repo) = sikemux_process::files::real_path(repo) {
+                    let fonts = real_repo.join("helpers/notch/Fonts");
+                    if fonts.is_dir() {
+                        roots.push(fonts);
+                    }
+                    roots.push(real_repo);
+                }
+            }
+            let fonts = real.join("helpers/notch/Fonts");
+            if fonts.is_dir() && !roots.contains(&fonts) {
+                roots.push(fonts);
+            }
+            if !roots.contains(&real) {
+                roots.push(real);
+            }
+        }
+    }
+    if include_temp {
+        for temp in sikemux_process::files::temp_roots_for(agent_id) {
+            if !roots.contains(&temp) {
+                roots.push(temp);
+            }
+        }
+    }
+    roots
+}
+
+pub fn allowed_page_roots(project: &str, agent_id: Option<&str>, source: &Path) -> Vec<PathBuf> {
+    let temp_roots = sikemux_process::files::temp_roots_for(agent_id);
+    allowed_page_roots_with(project, source, &temp_roots)
+}
+
+pub fn allowed_page_roots_with(
+    project: &str,
+    source: &Path,
+    temp_roots: &[PathBuf],
+) -> Vec<PathBuf> {
+    let mut roots = allowed_local_roots(project, None, false);
+    if let Ok(real_source) = sikemux_process::files::real_path(source) {
+        if temp_roots.iter().any(|temp| real_source.starts_with(temp)) {
+            if let Some(parent) = real_source.parent() {
+                let parent = parent.to_path_buf();
+                if !roots.contains(&parent) {
+                    roots.push(parent);
+                }
+            }
+        }
+    }
+    roots
+}
+
+/// Whether `folder` gathers files from anywhere: home or above it, a folder such as Downloads,
+/// or a temporary folder's root.
+pub fn is_broad_folder(folder: &Path) -> bool {
+    let Some(home) = std::env::var("HOME")
+        .ok()
+        .and_then(|home| sikemux_process::files::real_path(&home).ok())
+    else {
+        return true;
+    };
+    let temporary = sikemux_process::files::temp_roots_for(None);
+    folder.parent().is_none()
+        || home.starts_with(folder)
+        || CATCH_ALL_FOLDERS
+            .iter()
+            .any(|name| home.join(name) == folder)
+        || TEMPORARY_FOLDERS
+            .iter()
+            .any(|path| Path::new(path) == folder)
+        || temporary.iter().any(|temp| temp == folder)
+}
+
+const CATCH_ALL_FOLDERS: &[&str] = &[
+    "Desktop",
+    "Documents",
+    "Downloads",
+    "Library",
+    "Movies",
+    "Music",
+    "Pictures",
+    "Public",
+];
+const TEMPORARY_FOLDERS: &[&str] = &["/tmp", "/private/tmp", "/private/var/folders"];
+
 fn resolve(folder: &Path, reference: &str) -> PathBuf {
     if reference
         .get(..7)

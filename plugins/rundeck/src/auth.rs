@@ -3,6 +3,7 @@
 // own cookie jar so sessions never leak between attempts. A pasted token is
 // checked against /system/info and /user/info instead.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
 
@@ -77,16 +78,51 @@ fn fresh_session_client(transport: &config::ValidatedTransport) -> RundeckResult
         .build()?)
 }
 
-fn cookie_header(headers: &reqwest::header::HeaderMap) -> Option<String> {
-    let pairs: Vec<&str> = headers
-        .get_all(reqwest::header::SET_COOKIE)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .filter_map(|raw| raw.split(';').next())
-        .map(str::trim)
-        .filter(|pair| !pair.is_empty() && pair.contains('='))
-        .collect();
-    (!pairs.is_empty()).then(|| pairs.join("; "))
+#[derive(Default)]
+struct CookieJar(BTreeMap<String, String>);
+
+impl CookieJar {
+    fn absorb(&mut self, headers: &reqwest::header::HeaderMap) {
+        for raw in headers
+            .get_all(reqwest::header::SET_COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+        {
+            let mut parts = raw.split(';');
+            let Some((name, value)) = parts
+                .next()
+                .map(str::trim)
+                .and_then(|pair| pair.split_once('='))
+            else {
+                continue;
+            };
+            let name = name.trim();
+            let value = value.trim();
+            if name.is_empty() {
+                continue;
+            }
+            let expired = parts.any(|attr| {
+                attr.trim().split_once('=').is_some_and(|(k, v)| {
+                    k.trim().eq_ignore_ascii_case("max-age") && v.trim() == "0"
+                })
+            });
+            if value.is_empty() || expired {
+                self.0.remove(name);
+            } else {
+                self.0.insert(name.to_string(), value.to_string());
+            }
+        }
+    }
+
+    fn header(&self) -> Option<String> {
+        (!self.0.is_empty()).then(|| {
+            self.0
+                .iter()
+                .map(|(name, value)| format!("{name}={value}"))
+                .collect::<Vec<_>>()
+                .join("; ")
+        })
+    }
 }
 
 fn login_was_rejected(location: &str) -> bool {
@@ -131,32 +167,42 @@ async fn perform_login(req: &LoginRequest) -> RundeckResult<MintedToken> {
         )));
     }
 
-    let cookies = cookie_header(resp.headers());
+    let mut cookies = CookieJar::default();
+    cookies.absorb(resp.headers());
 
-    let roles: String = (async {
-        let mut get = client
-            .get(format!("{url}/api/{API_VERSION}/user/roles"))
-            .header("Accept", "application/json");
-        if let Some(ref cookies) = cookies {
-            get = get.header(reqwest::header::COOKIE, cookies);
+    // Rundeck can rotate JSESSIONID on the first authenticated request; absorb
+    // Set-Cookie from /user/roles before minting the API token.
+    let mut roles_req = client
+        .get(format!("{url}/api/{API_VERSION}/user/roles"))
+        .header("Accept", "application/json");
+    if let Some(header) = cookies.header() {
+        roles_req = roles_req.header(reqwest::header::COOKIE, header);
+    }
+    let roles = match roles_req.send().await {
+        Ok(resp) => {
+            cookies.absorb(resp.headers());
+            if resp.status().is_success() {
+                response_text_limited(resp)
+                    .await
+                    .ok()
+                    .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+                    .and_then(|v| {
+                        let roles = v
+                            .get("roles")?
+                            .as_array()?
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        (!roles.is_empty()).then_some(roles)
+                    })
+                    .unwrap_or_else(|| "*".into())
+            } else {
+                "*".into()
+            }
         }
-        let resp = get.send().await.ok()?;
-        if !resp.status().is_success() {
-            return None;
-        }
-        let text = response_text_limited(resp).await.ok()?;
-        let v: Value = serde_json::from_str(&text).ok()?;
-        let roles = v
-            .get("roles")?
-            .as_array()?
-            .iter()
-            .filter_map(Value::as_str)
-            .collect::<Vec<_>>()
-            .join(",");
-        (!roles.is_empty()).then_some(roles)
-    })
-    .await
-    .unwrap_or_else(|| "*".into());
+        Err(_) => "*".into(),
+    };
 
     let payload = serde_json::json!({
         "user": req.user,
@@ -171,8 +217,8 @@ async fn perform_login(req: &LoginRequest) -> RundeckResult<MintedToken> {
         ))
         .header("Accept", "application/json")
         .json(&payload);
-    if let Some(ref cookies) = cookies {
-        post = post.header(reqwest::header::COOKIE, cookies);
+    if let Some(header) = cookies.header() {
+        post = post.header(reqwest::header::COOKIE, header);
     }
     let token_resp = post
         .send()
@@ -209,9 +255,12 @@ async fn perform_login(req: &LoginRequest) -> RundeckResult<MintedToken> {
 
 pub type RundeckStatus = SignInStatus<Connection>;
 
-/// A token that may not read the system info still signs in.
+/// Probes `/user/info` for token validity so low-privilege tokens without `/system/info` ACL stay signed in.
 pub async fn status(data_dir: &Path) -> RundeckStatus {
-    let saved = config::load(data_dir).await;
+    status_for(config::load(data_dir).await).await
+}
+
+pub(crate) async fn status_for(saved: RundeckResult<Saved>) -> RundeckStatus {
     let settings = saved
         .as_ref()
         .map(|saved| saved.settings.clone())
@@ -224,11 +273,31 @@ pub async fn status(data_dir: &Path) -> RundeckStatus {
         rundeck_version: None,
         allow_insecure_private_http: settings.allow_insecure_private_http,
     };
-    let check = match saved.and_then(|saved| Session::of(&saved)) {
-        Ok(session) => get_json::<Value>(&session, "/system/info", &[]).await,
-        Err(error) => Err(error),
+    let (check, version) = match saved.and_then(|saved| Session::of(&saved)) {
+        Ok(session) => {
+            let (user_info, sys_info) = tokio::join!(
+                get_json::<Value>(&session, "/user/info", &[]),
+                get_json::<Value>(&session, "/system/info", &[]),
+            );
+            let check = match user_info {
+                Ok(info) => {
+                    if connection.user.is_empty() {
+                        if let Some(login) = info.get("login").and_then(Value::as_str) {
+                            connection.user = login.to_string();
+                        }
+                    }
+                    Ok(())
+                }
+                // Any valid Rundeck token may read its own `/user/info`, so a 403 here means the token was rejected.
+                Err(RundeckError::Forbidden(message)) => Err(RundeckError::Auth(message)),
+                Err(error) => Err(error),
+            };
+            let version = sys_info.ok().and_then(|info| rundeck_version(&info));
+            (check, version)
+        }
+        Err(error) => (Err(error), None),
     };
-    connection.rundeck_version = check.as_ref().ok().and_then(rundeck_version);
+    connection.rundeck_version = version;
     SignInStatus::checked(configured, connection, &check)
 }
 
@@ -335,13 +404,17 @@ pub async fn login_with_token(
         request_as::<Value>(&session, Method::GET, "/system/info", None, &[]),
         request_as::<Value>(&session, Method::GET, "/user/info", None, &[]),
     );
-    let user = user_info?
-        .get("login")
-        .and_then(Value::as_str)
-        .map(String::from)
-        .ok_or_else(|| {
-            RundeckError::Auth("Rundeck did not say who this token belongs to".into())
-        })?;
+    let user = match user_info {
+        Ok(info) => info
+            .get("login")
+            .and_then(Value::as_str)
+            .map(String::from)
+            .ok_or_else(|| {
+                RundeckError::Auth("Rundeck did not say who this token belongs to".into())
+            })?,
+        Err(RundeckError::Forbidden(message)) => return Err(RundeckError::Auth(message)),
+        Err(error) => return Err(error),
+    };
     let version = match info {
         Ok(info) => rundeck_version(&info),
         Err(RundeckError::Forbidden(_)) => None,
@@ -417,11 +490,131 @@ pub async fn set_lists(data_dir: &Path, lists: ListChanges) -> RundeckResult<()>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
 
     #[test]
     fn a_redirect_back_to_the_login_page_means_bad_credentials() {
         assert!(login_was_rejected("https://rd.example.com/user/error"));
         assert!(login_was_rejected("/user/login?login_error=1"));
         assert!(!login_was_rejected("https://rd.example.com/menu/home"));
+    }
+
+    async fn read_http_request(stream: &mut tokio::net::TcpStream) -> String {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let n = stream.read(&mut chunk).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            let text = String::from_utf8_lossy(&buf);
+            if let Some((headers, body)) = text.split_once("\r\n\r\n") {
+                let content_length = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                if body.len() >= content_length {
+                    break;
+                }
+            }
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    fn header_value<'a>(request: &'a str, name: &str) -> Option<&'a str> {
+        request.lines().skip(1).find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            k.trim().eq_ignore_ascii_case(name).then(|| v.trim())
+        })
+    }
+
+    #[tokio::test]
+    async fn password_login_follows_rotated_session_cookie_from_roles_call() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let req = read_http_request(&mut stream).await;
+                let first_line = req.lines().next().unwrap_or_default();
+                let cookie = header_value(&req, "cookie").unwrap_or_default();
+                let body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+
+                let response = if first_line.starts_with("POST /j_security_check ") {
+                    assert!(
+                        body.contains("j_username=alice")
+                            && body.contains("j_password=p%40ss%2312%2534"),
+                        "unexpected login form body: {body}"
+                    );
+                    "HTTP/1.1 302 Found\r\n\
+                     Location: /\r\n\
+                     Set-Cookie: JSESSIONID=sess-1; Path=/; HttpOnly; SameSite=Lax\r\n\
+                     Content-Length: 0\r\n\
+                     Connection: close\r\n\r\n"
+                        .to_string()
+                } else if first_line.starts_with("GET /api/41/user/roles ") {
+                    assert_eq!(cookie, "JSESSIONID=sess-1");
+                    let payload = r#"{"roles":["deploy","user"]}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\n\
+                         Content-Type: application/json\r\n\
+                         Set-Cookie: JSESSIONID=sess-2; Path=/; HttpOnly; SameSite=Lax\r\n\
+                         Content-Length: {}\r\n\
+                         Connection: close\r\n\r\n{}",
+                        payload.len(),
+                        payload
+                    )
+                } else if first_line.starts_with("POST /api/41/tokens/alice ") {
+                    if cookie != "JSESSIONID=sess-2" {
+                        let payload = r#"{"error":true,"errorCode":"unauthorized","message":"(unauthenticated) is not authorized for: /api/41/tokens/alice"}"#;
+                        format!(
+                            "HTTP/1.1 403 Forbidden\r\n\
+                             Content-Type: application/json\r\n\
+                             Content-Length: {}\r\n\
+                             Connection: close\r\n\r\n{}",
+                            payload.len(),
+                            payload
+                        )
+                    } else {
+                        let payload = r#"{"id":"tok-42","token":"minted-test-token"}"#;
+                        format!(
+                            "HTTP/1.1 201 Created\r\n\
+                             Content-Type: application/json\r\n\
+                             Content-Length: {}\r\n\
+                             Connection: close\r\n\r\n{}",
+                            payload.len(),
+                            payload
+                        )
+                    }
+                } else {
+                    panic!("unexpected request: {first_line}");
+                };
+
+                stream.write_all(response.as_bytes()).await.unwrap();
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let minted = perform_login(&LoginRequest {
+            url: format!("http://{addr}"),
+            user: "alice".into(),
+            password: "p@ss#12%34".into(),
+            allow_insecure_private_http: true,
+        })
+        .await
+        .expect("login should succeed after following rotated JSESSIONID");
+
+        assert_eq!(minted.id, "tok-42");
+        assert_eq!(minted.token, "minted-test-token");
+        server.await.unwrap();
     }
 }

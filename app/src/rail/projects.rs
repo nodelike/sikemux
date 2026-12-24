@@ -6,8 +6,7 @@ use gpui_kit::component::menu::{ContextMenuExt, PopupMenu};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     div, px, AnyElement, App, ClickEvent, ClipboardItem, Context, DismissEvent, FontWeight,
-    InteractiveElement, IntoElement, ParentElement, SharedString, StatefulInteractiveElement,
-    Styled, Window,
+    InteractiveElement, IntoElement, ParentElement, SharedString, Styled, Window,
 };
 use sikemux_calls::call;
 use sikemux_calls::workspace::UpdateProjectParams;
@@ -17,7 +16,6 @@ use sikemux_view::prefs::{PreferenceChange, ProjectSort};
 use sikemux_view::workspace::{ProjectInfo, ProjectStanding};
 use sikemux_wire::protocol::{AgentGroup, AgentStatus};
 
-use super::hosts::project_glyph;
 use super::Rail;
 use crate::agents::rows::AgentRow;
 use crate::copies::{CopyRows, Folded, HostCopy};
@@ -31,6 +29,11 @@ use crate::toast;
 use crate::ui::{self, Clicks, IconButton, Row};
 use crate::workbench::{Strip, Workbench};
 use crate::{keymap, tabs};
+
+/// The folder a project's row is marked with, wherever a project is named.
+pub(crate) fn project_glyph(size: f32, cx: &App) -> gpui_kit::Svg {
+    ui::icon(Icon::Folder, size).text_color(Tokens::get(cx).live)
+}
 
 pub(super) fn masthead(bench: &Workbench, cx: &mut Context<Workbench>) -> impl IntoElement {
     let t = Tokens::get(cx).clone();
@@ -203,27 +206,33 @@ pub(super) fn project_tree(
                 cx,
             ))
     });
-    let shared = (front.as_ref()).and_then(|copy| {
-        bench
-            .project_on(&copy.place, &copy.project)?
-            .shared
-            .as_ref()
-    });
+    let project = (front.as_ref()).and_then(|copy| bench.project_on(&copy.place, &copy.project));
+    let shared = project.and_then(|project| project.shared.as_ref());
     let mark = match shared.filter(|shared| !shared.name.is_empty()) {
         Some(shared) => ui::org_mark(&shared.name, &shared.org, 14., cx).into_any_element(),
         None => project_glyph(13., cx).into_any_element(),
     };
-    let status = rollup(bench, folded, cx);
+    let offline = project
+        .and_then(|project| crate::servers::offline_for(bench, project))
+        .map(|server| crate::servers::offline_ring(&key, server, cx));
+    let status = sounding_desk(bench, folded, cx)
+        .and_then(|desk| bench.sound_mark(format!("project-sound-{key}"), &desk, cx))
+        .or_else(|| rollup(bench, folded, cx));
+    let (offline, status) = match status {
+        None => (None, offline),
+        status => (offline, status),
+    };
     let copy_note = crate::copies::copy_note(bench, folded, cx);
     let clone_note = crate::copies::clone_note(bench, folded, cx);
     let (held_tip, where_held) = crate::copies::where_held(bench, folded, named_alike, cx);
+    let ring = if offline.is_some() { 21. } else { 0. };
     let faces_budget = project_faces_budget(
         bench.rail_width(Rail::Side),
         status.is_some(),
         copy_note.is_some(),
         clone_note.is_some(),
         where_held.as_ref().map_or(0., |(_, width)| *width),
-    );
+    ) - ring;
     let go = {
         let (front, identity) = (front, folded.identity.clone());
         cx.listener(move |bench, _, _, cx| {
@@ -249,6 +258,7 @@ pub(super) fn project_tree(
     .children(copy_note)
     .children(clone_note)
     .children(where_held.map(|(badge, _)| badge))
+    .children(offline)
     .status(status)
     .into_any_element();
     let row = crate::drag::project(
@@ -484,7 +494,7 @@ fn workspace_menu(
     let view = bench.this_view();
     let inherited_from =
         view.and_then(|view| crate::spaces::inherited_parent_name(&view.workspace, folded.here()));
-    let orgs = account_orgs(bench);
+    let orgs = crate::servers::orgs(bench);
     let spaces: Vec<SpaceRow> = view.map_or(Vec::new(), |view| {
         (view.workspace.spaces.iter())
             .map(|space| {
@@ -571,17 +581,6 @@ fn workspace_menu(
 }
 
 /// The orgs this host shows that the account holds a seat in.
-fn account_orgs(bench: &Workbench) -> Vec<AccountOrg> {
-    (bench.this_view())
-        .and_then(|view| view.account.as_deref())
-        .map_or(Vec::new(), |account| {
-            (account.orgs.iter())
-                .filter(|org| !org.hidden)
-                .cloned()
-                .collect()
-        })
-}
-
 /// Who sees the board of the copy in front: `Connected to <org> ›` with Pause and Disconnect
 /// while an org does, else `Connect to <org>` for each org whose Team plan is paid.
 fn team_menu(
@@ -597,7 +596,7 @@ fn team_menu(
     );
     let this = cx.weak_entity();
     let shared = (project.shared.clone()).filter(|shared| !shared.name.is_empty());
-    let orgs: Vec<AccountOrg> = account_orgs(bench)
+    let orgs: Vec<AccountOrg> = crate::servers::orgs(bench)
         .into_iter()
         .filter(|org| org.active)
         .collect();
@@ -792,6 +791,17 @@ pub(super) fn faces(agents: &[AgentRow], max_width: f32, cx: &App) -> Option<Any
     )
 }
 
+/// A desk of the project's agents, on any host that holds it, with a page making sound.
+fn sounding_desk(bench: &Workbench, folded: &Folded, cx: &App) -> Option<String> {
+    let audible = bench.desks.read(cx).audible_desks();
+    audible.into_iter().find(|desk| {
+        bench.agent_by_id(desk).is_some_and(|agent| {
+            (folded.copies.iter())
+                .any(|copy| copy.place == agent.place && copy.project == agent.project)
+        })
+    })
+}
+
 /// How a project's open agents stand together on every host that holds it: at work while any of
 /// them works, else amber while the core says it needs the person, else done; none while all idle.
 fn rollup(bench: &Workbench, folded: &Folded, cx: &App) -> Option<gpui_kit::AnyElement> {
@@ -820,80 +830,6 @@ fn rollup(bench: &Workbench, folded: &Folded, cx: &App) -> Option<gpui_kit::AnyE
         .flatten()
 }
 
-/// Quiet tail on the active project's Changes tree row (`5 ↑2 ↓1`), clicking syncs when ahead/behind.
-fn changes_tail(bench: &Workbench, cx: &Context<Workbench>) -> Option<AnyElement> {
-    let git = bench.project()?.git.as_ref()?;
-    let files = match bench.feeds.in_front().git_status.as_ref() {
-        Some(Ok(status)) => status.files.len() as u32,
-        _ => git.files,
-    };
-    let (ahead, behind) = match bench.feeds.in_front().git_status.as_ref() {
-        Some(Ok(status)) => (
-            u32::try_from(status.ahead).unwrap_or(0),
-            u32::try_from(status.behind).unwrap_or(0),
-        ),
-        _ => (git.ahead, git.behind),
-    };
-    if files == 0 && ahead == 0 && behind == 0 {
-        return None;
-    }
-    let t = Tokens::get(cx).clone();
-    let can_sync = ahead > 0 || behind > 0;
-    let tip = if can_sync {
-        t!("Sync: pull, then push")
-    } else {
-        t!("Open Changes")
-    };
-    Some(
-        div()
-            .id("surface-changes-tail")
-            .ml_auto()
-            .flex_none()
-            .h(px(17.))
-            .px(px(5.))
-            .rounded(radius_1())
-            .flex()
-            .items_center()
-            .gap(px(5.))
-            .cursor_pointer()
-            .text_size(crate::theme::ui_text(TEXT_3XS))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(t.text_tertiary)
-            .hover(move |style| style.bg(t.surface_hover).text_color(t.text_secondary))
-            .tooltip(ui::tooltip(tip))
-            .clicks(cx.listener(move |bench, _, _, cx| {
-                cx.stop_propagation();
-                if can_sync {
-                    bench.sync_git(cx);
-                } else {
-                    bench.open_git(cx);
-                }
-            }))
-            .when(files > 0, |tail| tail.child(files.to_string()))
-            .when(ahead > 0, |tail| {
-                tail.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .text_color(t.live)
-                        .child(ui::icon(Icon::ArrowUp, 9.).text_color(t.live))
-                        .child(ahead.to_string()),
-                )
-            })
-            .when(behind > 0, |tail| {
-                tail.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .text_color(t.warn)
-                        .child(ui::icon(Icon::ArrowDown, 9.).text_color(t.warn))
-                        .child(behind.to_string()),
-                )
-            })
-            .into_any_element(),
-    )
-}
-
 /// The project's surfaces, its pages and its Playbook, hung off a spine with a tick to each, the
 /// one in front lit.
 fn surfaces(
@@ -907,14 +843,7 @@ fn surfaces(
     for (index, surface) in crate::pane_kind::SURFACES.into_iter().enumerate() {
         let (kind, command) = (surface.kind, surface.command);
         let bench = bench.clone();
-        let git_tail = (kind == PaneKind::Git)
-            .then(|| changes_tail(workbench, cx))
-            .flatten();
-        let keys = if git_tail.is_some() {
-            None
-        } else {
-            keymap::hint(command, cx)
-        };
+        let keys = keymap::hint(command, cx);
         let row = tree_row(
             SharedString::from(format!("surface-{index}")),
             crate::pane_kind::of(kind).icon,
@@ -924,7 +853,6 @@ fn surfaces(
             keys,
             cx,
         )
-        .children(git_tail)
         .clicks(move |_, window, cx| {
             if let Some(page) = crate::pane_kind::page_of(kind) {
                 let _ = bench.update(cx, |bench, cx| {

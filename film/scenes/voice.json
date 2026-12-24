@@ -1,0 +1,11 @@
+[
+  {
+    "when": "card payments",
+    "steps": [
+      {
+        "say": "Checkout takes cards now. Two things are left: the webhook retries and the receipt email.",
+        "perSecond": 60
+      }
+    ]
+  }
+]

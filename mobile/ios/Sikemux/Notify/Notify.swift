@@ -120,7 +120,9 @@ final class Notify {
         for (core, connection) in Hub.shared.openConnections { await withdrawKey(core, connection) }
         Keys().clear()
         UNUserNotificationCenter.current().removeAllDeliveredNotifications()
-        do { try await stopPush() } catch { print("sikemux: could not take back the notification token: \(error)") }
+        do { try await stopPush(at: ServerRegistry.shared.planes.filter(\.isSignedIn)) } catch {
+            print("sikemux: could not take back the notification token: \(error)")
+        }
     }
 
     /// Forgets everything notifications kept on this phone, as signing out does, and drops the system's token, so a
@@ -128,9 +130,17 @@ final class Notify {
     func forget() async {
         Keys().clear()
         UNUserNotificationCenter.current().removeAllDeliveredNotifications()
+        for plane in ServerRegistry.shared.planes {
+            Keychain.app.delete(sentItem(for: plane.serverId))
+        }
         Keychain.app.delete(Self.sentItem)
         choose(nil)
         UIApplication.shared.unregisterForRemoteNotifications()
+    }
+
+    /// Forgets cached push registration state for a single server plane without turning off other servers.
+    func forget(serverId: ServerId) async {
+        Keychain.app.delete(sentItem(for: serverId))
     }
 
     // MARK: The push token
@@ -150,10 +160,14 @@ final class Notify {
         }
     }
 
+    private func sentItem(for serverId: ServerId) -> String {
+        serverId.isCloud ? Self.sentItem : "\(Self.sentItem).\(serverId.rawValue)"
+    }
+
     /// A copy that cannot be read counts as none, so the token is sent again.
-    private func readSent() -> SentToken? {
+    private func readSent(for serverId: ServerId = .cloud) -> SentToken? {
         do {
-            guard let stored = try Keychain.app.read(Self.sentItem) else { return nil }
+            guard let stored = try Keychain.app.read(sentItem(for: serverId)) else { return nil }
             return try JSONDecoder().decode(SentToken.self, from: Data(stored.utf8))
         } catch {
             log.error("could not read the push token the server has: \(error, privacy: .public)")
@@ -161,9 +175,10 @@ final class Notify {
         }
     }
 
-    private func keepSent(_ token: SentToken?) throws {
-        guard let token else { return Keychain.app.delete(Self.sentItem) }
-        try Keychain.app.write(Self.sentItem, String(decoding: try JSONEncoder().encode(token), as: UTF8.self))
+    private func keepSent(_ token: SentToken?, for serverId: ServerId = .cloud) throws {
+        let key = sentItem(for: serverId)
+        guard let token else { return Keychain.app.delete(key) }
+        try Keychain.app.write(key, String(decoding: try JSONEncoder().encode(token), as: UTF8.self))
     }
 
     /// Makes the server's copy of this phone's token match what the person chose and the system allows: sends it
@@ -186,49 +201,81 @@ final class Notify {
         recall()
         guard !unread else { return }
         await checkAllowed()
-        let sent = readSent()
+        let planes = ServerRegistry.shared.planes.filter(\.isSignedIn)
         guard choice == .on, allowed == true else {
-            if sent != nil { try await stopPush() }
-            return
+            return try await stopPush(at: planes.filter { readSent(for: $0.serverId) != nil })
         }
-        let identity = try Identity.shared.deviceIdentity()
-        Keys().phone = identity.id()
+        let pushCapable = planes.filter(\.pushEnabled)
+        guard !pushCapable.isEmpty else { return }
         let pushToken = try await deviceToken().hex
         let tokenSha256 = SHA256.hash(data: Data(pushToken.utf8)).hex
+        var firstError: Error?
+        for plane in pushCapable {
+            do {
+                try await syncPlane(plane, pushToken: pushToken, tokenSha256: tokenSha256)
+            } catch {
+                if firstError == nil { firstError = error }
+            }
+        }
+        if let firstError { throw firstError }
+    }
+
+    private func syncPlane(_ plane: ServerPlane, pushToken: String, tokenSha256: String) async throws {
+        guard plane.pushEnabled else { return }
+        let identity = try plane.identity.deviceIdentity()
+        if plane.serverId.isCloud { Keys().phone = identity.id() }
         var next = SentToken(
             device: identity.id(), tokenSha256: tokenSha256, app: Config.isDev ? .dev : .production,
             apnsEnvironment: Self.apnsEnvironment)
-        if let sent, sent.same(as: next), Date().timeIntervalSince1970 - sent.at / 1000 < Self.resend { return }
-        let nonce = try await AccountCalls.challenge()
+        if let sent = readSent(for: plane.serverId), sent.same(as: next),
+            Date().timeIntervalSince1970 - sent.at / 1000 < Self.resend
+        {
+            return
+        }
+        let nonce = try await plane.api.challenge()
         let registration = PushTokenRegistration.apns(
             ApnsTokenRegistration(
                 token: pushToken, app: next.app, apnsEnvironment: next.apnsEnvironment, nonce: nonce,
                 signature: try identity.signPush(nonce: nonce, tokenSha256: tokenSha256)
             ))
-        _ = try await AccountAPI.send(
+        _ = try await plane.api.send(
             "PUT", "/v1/devices/\(identity.id())/push", body: registration, as: PushTokenState.self)
         next.at = Date().timeIntervalSince1970 * 1000
-        try keepSent(next)
+        try keepSent(next, for: plane.serverId)
     }
 
     /// The server drops this phone's token when the phone leaves the account, so a token sent before the phone was
     /// last added is not there any more and goes again.
-    func phoneAdded(at createdAt: String) async {
+    func phoneAdded(at createdAt: String, serverId: ServerId = .cloud) async {
         if let syncing { _ = try? await syncing.value }
-        guard let added = Format.date(iso: createdAt), let sent = readSent(),
+        guard let added = Format.date(iso: createdAt), let sent = readSent(for: serverId),
             sent.at / 1000 < added.timeIntervalSince1970
         else { return }
-        Keychain.app.delete(Self.sentItem)
+        Keychain.app.delete(sentItem(for: serverId))
         do { try await syncPushToken() } catch { print("sikemux: could not send the push token again: \(error)") }
     }
 
-    /// Takes this phone's token off the server. Throws when the server can't be reached, so signing out can ask first.
-    func stopPush() async throws {
-        let device = try Identity.shared.deviceIdentity().id()
+    /// Takes this phone's token off the owning server. Throws when the server can't be reached, so signing out can ask.
+    func stopPush(for serverId: ServerId = .cloud) async throws {
+        let plane = ServerRegistry.shared.plane(forServerId: serverId)
+        guard plane.pushEnabled else {
+            try keepSent(nil, for: serverId)
+            return
+        }
+        let device = try plane.identity.deviceIdentity().id()
         do {
-            try await AccountAPI.send("DELETE", "/v1/devices/\(device)/push")
+            try await plane.api.send("DELETE", "/v1/devices/\(device)/push")
         } catch let failure as ApiProblem where failure.status == 404 {}
-        try keepSent(nil)
+        try keepSent(nil, for: serverId)
+    }
+
+    /// Asks every one of them, so a server that can't be reached doesn't leave the others sending.
+    private func stopPush(at planes: [ServerPlane]) async throws {
+        var firstError: Error?
+        for plane in planes {
+            do { try await stopPush(for: plane.serverId) } catch { firstError = firstError ?? error }
+        }
+        if let firstError { throw firstError }
     }
 
     private func deviceToken() async throws -> Data {

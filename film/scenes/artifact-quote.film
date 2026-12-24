@@ -1,0 +1,24 @@
+# Words picked on an agent's own HTML artifact float Add to chat, and its click quotes them into
+# the artifact's composer as an inline reply chip.
+stage 1440 900
+window 1440 900
+prefer themeId aura-noir
+replies artifact-quote.json
+project storefront shop
+patch artifact-quote.diff
+chat Nami
+title "Prices today"
+say "Show me what we charge."
+settle 10
+front Nami
+settle 2
+click 1083,69
+settle 4
+js "const words='The walnut board comes down by six';const walk=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT);let node;while((node=walk.nextNode())&&!node.data.includes(words));const at=node.data.indexOf(words);const range=document.createRange();range.setStart(node,at);range.setEnd(node,at+words.length);document.dispatchEvent(new MouseEvent('mousedown',{bubbles:true,button:0}));getSelection().removeAllRanges();getSelection().addRange(range);document.dispatchEvent(new MouseEvent('mouseup',{bubbles:true,button:0}));"
+settle 1
+snap artifact-quote-pill
+js "document.querySelector('[data-sikemux-quote]').click();"
+settle 2
+type "can we make it 58?"
+settle 1
+snap artifact-quote-inline

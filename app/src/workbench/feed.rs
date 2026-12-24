@@ -77,10 +77,13 @@ impl Workbench {
         match update {
             Update::Connected(version) => {
                 // The app opens on this host, as the Mac's does, whichever host was last in front.
-                if self.connection.connected(version) {
+                let first = self.connection.connected(version);
+                if first {
                     Target::here(&self.asks).call_quietly::<call::ChooseHost>(HostParams {
                         host: "this".to_owned(),
                     });
+                }
+                if first || self.reads.usage.is_empty() {
                     self.usage_wanted = true;
                 }
                 crate::updates::check_stale_window(self, cx);
@@ -97,9 +100,14 @@ impl Workbench {
                 self.files.relist_shown(&self.target());
                 self.pages_moved(&Place::This, None, cx);
                 crate::editor::reconnected(self, cx);
-                if self.agent_setup.found.is_none() && self.agent_setup.load_error.is_some() {
+                crate::accounts::reconnected(self, cx);
+                self.read_usage_at_start();
+                if self.agent_setup.found.is_none()
+                    && (self.agent_setup.load_error.is_some() || self.agent_setup.checking)
+                {
                     crate::agents::setup::read(self, cx);
                 }
+                self.read_voice_config(cx);
                 self.redraw_all(cx);
             }
             Update::View(place, view) => self.view_arrived(place, *view, cx),
@@ -123,6 +131,7 @@ impl Workbench {
                     self.pages_moved(&place, None, cx);
                     self.pages_moved(&Place::This, None, cx);
                     crate::editor::host_reached(self, &place, cx);
+                    crate::accounts::host_reached(self, &place, cx);
                     self.read_approval(Some(host.clone()), cx);
                     self.terminals.clear_missing(&place);
                     if self.agent_setup.found.is_some() {
@@ -190,6 +199,9 @@ impl Workbench {
             Update::Refused(place, read, error) => self.read_refused(place, read, error, cx),
             Update::Terminal(place, session, screenful) => {
                 let key = self.terminals.key(&place, session);
+                if let crate::core::Screenful::ShellChanged(event) = &screenful {
+                    self.suggestion_moved(key, event, cx);
+                }
                 self.terminals.apply(key, screenful, cx);
                 self.terminals.redraw(key, cx);
             }
@@ -203,6 +215,14 @@ impl Workbench {
             }
             Update::Stuck(pid) => {
                 self.connection.hang(pid);
+                cx.notify();
+            }
+            Update::Restarting(pid, phase) => {
+                self.connection.restart_phase(pid, phase);
+                cx.notify();
+            }
+            Update::RestartFailed(pid, reason) => {
+                self.connection.restart_failed(pid, reason);
                 cx.notify();
             }
             Update::ShutDown => cx.quit(),
@@ -384,6 +404,9 @@ impl Workbench {
         if prev.chief_targets != next.chief_targets {
             dirty |= PartSet::STAGE;
         }
+        if prev.voice_call != next.voice_call && here {
+            dirty |= PartSet::AGENTS | PartSet::STAGE;
+        }
         (dirty, agents_dirty)
     }
 
@@ -409,13 +432,16 @@ impl Workbench {
         if agents_dirty {
             self.view_rev = self.view_rev.wrapping_add(1);
         }
+        let terminals = self.terminals_moved(&place, &view);
         let moved = self.view_at(&place).map_or_else(Vec::new, |shown| {
             crate::rename_folder::moved_folders(&shown.workspace, &view.workspace)
         });
         match &place {
             Place::This => {
+                let voice_call = view.voice_call.clone();
                 crate::ui::moving_face::set_on(view.face_style.motion, cx);
                 self.feeds.this.view = Some(view);
+                self.sync_voice_call_from_view(voice_call.as_ref(), cx);
                 if team_moved {
                     crate::settings::team_changed(self, cx);
                     crate::team_presence::moved(self, cx);
@@ -431,6 +457,9 @@ impl Workbench {
         }
         if !moved.is_empty() {
             self.follow_folders(&place, &moved, cx);
+        }
+        for terminal in terminals {
+            self.terminals.redraw(terminal, cx);
         }
         let agents: Vec<_> = (self.shown().into_iter())
             .flat_map(|view| &view.inbox.agents)
@@ -679,6 +708,9 @@ impl Workbench {
             },
         );
         target.watch_plain(Read::Mods);
+        if self.rails.page == sikemux_view::prefs::TabRailPage::Terminals {
+            self.read_ssh_hosts();
+        }
         let feed = self.feeds.at_mut(&place);
         feed.git_project_repo = None;
         self.git.listing = false;
@@ -805,8 +837,10 @@ impl Workbench {
     pub(crate) fn watch_picture(&mut self, cx: &mut Context<Self>) {
         let account = self.this_view().and_then(|view| view.account.as_deref());
         let hash = account.and_then(|account| account.picture_hash.clone());
-        let orgs = account.map_or(&[][..], |account| account.orgs.as_slice());
-        let fetch = cx.default_global::<crate::picture::OrgLogos>().follow(orgs);
+        let orgs = crate::servers::orgs(self);
+        let fetch = cx
+            .default_global::<crate::picture::OrgLogos>()
+            .follow(&orgs);
         self.picture.follow(hash, &self.asks);
         for logo in fetch {
             let asked = Target::here(&self.asks)

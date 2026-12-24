@@ -60,7 +60,8 @@ class ShareReceiverActivity : ComponentActivity() {
                         shared = shared,
                         chiefs = chiefs,
                         send = { items, note, target, progress ->
-                            stashAll(graph.stashApi, intake, items, note, target, progress)
+                            val api = graph.stashApiForHost(target?.hostKey)
+                            stashAll(api, intake, items, note, target, progress)
                             graph.stashStore.changed()
                         },
                         onDone = ::finish,

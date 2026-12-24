@@ -692,8 +692,8 @@ final class Folds {
 
     /// Whether a group or row is open; one nobody touched follows `otherwise`.
     func isOpen(_ id: String, _ otherwise: Bool) -> Bool { open[id] ?? otherwise }
-
     func set(_ id: String, _ value: Bool) { open[id] = value }
+    func clearOverrides() { open.removeAll() }
 
     /// A turn's folded work, a team's run, and that run with every member shown, as the chat screen and the
     /// transcript both open them.

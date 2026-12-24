@@ -65,13 +65,20 @@ struct TranscriptRow: View {
         VStack(alignment: .leading, spacing: 0) {
             if let line = look.team, let id = look.teamId {
                 TeamFoldLine(
-                    line: line, open: look.teamOpen, all: look.teamAll, onToggle: { context.actions.toggleRun(id) },
+                    line: line, detail: look.detail, open: look.teamOpen, all: look.teamAll,
+                    onToggle: { context.actions.toggleRun(id) },
                     onAll: { context.actions.showRunEarlier(id) })
             }
             if let fold = look.summary {
-                WorkSummary(took: fold.took, calls: fold.calls, thought: fold.thought, open: look.workOpen) {
-                    context.actions.toggleWork(fold.id)
+                if look.detail == .quiet {
+                    WorkSummary(fold: fold, open: look.workOpen) { context.toggleWork(fold.id) }
                 }
+                if let stretch = fold.stretch, look.detail != .quiet || look.workOpen {
+                    StretchTrace(stretch: stretch, detail: look.detail)
+                }
+            }
+            if let live = look.headline {
+                LiveTurnLine(live: live, open: look.workOpen) { context.toggleLive() }
             }
             if !look.hidden { TranscriptMessage(message: entry.message, look: look) }
         }
@@ -99,8 +106,8 @@ struct TranscriptMessage: View {
         } else {
             VStack(alignment: .leading, spacing: 0) {
                 Parts(
-                    id: message.id, parts: shownParts, apart: apart, live: look.live,
-                    restored: context.leftOut[message.id]
+                    parts: shownParts, apart: apart, live: look.live,
+                    restored: context.leftOut[message.id], verb: look.verb, beside: look.beside
                 )
                 .environment(\.whyChips, WhyLink.chips(message.chips ?? [], here: context.agentId))
                 .environment(\.crew, crew?.naming(message.named ?? []))
@@ -309,7 +316,6 @@ private struct StripView: View {
 /// A message made of messages from other agents and answers.
 private struct Letters: View {
     @Environment(\.palette) private var palette
-    @Environment(TranscriptContext.self) private var context
     let message: ChatMessage
     let letters: [AgentLetter]
     let strip: Strip?
@@ -323,15 +329,17 @@ private struct Letters: View {
                 case .answers(let answers):
                     let first = answers[0]
                     AnsweredQuestions(
+                        id: "\(message.id)/answers/\(item.group.at)",
                         agentId: first.agentId ?? "", cli: first.cli,
-                        asker: first.agentId == context.agentId ? nil : first.name,
+                        asker: first.name,
                         answers: answers.enumerated().map { offset, letter in
                             Answered(
                                 id: "\(message.id)/letter/\(item.group.at + offset)/question",
                                 question: letter.question ?? "", questionTree: letter.questionTree,
                                 answer: letter.text,
                                 files: letter.attachments ?? [])
-                        })
+                        },
+                        at: message.sentAt)
                 case .letter(let letter):
                     if let trigger = letter.trigger {
                         FiredTrigger(
@@ -411,14 +419,17 @@ private struct LetterGroup {
     }
 }
 
-/// The parts of an agent's reply, calls gathered into runs.
+/// The parts of an agent's reply, its thoughts and calls each a flat row.
 struct Parts: View {
-    let id: String
     let parts: [ChatPart]
     var apart: Set<String> = []
     let live: Bool
     /// Text parts' trees with what was left out of them back in place, by part, while the reader shows it.
     var restored: [String: PartTree]? = nil
+    /// How wide the column of the calls' verbs is, down the whole turn.
+    let verb: CGFloat
+    /// The parts that stand beside the spine, as an opened fold's do.
+    var beside: Set<String> = []
 
     var body: some View {
         let groups = PartGroup.of(parts, apart: apart).filter { group in
@@ -428,14 +439,17 @@ struct Parts: View {
         VStack(alignment: .leading, spacing: 0) {
             ForEach(Array(groups.enumerated()), id: \.element.id) { index, group in
                 let last = live && index == groups.count - 1
-                switch group {
-                case .tools(let first, let tools): ToolGroup(id: "\(id)/\(first)", parts: tools, live: last)
-                case .pages(_, let pages): PageCard(pages: pages)
-                case .deliverables(let partId, let set): DeliverableCard(partId: partId, set: set)
-                case .part(let part):
-                    PartView(part: part, last: last, restored: restored)
-                        .padding(.top, index > 0 && part.isText ? 10 : 0)
+                Group {
+                    switch group {
+                    case .call(let part): TraceCall(part: part, width: verb)
+                    case .pages(_, let pages): PageCard(pages: pages)
+                    case .deliverables(let partId, let set): DeliverableCard(partId: partId, set: set)
+                    case .part(let part):
+                        PartView(part: part, last: last, aside: beside.contains(part.id), restored: restored)
+                            .padding(.vertical, part.isText && !beside.contains(part.id) ? 6 : 0)
+                    }
                 }
+                .besideSpine(beside.contains(group.id))
             }
         }
     }
@@ -460,6 +474,8 @@ private struct PartView: View {
     @Environment(\.palette) private var palette
     let part: ChatPart
     let last: Bool
+    /// What it says stands among its turn's opened work rather than in the reply.
+    let aside: Bool
     let restored: [String: PartTree]?
 
     var body: some View {
@@ -468,16 +484,17 @@ private struct PartView: View {
             if part.hasVisibleContent(restored: restored) {
                 LongText(
                     id: text.id, text: text.text, md: restored?[text.id] ?? text.md, live: last,
-                    style: .reply(palette))
+                    style: aside ? .aside(palette) : .reply(palette)
+                )
+                .padding(.vertical, aside ? 5 : 0)
             }
         case .thought(let thought):
             let words = thought.text.trimmingCharacters(in: .whitespacesAndNewlines)
             if !words.isEmpty {
-                LongText(id: thought.id, text: words, md: thought.md, live: last, style: .thought(palette))
-                    .padding(.vertical, 6)
+                TraceThought(id: thought.id, text: words, md: thought.md, live: last)
             }
         case .subagent(let subagent):
-            SubagentRow(subagent: subagent.subagent)
+            SubagentRow(card: subagent.subagent)
         case .notice(let notice):
             TaskNoticeOrCard(id: notice.id, notice: notice.notice)
         case .tasks(let tasks):
@@ -575,50 +592,6 @@ struct LongText: View {
     }
 }
 
-/// A finished answer's work, folded above the reply it closed with, as on the Mac.
-struct WorkSummary: View {
-    @Environment(\.palette) private var palette
-    @Environment(TranscriptContext.self) private var context
-    let took: Int?
-    let calls: Int
-    let thought: Bool
-    let open: Bool
-    let onToggle: () -> Void
-
-    var body: some View {
-        let ink = palette.ink.mixed(with: palette.inkDim, 0.6)
-        let worked = ChatWords.worked(took, thought: thought)
-        VStack(alignment: .leading, spacing: 0) {
-            Button {
-                Haptics.select()
-                onToggle()
-            } label: {
-                HStack(spacing: 8) {
-                    OwnMark(agentId: context.agentId, provider: context.provider, chief: context.chief, size: 17)
-                    Text(worked)
-                    if calls > 0 {
-                        Text("·").padding(.horizontal, -2)
-                        Text(ChatWords.calls(calls))
-                    }
-                    IconView(icon: Icons.chevron, size: 10).opacity(0.7).rotationEffect(.degrees(open ? 90 : 0))
-                }
-                .font(Theme.ui(12.5))
-                .foregroundStyle(ink)
-                .frame(height: 24)
-                .padding(.horizontal, 6)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(ActiveFill(radius: 6))
-            .padding(.leading, -6)
-            .accessibilityLabel(calls > 0 ? "\(worked), \(ChatWords.calls(calls))" : worked)
-            .accessibilityValue(open ? "expanded" : "collapsed")
-            Rectangle().fill(palette.ink.opacity(0.14)).frame(height: 1).padding(.top, 4)
-        }
-        .padding(.top, 8)
-        .padding(.bottom, 4)
-    }
-}
-
 /// A message an agent sent others at the end of its turn, as on the Mac: one line a tap opens onto what it said.
 private struct SentLine: View {
     @Environment(\.palette) private var palette
@@ -690,6 +663,7 @@ struct TeamFoldLine: View {
     @Environment(\.palette) private var palette
     @Environment(\.crew) private var crew
     let line: TeamLine
+    var detail: ChatDetail = .quiet
     let open: Bool
     let all: Bool
     let onToggle: () -> Void
@@ -727,7 +701,11 @@ struct TeamFoldLine: View {
                             }
                         }
                     }
-                    Text(count).font(Theme.ui(12.5, .semibold)).foregroundStyle(palette.ink).fixedSize()
+                    let quietCollapsed = detail == .quiet && !open
+                    Text(count)
+                        .font(Theme.ui(12.5, quietCollapsed ? .medium : .semibold))
+                        .foregroundStyle(quietCollapsed ? palette.inkDim : palette.ink)
+                        .fixedSize()
                     if let latest, let latestId {
                         let cli = line.agents.first { $0.agentId == latestId }?.cli ?? ""
                         SenderPill(agentId: latestId, provider: cli, name: latest.name, size: 12)

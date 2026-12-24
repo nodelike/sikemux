@@ -33,6 +33,355 @@ const UPLOAD_BACKOFF: Backoff = Backoff {
 const PAGE_ON_SHUT_DESK: &str = "The person did not start this turn, so your reply shows a card for the page without opening a desk tab. To have them look, raise a call with ask and this page's id in page.";
 pub(super) const PAGE_NO_WINDOW: &str = "No Sikemux window is open to show it on your desk.";
 const MAX_EXCERPT_CHARS: usize = 8_000;
+const MAX_HANDOFF_ARTIFACTS: usize = 8;
+const MAX_VERIFY_TURN_BYTES: u64 = 256 * 1024;
+const MAX_VERIFIED_LINKS: usize = 64;
+pub(crate) const ARTIFACTS_HANDOFF_HEADING: &str =
+    "Artifacts shown in this turn (verified by Sikemux):";
+
+#[derive(Default)]
+struct TurnArtifacts {
+    started_at: Option<u64>,
+    shown: Vec<page_index::AgentArtifact>,
+}
+
+fn turn_artifacts_state() -> &'static Mutex<HashMap<String, TurnArtifacts>> {
+    static TURNS: std::sync::OnceLock<Mutex<HashMap<String, TurnArtifacts>>> =
+        std::sync::OnceLock::new();
+    TURNS.get_or_init(Default::default)
+}
+
+/// Starts per-turn artifact tracking for `agent_id`.
+pub(crate) fn turn_started(agent_id: &str) {
+    let mut state = turn_artifacts_state().locked();
+    state.insert(
+        agent_id.to_owned(),
+        TurnArtifacts {
+            started_at: Some(sikemux_process::clock::epoch_ms()),
+            shown: Vec::new(),
+        },
+    );
+}
+
+/// Validates every `sikemux://artifact/...` markdown link emitted during `agent_id`'s finished
+/// turn against kept artifacts, downgrading invalid/mangled links to plain label text.
+pub(crate) fn turn_ended(core: &Core, agent_id: &str) {
+    if core.chats().get(agent_id).is_none() {
+        return;
+    }
+    let Some(core) = core.arc() else {
+        return;
+    };
+    let agent = agent_id.to_owned();
+    tokio::spawn(async move {
+        verify_turn_artifact_links(&core, &agent).await;
+    });
+}
+
+fn known_local_artifact(core: &Core, id: &str) -> bool {
+    if !crate::pages::is_page_id(id) {
+        return false;
+    }
+    if core.harness().page_index.has_page(id) {
+        return true;
+    }
+    core.config().data_dir.as_deref().is_some_and(|dir| {
+        let pages = dir.join(crate::pages::FOLDER);
+        crate::pages::page_file(&pages, id).is_some()
+    })
+}
+
+/// Downgrades any `sikemux://artifact/...` link in `text` whose id is malformed (or missing
+/// locally when no linked hosts are configured) so mangled worker links never propagate to leads.
+pub(crate) fn sanitize_report_artifact_links(core: &Core, text: &str) -> String {
+    let has_linked_hosts = !core.remote().links().is_empty();
+    sikemux_markdown::downgrade_artifact_links(text, |url| {
+        let id = url
+            .strip_prefix(sikemux_view::chat::ARTIFACT_URI)
+            .and_then(|rest| rest.split(['?', '#']).next())
+            .unwrap_or_default();
+        if !crate::pages::is_page_id(id) {
+            return false;
+        }
+        known_local_artifact(core, id) || has_linked_hosts
+    })
+    .unwrap_or_else(|| text.to_owned())
+}
+
+/// Reads `agent_id`'s finished turn from chat history and emits `ChatEventKind::ArtifactsChecked`
+/// whenever any `sikemux://artifact/...` link fails strict 32-hex + existence validation.
+pub(crate) async fn verify_turn_artifact_links(core: &Arc<Core>, agent_id: &str) {
+    let (Some(chat), Some(dir)) = (core.chats().get(agent_id), core.chats().history_dir()) else {
+        return;
+    };
+    let feed_id = chat.feed.id().to_owned();
+    let dir = dir.to_path_buf();
+    let extracted = blocking(move || {
+        let events = crate::server::chat::history::tail(&dir, &feed_id, MAX_VERIFY_TURN_BYTES);
+        let Some(until_pos) = events
+            .iter()
+            .rposition(|(_, event)| event.kind == sikemux_fold::ChatEventKind::TurnCompleted)
+        else {
+            return Ok(None);
+        };
+        let Some(&(until, _)) = events.get(until_pos) else {
+            return Ok(None);
+        };
+        let from_pos = events
+            .get(..until_pos)
+            .and_then(|prefix| {
+                prefix.iter().rposition(|(_, event)| {
+                    matches!(
+                        event.kind,
+                        sikemux_fold::ChatEventKind::Prompt
+                            | sikemux_fold::ChatEventKind::TurnCompleted
+                    )
+                })
+            })
+            .map_or(0, |pos| {
+                let ended = events.get(pos).is_some_and(|(_, event)| {
+                    event.kind == sikemux_fold::ChatEventKind::TurnCompleted
+                });
+                if ended {
+                    pos + 1
+                } else {
+                    pos
+                }
+            });
+        let Some(&(from, _)) = events.get(from_pos) else {
+            return Ok(None);
+        };
+        let Some(turn_events) = events.get(from_pos..=until_pos) else {
+            return Ok(None);
+        };
+        let mut answer = String::new();
+        for (_, event) in turn_events {
+            if event.kind != sikemux_fold::ChatEventKind::SessionUpdate {
+                answer.push('\n');
+                continue;
+            }
+            let mut appended = false;
+            if let Some(updates) = event.payload.get("updates").and_then(Value::as_array) {
+                for item in updates {
+                    if sikemux_fold::UpdateKind::within(item)
+                        == Some(sikemux_fold::UpdateKind::AgentMessageChunk)
+                    {
+                        if let Some(text) =
+                            item.pointer("/update/content/text").and_then(Value::as_str)
+                        {
+                            answer.push_str(text);
+                            appended = true;
+                        }
+                    }
+                }
+            } else if sikemux_fold::UpdateKind::within(&event.payload)
+                == Some(sikemux_fold::UpdateKind::AgentMessageChunk)
+            {
+                if let Some(text) = event
+                    .payload
+                    .pointer("/update/content/text")
+                    .and_then(Value::as_str)
+                {
+                    answer.push_str(text);
+                    appended = true;
+                }
+            }
+            if !appended {
+                answer.push('\n');
+            }
+        }
+        if !answer.contains(sikemux_view::chat::ARTIFACT_URI) {
+            return Ok(None);
+        }
+        let mut urls = sikemux_markdown::artifact_link_urls(&answer);
+        urls.truncate(MAX_VERIFIED_LINKS);
+        if urls.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some((from, until, urls)))
+    })
+    .await;
+    let Ok(Some((from, until, urls))) = extracted else {
+        return;
+    };
+    let has_reachable_host = core
+        .remote()
+        .links()
+        .iter()
+        .any(|link| core.hosts().reachable(&link.id));
+    let has_offline_host = core
+        .remote()
+        .links()
+        .iter()
+        .any(|link| !core.hosts().reachable(&link.id));
+    let mut invalid = Vec::new();
+    for url in urls {
+        let id = url
+            .strip_prefix(sikemux_view::chat::ARTIFACT_URI)
+            .and_then(|rest| rest.split(['?', '#']).next())
+            .unwrap_or_default();
+        if !crate::pages::is_page_id(id) {
+            invalid.push(url);
+            continue;
+        }
+        let core_check = core.clone();
+        let id_owned = id.to_owned();
+        let locally_known = blocking(move || Ok(known_local_artifact(&core_check, &id_owned)))
+            .await
+            .unwrap_or(false);
+        if locally_known {
+            continue;
+        }
+        if has_reachable_host {
+            let _ = crate::server::hosts::pages::fetch_from_linked_hosts(core, id).await;
+            let core_recheck = core.clone();
+            let id_recheck = id.to_owned();
+            let fetched = blocking(move || Ok(known_local_artifact(&core_recheck, &id_recheck)))
+                .await
+                .unwrap_or(false);
+            if fetched {
+                continue;
+            }
+        }
+        if !has_offline_host {
+            invalid.push(url);
+        }
+    }
+    if invalid.is_empty() {
+        return;
+    }
+    chat.feed.emit(
+        sikemux_fold::ChatEventKind::ArtifactsChecked,
+        json!({ "from": from, "until": until, "invalid": invalid }),
+    );
+}
+
+fn record_turn_artifact(agent_id: &str, page: &crate::pages::PageRef) {
+    if agent_id.is_empty() || !crate::pages::is_page_id(&page.id) {
+        return;
+    }
+    let mut state = turn_artifacts_state().locked();
+    let entry = state.entry(agent_id.to_owned()).or_default();
+    entry.shown.retain(|item| item.id != page.id);
+    entry.shown.push(page_index::AgentArtifact {
+        id: page.id.clone(),
+        title: page.title.clone(),
+        at: sikemux_process::clock::epoch_ms(),
+    });
+}
+
+fn merge_verified_artifacts(
+    core: &Core,
+    in_turn: Vec<page_index::AgentArtifact>,
+    indexed: Vec<page_index::AgentArtifact>,
+) -> Vec<page_index::AgentArtifact> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for mut item in in_turn.into_iter().rev() {
+        if !crate::pages::is_page_id(&item.id) || !seen.insert(item.id.clone()) {
+            continue;
+        }
+        if let Some(title) = core.harness().page_index.title_of(&item.id) {
+            item.title = title;
+        }
+        out.push(item);
+        if out.len() >= MAX_HANDOFF_ARTIFACTS {
+            return out;
+        }
+    }
+    for item in indexed {
+        if !crate::pages::is_page_id(&item.id) || !seen.insert(item.id.clone()) {
+            continue;
+        }
+        out.push(item);
+        if out.len() >= MAX_HANDOFF_ARTIFACTS {
+            break;
+        }
+    }
+    out
+}
+
+/// Verified artifacts created or shown by `agent_id` during its current/last turn.
+pub(crate) fn turn_artifacts(core: &Core, agent_id: &str) -> Vec<page_index::AgentArtifact> {
+    let (started_at, shown) = {
+        let state = turn_artifacts_state().locked();
+        state
+            .get(agent_id)
+            .map(|entry| (entry.started_at, entry.shown.clone()))
+            .unwrap_or((None, Vec::new()))
+    };
+    let indexed = match started_at {
+        Some(at) => core
+            .harness()
+            .page_index
+            .agent_artifacts(agent_id, Some(at), MAX_HANDOFF_ARTIFACTS)
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
+    merge_verified_artifacts(core, shown, indexed)
+}
+
+/// Verified artifacts recently created or shown by `agent_id` (for `agent_read`).
+pub(crate) fn agent_artifacts(core: &Core, agent_id: &str) -> Vec<page_index::AgentArtifact> {
+    let shown = {
+        let state = turn_artifacts_state().locked();
+        state
+            .get(agent_id)
+            .map(|entry| entry.shown.clone())
+            .unwrap_or_default()
+    };
+    let indexed = core
+        .harness()
+        .page_index
+        .agent_artifacts(agent_id, None, MAX_HANDOFF_ARTIFACTS)
+        .unwrap_or_default();
+    merge_verified_artifacts(core, shown, indexed)
+}
+
+pub(crate) fn clean_link_title(title: &str) -> String {
+    let cleaned = crate::text::one_line(title).replace(['[', ']'], "");
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        "Artifact".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+pub(crate) fn format_handoff_block(artifacts: &[page_index::AgentArtifact]) -> Option<String> {
+    if artifacts.is_empty() {
+        return None;
+    }
+    let mut lines = Vec::with_capacity(artifacts.len() + 1);
+    lines.push(ARTIFACTS_HANDOFF_HEADING.to_owned());
+    for artifact in artifacts {
+        lines.push(format!(
+            "- [{title}]({uri}{id})",
+            title = clean_link_title(&artifact.title),
+            uri = sikemux_view::chat::ARTIFACT_URI,
+            id = artifact.id,
+        ));
+    }
+    Some(lines.join("\n"))
+}
+
+pub(crate) fn format_calm_handoff(artifacts: &[page_index::AgentArtifact]) -> Option<String> {
+    if artifacts.is_empty() {
+        return None;
+    }
+    let links: Vec<String> = artifacts
+        .iter()
+        .map(|artifact| {
+            format!(
+                "[{title}]({uri}{id})",
+                title = clean_link_title(&artifact.title),
+                uri = sikemux_view::chat::ARTIFACT_URI,
+                id = artifact.id,
+            )
+        })
+        .collect();
+    Some(format!("Artifacts: {}", links.join(", ")))
+}
 
 /// Coordinates background retries and direct share/stop calls so two versions never cross and a
 /// stopped share is never uploaded after stopping.
@@ -195,6 +544,22 @@ async fn index_deliverable_items(
     }
 }
 
+fn parse_derived_from(params: &Value) -> Vec<String> {
+    let Some(items) = params.get("derivedFrom").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in items {
+        if let Some(raw) = item.as_str() {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
+                out.push(trimmed.to_owned());
+            }
+        }
+    }
+    out
+}
+
 /// Keeps the page an agent wrote, or takes one already kept by its id, and opens it in a tab on
 /// the agent's desk. A chat's reply shows a card with a picture of it that brings the tab forward.
 pub(crate) async fn show_page(
@@ -275,6 +640,7 @@ pub(crate) async fn show_page(
     let asker = request.agent_id.clone();
     let project = crate::server::caller::project_of(core, &request);
     let ask = (asker.as_deref()).and_then(|agent_id| core.chats().get(agent_id)?.answering());
+    let derived_from_param = parse_derived_from(&request.params);
     let (page, owner_agent, content_changed, should_sync, archived_id) = match requested_id {
         Some(id) => {
             if !crate::pages::is_page_id(&id) {
@@ -314,6 +680,7 @@ pub(crate) async fn show_page(
                 .map(|named| named.name)
                 .unwrap_or_default();
             let fallback_project = project.clone();
+            let derived_from_update = derived_from_param.clone();
             blocking(move || {
                 let kept = crate::pages::page_file(&dir, &id).is_some();
                 if !kept {
@@ -407,6 +774,13 @@ pub(crate) async fn show_page(
                         .ok()
                         .flatten()
                 };
+                if !derived_from_update.is_empty() {
+                    if let Err(error) = index.set_derived_from(&id, &derived_from_update) {
+                        eprintln!(
+                            "sikemux core: derived_from for page {id} was not stored: {error}"
+                        );
+                    }
+                }
                 let title = indexed_title
                     .or(new_title)
                     .or(existing_title)
@@ -451,6 +825,7 @@ pub(crate) async fn show_page(
                 source_path,
                 ..Default::default()
             };
+            let derived_from_new = derived_from_param.clone();
             let page = blocking(move || {
                 let page = crate::pages::publish(&dir, &path, &title);
                 if let Ok(page) = &page {
@@ -461,6 +836,14 @@ pub(crate) async fn show_page(
                         .map(|meta| json!({ "bytes": meta.len() }).to_string());
                     if let Err(error) = index.index_generated_asset(&asset_input) {
                         eprintln!("sikemux core: page {} was not indexed: {error}", page.id);
+                    }
+                    if !derived_from_new.is_empty() {
+                        if let Err(error) = index.set_derived_from(&page.id, &derived_from_new) {
+                            eprintln!(
+                                "sikemux core: derived_from for page {} was not stored: {error}",
+                                page.id
+                            );
+                        }
                     }
                     adopt_deliverable_share_for_page(&index, &dir, &page.id, 1);
                 }
@@ -545,25 +928,44 @@ pub(crate) async fn show_page(
         (true, false) => PAGE_ON_DESK,
         (false, _) => PAGE_NO_WINDOW,
     };
-    let kept = format!(
-        "Sikemux keeps it as page {id} until you delete it: page_list finds it and page_show with that id opens it again. To name it in a message to the person, link its title as [{title}]({uri}{id}); never write the bare id.",
-        id = page.id,
-        title = page.title.replace(['[', ']'], ""),
-        uri = sikemux_view::chat::ARTIFACT_URI,
-    );
-    let existing_share = {
+    let kept = if asker
+        .as_deref()
+        .is_some_and(|agent_id| core.names().reports_to(agent_id).is_some())
+    {
+        format!(
+            "Sikemux keeps it as artifact {id} and attaches a verified link automatically to your lead report (no need to retype the 32-char id in completion prose). To name it to the person, link [{title}]({uri}{id}).",
+            id = page.id,
+            title = clean_link_title(&page.title),
+            uri = sikemux_view::chat::ARTIFACT_URI,
+        )
+    } else {
+        format!(
+            "Sikemux keeps it as artifact {id} until you delete it: page_list finds it and page_show with that id opens it again. To name it in a message to the person, link its title as [{title}]({uri}{id}); never write the bare id.",
+            id = page.id,
+            title = clean_link_title(&page.title),
+            uri = sikemux_view::chat::ARTIFACT_URI,
+        )
+    };
+    let (existing_share, stored_derived_from) = {
         let index = core.harness().page_index.clone();
         let id = page.id.clone();
-        blocking(move || Ok(index.share_status(&id).ok().flatten()))
-            .await
-            .ok()
-            .flatten()
-            .map(|(link, problem)| PageShare {
+        blocking(move || {
+            let shared = index.share_status(&id).ok().flatten();
+            let derived = index.derived_from(&id).unwrap_or_default();
+            Ok((shared, derived))
+        })
+        .await
+        .ok()
+        .map(|(shared, derived)| {
+            let share = shared.map(|(link, problem)| PageShare {
                 url: crate::server::share::page::url(&link.id, &link.key),
                 expires_at: 0,
                 anyone: true,
                 problem,
-            })
+            });
+            (share, derived)
+        })
+        .unwrap_or((None, Vec::new()))
     };
     let mut answer = json!({ "page": page, "note": format!("{note} {kept}") });
     if let (Some(shared), Some(object)) = (existing_share, answer.as_object_mut()) {
@@ -571,6 +973,11 @@ pub(crate) async fn show_page(
             "shared".into(),
             serde_json::to_value(shared).unwrap_or_default(),
         );
+    }
+    if !stored_derived_from.is_empty() {
+        if let Some(object) = answer.as_object_mut() {
+            object.insert("derivedFrom".into(), json!(stored_derived_from));
+        }
     }
     Ok(answer)
 }
@@ -643,10 +1050,14 @@ pub(crate) async fn list_pages(
                         (value, true, None, Some(title))
                     }
                 };
+            let derived_from = index_read.derived_from(&id_read).unwrap_or_default();
             if let Some(object) = meta.as_object_mut() {
                 object.insert("path".into(), json!(page_path.to_string_lossy()));
                 if let Some(source) = source_path {
                     object.insert("sourcePath".into(), json!(source));
+                }
+                if !derived_from.is_empty() {
+                    object.insert("derivedFrom".into(), json!(derived_from));
                 }
                 object.insert("excerpt".into(), json!(excerpt));
                 object.insert("truncated".into(), json!(truncated));
@@ -893,7 +1304,7 @@ pub(crate) async fn page_versions(
 ) -> CoreResult<PageVersions> {
     let id = params.id.trim().to_owned();
     if !crate::pages::is_page_id(&id) {
-        return Err("that is not a page's id".into());
+        return Err("invalid artifact id".into());
     }
     let (_, dir) = pages_dir(core)?;
     let index = core.harness().page_index.clone();
@@ -942,7 +1353,7 @@ pub(crate) async fn page_versions(
     })
     .await?;
     let Some(local) = found else {
-        return Err("that page is gone".into());
+        return Err("that artifact could not be found".into());
     };
     let Some((project, title)) = project_and_title.filter(|(p, t)| !p.is_empty() && !t.is_empty())
     else {
@@ -1191,6 +1602,19 @@ pub(crate) async fn pin_page(core: &Core, params: PinPageParams) -> CoreResult<(
     Ok(())
 }
 
+fn server_for_agent(
+    core: &Core,
+    agent_id: Option<&str>,
+) -> CoreResult<Arc<crate::server::registry::ServerContext>> {
+    let Some(agent_id) = agent_id.filter(|id| !id.is_empty()) else {
+        return Ok(core.servers().primary());
+    };
+    let Some(agent) = core.workspaces().agent(agent_id) else {
+        return Ok(core.servers().primary());
+    };
+    crate::server::shares::server_for_project(core, Path::new(&agent.project))
+}
+
 /// Shares a page through a public link of its own, which keeps it until sharing stops.
 pub(crate) async fn share_page(core: &Core, params: SharePageParams) -> CoreResult<PageShare> {
     let (_, dir) = pages_dir(core)?;
@@ -1304,9 +1728,13 @@ pub(crate) async fn share_page(core: &Core, params: SharePageParams) -> CoreResu
     };
     let gate = core.harness().page_shares.cancel_and_gate(&link.id);
     let _busy = gate.busy.lock().await;
+    let server = server_for_agent(
+        core,
+        initial.group.as_ref().map(|(agent, _)| agent.as_str()),
+    )?;
     let (latest_id, title, prepared, seen_behind) =
         prepare_latest(index.clone(), dir.clone(), params.id.clone()).await?;
-    if let Err(error) = upload_prepared(core, &dir, &latest_id, &link, &title, &prepared).await {
+    if let Err(error) = upload_prepared(&server, &dir, &latest_id, &link, &title, &prepared).await {
         if let PutError::Transient {
             ref message,
             unreachable: true,
@@ -1353,7 +1781,7 @@ pub(crate) async fn share_page(core: &Core, params: SharePageParams) -> CoreResu
     }
     core.changed(What::Read(Topic::Pages));
     Ok(PageShare {
-        url: crate::server::share::page::url(&link.id, &link.key),
+        url: crate::server::share::page::url_on(&server, &link.id, &link.key),
         expires_at: 0,
         anyone: true,
         problem: None,
@@ -1374,7 +1802,8 @@ pub(crate) async fn stop_page_share(core: &Core, params: PageParams) -> CoreResu
     if let Some(link) = link {
         let gate = core.harness().page_shares.cancel_and_gate(&link.id);
         let _busy = gate.busy.lock().await;
-        crate::server::share::page::delete(core, &link.id).await?;
+        let server = server_for_agent(core, group.as_ref().map(|(agent, _)| agent.as_str()))?;
+        crate::server::share::page::delete_on(&server, &link.id).await?;
         let id = params.id.clone();
         blocking(move || index.unshared(&id).map(drop).map_err(CoreError::from)).await?;
         core.harness().page_shares.forget_gate(&link.id);
@@ -1409,7 +1838,8 @@ pub(crate) async fn stop_page_share_by_id(core: &Core, share_id: &str) -> CoreRe
     };
     let gate = core.harness().page_shares.cancel_and_gate(&link.id);
     let _busy = gate.busy.lock().await;
-    crate::server::share::page::delete(core, &link.id).await?;
+    let server = server_for_agent(core, group.as_ref().map(|(agent, _)| agent.as_str()))?;
+    crate::server::share::page::delete_on(&server, &link.id).await?;
     let index_drop = core.harness().page_index.clone();
     let link_id = link.id.clone();
     blocking(move || {
@@ -1489,11 +1919,11 @@ async fn read_shared(
     requested_share_id: Option<String>,
 ) -> CoreResult<ToShare> {
     if !crate::pages::is_page_id(&id) {
-        return Err("that is not a page's id".into());
+        return Err("invalid artifact id".into());
     }
     blocking(move || {
         if crate::pages::page_file(&dir, &id).is_none() {
-            return Err("that page is gone".into());
+            return Err("that artifact could not be found".into());
         }
         let group = index.group_of(&id);
         let link = if let Some(req_id) = requested_share_id.as_deref() {
@@ -1546,7 +1976,7 @@ async fn prepare_latest(
 /// Puts a page's latest version behind its link, streaming chunked-AEAD assets directly to R2 when
 /// present and falling back to single-blob upload when the server has no direct R2 uploads.
 async fn upload_prepared(
-    core: &Core,
+    server: &crate::server::registry::ServerContext,
     dir: &Path,
     page_id: &str,
     link: &page_index::Link,
@@ -1560,10 +1990,10 @@ async fn upload_prepared(
         kind: None,
     };
     if prepared.assets.is_empty() {
-        return crate::server::share::page::put(core, at, title, &html, sharing).await;
+        return crate::server::share::page::put_on(server, at, title, &html, sharing).await;
     }
-    match crate::server::share::page::put_chunked(
-        core,
+    match crate::server::share::page::put_chunked_on(
+        server,
         at,
         title,
         &html,
@@ -1580,14 +2010,14 @@ async fn upload_prepared(
             let page_id = page_id.to_owned();
             let inlined = blocking(move || {
                 let raw = crate::pages::read_html(&dir, &page_id)
-                    .map_err(|_| CoreError::from("that page is gone"))?;
+                    .map_err(|_| CoreError::from("that artifact could not be found"))?;
                 crate::pages::for_share(&dir, &page_id, &raw, crate::pages::MAX_SHARED_HTML_BYTES)
                     .map_err(CoreError::from)
             })
             .await
             .map_err(|error| PutError::Refused(error.message))?;
             let inlined = crate::pages::network_closed(&crate::pages::prepare(&inlined), &[]);
-            crate::server::share::page::put(core, at, title, &inlined, sharing).await
+            crate::server::share::page::put_on(server, at, title, &inlined, sharing).await
         }
         other => other,
     }
@@ -1736,20 +2166,31 @@ async fn sync_pending(core: &Arc<Core>, data_dir: &Path, failures: u32) -> SyncO
         };
         let outcome = match prepared {
             Ok(prepared) => {
-                tokio::select! {
-                    biased;
-                    _ = cancelled.changed() => {
-                        more = true;
-                        continue;
+                let group_index = index.clone();
+                let pid = page_id.clone();
+                let group = blocking(move || Ok(group_index.group_of(&pid)))
+                    .await
+                    .ok()
+                    .flatten();
+                match server_for_agent(core, group.as_ref().map(|(agent, _)| agent.as_str())) {
+                    Ok(server) => {
+                        tokio::select! {
+                            biased;
+                            _ = cancelled.changed() => {
+                                more = true;
+                                continue;
+                            }
+                            outcome = upload_prepared(
+                                &server,
+                                &pages_folder,
+                                &page_id,
+                                &share.link,
+                                &share.title,
+                                &prepared,
+                            ) => outcome,
+                        }
                     }
-                    outcome = upload_prepared(
-                        core,
-                        &pages_folder,
-                        &page_id,
-                        &share.link,
-                        &share.title,
-                        &prepared,
-                    ) => outcome,
+                    Err(error) => Err(PutError::Refused(error.message)),
                 }
             }
             Err(message) => Err(PutError::Refused(message)),
@@ -1824,8 +2265,9 @@ async fn sync_pending(core: &Arc<Core>, data_dir: &Path, failures: u32) -> SyncO
     }
 }
 
-/// Records the latest page `agent_id` showed so an ask about its work can link it.
+/// Records the latest page `agent_id` showed so an ask about its work or a lead report can link it.
 fn shown_by(core: &Core, agent_id: &str, page: &crate::pages::PageRef) {
+    record_turn_artifact(agent_id, page);
     let name = (core.names().get(agent_id)).map_or_else(|| agent_id.to_owned(), |named| named.name);
     let shown = crate::server::chief::LastPage {
         id: page.id.clone(),
@@ -1852,7 +2294,7 @@ async fn keep_picture(dir: &Path, id: &str, picture: &str) {
 /// A page an agent showed with `page_show`, with the picture its card in the reply shows.
 pub(crate) async fn read_page(core: &Core, params: PageParams) -> CoreResult<PageHtml> {
     if !crate::pages::is_page_id(&params.id) {
-        return Err("that is not a page's id".into());
+        return Err("invalid artifact id".into());
     }
     let data_dir = (core.config().data_dir.clone()).ok_or("this core keeps no pages")?;
     let dir = data_dir.join(crate::pages::FOLDER);
@@ -1891,7 +2333,7 @@ pub(crate) async fn read_page(core: &Core, params: PageParams) -> CoreResult<Pag
             if has_offline_host {
                 CoreError::from("that artifact is not cached here and a linked host is offline")
             } else {
-                CoreError::from("that page is gone")
+                CoreError::from("that artifact could not be found")
             }
         })?;
         let (html, lazy_assets) = if params.skip_html {
@@ -1901,7 +2343,7 @@ pub(crate) async fn read_page(core: &Core, params: PageParams) -> CoreResult<Pag
             (lazy, true)
         } else {
             let raw = crate::pages::read_file_html(&path)
-                .map_err(|_| CoreError::from("that page is gone"))?;
+                .map_err(|_| CoreError::from("that artifact could not be found"))?;
             if params.standalone {
                 let inlined = crate::pages::for_standalone(
                     &dir,
@@ -1944,7 +2386,7 @@ pub(crate) async fn read_page(core: &Core, params: PageParams) -> CoreResult<Pag
 /// Streams a bounded byte range of an asset inside a kept page's folder or its referenced blobs.
 pub(crate) async fn read_page_asset(core: &Core, params: PageAssetParams) -> CoreResult<PageAsset> {
     if !crate::pages::is_page_id(&params.id) {
-        return Err("that is not a page's id".into());
+        return Err("invalid artifact id".into());
     }
     let data_dir = (core.config().data_dir.clone()).ok_or("this core keeps no pages")?;
     let dir = data_dir.join(crate::pages::FOLDER);

@@ -243,6 +243,17 @@ fn call_for(
     let provider = book
         .profile(&account.id)
         .map(|profile| profile.provider.clone());
+    let models: BTreeSet<String> = chats
+        .iter()
+        .filter_map(|chat| {
+            let agent = core.workspaces().agent(chat)?;
+            super::launching::model_of(core, &book, &agent.provider, agent.model)
+        })
+        .collect();
+    let model = (models.len() == 1)
+        .then(|| models.into_iter().next())
+        .flatten();
+    let now = epoch_ms();
     let readings: Vec<(&NamedAccount, Option<usage::Reading>)> = (to.iter())
         .map(|other| {
             let profile = book.profile(&other.id);
@@ -266,17 +277,7 @@ fn call_for(
         })
         .collect();
     let by_hand = provider.as_deref().is_some_and(by_hand);
-    let pick = match by_hand {
-        true => (readings.iter())
-            .min_by(|(_, one), (_, other)| {
-                let used = |reading| nearest(reading).unwrap_or(f64::INFINITY);
-                used(one.as_ref()).total_cmp(&used(other.as_ref()))
-            })
-            .map(|(other, _)| other.id.clone()),
-        false => allocate::place(&candidates, allocate::Chat::default(), epoch_ms())
-            .map(|placed| placed.id)
-            .or_else(|| to.first().map(|other| other.id.clone())),
-    };
+    let pick = pick_move_target(by_hand, &readings, &candidates, model.as_deref(), now);
     let mut moves: Vec<CallOption> = (readings.iter())
         .map(|(other, reading)| CallOption {
             id: format!("{MOVE}{}", other.id),
@@ -289,8 +290,8 @@ fn call_for(
                 false => format!("Move them to {}", other.label),
             },
             detail: Some(match why {
-                Why::Limit => room(reading.as_ref()),
-                _ => used(reading.as_ref()),
+                Why::Limit => room(reading.as_ref(), model.as_deref(), now),
+                _ => used(reading.as_ref(), model.as_deref()),
             }),
             picture: None,
         })
@@ -330,15 +331,45 @@ fn call_for(
     }
 }
 
-/// How full the account's shortest window is, such as "22% of its session used".
-fn used(reading: Option<&usage::Reading>) -> String {
+fn pick_move_target(
+    by_hand: bool,
+    readings: &[(&NamedAccount, Option<usage::Reading>)],
+    candidates: &[Candidate],
+    model: Option<&str>,
+    now: u64,
+) -> Option<String> {
+    match by_hand {
+        true => (readings.iter())
+            .min_by(|(_, one), (_, other)| {
+                let used = |reading| nearest(reading, model, now).unwrap_or(f64::INFINITY);
+                used(one.as_ref()).total_cmp(&used(other.as_ref()))
+            })
+            .map(|(other, _)| other.id.clone()),
+        false => allocate::place(
+            candidates,
+            allocate::Chat {
+                model,
+                person: true,
+            },
+            now,
+        )
+        .map(|placed| placed.id)
+        .or_else(|| readings.first().map(|(other, _)| other.id.clone())),
+    }
+}
+
+/// How full the account's shortest governing window is, such as "22% of its session used".
+fn used(reading: Option<&usage::Reading>, model: Option<&str>) -> String {
     let window = reading.and_then(|reading| {
-        (reading.usage.windows.iter())
-            .filter(|window| window.scope.is_none())
+        allocate::governing(&reading.usage, model)
+            .into_iter()
             .min_by_key(|window| window.window_minutes.unwrap_or(u64::MAX))
     });
     match window {
-        Some(window) if window.window_minutes.is_some_and(|minutes| minutes <= 300) => {
+        Some(window)
+            if window.scope.is_none()
+                && window.window_minutes.is_some_and(|minutes| minutes <= 300) =>
+        {
             format!("{:.0}% of its session used", window.used_percent)
         }
         Some(window) => format!("{:.0}% of its {} used", window.used_percent, window.label),
@@ -347,19 +378,16 @@ fn used(reading: Option<&usage::Reading>) -> String {
 }
 
 /// How much the account has left before its nearest limit, such as "62% left".
-fn room(reading: Option<&usage::Reading>) -> String {
-    match nearest(reading) {
+fn room(reading: Option<&usage::Reading>, model: Option<&str>, now: u64) -> String {
+    match nearest(reading, model, now) {
         Some(used) => format!("{:.0}% left", (100.0 - used).max(0.0)),
         None => "Its use is not read yet".to_owned(),
     }
 }
 
 /// How much of the limit it is nearest to the account has used.
-fn nearest(reading: Option<&usage::Reading>) -> Option<f64> {
-    let now = epoch_ms();
-    (reading?.usage.deciding())
-        .map(|window| window.used_at(now))
-        .reduce(f64::max)
+fn nearest(reading: Option<&usage::Reading>, model: Option<&str>, now: u64) -> Option<f64> {
+    allocate::nearest_used(&reading?.usage, model, now)
 }
 
 fn ended(result: CallResult) -> CallOutcome {
@@ -504,5 +532,72 @@ mod tests {
         ));
         assert!(!same_offer(&offered, None, &active));
         assert!(same_offer(&offered, None, &BTreeSet::new()));
+    }
+
+    #[test]
+    fn antigravity_failover_pick_and_room_use_claude_and_gpt_bucket() {
+        use crate::agent_accounts::usage::{Reading, Usage, UsageResetAt, UsageWindow};
+
+        const NOW: u64 = 1_800_000_000_000;
+        let reset = Some(UsageResetAt::Unix((NOW + 3_600_000) / 1000));
+        let reading = |gemini_5h: f64, third_party_5h: f64| Reading {
+            usage: Usage {
+                provider: "antigravity".into(),
+                plan: None,
+                tier: None,
+                windows: vec![
+                    UsageWindow::new(None, "5h", gemini_5h, reset.clone(), Some(300)),
+                    UsageWindow::new(
+                        Some("Claude and GPT"),
+                        "5h",
+                        third_party_5h,
+                        reset.clone(),
+                        Some(300),
+                    ),
+                ],
+                unavailable_reason: None,
+                resets: None,
+                light: false,
+            },
+            read_at: NOW,
+        };
+
+        let acct_2 = account("acct-2");
+        let acct_1 = account("acct-1");
+        let readings = vec![
+            (&acct_2, Some(reading(10.0, 100.0))),
+            (&acct_1, Some(reading(25.0, 0.0))),
+        ];
+        let candidates: Vec<Candidate> = readings
+            .iter()
+            .map(|(acct, reading)| Candidate {
+                id: &acct.id,
+                usage: reading.as_ref().map(|r| &r.usage),
+                burn: 0.0,
+            })
+            .collect();
+
+        assert_eq!(
+            pick_move_target(true, &readings, &candidates, Some("claude-opus-5-5"), NOW).as_deref(),
+            Some("acct-1")
+        );
+        assert_eq!(
+            room(readings[0].1.as_ref(), Some("claude-opus-5-5"), NOW),
+            "0% left"
+        );
+        assert_eq!(
+            room(readings[1].1.as_ref(), Some("claude-opus-5-5"), NOW),
+            "100% left"
+        );
+        // Gemini chats still prefer acct-2 because Gemini has 90% left vs 75%.
+        assert_eq!(
+            pick_move_target(true, &readings, &candidates, Some("gemini-4-neon"), NOW).as_deref(),
+            Some("acct-2")
+        );
+        // Unknown/mixed models prefer acct-1 (75% min across buckets vs 0%).
+        assert_eq!(
+            pick_move_target(true, &readings, &candidates, None, NOW).as_deref(),
+            Some("acct-1")
+        );
     }
 }

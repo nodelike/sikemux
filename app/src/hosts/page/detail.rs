@@ -106,7 +106,7 @@ fn harnesses(
 
             let tone = match agent.status {
                 CliStatus::Ready { .. } | CliStatus::Unknown => ui::Tone::Ok,
-                CliStatus::SignedOut => ui::Tone::Pending,
+                CliStatus::SignedOut { .. } => ui::Tone::Pending,
                 CliStatus::Missing => ui::Tone::Idle,
                 CliStatus::Broken { .. } => ui::Tone::Failed,
             };
@@ -118,7 +118,7 @@ fn harnesses(
                     .into(),
                 (Some(Updating::Failed { reason }), _) => reason.clone().into(),
                 (_, CliStatus::Missing) => t!("Not installed").into(),
-                (_, CliStatus::SignedOut) => t!("Signed out").into(),
+                (_, CliStatus::SignedOut { .. }) => t!("Signed out").into(),
                 (_, CliStatus::Broken { .. }) => t!("Not working").into(),
                 (_, status) => match &agent.version {
                     Some(version) => {
@@ -129,7 +129,7 @@ fn harnesses(
             };
             let detail_color = match (&agent.updating, &agent.status) {
                 (Some(Updating::Failed { .. }), _) | (_, CliStatus::Broken { .. }) => t.danger,
-                (_, CliStatus::SignedOut) => t.warn,
+                (_, CliStatus::SignedOut { .. }) => t.warn,
                 _ => t.text_tertiary,
             };
             let action: Option<AnyElement> = if agent.updating_now() {
@@ -172,7 +172,7 @@ fn harnesses(
                             .into_any_element(),
                         )
                     }
-                    CliStatus::SignedOut => {
+                    CliStatus::SignedOut { .. } => {
                         let place = host.place.clone();
                         let kind = agent.kind.clone();
                         Some(
@@ -397,7 +397,7 @@ fn new_chat_button(
     )
 }
 
-/// The host's own menu, as its row in the rail has it.
+/// The host's own menu.
 fn menu_button(
     bench: &Workbench,
     host: &Listed,
@@ -414,7 +414,7 @@ fn menu_button(
     match &host.place {
         Place::This => {
             let menu =
-                crate::rail::this_host_menu(cx.weak_entity(), bench.feeds.this.approval, false);
+                crate::hosts::menus::this_host_menu(cx.weak_entity(), bench.feeds.this.approval);
             Some(
                 trigger
                     .dropdown_menu_with_anchor(gpui_kit::Anchor::TopRight, ui::menu(menu))
@@ -422,7 +422,7 @@ fn menu_button(
             )
         }
         Place::Account(_) => {
-            let menu = crate::rail::account_host_menu(bench, host.row?, false, cx)?;
+            let menu = crate::hosts::menus::account_host_menu(bench, host.row?, cx)?;
             Some(
                 trigger
                     .dropdown_menu_with_anchor(gpui_kit::Anchor::TopRight, ui::menu(menu))

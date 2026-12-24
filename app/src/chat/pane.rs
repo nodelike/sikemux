@@ -245,6 +245,7 @@ pub fn pane(
                 &cx.weak_entity(),
             )
         })
+        .child(bench.minimized_call_bar.clone())
         .child(rows)
         .children(file_menu)
         .children(status::plan(agent, chat, cx))
@@ -256,6 +257,22 @@ pub fn pane(
             chat.composer
                 .as_ref()
                 .map(|composing| composing.view.clone().into_element().isolated()),
+        )
+        .when(
+            bench
+                .live_call
+                .read(cx)
+                .active()
+                .is_some_and(|call| !call.minimized),
+            |pane| {
+                pane.child(
+                    div()
+                        .absolute()
+                        .right(px(22.))
+                        .bottom(px(164.))
+                        .child(bench.live_call_overlay.clone()),
+                )
+            },
         )
         .child({
             let gone = chat.welcome_gone(cx);
@@ -275,6 +292,7 @@ pub fn pane(
                 attach::drop_hint(t!("Drop files or folders into this session"), id, bench, cx);
             pane.child(gpui_kit::deferred(hint))
         });
+    let subagent = super::subagent::pane(agent, chat, cx);
     let this = cx.weak_entity();
     let agent = id.to_owned();
     div()
@@ -301,6 +319,7 @@ pub fn pane(
         .on_action(text_size::<TextSizeReset>(&this, None))
         .relative()
         .child(pane)
+        .children(subagent)
         .child(chat.announcer.clone())
 }
 

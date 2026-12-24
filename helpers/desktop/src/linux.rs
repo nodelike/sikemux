@@ -15,6 +15,11 @@ use x11rb::rust_connection::RustConnection;
 use zbus::blocking::Connection as DbusConnection;
 use zbus::zvariant::OwnedObjectPath;
 
+use crate::preflight::{
+    evaluate_focus_preflight, evaluate_pointer_preflight, FocusOwnerResult, FocusPreflightInput,
+    HitTestResult, LiveWindowState, OcclusionResult, PointerPreflightInput, PreflightProbe,
+    DEFAULT_BOUNDS_TOLERANCE_PX,
+};
 use crate::protocol::{
     truncate_text, ActRequest, AppInfo, AxNode, Capabilities, Delivery, HelperError, HelperResult,
     IsolatedRequest, Permissions, Rect, ScreenshotOutput, ScreenshotRequest, StateRequest,
@@ -1216,91 +1221,147 @@ fn x11_list_windows(
     Ok(windows)
 }
 
-fn x11_verify_foreground_point(
-    conn: &RustConnection,
+struct X11PreflightProbe<'a> {
+    conn: &'a RustConnection,
     root: u32,
-    window: &WindowInfo,
-    x: f64,
-    y: f64,
     isolated: bool,
-) -> HelperResult<()> {
-    let b = window.bounds;
-    if x < b.x || x > b.x + b.w || y < b.y || y > b.y + b.h {
-        return Err(HelperError::invalid(format!(
-            "foreground point ({x:.0},{y:.0}) lies outside target window bounds ({:.0},{:.0},{:.0}x{:.0})",
-            b.x, b.y, b.w, b.h
-        )));
-    }
-    if isolated {
-        return Ok(());
-    }
-    let stacking_atom = x11_atom(conn, b"_NET_CLIENT_LIST_STACKING").unwrap_or(0);
-    if stacking_atom == 0 {
-        return Err(HelperError::new(
-            "target_occluded",
-            "host X11 window manager does not expose _NET_CLIENT_LIST_STACKING; refusing unverified XTest input",
-        ));
-    }
-    let Some(reply) = conn
-        .get_property(false, root, stacking_atom, AtomEnum::WINDOW, 0, 1024)
-        .ok()
-        .and_then(|c| c.reply().ok())
-    else {
-        return Err(HelperError::new(
-            "target_occluded",
-            "could not read _NET_CLIENT_LIST_STACKING on host display; refusing unverified XTest input",
-        ));
-    };
-    let ids: Vec<u32> = reply.value32().map(Iterator::collect).unwrap_or_default();
-    let target_wid = window.window_id as u32;
-    if ids.is_empty() || !ids.contains(&target_wid) {
-        return Err(HelperError::new(
-            "target_occluded",
-            format!(
-                "target X11 window {} is absent from _NET_CLIENT_LIST_STACKING; refusing global XTest input",
-                window.window_id
-            ),
-        ));
-    }
-    for wid in ids.into_iter().rev() {
-        let viewable = conn
-            .get_window_attributes(wid)
-            .ok()
-            .and_then(|c| c.reply().ok())
-            .is_some_and(|a| a.map_state == MapState::VIEWABLE);
-        if !viewable {
-            continue;
-        }
-        let Some(geom) = conn.get_geometry(wid).ok().and_then(|c| c.reply().ok()) else {
-            continue;
-        };
-        let (wx, wy) = conn
-            .translate_coordinates(wid, root, 0, 0)
+}
+
+impl PreflightProbe for X11PreflightProbe<'_> {
+    fn live_window(&self, window_id: u64, _pid: u32) -> Option<LiveWindowState> {
+        let wid = window_id as u32;
+        let attrs = self.conn.get_window_attributes(wid).ok()?.reply().ok()?;
+        let geom = self.conn.get_geometry(wid).ok()?.reply().ok()?;
+        let (abs_x, abs_y) = self
+            .conn
+            .translate_coordinates(wid, self.root, 0, 0)
             .ok()
             .and_then(|c| c.reply().ok())
             .map(|t| (f64::from(t.dst_x), f64::from(t.dst_y)))
             .unwrap_or((f64::from(geom.x), f64::from(geom.y)));
-        let ww = f64::from(geom.width);
-        let wh = f64::from(geom.height);
-        if x >= wx && x <= wx + ww && y >= wy && y <= wy + wh {
-            if u64::from(wid) == window.window_id {
-                return Ok(());
+        let viewable = attrs.map_state == MapState::VIEWABLE;
+        Some(LiveWindowState {
+            exists: true,
+            visible: viewable,
+            minimized: !viewable,
+            on_current_space: true,
+            app_hidden: false,
+            bounds: Rect {
+                x: abs_x,
+                y: abs_y,
+                w: f64::from(geom.width),
+                h: f64::from(geom.height),
+            },
+        })
+    }
+
+    fn hit_test(&self, _window_id: u64, _pid: u32, _x: f64, _y: f64) -> HitTestResult {
+        HitTestResult::Unavailable
+    }
+
+    fn occlusion_at(&self, window_id: u64, x: f64, y: f64) -> OcclusionResult {
+        if self.isolated {
+            return OcclusionResult::Clear;
+        }
+        let stacking_atom = x11_atom(self.conn, b"_NET_CLIENT_LIST_STACKING").unwrap_or(0);
+        if stacking_atom == 0 {
+            return OcclusionResult::TargetNotVisibleAtPoint;
+        }
+        let Some(reply) = self
+            .conn
+            .get_property(false, self.root, stacking_atom, AtomEnum::WINDOW, 0, 1024)
+            .ok()
+            .and_then(|c| c.reply().ok())
+        else {
+            return OcclusionResult::TargetNotVisibleAtPoint;
+        };
+        let ids: Vec<u32> = reply.value32().map(Iterator::collect).unwrap_or_default();
+        let target_wid = window_id as u32;
+        if ids.is_empty() || !ids.contains(&target_wid) {
+            return OcclusionResult::TargetNotVisibleAtPoint;
+        }
+        for wid in ids.into_iter().rev() {
+            let viewable = self
+                .conn
+                .get_window_attributes(wid)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .is_some_and(|a| a.map_state == MapState::VIEWABLE);
+            if !viewable {
+                continue;
             }
-            return Err(HelperError::new(
-                "target_occluded",
-                format!(
-                    "point ({x:.0},{y:.0}) is occluded by X11 window {wid}; refusing global XTest input"
-                ),
-            ));
+            let Some(geom) = self
+                .conn
+                .get_geometry(wid)
+                .ok()
+                .and_then(|c| c.reply().ok())
+            else {
+                continue;
+            };
+            let (wx, wy) = self
+                .conn
+                .translate_coordinates(wid, self.root, 0, 0)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .map(|t| (f64::from(t.dst_x), f64::from(t.dst_y)))
+                .unwrap_or((f64::from(geom.x), f64::from(geom.y)));
+            let ww = f64::from(geom.width);
+            let wh = f64::from(geom.height);
+            if x >= wx && x <= wx + ww && y >= wy && y <= wy + wh {
+                if u64::from(wid) == window_id {
+                    return OcclusionResult::Clear;
+                }
+                return OcclusionResult::Occluded {
+                    window_id: u64::from(wid),
+                    owner: format!("x11-window-{wid}"),
+                    layer: 0,
+                    security_surface: false,
+                };
+            }
+        }
+        OcclusionResult::TargetNotVisibleAtPoint
+    }
+
+    fn focus_owner(&self) -> FocusOwnerResult {
+        let net_active = x11_atom(self.conn, b"_NET_ACTIVE_WINDOW").unwrap_or(0);
+        let net_wm_pid = x11_atom(self.conn, b"_NET_WM_PID").unwrap_or(0);
+        let active_wid = if net_active != 0 {
+            self.conn
+                .get_property(false, self.root, net_active, AtomEnum::WINDOW, 0, 1)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .and_then(|r| r.value32()?.next())
+                .filter(|&w| w != 0)
+        } else {
+            None
+        }
+        .or_else(|| {
+            self.conn
+                .get_input_focus()
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .map(|r| r.focus)
+                .filter(|&w| w > 1)
+        });
+        let Some(active_wid) = active_wid else {
+            return FocusOwnerResult::Unavailable;
+        };
+        let pid = if net_wm_pid != 0 {
+            self.conn
+                .get_property(false, active_wid, net_wm_pid, AtomEnum::CARDINAL, 0, 1)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .and_then(|r| r.value32()?.next())
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        FocusOwnerResult::Owner {
+            pid,
+            app: None,
+            window_id: Some(u64::from(active_wid)),
         }
     }
-    Err(HelperError::new(
-        "target_occluded",
-        format!(
-            "target X11 window {} was not viewable at ({x:.0},{y:.0}); refusing global XTest input",
-            window.window_id
-        ),
-    ))
 }
 
 fn x11_capture_window(wid: u32, display: Option<&str>) -> HelperResult<DynamicImage> {
@@ -1396,7 +1457,27 @@ fn x11_dispatch_input(
                 .ok_or_else(|| {
                     HelperError::invalid("click requires coordinates or element bounds")
                 })?;
-            x11_verify_foreground_point(&conn, root, window, x, y, display.is_some())?;
+            let probe = X11PreflightProbe {
+                conn: &conn,
+                root,
+                isolated: display.is_some(),
+            };
+            let report = evaluate_pointer_preflight(
+                &probe,
+                &PointerPreflightInput {
+                    window,
+                    points: vec![(x, y)],
+                    expected_window_bounds: req.expected_window_bounds,
+                    expected_element_bounds: req.node_bounds,
+                    live_element_bounds: None,
+                    bounds_tolerance_px: req
+                        .bounds_tolerance_px
+                        .unwrap_or(DEFAULT_BOUNDS_TOLERANCE_PX),
+                },
+            );
+            if !report.ok {
+                return Err(HelperError::preflight(&report));
+            }
             let button = if req.kind == "right_click" { 3u8 } else { 1u8 };
             let clicks = if req.kind == "double_click" { 2 } else { 1 };
             let ix = x.round() as i16;
@@ -1418,7 +1499,53 @@ fn x11_dispatch_input(
                 let _ = conn.flush();
                 held.remove_last(item);
             }
-            Ok(json!({ "ok": true, "delivery": req.delivery, "route": "xtest" }))
+            Ok(json!({
+                "ok": true,
+                "delivery": req.delivery,
+                "route": "xtest",
+                "preflight": report.summary_json(),
+            }))
+        }
+        "move" => {
+            let (x, y) = req
+                .x
+                .zip(req.y)
+                .or_else(|| req.node_bounds.filter(|b| b.is_valid()).map(Rect::center))
+                .ok_or_else(|| {
+                    HelperError::invalid("move requires coordinates or element bounds")
+                })?;
+            let probe = X11PreflightProbe {
+                conn: &conn,
+                root,
+                isolated: display.is_some(),
+            };
+            let report = evaluate_pointer_preflight(
+                &probe,
+                &PointerPreflightInput {
+                    window,
+                    points: vec![(x, y)],
+                    expected_window_bounds: req.expected_window_bounds,
+                    expected_element_bounds: req.node_bounds,
+                    live_element_bounds: None,
+                    bounds_tolerance_px: req
+                        .bounds_tolerance_px
+                        .unwrap_or(DEFAULT_BOUNDS_TOLERANCE_PX),
+                },
+            );
+            if !report.ok {
+                return Err(HelperError::preflight(&report));
+            }
+            let ix = x.round() as i16;
+            let iy = y.round() as i16;
+            let _ = conn.xtest_fake_input(6, 0, 0, root, ix, iy, 0);
+            let _ = conn.flush();
+            Ok(json!({
+                "ok": true,
+                "delivery": req.delivery,
+                "route": "xtest",
+                "point": { "x": x, "y": y },
+                "preflight": report.summary_json(),
+            }))
         }
         "scroll" => {
             let (x, y) = req
@@ -1426,7 +1553,27 @@ fn x11_dispatch_input(
                 .zip(req.y)
                 .or_else(|| req.node_bounds.filter(|b| b.is_valid()).map(Rect::center))
                 .unwrap_or_else(|| window.bounds.center());
-            x11_verify_foreground_point(&conn, root, window, x, y, display.is_some())?;
+            let probe = X11PreflightProbe {
+                conn: &conn,
+                root,
+                isolated: display.is_some(),
+            };
+            let report = evaluate_pointer_preflight(
+                &probe,
+                &PointerPreflightInput {
+                    window,
+                    points: vec![(x, y)],
+                    expected_window_bounds: req.expected_window_bounds,
+                    expected_element_bounds: req.node_bounds,
+                    live_element_bounds: None,
+                    bounds_tolerance_px: req
+                        .bounds_tolerance_px
+                        .unwrap_or(DEFAULT_BOUNDS_TOLERANCE_PX),
+                },
+            );
+            if !report.ok {
+                return Err(HelperError::preflight(&report));
+            }
             let ix = x.round() as i16;
             let iy = y.round() as i16;
             let _ = conn.xtest_fake_input(6, 0, 0, root, ix, iy, 0);
@@ -1440,7 +1587,33 @@ fn x11_dispatch_input(
                 let _ = conn.xtest_fake_input(5, button, 0, root, ix, iy, 0);
                 let _ = conn.flush();
             }
-            Ok(json!({ "ok": true, "delivery": req.delivery, "route": "xtest_scroll" }))
+            Ok(json!({
+                "ok": true,
+                "delivery": req.delivery,
+                "route": "xtest_scroll",
+                "preflight": report.summary_json(),
+            }))
+        }
+        "key" | "type" | "fill" | "invoke_menu" => {
+            let probe = X11PreflightProbe {
+                conn: &conn,
+                root,
+                isolated: display.is_some(),
+            };
+            let report = evaluate_focus_preflight(
+                &probe,
+                &FocusPreflightInput {
+                    window,
+                    action_kind: &req.kind,
+                },
+            );
+            if !report.ok {
+                return Err(HelperError::preflight(&report));
+            }
+            Err(HelperError::unsupported(format!(
+                "Linux X11 action '{}' requires AT-SPI2 semantic support or foreground XTest",
+                req.kind
+            )))
         }
         other => Err(HelperError::unsupported(format!(
             "Linux X11 action '{other}' requires AT-SPI2 semantic support or foreground XTest"

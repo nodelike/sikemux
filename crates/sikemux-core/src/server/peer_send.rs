@@ -392,10 +392,13 @@ pub(crate) async fn send_frame_to_host(
     host: &str,
     frame: &PeerSay,
 ) -> SendOutcome {
-    let Some(endpoint) = core.remote().endpoint() else {
+    let Some((server, _)) = core.servers().for_org_str(org) else {
         return SendOutcome::Unreachable;
     };
-    let Ok(addr) = crate::server::hosts::addr_of(core, host, &[]) else {
+    let Some(endpoint) = server.remote.endpoint() else {
+        return SendOutcome::Unreachable;
+    };
+    let Ok(addr) = crate::server::hosts::addr_of_on(&server.remote, host, &[]) else {
         return SendOutcome::Unreachable;
     };
     let request = PeerTicketRequest {
@@ -499,7 +502,11 @@ pub(crate) async fn flush_outbox(core: &Arc<Core>, org: Option<&str>, member: Op
             QueuedKind::WorkStatus { status } => {
                 let mut status = status.clone();
                 if status.sender_host.is_empty() {
-                    if let Some(host_id) = core.remote().core_id() {
+                    if let Some(host_id) = core
+                        .servers()
+                        .for_org_str(&entry.org)
+                        .and_then(|(server, _)| server.remote.core_id())
+                    {
                         status.sender_host = host_id;
                     }
                 }

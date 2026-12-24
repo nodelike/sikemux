@@ -1,15 +1,13 @@
-//! A run of tool calls in a chat: each call's row as the core worked it out,
-//! and what the call changed or printed once the reader opens it.
+//! A chat's tool calls: each one as the trace draws its line, and what the call changed or
+//! printed once the reader opens it.
 
 use crate::ui::Clicks;
 use sikemux_view::chat::ToolStatus;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::time::Instant;
 
 use gpui::{Context, Render};
 use gpui_kit::prelude::FluentBuilder;
-use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
     div, px, relative, AnyElement, App, ClipboardItem, Div, ElementId, FontWeight, HighlightStyle,
     Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement, ScrollHandle, SharedString,
@@ -19,7 +17,7 @@ use gpui_transcript::{FileKind, FilePress};
 use sikemux_view::chat::{
     ChatPart, DiffLine, DiffSummary, NamedAgent, OutputPage, OutputSummary, RememberedDetail,
     RememberedKind, TeammateAskDetail, TeammateAskRow, TeammateAskStatus, ToolAction, ToolCall,
-    ToolDetail, ToolIntent, ToolRow,
+    ToolDetail, ToolFamily, ToolIntent, ToolRow,
 };
 
 use super::Drawn;
@@ -27,9 +25,7 @@ use crate::core::ChatAsk;
 use crate::icons::Icon;
 use crate::motion;
 use crate::picture::{self, Picture};
-use crate::theme::{
-    self, Tokens, SPACE_0, SPACE_1, SPACE_1H, SPACE_2, TEXT_2XS, TEXT_3XS, TEXT_XS,
-};
+use crate::theme::{self, Tokens, SPACE_1, SPACE_1H, SPACE_2, TEXT_2XS, TEXT_3XS, TEXT_XS};
 use crate::ui;
 use crate::ui::clock::{self, Slot};
 use crate::ui::shimmer::shimmer;
@@ -47,8 +43,6 @@ const MONO_CHAR: f32 = 6.6;
 /// What the reader opened among a chat's tool calls, and what the core sent of each one opened.
 #[derive(Default)]
 pub struct Opened {
-    /// Runs the reader opened or closed, by their first call's part.
-    runs: HashMap<String, bool>,
     /// Calls the reader opened, by call.
     calls: HashSet<String>,
     /// Outputs shown whole and diffs shown with every unchanged line, by call.
@@ -67,11 +61,6 @@ struct Asked {
 }
 
 impl Opened {
-    /// Whether the reader opened or closed the run starting at `head`, if they touched it.
-    pub fn run_open(&self, head: &str) -> Option<bool> {
-        self.runs.get(head).copied()
-    }
-
     /// The open call this part is, when its detail was asked for before it ended, to ask again.
     pub fn stale(&self, part: &ChatPart) -> Option<String> {
         let ChatPart::Tool { tool, ended_at, .. } = part else {
@@ -300,213 +289,6 @@ fn chevron(id: impl Into<SharedString>, open: bool, tint: Hsla) -> impl IntoElem
     )
 }
 
-/// The calls a run has drawn, and those that joined it since it first drew, with when.
-/// A run first drawn live with one call has just come into the chat itself.
-struct Arrivals {
-    seen: HashSet<String>,
-    run: Option<Instant>,
-    calls: Vec<(String, Instant)>,
-}
-
-/// Whether the run `key` is still coming into the chat, and which of its calls are still
-/// coming into it. A run drawn again, as when scrolled back to, only shows.
-fn arrivals(
-    key: &str,
-    calls: &[Call],
-    live: bool,
-    window: &mut Window,
-    cx: &mut App,
-) -> (bool, HashSet<String>) {
-    let lasts = motion::ROW_ARRIVAL.lasts();
-    let now = Instant::now();
-    let state = window.use_keyed_state(
-        ElementId::Name(format!("run-arrivals:{key}").into()),
-        cx,
-        |_, _| Arrivals {
-            seen: calls
-                .iter()
-                .map(|call| call.tool.tool_call_id.clone())
-                .collect(),
-            run: (live && calls.len() == 1).then_some(now),
-            calls: Vec::new(),
-        },
-    );
-    state.update(cx, |arrivals, _| {
-        let run = arrivals.run.is_some_and(|at| at.elapsed() < lasts);
-        for call in calls {
-            let id = &call.tool.tool_call_id;
-            if arrivals.seen.insert(id.clone()) && !run {
-                arrivals.calls.push((id.clone(), now));
-            }
-        }
-        arrivals.calls.retain(|(_, at)| at.elapsed() < lasts);
-    });
-    let arrivals = state.read(cx);
-    let run = arrivals.run.is_some_and(|at| at.elapsed() < lasts);
-    let calls = arrivals.calls.iter().map(|(id, _)| id.clone()).collect();
-    (run, calls)
-}
-
-/// A run of calls: a line counting them and how long they took, and while the
-/// agent is still adding to it, or the reader opened it, each call's row.
-pub fn run(
-    message: &str,
-    parts: &[&ChatPart],
-    named: &[NamedAgent],
-    live: bool,
-    looks: &Drawn,
-    window: &mut Window,
-    cx: &mut App,
-) -> AnyElement {
-    let calls: Vec<Call> = parts.iter().filter_map(|part| Call::of(part)).collect();
-    let Some(first) = parts.first() else {
-        return div().into_any_element();
-    };
-    let current = calls.iter().find(|call| call.running());
-    let key = first.id().to_owned();
-    let (run_arrives, arriving) = arrivals(&key, &calls, live, window, cx);
-    let spent: u64 = calls.iter().map(Call::took).sum();
-    let open = looks
-        .reading
-        .tools
-        .runs
-        .get(&key)
-        .copied()
-        .unwrap_or(live || current.is_some());
-    let count: u64 = calls.iter().map(|call| call.tool.row.calls()).sum();
-    let said = current.and_then(|call| call.tool.description.clone());
-    let calls_said = match count {
-        1 => t!("1 tool call").to_owned(),
-        count => t!("{count} tool calls", count = count),
-    };
-    let aria = SharedString::from(calls_said.clone());
-    let label = match (&said, current.is_some()) {
-        (Some(said), _) => div()
-            .min_w_0()
-            .text_size(crate::theme::ui_text(TEXT_XS))
-            .child(shimmer(format!("run:{key}:said"), said.clone())),
-        (None, true) => div()
-            .min_w_0()
-            .child(shimmer(format!("run:{key}:calls"), calls_said)),
-        (None, false) => div()
-            .min_w_0()
-            .truncate()
-            .text_color(looks.quiet)
-            .child(calls_said),
-    };
-    let time = match current {
-        Some(call) => Some(running_for(
-            format!("run-seconds:{key}"),
-            call.started.unwrap_or_else(time::now_ms),
-            spent,
-        )),
-        None => (spent > 0).then(|| time::took(spent).into_any_element()),
-    };
-    let time = time.map(|time| settled(format!("run-time:{key}"), current.is_some(), time));
-    let (reader, hover, ink) = (looks.reader.clone(), looks.hover, looks.ink);
-    let sum = div()
-        .id(SharedString::from(format!("run:{key}")))
-        .role(gpui::Role::Button)
-        .aria_label(aria)
-        .test_support()
-        .h(px(22.))
-        .ml(px(-6.))
-        .px(SPACE_1H)
-        .flex()
-        .items_center()
-        .gap(SPACE_2)
-        .max_w_full()
-        .font_family(theme::ui_font())
-        .rounded(theme::radius_2())
-        .cursor_pointer()
-        .hover(move |sum| sum.bg(hover).text_color(ink))
-        .child(label)
-        .when(said.is_some() && count > 1, |sum| {
-            sum.child(
-                div()
-                    .flex_none()
-                    .text_color(looks.faint)
-                    .child(t!("{count} calls", count = count)),
-            )
-        })
-        .children(time.map(|time| {
-            div()
-                .flex_none()
-                .font_family(theme::mono_font())
-                .text_color(looks.quiet)
-                .child(time)
-        }))
-        .child(div().flex_none().opacity(0.7).child(chevron(
-            format!("run-chevron:{key}"),
-            open,
-            looks.quiet,
-        )))
-        .clicks({
-            let key = key.clone();
-            move |_, _, cx| {
-                reader.update(cx, |reading, cx| {
-                    reading.tools.runs.insert(key.clone(), !open);
-                    cx.notify();
-                })
-            }
-        });
-    let kind = calls
-        .iter()
-        .map(|call| word(&call.tool.row).chars().count())
-        .max()
-        .unwrap_or(4)
-        .clamp(4, 16);
-    let shown = motion::fold_share(
-        ElementId::Name(format!("run-fold:{key}").into()),
-        open,
-        window,
-        cx,
-    );
-    let body = (shown > 0.).then(|| {
-        let rows = calls.iter().enumerate().map(|(ix, call)| {
-            let row = row(
-                message,
-                call,
-                named,
-                ix + 1 == calls.len(),
-                kind,
-                looks,
-                window,
-                cx,
-            );
-            let id = &call.tool.tool_call_id;
-            if !arriving.contains(id) {
-                return row;
-            }
-            let key = SharedString::from(format!("call-arrive:{id}"));
-            motion::arriving(key, motion::ROW_ARRIVAL, row).into_any_element()
-        });
-        let rows = div()
-            .ml(SPACE_1H)
-            .py(SPACE_0)
-            .flex()
-            .flex_col()
-            .children(rows);
-        motion::folded(
-            ElementId::Name(format!("run-body:{key}").into()),
-            shown,
-            rows,
-            window,
-            cx,
-        )
-    });
-    let run = div()
-        .font_family(theme::mono_font())
-        .text_size(crate::theme::ui_text(TEXT_2XS))
-        .child(div().flex().child(sum))
-        .children(body);
-    if !run_arrives {
-        return run.into_any_element();
-    }
-    let key = SharedString::from(format!("run-arrive:{key}"));
-    motion::arriving(key, motion::ROW_ARRIVAL, run).into_any_element()
-}
-
 /// Opens a call's detail or closes it, asking the core for it the first time.
 fn toggle_detail(
     call: &Call,
@@ -563,130 +345,112 @@ fn opened_detail(
     })
 }
 
-/// One call: a tick off the run's spine, its icon and word in the colour of what
-/// it did, what it was about, and how long it took, opening onto its detail.
-#[allow(clippy::too_many_arguments)]
-fn row(
+/// What a click on a call's line does.
+pub(super) type Press = Box<dyn Fn(&gpui_kit::ClickEvent, &mut Window, &mut App)>;
+
+/// A call as the trace draws it on one flat line: its icon and its word in the colour of what
+/// it did, what it was about, what stands at its end, the click that opens it when it has more
+/// to show, and its detail while the reader has it open.
+pub(super) struct Flat {
+    pub(super) icon: AnyElement,
+    pub(super) tint: Hsla,
+    pub(super) verb: String,
+    /// The tool it was, which its icon alone shows: said when pointed at, and to a reader.
+    pub(super) family: String,
+    /// What it was about, in words.
+    pub(super) about: String,
+    pub(super) target: Option<Div>,
+    /// What a teammate's ask came to and how much the call changed, before its time.
+    pub(super) ends: Vec<AnyElement>,
+    pub(super) times: Option<u64>,
+    /// How long it took, a clock while it runs, or that it was stopped.
+    pub(super) time: Option<AnyElement>,
+    pub(super) toggle: Option<Press>,
+    pub(super) detail: Option<AnyElement>,
+}
+
+pub(super) fn flat(
     message: &str,
-    call: &Call,
+    part: &ChatPart,
     named: &[NamedAgent],
-    last: bool,
-    kind: usize,
     looks: &Drawn,
     window: &mut Window,
     cx: &mut App,
-) -> AnyElement {
-    let id = call.tool.tool_call_id.clone();
+) -> Option<Flat> {
+    let call = Call::of(part)?;
+    let id = &call.tool.tool_call_id;
     let row = &call.tool.row;
+    let tint = tint(&call, looks);
     let running = call.running();
     let opens = call.opens();
-    let open = opens && looks.reading.tools.calls.contains(&id);
-    let tint = tint(call, looks);
-    let target = (!row.target.is_empty()).then(|| target(row, named, running, &id, looks, cx));
-    let elapsed = if call.status() == ToolStatus::Cancelled {
+    let open = opens && looks.reading.tools.calls.contains(id);
+    let time = if call.status() == ToolStatus::Cancelled {
         Some(t!("stopped").into_any_element())
     } else if running {
         call.started
             .map(|started| running_for(format!("call-seconds:{id}"), started, 0))
     } else {
-        call.ended
-            .zip(call.started)
-            .map(|(ended, started)| time::took(ended.saturating_sub(started)).into_any_element())
+        super::trace::took(call.took()).map(IntoElement::into_any_element)
     };
-    let elapsed = elapsed.map(|elapsed| settled(format!("call-time:{id}"), running, elapsed));
-    let quiet = call.diff.is_none() && call.status() != ToolStatus::Failed;
-    let group = SharedString::from(format!("tool:{id}"));
-    let ask_status = row
+    let ask = row
         .teammate_ask
         .as_ref()
         .and_then(|ask| teammate_ask_tag(ask, cx));
-    let end = div()
-        .flex()
-        .items_center()
-        .gap(px(7.))
-        .text_size(crate::theme::ui_text(TEXT_3XS))
-        .text_color(looks.quiet)
-        .children(ask_status)
-        .children(call.diff.map(|diff| {
-            div()
-                .flex()
-                .gap(px(5.))
-                .child(
-                    div()
-                        .text_color(looks.tints.added)
-                        .child(format!("+{}", diff.adds)),
-                )
-                .child(
-                    div()
-                        .text_color(looks.tints.deleted_line)
-                        .child(format!("−{}", diff.dels)),
-                )
-        }))
-        .children(row.times.map(|times| format!("×{times}")))
-        .children(elapsed)
-        .when(opens, |end| {
-            let shown = div()
-                .opacity(if quiet && !open {
-                    0.
-                } else if open {
-                    1.
-                } else {
-                    0.55
-                })
-                .child(chevron(format!("call-chevron:{id}"), open, looks.quiet));
-            end.child(shown.group_hover(group.clone(), |chevron| chevron.opacity(0.55)))
-        });
-    let line = div()
-        .relative()
-        .h(px(22.))
-        .pr(SPACE_1H)
-        .flex()
-        .items_center()
-        .gap(SPACE_2)
-        .max_w_full()
-        .child(div().w(px(9.)).flex_none())
-        .child(
-            div()
-                .absolute()
-                .top_0()
-                .bottom_0()
-                .left(px(13.))
-                .right_0()
-                .rounded(theme::radius_2())
-                .when(opens, |fill| {
-                    fill.group_hover(group.clone(), |fill| fill.bg(looks.hover))
-                }),
-        )
-        .child(
-            div()
-                .w(px(16.))
-                .flex_none()
-                .flex()
-                .justify_center()
-                .child(ui::picture(icon(call), 11., tint)),
-        )
-        .child(
-            div()
-                .w(px(kind as f32 * MONO_CHAR + 1.))
-                .flex_none()
-                .truncate()
-                .text_color(tint)
-                .child(word(row).to_owned()),
-        )
-        .children(target)
-        .child(end);
-    let toggle = toggle_detail(call, looks);
-    let node = div()
-        .id(group.clone())
-        .group(group)
-        .relative()
-        .flex()
-        .flex_col()
-        .child(spine(last, looks))
-        .child(line)
-        .when(opens, |node| node.clicks(toggle));
-    let node = node.children(opened_detail(message, call, open, looks, window, cx));
-    node.into_any_element()
+    let diff = call.diff.map(|diff| {
+        div()
+            .flex()
+            .gap(px(5.))
+            .child(
+                div()
+                    .text_color(looks.tints.added)
+                    .child(format!("+{}", diff.adds)),
+            )
+            .child(
+                div()
+                    .text_color(looks.tints.deleted_line)
+                    .child(format!("−{}", diff.dels)),
+            )
+            .into_any_element()
+    });
+    Some(Flat {
+        icon: ui::picture(icon(&call), 11., tint),
+        tint,
+        verb: word(row).to_owned(),
+        family: family(row),
+        about: row.target.clone(),
+        target: (!row.target.is_empty()).then(|| target(row, named, running, id, looks, cx)),
+        ends: ask.into_iter().chain(diff).collect(),
+        times: row.times.map(u64::from),
+        time: time.map(|time| settled(format!("call-time:{id}"), running, time)),
+        toggle: opens.then(|| Box::new(toggle_detail(&call, looks)) as Press),
+        detail: opens
+            .then(|| opened_detail(message, &call, open, looks, window, cx))
+            .flatten(),
+    })
+}
+
+/// The tool a call was, in a word: the plugin or server it came from, or the kind of work.
+fn family(row: &ToolRow) -> String {
+    let named = |name: &Option<String>| name.clone().filter(|name| !name.is_empty());
+    if let Some(plugin) = named(&row.plugin) {
+        return plugin.trim_start_matches("sikemux.").to_owned();
+    }
+    let said = match row.family {
+        ToolFamily::Shell => t!("shell"),
+        ToolFamily::Browser => t!("browser"),
+        ToolFamily::Files => t!("files"),
+        ToolFamily::Agents => t!("agents"),
+        ToolFamily::Waiting => t!("waiting"),
+        ToolFamily::Git => "git",
+        ToolFamily::Ops => t!("ops"),
+        ToolFamily::Trackers => t!("trackers"),
+        ToolFamily::Simulator => t!("simulator"),
+        ToolFamily::Web => t!("web"),
+        ToolFamily::Housekeeping | ToolFamily::Other => {
+            return named(&row.server).unwrap_or_else(|| t!("tool").to_owned())
+        }
+    };
+    said.to_owned()
 }
 
 /// A pill for each agent a call reached, when every one is an agent the core knows.
@@ -741,6 +505,7 @@ fn agent_pills(
     cx: &App,
 ) -> Option<Div> {
     let pills = agents_reached(row, named, TEXT_2XS, looks, cx)?;
+    let wraps = pills.len() > 1;
     let started = row.intent == ToolIntent::Start;
     let words = |said: Div| match started {
         true => said
@@ -749,7 +514,7 @@ fn agent_pills(
         false => said,
     };
     let detail = row.detail.clone().map(|detail| {
-        let said = words(div().ml(px(MONO_CHAR)).min_w_0().truncate());
+        let said = words(div().ml(px(MONO_CHAR)).min_w_0().max_w_full().truncate());
         match (started, running) {
             (true, true) => said.child(shimmer(format!("target:{id}:task"), detail)),
             (true, false) => said.text_color(looks.ink).child(detail),
@@ -762,16 +527,26 @@ fn agent_pills(
             .text_color(looks.quiet)
             .child(format!("· {}", ui::model_name(model)))
     });
-    Some(
+    let group = if wraps {
         div()
             .min_w_0()
+            .min_h(px(22.))
+            .py(px(3.))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_x(px(4.))
+            .gap_y(px(3.))
+    } else {
+        div()
+            .min_w_0()
+            .h(px(22.))
+            .overflow_hidden()
             .flex()
             .items_center()
             .gap(px(4.))
-            .children(pills)
-            .children(detail)
-            .children(model),
-    )
+    };
+    Some(group.children(pills).children(detail).children(model))
 }
 
 /// Where the call reached, in its row: a file it names opens as a file the chat names does,
@@ -797,7 +572,10 @@ fn target(
     if running && !text.is_empty() {
         return div()
             .min_w_0()
+            .h(px(22.))
+            .overflow_hidden()
             .flex()
+            .items_center()
             .child(shimmer(format!("target:{id}:live"), text.to_owned()));
     }
     let (bench, agent) = (looks.bench.clone(), looks.agent.clone());
@@ -830,9 +608,12 @@ fn target(
         .path
         .as_deref()
         .and_then(|path| looks.files.borrow().resolve(path));
+    // GPUI only ellipsizes text inside a block container with min-width: 0, not direct
+    // text children of a flex row, so each text span wraps in its own truncating block.
     let line = div()
         .min_w_0()
-        .truncate()
+        .h(px(22.))
+        .overflow_hidden()
         .flex()
         .items_center()
         .text_color(ink)
@@ -842,16 +623,28 @@ fn target(
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_default();
             div()
+                .flex_none()
                 .mr(px(5.))
                 .child(crate::file_icons::glyph(&name, 12., cx))
         }));
     let line = match opens {
-        Some((range, open)) => line
-            .child(text.get(..range.start).unwrap_or_default().to_owned())
+        Some((range, open)) => {
+            let before = text.get(..range.start).unwrap_or_default();
+            let link = text.get(range.clone()).unwrap_or_default();
+            let after = text.get(range.end..).unwrap_or_default();
+            line.when(!before.is_empty(), |line| {
+                line.child(
+                    div()
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .child(before.to_owned()),
+                )
+            })
             .child(
                 div()
                     .id(SharedString::from(format!("target:{id}")))
-                    .flex_none()
+                    .min_w_0()
+                    .truncate()
                     .text_color(looks.accent)
                     .hover(|link| link.underline())
                     .clicks({
@@ -870,14 +663,19 @@ fn target(
                         cx.stop_propagation();
                         open(FilePress::Menu(event.position), window, cx);
                     })
-                    .child(text.get(range.clone()).unwrap_or_default().to_owned()),
+                    .child(link.to_owned()),
             )
-            .child(text.get(range.end..).unwrap_or_default().to_owned()),
-        None => line.child(text.to_owned()),
+            .when(!after.is_empty(), |line| {
+                line.child(div().min_w_0().truncate().child(after.to_owned()))
+            })
+        }
+        None => line.child(div().min_w_0().truncate().child(text.to_owned())),
     };
     line.children(row.detail.clone().map(|detail| {
         div()
             .ml(px(MONO_CHAR))
+            .min_w_0()
+            .truncate()
             .text_color(looks.quiet)
             .child(detail)
     }))
@@ -907,48 +705,6 @@ fn copy(id: String, label: &'static str, text: String) -> ui::IconButton {
             cx.stop_propagation();
             cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
         })
-}
-
-/// The run's spine down the left of a row, and the tick that joins the row to it;
-/// the last row's turns the corner instead.
-pub(super) fn spine(last: bool, looks: &Drawn) -> Div {
-    let (spine, tick) = (looks.tints.spine, looks.tints.tick);
-    if last {
-        return div()
-            .absolute()
-            .top_0()
-            .left_0()
-            .w(px(9.))
-            .h(px(11.5))
-            .border_l(crate::theme::border())
-            .border_b(crate::theme::border())
-            .border_color(spine)
-            .rounded_bl(px(4.));
-    }
-    div()
-        .absolute()
-        .top_0()
-        .bottom_0()
-        .left_0()
-        .w(px(9.))
-        .child(
-            div()
-                .absolute()
-                .top_0()
-                .bottom_0()
-                .left_0()
-                .w(px(1.))
-                .bg(spine),
-        )
-        .child(
-            div()
-                .absolute()
-                .top(px(11.))
-                .left_0()
-                .w(px(9.))
-                .h(px(1.))
-                .bg(tick),
-        )
 }
 
 /// What an opened call did: its change, the command and what it printed, or why it failed.
@@ -1057,6 +813,7 @@ fn teammate_ask_target(ask: &TeammateAskRow, looks: &Drawn, cx: &App) -> Option<
         div()
             .flex_1()
             .min_w_0()
+            .h(px(22.))
             .flex()
             .items_center()
             .gap(px(10.))

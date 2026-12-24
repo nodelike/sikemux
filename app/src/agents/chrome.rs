@@ -119,13 +119,20 @@ pub(super) fn pages(bench: &Workbench, cx: &mut Context<Workbench>) -> impl Into
             TabRailPage::Agents,
             cx,
         ))
-        .child(page(
-            "page-terminals",
-            Icon::Terminal,
-            t!("Terminals").into(),
-            TabRailPage::Terminals,
-            cx,
-        ))
+        .child(
+            div()
+                .relative()
+                .child(page(
+                    "page-terminals",
+                    Icon::Terminal,
+                    t!("Terminals").into(),
+                    TabRailPage::Terminals,
+                    cx,
+                ))
+                .when(super::terminal_pages::any_failed(bench), |page| {
+                    page.child(ui::corner_dot(Tokens::get(cx).danger, cx))
+                }),
+        )
         .child(page(
             "page-files",
             Icon::File,

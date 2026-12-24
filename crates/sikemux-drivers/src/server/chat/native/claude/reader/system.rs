@@ -13,6 +13,7 @@ use crate::server::activity_log::{Compaction, ModelCall};
 
 use super::super::super::super::cap;
 use super::super::super::super::states::{self, Task as TaskState};
+use super::super::super::pending::Purpose;
 use super::super::super::session::TurnEnd;
 use super::super::failure;
 use super::super::messages::{CompactMetadata, System, SystemEvent, TurnResult};
@@ -25,18 +26,22 @@ impl Reader {
             self.learn_windows(usage);
             if let Some(size) = self.window_of(usage) {
                 self.data.size = size;
-                self.data.window =
-                    cap::claude_compact_window(self.data.model.as_deref(), Some(size));
+                self.data.window = self.compact_window(self.data.model.as_deref(), Some(size));
                 self.sink.context_window(size);
             }
         }
         self.data.cost = result.total_cost_usd.or(self.data.cost);
         self.tell_usage();
+        self.ask_compact_threshold();
         self.tally(result);
         let answers = result.user_message_uuid.as_deref();
         let quiet = {
             let mut shared = self.shared.locked();
-            let quiet = answers.is_some() && shared.quiet.as_deref() == answers;
+            let quiet = shared.quiet.is_some()
+                && match answers {
+                    Some(uuid) => shared.quiet.as_deref() == Some(uuid),
+                    None => shared.turn.is_none(),
+                };
             if quiet {
                 shared.quiet = None;
                 if std::mem::take(&mut shared.hushed) {
@@ -136,16 +141,34 @@ impl Reader {
         self.data.calls.push(call);
     }
 
+    pub(super) fn ask_compact_threshold(&self) {
+        let _ = self.control.send_for(
+            json!({ "subtype": "get_context_usage", "detail": "summary" }),
+            Purpose::Usage,
+        );
+    }
+
+    pub(super) fn compact_threshold_said(&mut self, usage: &Value) {
+        let threshold = (usage.get("isAutoCompactEnabled") == Some(&json!(true)))
+            .then(|| usage.get("autoCompactThreshold").and_then(Value::as_u64))
+            .flatten();
+        if threshold.is_some() && threshold != self.data.compact_threshold {
+            self.data.compact_threshold = threshold;
+            self.tell_usage();
+        }
+    }
+
     pub(super) fn tell_usage(&self) {
         let Some(used) = self.data.used else {
             return;
         };
         let mut update = sikemux_fold::update::usage(used, self.data.size);
         if let Some(fields) = update.as_object_mut() {
-            fields.insert(
-                "compactAt".to_owned(),
-                json!(cap::compact_at(self.data.size, self.data.window)),
-            );
+            let compact_at = self
+                .data
+                .compact_threshold
+                .unwrap_or_else(|| cap::compact_at(self.data.size, self.data.window));
+            fields.insert("compactAt".to_owned(), json!(compact_at));
             if let Some(cost) = self.data.cost {
                 fields.insert(
                     "cost".to_owned(),
@@ -207,6 +230,18 @@ impl Reader {
         self.sink.session_used(calls, compactions);
     }
 
+    /// The first turn after a start or a switch says which model the picked name runs.
+    fn learn_name(&self, model: Option<&str>) {
+        let picked = self.shared.locked().picked.take();
+        if let (Some(account), Some(picked), Some(model)) =
+            (self.data.account.as_deref(), picked, model)
+        {
+            if !claude_model::names_long_window(&picked) {
+                claude_windows::learn_name(account, &picked, claude_model::api_name(model));
+            }
+        }
+    }
+
     fn learn_windows(&self, usage: &Map<String, Value>) {
         let Some(account) = self.data.account.as_deref() else {
             return;
@@ -247,8 +282,12 @@ impl Reader {
             SystemEvent::SessionStateChanged { state } if state.as_deref() == Some("idle") => {
                 self.idle()
             }
-            SystemEvent::Init { capabilities } => {
+            SystemEvent::Init {
+                capabilities,
+                model,
+            } => {
                 self.apps.started_turn(&capabilities);
+                self.learn_name(model.as_deref());
                 if !self.quiet() {
                     self.sink.work_started();
                 }

@@ -14,6 +14,7 @@ pub(crate) fn lead_answered(
     let Some(question) = core.harness().questions.take_answered(lead, agent_id, id) else {
         return;
     };
+    crate::server::board::on_ask_answered(core, &question.project, question.task_id, &question.id);
     crate::server::board::goal::keep_settled(
         core,
         crate::server::board::goal::Settled {
@@ -80,8 +81,13 @@ pub(crate) async fn answer_from_client(
     params: AnswersParams,
 ) -> crate::server::CoreResult<()> {
     let mut fallback = Vec::new();
+    let mut answered_via_calls = HashSet::new();
     for mut given in params.answers {
+        if answered_via_calls.contains(&given.id) {
+            continue;
+        }
         if let Some(call) = super::person_calls::asked_by(core, &given.id) {
+            let covered = core.person_calls().questions_of(&call.id);
             given.written_out();
             let option = given
                 .choice
@@ -96,6 +102,7 @@ pub(crate) async fn answer_from_client(
                 ..sikemux_view::calls::AnswerCallParams::default()
             };
             super::person_calls::answer(core, peer, answer_params).await?;
+            answered_via_calls.extend(covered);
         } else {
             fallback.push(given);
         }
@@ -151,7 +158,7 @@ pub(crate) async fn answer_all(core: &Arc<Core>, mut params: AnswersParams) -> R
                 .open
                 .iter()
                 .find(|question| question.id == given.id)
-                .ok_or("That question has been answered already")?;
+                .ok_or(sikemux_calls::questions::ALREADY_ANSWERED)?;
             let text = answer_text(question, &given)?;
             let held = (state.open.iter())
                 .filter(|open| question.holds.contains(&open.id))
@@ -188,6 +195,14 @@ pub(crate) async fn answer_all(core: &Arc<Core>, mut params: AnswersParams) -> R
         core.harness().questions.changed(&mut state);
         taken
     };
+    for (question, ..) in &taken {
+        crate::server::board::on_ask_answered(
+            core,
+            &question.project,
+            question.task_id,
+            &question.id,
+        );
+    }
     let reopen = |questions: Vec<Question>| {
         let mut state = core.harness().questions.state.locked();
         state.answered.retain(|answered| {
@@ -195,8 +210,22 @@ pub(crate) async fn answer_all(core: &Arc<Core>, mut params: AnswersParams) -> R
                 .iter()
                 .any(|question| question.id == answered.question.id)
         });
+        let relink: Vec<(String, u64, String)> = questions
+            .iter()
+            .filter_map(|question| {
+                Some((
+                    question.project.clone(),
+                    question.task_id?,
+                    question.id.clone(),
+                ))
+            })
+            .collect();
         state.open.extend(questions);
         core.harness().questions.changed(&mut state);
+        drop(state);
+        for (project, task_id, ask_id) in relink {
+            crate::server::board::link_ask(core, &project, task_id, &ask_id);
+        }
     };
     // Each answer as the asker gets it, with what was done about it when that is not the answer itself.
     let mut letters: Vec<Letter> = Vec::new();
@@ -532,6 +561,8 @@ mod answer_integrity_tests {
             relay_taken: false,
             undelivered: None,
             dialog: None,
+            task_id: None,
+            work_id: None,
         };
         let mut state = core.harness().questions.state.locked();
         state.open.push(question);

@@ -215,7 +215,15 @@ export function stashRoutes({
       const row = await ownedItem(db, c.get("identity").userId, itemId(c));
       if (row.size === null || row.name === null || row.mime === null)
         throw notFound("That item has no file.");
-      const stream = await stored().read(row.id, c.get("log"));
+      const stream = await stored().read(
+        row.id,
+        c.get("log"),
+        c.req.raw.signal,
+      );
+      if (c.req.raw.signal.aborted) {
+        await stream?.cancel().catch(() => {});
+        return new Response(null, { status: 499 });
+      }
       if (!stream) {
         c.get("log").error({ id: row.id }, "a stashed item's file is missing");
         throw notFound("That item's file is gone.");

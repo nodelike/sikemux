@@ -1,12 +1,10 @@
-import type { useAuth } from "@clerk/react";
 import { TRY_AGAIN } from "./shared/account/account";
 import { answerProblem, ApiProblem, connectApi } from "./shared/account/api";
 
+import type { GetToken } from "./auth/context.tsx";
 import { config } from "./config.ts";
 
 const OFFLINE = "Can't reach Sikemux. Check your connection and try again.";
-
-type GetToken = ReturnType<typeof useAuth>["getToken"];
 
 /** A token for the API, or a problem asking the person to sign in again to do `what`. */
 export async function signedInToken(

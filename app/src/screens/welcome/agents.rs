@@ -143,7 +143,7 @@ pub(super) fn tile_state(bench: &Workbench, agent: &Found, t: &Tokens) -> TileSt
                 ),
             },
         ),
-        AgentStatus::SignedOut => (
+        AgentStatus::SignedOut { .. } => (
             t!("Signed out"),
             DENSITY_SIGNED_OUT,
             match next {
@@ -234,7 +234,7 @@ fn agent_tile(
         opacity: match agent.status {
             AgentStatus::Ready { .. } => 0.74,
             AgentStatus::Unknown => 0.6,
-            AgentStatus::SignedOut => 0.5,
+            AgentStatus::SignedOut { .. } => 0.5,
             _ => 0.44,
         } * fit.min(1.)
             * welcome_fade,

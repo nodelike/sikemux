@@ -12,6 +12,7 @@ pub enum AgentKind {
     Omp,
     Grok,
     Antigravity,
+    Empryo,
     Muse,
 }
 
@@ -154,6 +155,12 @@ pub enum Latest {
     Npm(&'static str),
     /// Its own arguments that print JSON naming the newest release as `latestVersion`.
     Command(&'static [&'static str]),
+    /// A JSON endpoint naming the newest release in `field`, with `{os}`, `{arch}`, and
+    /// `{platform}` (`{os}_{arch}`) expanded for this host.
+    JsonUrl {
+        url: &'static str,
+        field: &'static str,
+    },
 }
 
 pub enum ProviderUse {
@@ -490,7 +497,10 @@ pub const AGENTS: &[AgentEntry] = &[
         },
         chat: Some(ChatDriver::Pi),
         providers: Some(ProviderUse::Reads),
-        routed: None,
+        routed: Some(Routed {
+            api: RoutedApi::Chat,
+            rank: 4,
+        }),
     },
     AgentEntry {
         kind: "opencode",
@@ -535,7 +545,7 @@ pub const AGENTS: &[AgentEntry] = &[
         providers: Some(ProviderUse::Reads),
         routed: Some(Routed {
             api: RoutedApi::Chat,
-            rank: 4,
+            rank: 5,
         }),
     },
     AgentEntry {
@@ -679,7 +689,7 @@ pub const AGENTS: &[AgentEntry] = &[
         login: Some(&["acp", "--login"]),
         update: Some(&["update"]),
         models_since: &[],
-        latest: None,
+        latest: Some(Latest::JsonUrl { url: "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/{platform}.json", field: "version" }),
         probe: &["--version"],
         install_paths: &["~/.local/bin/agy"],
         git_shim_args: &[],
@@ -713,8 +723,56 @@ pub const AGENTS: &[AgentEntry] = &[
         providers: Some(ProviderUse::Routed),
         routed: Some(Routed {
             api: RoutedApi::Gemini,
-            rank: 5,
+            rank: 6,
         }),
+    },
+    AgentEntry {
+        kind: "empryo",
+        label: "Empryo",
+        about: "Graph-powered coding agent",
+        command: "empryo",
+        brand: "#a6dcf0",
+        maker: None,
+        featured: false,
+        accounts: false,
+        usage: false,
+        free_models: false,
+        deletable_chats: false,
+        resumes_by_path: false,
+        relocatable_sessions: false,
+        history_before_start: false,
+        accounts_by_hand: false,
+        bypass: true,
+        auto: false,
+        commit_models: &[],
+        careful_model: None,
+        efforts: &["none", "low", "medium", "high", "xhigh", "max"],
+        install: Some("curl -fsSL https://empryo.com/install.sh | bash"),
+        install_windows: Some("irm https://empryo.com/install.ps1 | iex"),
+        login: Some(&["--wizard"]),
+        update: Some(&["update"]),
+        models_since: &[],
+        latest: None,
+        probe: &["--version"],
+        install_paths: &["~/.empryo/bin/empryo"],
+        git_shim_args: &[],
+        home: None,
+        terminal: Terminal {
+            normal: &[],
+            bypass: Some(&["--yolo"]),
+            auto: None,
+            effort: Some(["--effort", "{}"]),
+            resume: Resume::Flag("--resume"),
+            with_choices: &[],
+        },
+        chat: Some(ChatDriver::Acp {
+            args: &["acp"],
+            modes: None,
+            compact: "compact",
+            asks_before_tools: true,
+        }),
+        providers: Some(ProviderUse::Reads),
+        routed: None,
     },
     AgentEntry {
         kind: "muse",
@@ -783,7 +841,7 @@ impl AgentEntry {
 }
 
 impl AgentKind {
-    pub const ALL: [AgentKind; 9] = [
+    pub const ALL: [AgentKind; 10] = [
         AgentKind::Claude,
         AgentKind::Codex,
         AgentKind::Hermes,
@@ -792,6 +850,7 @@ impl AgentKind {
         AgentKind::Omp,
         AgentKind::Grok,
         AgentKind::Antigravity,
+        AgentKind::Empryo,
         AgentKind::Muse,
     ];
 
@@ -823,6 +882,7 @@ impl From<sikemux_view::agent_catalog::AgentKind> for AgentKind {
             sikemux_view::agent_catalog::AgentKind::Omp => Self::Omp,
             sikemux_view::agent_catalog::AgentKind::Grok => Self::Grok,
             sikemux_view::agent_catalog::AgentKind::Antigravity => Self::Antigravity,
+            sikemux_view::agent_catalog::AgentKind::Empryo => Self::Empryo,
             sikemux_view::agent_catalog::AgentKind::Muse => Self::Muse,
         }
     }

@@ -42,7 +42,12 @@ const WAIT: Duration = Duration::from_secs(30);
 /// Where the person's own Claude account lives, which the core of these tests must not read:
 /// it finds the account there and moves a chat onto it at a limit. Only the live test hands
 /// these to its agent.
-const ACCOUNT_VARIABLES: [&str; 3] = ["HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME"];
+const ACCOUNT_VARIABLES: [&str; 4] = [
+    "HOME",
+    "CLAUDE_CONFIG_DIR",
+    "CODEX_HOME",
+    "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
+];
 
 fn persons_account() -> &'static Vec<(String, OsString)> {
     static PERSONS: OnceLock<Vec<(String, OsString)>> = OnceLock::new();
@@ -250,7 +255,7 @@ async fn a_claude_chat_says_when_claude_retries_its_request() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_turn_the_network_cut_short_says_so_plainly_and_goes_again_on_retry() {
+async fn a_turn_the_network_cut_short_retries_automatically_and_recovers() {
     let config = tempfile::tempdir().expect("config");
     let core = TestCore::start();
     let (client, mut chat) = core.connect("claude-offline").await;
@@ -261,26 +266,25 @@ async fn a_turn_the_network_cut_short_says_so_plainly_and_goes_again_on_retry() 
     chat.until_ready().await;
     prompt(&client, "claude-offline", &message_id(), "offline").await;
 
-    let head = until_failed(&mut chat).await.view.head;
-    let failure = head.failure.expect("a failure");
-    assert_eq!(failure.kind, FailureKind::Network);
-    assert_eq!(
-        head.error.as_deref(),
-        Some("Lost the connection to the model provider")
-    );
-    assert_eq!(
-        failure.details.as_deref(),
-        Some("API Error: Connection error.")
-    );
+    chat.turn_ended().await;
 
-    client
-        .call(
-            "retryFailed",
-            serde_json::json!({ "agentId": "claude-offline" }),
-        )
-        .await
-        .expect("retry");
-    chat.until(|chat| chat.text().contains("back online")).await;
+    let saw_auto_retry = chat.heads.iter().any(|set| {
+        set.get("retrying").is_some_and(|retrying| {
+            retrying["connection"].as_bool() == Some(true)
+                && retrying["attempt"].as_u64() == Some(1)
+                && retrying["reason"]
+                    .as_str()
+                    .is_some_and(|reason| reason.contains("retrying in"))
+        })
+    });
+    assert!(
+        saw_auto_retry,
+        "expected automatic network retry notice before recovery: {:?}",
+        chat.heads
+    );
+    assert_eq!(chat.head().failure, None);
+    assert_eq!(chat.head().retrying, None);
+    assert!(chat.text().contains("back online"), "{}", chat.text());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -723,6 +727,50 @@ async fn a_claude_chat_started_on_a_full_model_id_shows_that_model() {
     launch.model = Some("fake-small".into());
     let start = client.acp_start(launch).await.expect("start");
     assert_eq!(start.setup["configOptions"][0]["currentValue"], "small");
+}
+
+/// The person's window for a model is saved under its full id, and a chat started on `default` or
+/// `opus` looked for it under that name: each start went back to Sikemux's own window.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_window_saved_for_a_model_holds_in_a_new_chat_on_its_short_name() {
+    use std::os::unix::fs::PermissionsExt;
+    let config = tempfile::tempdir().expect("config");
+    std::fs::write(
+        config.path().join("settings.json"),
+        r#"{"modelSettings":{"claude-full-1":{"autoCompactWindow":1000000}}}"#,
+    )
+    .expect("settings");
+    let asked = config.path().join("asked");
+    let claude = config.path().join("claude");
+    let script = format!(
+        "#!/bin/sh\necho \"$*\" >> '{}'\nFAKE_CLAUDE_MODEL=claude-full-1 exec '{FAKE_CLAUDE}' \"$@\"\n",
+        asked.display()
+    );
+    std::fs::write(&claude, script).expect("claude");
+    std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).expect("runs");
+
+    let core = TestCore::start();
+    for (agent, model) in [
+        ("default-1", None),
+        ("default-2", None),
+        ("small-1", Some("small")),
+        ("small-2", Some("small")),
+    ] {
+        let (client, mut chat) = core.connect(agent).await;
+        let mut launch = claude_launch(agent, config.path());
+        launch.program.clone_from(&claude);
+        launch.model = model.map(Into::into);
+        client.acp_start(launch).await.expect("start");
+        chat.until_ready().await;
+        prompt(&client, agent, &message_id(), "tools 1").await;
+        chat.turn_ended().await;
+    }
+    let asked = std::fs::read_to_string(asked).expect("what Claude was started with");
+    let own_window: Vec<bool> = (asked.lines())
+        .filter(|args| args.contains("--session-id"))
+        .map(|args| args.contains("--autocompact"))
+        .collect();
+    assert_eq!(own_window, [true, false, true, false], "{asked}");
 }
 
 /// A `claude` at `path` that lists `models` when asked what it offers, as a release of it does.

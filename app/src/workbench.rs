@@ -69,7 +69,13 @@ pub struct Workbench {
     pub(crate) preferences: Option<Preferences>,
     /// Dictation, heard into the chat or terminal holding the keyboard.
     pub voice: Entity<crate::voice::Dictation>,
-    _voice_heard: [Subscription; 4],
+    /// Live two-way voice call controller (zero CPU when idle).
+    pub live_call: Entity<crate::voice::call::LiveCall>,
+    pub live_call_overlay: Entity<crate::voice::call::LiveCallOverlay>,
+    pub minimized_call_bar: Entity<crate::voice::call::MinimizedCallBar>,
+    /// Unified voice config shared across desktop and mobile, once read from the core.
+    pub voice_config: Option<sikemux_view::voice::VoiceConfigView>,
+    _voice_heard: [Subscription; 5],
     pub keys: Keyboard,
     window_active: bool,
     /// The agents last told to the core as on screen, and whether the window was in front.
@@ -78,6 +84,7 @@ pub struct Workbench {
     pub(crate) watched: feed::Watched,
     pub hosts_page: crate::hosts::page::Page,
     pub swarm: crate::swarm::Page,
+    pub thoughts: crate::thoughts::Page,
     /// Swarm or Devices while one covers the stage in place of the tab in front.
     pub(crate) screen: Option<crate::stage_screen::Shown>,
     pub battery: Option<Battery>,
@@ -104,8 +111,7 @@ pub struct Workbench {
     pub(crate) mod_search: crate::agents::searched::Search,
     pub shown: crate::screens::experience::Shown,
     pub(crate) picture: crate::picture::AccountPicture,
-    /// From asking the core to sign in until the browser is done or gives up.
-    pub signing_in: bool,
+    pub servers: crate::servers::Servers,
     pub(crate) adding_account: Option<crate::pairing::AddAccount>,
     /// Where remote access stands, once the core has said.
     pub remote: Option<RemoteStatus>,
@@ -200,12 +206,10 @@ pub struct Workbench {
     pub(crate) _older: Option<Task<()>>,
 }
 
-/// Whose tabs a strip holds: a project's, those of an SSH host shown instead of one, or
-/// the terminals of no project.
+/// Whose tabs a strip holds: a project's, or the terminals of no project.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Strip {
     Project(String),
-    Host(String),
     Terminals,
 }
 
@@ -214,7 +218,6 @@ impl Strip {
     pub(crate) fn at(&self) -> At {
         match self {
             Strip::Project(project) => At::project(project),
-            Strip::Host(alias) => At::host(alias),
             Strip::Terminals => At::terminals(),
         }
     }
@@ -222,7 +225,6 @@ impl Strip {
     pub(crate) fn borrowed(&self) -> StripRef<'_> {
         match self {
             Strip::Project(project) => StripRef::Project(project),
-            Strip::Host(alias) => StripRef::Host(alias),
             Strip::Terminals => StripRef::Terminals,
         }
     }
@@ -232,7 +234,6 @@ impl Strip {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StripRef<'a> {
     Project(&'a str),
-    Host(&'a str),
     Terminals,
 }
 
@@ -240,7 +241,6 @@ impl StripRef<'_> {
     pub(crate) fn owned(self) -> Strip {
         match self {
             StripRef::Project(project) => Strip::Project(project.to_owned()),
-            StripRef::Host(alias) => Strip::Host(alias.to_owned()),
             StripRef::Terminals => Strip::Terminals,
         }
     }
@@ -345,9 +345,24 @@ impl Workbench {
         })
         .detach();
         let voice = cx.new(|_| crate::voice::Dictation::default());
+        let live_call = cx.new(|_| crate::voice::call::LiveCall::default());
+        let bench_weak = cx.weak_entity();
+        let live_call_overlay = cx.new(|cx| {
+            crate::voice::call::LiveCallOverlay::new(
+                bench_weak.clone(),
+                live_call.clone(),
+                &voice,
+                cx,
+            )
+        });
+        let minimized_call_bar = cx
+            .new(|cx| crate::voice::call::MinimizedCallBar::new(bench_weak, live_call.clone(), cx));
         let voice_heard = [
             cx.subscribe_in(&voice, window, |bench, _, heard, window, cx| {
                 bench.dictated(heard, window, cx)
+            }),
+            cx.subscribe_in(&live_call, window, |bench, _, event, window, cx| {
+                bench.on_live_call_event(event, window, cx)
             }),
             cx.observe_window_activation(window, |bench, window, cx| {
                 bench.window_active = window.is_window_active();
@@ -369,7 +384,10 @@ impl Workbench {
             cx.observe_window_visibility(window, |bench, _, _, cx| {
                 crate::terminal::keep_blinking(bench, cx)
             }),
-            cx.observe(&voice, |bench, _, cx| {
+            cx.observe(&voice, |bench, voice, cx| {
+                if let Some(agent) = voice.read(cx).affected_chat().map(str::to_owned) {
+                    bench.redraw_composer(&agent, cx);
+                }
                 if bench.settings.read(cx).is_open() {
                     bench.parts.redraw_stage(cx);
                 }
@@ -403,9 +421,16 @@ impl Workbench {
             fn emit(&self, _event: &str, _payload: serde_json::Value) {}
             #[cfg(target_os = "macos")]
             fn request_accessibility_once(&self) {
-                use std::sync::atomic::{AtomicBool, Ordering};
-                static PROMPTED: AtomicBool = AtomicBool::new(false);
-                if !PROMPTED.swap(true, Ordering::SeqCst) {
+                use std::sync::Mutex;
+                use std::time::{Duration, Instant};
+                const PROMPT_COOLDOWN: Duration = Duration::from_secs(30);
+                static LAST_PROMPT: Mutex<Option<Instant>> = Mutex::new(None);
+                let mut guard = LAST_PROMPT
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if guard.is_none_or(|t| t.elapsed() >= PROMPT_COOLDOWN) {
+                    *guard = Some(Instant::now());
+                    drop(guard);
                     crate::snapshot::request_accessibility_prompt();
                 }
             }
@@ -419,6 +444,10 @@ impl Workbench {
             reads: Reads::default(),
             preferences: None,
             voice,
+            live_call,
+            live_call_overlay,
+            minimized_call_bar,
+            voice_config: None,
             _voice_heard: voice_heard,
             keys: Keyboard::new(window, cx),
             window_active: window.is_window_active(),
@@ -426,6 +455,7 @@ impl Workbench {
             watched: feed::Watched::default(),
             hosts_page: crate::hosts::page::Page::new(window, cx),
             swarm: crate::swarm::Page::new(cx),
+            thoughts: crate::thoughts::Page::new(cx),
             screen: None,
             battery: crate::battery::read(),
             agent_setup: Default::default(),
@@ -442,7 +472,7 @@ impl Workbench {
             pairing: crate::pairing::RemotePairing::new(cx),
             shown: Default::default(),
             picture: crate::picture::AccountPicture::default(),
-            signing_in: false,
+            servers: crate::servers::Servers::default(),
             adding_account: None,
             remote: None,
             accounts: Default::default(),
@@ -794,9 +824,12 @@ impl Workbench {
 
     /// The most of any window of its plan the launcher's account has used.
     pub fn usage_peak(&self, launcher: &str) -> Option<f64> {
-        let usage = self.usage_of(launcher)?.usage.as_ref()?;
+        let account = self.usage_of(launcher)?;
+        let usage = account.usage.as_ref()?;
         let now = crate::ui::time::now_ms();
+        let stale = account.is_stale(now);
         (usage.deciding())
+            .filter(|window| !(stale && window.is_past_reset(now)))
             .map(|window| window.used_at(now))
             .reduce(f64::max)
     }
@@ -1005,7 +1038,8 @@ impl Parts {
                 |bench, window, cx| {
                     bench.settle_front(window, cx);
                     // The frame being drawn is not done, so a view not drawn yet may still show in it.
-                    if bench.keys(window, cx) == crate::keyboard::Keys::Loose {
+                    let gone = bench.keys(window, cx) == crate::keyboard::Keys::Gone;
+                    if !gone && bench.wants_keys(window, cx) {
                         cx.defer_in(window, |bench, window, cx| bench.settle_keys(window, cx));
                     }
                     let frame = bench.stage_frame.clone();
@@ -1194,7 +1228,6 @@ impl Render for Workbench {
                     .children(crate::settings::account_dialog(self, &cx.entity(), cx))
                     .children(crate::agents::setup::sheet(self, &cx.entity(), cx))
                     .children(crate::connector_sign_in::dialog(self, &cx.entity(), cx))
-                    .children(crate::pairing::sign_in_box(self, cx))
                     .children(reconnecting)
                     .children(stopped)
                     .children(required)

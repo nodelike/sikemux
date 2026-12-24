@@ -3,6 +3,7 @@ package com.nodelike.sikemux.chat.transcript
 import androidx.compose.runtime.Immutable
 import androidx.compose.ui.graphics.ImageBitmap
 import com.nodelike.sikemux.core.AgentFace
+import com.nodelike.sikemux.core.ChatDetail
 import com.nodelike.sikemux.core.ChatMessage
 import com.nodelike.sikemux.core.ClosedCard
 import com.nodelike.sikemux.core.DecidedLine
@@ -25,6 +26,7 @@ data class MessageRowCallbacks(
     val onCancelEdit: () -> Unit = {},
     val onSendEdit: (String, String) -> Unit = { _, _ -> },
     val onToggleWork: (String) -> Unit = {},
+    val onToggleLive: () -> Unit = {},
     val onToggleTeam: (String) -> Unit = {},
     val onShowTeamAll: (String) -> Unit = {},
     val onToggleLeftOut: (String) -> Unit = {},
@@ -51,6 +53,7 @@ data class TranscriptRowContext(
     val agentId: String?,
     val provider: String,
     val chief: Boolean,
+    val detail: ChatDetail = ChatDetail.QUIET,
     val face: AgentFace? = null,
     val crew: TranscriptCrew,
     val finding: Finding?,

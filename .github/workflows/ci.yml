@@ -26,6 +26,11 @@ on:
         description: Git ref or commit SHA to check
         required: false
         type: string
+      skip_macos:
+        description: Skip macOS jobs when an external macOS orchestrator verifies them
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -579,8 +584,8 @@ jobs:
   gpui:
     name: GPUI app tests
     needs: changes
-    if: needs.changes.outputs.gpui == 'true'
-    runs-on: macos-latest
+    if: inputs.skip_macos != true && needs.changes.outputs.gpui == 'true'
+    runs-on: macos-15
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -863,7 +868,7 @@ jobs:
   simulator-helper:
     name: iOS Simulator helper
     needs: changes
-    if: needs.changes.outputs.simulator == 'true'
+    if: inputs.skip_macos != true && needs.changes.outputs.simulator == 'true'
     # idb's simulator libraries need Xcode 26 or newer.
     runs-on: macos-26
     timeout-minutes: 50
@@ -937,8 +942,8 @@ jobs:
   helpers:
     name: Notch and voice helpers
     needs: changes
-    if: needs.changes.outputs.helpers == 'true'
-    runs-on: macos-26
+    if: inputs.skip_macos != true && needs.changes.outputs.helpers == 'true'
+    runs-on: macos-15
     timeout-minutes: 30
     steps:
       - name: Checkout
@@ -967,6 +972,15 @@ jobs:
 
       - name: Install the generators' dependencies
         run: pnpm install --frozen-lockfile
+
+      # FluidAudio uses MLMultiArrayDataType.int8 from the macOS 26 CoreML SDK;
+      # macos-15 carries Xcode 26 beside its default Xcode 16.4.
+      - name: Select Xcode 26 for the voice helper
+        run: |
+          xcode="$(printf '%s\n' /Applications/Xcode_26*.app | grep -vi beta | sort -V | tail -n 1)"
+          [[ -d "$xcode" ]] || { echo "::error::The runner has no Xcode 26"; exit 1; }
+          sudo xcode-select -s "$xcode"
+          xcodebuild -version | sed -n 1p >>"$GITHUB_STEP_SUMMARY"
 
       - name: Build the helpers
         run: pnpm check:helpers

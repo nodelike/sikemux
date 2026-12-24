@@ -81,6 +81,10 @@ struct OpenBody: View {
             if let error = store.error {
                 Text(error).font(Theme.ui(11.5)).foregroundStyle(Theme.danger).padding(.horizontal, 12).padding(.top, 4)
             }
+            if let call = store.voiceCall {
+                VoiceCallExpandedCard(store: store, island: island, call: call)
+                    .padding(.bottom, store.entries.isEmpty && store.calls.isEmpty && store.busy == nil ? 0 : 8)
+            }
             switch island.tab {
             case .inbox: AgentList(store: store, island: island, marks: marks)
             case .compose: Composer(store: store, island: island)
@@ -112,26 +116,28 @@ struct AgentList: View {
 
     var body: some View {
         if store.entries.isEmpty && store.calls.isEmpty && store.busy == nil {
-            VStack(spacing: 14) {
-                Text("No agents open").font(Theme.ui(13)).foregroundStyle(Theme.inkDim)
-                Button {
-                    island.tab = .compose
-                    island.keyboard?(.take)
-                } label: {
-                    HStack(spacing: 6) {
-                        IconView(icon: Icons.plus, size: 12)
-                        Text("New agent").font(Theme.ui(12.5, .semibold))
+            if store.voiceCall == nil {
+                VStack(spacing: 14) {
+                    Text("No agents open").font(Theme.ui(13)).foregroundStyle(Theme.inkDim)
+                    Button {
+                        island.tab = .compose
+                        island.keyboard?(.take)
+                    } label: {
+                        HStack(spacing: 6) {
+                            IconView(icon: Icons.plus, size: 12)
+                            Text("New agent").font(Theme.ui(12.5, .semibold))
+                        }
+                        .foregroundStyle(Theme.onAccent)
+                        .padding(.horizontal, 16)
+                        .frame(height: 30)
+                        .background(Capsule().fill(Theme.accent))
                     }
-                    .foregroundStyle(Theme.onAccent)
-                    .padding(.horizontal, 16)
-                    .frame(height: 30)
-                    .background(Capsule().fill(Theme.accent))
+                    .plainButton()
                 }
-                .plainButton()
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 18)
+                .onAppear { island.listScrolls = false }
             }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 18)
-            .onAppear { island.listScrolls = false }
         } else {
             ScrollViewReader { scroller in
             ScrollView(.vertical, showsIndicators: false) {

@@ -127,8 +127,8 @@ fn schema<'a>(declared: &'a Value, key: &str) -> &'a Value {
         .unwrap_or(&Value::Null)
 }
 
-/// One property as the actions that take it describe it: the same schema when they agree,
-/// else the first's with every listed value any of them takes. Unless `everyone` takes it,
+/// One property as the actions that take it describe it: a sound superset schema so
+/// every action's valid values pass MCP client validation. Unless `everyone` takes it,
 /// its description starts with the actions that do, so an agent does not hand it to others.
 fn combined(given: &[(&str, &Value)], everyone: bool) -> Value {
     let Some(((_, first), _)) = given.split_first() else {
@@ -137,26 +137,19 @@ fn combined(given: &[(&str, &Value)], everyone: bool) -> Value {
     if everyone && given.iter().all(|(_, schema)| schema == first) {
         return (*first).clone();
     }
-    let mut merged = (*first).clone();
+    let schemas: Vec<&Value> = given.iter().map(|(_, schema)| *schema).collect();
+    let mut merged = merge_schemas(&schemas);
     let Some(fields) = merged.as_object_mut() else {
         return merged;
     };
     fields.remove("description");
-    let mut choices: Vec<Value> = Vec::new();
-    for choice in given
-        .iter()
-        .flat_map(|(_, schema)| schema["enum"].as_array().into_iter().flatten())
-    {
-        if !choices.contains(choice) {
-            choices.push(choice.clone());
-        }
-    }
-    if !choices.is_empty() {
-        fields.insert("enum".into(), Value::Array(choices));
-    }
-    let mut said: Vec<(Option<&str>, Vec<&str>)> = Vec::new();
+    let enum_dropped = !fields.contains_key("enum")
+        && given
+            .iter()
+            .any(|(_, schema)| schema.as_object().and_then(enum_values).is_some());
+    let mut said: Vec<(Option<String>, Vec<&str>)> = Vec::new();
     for (action, schema) in given {
-        let description = schema["description"].as_str();
+        let description = action_description(schema, enum_dropped);
         if everyone && description.is_none() {
             continue;
         }
@@ -166,7 +159,7 @@ fn combined(given: &[(&str, &Value)], everyone: bool) -> Value {
         }
     }
     let parts: Vec<String> = match said.as_slice() {
-        [(Some(description), _)] if everyone => vec![(*description).to_owned()],
+        [(Some(description), _)] if everyone => vec![description.clone()],
         many => many
             .iter()
             .map(|(description, actions)| match description {
@@ -179,6 +172,398 @@ fn combined(given: &[(&str, &Value)], everyone: bool) -> Value {
         fields.insert("description".into(), json!(parts.join("; ")));
     }
     merged
+}
+
+fn action_description(schema: &Value, enum_dropped: bool) -> Option<String> {
+    let raw = schema.get("description").and_then(Value::as_str);
+    if !enum_dropped {
+        return raw.map(str::to_owned);
+    }
+    let choices = schema
+        .as_object()
+        .and_then(enum_values)
+        .filter(|list| !list.is_empty());
+    let Some(choices) = choices else {
+        return raw.map(str::to_owned);
+    };
+    let listed = choices
+        .iter()
+        .map(format_enum_choice)
+        .collect::<Vec<_>>()
+        .join("|");
+    Some(match raw {
+        Some(desc) => format!("{listed} ({desc})"),
+        None => listed,
+    })
+}
+
+fn format_enum_choice(value: &Value) -> String {
+    match value.as_str() {
+        Some(text) => text.to_owned(),
+        None => value.to_string(),
+    }
+}
+
+/// Sound superset merge of one or more JSON Schemas: any value valid under any input
+/// schema remains valid under the merged schema.
+fn merge_schemas(schemas: &[&Value]) -> Value {
+    let Some((first, rest)) = schemas.split_first() else {
+        return json!({});
+    };
+    if rest.is_empty() || rest.iter().all(|schema| schema == first) {
+        return (*first).clone();
+    }
+    let Some(objs) = schemas
+        .iter()
+        .map(|schema| schema.as_object())
+        .collect::<Option<Vec<&Map<String, Value>>>>()
+    else {
+        return json!({});
+    };
+    let Some((first_obj, rest_objs)) = objs.split_first() else {
+        return json!({});
+    };
+    if rest_objs
+        .iter()
+        .all(|obj| equal_ignoring_description(first_obj, obj))
+    {
+        let mut cloned = (*first_obj).clone();
+        cloned.remove("description");
+        return Value::Object(cloned);
+    }
+    Value::Object(merge_object_schemas(&objs))
+}
+
+fn equal_ignoring_description(a: &Map<String, Value>, b: &Map<String, Value>) -> bool {
+    let count = |map: &Map<String, Value>| {
+        map.keys()
+            .filter(|key| key.as_str() != "description")
+            .count()
+    };
+    count(a) == count(b)
+        && a.iter()
+            .filter(|(key, _)| key.as_str() != "description")
+            .all(|(key, value)| b.get(key) == Some(value))
+}
+
+fn merge_object_schemas(objs: &[&Map<String, Value>]) -> Map<String, Value> {
+    let mut out = Map::new();
+
+    if let Some(types) = merge_types(objs) {
+        match types.as_slice() {
+            [only] => {
+                out.insert("type".into(), json!(only));
+            }
+            many if !many.is_empty() => {
+                out.insert("type".into(), json!(many));
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(choices) = merge_enums(objs) {
+        if !choices.is_empty() {
+            out.insert("enum".into(), Value::Array(choices));
+        }
+    }
+
+    let numeric: Vec<&Map<String, Value>> = objs
+        .iter()
+        .copied()
+        .filter(|obj| accepts_any(obj, &["number", "integer"]))
+        .collect();
+    if let Some(bound) = common_number_bound(&numeric, "minimum", false) {
+        out.insert("minimum".into(), bound);
+    }
+    if let Some(bound) = common_number_bound(&numeric, "maximum", true) {
+        out.insert("maximum".into(), bound);
+    }
+    if let Some(bound) = common_number_bound(&numeric, "exclusiveMinimum", false) {
+        out.insert("exclusiveMinimum".into(), bound);
+    }
+    if let Some(bound) = common_number_bound(&numeric, "exclusiveMaximum", true) {
+        out.insert("exclusiveMaximum".into(), bound);
+    }
+    if let Some(val) = common_exact_value(&numeric, "multipleOf") {
+        out.insert("multipleOf".into(), val);
+    }
+
+    let strings: Vec<&Map<String, Value>> = objs
+        .iter()
+        .copied()
+        .filter(|obj| accepts_any(obj, &["string"]))
+        .collect();
+    if let Some(bound) = common_u64_bound(&strings, "minLength", false) {
+        out.insert("minLength".into(), json!(bound));
+    }
+    if let Some(bound) = common_u64_bound(&strings, "maxLength", true) {
+        out.insert("maxLength".into(), json!(bound));
+    }
+    if let Some(val) = common_exact_value(&strings, "pattern") {
+        out.insert("pattern".into(), val);
+    }
+    if let Some(val) = common_exact_value(&strings, "format") {
+        out.insert("format".into(), val);
+    }
+
+    let arrays: Vec<&Map<String, Value>> = objs
+        .iter()
+        .copied()
+        .filter(|obj| accepts_any(obj, &["array"]))
+        .collect();
+    if let Some(bound) = common_u64_bound(&arrays, "minItems", false) {
+        out.insert("minItems".into(), json!(bound));
+    }
+    if let Some(bound) = common_u64_bound(&arrays, "maxItems", true) {
+        out.insert("maxItems".into(), json!(bound));
+    }
+    if !arrays.is_empty()
+        && arrays
+            .iter()
+            .all(|obj| obj.get("uniqueItems") == Some(&Value::Bool(true)))
+    {
+        out.insert("uniqueItems".into(), Value::Bool(true));
+    }
+    if !arrays.is_empty() {
+        if let Some(items) = arrays
+            .iter()
+            .map(|obj| obj.get("items").filter(|item| item.is_object()))
+            .collect::<Option<Vec<&Value>>>()
+        {
+            let merged_items = merge_schemas(&items);
+            if merged_items != json!({}) {
+                out.insert("items".into(), merged_items);
+            }
+        }
+    }
+
+    let objects: Vec<&Map<String, Value>> = objs
+        .iter()
+        .copied()
+        .filter(|obj| accepts_any(obj, &["object"]))
+        .collect();
+    if !objects.is_empty() {
+        let mut prop_names: Vec<&str> = Vec::new();
+        for obj in &objects {
+            for name in obj
+                .get("properties")
+                .and_then(Value::as_object)
+                .into_iter()
+                .flatten()
+                .map(|(name, _)| name.as_str())
+            {
+                if !prop_names.contains(&name) {
+                    prop_names.push(name);
+                }
+            }
+        }
+        if !prop_names.is_empty() {
+            let unconstrained = json!({});
+            let mut merged_props = Map::new();
+            for name in prop_names {
+                let mut key_schemas: Vec<&Value> = Vec::new();
+                for obj in &objects {
+                    if let Some(prop) = obj
+                        .get("properties")
+                        .and_then(Value::as_object)
+                        .and_then(|props| props.get(name))
+                    {
+                        key_schemas.push(prop);
+                    } else {
+                        match obj.get("additionalProperties") {
+                            Some(Value::Bool(false)) => {}
+                            Some(ap) if ap.is_object() => key_schemas.push(ap),
+                            _ => key_schemas.push(&unconstrained),
+                        }
+                    }
+                }
+                merged_props.insert(name.to_owned(), merge_schemas(&key_schemas));
+            }
+            out.insert("properties".into(), Value::Object(merged_props));
+        }
+
+        if let Some((first_obj, rest_objs)) = objects.split_first() {
+            let mut req: Vec<Value> = Vec::new();
+            for name in first_obj
+                .get("required")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                if rest_objs.iter().all(|other| {
+                    other
+                        .get("required")
+                        .and_then(Value::as_array)
+                        .is_some_and(|all| all.contains(name))
+                }) && !req.contains(name)
+                {
+                    req.push(name.clone());
+                }
+            }
+            if !req.is_empty() {
+                out.insert("required".into(), Value::Array(req));
+            }
+        }
+
+        if objects
+            .iter()
+            .all(|obj| obj.get("additionalProperties") == Some(&Value::Bool(false)))
+        {
+            out.insert("additionalProperties".into(), Value::Bool(false));
+        } else if objects.iter().all(|obj| {
+            matches!(
+                obj.get("additionalProperties"),
+                Some(Value::Bool(false)) | Some(Value::Object(_))
+            )
+        }) {
+            let ap_schemas: Vec<&Value> = objects
+                .iter()
+                .filter_map(|obj| obj.get("additionalProperties").filter(|v| v.is_object()))
+                .collect();
+            if !ap_schemas.is_empty() {
+                out.insert("additionalProperties".into(), merge_schemas(&ap_schemas));
+            }
+        }
+
+        if let Some(bound) = common_u64_bound(&objects, "minProperties", false) {
+            out.insert("minProperties".into(), json!(bound));
+        }
+        if let Some(bound) = common_u64_bound(&objects, "maxProperties", true) {
+            out.insert("maxProperties".into(), json!(bound));
+        }
+    }
+
+    out
+}
+
+fn value_json_type(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(n) if n.is_i64() || n.is_u64() => "integer",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+fn effective_types(obj: &Map<String, Value>) -> Option<Vec<&str>> {
+    match obj.get("type") {
+        Some(Value::String(kind)) => Some(vec![kind.as_str()]),
+        Some(Value::Array(kinds)) => {
+            let mut out = Vec::new();
+            for kind in kinds.iter().filter_map(Value::as_str) {
+                if !out.contains(&kind) {
+                    out.push(kind);
+                }
+            }
+            (!out.is_empty()).then_some(out)
+        }
+        None => {
+            if let Some(choices) = obj.get("enum").and_then(Value::as_array) {
+                let mut out = Vec::new();
+                for choice in choices {
+                    let kind = value_json_type(choice);
+                    if !out.contains(&kind) {
+                        out.push(kind);
+                    }
+                }
+                (!out.is_empty()).then_some(out)
+            } else if let Some(val) = obj.get("const") {
+                Some(vec![value_json_type(val)])
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn merge_types<'a>(objs: &[&'a Map<String, Value>]) -> Option<Vec<&'a str>> {
+    let mut union: Vec<&'a str> = Vec::new();
+    for obj in objs {
+        for kind in effective_types(obj)? {
+            if !union.contains(&kind) {
+                union.push(kind);
+            }
+        }
+    }
+    if union.contains(&"number") {
+        union.retain(|kind| *kind != "integer");
+    }
+    Some(union)
+}
+
+fn enum_values(obj: &Map<String, Value>) -> Option<Vec<Value>> {
+    if let Some(choices) = obj.get("enum").and_then(Value::as_array) {
+        Some(choices.clone())
+    } else {
+        obj.get("const").map(|val| vec![val.clone()])
+    }
+}
+
+fn merge_enums(objs: &[&Map<String, Value>]) -> Option<Vec<Value>> {
+    let mut choices: Vec<Value> = Vec::new();
+    for obj in objs {
+        for choice in enum_values(obj)? {
+            if !choices.contains(&choice) {
+                choices.push(choice);
+            }
+        }
+    }
+    Some(choices)
+}
+
+fn accepts_any(obj: &Map<String, Value>, targets: &[&str]) -> bool {
+    match effective_types(obj) {
+        None => true,
+        Some(types) => types.iter().any(|kind| targets.contains(kind)),
+    }
+}
+
+fn common_number_bound(objs: &[&Map<String, Value>], key: &str, take_max: bool) -> Option<Value> {
+    if objs.is_empty() {
+        return None;
+    }
+    let mut best: Option<(f64, &Value)> = None;
+    for obj in objs {
+        let value = obj.get(key)?;
+        let number = value.as_f64()?;
+        let replace = match best {
+            None => true,
+            Some((current, _)) if take_max => number > current,
+            Some((current, _)) => number < current,
+        };
+        if replace {
+            best = Some((number, value));
+        }
+    }
+    best.map(|(_, value)| value.clone())
+}
+
+fn common_u64_bound(objs: &[&Map<String, Value>], key: &str, take_max: bool) -> Option<u64> {
+    if objs.is_empty() {
+        return None;
+    }
+    let mut best: Option<u64> = None;
+    for obj in objs {
+        let number = obj.get(key)?.as_u64()?;
+        best = Some(match best {
+            None => number,
+            Some(current) if take_max => current.max(number),
+            Some(current) => current.min(number),
+        });
+    }
+    best
+}
+
+fn common_exact_value(objs: &[&Map<String, Value>], key: &str) -> Option<Value> {
+    let (first, rest) = objs.split_first()?;
+    let expected = first.get(key)?;
+    rest.iter()
+        .all(|obj| obj.get(key) == Some(expected))
+        .then(|| expected.clone())
 }
 
 /// A call of a family's tool, as the member its action names takes it.

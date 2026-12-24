@@ -1,15 +1,15 @@
 import {
-  HandleSSOCallback,
-  useAuth,
-  useClerk,
-  useSignIn,
-  useSignUp,
-} from "@clerk/react";
-import { explain, ssoNext } from "./shared/account/account";
-import { useEffect, useEffectEvent, useRef, useState } from "react";
+  lazy,
+  Suspense,
+  useEffect,
+  useEffectEvent,
+  useRef,
+  useState,
+} from "react";
 
 import { Account } from "./Account.tsx";
-import { Consent } from "./Consent.tsx";
+import { useAppAuth, useAuthConfig } from "./auth/context.tsx";
+import { OidcCallback } from "./auth/oidc.tsx";
 import { AccountDeleted, DELETE_INTRO } from "./DeleteAccount.tsx";
 import {
   BrokenFoldLink,
@@ -20,24 +20,28 @@ import {
 import { Field } from "./Field.tsx";
 import { Loading } from "./Frame.tsx";
 import { HostApproval } from "./HostApproval.tsx";
-import { brandMark } from "./marks.ts";
 import { Pay } from "./Pay.tsx";
 import { SIGNED_IN, SignedIn } from "./SignedIn.tsx";
 import {
   appReturn,
+  AUTH_CALLBACK,
   CONSENT,
   DELETE_ACCOUNT,
   HOST,
   isPagePath,
   isSharePath,
-  noteSignInProblem,
   PAY,
   takeReturn,
   usePath,
 } from "./navigation.ts";
-import { SignIn, UNSUPPORTED_SIGN_IN } from "./SignIn.tsx";
-import { Hero, Toasts, Txt } from "./ui.tsx";
+import { SignIn } from "./SignIn.tsx";
+import { Toasts } from "./ui.tsx";
 import "./app.css";
+
+const Consent = lazy(() =>
+  import("./Consent.tsx").then(({ Consent }) => ({ default: Consent })),
+);
+const ClerkSsoCallback = lazy(() => import("./auth/clerkSsoCallback.tsx"));
 
 /** The deleted page's address, carrying when the account is deleted for good so it survives signing out. */
 function deletedPage(deletesAt?: string): string {
@@ -57,15 +61,17 @@ const SIGNED_IN_BEFORE = /(?:^|;\s*)__client_uat(?:_\w+)?=[1-9]/.test(
 );
 
 export function App() {
-  const { isLoaded, isSignedIn } = useAuth();
-  const { signOut } = useClerk();
+  const authConfig = useAuthConfig();
+  const { isLoaded, isSignedIn, signOut } = useAppAuth();
   const { path, go, follow } = usePath();
   const [brokenFold, setBrokenFold] = useState(
     INITIAL_FOLD_LINK === "missing_secret",
   );
   const [deleted, setDeleted] = useState<{ deletesAt?: string } | null>(null);
   const signingOut = useRef(false);
-  const signedIn = isLoaded ? isSignedIn : SIGNED_IN_BEFORE;
+  const signedIn = isLoaded
+    ? isSignedIn
+    : authConfig.provider === "clerk" && SIGNED_IN_BEFORE;
   /** Reached from this page or from the account's live connection, so it may run twice. */
   const onDeleted = (deletesAt?: string) => {
     if (signingOut.current) return;
@@ -86,13 +92,15 @@ export function App() {
     signedIn &&
     fold.open &&
     !showDeleted &&
-    ![SIGNED_IN, CONSENT, HOST, PAY, "/sso-callback"].includes(path);
+    ![SIGNED_IN, CONSENT, HOST, PAY, "/sso-callback", AUTH_CALLBACK].includes(
+      path,
+    );
 
   useEffect(() => {
     if (shellShown) return;
     document.title = showDeleted
       ? "Account deleted · Sikemux"
-      : path === "/sso-callback"
+      : path === "/sso-callback" || path === AUTH_CALLBACK
         ? "Signing in · Sikemux"
         : path === DELETE_ACCOUNT
           ? "Delete your account · Sikemux"
@@ -118,9 +126,13 @@ export function App() {
   });
 
   useEffect(() => {
-    if (signedIn && path !== "/sso-callback") resumeReturn();
+    if (signedIn && path !== "/sso-callback" && path !== AUTH_CALLBACK)
+      resumeReturn();
   }, [signedIn, path]);
-  const appReturning = signedIn && fold.open ? appReturn() : null;
+  const appReturning =
+    authConfig.provider === "clerk" && signedIn && fold.open
+      ? appReturn()
+      : null;
 
   useEffect(() => {
     if (appReturning && isLoaded) location.replace(appReturning);
@@ -137,17 +149,23 @@ export function App() {
           <AccountDeleted
             deletesAt={deleted?.deletesAt ?? deletesAtOf(location.search)}
           />
-        ) : path === "/sso-callback" ? (
-          <SsoCallback done={afterSignIn} ready={isLoaded} />
+        ) : path === AUTH_CALLBACK ? (
+          <OidcCallback onBack={() => go("/", { replace: true })} />
+        ) : path === "/sso-callback" && authConfig.provider === "clerk" ? (
+          <Suspense fallback={<Loading />}>
+            <ClerkSsoCallback done={afterSignIn} ready={isLoaded} />
+          </Suspense>
         ) : signedIn && path !== SIGNED_IN && !fold.open ? (
           fold.screen
         ) : path === PAY ? (
           <Pay />
         ) : path === SIGNED_IN ? (
           <SignedIn />
-        ) : path === CONSENT ? (
+        ) : path === CONSENT && authConfig.provider === "clerk" ? (
           signedIn ? (
-            <Consent />
+            <Suspense fallback={<Loading />}>
+              <Consent />
+            </Suspense>
           ) : (
             <SignIn ready={isLoaded} />
           )
@@ -165,6 +183,8 @@ export function App() {
             go={go}
             onDeleted={onDeleted}
           />
+        ) : !isLoaded && authConfig.provider === "oidc" ? (
+          <Loading />
         ) : (
           <SignIn
             ready={isLoaded}
@@ -174,102 +194,5 @@ export function App() {
         )}
       </Toasts>
     </Field>
-  );
-}
-
-/** A new account may first ask the person to prove they're human, in the widget Clerk draws inside the callback. */
-function SsoCallback({ done, ready }: { done: () => void; ready: boolean }) {
-  const { signIn, errors: signInErrors } = useSignIn();
-  const { signUp, errors: signUpErrors } = useSignUp();
-  const [handoff, setHandoff] = useState<"signIn" | "signUp">();
-  const [resume, setResume] = useState<{
-    purpose: "verify" | "trust";
-    email: string;
-  }>();
-  const started = useRef(false);
-
-  const back = () => {
-    void signIn.reset();
-    void signUp.reset();
-    done();
-  };
-
-  const fail = useEffectEvent((message: string) => {
-    noteSignInProblem(message);
-    back();
-  });
-
-  const advance = useEffectEvent(async (kind: "signIn" | "signUp") => {
-    const next = ssoNext(
-      kind,
-      { signIn, signUp, signInErrors, signUpErrors },
-      UNSUPPORTED_SIGN_IN,
-    );
-    if (next.kind === "fail") return fail(next.message);
-    if (next.send) {
-      const answer =
-        next.purpose === "verify"
-          ? await signUp.verifications.sendEmailCode()
-          : await signIn.mfa.sendEmailCode();
-      if (answer.error) return fail(explain(answer.error));
-    }
-    setResume({ purpose: next.purpose, email: next.email });
-  });
-
-  useEffect(() => {
-    if (!handoff || started.current) return;
-    started.current = true;
-    void advance(handoff);
-  }, [handoff]);
-
-  const reloaded =
-    !resume &&
-    ready &&
-    !handoff &&
-    !signIn.isTransferable &&
-    !signUp.isTransferable &&
-    !signIn.existingSession &&
-    !signUp.existingSession &&
-    signIn.status !== "complete" &&
-    signIn.status !== "needs_first_factor" &&
-    signIn.status !== "needs_second_factor" &&
-    signUp.status === "missing_requirements" &&
-    signUp.missingFields.length === 0 &&
-    signUp.unverifiedFields.length === 1 &&
-    signUp.unverifiedFields[0] === "email_address" &&
-    signUp.verifications.emailAddress.strategy === "email_code" &&
-    signUp.verifications.emailAddress.status === "unverified"
-      ? { purpose: "verify" as const, email: signUp.emailAddress ?? "" }
-      : undefined;
-
-  const active = resume ?? reloaded;
-  if (active) {
-    return <SignIn ready={ready} resume={{ ...active, done, back }} />;
-  }
-
-  return (
-    <Hero
-      title={
-        handoff
-          ? "Sending a code…"
-          : signIn.isTransferable
-            ? "Creating your account…"
-            : "Signing you in…"
-      }
-      mark={brandMark}
-      scene="sign"
-      tone="waiting"
-    >
-      <div className="do">
-        <HandleSSOCallback
-          navigateToApp={done}
-          navigateToSignIn={() => setHandoff("signIn")}
-          navigateToSignUp={() => setHandoff("signUp")}
-        />
-        <div>
-          <Txt onClick={back}>Back to sign in</Txt>
-        </div>
-      </div>
-    </Hero>
   );
 }

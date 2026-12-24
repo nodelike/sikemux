@@ -94,7 +94,7 @@ pub async fn carry(core: Arc<Core>, project: String, went: TriggerCard) {
 
 pub fn auto_trigger_role(title: &str) -> &'static str {
     let lower = title.trim().to_ascii_lowercase();
-    let triage = [
+    let fast = [
         "pr-fan",
         "ci-fan",
         "sentry",
@@ -107,10 +107,10 @@ pub fn auto_trigger_role(title: &str) -> &'static str {
     ]
     .iter()
     .any(|needle| lower.contains(needle));
-    if triage {
-        "triage"
+    if fast {
+        "fast"
     } else {
-        "engineering"
+        "deep"
     }
 }
 
@@ -170,6 +170,107 @@ async fn take_up(core: Arc<Core>, project: String, card: u64, task: String) {
     }
 }
 
+/// Wakes a standing work's seat agent (reopening it when closed) or spawns a fresh work-scoped
+/// worker via `cut_or_snapshot_with` (so both git repos and repo-optional `ws:<uuid>` projects
+/// work cleanly), binding `run_id` in the sidecar run ledger. `before_prompt` runs on the target
+/// agent ID before any prompt is delivered so untrusted-source taint is set without a race.
+#[allow(clippy::too_many_arguments)]
+pub async fn take_up_standing(
+    core: Arc<Core>,
+    project: String,
+    key: String,
+    work_id: u64,
+    run_id: String,
+    prompt: String,
+    standing_seat: Option<String>,
+    before_prompt: impl Fn(&Core, &str) + Send,
+) -> Result<String, String> {
+    let prompt = match core.boards().working_state.render_prompt_context(
+        &key,
+        work_id,
+        sikemux_process::clock::epoch_ms(),
+    ) {
+        Some(context) => format!("{context}\n\n{prompt}"),
+        None => prompt,
+    };
+    let note = format!(
+        "Sent by a standing work trigger for work #{work_id} (run {run_id}); not typed by the person now."
+    );
+    if let Some(seat) = standing_seat {
+        before_prompt(&core, &seat);
+        if let Some(reached) = (core.board_above().messages_reopening)(
+            &core,
+            seat.clone(),
+            prompt.clone(),
+            note.clone(),
+        )
+        .await
+        {
+            if reached != seat {
+                before_prompt(&core, &reached);
+            }
+            if let Some(chat) = core.chats().get(&reached) {
+                chat.mark_persistent();
+            }
+            let _ = core
+                .boards()
+                .runs
+                .bind_agent(&key, &project, work_id, &run_id, &reached);
+            super::record_standing_seat(&core, &project, work_id, &reached);
+            return Ok(reached);
+        }
+    }
+
+    workspace::launchers_known(&core).await;
+    let worker = match resolve_auto_worker(&core, &project, &prompt).await {
+        Some(picked) => Worker {
+            project: project.clone(),
+            launcher: Some(picked.launcher),
+            provider: picked.provider,
+            model: picked.model,
+            permission_mode: None,
+            effort: picked.effort,
+        },
+        None => Worker {
+            project: project.clone(),
+            launcher: None,
+            provider: None,
+            model: None,
+            permission_mode: None,
+            effort: None,
+        },
+    };
+    let (agent, started) = start_worker(
+        &core,
+        worker,
+        prompt.clone(),
+        move |core, project, agent| {
+            super::record_standing_seat(core, project, work_id, agent);
+            Ok(work_id)
+        },
+    )
+    .await?;
+    before_prompt(&core, &agent);
+    if let Some(chat) = core.chats().get(&agent) {
+        chat.mark_persistent();
+    }
+    let _ = core
+        .boards()
+        .runs
+        .bind_agent(&key, &project, work_id, &run_id, &agent);
+    let letter = (core.board_above().trigger_letter)(prompt, note);
+    hand_task(
+        &core,
+        &agent,
+        started,
+        letter,
+        Vec::new(),
+        chat::Whose::NOT_PERSON,
+    )
+    .await;
+    Ok(agent)
+}
+
 /// The agent to start: in which project, and on what.
 struct Worker {
     project: String,
@@ -195,7 +296,8 @@ async fn start_worker(
         blocking(move || {
             let project = project_at(&core, &worker.project)?;
             let folder = Path::new(&project);
-            let (checkout, cwd) = agent::cut_for(folder, folder, &worktree::branch_for(&text))?;
+            let (checkout, cwd) =
+                agent::cut_or_snapshot_with(folder, folder, &worktree::branch_for(&text), false)?;
             let mut unclaimed = Unclaimed(Some(checkout.clone()));
             let (mut launch, launcher, notice) = super::launch_own(
                 &core,
@@ -279,18 +381,37 @@ async fn hand_task(
     workspace::retitle(core, agent, title, true);
     let set_up = agent::set_up(core, &checkout.repo, &cwd).await;
     let base = checkout.base.as_deref().unwrap_or("the project's branch");
-    let mut message = format!(
-        "This is card #{card} on the project's board, which you hold. You work on it alone, in a checkout of your own on branch {} cut from {base}, and nobody watches this chat: if you need me, ask with ask.",
-        checkout.branch
-    );
+    let is_git = checkout.repo.join(".git").exists();
+    let is_snapshot = worktree::snapshot::is_snapshot(&checkout.path);
+    let mut message = if is_snapshot {
+        format!(
+            "This is card #{card} on the project's board, which you hold. You work on it alone, in an isolated workspace snapshot ({}) copied from the project folder, and nobody watches this chat: if you need me, ask with ask.",
+            checkout.branch
+        )
+    } else {
+        format!(
+            "This is card #{card} on the project's board, which you hold. You work on it alone, in a checkout of your own on branch {} cut from {base}, and nobody watches this chat: if you need me, ask with ask.",
+            checkout.branch
+        )
+    };
     if let Some(error) = set_up {
         message.push_str(&format!(
-            "\n\nYour checkout's setup did not all finish: {error}"
+            "\n\nYour workspace setup did not all finish: {error}"
         ));
     }
-    message.push_str(&format!(
-        "\n\nWhen it is done, commit it with git_commit and land it on {base} with land true, then mark the task done with task_update."
-    ));
+    if is_snapshot {
+        message.push_str(
+            "\n\nWhen it is done, save your outputs in the workspace (if you changed files in this snapshot, sync them back with git_commit land true; otherwise skip it), then mark the task done with task_update.",
+        );
+    } else if is_git {
+        message.push_str(&format!(
+            "\n\nWhen it is done, if you made code or file changes, commit them with git_commit and land them on {base} with land true; otherwise leave the branch clean, and mark the task done with task_update."
+        ));
+    } else {
+        message.push_str(
+            "\n\nWhen it is done, save your deliverable or output in the workspace, then mark the task done with task_update.",
+        );
+    }
     if let Some(chat) = core.chats().get(agent) {
         chat.take_brief();
     }

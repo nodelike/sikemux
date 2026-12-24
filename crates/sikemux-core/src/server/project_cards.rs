@@ -62,7 +62,7 @@ const CONFIG_FILES: &[&str] = &[
 ];
 
 const MANIFEST_FILES: &[&str] = &["package.json", "Cargo.toml", "pyproject.toml"];
-const DOC_FILES: &[&str] = &["README.md", "AGENTS.md"];
+const DOC_FILES: &[&str] = &["README.md", "PLAYBOOK.md", "HANDBOOK.md", "AGENTS.md"];
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -794,10 +794,8 @@ pub(crate) fn extract_card(
         (m, SOURCE_MEMORY, false)
     } else if let Some((m, source)) = manifest.description {
         (m, source, false)
-    } else if let Some(m) = extract_readme_summary(path) {
-        (m, "README.md", false)
-    } else if let Some(m) = extract_agents_summary(path) {
-        (m, "AGENTS.md", false)
+    } else if let Some((m, source)) = extract_doc_summary(path) {
+        (m, source, false)
     } else {
         (String::new(), SOURCE_NONE_FOUND, false)
     };
@@ -1100,14 +1098,17 @@ fn unquote_toml_string(raw: &str) -> Option<String> {
     None
 }
 
-fn extract_readme_summary(path: &Path) -> Option<String> {
-    let raw = read_capped(&path.join("README.md"))?;
-    first_summary_line(&raw, false)
-}
-
-fn extract_agents_summary(path: &Path) -> Option<String> {
-    let raw = read_capped(&path.join("AGENTS.md"))?;
-    first_summary_line(&raw, true)
+fn extract_doc_summary(path: &Path) -> Option<(String, &'static str)> {
+    for &file in DOC_FILES {
+        let Some(raw) = read_capped(&path.join(file)) else {
+            continue;
+        };
+        let skip_agent_boilerplate = file == "AGENTS.md";
+        if let Some(summary) = first_summary_line(&raw, skip_agent_boilerplate) {
+            return Some((summary, file));
+        }
+    }
+    None
 }
 
 fn first_summary_line(raw: &str, skip_agent_boilerplate: bool) -> Option<String> {

@@ -23,27 +23,46 @@ const table = (
 ).routes;
 
 /**
- * Routes the table leaves out: Expo's update protocol, the relay's and Caddy's own questions, and
- * the development payment provider's checkout page.
+ * Routes the table leaves out: Expo's update protocol and the relay's and Caddy's own questions.
  */
 const NOT_IN_THE_TABLE = [
   "GET /updates/manifest",
   "POST /internal/relay-access",
   "GET /internal/shared-pages/:id",
   "GET /internal/shared-pages/:id/preview.png",
-  "GET /v1/billing/stand-in/checkout/:token",
 ];
+
+/**
+ * Commercial org/team/billing routes defined in @sikemux/protocol for wire compatibility
+ * and mounted by the additive EE server layer via ServerExtension.
+ */
+const EXTENSION_ROUTE_PREFIXES = [
+  "/v1/orgs",
+  "/v1/billing",
+  "/v1/account/allowance",
+  "/v1/account/orgs",
+  "/v1/account/shares",
+  "/v1/account/peer-tickets",
+  "/v1/account/work-addresses",
+  "/v1/account/fold",
+  "/v1/account/folds",
+];
+
+const isExtensionRoute = (path: string) =>
+  EXTENSION_ROUTE_PREFIXES.some(
+    (prefix) => path === prefix || path.startsWith(`${prefix}/`),
+  );
 
 const shape = (method: string, path: string) =>
   `${method.toUpperCase()} ${path.replace(/\{\w+\}|:\w+/g, ":_")}`;
 
 describe("routes.json", () => {
-  it("lists every HTTP route the API serves, and no other", () => {
+  it("lists every solo MIT HTTP route the API serves, and no other", () => {
     const served = testApp(unreachableDatabase())
       .routes.filter((route) => route.method !== "ALL")
       .map((route) => shape(route.method, route.path));
     const listed = table
-      .filter((route) => !route.upgrade)
+      .filter((route) => !route.upgrade && !isExtensionRoute(route.path))
       .map((route) => shape(route.method, route.path));
     expect([...new Set(served)].sort()).toEqual(
       [

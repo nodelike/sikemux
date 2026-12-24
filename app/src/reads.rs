@@ -2,10 +2,7 @@
 //! the field it is kept in, what follows an answer, and what clears it. For a new one the compiler
 //! asks for its source and what follows its answer, not for its field or the site that watches it.
 
-use crate::core::Target;
 use sikemux_calls::about::WhatsNew;
-use sikemux_calls::account::SignInPage;
-use sikemux_calls::params::NoParams;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
@@ -83,8 +80,8 @@ pub enum Read {
     Drafts,
     /// The worktree in front's pull requests.
     WorktreePulls,
-    SignIn,
-    SignInFinished,
+    /// The Sikemux servers this app is signed in to.
+    Servers,
     ProjectFiles,
     FilesList,
     PickerFolders,
@@ -104,12 +101,15 @@ pub enum Read {
     /// Every agent on every host with the limits that hold them, for the Swarm page while it
     /// is in front.
     SwarmSafety,
+    /// Every thought dumped and where each went, for the Thoughts page while it is in front.
+    Thoughts,
 }
 
 impl Read {
     /// What the window watches from the moment it opens.
-    pub const FROM_THE_START: [Read; 19] = [
+    pub const FROM_THE_START: [Read; 20] = [
         Read::Theme,
+        Read::Servers,
         Read::Plugins,
         Read::Hosts,
         Read::Update,
@@ -165,6 +165,7 @@ impl Read {
             Read::Plugins => (call::Plugins::METHOD, &[Topic::Plugins]),
             Read::Hosts => (call::Hosts::METHOD, &[Topic::Hosts]),
             Read::SwarmSafety => (call::SwarmSafety::METHOD, &[Topic::SwarmSafety]),
+            Read::Thoughts => (call::ThoughtList::METHOD, &[Topic::Thoughts]),
             Read::Admissions => (call::Admissions::METHOD, &[Topic::Hosts]),
             Read::Update => (call::UpdateStatus::METHOD, &[Topic::Update]),
             Read::Trust => (call::TrustAsks::METHOD, &[Topic::Trust]),
@@ -200,8 +201,7 @@ impl Read {
             Read::GitStatus => (git_call::Status::METHOD, &[Topic::Git]),
             Read::Drafts => (call::Drafts::METHOD, &[Topic::Drafts]),
             Read::WorktreePulls => (call::CodeHostPulls::METHOD, &[Topic::CodeHost]),
-            Read::SignIn => (call::AccountSignIn::METHOD, &[]),
-            Read::SignInFinished => (call::AccountSignInFinish::METHOD, &[]),
+            Read::Servers => (call::ServersList::METHOD, &[Topic::Account]),
             Read::ProjectFiles => (call::ProjectFiles::METHOD, &[]),
             Read::FilesList => (call::FilesList::METHOD, &[]),
             Read::PickerFolders => (call::ProjectRoots::METHOD, &[]),
@@ -541,7 +541,6 @@ impl Workbench {
                     return;
                 }
                 self.feeds.keep_linked(&self.reads.hosts);
-                self.follow_folded(cx);
                 self.watch_hosts_page();
                 let mut dirty = PartSet::BAR | PartSet::SIDE | PartSet::STAGE;
                 if self.overlays.in_layer(crate::overlays::Layer::Finder) {
@@ -664,21 +663,9 @@ impl Workbench {
                     .read(decoded(value, "account picture").flatten());
                 self.parts.redraw_set(PartSet::SIDE | PartSet::STAGE, cx);
             }
-            Read::SignIn => match decoded::<SignInPage>(value, "sign-in page") {
-                Some(page) => {
-                    cx.open_url(&page.url);
-                    Target::here(&self.asks)
-                        .answer::<call::AccountSignInFinish>(Read::SignInFinished, NoParams {});
-                }
-                None => {
-                    self.signing_in = false;
-                    self.redraw(PartSet::SIDE | PartSet::STAGE | PartSet::SHELL, cx);
-                }
-            },
-            Read::SignInFinished => {
-                self.signing_in = false;
-                crate::pairing::offer_account_phones(self, cx);
-                self.redraw(PartSet::SIDE | PartSet::STAGE | PartSet::SHELL, cx);
+            Read::Servers => {
+                let listed = decoded(value, "servers").unwrap_or_default();
+                self.take_servers(listed, cx);
             }
             Read::FilesList => {
                 self.files_retry.answered();
@@ -737,6 +724,11 @@ impl Workbench {
                     if crate::chat::column::set(preferences.chat_width, cx) {
                         for chat in self.chats.open.values() {
                             chat.widen(cx);
+                        }
+                    }
+                    if crate::chat::detail::set(preferences.chat_detail, cx) {
+                        for chat in self.chats.open.values() {
+                            chat.set_detail(cx);
                         }
                     }
                     crate::ui::grain::set(&preferences, cx);
@@ -890,7 +882,8 @@ impl Workbench {
                 if changed {
                     self.show_started_runs();
                 }
-                self.parts.redraw_set(PartSet::BAR | PartSet::STAGE, cx);
+                self.parts
+                    .redraw_set(PartSet::BAR | PartSet::STAGE | PartSet::AGENTS, cx);
             }
             Read::Activity => {
                 let Some(summary) = decoded(value, "activity") else {
@@ -915,7 +908,9 @@ impl Workbench {
                 crate::settings::week_read(self, summary, cx);
             }
             Read::Ports => {
-                keep_decoded(&mut self.feeds.at_mut(&place).ports, value, "ports");
+                if keep_decoded(&mut self.feeds.at_mut(&place).ports, value, "ports") {
+                    self.parts.redraw(&self.parts.agents, cx);
+                }
             }
             Read::WhatsNew => {
                 let news = decoded::<WhatsNew>(value, "release notes");
@@ -935,6 +930,7 @@ impl Workbench {
             Read::SshHosts => {
                 if keep_decoded(&mut self.reads.ssh_hosts, value, "SSH hosts") {
                     self.picker_answered(cx);
+                    self.parts.redraw(&self.parts.agents, cx);
                 }
             }
             Read::WorktreePulls => {
@@ -1002,6 +998,11 @@ impl Workbench {
                     self.swarm_read(view, cx);
                 }
             }
+            Read::Thoughts => {
+                if let Some(view) = decoded(value, "thoughts") {
+                    self.thoughts_read(view, cx);
+                }
+            }
         }
     }
 
@@ -1014,19 +1015,6 @@ impl Workbench {
     ) {
         eprintln!("sikemux: the core refused {read:?}: {error}");
         match read {
-            Read::SignIn | Read::SignInFinished => {
-                if std::mem::take(&mut self.signing_in) {
-                    self.notify(
-                        crate::toast::error(t!(
-                            "Sikemux could not sign in: {error}",
-                            error = error
-                        ))
-                        .autohide(false),
-                        cx,
-                    );
-                    self.redraw(PartSet::SIDE | PartSet::STAGE | PartSet::SHELL, cx);
-                }
-            }
             Read::FilesList => self.files_retry.refused(
                 cx,
                 |bench| &mut bench.files_retry,

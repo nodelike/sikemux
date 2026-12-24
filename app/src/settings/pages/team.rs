@@ -530,7 +530,7 @@ fn open_project_tasks(this: &Entity<Workbench>, folder: String, cx: &mut App) {
         });
         if let Some(agent_id) = agent_id {
             bench.open_agent(&agent_id, cx);
-            crate::task_list::show_section(bench, &agent_id, None, cx);
+            bench.show_tasks(&agent_id, cx);
         }
     });
 }
@@ -581,14 +581,9 @@ fn project_icon(project: &TeamProject) -> Icon {
     }
 }
 
-/// An org's people where the window has them in front: how many are online, a chip each that
-/// starts a work request to them, and one click to a request for whoever is picked next.
-fn people_row(
-    bench: &Workbench,
-    org: &TeamOrg,
-    this: &Entity<Workbench>,
-    cx: &App,
-) -> Option<AnyElement> {
+/// An org's people where the window has them in front: how many are online, with a quiet
+/// presence chip for each teammate.
+fn people_row(bench: &Workbench, org: &TeamOrg, cx: &App) -> Option<AnyElement> {
     let t = Tokens::get(cx);
     let team = bench.team.read(cx);
     let shown = team.presence_in(&org.org)?;
@@ -596,30 +591,19 @@ fn people_row(
         0 => t!("Nobody online").to_owned(),
         count => t!("{count} online", count = count),
     };
-    let handle = this.downgrade();
     let chips = div()
         .pt(px(6.))
         .flex()
         .flex_wrap()
         .gap(px(6.))
         .children(
-            (shown.people.iter())
-                .map(|teammate| crate::team_presence::chip(teammate, &handle, bench, cx)),
+            (shown.people.iter()).map(|teammate| crate::team_presence::chip(teammate, bench, cx)),
         )
         .into_any_element();
-    let send = ui::Button::new(
-        SharedString::from(format!("team-work-request-{}", org.org)),
-        t!("Send work request"),
-        ui::Variant::Outline,
-    )
-    .icon(Icon::Briefcase)
-    .on_click(move |_, window, cx| {
-        crate::team_presence::open_work_request(None, &handle, window, cx);
-    });
     let mark = ui::mark_box(24., ui::icon(Icon::Users, 15.))
         .text_color(t.text_tertiary)
         .into_any_element();
-    Some(rows::row_parts(Some(mark), online, Some(chips), send, cx).into_any_element())
+    Some(rows::row_parts(Some(mark), online, Some(chips), div(), cx).into_any_element())
 }
 
 fn git_host_icon(host: &str) -> Icon {
@@ -1715,7 +1699,7 @@ fn org_section(
         ))
         .into_any_element();
 
-    let people = people_row(bench, org, this, cx);
+    let people = people_row(bench, org, cx);
     let body: AnyElement = if shared_projects.is_empty() && top_suggestions.is_empty() {
         let none = rows::note(
             t!(

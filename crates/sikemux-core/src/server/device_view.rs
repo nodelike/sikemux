@@ -91,7 +91,7 @@ impl DeviceViews {
         self.stale.notify_one();
     }
 
-    pub(super) fn mark_due(&self) {
+    pub(crate) fn mark_due(&self) {
         self.due_flag.store(true, Ordering::Release);
         self.rev.fetch_add(1, Ordering::AcqRel);
         self.due.notify_one();
@@ -237,6 +237,8 @@ impl DeviceViewCore for Core {
         self.workspaces().place(&mut sessions);
         let saved = self.workspaces().saved_active_times();
         for info in &mut sessions {
+            info.readers
+                .retain(|id| self.workspaces().agent(id).is_some());
             if let Some(agent_id) = &info.agent_id {
                 let working = info.agent_state == Some(sikemux_wire::protocol::AgentState::Working);
                 info.agent_name = self.names().name(agent_id);
@@ -452,9 +454,12 @@ impl DeviceViewCore for Core {
             alerts: host_stats::alerts(self),
             updates: updates::host_view(self),
             chief_targets,
-            host_kind: super::host::kind(),
+            host_kind: self.host_mode().host_kind(),
             attention,
             swarm_safety: Some(super::swarm_safety::summary(self)),
+            shed: self.host_mode().shed_meta(),
+            voice_call: self.voice().active_call(),
+            thoughts_need_you: self.intake().receipts.needs_you_count(),
         };
         (view, moving)
     }
@@ -692,10 +697,13 @@ pub(super) async fn serve(core: Arc<Core>) {
             core.changed(What::Agents);
         }
         let publishing = core.clone();
-        (moving, next_remote_due) =
-            tokio::task::spawn_blocking(move || publishing.publish_device_view(urgent))
-                .await
-                .unwrap_or((true, None));
+        (moving, next_remote_due) = sikemux_process::lanes::run(
+            sikemux_process::lanes::Lane::View,
+            "device_view.publish",
+            move || publishing.publish_device_view(urgent),
+        )
+        .await
+        .unwrap_or((true, None));
         built = tokio::time::Instant::now();
     }
 }
@@ -744,6 +752,10 @@ fn stand_projects(
         });
         project.calls = open.clone().count() as u32;
         project.shared = super::shares::shared_org(core, &path);
+        project.execution_lease = project
+            .identity
+            .as_deref()
+            .and_then(|identity| core.leases().summary_for(identity, now));
         let asks_you = project.calls > 0;
         let phases = phases
             .get(&project.id)

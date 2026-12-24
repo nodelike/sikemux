@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 pub use sikemux_wire::pty::shell_protocol::{
-    PtyShellMetadataEvent, ShellBoundary, ShellMetadataSnapshot, ShellPhase, SshLink,
+    FailedCommand, PtyShellMetadataEvent, ShellBoundary, ShellMetadataSnapshot, ShellPhase, SshLink,
 };
 
 const MAX_SHELL_OSC_BYTES: usize = 8 * 1024;
@@ -87,6 +87,7 @@ impl ShellProtocolUpdate {
             cwd: self.metadata.cwd,
             phase: self.metadata.phase,
             exit_code,
+            failed: self.metadata.failed,
         }
     }
 }
@@ -129,6 +130,7 @@ impl Default for ShellProtocolParser {
                 cwd: None,
                 phase: ShellPhase::Unknown,
                 last_exit_code: None,
+                failed: None,
             },
             ssh: None,
             ssh_gave_up: false,
@@ -140,6 +142,10 @@ impl Default for ShellProtocolParser {
 impl ShellProtocolParser {
     pub fn snapshot(&self) -> ShellMetadataSnapshot {
         self.metadata.clone()
+    }
+
+    pub fn note_failed(&mut self, failed: Option<FailedCommand>) {
+        self.metadata.failed = failed;
     }
 
     pub fn cwd(&self) -> Option<&str> {

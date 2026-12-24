@@ -1,0 +1,44 @@
+# A quiet stretch: six background wakes behind one line, the trace it opens onto in place, one
+# of its calls opened, the same stretch in Compact and in Full, then Full by day.
+stage 1440 1280
+window 1440 1280
+replies quiet-stretch.json
+prefer themeId aura-noir
+project storefront shop
+chat Mira
+title "Watch the order sync"
+say "Keep an eye on the nightly order sync. Only tell me if something needs me."
+settle 4
+say quiet-stretch-1.txt
+settle 6
+say quiet-stretch-2.txt
+settle 5
+say quiet-stretch-3.txt
+settle 5
+say quiet-stretch-4.txt
+settle 4
+say quiet-stretch-5.txt
+settle 8
+say quiet-stretch-6.txt
+settle 9
+snap quiet-stretch
+click "6 background wakes"
+move 1300,820 0.2
+settle 2
+snap quiet-stretch-open
+click "shell, test pnpm"
+move 1300,820 0.2
+settle 2
+snap quiet-stretch-call
+click "shell, test pnpm"
+click "6 background wakes"
+move 1300,820 0.2
+prefer chatDetail compact
+settle 2
+snap quiet-stretch-compact
+prefer chatDetail full
+settle 2
+snap quiet-stretch-full
+prefer themeId aura-day
+settle 3
+snap quiet-stretch-light

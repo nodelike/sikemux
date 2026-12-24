@@ -1,0 +1,36 @@
+# A live call with the chat in front: the card's orb while it listens, thinks, speaks and is
+# interrupted, with captions, then the call bar under the pane's header once the card is minimized.
+stage 1440 900
+window 1440 900
+prefer themeId aura-noir
+prefer starAsked true
+prefer keptRunningNoticeShown true
+replies voice.json
+project storefront shop
+chat Wren
+title "Take card payments"
+say "Wire card payments into checkout"
+settle 8
+front Wren
+settle 2
+voice call listening
+hold 2
+snap call-listening
+voice call says You "What is left on the checkout work?"
+voice call thinking "@Wren checking PR #389…"
+hold 2
+snap call-thinking
+voice call says @Wren "Two things: the webhook retries and the receipt email." "What is left on the checkout work?"
+voice call speaking
+hold 2
+snap call-speaking
+voice call barge
+hold 0.4
+snap call-barge
+voice call muted
+hold 1
+snap call-muted
+voice call listening
+voice call minimized
+hold 1
+snap call-bar

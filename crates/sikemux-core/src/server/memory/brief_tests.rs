@@ -816,3 +816,327 @@ async fn dynamic_tail_and_jit_enforce_budgets_glob_matching_and_live_goals() {
         "live goal tag should appear when goal card is active: {line_live}"
     );
 }
+
+#[test]
+fn more_hints_are_count_free_for_prefix_cache_stability() {
+    for (label, small, large) in [
+        ("notes", more_notes_hint(1), more_notes_hint(420)),
+        (
+            "decisions",
+            more_decisions_hint(2),
+            more_decisions_hint(549),
+        ),
+        ("personal", more_personal_hint(1), more_personal_hint(99)),
+        ("space", more_space_hint(1), more_space_hint(99)),
+        ("org", more_org_hint(1), more_org_hint(99)),
+        (
+            "pinned_knowledge",
+            more_pinned_knowledge_hint(1),
+            more_pinned_knowledge_hint(99),
+        ),
+        ("topics", more_topics_hint(1), more_topics_hint(99)),
+    ] {
+        assert_eq!(small, large, "{label} hint must be count-free");
+        assert!(
+            small.contains("memory_list"),
+            "{label} hint must point to memory_list: {small}"
+        );
+        assert!(
+            !small.chars().any(|ch| ch.is_ascii_digit()),
+            "{label} hint must not embed volatile counts: {small}"
+        );
+    }
+}
+
+#[test]
+fn cap_lines_stays_byte_identical_when_omitted_count_grows() {
+    let make_notes = |count: u64| -> Vec<String> {
+        (1..=count)
+            .map(|id| agent_note(id, &format!("Stable note #{id}"), &agent_learned(id)))
+            .collect()
+    };
+    let (capped_20, omitted_20) = cap_lines(
+        make_notes(20),
+        MAX_WORKER_AGENT_NOTES,
+        MAX_WORKER_AGENT_NOTES_CHARS,
+        more_notes_hint,
+    );
+    let (capped_80, omitted_80) = cap_lines(
+        make_notes(80),
+        MAX_WORKER_AGENT_NOTES,
+        MAX_WORKER_AGENT_NOTES_CHARS,
+        more_notes_hint,
+    );
+    assert!(omitted_20 > 0 && omitted_80 > omitted_20);
+    assert_eq!(
+        capped_20, capped_80,
+        "capped pinned prefix must remain byte-identical as omitted note counts grow"
+    );
+}
+
+#[test]
+fn personal_and_space_blocks_are_byte_identical_across_order_and_time() {
+    let build_state = |reverse: bool| {
+        let mut state = State::default();
+        let mut personal = Held::new(PERSONAL, Store::Personal);
+        let mut rule_ids: Vec<u64> = (1..=6).collect();
+        let mut fact_ids: Vec<u64> = (101..=112).collect();
+        if reverse {
+            rule_ids.reverse();
+            fact_ids.reverse();
+        }
+        for id in rule_ids {
+            personal.rules.push(MemoryRule {
+                id,
+                text: format!("Rule {id}"),
+                sensitive: false,
+                learned: person_learned(id),
+                was: None,
+                moved: None,
+                pinned: id == 5,
+                supersedes: None,
+                superseded_by: None,
+                sync_id: None,
+                updated_at: None,
+                anchored_paths: Vec::new(),
+                anchored_sha: None,
+                stale: None,
+            });
+        }
+        for id in fact_ids {
+            personal.knowledge.push(Knowledge {
+                id,
+                text: format!("Fact {id}"),
+                about: Vec::new(),
+                sensitive: false,
+                check: None,
+                learned: person_learned(id),
+                was: None,
+                checked: None,
+                stale: None,
+                moved: None,
+                pinned: id == 110,
+                supersedes: None,
+                superseded_by: None,
+                sync_id: None,
+                updated_at: None,
+                anchored_paths: Vec::new(),
+                anchored_sha: None,
+            });
+        }
+        state.held.insert(PERSONAL.to_owned(), personal);
+
+        let mut space = Held::new("space:alpha", Store::Space);
+        let mut space_ids: Vec<u64> = (201..=205).collect();
+        if reverse {
+            space_ids.reverse();
+        }
+        for id in space_ids {
+            space.rules.push(MemoryRule {
+                id,
+                text: format!("Space rule {id}"),
+                sensitive: false,
+                learned: person_learned(id),
+                was: None,
+                moved: None,
+                pinned: id == 204,
+                supersedes: None,
+                superseded_by: None,
+                sync_id: None,
+                updated_at: None,
+                anchored_paths: Vec::new(),
+                anchored_sha: None,
+                stale: None,
+            });
+        }
+        state.held.insert("space:alpha".to_owned(), space);
+        state
+            .space_names
+            .insert("alpha".to_owned(), "Alpha".to_owned());
+        state
+    };
+
+    let state_a = build_state(false);
+    let state_b = build_state(true);
+
+    let p_t1 = collect_personal(&state_a, Some(1_000), true);
+    let p_t2 = collect_personal(&state_b, Some(999_999_999), true);
+    assert_eq!(p_t1.lines, p_t2.lines);
+    assert_eq!(p_t1.agent_notes, p_t2.agent_notes);
+
+    let s_t1 = collect_space_for_id(&state_a, "alpha", "Alpha", Some(1_000), true).unwrap();
+    let s_t2 = collect_space_for_id(&state_b, "alpha", "Alpha", Some(999_999_999), true).unwrap();
+    assert_eq!(s_t1.lines, s_t2.lines);
+    assert_eq!(s_t1.agent_notes, s_t2.agent_notes);
+}
+
+#[tokio::test]
+async fn active_thesis_slot_and_non_code_topic_source_jit() {
+    use crate::server::memory::sources::{
+        ingest_source, pin_signal, IngestSourceRequest, PinSignalRequest, SignalSubtype, TrustClass,
+    };
+    use crate::server::ServerCore as _;
+
+    let core = Core::new(Default::default(), None).unwrap();
+    let project = "/tmp/strategic-org-project";
+    {
+        let mut state = core.memory().state.locked();
+        state.keys.insert(project.to_owned(), project.to_owned());
+        let mut own = Held::new(project, Store::Project);
+        own.rules
+            .push(test_rule(1, "Keep briefs concise.".to_owned(), 1, true));
+        state.held.insert(project.to_owned(), own);
+        core.memory().save(&mut state, project);
+    }
+
+    // 1. When no pinned thesis exists, Active Thesis emits zero tokens.
+    let brief_without_thesis = body(
+        &core,
+        Reader {
+            project: project.to_owned(),
+            goal: None,
+            read: String::new(),
+            task: String::new(),
+            on_board: vec!["The goal, card #1: Grow enterprise".to_owned()],
+            is_chief: false,
+        },
+    )
+    .expect("brief without thesis");
+    assert!(
+        !brief_without_thesis.contains("Active Thesis:"),
+        "Active Thesis must emit zero tokens when none exist: {brief_without_thesis}"
+    );
+
+    // 2. Pin an Active Thesis and an unpinned topic signal + ingest an untrusted primary source.
+    let (thesis_id, _) = pin_signal(
+        &core,
+        PinSignalRequest {
+            store_key: project.to_owned(),
+            org_id: None,
+            text: "Frontier enterprise teams buy workflow velocity before headcount reduction."
+                .to_owned(),
+            subtype: Some(SignalSubtype::Thesis),
+            source_refs: vec!["src:interview-1@[00:08:20]".to_owned()],
+            topics: vec!["positioning".to_owned(), "enterprise".to_owned()],
+            review_after: None,
+            pinned: true,
+            agent_id: None,
+            agent_name: None,
+            person_name: Some("Founder".to_owned()),
+            caller_space_id: None,
+            caller_org_id: None,
+        },
+    )
+    .expect("pin active thesis");
+
+    let (signal_id, _) = pin_signal(
+        &core,
+        PinSignalRequest {
+            store_key: project.to_owned(),
+            org_id: None,
+            text: "Healthcare procurement requires BAA addendum before pilot signoff.".to_owned(),
+            subtype: Some(SignalSubtype::Signal),
+            source_refs: vec!["src:call-9@[00:21:10]".to_owned()],
+            topics: vec!["procurement".to_owned(), "healthcare".to_owned()],
+            review_after: None,
+            pinned: false,
+            agent_id: None,
+            agent_name: None,
+            person_name: Some("Founder".to_owned()),
+            caller_space_id: None,
+            caller_org_id: None,
+        },
+    )
+    .expect("pin topic signal");
+
+    let ingested = ingest_source(
+        &core,
+        IngestSourceRequest {
+            store_key: project.to_owned(),
+            org_id: None,
+            kind: "transcript".to_owned(),
+            title: "Hospital CISO Call".to_owned(),
+            trust_class: Some(TrustClass::ExternalUntrusted),
+            topics: vec!["procurement".to_owned()],
+            raw_text: "[00:21:10] Hospital CISO confirmed procurement stalls without a signed BAA."
+                .to_owned(),
+            ..Default::default()
+        },
+    )
+    .expect("ingest source");
+
+    let brief_with_thesis = body(
+        &core,
+        Reader {
+            project: project.to_owned(),
+            goal: None,
+            read: String::new(),
+            task: String::new(),
+            on_board: vec!["The goal, card #1: Grow enterprise".to_owned()],
+            is_chief: false,
+        },
+    )
+    .expect("brief with thesis");
+    let (prefix, _) = brief_with_thesis
+        .split_once("The goal, card #1:")
+        .expect("on_board divider");
+    let thesis_section = prefix
+        .split("\n\n")
+        .find(|s| s.starts_with("Active Thesis:"))
+        .expect("Active Thesis inside frozen static prefix");
+    assert!(thesis_section.contains(&format!("#{thesis_id} [thesis]")));
+    assert!(thesis_section.contains("src:interview-1@[00:08:20]"));
+    let thesis_body = thesis_section
+        .strip_prefix("Active Thesis:\n")
+        .unwrap_or(thesis_section);
+    assert!(
+        thesis_body.chars().count() <= MAX_ACTIVE_THESIS_CHARS,
+        "Active Thesis exceeded cap: {} chars",
+        thesis_body.chars().count()
+    );
+    // Pinned thesis is NOT duplicated under Pinned knowledge.
+    assert!(
+        !prefix.contains(&format!("Pinned knowledge:\n- #{thesis_id}")),
+        "Active Thesis entry must not duplicate in Pinned knowledge: {prefix}"
+    );
+
+    // 3. Generalized jit_for_text works on non-code org text (zero file paths), matches both
+    //    Signal topics[] and Layer 1 source_chunks_fts, wraps untrusted excerpts, marks taint,
+    //    and deduplicates on repeat calls in the same session.
+    let agent_id = "agent-non-code-jit";
+    let jit1 = jit_for_text(
+        &core,
+        agent_id,
+        project,
+        "Prepare healthcare procurement checklist for the hospital pilot",
+    )
+    .expect("non-code topic/source JIT");
+    assert!(jit1.starts_with("Topic & source context:"));
+    assert!(jit1.chars().count() <= MAX_TOPIC_JIT_CHARS);
+    assert!(
+        jit1.contains(&format!("#{signal_id}")),
+        "expected topic signal: {jit1}"
+    );
+    assert!(
+        jit1.contains(&format!(
+            "<source-excerpt untrusted=\"true\" ref=\"src:{}@00:21:10\">",
+            ingested.source.source_id
+        )),
+        "expected untrusted source excerpt framing: {jit1}"
+    );
+    assert!(
+        core.space().taint().state(agent_id).read_untrusted,
+        "reading untrusted source chunk via JIT must taint the agent"
+    );
+
+    let jit2 = jit_for_text(
+        &core,
+        agent_id,
+        project,
+        "Prepare healthcare procurement checklist for the hospital pilot",
+    );
+    assert!(
+        jit2.is_none(),
+        "repeat mention in same session must deduplicate delivered signals and sources: {jit2:?}"
+    );
+}

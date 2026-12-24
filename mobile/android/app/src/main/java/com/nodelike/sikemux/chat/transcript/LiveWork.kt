@@ -53,7 +53,7 @@ data class LiveWork(
     val lines: List<String>
         get() {
             val out = ArrayList<String>()
-            subagents.forEach { out.add("${ChatWords.formatHandle(it.name)} · ${it.activityText()}") }
+            subagents.forEach { out.add("${it.name} · ${it.activityText()}") }
             runningTasks.forEach { task ->
                 out.add(listOfNotNull(task.name, taskDetail(task)).joinToString(" · "))
                 task.agents.orEmpty().filter { it.state == WorkflowAgentState.RUNNING }.forEach { ag ->

@@ -23,10 +23,10 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 
 use crate::cli::protocol::{
-    validate_harness, HarnessRequest, COMMIT_FOOTER_METHOD, COMMIT_MADE_METHOD, CORE_REPLY_TIMEOUT,
-    GH_MERGE_METHOD, GH_RUN_METHOD, GIT_CREDENTIAL_METHOD, GIT_GUARD_METHOD, GIT_OUTBOX_METHOD,
-    OUTSIDE_CALL_METHOD, OUTSIDE_SIGN_IN_METHOD, OUTSIDE_SIGN_IN_WAIT_METHOD,
-    PLUGINS_CHANGED_METHOD, TOOLS_MANIFEST_METHOD,
+    validate_harness, HarnessRequest, ADVISOR_OFFERED_METHOD, COMMIT_FOOTER_METHOD,
+    COMMIT_MADE_METHOD, CORE_REPLY_TIMEOUT, GH_MERGE_METHOD, GH_RUN_METHOD, GIT_CREDENTIAL_METHOD,
+    GIT_GUARD_METHOD, GIT_OUTBOX_METHOD, OUTSIDE_CALL_METHOD, OUTSIDE_SIGN_IN_METHOD,
+    OUTSIDE_SIGN_IN_WAIT_METHOD, PLUGINS_CHANGED_METHOD, TOOLS_MANIFEST_METHOD,
 };
 use crate::harness::command::{command_cwd, command_label, command_task_id, COMMAND_TASK_PREFIX};
 #[cfg(unix)]
@@ -190,6 +190,7 @@ pub(crate) struct Harness {
     pub(crate) spawning: spawn::Spawning,
     pub(crate) page_index: Arc<page_index::PageIndex>,
     pub(crate) page_shares: pages::PageShares,
+    pub(crate) advisor: super::advisor::AdvisorTracker,
 }
 
 impl Harness {
@@ -212,6 +213,7 @@ impl Harness {
             spawning: spawn::Spawning::default(),
             page_index: Arc::new(page_index::PageIndex::new(data_dir)),
             page_shares: pages::PageShares::default(),
+            advisor: super::advisor::AdvisorTracker::default(),
         }
     }
 
@@ -593,13 +595,28 @@ pub(crate) async fn call(
         ));
     }
     let tool = tool_name(&request);
-    if let Some(agent_id) = &request.agent_id {
+    let caller_agent = request.agent_id.clone();
+    if let Some(agent_id) = &caller_agent {
         core.line().called(agent_id);
     }
     let result = dispatch(core, request, grant).await;
-    if let (Some(tool), Some(path)) = (tool, core.harness().tool_calls.clone()) {
+    if let Some(tool) = tool {
         let succeeded = result.is_ok();
-        tokio::task::spawn_blocking(move || record_tool_call(&path, &tool, succeeded));
+        let harness_name = caller_agent
+            .as_deref()
+            .and_then(|id| core.workspaces().agent(id))
+            .map(|agent| agent.provider.to_lowercase())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| "all".to_owned());
+        core.activity_log().record_tool_call(
+            &harness_name,
+            caller_agent.as_deref(),
+            &tool,
+            succeeded,
+        );
+        if let Some(path) = core.harness().tool_calls.clone() {
+            tokio::task::spawn_blocking(move || record_tool_call(&path, &tool, succeeded));
+        }
     }
     result
 }
@@ -625,8 +642,16 @@ fn keeps_text(method: &str) -> bool {
     let family = method.split_once('.').map_or(method, |(family, _)| family);
     matches!(
         family,
-        "plugins" | "mod" | "theme" | "memory" | "task" | "decision" | "skills"
+        "plugins" | "mail" | "mod" | "theme" | "memory" | "task" | "decision" | "skills"
     )
+}
+
+#[cfg(test)]
+pub(crate) async fn dispatch_for_test(
+    core: &Arc<Core>,
+    request: HarnessRequest,
+) -> Result<Value, String> {
+    dispatch(core, request, None).await
 }
 
 #[inline(never)]
@@ -655,14 +680,61 @@ async fn dispatch(
             crate::cut::MARK
         ));
     }
-    if let Some(answered) = super::hosts::record::tool_write(core, &request).await {
-        return answered;
-    }
     if let Some(agent_id) = request.agent_id.as_deref() {
         check_egress_taint(core, agent_id, &request.method, &request.params)?;
     }
+    super::evidence_gate::check_harness_gate(
+        core,
+        request.agent_id.as_deref(),
+        &request.method,
+        &request.params,
+    )?;
+    super::auto_classifier::gate_harness_call(core, &request).await?;
+    let turn_id_for_wal = request
+        .agent_id
+        .as_deref()
+        .map(|agent_id| core.inbox().current_turn_id(agent_id));
+    let target_host_for_wal = super::hosts::record::remote_host_for(core, &request);
+    let wal_call_id = if let (Some(agent_id), Some(turn_id)) =
+        (request.agent_id.as_deref(), turn_id_for_wal.as_deref())
+    {
+        if super::tool_wal::is_side_effecting_tool(Some(core), &request.method, &request.params) {
+            core.tool_wal()
+                .begin_in_flight(
+                    agent_id,
+                    turn_id,
+                    &request.method,
+                    &request.params,
+                    target_host_for_wal.as_deref(),
+                )
+                .ok()
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if let Some(answered) = super::hosts::record::tool_write(core, &request).await {
+        if let Some(call_id) = wal_call_id.as_deref() {
+            core.tool_wal().settle(call_id, &answered);
+        }
+        if let (Some(agent_id), Some(turn_id)) =
+            (request.agent_id.as_deref(), turn_id_for_wal.as_deref())
+        {
+            super::evidence_gate::record_settled_dispatch(
+                core,
+                agent_id,
+                turn_id,
+                &request.method,
+                &request.params,
+                &answered,
+            );
+        }
+        return answered;
+    }
     let agent_for_taint = request.agent_id.clone();
     let method_for_taint = request.method.clone();
+    let params_for_receipt = request.agent_id.is_some().then(|| request.params.clone());
     let project_for_receipt = request.project.clone();
     let started_at = std::time::Instant::now();
     let nav_url_for_taint = (request.method == "browser.navigate")
@@ -817,6 +889,27 @@ async fn dispatch(
         "trigger.remove" => {
             DispatchOutcome::Ready(super::triggers::remove_by_agent(core, &request))
         }
+        "mail.accounts" => DispatchOutcome::Pending(Box::pin(async move {
+            super::mail::dispatch_tool(core, &request).await
+        })),
+        "mail.search" => DispatchOutcome::Pending(Box::pin(async move {
+            super::mail::dispatch_tool(core, &request).await
+        })),
+        "mail.thread" => DispatchOutcome::Pending(Box::pin(async move {
+            super::mail::dispatch_tool(core, &request).await
+        })),
+        "mail.message" => DispatchOutcome::Pending(Box::pin(async move {
+            super::mail::dispatch_tool(core, &request).await
+        })),
+        "mail.draft" => DispatchOutcome::Pending(Box::pin(async move {
+            super::mail::dispatch_tool(core, &request).await
+        })),
+        "mail.label" => DispatchOutcome::Pending(Box::pin(async move {
+            super::mail::dispatch_tool(core, &request).await
+        })),
+        "mail.send" => DispatchOutcome::Pending(Box::pin(async move {
+            super::mail::dispatch_tool(core, &request).await
+        })),
         "line.hold" => DispatchOutcome::Ready(super::line::hold_tool(core, &request)),
         "git.commit" => DispatchOutcome::Pending(Box::pin(async move {
             super::edits::commit::call(core, &request).await
@@ -893,6 +986,10 @@ async fn dispatch(
         "plugins.tools" => DispatchOutcome::Pending(Box::pin(async move {
             super::plugins::agent_tools(core, &request.project).await
         })),
+        "plugins.search" => DispatchOutcome::Ready(super::plugins::search_external_tools_rpc(
+            core,
+            &request.params,
+        )),
         "plugins.call" => DispatchOutcome::Pending(Box::pin(async move {
             super::plugins::call_agent_tool(core, &request).await
         })),
@@ -957,6 +1054,9 @@ async fn dispatch(
             ))
         }
         "browser.page" => {
+            if let Value::Object(map) = &mut request.params {
+                map.remove("_prebuilt");
+            }
             let running = core.running_agents();
             let mut roster: Vec<String> = core
                 .names()
@@ -974,6 +1074,12 @@ async fn dispatch(
             set_param(&mut request.params, "_rosterNames", json!(roster));
             DispatchOutcome::Pending(Box::pin(forward(core, request)))
         }
+        ADVISOR_OFFERED_METHOD => {
+            DispatchOutcome::Ready(super::advisor::tool_offered(core, &request))
+        }
+        "advisor.consult" => DispatchOutcome::Pending(Box::pin(async move {
+            super::advisor::tool_consult(core, &request).await
+        })),
         "sikemux.drive" => {
             DispatchOutcome::Pending(Box::pin(
                 async move { code_mode::run(core, &request).await },
@@ -985,6 +1091,23 @@ async fn dispatch(
         DispatchOutcome::Ready(result) => result,
         DispatchOutcome::Pending(future) => future.await,
     };
+    if let Some(call_id) = wal_call_id.as_deref() {
+        core.tool_wal().settle(call_id, &outcome);
+    }
+    if let (Some(agent_id), Some(turn_id), Some(params)) = (
+        agent_for_taint.as_deref(),
+        turn_id_for_wal.as_deref(),
+        params_for_receipt.as_ref(),
+    ) {
+        super::evidence_gate::record_settled_dispatch(
+            core,
+            agent_id,
+            turn_id,
+            &method_for_taint,
+            params,
+            &outcome,
+        );
+    }
     if let Ok(value) = &mut outcome {
         if let Some(agent_id) = agent_for_taint.as_deref() {
             record_taint_with_tool(
@@ -1008,9 +1131,35 @@ async fn dispatch(
                 map.remove("_driveTaint");
             }
         }
-    } else if let Err(error) = &outcome {
+    } else if let Err(error) = &mut outcome {
         core.bug_reports()
             .record_tool_failure(&method_for_taint, error);
+        if let Some(agent_id) = agent_for_taint.as_deref() {
+            let offered = super::advisor::offered_for_agent(core, agent_id);
+            let key = super::advisor::budget_key_for_agent(core, agent_id);
+            if let Some(nudge) = core.harness().advisor.observe_tool_outcome(
+                &key,
+                &method_for_taint,
+                false,
+                Some(error.as_str()),
+                offered,
+            ) {
+                error.push('\n');
+                error.push_str(&nudge);
+            }
+        }
+    }
+    if outcome.is_ok() {
+        if let Some(agent_id) = agent_for_taint.as_deref() {
+            let key = super::advisor::budget_key_for_agent(core, agent_id);
+            let _ = core.harness().advisor.observe_tool_outcome(
+                &key,
+                &method_for_taint,
+                true,
+                None,
+                false,
+            );
+        }
     }
     outcome
 }
@@ -1174,7 +1323,19 @@ fn check_egress_taint(
     match method {
         "browser.navigate" => {
             if let Some(url) = params.get("url").and_then(Value::as_str) {
+                let org_policy =
+                    super::yolo_policy::resolve_for_agent(core, agent_id).unwrap_or_default();
+                let taint = core.space().taint().state(agent_id);
+                super::egress_proxy::check_browser_url_policy(url, &org_policy, &taint, true)?;
                 core.space().taint().check_navigate(agent_id, url)?;
+            }
+        }
+        "browser.evaluate" | "browser.drive" => {
+            if let Some(script) = params.get("script").and_then(Value::as_str) {
+                let org_policy =
+                    super::yolo_policy::resolve_for_agent(core, agent_id).unwrap_or_default();
+                let taint = core.space().taint().state(agent_id);
+                super::egress_proxy::scan_browser_script_urls(script, &org_policy, &taint)?;
             }
         }
         "plugins.call" => {
@@ -1183,11 +1344,15 @@ fn check_egress_taint(
                 .or_else(|| params.get("name"))
                 .and_then(Value::as_str)
                 .unwrap_or("remote plugin");
-            if !super::plugins::is_read_only_tool(core, tool) {
+            let args = params.get("arguments").unwrap_or(&Value::Null);
+            if !super::plugins::is_read_only_tool_call(core, tool, args) {
                 core.space()
                     .taint()
                     .check_egress(agent_id, &format!("external connector `{tool}`"))?;
             }
+        }
+        "mail.send" => {
+            core.space().taint().check_egress(agent_id, "mail_send")?;
         }
         _ => {}
     }
@@ -1312,6 +1477,13 @@ fn record_taint_with_tool(
             }
             core.space().taint().mark_untrusted(agent_id, method);
         }
+        "mail.search" | "mail.thread" | "mail.message" => {
+            core.space().taint().mark_untrusted(agent_id, method);
+        }
+        // Another computer wrote what a terminal over SSH shows.
+        "process.read" if outcome.is_some_and(|read| read.get("ssh").is_some()) => {
+            core.space().taint().mark_untrusted(agent_id, method);
+        }
         _ => {}
     }
 }
@@ -1339,7 +1511,17 @@ pub(super) fn handing(
     if reached.is_empty() {
         return answer;
     }
-    let named: Vec<u64> = (request.params.get("task").and_then(Value::as_u64))
+    let named: Vec<u64> = request
+        .params
+        .get("task")
+        .and_then(|value| {
+            value.as_u64().or_else(|| {
+                value
+                    .as_str()
+                    .map(|text| text.trim().trim_start_matches('#'))
+                    .and_then(|text| text.parse::<u64>().ok())
+            })
+        })
         .into_iter()
         .collect();
     let title = request.params.get("title").and_then(Value::as_str);
@@ -1374,16 +1556,67 @@ async fn read_output(core: &Core, id: SessionId, query: OutputQuery) -> Result<O
 
 async fn process_read(core: &Core, request: &HarnessRequest) -> Result<Value, String> {
     let params = &request.params;
+    if params.get("terminalId").is_some() {
+        return terminal_read(core, request).await;
+    }
     let run = core.harness().read(|state| {
         let execution_id = state.execution_for(&request.project, params)?;
         state.run(&request.project, &execution_id)
     })?;
+    let query = output_query(params)?;
+    let Some(pty_id) = run.pty_id else {
+        return Ok(with_fields(
+            &run,
+            json!({ "output": "", "cursor": 0, "end": 0, "hasMore": false, "truncated": false }),
+        ));
+    };
+    Ok(with_fields(
+        &run,
+        page_fields(read_output(core, pty_id, query).await?),
+    ))
+}
+
+/// Reads a terminal the person let this agent read, its last lines unless asked for others.
+async fn terminal_read(core: &Core, request: &HarnessRequest) -> Result<Value, String> {
+    let params = &request.params;
+    let id = integer(params, "terminalId", 0, MAX_SAFE_INTEGER, 0)?;
+    let session = request
+        .agent_id
+        .as_deref()
+        .and_then(|agent| core.session(id).filter(|session| session.read_by(agent)))
+        .ok_or(
+            "You can't read that terminal: only the person lets you, by mentioning it with @ in \
+             a message, and they can end it at any time",
+        )?;
+    let mut query = output_query(params)?;
+    if params.get("cursor").is_none() && query.search.is_none() {
+        query.tail.get_or_insert(TERMINAL_TAIL);
+    }
+    let running = session.is_running();
+    let ssh = session.owner().ssh_host.clone();
+    let page = blocking(move || session::screen_output(&session, &query))
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut fields = page_fields(page);
+    if let Some(object) = fields.as_object_mut() {
+        object.insert("terminalId".into(), id.into());
+        object.insert("running".into(), running.into());
+        if let Some(host) = ssh {
+            object.insert("ssh".into(), host.into());
+        }
+    }
+    Ok(fields)
+}
+
+const TERMINAL_TAIL: usize = 200;
+
+fn output_query(params: &Value) -> Result<OutputQuery, String> {
     let plain = match params.get("plain") {
         None => true,
         Some(Value::Bool(plain)) => *plain,
         Some(_) => return Err("plain must be a boolean".into()),
     };
-    let query = OutputQuery {
+    Ok(OutputQuery {
         cursor: integer(params, "cursor", 0, MAX_SAFE_INTEGER, 0)?,
         limit: integer(params, "limit", 8192, 8192, 4)? as usize,
         tail: match params.get("tail") {
@@ -1393,14 +1626,10 @@ async fn process_read(core: &Core, request: &HarnessRequest) -> Result<Value, St
         search: text(params, "search")?.map(str::to_owned),
         context: integer(params, "context", 3, 20, 0)? as usize,
         plain,
-    };
-    let Some(pty_id) = run.pty_id else {
-        return Ok(with_fields(
-            &run,
-            json!({ "output": "", "cursor": 0, "end": 0, "hasMore": false, "truncated": false }),
-        ));
-    };
-    let page = read_output(core, pty_id, query).await?;
+    })
+}
+
+fn page_fields(page: OutputPage) -> Value {
     let mut fields = json!({
         "output": String::from_utf8_lossy(&page.bytes),
         "cursor": page.cursor,
@@ -1411,7 +1640,7 @@ async fn process_read(core: &Core, request: &HarnessRequest) -> Result<Value, St
     if let (Some(matches), Some(object)) = (page.matches, fields.as_object_mut()) {
         object.insert("matches".into(), matches.into());
     }
-    Ok(with_fields(&run, fields))
+    fields
 }
 
 impl super::part::Part for Harness {

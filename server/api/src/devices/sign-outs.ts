@@ -1,6 +1,7 @@
 import { sql, type Kysely, type Transaction } from "kysely";
 
 import type { ClerkBackend } from "../account/clerk.ts";
+import type { SessionRevoker } from "../auth-provider.ts";
 import type { Tables } from "../db.ts";
 import type { Logger } from "../log.ts";
 import { retryLater } from "../retry.ts";
@@ -23,12 +24,12 @@ export async function signOutAfterHostRemoval(
 }
 
 /**
- * Ends at Clerk the sessions a host's removal signs out: those made before it, other than the one
- * that removed it. A failure is recorded for the sweeper to retry until done.
+ * Ends at the active auth provider the sessions a host's removal signs out: those made before it,
+ * other than the one that removed it. A failure is recorded for the sweeper to retry until done.
  */
 export async function endSignOut(
   db: Kysely<Tables>,
-  clerk: ClerkBackend,
+  revoker: SessionRevoker | ClerkBackend,
   log: Logger,
   id: string,
 ): Promise<void> {
@@ -44,11 +45,19 @@ export async function endSignOut(
     if (!row) return;
     let ended = 0;
     try {
-      for (const session of await clerk.sessions(row.user_id)) {
-        if (!session.live || session.id === row.kept_session) continue;
-        if (session.createdAt > row.removed_at) continue;
-        await clerk.revokeSession(session.id);
-        ended += 1;
+      if ("revokeAllBefore" in revoker && revoker.revokeAllBefore) {
+        ended = await revoker.revokeAllBefore(
+          row.user_id,
+          row.removed_at,
+          row.kept_session,
+        );
+      } else {
+        for (const session of await revoker.sessions(row.user_id)) {
+          if (!session.live || session.id === row.kept_session) continue;
+          if (session.createdAt > row.removed_at) continue;
+          await revoker.revokeSession(session.id);
+          ended += 1;
+        }
       }
     } catch (error) {
       const attempts = row.clerk_attempts + 1;

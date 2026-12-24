@@ -1,0 +1,1431 @@
+//! Folded Workstream v2 projection (Decision #1010, ADR 0010).
+//!
+//! Combines board cards, open/forwarded person calls, baton signals, teammate work, and
+//! external-wait triggers into a single `WorkStreamView` with five universal states.
+
+use std::collections::{HashMap, HashSet};
+
+use sikemux_view::calls::{CallState, PersonCall};
+use sikemux_view::proof::{ProofBadge, ProofState};
+use sikemux_view::task_list::{TaskFact, TaskHolder, TaskOf, TaskSection, TeammateTask};
+use sikemux_view::work::{
+    is_done_today, BatonHop, ExternalBlocker, RunOutcome, WorkQuickAction, WorkRule, WorkState,
+    WorkStreamItem, WorkStreamView, WorkTrustTier,
+};
+use sikemux_view::workspace::PullChecks;
+
+use super::*;
+
+/// External-wait trigger signal supplied by core (CI watch, scheduled check, webhook, etc.).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkExternalTrigger {
+    pub id: u64,
+    pub title: String,
+    pub label: String,
+    pub since: u64,
+    pub next_check_at: Option<u64>,
+    pub can_check_now: bool,
+    pub source_hint: Option<String>,
+    pub agent_id: Option<String>,
+    pub card_id: Option<u64>,
+}
+
+/// Baton handoff signal supplied by core from local or shared baton packets.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkBatonSignal {
+    pub at: u64,
+    pub actor: String,
+    pub summary: String,
+    pub from_group: Option<String>,
+    pub to_group: Option<String>,
+    pub task_id: Option<u64>,
+    pub agent_id: Option<String>,
+}
+
+/// All non-board signals folded alongside a project's board cards.
+#[derive(Clone, Debug, Default)]
+pub struct WorkFoldContext {
+    pub now_ms: u64,
+    pub calls: Vec<PersonCall>,
+    pub teammate_tasks: Vec<TeammateTask>,
+    pub batons: Vec<WorkBatonSignal>,
+    pub external_triggers: Vec<WorkExternalTrigger>,
+}
+
+/// Computes the folded Workstream v2 view for `folder`.
+pub fn work_stream(core: &Core, folder: &str, context: WorkFoldContext) -> WorkStreamView {
+    let state = core.boards().state.locked();
+    let board = state.of(folder);
+    fold_board_and_context(core, folder, board, context)
+}
+
+/// Stamps `last_checked_at` on a card's external blocker so "Check now" refreshes state cleanly.
+pub fn mark_external_checked(
+    core: &Core,
+    folder: &str,
+    card_id: u64,
+    now_ms: u64,
+) -> Result<Option<ExternalBlocker>, String> {
+    let boards = core.boards();
+    let mut state = boards.state.locked();
+    let Some(board) = state.of_mut(folder) else {
+        return Ok(None);
+    };
+    let card = board.card_mut(card_id)?;
+    let updated = match card.external_blocker.as_mut() {
+        Some(blocker) => {
+            blocker.last_checked_at = Some(now_ms);
+            card.updated_at = card.updated_at.max(now_ms);
+            Some(blocker.clone())
+        }
+        None => None,
+    };
+    if updated.is_some() {
+        boards.save(&mut state, folder);
+    }
+    drop(state);
+    if updated.is_some() {
+        core.changed(What::ReadIn(Topic::Boards, Some(folder), None));
+    }
+    Ok(updated)
+}
+
+/// Formats a `ProofBadge` into a single-line human-readable verification summary.
+pub fn format_proof_summary(proof: &ProofBadge) -> String {
+    let label = one_line(&proof.label);
+    if !label.is_empty() {
+        return label;
+    }
+    match proof.state {
+        ProofState::Verified => match proof.passed {
+            0 => "Verified".to_owned(),
+            1 => "Verified (1 check passed)".to_owned(),
+            count => format!("Verified ({count} checks passed)"),
+        },
+        ProofState::Failed => match proof.failed {
+            0 => "Verification failed".to_owned(),
+            1 => "1 verification check failed".to_owned(),
+            count => format!("{count} verification checks failed"),
+        },
+        ProofState::Unverified | ProofState::Unknown => "Unverified".to_owned(),
+    }
+}
+
+pub(crate) fn fold_board_and_context(
+    core: &Core,
+    folder: &str,
+    board: Option<&Board>,
+    context: WorkFoldContext,
+) -> WorkStreamView {
+    let now_ms = context.now_ms;
+    let open_calls: Vec<&PersonCall> = context
+        .calls
+        .iter()
+        .filter(|call| call.state == CallState::Open && !call.snoozed())
+        .collect();
+    let mut consumed_calls: HashSet<String> = HashSet::new();
+    let mut items: Vec<WorkStreamItem> = Vec::new();
+
+    if let Some(board) = board {
+        let chiefs = core.workspaces().chiefs();
+        let mut open_card_counts: HashMap<&str, usize> = HashMap::new();
+        for card in board.cards.iter().filter(|card| {
+            card.listed()
+                && card.dropped.is_none()
+                && !matches!(
+                    card.status,
+                    CardStatus::Done | CardStatus::Paused | CardStatus::Watching
+                )
+        }) {
+            for agent in card_active_holders(card) {
+                *open_card_counts.entry(agent).or_insert(0) += 1;
+            }
+        }
+        for card in board
+            .cards
+            .iter()
+            .filter(|card| card.listed() && card.dropped.is_none() && !card.is_quiet_noop())
+        {
+            let matched_call = match_call_for_card(card, &open_calls, &consumed_calls);
+            if let Some(call) = matched_call {
+                consumed_calls.insert(call.id.clone());
+            }
+            items.push(fold_card(
+                core,
+                board,
+                card,
+                matched_call,
+                &context.batons,
+                &context.external_triggers,
+                &chiefs,
+                &open_card_counts,
+                now_ms,
+            ));
+        }
+    }
+
+    for call in open_calls {
+        if consumed_calls.contains(&call.id) {
+            continue;
+        }
+        items.push(fold_standalone_call(call));
+    }
+
+    for task in &context.teammate_tasks {
+        if task.row.section == TaskSection::Dropped {
+            continue;
+        }
+        items.push(fold_teammate_task(task, now_ms));
+    }
+
+    WorkStreamView::from_items(folder.to_owned(), items, now_ms)
+}
+
+fn card_agent_ids(card: &Card) -> Vec<&str> {
+    let mut ids: Vec<&str> = Vec::new();
+    if let Some(owner) = card.owner_id() {
+        ids.push(owner);
+    }
+    if let Some(asked) = card.asked.as_ref() {
+        for holder in &asked.owners {
+            if !ids.contains(&holder.agent.as_str()) {
+                ids.push(holder.agent.as_str());
+            }
+        }
+    }
+    ids
+}
+
+fn match_call_for_card<'a>(
+    card: &Card,
+    open_calls: &[&'a PersonCall],
+    consumed: &HashSet<String>,
+) -> Option<&'a PersonCall> {
+    if card.status == CardStatus::Done || card.dropped.is_some() {
+        return None;
+    }
+    if let Some(linked) = open_calls.iter().copied().find(|call| {
+        !consumed.contains(&call.id)
+            && (call.task_id == Some(card.id) || card.active_asks.iter().any(|id| id == &call.id))
+    }) {
+        return Some(linked);
+    }
+    let agents = card_agent_ids(card);
+    if agents.is_empty() {
+        return None;
+    }
+    open_calls.iter().copied().find(|call| {
+        !consumed.contains(&call.id)
+            && call.task_id.is_none()
+            && agents.contains(&call.asker.agent_id.as_str())
+    })
+}
+
+fn card_active_holders(card: &Card) -> Vec<&str> {
+    if let Some(owner) = card.owner_id() {
+        return vec![owner];
+    }
+    let mut ids: Vec<&str> = Vec::new();
+    if let Some(asked) = card.asked.as_ref() {
+        for holder in &asked.owners {
+            if !ids.contains(&holder.agent.as_str()) {
+                ids.push(holder.agent.as_str());
+            }
+        }
+    }
+    ids
+}
+
+fn match_trigger_for_card<'a>(
+    card: &Card,
+    triggers: &'a [WorkExternalTrigger],
+    chiefs: &HashSet<String>,
+    open_card_counts: &HashMap<&str, usize>,
+) -> Option<&'a WorkExternalTrigger> {
+    let explicit_trigger_id = card
+        .external_blocker
+        .as_ref()
+        .and_then(|blocker| blocker.trigger_id);
+    if let Some(trigger) = triggers.iter().find(|trigger| {
+        trigger.card_id == Some(card.id)
+            || card.trigger == Some(trigger.id)
+            || explicit_trigger_id == Some(trigger.id)
+    }) {
+        return Some(trigger);
+    }
+
+    if matches!(
+        card.status,
+        CardStatus::Done | CardStatus::Paused | CardStatus::Watching
+    ) {
+        return None;
+    }
+
+    // Only fall back to agent matching for a non-chief worker dedicated to this one open card.
+    let holders = card_active_holders(card);
+    triggers.iter().find(|trigger| {
+        trigger.card_id.is_none()
+            && trigger.agent_id.as_deref().is_some_and(|agent| {
+                holders.contains(&agent)
+                    && !chiefs.contains(agent)
+                    && open_card_counts.get(agent).copied() == Some(1)
+            })
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fold_card(
+    core: &Core,
+    board: &Board,
+    card: &Card,
+    matched_call: Option<&PersonCall>,
+    batons: &[WorkBatonSignal],
+    external_triggers: &[WorkExternalTrigger],
+    chiefs: &HashSet<String>,
+    open_card_counts: &HashMap<&str, usize>,
+    now_ms: u64,
+) -> WorkStreamItem {
+    let title = card
+        .asked
+        .as_ref()
+        .and_then(|asked| asked.name.clone())
+        .or_else(|| display_title(core, board, card))
+        .unwrap_or_else(|| card.title.clone());
+
+    let proof_badge = verifier::badge_for_card(board, card);
+    let latest_grade = super::grader::latest_grade_for_card(board, card);
+    let grade = latest_grade.map(sikemux_view::proof::GradeReceipt::summary);
+    let proof_summary = proof_badge
+        .as_ref()
+        .map(format_proof_summary)
+        .or_else(|| {
+            matched_call
+                .and_then(|call| call.proof.as_ref())
+                .map(format_proof_summary)
+        })
+        .or_else(|| grade.as_ref().map(|g| g.format_summary()))
+        .or_else(|| {
+            card.checked
+                .as_ref()
+                .map(|sha| format!("Verified on {}", short_sha(sha)))
+        });
+
+    let mut artifact_ids = Vec::new();
+    if let Some(asked) = card.asked.as_ref() {
+        for page in &asked.pages {
+            push_unique(&mut artifact_ids, page.id.clone());
+        }
+    }
+    if let Some(call) = matched_call {
+        collect_call_artifacts(call, &mut artifact_ids);
+    }
+
+    let matched_trigger = match_trigger_for_card(card, external_triggers, chiefs, open_card_counts);
+    let resolved_blocker = resolve_external_blocker(board, card, matched_trigger);
+
+    let requester_agent = card.asked.is_none() && card.created_by.is_some();
+    let requester = match (&card.asked, &card.created_by) {
+        (Some(_), _) | (None, None) => Some("You".to_owned()),
+        (None, Some(maker)) => Some(
+            maker
+                .name
+                .clone()
+                .or_else(|| core.names().name(&maker.id))
+                .unwrap_or_else(|| "Team".to_owned()),
+        ),
+    };
+
+    let mut owner = card.owner_name(core).or_else(|| {
+        card.asked
+            .as_ref()
+            .and_then(|asked| asked.owners.last())
+            .and_then(|holder| core.names().name(&holder.agent))
+    });
+
+    let mut ask_id = None;
+    let mut quick_actions = Vec::new();
+    let mut external_blocker = None;
+
+    let state = if let Some(call) = matched_call {
+        ask_id = Some(call.id.clone());
+        if let Some(forwarded) = call.forwarded.as_ref() {
+            owner = Some(forwarded.to.name.clone());
+            WorkState::WithOthers
+        } else {
+            quick_actions = call_quick_actions(call);
+            WorkState::NeedsYou
+        }
+    } else if card.status == CardStatus::Done {
+        WorkState::Done
+    } else if card.status == CardStatus::Paused {
+        WorkState::Paused
+    } else if card.status == CardStatus::Watching {
+        WorkState::Watching
+    } else if let Some(blocker) = resolved_blocker {
+        external_blocker = Some(blocker);
+        WorkState::BlockedExternal
+    } else {
+        WorkState::Running
+    };
+
+    let updated_at = matched_call
+        .map(|call| call.raised_at.max(card.updated_at))
+        .unwrap_or(card.updated_at);
+    let done_today = is_done_today(state, updated_at, now_ms);
+
+    let one_line_summary = card_one_line_summary(
+        card,
+        state,
+        matched_call,
+        external_blocker.as_ref(),
+        proof_summary.as_deref(),
+        owner.as_deref(),
+    );
+
+    let baton_history = build_card_baton_history(
+        core,
+        card,
+        requester.as_deref(),
+        matched_call,
+        batons,
+        state,
+        updated_at,
+    );
+
+    let (standing, trigger_count, rule_count, suggested_rule_count) =
+        standing_view(core, board, card);
+    let triggers = match trigger_count {
+        0 => Vec::new(),
+        _ => (core.board_above().work_triggers)(core, &board.folder, card.id),
+    };
+
+    WorkStreamItem {
+        id: format!("task:{}", card.id),
+        task_id: Some(card.id),
+        title,
+        state,
+        done_today,
+        one_line_summary,
+        details: None,
+        external_url: None,
+        owner,
+        requester,
+        requester_agent,
+        trust_tier: matched_call.map_or(card.trust_tier, |call| call_trust(call, card.trust_tier)),
+        group: card.group.clone(),
+        stage: card.stage.clone(),
+        ask_id,
+        quick_actions,
+        proof_summary,
+        grade,
+        artifact_ids,
+        external_blocker,
+        baton_history,
+        updated_at,
+        created_at: card.at,
+        lifecycle: card.lifecycle,
+        standing,
+        trigger_count,
+        rule_count,
+        suggested_rule_count,
+        triggers,
+        rules: rules_in_force(board, card),
+        execution_host: None,
+    }
+}
+
+/// The card's own standing rules, then those it inherits from cards above it, each text once.
+fn rules_in_force(board: &Board, card: &Card) -> Vec<WorkRule> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut rules = Vec::new();
+    for (depth, holder) in board.up_from(card).enumerate() {
+        for rule in holder
+            .goal
+            .rules()
+            .into_iter()
+            .filter(|rule| rule.retired.is_none())
+        {
+            let norm = (rule.text.split_whitespace())
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase();
+            if !norm.is_empty() && seen.insert(norm) {
+                rules.push(WorkRule {
+                    id: rule.id,
+                    text: one_line(&rule.text),
+                    inherited: depth > 0,
+                });
+            }
+        }
+    }
+    rules
+}
+
+fn resolve_external_blocker(
+    board: &Board,
+    card: &Card,
+    trigger: Option<&WorkExternalTrigger>,
+) -> Option<ExternalBlocker> {
+    if let Some(mut blocker) = card.external_blocker.clone() {
+        if let Some(trigger) = trigger {
+            if blocker.trigger_id.is_none() {
+                blocker.trigger_id = Some(trigger.id);
+            }
+            if blocker.next_check_at.is_none() {
+                blocker.next_check_at = trigger.next_check_at;
+            }
+            if blocker.source_hint.is_none() {
+                blocker.source_hint = trigger.source_hint.clone();
+            }
+            blocker.can_check_now = blocker.can_check_now || trigger.can_check_now;
+        }
+        return Some(blocker);
+    }
+
+    if let Some(trigger) = trigger {
+        return Some(ExternalBlocker {
+            label: trigger.label.clone(),
+            since: trigger.since,
+            can_check_now: trigger.can_check_now,
+            next_check_at: trigger.next_check_at,
+            last_checked_at: None,
+            trigger_id: Some(trigger.id),
+            source_hint: trigger.source_hint.clone(),
+        });
+    }
+
+    if let Some(pull) = card
+        .pulls
+        .iter()
+        .rev()
+        .find(|pull| pull.state == PullState::Open && pull.checks == Some(PullChecks::Pending))
+    {
+        return Some(ExternalBlocker {
+            label: format!("Waiting on PR #{} checks", pull.number),
+            since: card.updated_at,
+            can_check_now: true,
+            next_check_at: None,
+            last_checked_at: None,
+            trigger_id: None,
+            source_hint: Some("github".to_owned()),
+        });
+    }
+
+    if let Some(since) = card
+        .asked
+        .as_ref()
+        .filter(|asked| asked.owners.is_empty() && !asked.is_completed())
+        .and_then(|asked| asked.nobody_since)
+    {
+        return Some(ExternalBlocker {
+            label: "No owner — previous worker closed".to_owned(),
+            since,
+            can_check_now: false,
+            next_check_at: None,
+            last_checked_at: None,
+            trigger_id: None,
+            source_hint: None,
+        });
+    }
+
+    let waiting_on = board.waits_on(card);
+    if !waiting_on.is_empty() {
+        let label = match waiting_on.as_slice() {
+            [dep_id] => match board.card(*dep_id).ok().map(Card::display_title) {
+                Some(dep_title) if !dep_title.trim().is_empty() => {
+                    format!("Waiting on #{dep_id}: {}", clipped(dep_title, 80))
+                }
+                _ => format!("Waiting on #{dep_id}"),
+            },
+            _ => format!("Waiting on {} tasks", waiting_on.len()),
+        };
+        return Some(ExternalBlocker {
+            label,
+            since: card.updated_at,
+            can_check_now: false,
+            next_check_at: None,
+            last_checked_at: None,
+            trigger_id: None,
+            source_hint: None,
+        });
+    }
+
+    None
+}
+
+fn card_one_line_summary(
+    card: &Card,
+    state: WorkState,
+    matched_call: Option<&PersonCall>,
+    external_blocker: Option<&ExternalBlocker>,
+    proof_summary: Option<&str>,
+    owner: Option<&str>,
+) -> String {
+    match state {
+        WorkState::NeedsYou => matched_call
+            .map(call_summary)
+            .filter(|text| !text.is_empty())
+            .unwrap_or_else(|| "Needs your decision".to_owned()),
+        WorkState::BlockedExternal => external_blocker
+            .map(|blocker| one_line(&blocker.label))
+            .filter(|text| !text.is_empty())
+            .unwrap_or_else(|| "Waiting on external dependency".to_owned()),
+        WorkState::WithOthers => {
+            if let Some(forwarded) = matched_call.and_then(|call| call.forwarded.as_ref()) {
+                return format!("Waiting on {}", forwarded.to.name);
+            }
+            owner
+                .map(|who| format!("With {who}"))
+                .unwrap_or_else(|| "With another owner".to_owned())
+        }
+        WorkState::Done => card
+            .result
+            .as_deref()
+            .map(one_line)
+            .filter(|text| !text.is_empty())
+            .or_else(|| proof_summary.map(str::to_owned))
+            .unwrap_or_else(|| "Completed".to_owned()),
+        WorkState::Paused => "Paused".to_owned(),
+        WorkState::Watching => card
+            .standing
+            .as_ref()
+            .and_then(|standing| standing.last_run_summary.as_deref())
+            .map(one_line)
+            .filter(|s| !s.is_empty())
+            .map(|summary| clipped(&summary, 140))
+            .unwrap_or_else(|| "Watching".to_owned()),
+        WorkState::Running => {
+            if card.is_standing() {
+                if let Some(summary) = card
+                    .standing
+                    .as_ref()
+                    .and_then(|standing| standing.last_run_summary.as_deref())
+                    .map(one_line)
+                    .filter(|s| !s.is_empty())
+                {
+                    return clipped(&summary, 140);
+                }
+            }
+            let detail = one_line(&card.details);
+            if !detail.is_empty() {
+                clipped(&detail, 140)
+            } else if let Some(stage) = card
+                .stage
+                .as_deref()
+                .map(one_line)
+                .filter(|s| !s.is_empty())
+            {
+                stage
+            } else if card.is_standing() {
+                "Watching".to_owned()
+            } else {
+                "In progress".to_owned()
+            }
+        }
+    }
+}
+
+fn build_card_baton_history(
+    core: &Core,
+    card: &Card,
+    requester: Option<&str>,
+    matched_call: Option<&PersonCall>,
+    batons: &[WorkBatonSignal],
+    state: WorkState,
+    updated_at: u64,
+) -> Vec<BatonHop> {
+    let mut hops = card.baton_history.clone();
+
+    let starter = requester.unwrap_or("You").to_owned();
+    let requester_agent = card.asked.is_none() && card.created_by.is_some();
+    let has_start = hops.iter().any(|hop| hop.at <= card.at);
+    if !has_start {
+        // Work starts where its first move took it from, not where it sits now.
+        let first_group = (card.baton_history.iter())
+            .filter(|hop| hop.from_group.is_some())
+            .min_by_key(|hop| hop.at)
+            .and_then(|hop| hop.from_group.clone());
+        hops.push(BatonHop {
+            actor: starter,
+            agent: requester_agent,
+            at: card.at,
+            summary: "Started work".to_owned(),
+            from_group: None,
+            to_group: first_group.or_else(|| card.group.clone()),
+        });
+    }
+
+    if let Some(asked) = card.asked.as_ref() {
+        let hop_at = card.acted_at.max(card.at);
+        for holder in &asked.owners {
+            let actor = core
+                .names()
+                .name(&holder.agent)
+                .unwrap_or_else(|| "Owner".to_owned());
+            hops.push(BatonHop {
+                actor,
+                agent: true,
+                at: hop_at,
+                summary: "Picked up work".to_owned(),
+                from_group: None,
+                to_group: card.group.clone(),
+            });
+        }
+    } else if let Some(owner_name) = card.owner_name(core) {
+        let claim_at = card.acted_at.max(card.at);
+        let already_recorded = hops
+            .iter()
+            .any(|hop| hop.actor == owner_name && hop.at == claim_at);
+        if !already_recorded && claim_at > card.at {
+            hops.push(BatonHop {
+                actor: owner_name,
+                agent: true,
+                at: claim_at,
+                summary: "Picked up work".to_owned(),
+                from_group: None,
+                to_group: card.group.clone(),
+            });
+        }
+    }
+
+    let agents = card_agent_ids(card);
+    for baton in batons {
+        let matches = baton.task_id == Some(card.id)
+            || baton
+                .agent_id
+                .as_deref()
+                .is_some_and(|agent| agents.contains(&agent));
+        if matches {
+            hops.push(BatonHop {
+                actor: baton.actor.clone(),
+                agent: baton.agent_id.is_some(),
+                at: baton.at,
+                summary: one_line(&baton.summary),
+                from_group: baton.from_group.clone(),
+                to_group: baton.to_group.clone(),
+            });
+        }
+    }
+
+    if let Some(call) = matched_call {
+        if let Some(forwarded) = call.forwarded.as_ref() {
+            hops.push(BatonHop {
+                actor: forwarded.to.name.clone(),
+                agent: false,
+                at: forwarded.at,
+                summary: "Forwarded for review".to_owned(),
+                from_group: card.group.clone(),
+                to_group: None,
+            });
+        }
+    }
+
+    if state == WorkState::Done
+        && !hops
+            .iter()
+            .any(|hop| hop.at == updated_at && hop.summary == "Completed")
+    {
+        let owner = card.owner_name(core);
+        let agent = owner.is_some() || requester_agent;
+        let actor = owner
+            .or_else(|| requester.map(str::to_owned))
+            .unwrap_or_else(|| "You".to_owned());
+        let summary = card
+            .result
+            .as_deref()
+            .map(one_line)
+            .filter(|text| !text.is_empty())
+            .map(|text| clipped(&text, 100))
+            .unwrap_or_else(|| "Completed".to_owned());
+        hops.push(BatonHop {
+            actor,
+            agent,
+            at: updated_at,
+            summary,
+            from_group: card.group.clone(),
+            to_group: card.group.clone(),
+        });
+    }
+
+    normalize_hops(hops)
+}
+
+fn fold_standalone_call(call: &PersonCall) -> WorkStreamItem {
+    let mut artifact_ids = Vec::new();
+    collect_call_artifacts(call, &mut artifact_ids);
+
+    let requester = call
+        .from_person
+        .as_ref()
+        .map(|person| person.name.clone())
+        .or_else(|| Some("You".to_owned()));
+
+    let mut hops = vec![BatonHop {
+        actor: requester.clone().unwrap_or_else(|| "You".to_owned()),
+        agent: false,
+        at: call.raised_at,
+        summary: "Raised for decision".to_owned(),
+        from_group: None,
+        to_group: None,
+    }];
+
+    let (state, owner, quick_actions, one_line_summary, updated_at) =
+        if let Some(forwarded) = call.forwarded.as_ref() {
+            hops.push(BatonHop {
+                actor: forwarded.to.name.clone(),
+                agent: false,
+                at: forwarded.at,
+                summary: "Forwarded for review".to_owned(),
+                from_group: None,
+                to_group: None,
+            });
+            (
+                WorkState::WithOthers,
+                Some(forwarded.to.name.clone()),
+                Vec::new(),
+                format!("Waiting on {}", forwarded.to.name),
+                forwarded.at.max(call.raised_at),
+            )
+        } else {
+            if let Some(returned) = call.returned_by.as_ref() {
+                hops.push(BatonHop {
+                    actor: returned.name.clone(),
+                    agent: false,
+                    at: call.raised_at,
+                    summary: "Returned for your review".to_owned(),
+                    from_group: None,
+                    to_group: None,
+                });
+            }
+            (
+                WorkState::NeedsYou,
+                None,
+                call_quick_actions(call),
+                call_summary(call),
+                call.raised_at,
+            )
+        };
+
+    WorkStreamItem {
+        id: format!("call:{}", call.id),
+        task_id: None,
+        title: call.name().to_owned(),
+        state,
+        done_today: false,
+        one_line_summary,
+        details: None,
+        external_url: None,
+        owner,
+        requester,
+        requester_agent: false,
+        trust_tier: call_trust(call, WorkTrustTier::Internal),
+        group: None,
+        stage: None,
+        ask_id: Some(call.id.clone()),
+        quick_actions,
+        proof_summary: call.proof.as_ref().map(format_proof_summary),
+        grade: None,
+        artifact_ids,
+        external_blocker: None,
+        baton_history: normalize_hops(hops),
+        updated_at,
+        created_at: call.raised_at,
+        lifecycle: sikemux_view::work::WorkLifecycle::Finite,
+        standing: None,
+        trigger_count: 0,
+        rule_count: 0,
+        suggested_rule_count: 0,
+        triggers: Vec::new(),
+        rules: Vec::new(),
+        execution_host: None,
+    }
+}
+
+fn fold_teammate_task(task: &TeammateTask, now_ms: u64) -> WorkStreamItem {
+    let row = &task.row;
+    let suffix = match &row.of {
+        TaskOf::Task { id } => format!("task:{id}"),
+        TaskOf::Call { id } => format!("call:{id}"),
+    };
+    let state = match row.section {
+        TaskSection::Finished
+        | TaskSection::Verified
+        | TaskSection::Opened
+        | TaskSection::Dropped => WorkState::Done,
+        TaskSection::Standing if row.lifecycle.is_standing() => match row.standing {
+            Some(ref standing) if standing.paused_at.is_some() => WorkState::Paused,
+            _ => WorkState::Watching,
+        },
+        TaskSection::ForYou | TaskSection::Standing | TaskSection::Moving | TaskSection::Queued => {
+            WorkState::WithOthers
+        }
+    };
+    let done_today = is_done_today(state, row.since, now_ms);
+    let proof_summary = row.proof.as_ref().map(format_proof_summary);
+    let holder_label = row.holder.as_ref().and_then(format_holder_label);
+    let fact_text = row.fact.as_ref().and_then(format_task_fact);
+    let summary_text = row
+        .summary
+        .as_deref()
+        .map(one_line)
+        .filter(|text| !text.is_empty());
+    let result_text = row
+        .result
+        .as_deref()
+        .map(one_line)
+        .filter(|text| !text.is_empty());
+    let stage_text = row
+        .stage
+        .as_deref()
+        .map(one_line)
+        .filter(|text| !text.is_empty());
+    let standing_summary = row
+        .standing
+        .as_ref()
+        .and_then(|standing| standing.last_run_summary.as_deref())
+        .map(one_line)
+        .filter(|text| !text.is_empty());
+    let group = row
+        .group
+        .as_deref()
+        .map(one_line)
+        .filter(|text| !text.is_empty());
+
+    let one_line_summary = teammate_one_line_summary(
+        task,
+        state,
+        holder_label.as_deref(),
+        fact_text.as_deref(),
+        proof_summary.as_deref(),
+        summary_text.as_deref(),
+        result_text.as_deref(),
+        stage_text.as_deref(),
+        standing_summary.as_deref(),
+    );
+
+    let details = summary_text
+        .as_deref()
+        .filter(|text| *text != one_line_summary)
+        .map(str::to_owned);
+
+    let baton_history = build_teammate_baton_history(
+        task,
+        state,
+        group.as_deref(),
+        holder_label.as_deref(),
+        fact_text.as_deref(),
+        proof_summary.as_deref(),
+        summary_text.as_deref(),
+        result_text.as_deref(),
+        stage_text.as_deref(),
+        standing_summary.as_deref(),
+    );
+
+    WorkStreamItem {
+        id: format!("teammate:{}:{suffix}", task.person.member),
+        // Remote teammate task/call IDs are foreign and must never collide with local IDs.
+        task_id: None,
+        title: row.title.clone(),
+        state,
+        done_today,
+        one_line_summary,
+        details,
+        external_url: row.external_url.clone(),
+        owner: Some(task.person.name.clone()),
+        requester: Some(task.person.name.clone()),
+        requester_agent: false,
+        trust_tier: WorkTrustTier::Internal,
+        group,
+        stage: stage_text,
+        ask_id: None,
+        quick_actions: Vec::new(),
+        proof_summary,
+        grade: None,
+        artifact_ids: Vec::new(),
+        external_blocker: None,
+        baton_history,
+        updated_at: row.since,
+        created_at: row.since,
+        lifecycle: row.lifecycle,
+        standing: row.standing.clone(),
+        trigger_count: row.trigger_count,
+        rule_count: row.rule_count,
+        suggested_rule_count: row.suggested_rule_count,
+        triggers: Vec::new(),
+        rules: Vec::new(),
+        execution_host: None,
+    }
+}
+
+fn push_distinct_part(parts: &mut Vec<String>, candidate: Option<&str>) {
+    let Some(text) = candidate.map(str::trim).filter(|text| !text.is_empty()) else {
+        return;
+    };
+    if parts
+        .iter()
+        .any(|existing| existing.eq_ignore_ascii_case(text) || existing.contains(text))
+    {
+        return;
+    }
+    parts.push(text.to_owned());
+}
+
+fn format_holder_label(holder: &TaskHolder) -> Option<String> {
+    let bare = holder.name.trim().trim_start_matches('@');
+    if bare.is_empty() {
+        return None;
+    }
+    match holder
+        .cli
+        .as_deref()
+        .map(str::trim)
+        .filter(|cli| !cli.is_empty())
+    {
+        Some(cli) => Some(format!("@{bare} ({cli})")),
+        None => Some(format!("@{bare}")),
+    }
+}
+
+fn format_checks(checks: PullChecks) -> &'static str {
+    match checks {
+        PullChecks::Passing => "checks passing",
+        PullChecks::Failing => "checks failing",
+        PullChecks::Pending => "checks pending",
+    }
+}
+
+fn format_run_outcome(outcome: RunOutcome) -> &'static str {
+    match outcome {
+        RunOutcome::Running => "running",
+        RunOutcome::AutoHandled => "auto-handled",
+        RunOutcome::Escalated => "escalated",
+        RunOutcome::Steered => "steered",
+        RunOutcome::Promoted => "promoted",
+        RunOutcome::Failed => "failed",
+    }
+}
+
+fn format_task_fact(fact: &TaskFact) -> Option<String> {
+    match fact {
+        TaskFact::Landed { sha, checks } => {
+            let short = short_sha(sha);
+            Some(match checks {
+                Some(checks) => format!("Landed {short} ({})", format_checks(*checks)),
+                None => format!("Landed {short}"),
+            })
+        }
+        TaskFact::Pull { number, checks } => Some(match checks {
+            Some(checks) => format!("PR #{number} ({})", format_checks(*checks)),
+            None => format!("PR #{number}"),
+        }),
+        TaskFact::Commits { count, checks } => {
+            let commits = if *count == 1 {
+                "1 commit".to_owned()
+            } else {
+                format!("{count} commits")
+            };
+            Some(match checks {
+                Some(checks) => format!("{commits} ({})", format_checks(*checks)),
+                None => commits,
+            })
+        }
+        TaskFact::NoCommits | TaskFact::NobodySince { .. } => None,
+        TaskFact::Call { choices, .. } => Some(if *choices > 0 {
+            format!(
+                "Needs decision ({choices} {})",
+                if *choices == 1 { "option" } else { "options" }
+            )
+        } else {
+            "Needs review".to_owned()
+        }),
+        TaskFact::LastRun {
+            outcome, summary, ..
+        } => {
+            let text = summary
+                .as_deref()
+                .map(one_line)
+                .filter(|text| !text.is_empty());
+            Some(match text {
+                Some(summary) => clipped(&summary, 120),
+                None => format!("Last run: {}", format_run_outcome(*outcome)),
+            })
+        }
+        TaskFact::NextRun { .. } => Some("Scheduled".to_owned()),
+        TaskFact::Paused { .. } => Some("Paused".to_owned()),
+        TaskFact::StandingStats {
+            runs_30d,
+            auto_handled_30d,
+        } => (*runs_30d > 0).then(|| {
+            format!(
+                "{runs_30d} {} in 30d ({auto_handled_30d} auto-handled)",
+                if *runs_30d == 1 { "run" } else { "runs" }
+            )
+        }),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn teammate_one_line_summary(
+    task: &TeammateTask,
+    state: WorkState,
+    holder_label: Option<&str>,
+    fact_text: Option<&str>,
+    proof_summary: Option<&str>,
+    summary_text: Option<&str>,
+    result_text: Option<&str>,
+    stage_text: Option<&str>,
+    standing_summary: Option<&str>,
+) -> String {
+    let row = &task.row;
+    if row.section == TaskSection::Dropped {
+        if let Some(dropped) = row.dropped.as_ref() {
+            let why = one_line(&dropped.why);
+            if !why.is_empty() {
+                return clipped(&format!("Dropped: {why}"), 140);
+            }
+            if let Some(instead) = dropped
+                .instead
+                .as_deref()
+                .map(one_line)
+                .filter(|text| !text.is_empty())
+            {
+                return clipped(&format!("Dropped in favor of {instead}"), 140);
+            }
+        }
+        return format!("Dropped by {}", task.person.name);
+    }
+
+    match state {
+        WorkState::Done => {
+            let mut parts = Vec::new();
+            push_distinct_part(&mut parts, result_text);
+            push_distinct_part(&mut parts, fact_text);
+            push_distinct_part(&mut parts, proof_summary);
+            if parts.is_empty() {
+                push_distinct_part(&mut parts, summary_text);
+            }
+            if !parts.is_empty() {
+                clipped(&parts.join(" · "), 140)
+            } else if let Some(holder) = holder_label {
+                format!("Completed by {} ({holder})", task.person.name)
+            } else {
+                format!("Completed by {}", task.person.name)
+            }
+        }
+        WorkState::Paused => {
+            let mut parts = vec!["Paused".to_owned()];
+            push_distinct_part(&mut parts, standing_summary.or(summary_text));
+            if parts.len() == 1 {
+                format!("Paused · with {}", task.person.name)
+            } else {
+                clipped(&parts.join(" · "), 140)
+            }
+        }
+        WorkState::Watching => {
+            let mut parts = Vec::new();
+            push_distinct_part(&mut parts, standing_summary);
+            push_distinct_part(&mut parts, fact_text);
+            if parts.is_empty() {
+                push_distinct_part(&mut parts, summary_text);
+            }
+            if !parts.is_empty() {
+                clipped(&parts.join(" · "), 140)
+            } else {
+                format!("Watching · with {}", task.person.name)
+            }
+        }
+        _ => {
+            let mut parts = Vec::new();
+            if row.section == TaskSection::ForYou || row.needs_you {
+                parts.push(format!("Waiting on {}", task.person.name));
+                push_distinct_part(&mut parts, holder_label);
+                push_distinct_part(&mut parts, fact_text);
+                if fact_text.is_none() {
+                    push_distinct_part(&mut parts, summary_text);
+                }
+            } else if row.section == TaskSection::Queued {
+                parts.push("Queued (unassigned)".to_owned());
+                push_distinct_part(&mut parts, stage_text);
+                push_distinct_part(&mut parts, summary_text);
+            } else {
+                push_distinct_part(&mut parts, holder_label);
+                push_distinct_part(&mut parts, fact_text);
+                push_distinct_part(&mut parts, proof_summary);
+                if fact_text.is_none() && proof_summary.is_none() {
+                    push_distinct_part(&mut parts, stage_text);
+                }
+                if parts.is_empty() || (fact_text.is_none() && proof_summary.is_none()) {
+                    push_distinct_part(&mut parts, summary_text);
+                }
+            }
+            if !parts.is_empty() {
+                clipped(&parts.join(" · "), 140)
+            } else {
+                format!("In progress with {}", task.person.name)
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_teammate_baton_history(
+    task: &TeammateTask,
+    state: WorkState,
+    group: Option<&str>,
+    holder_label: Option<&str>,
+    fact_text: Option<&str>,
+    proof_summary: Option<&str>,
+    summary_text: Option<&str>,
+    result_text: Option<&str>,
+    stage_text: Option<&str>,
+    standing_summary: Option<&str>,
+) -> Vec<BatonHop> {
+    let row = &task.row;
+    let to_group = group.map(str::to_owned);
+    let mut hops = Vec::new();
+
+    if row.section == TaskSection::Dropped {
+        let mut parts = Vec::new();
+        if let Some(dropped) = row.dropped.as_ref() {
+            let why = one_line(&dropped.why);
+            if !why.is_empty() {
+                parts.push(format!("Dropped: {why}"));
+            } else if let Some(instead) = dropped
+                .instead
+                .as_deref()
+                .map(one_line)
+                .filter(|text| !text.is_empty())
+            {
+                parts.push(format!("Dropped in favor of {instead}"));
+            }
+        }
+        if parts.is_empty() {
+            parts.push("Dropped task".to_owned());
+        }
+        hops.push(BatonHop {
+            actor: task.person.name.clone(),
+            agent: false,
+            at: row.since,
+            summary: clipped(&parts.join(" · "), 180),
+            from_group: None,
+            to_group,
+        });
+        return normalize_hops(hops);
+    }
+
+    if state == WorkState::Done {
+        let mut parts = Vec::new();
+        push_distinct_part(&mut parts, holder_label);
+        push_distinct_part(&mut parts, result_text);
+        push_distinct_part(&mut parts, fact_text);
+        push_distinct_part(&mut parts, proof_summary);
+        if parts.is_empty() {
+            push_distinct_part(&mut parts, summary_text);
+        }
+        let summary = if parts.is_empty() {
+            "Completed work".to_owned()
+        } else {
+            clipped(&parts.join(" · "), 180)
+        };
+        hops.push(BatonHop {
+            actor: task.person.name.clone(),
+            agent: false,
+            at: row.since,
+            summary,
+            from_group: None,
+            to_group,
+        });
+        return normalize_hops(hops);
+    }
+
+    if state == WorkState::Paused {
+        let mut parts = vec!["Paused standing work".to_owned()];
+        push_distinct_part(&mut parts, standing_summary.or(summary_text));
+        hops.push(BatonHop {
+            actor: task.person.name.clone(),
+            agent: false,
+            at: row.since,
+            summary: clipped(&parts.join(" · "), 180),
+            from_group: None,
+            to_group,
+        });
+        return normalize_hops(hops);
+    }
+
+    if state == WorkState::Watching {
+        let mut parts = Vec::new();
+        push_distinct_part(&mut parts, standing_summary);
+        push_distinct_part(&mut parts, fact_text);
+        if parts.is_empty() {
+            parts.push("Watching standing work".to_owned());
+        }
+        hops.push(BatonHop {
+            actor: task.person.name.clone(),
+            agent: false,
+            at: row.since,
+            summary: clipped(&parts.join(" · "), 180),
+            from_group: None,
+            to_group,
+        });
+        return normalize_hops(hops);
+    }
+
+    if row.section == TaskSection::ForYou || row.needs_you {
+        let mut parts = vec![format!("Waiting on {}", task.person.name)];
+        push_distinct_part(&mut parts, holder_label);
+        push_distinct_part(&mut parts, fact_text);
+        push_distinct_part(&mut parts, proof_summary);
+        hops.push(BatonHop {
+            actor: task.person.name.clone(),
+            agent: false,
+            at: row.since,
+            summary: clipped(&parts.join(" · "), 180),
+            from_group: None,
+            to_group,
+        });
+        return normalize_hops(hops);
+    }
+
+    if row.section == TaskSection::Queued {
+        let mut parts = vec!["Queued (unassigned)".to_owned()];
+        push_distinct_part(&mut parts, stage_text);
+        push_distinct_part(&mut parts, summary_text);
+        hops.push(BatonHop {
+            actor: task.person.name.clone(),
+            agent: false,
+            at: row.since,
+            summary: clipped(&parts.join(" · "), 180),
+            from_group: None,
+            to_group,
+        });
+        return normalize_hops(hops);
+    }
+
+    // Active teammate work (Moving): keep actor as the teammate (agent = false) so `With`
+    // always stays on the teammate rather than folding into the local user's `Agents`, while
+    // naming the teammate's active agent and concrete progress in the activity trail.
+    let mut progress_parts = Vec::new();
+    push_distinct_part(&mut progress_parts, holder_label);
+    push_distinct_part(&mut progress_parts, fact_text);
+    push_distinct_part(&mut progress_parts, proof_summary);
+    push_distinct_part(&mut progress_parts, stage_text);
+
+    if let Some(summary) = summary_text {
+        if !progress_parts.is_empty() {
+            hops.push(BatonHop {
+                actor: task.person.name.clone(),
+                agent: false,
+                at: row.since,
+                summary: clipped(summary, 180),
+                from_group: None,
+                to_group: to_group.clone(),
+            });
+            hops.push(BatonHop {
+                actor: task.person.name.clone(),
+                agent: false,
+                at: task.heard.max(row.since),
+                summary: clipped(&progress_parts.join(" · "), 180),
+                from_group: None,
+                to_group,
+            });
+        } else {
+            hops.push(BatonHop {
+                actor: task.person.name.clone(),
+                agent: false,
+                at: row.since,
+                summary: clipped(summary, 180),
+                from_group: None,
+                to_group,
+            });
+        }
+    } else if !progress_parts.is_empty() {
+        hops.push(BatonHop {
+            actor: task.person.name.clone(),
+            agent: false,
+            at: row.since,
+            summary: clipped(&progress_parts.join(" · "), 180),
+            from_group: None,
+            to_group,
+        });
+    } else {
+        hops.push(BatonHop {
+            actor: task.person.name.clone(),
+            agent: false,
+            at: row.since,
+            summary: "In progress".to_owned(),
+            from_group: None,
+            to_group,
+        });
+    }
+
+    normalize_hops(hops)
+}
+
+/// A call holding an action that runs outside on a yes is behind the Production gate.
+fn call_trust(call: &PersonCall, otherwise: WorkTrustTier) -> WorkTrustTier {
+    match call.action {
+        Some(_) => WorkTrustTier::Production,
+        None => otherwise,
+    }
+}
+
+fn call_quick_actions(call: &PersonCall) -> Vec<WorkQuickAction> {
+    call.options
+        .iter()
+        .map(|option| WorkQuickAction {
+            id: option.id.clone(),
+            label: option.label.clone(),
+            recommended: call.pick.as_deref() == Some(option.id.as_str())
+                || call.pick.as_deref() == Some(option.label.as_str()),
+            detail: option.detail.clone(),
+        })
+        .collect()
+}
+
+fn call_summary(call: &PersonCall) -> String {
+    let headline = one_line(&call.headline);
+    if !headline.is_empty() {
+        return clipped(&headline, 140);
+    }
+    let question = one_line(&call.question);
+    if !question.is_empty() {
+        return clipped(&question, 140);
+    }
+    "Needs your decision".to_owned()
+}
+
+fn collect_call_artifacts(call: &PersonCall, out: &mut Vec<String>) {
+    if let Some(page) = call.page.as_ref() {
+        push_unique(out, page.id.clone());
+    }
+    for page in &call.more_pages {
+        push_unique(out, page.id.clone());
+    }
+}
+
+fn push_unique(list: &mut Vec<String>, value: String) {
+    if !value.is_empty() && !list.contains(&value) {
+        list.push(value);
+    }
+}
+
+fn short_sha(sha: &str) -> &str {
+    sha.get(..7).unwrap_or(sha)
+}
+
+fn normalize_hops(mut hops: Vec<BatonHop>) -> Vec<BatonHop> {
+    hops.sort_by(|left, right| {
+        left.at
+            .cmp(&right.at)
+            .then_with(|| left.actor.cmp(&right.actor))
+            .then_with(|| left.summary.cmp(&right.summary))
+    });
+    hops.dedup_by(|right, left| {
+        left.at == right.at
+            && left.actor == right.actor
+            && left.summary == right.summary
+            && left.from_group == right.from_group
+            && left.to_group == right.to_group
+    });
+    hops
+}

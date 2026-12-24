@@ -263,7 +263,7 @@ pub(crate) fn on_land_diff(core: &Core, project: &str, changed_files: &[String],
 }
 
 pub(crate) fn head_sha(project: &Path) -> Option<String> {
-    if !project.is_dir() {
+    if !project.is_dir() || resolve_git_dir(project).is_none() {
         return None;
     }
     if let Some(sha) = fast_head_sha(project) {

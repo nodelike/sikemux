@@ -153,13 +153,8 @@ impl CoreProcess {
         self.until_answering();
     }
 
-    /// Waits for `files` of the core's own files to hold `text`, since a crash loses what
-    /// it has not written down yet.
-    async fn until_written(&self, files: usize, text: &str) {
-        self.until_written_in("", files, text).await;
-    }
-
-    /// As [`Self::until_written`], counting only `place` in the data folder, a file or a folder.
+    /// Waits for `files` of the core's own files inside `place` (a file or folder in the data
+    /// folder) to hold `text`, since a crash loses what it has not written down yet.
     async fn until_written_in(&self, place: &str, files: usize, text: &str) {
         fn holding(path: &Path, text: &str) -> usize {
             // The folder also holds links to the core's binary, which takes seconds to read.
@@ -1217,8 +1212,10 @@ async fn a_core_that_crashes_mid_turn_carries_the_turn_on_when_it_starts_again()
     }
     drop(client);
     drop(events);
-    core.until_written(chats.len(), "holding").await;
-    core.until_written(chats.len(), "\"working\":true").await;
+    core.until_written_in("chat-history", chats.len(), "holding")
+        .await;
+    core.until_written_in("chats", chats.len(), "\"working\":true")
+        .await;
 
     core.crash_and_start_again();
 
@@ -1309,8 +1306,10 @@ async fn a_core_that_crashes_while_a_turn_waits_on_a_background_shell_wakes_the_
     .await;
     drop(client);
     drop(events);
-    core.until_written(1, "Poll the render").await;
-    core.until_written(1, "waiting on the render").await;
+    core.until_written_in("chat-history", 1, "Poll the render")
+        .await;
+    core.until_written_in("chat-history", 1, "waiting on the render")
+        .await;
     core.until_written_in("chats", 1, "\"resumeId\":\"").await;
 
     core.crash_and_start_again();
@@ -1727,5 +1726,48 @@ async fn upgrade_refuses_a_symlink_to_the_running_core() {
             assert!(message.contains("already runs"), "{message}");
         }
         other => panic!("expected Refused for symlink to running core, got {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sigterm_exits_core_within_bounded_shutdown_budget() {
+    let mut core = CoreProcess::start("first");
+    let pid = core.pid();
+    let started = Instant::now();
+    // SAFETY: signaling this test's own child pid with SIGTERM.
+    unsafe {
+        assert_eq!(libc::kill(pid as libc::pid_t, libc::SIGTERM), 0);
+    }
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Some(status) = core.child.try_wait().expect("poll child") {
+            let elapsed = started.elapsed();
+            assert!(
+                status.success(),
+                "expected clean exit on SIGTERM, got {status:?}\n{}",
+                core.log()
+            );
+            assert!(
+                elapsed < Duration::from_millis(2500),
+                "SIGTERM shutdown took {elapsed:?}, expected < 2.5s\n{}",
+                core.log()
+            );
+            assert!(
+                !core.socket.exists(),
+                "socket should be removed on clean SIGTERM exit"
+            );
+            assert!(
+                !core.log().contains("panicked at"),
+                "core logged a panic during startup/shutdown:\n{}",
+                core.log()
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "core pid {pid} did not exit within 3s of SIGTERM\n{}",
+            core.log()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }

@@ -10,6 +10,7 @@ use sikemux_process::clock::epoch_ms;
 use sikemux_wire::protocol::ChatContext;
 
 use crate::agent_accounts::status::{AgentStatus, FREE_MODELS};
+use crate::agent_accounts::unpaid;
 use crate::agent_accounts::usage::{self, Reading, UsageWindow};
 use crate::launch::providers::Kind as ProviderKind;
 use crate::server::activity_log::Prices;
@@ -105,7 +106,7 @@ pub(crate) fn for_chief(core: &Core, project: &Path) -> ChiefCatalog {
     let project_key = core.workspaces().project_of(project);
     let roles = Some(crate::sessions::for_agent::sikemux_context(
         "role-routing",
-        "Role routing for agent_spawn",
+        "Capability routing for agent_spawn",
         &super::role_routing::summary_text(core, &project_key),
     ));
     let rooms = catalog
@@ -234,6 +235,11 @@ pub(crate) fn for_tool(core: &Core, project: &Path, filter: &str) -> Result<Valu
         }
         return Ok(answer);
     }
+    if let Some(reason) =
+        super::yolo_policy::check_cli_provider(core, project, &wanted).denied_reason()
+    {
+        return Err(reason.to_owned());
+    }
     let mut available: Vec<&str> = catalog
         .agents
         .iter()
@@ -278,6 +284,9 @@ fn collect(core: &Core, project: &Path, now: u64, order_by_recency: bool) -> Cat
     let mut grouped: Vec<(String, Vec<Launcher>)> = Vec::new();
     for launcher in core.workspaces().chat_launchers() {
         if !is_signed_in(&launcher) {
+            continue;
+        }
+        if !super::yolo_policy::allows_cli_provider(core, project, &launcher.agent.provider) {
             continue;
         }
         let kind = launcher.agent.provider.clone();
@@ -340,7 +349,17 @@ fn collect(core: &Core, project: &Path, now: u64, order_by_recency: bool) -> Cat
     Catalog { agents, providers }
 }
 
+fn launcher_subscription_inactive(launcher: &Launcher) -> bool {
+    let config_path = launcher.agent.config_path.as_deref();
+    unpaid::is_unpaid(&launcher.agent.provider, config_path)
+        || usage::last_reading(&launcher.agent.provider, config_path)
+            .is_some_and(|reading| reading.usage.is_subscription_inactive())
+}
+
 fn is_signed_in(launcher: &Launcher) -> bool {
+    if launcher_subscription_inactive(launcher) {
+        return false;
+    }
     match &launcher.status {
         Some(AgentStatus::Ready { .. }) => true,
         None | Some(AgentStatus::Unknown) => usage::last_reading(
@@ -348,7 +367,9 @@ fn is_signed_in(launcher: &Launcher) -> bool {
             launcher.agent.config_path.as_deref(),
         )
         .is_some(),
-        Some(AgentStatus::Missing | AgentStatus::Broken { .. } | AgentStatus::SignedOut) => false,
+        Some(AgentStatus::Missing | AgentStatus::Broken { .. } | AgentStatus::SignedOut { .. }) => {
+            false
+        }
     }
 }
 
@@ -361,6 +382,9 @@ fn billing_and_room(
     let mut any_free = false;
     let mut any_per_token = false;
     for launcher in launchers {
+        if launcher_subscription_inactive(launcher) {
+            continue;
+        }
         let account_kind = match &launcher.status {
             Some(AgentStatus::Ready { account }) => account.as_deref(),
             _ => None,
@@ -408,13 +432,20 @@ fn reading_levels(reading: Option<&Reading>, now: u64) -> Vec<Option<u32>> {
     let Some(reading) = reading else {
         return vec![None];
     };
+    if reading.usage.is_subscription_inactive() {
+        return vec![None];
+    }
     let windows = ordered_windows(&reading.usage.windows);
     if windows.is_empty() {
         return vec![None];
     }
+    let stale = now.saturating_sub(reading.read_at) >= READING_STALE_AFTER_MS;
     windows
         .into_iter()
         .map(|window| {
+            if stale && window.is_past_reset(now) {
+                return None;
+            }
             let left = (100.0 - window.used_at(now)).clamp(0.0, 100.0).round() as u32;
             Some(left)
         })
@@ -443,6 +474,13 @@ fn format_reading(reading: Option<&Reading>, now: u64) -> String {
     let Some(reading) = reading else {
         return "room unread".to_owned();
     };
+    if reading.usage.is_subscription_inactive() {
+        return reading
+            .usage
+            .unavailable_reason
+            .clone()
+            .unwrap_or_else(|| "subscription inactive".to_owned());
+    }
     let tier = reading
         .usage
         .tier
@@ -450,10 +488,11 @@ fn format_reading(reading: Option<&Reading>, now: u64) -> String {
         .or(reading.usage.plan.as_deref())
         .map(str::trim)
         .filter(|tier| !tier.is_empty());
+    let stale = now.saturating_sub(reading.read_at) >= READING_STALE_AFTER_MS;
     let windows = ordered_windows(&reading.usage.windows);
     let mut parts: Vec<String> = windows
         .into_iter()
-        .map(|window| format_window(window, now))
+        .map(|window| format_window(window, now, stale))
         .collect();
     if parts.is_empty() {
         parts.push("room unread".to_owned());
@@ -462,7 +501,7 @@ fn format_reading(reading: Option<&Reading>, now: u64) -> String {
         Some(tier) => format!("{tier}: {}", parts.join(", ")),
         None => parts.join(", "),
     };
-    if now.saturating_sub(reading.read_at) >= READING_STALE_AFTER_MS {
+    if stale {
         text.push_str(" (stale)");
     }
     text
@@ -491,7 +530,10 @@ fn ordered_windows(windows: &[UsageWindow]) -> Vec<&UsageWindow> {
         .collect()
 }
 
-fn format_window(window: &UsageWindow, now: u64) -> String {
+fn format_window(window: &UsageWindow, now: u64, stale: bool) -> String {
+    if stale && window.is_past_reset(now) {
+        return format!("{} unverified", window.label);
+    }
     let left = (100.0 - window.used_at(now)).clamp(0.0, 100.0).round() as u32;
     let reset_when = (left < 15 && !window.is_past_reset(now))
         .then(|| window.resets_at.as_ref().and_then(|at| at.unix_ms()))

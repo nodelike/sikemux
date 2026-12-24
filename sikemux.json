@@ -4,8 +4,42 @@
   "highRiskPaths": [
     "crates/sikemux-wire/**",
     "crates/sikemux-client/**",
-    "crates/sikemux-mobile/**"
+    "crates/sikemux-mobile/**",
+    "server/**",
+    "scripts/release*",
+    "Cargo.toml",
+    "Cargo.lock",
+    "rust-toolchain.toml",
+    "rust-toolchain",
+    "package.json",
+    "pnpm-lock.yaml"
   ],
+  "lowRiskPaths": [
+    "docs-site/**",
+    "film/**",
+    "brand/**"
+  ],
+  "computeProfile": {
+    "heavyPatterns": [
+      "scripts/release.sh",
+      "pnpm build:app",
+      "crates/sikemux-core",
+      "crates/sikemux-app",
+      "crates/sikemux-chat",
+      "crates/sikemux-cli",
+      "sikemux-core",
+      "sikemux-app",
+      "mobile/android",
+      "mobile/ios"
+    ],
+    "lightPackages": [
+      "sikemux-wire",
+      "sikemux-client",
+      "sikemux-process",
+      "sikemux-view",
+      "sikemux-protocol"
+    ]
+  },
   "landChecks": [
     {
       "label": "rustfmt",

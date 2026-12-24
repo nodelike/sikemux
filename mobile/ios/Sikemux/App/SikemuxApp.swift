@@ -6,6 +6,7 @@ struct SikemuxApp: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) private var delegate
 
     init() {
+        Hub.shared.deviceResolver = ServerRegistry.shared
         CrashReports.shared.start()
     }
 
@@ -25,6 +26,7 @@ struct RootView: View {
     @Environment(\.scenePhase) private var scene
     @Bindable private var router = Router.shared
     private let account = Account.shared
+    private let registry = ServerRegistry.shared
     private let hub = Hub.shared
     private let session = AccountSession.shared
     private let fold = Fold.shared
@@ -37,9 +39,48 @@ struct RootView: View {
             if let required = network.updateRequired {
                 UpdateRequiredScreen(required: required)
             } else {
-                screens
+                VStack(spacing: 0) {
+                    if let call = VoiceStore.shared.call, call.minimized {
+                        VoiceMinimizedBar(
+                            call: call,
+                            onOpen: VoiceStore.shared.restoreCall,
+                            onToggleMute: VoiceStore.shared.toggleMute,
+                            onEnd: VoiceStore.shared.endCall
+                        )
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(look(call).ground.ignoresSafeArea(edges: .top))
+                        .environment(\.palette, look(call))
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                    }
+                    screens
+                }
             }
         }
+        .fullScreenCover(
+            isPresented: Binding(
+                get: { VoiceStore.shared.call.map { !$0.minimized } ?? false },
+                set: { if !$0 { VoiceStore.shared.minimizeCall() } }
+            )
+        ) {
+            if let call = VoiceStore.shared.call {
+                VoiceCallSheet(
+                    call: call,
+                    onBargeIn: VoiceStore.shared.bargeIn,
+                    onToggleMute: VoiceStore.shared.toggleMute,
+                    onToggleCaptions: VoiceStore.shared.toggleCaptions,
+                    onMinimize: VoiceStore.shared.minimizeCall,
+                    onEnd: VoiceStore.shared.endCall
+                )
+                .environment(\.palette, look(call))
+                .preferredColorScheme(look(call).isLight ? .light : .dark)
+            }
+        }
+        .sheet(shown: Bindable(VoiceStore.shared).settingsShown, tall: true) {
+            VoiceSettingsSheet()
+        }
+        .asksAboutInvites(when: settled && (!signedIn || lock.opened))
+        .showsToasts()
         .alert("New device on your account", isPresented: newDeviceShown, presenting: session.newDevice) { device in
             Button("Keep", role: .cancel) {}
             Button("Remove", role: .destructive) { session.remove(device) }
@@ -53,26 +94,36 @@ struct RootView: View {
         }
         .onChange(of: account.state, initial: true) { _, state in
             session.follow(account.userId)
+            registry.syncSnapshot()
             CrashReports.shared.follow(account: account.userId)
-            if state != .loading { lock.follow(signedIn: account.isSignedIn) }
+            if state != .loading { lock.follow(signedIn: signedIn) }
+        }
+        .onChange(of: registry.hasSignedInServer) { _, signedIn in
+            if account.state != .loading { lock.follow(signedIn: account.isSignedIn || signedIn) }
         }
         .onChange(of: scene) { _, phase in
-            if phase == .active { session.foreground() } else if phase == .background { session.background() }
+            if phase == .active {
+                registry.foregroundAll()
+            } else if phase == .background {
+                registry.backgroundAll()
+                VoiceStore.shared.handleBackground()
+            }
         }
         .onChange(of: network.updateRequired) { _, required in
-            if required != nil { Identity.shared.goOffline() }
+            if required != nil { registry.goOfflineAll() }
         }
         .task {
             Task { _ = await Network.shared.relays() }
             await account.load()
+            await registry.loadAll()
             await hub.reloadDevices()
             #if DEBUG
                 if let url = Showcase.opening { Router.shared.open(url) }
             #endif
         }
         .notificationsOffer()
-        .task(id: account.isSignedIn) {
-            guard account.isSignedIn else { return }
+        .task(id: signedIn) {
+            guard signedIn else { return }
             ShareExtension.signIn()
             Glances.signIn()
             StashStore.shared.start()
@@ -80,27 +131,30 @@ struct RootView: View {
         }
     }
 
+    private var signedIn: Bool { account.isSignedIn || registry.hasSignedInServer }
+
+    private var settled: Bool { account.state != .loading || registry.hasSignedInServer }
+
     @ViewBuilder
     private var screens: some View {
-        switch account.state {
-        case .loading:
+        if !settled {
             EmptyView()
-        case .signedOut:
+        } else if !signedIn {
             if let farewell = session.farewell {
                 FarewellScreen(farewell: farewell)
             } else {
-                NavigationStack {
+                NavigationStack(path: $router.entry) {
                     WelcomeScreen()
                         .navigationDestination(for: Route.self) { ScreenFor(route: $0) }
                 }
             }
-        case .signedIn:
+        } else {
             if !lock.opened {
                 if lock.on { LockScreen() }
             } else {
-                if fold.gate != .open {
+                if account.isSignedIn && fold.gate != .open {
                     FoldScreen(gate: fold.gate)
-                } else if case .deleting(let deletesAt) = session.status {
+                } else if account.isSignedIn, case .deleting(let deletesAt) = session.status {
                     RestoreAccountScreen(deletesAt: deletesAt)
                 } else if hub.loaded {
                     NavigationStack(path: $router.path) {
@@ -115,6 +169,11 @@ struct RootView: View {
 
     private var removeFailed: Binding<Bool> {
         Binding(get: { session.removeProblem != nil }, set: { if !$0 { session.removeProblem = nil } })
+    }
+
+    /// The look of the host a call runs on.
+    private func look(_ call: VoiceCallSessionState) -> Palette {
+        HostLook.palette(Hub.shared.live(call.core), Hub.shared.device(call.core))
     }
 
     private var newDeviceShown: Binding<Bool> {
@@ -141,8 +200,10 @@ struct ScreenFor: View {
         case .pairing(let core): HostScoped(core: core) { PairingScreen(core: core) }
         case .hostSignIn: HostSignInScreen()
         case .deleteAccount: DeleteAccountScreen()
-        case .share(let id, let key): ShareScreen(id: id, key: key)
-        case .signIn: SignInScreen()
+        case .share(let id, let key, let serverOrigin):
+            ShareScreen(id: id, key: key, serverOrigin: serverOrigin)
+        case .servers: ServersScreen()
+        case .signIn(let email): SignInScreen(email: email ?? "")
         }
     }
 }

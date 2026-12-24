@@ -1,0 +1,2898 @@
+use std::collections::HashSet;
+
+use serde_json::json;
+use sikemux_board::server::board::work::{
+    work_stream, WorkBatonSignal, WorkExternalTrigger, WorkFoldContext,
+};
+use sikemux_board::server::board::{
+    add_card, change_card, claim_card, Adding, AddingExt, By, CardStatus, Changes,
+};
+use sikemux_calls::work::WorkCheckExternalParams;
+use sikemux_view::attention::AttentionLane;
+use sikemux_view::calls::{CallAsker, CallForwarded, CallOption, CallPage, CallState, PersonCall};
+use sikemux_view::proof::{ProofBadge, ProofKind, ProofState, RiskTier};
+use sikemux_view::task_list::{TaskOf, TaskRow, TaskSection, TeammateTask};
+use sikemux_view::teammates::Teammate;
+use sikemux_view::work::{
+    is_done_today, BatonHop, ExternalBlocker, QuietRadarCounts, WorkState, WorkTrustTier,
+    MS_PER_DAY,
+};
+
+use crate::server::workspace_state::WorkspaceParts;
+use crate::server::{task_list, work, Core, ServerCore};
+use sikemux_process::sync::Locked;
+
+const PROJECT: &str = "/project";
+const DAY_100: u64 = 100 * MS_PER_DAY + 3_600_000;
+
+fn sample_call(id: &str, agent_id: &str, title: &str, raised_at: u64) -> PersonCall {
+    PersonCall {
+        id: id.to_owned(),
+        project: PROJECT.to_owned(),
+        title: Some(title.to_owned()),
+        asker: CallAsker {
+            agent_id: agent_id.to_owned(),
+            name: "Helper".to_owned(),
+            cli: "codex".to_owned(),
+            chief: false,
+        },
+        joined: Vec::new(),
+        about: None,
+        from_person: None,
+        from_note: None,
+        forwarded: None,
+        returned_by: None,
+        page: None,
+        more_pages: Vec::new(),
+        shown_in: Vec::new(),
+        link: None,
+        tab: None,
+        front: None,
+        question: "Approve the drafted change?".to_owned(),
+        headline: "Ready for approval".to_owned(),
+        context: None,
+        assumption: None,
+        options: vec![
+            CallOption {
+                id: "approve".to_owned(),
+                label: "Approve".to_owned(),
+                detail: Some("Send to production".to_owned()),
+                picture: None,
+            },
+            CallOption {
+                id: "revise".to_owned(),
+                label: "Revise".to_owned(),
+                detail: None,
+                picture: None,
+            },
+        ],
+        pick: Some("approve".to_owned()),
+        against: None,
+        evidence: Vec::new(),
+        opened: Vec::new(),
+        action: None,
+        brief: None,
+        place: None,
+        can_hand_back: true,
+        multi: false,
+        raised_at,
+        state: CallState::Open,
+        snoozed_until: None,
+        answer: None,
+        outcome: None,
+        proof: None,
+        lane: AttentionLane::Immediate,
+        deck_release_at: None,
+        outbound_hold: false,
+        work: None,
+        task_id: None,
+        work_id: None,
+    }
+}
+
+#[test]
+fn folds_all_five_work_states_baton_order_and_quiet_radar_counts() {
+    let core = Core::new(Default::default(), None).unwrap();
+    core.names().pin(HashSet::from([
+        "helper-needs-you".to_owned(),
+        "helper-running".to_owned(),
+        "helper-blocked".to_owned(),
+        "helper-done".to_owned(),
+    ]));
+
+    // 1. NeedsYou card linked to an open call with inline 1-tap actions and artifacts.
+    let (needs_you_id, _) = add_card(
+        &core,
+        PROJECT,
+        &By::Person,
+        Adding {
+            title: "Renew enterprise vendor contract".to_owned(),
+            group: Some("Legal Desk".to_owned()),
+            stage: Some("Redline".to_owned()),
+            trust_tier: WorkTrustTier::Production,
+            ..Adding::default()
+        },
+        Some("helper-needs-you"),
+    )
+    .unwrap();
+    let mut needs_you_call = sample_call(
+        "call-contract",
+        "helper-needs-you",
+        "Renew enterprise vendor contract",
+        DAY_100 - 10_000,
+    );
+    needs_you_call.page = Some(CallPage {
+        id: "art-contract-diff".to_owned(),
+        title: "Redline summary".to_owned(),
+    });
+    needs_you_call.more_pages.push(CallPage {
+        id: "art-pricing-sheet".to_owned(),
+        title: "Pricing sheet".to_owned(),
+    });
+    needs_you_call.proof = Some(ProofBadge {
+        state: ProofState::Verified,
+        tier: RiskTier::Standard,
+        kind: ProofKind::ProjectCheck,
+        label: "Clause checklist passed (4/4)".to_owned(),
+        passed: 4,
+        failed: 0,
+        ran_at: DAY_100 - 15_000,
+        commit: None,
+        receipt_id: None,
+    });
+
+    // 2. Running card actively moving with custom group/stage.
+    let (running_id, _) = add_card(
+        &core,
+        PROJECT,
+        &By::Person,
+        Adding {
+            title: "Draft quarterly partner brief".to_owned(),
+            details: "Compiling Q4 metrics and partner highlights".to_owned(),
+            group: Some("Partner Ops".to_owned()),
+            stage: Some("Drafting".to_owned()),
+            trust_tier: WorkTrustTier::Internal,
+            ..Adding::default()
+        },
+        Some("helper-running"),
+    )
+    .unwrap();
+
+    // 3. BlockedExternal card waiting on an external party / check.
+    let (blocked_id, _) = add_card(
+        &core,
+        PROJECT,
+        &By::Person,
+        Adding {
+            title: "Wait for registrar DNS propagation".to_owned(),
+            group: Some("Infra".to_owned()),
+            stage: Some("Propagation".to_owned()),
+            trust_tier: WorkTrustTier::Production,
+            external_blocker: Some(ExternalBlocker {
+                label: "Waiting on registrar DNS check".to_owned(),
+                since: DAY_100 - 600_000,
+                can_check_now: true,
+                next_check_at: Some(DAY_100 + 300_000),
+                last_checked_at: None,
+                trigger_id: Some(77),
+                source_hint: Some("dns".to_owned()),
+            }),
+            ..Adding::default()
+        },
+        Some("helper-blocked"),
+    )
+    .unwrap();
+
+    // 4. Done today card.
+    let (done_id, _) = add_card(
+        &core,
+        PROJECT,
+        &By::Person,
+        Adding {
+            title: "Reset workspace billing credits".to_owned(),
+            ..Adding::default()
+        },
+        Some("helper-done"),
+    )
+    .unwrap();
+    change_card(
+        &core,
+        PROJECT,
+        &By::Agent("helper-done".to_owned()),
+        done_id,
+        Changes {
+            status: Some(CardStatus::Done),
+            result: Some("Credits reset and invoice verified".to_owned()),
+            ..Changes::default()
+        },
+    )
+    .unwrap();
+
+    // 5. WithOthers via forwarded call AND shared teammate task.
+    let mut forwarded_call = sample_call(
+        "call-forwarded",
+        "helper-standalone",
+        "Sign off on launch copy",
+        DAY_100 - 30_000,
+    );
+    forwarded_call.forwarded = Some(CallForwarded {
+        to: Teammate {
+            member: "mem-b".to_owned(),
+            name: "Member B".to_owned(),
+            picture: None,
+            you: false,
+        },
+        org: "org-1".to_owned(),
+        at: DAY_100 - 5_000,
+        note: None,
+        queued: false,
+    });
+
+    let active_teammate_task = TeammateTask {
+        person: Teammate {
+            member: "mem-c".to_owned(),
+            name: "Member C".to_owned(),
+            picture: None,
+            you: false,
+        },
+        heard: DAY_100 - 2_000,
+        row: TaskRow {
+            of: TaskOf::Task { id: 91 },
+            section: TaskSection::Moving,
+            title: "Audit onboarding checklist".to_owned(),
+            fact: None,
+            holder: None,
+            since: DAY_100 - 20_000,
+            dropped: None,
+            asked: false,
+            proof: None,
+            task_id: Some(91),
+            work_id: Some("#91".to_owned()),
+            ask_ids: Vec::new(),
+            needs_you: false,
+            lifecycle: sikemux_view::work::WorkLifecycle::Finite,
+            standing: None,
+            trigger_count: 0,
+            rule_count: 0,
+            suggested_rule_count: 0,
+            summary: None,
+            result: None,
+            group: None,
+            stage: None,
+            external_url: None,
+        },
+    };
+
+    // Older done item from yesterday should be WorkState::Done with done_today == false.
+    let old_done_teammate_task = TeammateTask {
+        person: Teammate {
+            member: "mem-c".to_owned(),
+            name: "Member C".to_owned(),
+            picture: None,
+            you: false,
+        },
+        heard: DAY_100 - MS_PER_DAY - 1_000,
+        row: TaskRow {
+            of: TaskOf::Task { id: 92 },
+            section: TaskSection::Verified,
+            title: "Close previous sprint recap".to_owned(),
+            fact: None,
+            holder: None,
+            since: DAY_100 - MS_PER_DAY - 5_000,
+            dropped: None,
+            asked: false,
+            proof: None,
+            task_id: Some(92),
+            work_id: Some("#92".to_owned()),
+            ask_ids: Vec::new(),
+            needs_you: false,
+            lifecycle: sikemux_view::work::WorkLifecycle::Finite,
+            standing: None,
+            trigger_count: 0,
+            rule_count: 0,
+            suggested_rule_count: 0,
+            summary: None,
+            result: None,
+            group: None,
+            stage: None,
+            external_url: None,
+        },
+    };
+
+    // Provide out-of-order baton signals to verify chronological sorting.
+    let batons = vec![
+        WorkBatonSignal {
+            at: DAY_100 - 12_000,
+            actor: "Member A".to_owned(),
+            summary: "Handed redline to Legal Desk".to_owned(),
+            from_group: Some("Deal Desk".to_owned()),
+            to_group: Some("Legal Desk".to_owned()),
+            task_id: Some(needs_you_id),
+            agent_id: None,
+        },
+        WorkBatonSignal {
+            at: 100,
+            actor: "Member A".to_owned(),
+            summary: "Initial contract intake".to_owned(),
+            from_group: None,
+            to_group: Some("Deal Desk".to_owned()),
+            task_id: Some(needs_you_id),
+            agent_id: None,
+        },
+    ];
+
+    let trigger = WorkExternalTrigger {
+        id: 77,
+        title: "DNS check".to_owned(),
+        label: "Waiting on registrar DNS check".to_owned(),
+        since: DAY_100 - 600_000,
+        next_check_at: Some(DAY_100 + 300_000),
+        can_check_now: true,
+        source_hint: Some("dns".to_owned()),
+        agent_id: Some("helper-blocked".to_owned()),
+        card_id: Some(blocked_id),
+    };
+
+    // Use the board card's real updated_at day so done_id counts as done today.
+    let now_for_board = sikemux_process::clock::epoch_ms();
+    let view = work_stream(
+        &core,
+        PROJECT,
+        WorkFoldContext {
+            now_ms: now_for_board,
+            calls: vec![needs_you_call, forwarded_call],
+            teammate_tasks: vec![active_teammate_task, old_done_teammate_task],
+            batons,
+            external_triggers: vec![trigger],
+        },
+    );
+
+    // NeedsYou folded onto the card (not duplicated as a standalone call).
+    let needs_you = view.find(&format!("task:{needs_you_id}")).unwrap();
+    assert_eq!(needs_you.state, WorkState::NeedsYou);
+    assert_eq!(needs_you.ask_id.as_deref(), Some("call-contract"));
+    assert_eq!(needs_you.quick_actions.len(), 2);
+    assert!(needs_you.quick_actions[0].recommended);
+    assert_eq!(needs_you.quick_actions[0].id, "approve");
+    assert_eq!(
+        needs_you.artifact_ids,
+        vec!["art-contract-diff", "art-pricing-sheet"]
+    );
+    assert_eq!(
+        needs_you.proof_summary.as_deref(),
+        Some("Clause checklist passed (4/4)")
+    );
+    assert_eq!(needs_you.trust_tier, WorkTrustTier::Production);
+    assert!(view.find("call:call-contract").is_none());
+
+    // Baton hops are strictly ordered chronologically and preserve optional group strings.
+    let timestamps: Vec<u64> = needs_you.baton_history.iter().map(|hop| hop.at).collect();
+    assert!(timestamps.windows(2).all(|pair| pair[0] <= pair[1]));
+    assert!(needs_you.baton_history.iter().any(|hop| {
+        hop.from_group.as_deref() == Some("Deal Desk")
+            && hop.to_group.as_deref() == Some("Legal Desk")
+    }));
+
+    // Running item.
+    let running = view.find(&format!("task:{running_id}")).unwrap();
+    assert_eq!(running.state, WorkState::Running);
+    assert_eq!(running.trust_tier, WorkTrustTier::Internal);
+    assert_eq!(running.group.as_deref(), Some("Partner Ops"));
+    assert_eq!(running.stage.as_deref(), Some("Drafting"));
+
+    // BlockedExternal item.
+    let blocked = view.find(&format!("task:{blocked_id}")).unwrap();
+    assert_eq!(blocked.state, WorkState::BlockedExternal);
+    assert!(blocked.can_check_external());
+    let blocker = blocked.external_blocker.as_ref().unwrap();
+    assert_eq!(blocker.label, "Waiting on registrar DNS check");
+    assert_eq!(blocker.trigger_id, Some(77));
+    assert_eq!(blocker.source_hint.as_deref(), Some("dns"));
+
+    // WithOthers items (forwarded call + teammate active task).
+    let forwarded = view.find("call:call-forwarded").unwrap();
+    assert_eq!(forwarded.state, WorkState::WithOthers);
+    assert_eq!(forwarded.owner.as_deref(), Some("Member B"));
+
+    let teammate_active = view.find("teammate:mem-c:task:91").unwrap();
+    assert_eq!(teammate_active.state, WorkState::WithOthers);
+    assert_eq!(teammate_active.owner.as_deref(), Some("Member C"));
+
+    // Done items: done_id is done today; old_done_teammate_task is Done but NOT done today.
+    let done_today_item = view.find(&format!("task:{done_id}")).unwrap();
+    assert_eq!(done_today_item.state, WorkState::Done);
+    assert!(done_today_item.is_done_today());
+
+    let done_old_item = view.find("teammate:mem-c:task:92").unwrap();
+    assert_eq!(done_old_item.state, WorkState::Done);
+    assert!(!done_old_item.is_done_today());
+    assert!(!is_done_today(
+        WorkState::Done,
+        DAY_100 - MS_PER_DAY,
+        DAY_100
+    ));
+
+    // QuietRadarCounts matches every state accurately.
+    assert_eq!(
+        view.counts,
+        QuietRadarCounts {
+            needs_you: 1,
+            running: 1,
+            blocked_external: 1,
+            with_others: 2,
+            done_today: 1,
+            ..QuietRadarCounts::default()
+        }
+    );
+    assert_eq!(view.counts.total_active(), 5);
+}
+
+#[test]
+fn free_form_groups_and_stages_pass_through_with_only_internal_or_production_trust_tier() {
+    let core = Core::new(Default::default(), None).unwrap();
+
+    // Arbitrary org-defined group and stage strings are accepted verbatim.
+    let adding = Adding::from_params(&json!({
+        "title": "Publish customer handbook update",
+        "group": "Solo Founder Desk",
+        "stage": "Pre-publication",
+        "trustTier": "production"
+    }))
+    .unwrap();
+    let (card_id, _) = add_card(&core, PROJECT, &By::Person, adding, None).unwrap();
+
+    // Invalid structural trust tiers (e.g. hardcoded dev stage names) are rejected.
+    let rejected = Adding::from_params(&json!({
+        "title": "Invalid tier",
+        "trustTier": "staging"
+    }));
+    assert!(rejected.is_err());
+
+    // Moving between arbitrary custom groups records a BatonHop with from_group / to_group.
+    change_card(
+        &core,
+        PROJECT,
+        &By::Person,
+        card_id,
+        Changes {
+            group: Some(Some("Customer Success".to_owned())),
+            stage: Some(Some("Final Signoff".to_owned())),
+            ..Changes::default()
+        },
+    )
+    .unwrap();
+
+    let view = work::of_folder(&core, PROJECT);
+    let item = view.find(&format!("task:{card_id}")).unwrap();
+    assert_eq!(item.group.as_deref(), Some("Customer Success"));
+    assert_eq!(item.stage.as_deref(), Some("Final Signoff"));
+    assert_eq!(item.trust_tier, WorkTrustTier::Production);
+    assert!(item.baton_history.iter().any(|hop| {
+        hop.from_group.as_deref() == Some("Solo Founder Desk")
+            && hop.to_group.as_deref() == Some("Customer Success")
+    }));
+
+    // Existing ProjectTasks read automatically includes the additive folded work projection.
+    let tasks = task_list::of_folder(&core, PROJECT);
+    let embedded = tasks.work.expect("ProjectTasks.work should be populated");
+    assert_eq!(embedded.items.len(), 1);
+    assert_eq!(embedded.counts.running, 1);
+}
+
+#[tokio::test]
+async fn work_check_external_refreshes_pollable_blocker_and_declines_non_pollable() {
+    let core = Core::new(Default::default(), None).unwrap();
+
+    let (pollable_id, _) = add_card(
+        &core,
+        PROJECT,
+        &By::Person,
+        Adding {
+            title: "Monitor partner webhook approval".to_owned(),
+            external_blocker: Some(ExternalBlocker {
+                label: "Waiting on partner status endpoint".to_owned(),
+                since: 1_000,
+                can_check_now: true,
+                next_check_at: None,
+                last_checked_at: None,
+                trigger_id: None,
+                source_hint: Some("partner-api".to_owned()),
+            }),
+            baton_history: vec![BatonHop {
+                actor: "You".to_owned(),
+                agent: false,
+                at: 1_000,
+                summary: "Submitted request".to_owned(),
+                from_group: None,
+                to_group: Some("Partnerships".to_owned()),
+            }],
+            ..Adding::default()
+        },
+        None,
+    )
+    .unwrap();
+
+    let (passive_id, _) = add_card(
+        &core,
+        PROJECT,
+        &By::Person,
+        Adding {
+            title: "Wait for signed PDF return".to_owned(),
+            external_blocker: Some(ExternalBlocker {
+                label: "Waiting on counterparty email".to_owned(),
+                since: 2_000,
+                can_check_now: false,
+                next_check_at: None,
+                last_checked_at: None,
+                trigger_id: None,
+                source_hint: None,
+            }),
+            ..Adding::default()
+        },
+        None,
+    )
+    .unwrap();
+
+    // Pollable blocker checks and stamps last_checked_at.
+    let res = work::check_external(
+        &core,
+        WorkCheckExternalParams {
+            project: PROJECT.to_owned(),
+            work_id: format!("task:{pollable_id}"),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(res.checked);
+    let updated = res.work.expect("updated work item");
+    assert_eq!(updated.state, WorkState::BlockedExternal);
+    assert!(updated
+        .external_blocker
+        .as_ref()
+        .and_then(|blocker| blocker.last_checked_at)
+        .is_some());
+
+    // Non-pollable blocker declines cleanly without error.
+    let passive = work::check_external(
+        &core,
+        WorkCheckExternalParams {
+            project: PROJECT.to_owned(),
+            work_id: format!("task:{passive_id}"),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!passive.checked);
+
+    // Claiming a card works cleanly alongside Workstream v2 projection.
+    core.names().pin(HashSet::from(["worker-1".to_owned()]));
+    claim_card(&core, PROJECT, "worker-1", passive_id).unwrap();
+}
+
+#[tokio::test]
+async fn standing_work_lifecycle_end_to_end_transitions_and_trigger_auto_pause() {
+    use crate::server::board::{self, ask_links, goal, runs};
+    use crate::server::triggers::{self, AddTriggerParams, TriggerOn, TriggerWakes};
+    use crate::server::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
+    use sikemux_board::server::board_state::BoardParts;
+    use sikemux_calls::work::{
+        WorkPromoteRunParams, WorkRunsParams, WorkSetLifecycleParams, WorkSetPausedParams,
+    };
+    use sikemux_view::task_list::TaskFact;
+    use sikemux_view::work::{RunOutcome, WorkLifecycle, WorkRunFilter};
+
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let project_dir = dir.path().join("standing-org-project");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&project_dir).unwrap();
+
+    let core = Core::new(Default::default(), Some(&data)).unwrap();
+    let project = add_project(&core, AddProjectParams::at(project_dir.clone()))
+        .await
+        .unwrap();
+    let folder = project.path.to_string_lossy().into_owned();
+
+    // 1. Create a Finite work item on a non-git Org Project.
+    let (card_id, _) = add_card(
+        &core,
+        &folder,
+        &By::Person,
+        Adding {
+            title: "Watch weekly support inbox".to_owned(),
+            details: "Triage incoming customer requests".to_owned(),
+            ..Adding::default()
+        },
+        None,
+    )
+    .unwrap();
+
+    let initial = board::project_view(&core, &folder);
+    let initial_card = initial.cards.iter().find(|c| c.id == card_id).unwrap();
+    assert_eq!(initial_card.lifecycle, WorkLifecycle::Finite);
+    assert_eq!(initial_card.status, CardStatus::Open);
+
+    // Add a playbook rule so we can verify rules survive Standing -> Finite transitions.
+    goal::change(
+        &core,
+        &folder,
+        Some(card_id),
+        goal::List::Rules,
+        goal::Change::New {
+            text: "Never issue refunds above $200 without approval".to_owned(),
+            why: None,
+            pinned: false,
+            supersedes: None,
+        },
+        goal::learned(&core, None),
+    )
+    .unwrap();
+
+    // 2. Finite -> Standing transitions idle Open card to Watching, initializes StandingSummary,
+    // and records an activity arrival.
+    let to_standing = work::set_lifecycle(
+        &core,
+        WorkSetLifecycleParams {
+            project: folder.clone(),
+            work_id: card_id,
+            lifecycle: WorkLifecycle::Standing,
+            reason: Some("Ongoing inbox monitoring".to_owned()),
+        },
+    )
+    .await
+    .unwrap();
+    let standing_card = to_standing
+        .board
+        .cards
+        .iter()
+        .find(|c| c.id == card_id)
+        .unwrap();
+    assert_eq!(standing_card.lifecycle, WorkLifecycle::Standing);
+    assert_eq!(standing_card.status, CardStatus::Watching);
+    assert!(standing_card.standing.is_some());
+    assert!(standing_card
+        .arrivals
+        .iter()
+        .any(|arrival| arrival.title.contains("Switched to standing work")));
+
+    let rows = task_list::of_folder(&core, &folder);
+    let standing_row = rows
+        .rows
+        .iter()
+        .find(|r| r.task_id == Some(card_id))
+        .unwrap();
+    assert_eq!(standing_row.section, TaskSection::Standing);
+    assert_eq!(standing_row.lifecycle, WorkLifecycle::Standing);
+
+    // 3. Bind a recurring trigger directly to the Standing Work.
+    let trigger_added = triggers::add_own(
+        &core,
+        AddTriggerParams {
+            title: Some("Hourly inbox sweep".to_owned()),
+            prompt: "Sweep new support tickets".to_owned(),
+            wakes: TriggerWakes::Work {
+                project: folder.clone(),
+                work_id: card_id,
+            },
+            when: TriggerOn::Every { seconds: 3600 },
+        },
+    )
+    .await
+    .unwrap();
+    let trigger_id = match trigger_added {
+        sikemux_view::playbook::RunsAlone::Trigger { id, paused, .. } => {
+            assert!(paused.is_none());
+            id
+        }
+        other => panic!("expected Trigger, got {other:?}"),
+    };
+
+    let with_trigger = board::project_view(&core, &folder);
+    let triggered_card = with_trigger.cards.iter().find(|c| c.id == card_id).unwrap();
+    assert_eq!(triggered_card.trigger_count, 1);
+    assert!(triggered_card
+        .standing
+        .as_ref()
+        .and_then(|summary| summary.next_run_at)
+        .is_some());
+
+    // 4. Execute a run via the sidecar ledger and verify rollup + settle back to Watching.
+    let target = board::standing_trigger_target(&core, &folder, card_id).unwrap();
+    assert!(target.is_standing);
+    assert!(!target.paused);
+    let now = sikemux_process::clock::epoch_ms();
+    let run1 = core.boards().runs.start_run(
+        &target.key,
+        &folder,
+        card_id,
+        Some(trigger_id),
+        Some("Hourly inbox sweep".to_owned()),
+        Some("agent-standing-1".to_owned()),
+        now,
+    );
+    board::record_standing_seat(&core, &folder, card_id, "agent-standing-1");
+    let during_run = board::project_view(&core, &folder);
+    let during_card = during_run.cards.iter().find(|c| c.id == card_id).unwrap();
+    assert_eq!(during_card.status, CardStatus::Progress);
+
+    runs::on_agent_turn_ended(&core, "agent-standing-1", None);
+    let after_run = board::project_view(&core, &folder);
+    let after_card = after_run.cards.iter().find(|c| c.id == card_id).unwrap();
+    assert_eq!(after_card.status, CardStatus::Watching);
+    let summary = after_card.standing.as_ref().unwrap();
+    assert_eq!(summary.runs_30d, 1);
+    assert_eq!(summary.auto_handled_30d, 1);
+    assert_eq!(summary.last_run_outcome, Some(RunOutcome::AutoHandled));
+
+    let runs_page = work::runs(
+        &core,
+        WorkRunsParams {
+            project: folder.clone(),
+            work_id: card_id,
+            limit: Some(10),
+            before: None,
+            filter: Some(WorkRunFilter::AutoHandled),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(runs_page.runs.len(), 1);
+    assert_eq!(
+        runs_page.runs.first().map(|run| run.run_id.as_str()),
+        Some(run1.run_id.as_str())
+    );
+
+    // 5. Link an ask to the Standing card; answering it returns the Standing card to Watching.
+    assert!(ask_links::link_ask(&core, &folder, card_id, "ask-refund-1"));
+    let during_ask = board::project_view(&core, &folder);
+    let ask_card = during_ask.cards.iter().find(|c| c.id == card_id).unwrap();
+    assert_eq!(ask_card.active_asks, vec!["ask-refund-1"]);
+    assert!(ask_links::on_ask_answered(
+        &core,
+        &folder,
+        Some(card_id),
+        "ask-refund-1"
+    ));
+    let after_ask = board::project_view(&core, &folder);
+    let settled_card = after_ask.cards.iter().find(|c| c.id == card_id).unwrap();
+    assert!(settled_card.active_asks.is_empty());
+    assert_eq!(settled_card.status, CardStatus::Watching);
+
+    // 6. Pause & resume via workSetPaused; answering an ask while Paused must keep Paused.
+    let paused = work::set_paused(
+        &core,
+        WorkSetPausedParams {
+            project: folder.clone(),
+            work_id: card_id,
+            paused: true,
+            reason: Some("Holiday freeze".to_owned()),
+        },
+    )
+    .await
+    .unwrap();
+    let paused_card = paused.board.cards.iter().find(|c| c.id == card_id).unwrap();
+    assert_eq!(paused_card.status, CardStatus::Paused);
+    assert!(paused_card
+        .standing
+        .as_ref()
+        .and_then(|summary| summary.paused_at)
+        .is_some());
+    let paused_rows = task_list::of_folder(&core, &folder);
+    let paused_row = paused_rows
+        .rows
+        .iter()
+        .find(|r| r.task_id == Some(card_id))
+        .unwrap();
+    assert!(matches!(paused_row.fact, Some(TaskFact::Paused { .. })));
+
+    assert!(ask_links::link_ask(
+        &core,
+        &folder,
+        card_id,
+        "ask-while-paused"
+    ));
+    assert!(ask_links::on_ask_answered(
+        &core,
+        &folder,
+        Some(card_id),
+        "ask-while-paused"
+    ));
+    let still_paused = board::project_view(&core, &folder);
+    assert_eq!(
+        still_paused
+            .cards
+            .iter()
+            .find(|c| c.id == card_id)
+            .unwrap()
+            .status,
+        CardStatus::Paused
+    );
+
+    let resumed = work::set_paused(
+        &core,
+        WorkSetPausedParams {
+            project: folder.clone(),
+            work_id: card_id,
+            paused: false,
+            reason: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        resumed
+            .board
+            .cards
+            .iter()
+            .find(|c| c.id == card_id)
+            .unwrap()
+            .status,
+        CardStatus::Watching
+    );
+
+    // 7. Promote a run into a Finite child Work, then close the child and verify tidy::settle
+    // NEVER auto-closes the Standing parent!
+    let promoted = work::promote_run(
+        &core,
+        WorkPromoteRunParams {
+            project: folder.clone(),
+            work_id: card_id,
+            run_id: run1.run_id.clone(),
+            title: Some("Fix recurring billing webhook bug".to_owned()),
+            details: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(promoted.run.outcome, RunOutcome::Promoted);
+    assert_eq!(promoted.run.promoted_work_id, Some(promoted.child_work_id));
+    let child_card = promoted
+        .board
+        .cards
+        .iter()
+        .find(|c| c.id == promoted.child_work_id)
+        .unwrap();
+    assert_eq!(child_card.parent, Some(card_id));
+    assert_eq!(child_card.lifecycle, WorkLifecycle::Finite);
+
+    // Complete the Finite child card and sweep board tidy guards.
+    change_card(
+        &core,
+        &folder,
+        &By::Person,
+        promoted.child_work_id,
+        Changes {
+            status: Some(CardStatus::Done),
+            result: Some("Fixed webhook parser".to_owned()),
+            ..Changes::default()
+        },
+    )
+    .unwrap();
+    board::settle(&core);
+    let after_tidy = board::project_view(&core, &folder);
+    let standing_after_tidy = after_tidy.cards.iter().find(|c| c.id == card_id).unwrap();
+    assert_eq!(standing_after_tidy.status, CardStatus::Watching);
+    assert!(standing_after_tidy.dropped.is_none());
+
+    // 8. Standing -> Finite auto-pauses bound triggers (never deletes), converts Watching to Open,
+    // preserves run ledger & playbook rules, and allows finishing as Done.
+    let to_finite = work::set_lifecycle(
+        &core,
+        WorkSetLifecycleParams {
+            project: folder.clone(),
+            work_id: card_id,
+            lifecycle: WorkLifecycle::Finite,
+            reason: Some("Migrated to automated queue".to_owned()),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(to_finite.paused_triggers, 1);
+    let finite_card = to_finite
+        .board
+        .cards
+        .iter()
+        .find(|c| c.id == card_id)
+        .unwrap();
+    assert_eq!(finite_card.lifecycle, WorkLifecycle::Finite);
+    assert_eq!(finite_card.status, CardStatus::Open);
+    assert!(finite_card
+        .arrivals
+        .iter()
+        .any(|arrival| arrival.title.contains("Switched to finite work")));
+
+    // Trigger is still present in playbook, just paused (never deleted).
+    let playbook_triggers = triggers::for_playbook(&core, &folder);
+    let found = playbook_triggers.iter().find(|item| {
+        matches!(item, sikemux_view::playbook::RunsAlone::Trigger { id, .. } if *id == trigger_id)
+    });
+    assert!(
+        matches!(
+            found,
+            Some(sikemux_view::playbook::RunsAlone::Trigger {
+                paused: Some(_),
+                ..
+            })
+        ),
+        "expected bound trigger to be auto-paused, got {found:?}"
+    );
+
+    // Run history and playbook rules are preserved after switching to Finite.
+    let preserved_runs = work::runs(
+        &core,
+        WorkRunsParams {
+            project: folder.clone(),
+            work_id: card_id,
+            limit: Some(10),
+            before: None,
+            filter: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(preserved_runs.runs.len(), 1);
+    assert_eq!(goal::rules_for_card(&core, &folder, card_id).len(), 1);
+
+    // Finite work can now close cleanly to Done.
+    change_card(
+        &core,
+        &folder,
+        &By::Person,
+        card_id,
+        Changes {
+            status: Some(CardStatus::Done),
+            result: Some("Retired cleanly".to_owned()),
+            ..Changes::default()
+        },
+    )
+    .unwrap();
+    let final_board = board::project_view(&core, &folder);
+    assert_eq!(
+        final_board
+            .cards
+            .iter()
+            .find(|c| c.id == card_id)
+            .unwrap()
+            .status,
+        CardStatus::Done
+    );
+}
+
+#[test]
+fn standing_parent_playbook_rules_inherited_by_finite_child_with_child_precedence() {
+    use crate::server::board::{self, goal};
+    use sikemux_view::work::WorkLifecycle;
+
+    let core = Core::new(Default::default(), None).unwrap();
+    core.names().pin(HashSet::from(["child-worker".to_owned()]));
+
+    let (standing_id, _) = add_card(
+        &core,
+        PROJECT,
+        &By::Person,
+        Adding {
+            title: "Production incident watch".to_owned(),
+            lifecycle: WorkLifecycle::Standing,
+            ..Adding::default()
+        },
+        None,
+    )
+    .unwrap();
+
+    goal::change(
+        &core,
+        PROJECT,
+        Some(standing_id),
+        goal::List::Rules,
+        goal::Change::New {
+            text: "Always include rollback commands in mitigation notes".to_owned(),
+            why: None,
+            pinned: false,
+            supersedes: None,
+        },
+        goal::learned(&core, None),
+    )
+    .unwrap();
+    goal::change(
+        &core,
+        PROJECT,
+        Some(standing_id),
+        goal::List::Rules,
+        goal::Change::New {
+            text: "Escalate P1 outages immediately".to_owned(),
+            why: Some("Parent default".to_owned()),
+            pinned: false,
+            supersedes: None,
+        },
+        goal::learned(&core, None),
+    )
+    .unwrap();
+
+    let (child_id, _) = add_card(
+        &core,
+        PROJECT,
+        &By::Person,
+        Adding {
+            title: "Fix checkout latency spike".to_owned(),
+            parent: Some(standing_id),
+            ..Adding::default()
+        },
+        Some("child-worker"),
+    )
+    .unwrap();
+
+    // Child defines a conflicting rule (same normalized text) plus a child-specific rule.
+    goal::change(
+        &core,
+        PROJECT,
+        Some(child_id),
+        goal::List::Rules,
+        goal::Change::New {
+            text: "  escalate   P1 outages immediately ".to_owned(),
+            why: Some("Child override".to_owned()),
+            pinned: false,
+            supersedes: None,
+        },
+        goal::learned(&core, None),
+    )
+    .unwrap();
+    goal::change(
+        &core,
+        PROJECT,
+        Some(child_id),
+        goal::List::Rules,
+        goal::Change::New {
+            text: "Keep canary traffic under 5%".to_owned(),
+            why: None,
+            pinned: false,
+            supersedes: None,
+        },
+        goal::learned(&core, None),
+    )
+    .unwrap();
+
+    let goal_ref = board::goal_of(&core, "child-worker").expect("goal for child-worker");
+    assert_eq!(goal_ref.card, standing_id);
+    assert_eq!(goal_ref.own_card, Some(child_id));
+
+    let effective = goal::rules(&core, &goal_ref);
+    assert_eq!(effective.len(), 3);
+    assert!(effective
+        .iter()
+        .any(|rule| rule.text == "Always include rollback commands in mitigation notes"));
+    assert!(effective
+        .iter()
+        .any(|rule| rule.text == "Keep canary traffic under 5%"));
+    let escalated = effective
+        .iter()
+        .find(|rule| rule.text.to_ascii_lowercase().contains("escalate"))
+        .unwrap();
+    assert!(escalated.text.contains("escalate   P1"));
+}
+
+#[tokio::test]
+async fn task_mcp_tool_supports_lifecycle_on_add_and_update() {
+    use crate::cli::protocol::HarnessRequest;
+    use sikemux_view::work::WorkLifecycle;
+
+    let core = Core::new(Default::default(), None).unwrap();
+    let add_req = HarnessRequest {
+        id: "req-add".to_owned(),
+        project: PROJECT.to_owned(),
+        agent_id: Some("agent-mcp".to_owned()),
+        method: "task.add".to_owned(),
+        params: json!({
+            "title": "Monitor release health",
+            "lifecycle": "standing"
+        }),
+    };
+    let added = crate::server::board::add(&core, &add_req).await.unwrap();
+    let card_id = added.get("task").and_then(|v| v.as_u64()).unwrap();
+
+    let board_after_add = crate::server::board::project_view(&core, PROJECT);
+    let card = board_after_add
+        .cards
+        .iter()
+        .find(|c| c.id == card_id)
+        .unwrap();
+    assert_eq!(card.lifecycle, WorkLifecycle::Standing);
+    assert_eq!(card.status, CardStatus::Watching);
+
+    let update_req = HarnessRequest {
+        id: "req-update".to_owned(),
+        project: PROJECT.to_owned(),
+        agent_id: Some("agent-mcp".to_owned()),
+        method: "task.update".to_owned(),
+        params: json!({
+            "task": card_id,
+            "lifecycle": "finite"
+        }),
+    };
+    crate::server::board::update(&core, &update_req)
+        .await
+        .unwrap();
+    let board_after_update = crate::server::board::project_view(&core, PROJECT);
+    let updated = board_after_update
+        .cards
+        .iter()
+        .find(|c| c.id == card_id)
+        .unwrap();
+    assert_eq!(updated.lifecycle, WorkLifecycle::Finite);
+    assert_eq!(updated.status, CardStatus::Open);
+}
+
+#[tokio::test]
+async fn work_feed_aggregates_across_projects_with_scopes_counts_and_clean_labels() {
+    use crate::server::workspace::add_project;
+    use sikemux_calls::work::{
+        WorkFeedParams, WorkFeedScope, WorkSetLifecycleParams, WorkSetPausedParams,
+    };
+    use sikemux_calls::workspace::AddProjectParams;
+    use sikemux_remote::server::workspace::AddProjectParamsExt;
+    use sikemux_view::work::WorkLifecycle;
+
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let alpha_dir = dir.path().join("proj-alpha");
+    let beta_dir = dir.path().join("proj-beta");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&alpha_dir).unwrap();
+    std::fs::create_dir_all(&beta_dir).unwrap();
+
+    let core = Core::new(Default::default(), Some(&data)).unwrap();
+    core.names()
+        .pin(HashSet::from(["helper-partner".to_owned()]));
+
+    let alpha = add_project(&core, AddProjectParams::at(alpha_dir))
+        .await
+        .unwrap();
+    let beta = add_project(&core, AddProjectParams::at(beta_dir))
+        .await
+        .unwrap();
+    let alpha_folder = alpha.path.to_string_lossy().into_owned();
+    let beta_folder = beta.path.to_string_lossy().into_owned();
+
+    // Standing Watching work on alpha
+    let (watching_id, _) = add_card(
+        &core,
+        &alpha_folder,
+        &By::Person,
+        Adding {
+            title: "Watch customer escalations".to_owned(),
+            lifecycle: WorkLifecycle::Standing,
+            ..Adding::default()
+        },
+        None,
+    )
+    .unwrap();
+
+    // Standing Paused work on alpha
+    let (paused_id, _) = add_card(
+        &core,
+        &alpha_folder,
+        &By::Person,
+        Adding {
+            title: "Nightly invoice audit".to_owned(),
+            ..Adding::default()
+        },
+        None,
+    )
+    .unwrap();
+    work::set_lifecycle(
+        &core,
+        WorkSetLifecycleParams {
+            project: alpha_folder.clone(),
+            work_id: paused_id,
+            lifecycle: WorkLifecycle::Standing,
+            reason: None,
+        },
+    )
+    .await
+    .unwrap();
+    work::set_paused(
+        &core,
+        WorkSetPausedParams {
+            project: alpha_folder.clone(),
+            work_id: paused_id,
+            paused: true,
+            reason: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Active Running work on beta
+    let (running_id, _) = add_card(
+        &core,
+        &beta_folder,
+        &By::Person,
+        Adding {
+            title: "Draft partner summary".to_owned(),
+            ..Adding::default()
+        },
+        Some("helper-partner"),
+    )
+    .unwrap();
+
+    // Done work on beta
+    let (done_id, _) = add_card(
+        &core,
+        &beta_folder,
+        &By::Person,
+        Adding {
+            title: "Reset billing credits".to_owned(),
+            ..Adding::default()
+        },
+        None,
+    )
+    .unwrap();
+    change_card(
+        &core,
+        &beta_folder,
+        &By::Person,
+        done_id,
+        Changes {
+            status: Some(CardStatus::Done),
+            result: Some("Credits applied".to_owned()),
+            ..Changes::default()
+        },
+    )
+    .unwrap();
+
+    // Default scope (All, include_done = false) returns 3 non-done items across both projects
+    let all = work::feed(&core, WorkFeedParams::default()).await.unwrap();
+    assert_eq!(all.counts.total, 4);
+    assert_eq!(all.counts.standing, 2);
+    assert_eq!(all.counts.watching, 1);
+    assert_eq!(all.counts.paused, 1);
+    assert_eq!(all.counts.running, 1);
+    assert_eq!(all.counts.done_today, 1);
+    assert_eq!(all.items.len(), 3);
+    assert!(all.items.iter().all(|e| e.item.execution_host.is_some()));
+    assert!(!all.host.host_id.is_empty());
+
+    // include_done = true includes the Done card with clean label "Done"
+    let with_done = work::feed(
+        &core,
+        WorkFeedParams {
+            scope: Some(WorkFeedScope::All),
+            include_done: true,
+            limit: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(with_done.items.len(), 4);
+    let done_entry = with_done
+        .items
+        .iter()
+        .find(|e| e.project == beta_folder && e.item.task_id == Some(done_id))
+        .unwrap();
+    assert_eq!(done_entry.state_label, "Done");
+
+    // Scope::Standing returns only the two standing works with Decision #1032 clean labels
+    let standing = work::feed(
+        &core,
+        WorkFeedParams {
+            scope: Some(WorkFeedScope::Standing),
+            include_done: false,
+            limit: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(standing.items.len(), 2);
+    assert_eq!(standing.counts.total, 4);
+    let watching_entry = standing
+        .items
+        .iter()
+        .find(|e| e.item.task_id == Some(watching_id))
+        .unwrap();
+    assert_eq!(watching_entry.state_label, "Watching");
+    assert_eq!(watching_entry.project_id, alpha.id);
+    let paused_entry = standing
+        .items
+        .iter()
+        .find(|e| e.item.task_id == Some(paused_id))
+        .unwrap();
+    assert_eq!(paused_entry.state_label, "Paused");
+
+    // Scope::Active returns only active (Running) work
+    let active = work::feed(
+        &core,
+        WorkFeedParams {
+            scope: Some(WorkFeedScope::Active),
+            include_done: false,
+            limit: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(active.items.len(), 1);
+    assert_eq!(active.items[0].item.task_id, Some(running_id));
+    assert_eq!(active.items[0].state_label, "Running");
+    assert_eq!(active.items[0].project_id, beta.id);
+}
+
+#[tokio::test]
+async fn work_detail_hydrates_single_rtt_living_work_payload_and_errors_on_missing() {
+    use crate::server::board::{self, goal, runs};
+    use crate::server::board_state::BoardParts;
+    use crate::server::triggers;
+    use crate::server::workspace::add_project;
+    use sikemux_calls::triggers::{AddTriggerParams, TriggerOn, TriggerWakes};
+    use sikemux_calls::work::{WorkDetailParams, WorkSetPausedParams};
+    use sikemux_calls::workspace::AddProjectParams;
+    use sikemux_remote::server::workspace::AddProjectParamsExt;
+    use sikemux_view::work::WorkLifecycle;
+
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let project_dir = dir.path().join("ops-project");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&project_dir).unwrap();
+
+    let core = Core::new(Default::default(), Some(&data)).unwrap();
+    let project = add_project(&core, AddProjectParams::at(project_dir))
+        .await
+        .unwrap();
+    let folder = project.path.to_string_lossy().into_owned();
+
+    let (work_id, _) = add_card(
+        &core,
+        &folder,
+        &By::Person,
+        Adding {
+            title: "Monitor partner webhooks".to_owned(),
+            details: "Verify webhook delivery and alert on 5xx spikes".to_owned(),
+            lifecycle: WorkLifecycle::Standing,
+            ..Adding::default()
+        },
+        None,
+    )
+    .unwrap();
+
+    goal::change(
+        &core,
+        &folder,
+        Some(work_id),
+        goal::List::Rules,
+        goal::Change::New {
+            text: "Page on-call only after two consecutive 5xx checks".to_owned(),
+            why: Some("Avoid transient network noise".to_owned()),
+            pinned: true,
+            supersedes: None,
+        },
+        goal::learned(&core, None),
+    )
+    .unwrap();
+
+    // Bind a recurring trigger and record two runs to exercise triggers, Run Ledger pagination, and folded Activity
+    let trigger_added = triggers::add_own(
+        &core,
+        AddTriggerParams {
+            title: Some("Webhook 5xx sweep".to_owned()),
+            prompt: "Inspect partner webhook delivery".to_owned(),
+            wakes: TriggerWakes::Work {
+                project: folder.clone(),
+                work_id,
+            },
+            when: TriggerOn::Every { seconds: 1800 },
+        },
+    )
+    .await
+    .unwrap();
+    let trigger_id = match trigger_added {
+        sikemux_view::playbook::RunsAlone::Trigger { id, .. } => id,
+        other => panic!("expected Trigger, got {other:?}"),
+    };
+
+    let target = board::standing_trigger_target(&core, &folder, work_id).unwrap();
+    let now = sikemux_process::clock::epoch_ms();
+    core.boards().runs.start_run(
+        &target.key,
+        &folder,
+        work_id,
+        Some(trigger_id),
+        Some("Webhook 5xx sweep".to_owned()),
+        Some("agent-webhook-1".to_owned()),
+        now - 60_000,
+    );
+    board::record_standing_seat(&core, &folder, work_id, "agent-webhook-1");
+    runs::on_agent_turn_ended(&core, "agent-webhook-1", None);
+
+    core.boards().runs.start_run(
+        &target.key,
+        &folder,
+        work_id,
+        Some(trigger_id),
+        Some("Webhook 5xx sweep".to_owned()),
+        Some("agent-webhook-2".to_owned()),
+        now,
+    );
+    board::record_standing_seat(&core, &folder, work_id, "agent-webhook-2");
+    runs::on_agent_turn_ended(&core, "agent-webhook-2", None);
+
+    work::set_paused(
+        &core,
+        WorkSetPausedParams {
+            project: folder.clone(),
+            work_id,
+            paused: true,
+            reason: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let detail = work::detail(
+        &core,
+        WorkDetailParams {
+            project: folder.clone(),
+            work_id,
+            run_limit: Some(1),
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(detail.project, folder);
+    assert_eq!(detail.project_name, project.name);
+    assert_eq!(detail.item.task_id, Some(work_id));
+    assert_eq!(detail.state_label, "Paused");
+    assert!(detail.item.execution_host.is_some());
+    assert_eq!(detail.runs.len(), 1);
+    assert!(detail.runs_has_more);
+    assert!(detail.runs_next_before.is_some());
+    assert_eq!(detail.triggers.len(), 1);
+    assert!(detail
+        .playbook
+        .iter()
+        .any(|rule| rule.text.contains("two consecutive 5xx checks")));
+    assert!(
+        !detail.activity.is_empty(),
+        "activity should fold baton hops"
+    );
+    assert!(!detail.host.host_id.is_empty());
+
+    let missing = work::detail(
+        &core,
+        WorkDetailParams {
+            project: folder,
+            work_id: 999_999,
+            run_limit: None,
+        },
+    )
+    .await;
+    assert!(missing.is_err());
+}
+
+#[tokio::test]
+async fn standing_webhook_and_recurring_triggers_on_chief_never_block_open_cards() {
+    use crate::server::triggers::{self, AddTriggerParams, TriggerOn, TriggerWakes};
+    use crate::server::workspace::{add_project, new_agent, AddProjectParams, AddProjectParamsExt};
+    use sikemux_board::server::board::asked;
+    use sikemux_board::server::board_state::BoardParts;
+    use sikemux_view::work::WorkLifecycle;
+    use sikemux_wire::protocol::PermissionMode;
+
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let project_dir = dir.path().join("sikemux-repo");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&project_dir).unwrap();
+
+    let core = Core::new(Default::default(), Some(&data)).unwrap();
+    let project = add_project(&core, AddProjectParams::at(project_dir))
+        .await
+        .unwrap();
+    let folder = project.path.to_string_lossy().into_owned();
+
+    let chief_id = "agent-chief";
+    core.workspaces()
+        .put_agent(new_agent(
+            chief_id.to_owned(),
+            "claude".to_owned(),
+            project.id.clone(),
+            project.path.clone(),
+            PermissionMode::default(),
+        ))
+        .unwrap();
+    core.workspaces()
+        .set_chief(&project.id, chief_id, 1)
+        .unwrap();
+    core.names().pin(HashSet::from([chief_id.to_owned()]));
+
+    // Open asked cards touched by @Chief (mirrors real-world multi-card chief queue).
+    let (asked_a, asked_b) = {
+        let mut state = core.boards().state.locked();
+        let board = state.made(&folder);
+        let a = board.ask(
+            "Unblock Temple Shipping Batch".to_owned(),
+            DAY_100 - 9 * MS_PER_DAY,
+            asked::Asked {
+                to: chief_id.to_owned(),
+                name: Some("Unblock Temple Shipping Batch".to_owned()),
+                in_turn: false,
+                owners: vec![asked::Holder {
+                    agent: chief_id.to_owned(),
+                    before: None,
+                }],
+                ..Default::default()
+            },
+        );
+        let b = board.ask(
+            "Audit Sikemux Entities".to_owned(),
+            DAY_100 - 5 * MS_PER_DAY,
+            asked::Asked {
+                to: chief_id.to_owned(),
+                name: Some("Audit Sikemux Entities".to_owned()),
+                in_turn: false,
+                owners: vec![asked::Holder {
+                    agent: chief_id.to_owned(),
+                    before: None,
+                }],
+                ..Default::default()
+            },
+        );
+        (a, b)
+    };
+
+    // Standing Work card bound to a recurring schedule trigger.
+    let (standing_id, _) = add_card(
+        &core,
+        &folder,
+        &By::Person,
+        Adding {
+            title: "Sentry Auto-Fix Watch".to_owned(),
+            lifecycle: WorkLifecycle::Standing,
+            ..Adding::default()
+        },
+        None,
+    )
+    .unwrap();
+
+    // Add a standing-work trigger via real trigger API and recurring/webhook triggers on @Chief.
+    triggers::add_own(
+        &core,
+        AddTriggerParams {
+            title: Some("Standing Sentry Poll".to_owned()),
+            prompt: "Check Sentry issues".to_owned(),
+            wakes: TriggerWakes::Work {
+                project: folder.clone(),
+                work_id: standing_id,
+            },
+            when: TriggerOn::Every { seconds: 1800 },
+        },
+    )
+    .await
+    .unwrap();
+    triggers::push_for_test(
+        &core,
+        json!({
+            "id": 8100,
+            "agentId": chief_id,
+            "title": "Daily Chief Sweep",
+            "prompt": "Sweep open items",
+            "when": { "kind": "daily", "minute": 600, "weekdays": [] },
+            "nextAt": 1_000,
+        }),
+    );
+
+    // Add standing webhook triggers on @Chief (e.g. Sentry auto-fix and GitHub PR fan).
+    triggers::push_for_test(
+        &core,
+        json!({
+            "id": 8224,
+            "agentId": chief_id,
+            "title": "Sentry auto-fix",
+            "prompt": "Fix incoming Sentry issues",
+            "when": { "kind": "webhook", "url": "https://hooks.internal/sentry" },
+            "hookId": "h-sentry",
+            "nextAt": 1_000,
+        }),
+    );
+    triggers::push_for_test(
+        &core,
+        json!({
+            "id": 8820,
+            "agentId": chief_id,
+            "board": folder,
+            "title": "GitHub PR fan",
+            "prompt": "Triage incoming PR events",
+            "when": { "kind": "webhook", "url": "https://hooks.internal/pr-fan" },
+            "hookId": "h-pr-fan",
+            "nextAt": 1_000,
+        }),
+    );
+
+    let view = work::of_folder(&core, &folder);
+    assert_eq!(
+        view.find(&format!("task:{asked_a}")).unwrap().state,
+        WorkState::Running
+    );
+    assert!(view
+        .find(&format!("task:{asked_a}"))
+        .unwrap()
+        .external_blocker
+        .is_none());
+    assert_eq!(
+        view.find(&format!("task:{asked_b}")).unwrap().state,
+        WorkState::Running
+    );
+    assert!(view
+        .find(&format!("task:{asked_b}"))
+        .unwrap()
+        .external_blocker
+        .is_none());
+    assert_eq!(
+        view.find(&format!("task:{standing_id}")).unwrap().state,
+        WorkState::Watching
+    );
+    assert_eq!(view.counts.blocked_external, 0);
+}
+
+#[tokio::test]
+async fn chief_and_multi_card_worker_ci_triggers_never_poison_unrelated_open_cards() {
+    use crate::server::workspace::{add_project, new_agent, AddProjectParams, AddProjectParamsExt};
+    use sikemux_board::server::board::asked;
+    use sikemux_board::server::board_state::BoardParts;
+    use sikemux_wire::protocol::PermissionMode;
+
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let project_dir = dir.path().join("org-project");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&project_dir).unwrap();
+
+    let core = Core::new(Default::default(), Some(&data)).unwrap();
+    let project = add_project(&core, AddProjectParams::at(project_dir))
+        .await
+        .unwrap();
+    let folder = project.path.to_string_lossy().into_owned();
+
+    let chief_id = "agent-chief";
+    let multi_worker = "worker-multi";
+    for agent_id in [chief_id, multi_worker] {
+        core.workspaces()
+            .put_agent(new_agent(
+                agent_id.to_owned(),
+                "claude".to_owned(),
+                project.id.clone(),
+                project.path.clone(),
+                PermissionMode::default(),
+            ))
+            .unwrap();
+    }
+    core.workspaces()
+        .set_chief(&project.id, chief_id, 1)
+        .unwrap();
+    core.names().pin(HashSet::from([
+        chief_id.to_owned(),
+        multi_worker.to_owned(),
+    ]));
+
+    // Even when @Chief only has ONE open asked card, @Chief's unlinked CI trigger must NOT mark it Blocked.
+    let chief_asked = {
+        let mut state = core.boards().state.locked();
+        let board = state.made(&folder);
+        board.ask(
+            "Fix Sign In On Host Crash".to_owned(),
+            DAY_100 - 2 * MS_PER_DAY,
+            asked::Asked {
+                to: chief_id.to_owned(),
+                name: Some("Fix Sign In On Host Crash".to_owned()),
+                in_turn: false,
+                owners: vec![asked::Holder {
+                    agent: chief_id.to_owned(),
+                    before: None,
+                }],
+                ..Default::default()
+            },
+        )
+    };
+
+    // Non-chief worker holding TWO open cards with an unlinked CI trigger must NOT poison either card.
+    let (multi_a, _) = add_card(
+        &core,
+        &folder,
+        &By::Person,
+        Adding {
+            title: "Task A owned by multi-card worker".to_owned(),
+            ..Adding::default()
+        },
+        Some(multi_worker),
+    )
+    .unwrap();
+    let (multi_b, _) = add_card(
+        &core,
+        &folder,
+        &By::Person,
+        Adding {
+            title: "Task B owned by multi-card worker".to_owned(),
+            ..Adding::default()
+        },
+        Some(multi_worker),
+    )
+    .unwrap();
+
+    // Explicit trigger bound to multi_a must match ONLY multi_a, never leak onto multi_b via agent_id.
+    let triggers = vec![
+        WorkExternalTrigger {
+            id: 501,
+            title: "PR #413 CI".to_owned(),
+            label: "Waiting on CI (PR #413)".to_owned(),
+            since: DAY_100 - 60_000,
+            next_check_at: None,
+            can_check_now: true,
+            source_hint: Some("github".to_owned()),
+            agent_id: Some(chief_id.to_owned()),
+            card_id: None,
+        },
+        WorkExternalTrigger {
+            id: 502,
+            title: "Unlinked worker CI".to_owned(),
+            label: "Waiting on CI (abc1234)".to_owned(),
+            since: DAY_100 - 30_000,
+            next_check_at: None,
+            can_check_now: true,
+            source_hint: Some("github".to_owned()),
+            agent_id: Some(multi_worker.to_owned()),
+            card_id: None,
+        },
+        WorkExternalTrigger {
+            id: 503,
+            title: "Explicit card A wait".to_owned(),
+            label: "Waiting on explicit check for A".to_owned(),
+            since: DAY_100 - 10_000,
+            next_check_at: None,
+            can_check_now: true,
+            source_hint: None,
+            agent_id: Some(multi_worker.to_owned()),
+            card_id: Some(multi_a),
+        },
+    ];
+
+    let view = work_stream(
+        &core,
+        &folder,
+        WorkFoldContext {
+            now_ms: DAY_100,
+            external_triggers: triggers,
+            ..WorkFoldContext::default()
+        },
+    );
+
+    let chief_item = view.find(&format!("task:{chief_asked}")).unwrap();
+    assert_eq!(chief_item.state, WorkState::Running);
+    assert!(chief_item.external_blocker.is_none());
+
+    let item_a = view.find(&format!("task:{multi_a}")).unwrap();
+    assert_eq!(item_a.state, WorkState::BlockedExternal);
+    assert_eq!(
+        item_a.external_blocker.as_ref().unwrap().trigger_id,
+        Some(503)
+    );
+
+    let item_b = view.find(&format!("task:{multi_b}")).unwrap();
+    assert_eq!(item_b.state, WorkState::Running);
+    assert!(item_b.external_blocker.is_none());
+}
+
+#[tokio::test]
+async fn dedicated_worker_ci_wait_still_surfaces_as_blocked_external() {
+    use crate::server::workspace::{add_project, new_agent, AddProjectParams, AddProjectParamsExt};
+    use sikemux_board::server::board::asked;
+    use sikemux_board::server::board_state::BoardParts;
+    use sikemux_wire::protocol::PermissionMode;
+
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let project_dir = dir.path().join("ci-project");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&project_dir).unwrap();
+
+    let core = Core::new(Default::default(), Some(&data)).unwrap();
+    let project = add_project(&core, AddProjectParams::at(project_dir))
+        .await
+        .unwrap();
+    let folder = project.path.to_string_lossy().into_owned();
+
+    let chief_id = "agent-chief";
+    let solo_worker = "worker-ci-solo";
+    let asked_worker = "worker-ci-asked";
+    for agent_id in [chief_id, solo_worker, asked_worker] {
+        core.workspaces()
+            .put_agent(new_agent(
+                agent_id.to_owned(),
+                "claude".to_owned(),
+                project.id.clone(),
+                project.path.clone(),
+                PermissionMode::default(),
+            ))
+            .unwrap();
+    }
+    core.workspaces()
+        .set_chief(&project.id, chief_id, 1)
+        .unwrap();
+    core.names().pin(HashSet::from([
+        chief_id.to_owned(),
+        solo_worker.to_owned(),
+        asked_worker.to_owned(),
+    ]));
+
+    // Previous Done card for solo_worker must NOT prevent its single open card from matching.
+    let (done_id, _) = add_card(
+        &core,
+        &folder,
+        &By::Person,
+        Adding {
+            title: "Earlier finished task".to_owned(),
+            ..Adding::default()
+        },
+        Some(solo_worker),
+    )
+    .unwrap();
+    change_card(
+        &core,
+        &folder,
+        &By::Agent(solo_worker.to_owned()),
+        done_id,
+        Changes {
+            status: Some(CardStatus::Done),
+            result: Some("Merged".to_owned()),
+            ..Changes::default()
+        },
+    )
+    .unwrap();
+
+    let (open_task_id, _) = add_card(
+        &core,
+        &folder,
+        &By::Person,
+        Adding {
+            title: "Fix flaky integration check".to_owned(),
+            ..Adding::default()
+        },
+        Some(solo_worker),
+    )
+    .unwrap();
+
+    // Person-asked card held by both @Chief and a dedicated worker: only the worker's CI wait matches.
+    let (asked_with_worker, asked_chief_only) = {
+        let mut state = core.boards().state.locked();
+        let board = state.made(&folder);
+        let with_worker = board.ask(
+            "Ship webhook fix".to_owned(),
+            DAY_100 - 120_000,
+            asked::Asked {
+                to: chief_id.to_owned(),
+                name: Some("Ship webhook fix".to_owned()),
+                in_turn: false,
+                owners: vec![
+                    asked::Holder {
+                        agent: chief_id.to_owned(),
+                        before: None,
+                    },
+                    asked::Holder {
+                        agent: asked_worker.to_owned(),
+                        before: None,
+                    },
+                ],
+                ..Default::default()
+            },
+        );
+        let chief_only = board.ask(
+            "Unrelated open ask".to_owned(),
+            DAY_100 - 240_000,
+            asked::Asked {
+                to: chief_id.to_owned(),
+                name: Some("Unrelated open ask".to_owned()),
+                in_turn: false,
+                owners: vec![asked::Holder {
+                    agent: chief_id.to_owned(),
+                    before: None,
+                }],
+                ..Default::default()
+            },
+        );
+        (with_worker, chief_only)
+    };
+
+    let view = work_stream(
+        &core,
+        &folder,
+        WorkFoldContext {
+            now_ms: DAY_100,
+            external_triggers: vec![
+                WorkExternalTrigger {
+                    id: 601,
+                    title: "Chief CI watch".to_owned(),
+                    label: "Waiting on CI (chief-pr)".to_owned(),
+                    since: DAY_100 - 50_000,
+                    next_check_at: None,
+                    can_check_now: true,
+                    source_hint: Some("github".to_owned()),
+                    agent_id: Some(chief_id.to_owned()),
+                    card_id: None,
+                },
+                WorkExternalTrigger {
+                    id: 602,
+                    title: "Solo worker CI".to_owned(),
+                    label: "Waiting on CI (deadbeef)".to_owned(),
+                    since: DAY_100 - 40_000,
+                    next_check_at: None,
+                    can_check_now: true,
+                    source_hint: Some("github".to_owned()),
+                    agent_id: Some(solo_worker.to_owned()),
+                    card_id: None,
+                },
+                WorkExternalTrigger {
+                    id: 603,
+                    title: "Asked worker CI".to_owned(),
+                    label: "Waiting on CI (cafebabe)".to_owned(),
+                    since: DAY_100 - 30_000,
+                    next_check_at: None,
+                    can_check_now: true,
+                    source_hint: Some("github".to_owned()),
+                    agent_id: Some(asked_worker.to_owned()),
+                    card_id: None,
+                },
+            ],
+            ..WorkFoldContext::default()
+        },
+    );
+
+    let solo_item = view.find(&format!("task:{open_task_id}")).unwrap();
+    assert_eq!(solo_item.state, WorkState::BlockedExternal);
+    assert_eq!(
+        solo_item.external_blocker.as_ref().unwrap().label,
+        "Waiting on CI (deadbeef)"
+    );
+    assert_eq!(
+        solo_item.external_blocker.as_ref().unwrap().trigger_id,
+        Some(602)
+    );
+
+    let asked_worker_item = view.find(&format!("task:{asked_with_worker}")).unwrap();
+    assert_eq!(asked_worker_item.state, WorkState::BlockedExternal);
+    assert_eq!(
+        asked_worker_item.external_blocker.as_ref().unwrap().label,
+        "Waiting on CI (cafebabe)"
+    );
+    assert_eq!(
+        asked_worker_item
+            .external_blocker
+            .as_ref()
+            .unwrap()
+            .trigger_id,
+        Some(603)
+    );
+
+    let chief_only_item = view.find(&format!("task:{asked_chief_only}")).unwrap();
+    assert_eq!(chief_only_item.state, WorkState::Running);
+    assert!(chief_only_item.external_blocker.is_none());
+
+    let done_item = view.find(&format!("task:{done_id}")).unwrap();
+    assert_eq!(done_item.state, WorkState::Done);
+}
+
+#[tokio::test]
+async fn noop_standing_and_trigger_runs_fold_quietly_without_polluting_work_done() {
+    use crate::server::board::{
+        self, add_for_trigger, cards_done_since, runs, Subject, TriggerCard,
+    };
+    use crate::server::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
+    use sikemux_board::server::board_state::BoardParts;
+    use sikemux_view::work::{RunOutcome, WorkLifecycle};
+
+    let dir = tempfile::tempdir().unwrap();
+    let project_dir = dir.path().join("quiet-ops");
+    std::fs::create_dir_all(&project_dir).unwrap();
+
+    let core = Core::new(Default::default(), None).unwrap();
+    let project = add_project(&core, AddProjectParams::at(project_dir))
+        .await
+        .unwrap();
+    let folder = project.path.to_string_lossy().into_owned();
+
+    // 1. Standing Work run ending with a quiet no-op folds into RunStore without bumping updated_at
+    //    or creating any Done card.
+    let (standing_id, _) = add_card(
+        &core,
+        &folder,
+        &By::Person,
+        Adding {
+            title: "Watch incoming PR queue".to_owned(),
+            lifecycle: WorkLifecycle::Standing,
+            ..Adding::default()
+        },
+        None,
+    )
+    .unwrap();
+    let initial_updated_at = {
+        let state = core.boards().state.locked();
+        state
+            .of(&folder)
+            .unwrap()
+            .card(standing_id)
+            .unwrap()
+            .updated_at()
+    };
+
+    let target = board::standing_trigger_target(&core, &folder, standing_id).unwrap();
+    let run = core.boards().runs.start_run(
+        &target.key,
+        &folder,
+        standing_id,
+        Some(12),
+        Some("Queue check".to_owned()),
+        Some("agent-quiet-1".to_owned()),
+        initial_updated_at + 10_000,
+    );
+    board::record_standing_seat(&core, &folder, standing_id, "agent-quiet-1");
+    change_card(
+        &core,
+        &folder,
+        &By::Agent("agent-quiet-1".to_owned()),
+        standing_id,
+        Changes {
+            result: Some("not picked: draft PR".to_owned()),
+            ..Changes::default()
+        },
+    )
+    .unwrap();
+    runs::on_agent_turn_ended(&core, "agent-quiet-1", None);
+
+    {
+        let state = core.boards().state.locked();
+        let card = state.of(&folder).unwrap().card(standing_id).unwrap();
+        assert_eq!(card.status, CardStatus::Watching);
+        assert_eq!(
+            card.updated_at(),
+            initial_updated_at,
+            "quiet no-op standing run must not bump updated_at"
+        );
+    }
+    let finished_run = core
+        .boards()
+        .runs
+        .get(&target.key, standing_id, &run.run_id)
+        .unwrap();
+    assert_eq!(finished_run.outcome, RunOutcome::AutoHandled);
+    assert_eq!(
+        finished_run.summary.as_deref(),
+        Some("not picked: draft PR")
+    );
+
+    // 2. Standalone trigger card closed with a no-op result is folded quietly out of Work -> Done.
+    let TriggerCard::TakeUp {
+        card: noop_trigger_id,
+        ..
+    } = add_for_trigger(
+        &core,
+        &folder,
+        (71, "host-a"),
+        "Watcher",
+        "{\"action\":\"labeled\"}",
+        Some(Subject {
+            about: "nodelike/sikemux#8820".to_owned(),
+            head: None,
+            keys: vec!["github:pr:nodelike/sikemux#8820".to_owned()],
+            title: Some("PR #8820: Docs tweak".to_owned()),
+        }),
+    )
+    .unwrap()
+    else {
+        panic!("expected TakeUp");
+    };
+    change_card(
+        &core,
+        &folder,
+        &By::Person,
+        noop_trigger_id,
+        Changes {
+            status: Some(CardStatus::Done),
+            result: Some("not picked: already handled".to_owned()),
+            ..Changes::default()
+        },
+    )
+    .unwrap();
+
+    // 3. Legacy persisted Done trigger card with `"not picked: ..."` result (even with `quiet_noop = false`)
+    //    is also suppressed from Work -> Done, while a real Done trigger card stays visible.
+    let TriggerCard::TakeUp {
+        card: real_trigger_id,
+        ..
+    } = add_for_trigger(
+        &core,
+        &folder,
+        (72, "host-a"),
+        "Watcher",
+        "{\"action\":\"opened\"}",
+        Some(Subject {
+            about: "nodelike/sikemux#8821".to_owned(),
+            head: None,
+            keys: vec!["github:pr:nodelike/sikemux#8821".to_owned()],
+            title: Some("PR #8821: Fix crash".to_owned()),
+        }),
+    )
+    .unwrap()
+    else {
+        panic!("expected TakeUp");
+    };
+    change_card(
+        &core,
+        &folder,
+        &By::Person,
+        real_trigger_id,
+        Changes {
+            status: Some(CardStatus::Done),
+            result: Some("Reviewed and approved PR #8821".to_owned()),
+            ..Changes::default()
+        },
+    )
+    .unwrap();
+
+    let view = work::of_folder(&core, &folder);
+    assert!(
+        view.find(&format!("task:{noop_trigger_id}")).is_none(),
+        "quiet no-op trigger card must not pollute Work -> Done"
+    );
+    let real_item = view
+        .find(&format!("task:{real_trigger_id}"))
+        .expect("real done trigger card must remain visible");
+    assert_eq!(real_item.state, WorkState::Done);
+    assert_eq!(real_item.title, "PR #8821: Fix crash");
+    assert_eq!(view.counts.done_today, 1);
+
+    let rows = task_list::of_folder(&core, &folder);
+    assert!(rows.rows.iter().all(|r| r.task_id != Some(noop_trigger_id)));
+    assert!(rows.rows.iter().any(|r| r.task_id == Some(real_trigger_id)));
+
+    let done_since = cards_done_since(&core, 0);
+    assert!(done_since.iter().all(|c| c.id != noop_trigger_id));
+    assert!(done_since.iter().any(|c| c.id == real_trigger_id));
+}
+
+#[test]
+fn done_today_survives_utc_midnight_and_orphaned_or_dep_blocked_cards_are_blocked() {
+    use crate::server::board::asked::Asked;
+    use sikemux_board::server::board_state::BoardParts;
+
+    // Bug B1: At 00:25 UTC (05:55 IST), work completed 2 hours earlier (22:25 UTC previous day)
+    // must still count as Done today (rolling 24h window), while >= 24h ago must not.
+    let utc_00_25 = 100 * MS_PER_DAY + 25 * 60 * 1000;
+    let two_hours_earlier = utc_00_25 - 2 * 60 * 60 * 1000;
+    let eleven_hours_earlier = utc_00_25 - 11 * 60 * 60 * 1000;
+    let twenty_four_hours_earlier = utc_00_25 - MS_PER_DAY;
+    assert!(is_done_today(WorkState::Done, two_hours_earlier, utc_00_25));
+    assert!(is_done_today(
+        WorkState::Done,
+        eleven_hours_earlier,
+        utc_00_25
+    ));
+    assert!(!is_done_today(
+        WorkState::Done,
+        twenty_four_hours_earlier,
+        utc_00_25
+    ));
+
+    // Bug B3: Orphaned Asked card (nobody_since set, no owners) and dependency-blocked card
+    // (depends_on unfinished card) must classify as BlockedExternal, never Running.
+    let core = Core::new(Default::default(), None).unwrap();
+    let folder = "/tmp/work-blocked-and-done-test";
+
+    let (prereq_id, _) = add_card(
+        &core,
+        folder,
+        &By::Person,
+        Adding::from_params(&json!({ "title": "Finish prerequisite setup" })).unwrap(),
+        None,
+    )
+    .unwrap();
+    let (dep_blocked_id, _) = add_card(
+        &core,
+        folder,
+        &By::Person,
+        Adding::from_params(&json!({
+            "title": "Run downstream rollout",
+            "dependsOn": [prereq_id]
+        }))
+        .unwrap(),
+        None,
+    )
+    .unwrap();
+    let orphaned_ask_id = {
+        let mut state = core.boards().state.locked();
+        let board = state.made(folder);
+        board.ask(
+            "Orphaned ask after worker closed".into(),
+            two_hours_earlier,
+            Asked {
+                to: "chief".into(),
+                name: Some("Orphaned ask after worker closed".into()),
+                nobody_since: Some(two_hours_earlier),
+                last_owners: vec!["closed-worker".into()],
+                ..Asked::default()
+            },
+        )
+    };
+    let (done_id, _) = add_card(
+        &core,
+        folder,
+        &By::Person,
+        Adding::from_params(&json!({ "title": "Completed before UTC midnight" })).unwrap(),
+        None,
+    )
+    .unwrap();
+    change_card(
+        &core,
+        folder,
+        &By::Person,
+        done_id,
+        Changes {
+            status: Some(CardStatus::Done),
+            result: Some("Shipped".into()),
+            ..Changes::default()
+        },
+    )
+    .unwrap();
+
+    // Align done_id updated_at to 2h before UTC midnight for deterministic rolling-window check.
+    let done_updated_at = core
+        .boards()
+        .state
+        .locked()
+        .of(folder)
+        .unwrap()
+        .card(done_id)
+        .unwrap()
+        .updated_at();
+    let view = work_stream(
+        &core,
+        folder,
+        WorkFoldContext {
+            now_ms: done_updated_at + 2 * 60 * 60 * 1000,
+            ..WorkFoldContext::default()
+        },
+    );
+
+    assert_eq!(
+        view.find(&format!("task:{prereq_id}")).unwrap().state,
+        WorkState::Running
+    );
+    let dep_item = view.find(&format!("task:{dep_blocked_id}")).unwrap();
+    assert_eq!(dep_item.state, WorkState::BlockedExternal);
+    assert!(dep_item
+        .external_blocker
+        .as_ref()
+        .unwrap()
+        .label
+        .contains(&format!("#{prereq_id}")));
+
+    let orphan_item = view.find(&format!("task:{orphaned_ask_id}")).unwrap();
+    assert_eq!(orphan_item.state, WorkState::BlockedExternal);
+    assert_eq!(
+        orphan_item.external_blocker.as_ref().unwrap().since,
+        two_hours_earlier
+    );
+
+    let done_item = view.find(&format!("task:{done_id}")).unwrap();
+    assert_eq!(done_item.state, WorkState::Done);
+    assert!(done_item.is_done_today());
+
+    assert_eq!(view.counts.running, 1);
+    assert_eq!(view.counts.blocked_external, 2);
+    assert_eq!(view.counts.done_today, 1);
+}
+
+#[test]
+fn migrate_v9_to_v10_dedups_persisted_asked_duplicates_without_losing_commits() {
+    use sikemux_board::server::board_state::BoardParts;
+    let dir = tempfile::tempdir().unwrap();
+    let boards_dir = dir.path().join("boards");
+    std::fs::create_dir_all(&boards_dir).unwrap();
+    let project = "/tmp/dedup-migration-test";
+    let v9_board = json!({
+        "version": 9,
+        "project": project,
+        "next": 3500,
+        "cards": [
+            {
+                "id": 3473,
+                "title": "Start Work OS v2 Phase 1",
+                "status": "done",
+                "at": 1000,
+                "updatedAt": 3000,
+                "actedAt": 1000,
+                "asked": {
+                    "to": "chief",
+                    "name": "Work OS v2 Phase 1: Devices & Terminals",
+                    "said": [{ "at": 1000, "text": "start phase 1" }],
+                    "inTurn": false,
+                    "owners": [],
+                    "commit": "056ee169e",
+                    "landedBy": "agent-bc5e",
+                    "landedAt": 3000
+                }
+            },
+            {
+                "id": 3485,
+                "title": "Follow-up on Devices & Terminals",
+                "status": "progress",
+                "at": 2000,
+                "updatedAt": 2500,
+                "actedAt": 2000,
+                "asked": {
+                    "to": "chief",
+                    "name": "Work OS v2 Phase 1: Devices & Terminals",
+                    "said": [{ "at": 2000, "text": "steer phase 1" }],
+                    "inTurn": false,
+                    "owners": [{ "agent": "agent-bc5e" }]
+                }
+            },
+            {
+                "id": 3478,
+                "title": "Track 5 msg 1",
+                "status": "progress",
+                "at": 4000,
+                "updatedAt": 4100,
+                "actedAt": 4000,
+                "asked": {
+                    "to": "chief",
+                    "name": "Track 5 Phase 3: consult Advisor & WorkGrader",
+                    "said": [{ "at": 4000, "text": "msg 1" }],
+                    "inTurn": false,
+                    "owners": [{ "agent": "agent-6aa5" }]
+                }
+            },
+            {
+                "id": 3480,
+                "title": "Track 5 msg 2",
+                "status": "progress",
+                "at": 4055,
+                "updatedAt": 4200,
+                "actedAt": 4055,
+                "asked": {
+                    "to": "chief",
+                    "name": "Track 5 Phase 3: consult Advisor & WorkGrader",
+                    "said": [{ "at": 4055, "text": "msg 2" }],
+                    "inTurn": false,
+                    "owners": [{ "agent": "agent-6aa5" }]
+                }
+            },
+            {
+                "id": 3430,
+                "title": "Fix voice box",
+                "status": "done",
+                "at": 5000,
+                "updatedAt": 5100,
+                "actedAt": 5000,
+                "asked": {
+                    "to": "chief",
+                    "name": "Fix mac voice dictation",
+                    "said": [{ "at": 5000, "text": "fix voice" }],
+                    "inTurn": false,
+                    "owners": [],
+                    "commit": "30a92c6e364b95e3ae2f8d8ff24948c78e0783bd"
+                }
+            },
+            {
+                "id": 3431,
+                "title": "Fix voice box dup",
+                "status": "done",
+                "at": 5010,
+                "updatedAt": 5110,
+                "actedAt": 5010,
+                "asked": {
+                    "to": "chief",
+                    "name": "Fix mac voice dictation",
+                    "said": [{ "at": 5010, "text": "fix voice 2" }],
+                    "inTurn": false,
+                    "owners": [],
+                    "commit": "30a92c6e3",
+                    "landedBy": "agent-fc69"
+                }
+            },
+            {
+                "id": 3490,
+                "title": "Distinct commit 1",
+                "status": "done",
+                "at": 6000,
+                "updatedAt": 6100,
+                "actedAt": 6000,
+                "asked": {
+                    "to": "chief",
+                    "name": "Separate delivery",
+                    "said": [{ "at": 6000, "text": "part 1" }],
+                    "inTurn": false,
+                    "owners": [],
+                    "commit": "aaaaaaa1111111",
+                    "landedBy": "agent-same"
+                }
+            },
+            {
+                "id": 3491,
+                "title": "Distinct commit 2",
+                "status": "done",
+                "at": 6200,
+                "updatedAt": 6300,
+                "actedAt": 6200,
+                "asked": {
+                    "to": "chief",
+                    "name": "Separate delivery",
+                    "said": [{ "at": 6200, "text": "part 2" }],
+                    "inTurn": false,
+                    "owners": [],
+                    "commit": "bbbbbbb2222222",
+                    "landedBy": "agent-same"
+                }
+            }
+        ]
+    });
+    std::fs::write(
+        boards_dir.join("test-board.json"),
+        serde_json::to_vec_pretty(&v9_board).unwrap(),
+    )
+    .unwrap();
+
+    let core = Core::new(Default::default(), Some(dir.path())).unwrap();
+    let state = core.boards().state.locked();
+    let board = state.of(project).expect("migrated board loaded");
+
+    // #3473 + #3485 -> single Done #3473 with both messages and no leaked active owner.
+    assert!(board.card(3485).is_err());
+    let c3473 = board.card(3473).unwrap();
+    assert_eq!(c3473.status, CardStatus::Done);
+    let a3473 = c3473.asked().unwrap();
+    assert_eq!(a3473.commit.as_deref(), Some("056ee169e"));
+    assert!(a3473.owners.is_empty());
+    assert_eq!(a3473.said.len(), 2);
+
+    // #3478 + #3480 -> single Progress #3478 with both messages.
+    assert!(board.card(3480).is_err());
+    let c3478 = board.card(3478).unwrap();
+    assert_eq!(c3478.status, CardStatus::Progress);
+    assert_eq!(c3478.asked().unwrap().said.len(), 2);
+
+    // #3430 + #3431 (full SHA + short SHA prefix) -> single Done #3430 keeping full SHA.
+    assert!(board.card(3431).is_err());
+    let c3430 = board.card(3430).unwrap();
+    assert_eq!(
+        c3430.asked().unwrap().commit.as_deref(),
+        Some("30a92c6e364b95e3ae2f8d8ff24948c78e0783bd")
+    );
+    assert_eq!(c3430.asked().unwrap().said.len(), 2);
+
+    // #3490 & #3491 have distinct commits -> both preserved.
+    assert!(board.card(3490).is_ok());
+    assert!(board.card(3491).is_ok());
+}
+
+#[test]
+fn teammate_task_id_never_collides_with_local_board_task_id() {
+    use crate::server::board_state::BoardParts;
+    use crate::server::parts::Parts;
+
+    let dir = tempfile::tempdir().unwrap();
+    let project_dir = dir.path().join("marketingiq");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let project_dir = sikemux_process::files::real_path(&project_dir).unwrap();
+    let project = project_dir.to_string_lossy().into_owned();
+
+    // Seed a local board containing local task #1312.
+    let boards_dir = dir.path().join("boards");
+    std::fs::create_dir_all(&boards_dir).unwrap();
+    let board_json = json!({
+        "version": 10,
+        "project": project,
+        "next": 1313,
+        "cards": [
+            {
+                "id": 1312,
+                "title": "Revert PR #3465 Need your input accordion focus order",
+                "details": "",
+                "status": "progress",
+                "at": DAY_100 - 10_000,
+                "updatedAt": DAY_100 - 5_000,
+                "actedAt": DAY_100 - 5_000
+            }
+        ]
+    });
+    std::fs::write(
+        boards_dir.join("marketingiq.json"),
+        serde_json::to_vec_pretty(&board_json).unwrap(),
+    )
+    .unwrap();
+
+    let core = Core::new(Default::default(), Some(dir.path())).unwrap();
+    let teammate_task = TeammateTask {
+        person: Teammate {
+            member: "mem-sujal".to_owned(),
+            name: "Sujal rajput".to_owned(),
+            picture: None,
+            you: false,
+        },
+        heard: DAY_100 - 1_000,
+        row: TaskRow {
+            of: TaskOf::Task { id: 1312 },
+            section: TaskSection::Moving,
+            title: "Implement Clone Step 1 Option A-Lazy".to_owned(),
+            fact: None,
+            holder: None,
+            since: DAY_100 - 4_000,
+            dropped: None,
+            asked: true,
+            proof: None,
+            task_id: Some(1312),
+            work_id: Some("#1312".to_owned()),
+            ask_ids: Vec::new(),
+            needs_you: false,
+            lifecycle: sikemux_view::work::WorkLifecycle::Finite,
+            standing: None,
+            trigger_count: 0,
+            rule_count: 0,
+            suggested_rule_count: 0,
+            summary: None,
+            result: None,
+            group: None,
+            stage: None,
+            external_url: None,
+        },
+    };
+    let teammate_call = TeammateTask {
+        person: Teammate {
+            member: "mem-sujal".to_owned(),
+            name: "Sujal rajput".to_owned(),
+            picture: None,
+            you: false,
+        },
+        heard: DAY_100 - 1_000,
+        row: TaskRow {
+            of: TaskOf::Call {
+                id: "call-1312".to_owned(),
+            },
+            section: TaskSection::ForYou,
+            title: "Approve remote schema change".to_owned(),
+            fact: None,
+            holder: None,
+            since: DAY_100 - 3_000,
+            dropped: None,
+            asked: false,
+            proof: None,
+            task_id: Some(1312),
+            work_id: Some("#1312".to_owned()),
+            ask_ids: vec!["call-1312".to_owned()],
+            needs_you: true,
+            lifecycle: sikemux_view::work::WorkLifecycle::Finite,
+            standing: None,
+            trigger_count: 0,
+            rule_count: 0,
+            suggested_rule_count: 0,
+            summary: None,
+            result: None,
+            group: None,
+            stage: None,
+            external_url: None,
+        },
+    };
+
+    let view = work_stream(
+        &core,
+        &project,
+        WorkFoldContext {
+            now_ms: DAY_100,
+            teammate_tasks: vec![teammate_task.clone(), teammate_call],
+            ..WorkFoldContext::default()
+        },
+    );
+
+    let local = view.find("task:1312").expect("local #1312 present");
+    assert_eq!(local.task_id, Some(1312));
+    assert_eq!(
+        local.title,
+        "Revert PR #3465 Need your input accordion focus order"
+    );
+
+    let remote_task = view
+        .find("teammate:mem-sujal:task:1312")
+        .expect("teammate #1312 present");
+    assert_eq!(remote_task.task_id, None);
+    assert_eq!(remote_task.ask_id, None);
+    assert_eq!(remote_task.title, "Implement Clone Step 1 Option A-Lazy");
+
+    let remote_call = view
+        .find("teammate:mem-sujal:call:call-1312")
+        .expect("teammate call present");
+    assert_eq!(remote_call.task_id, None);
+    assert_eq!(remote_call.ask_id, None);
+
+    // Even when a project has NO local #1312, detail_sync(work_id: 1312) must not return
+    // the teammate's remote #1312.
+    let share_key = format!("folder:{project}");
+    core.peer().keep_board_for_test(
+        None,
+        "org-fernhill".to_owned(),
+        teammate_task.person.clone(),
+        share_key,
+        DAY_100,
+        sikemux_accounts::peer::SharedBoard {
+            tasks: vec![teammate_task.row],
+            ..Default::default()
+        },
+    );
+    let detail_local = crate::server::work::detail_sync(
+        &core,
+        sikemux_calls::work::WorkDetailParams {
+            project: project.clone(),
+            work_id: 1312,
+            run_limit: None,
+        },
+    )
+    .expect("resolves local #1312");
+    assert_eq!(detail_local.item.id, "task:1312");
+    assert_eq!(
+        detail_local.item.title,
+        "Revert PR #3465 Need your input accordion focus order"
+    );
+
+    // Remove local #1312 and ensure detail_sync does not fall back to teammate's #1312.
+    {
+        let mut state = core.boards().state.locked();
+        if let Some(board) = state.of_mut(&project) {
+            board.cards.clear();
+        }
+    }
+    let detail_missing = crate::server::work::detail_sync(
+        &core,
+        sikemux_calls::work::WorkDetailParams {
+            project,
+            work_id: 1312,
+            run_limit: None,
+        },
+    );
+    assert!(
+        detail_missing.is_err(),
+        "teammate #1312 must never resolve as local work #1312"
+    );
+}
+
+#[test]
+fn teammate_task_surfaces_rich_holder_facts_details_result_and_proof() {
+    use sikemux_view::task_list::{TaskFact, TaskHolder};
+    use sikemux_view::workspace::PullChecks;
+
+    let core = Core::new(Default::default(), None).unwrap();
+    let sujal = Teammate {
+        member: "mem-sujal".to_owned(),
+        name: "Sujal rajput".to_owned(),
+        picture: None,
+        you: false,
+    };
+
+    // 1. Active teammate task with agent holder + CLI, PR fact, proof, details, group/stage, URL.
+    let active_rich = TeammateTask {
+        person: sujal.clone(),
+        heard: DAY_100 - 1_000,
+        row: TaskRow {
+            of: TaskOf::Task { id: 1312 },
+            section: TaskSection::Moving,
+            title: "Implement Clone Step 1 Option A-Lazy".to_owned(),
+            fact: Some(TaskFact::Pull {
+                number: 42,
+                checks: Some(PullChecks::Passing),
+            }),
+            holder: Some(TaskHolder {
+                agent_id: "agent-shizuru".to_owned(),
+                name: "Shizuru".to_owned(),
+                cli: Some("claude".to_owned()),
+                face: None,
+            }),
+            since: DAY_100 - 20_000,
+            dropped: None,
+            asked: false,
+            proof: Some(ProofBadge {
+                state: ProofState::Verified,
+                tier: RiskTier::Standard,
+                kind: ProofKind::ProjectCheck,
+                label: "14/14 clone tests passed".to_owned(),
+                passed: 14,
+                failed: 0,
+                ran_at: DAY_100 - 5_000,
+                commit: Some("abc1234".to_owned()),
+                receipt_id: None,
+            }),
+            task_id: Some(1312),
+            work_id: Some("#1312".to_owned()),
+            ask_ids: Vec::new(),
+            needs_you: false,
+            lifecycle: sikemux_view::work::WorkLifecycle::Finite,
+            standing: None,
+            trigger_count: 0,
+            rule_count: 0,
+            suggested_rule_count: 0,
+            summary: Some("Lazy-load workspace clone metadata before materializing files".into()),
+            result: None,
+            group: Some("Workspace".into()),
+            stage: Some("In review".into()),
+            external_url: Some("https://github.com/fernhill/analytics-web/pull/42".into()),
+        },
+    };
+
+    // 2. Completed teammate task with result, landed commit fact, proof, and details.
+    let done_rich = TeammateTask {
+        person: sujal.clone(),
+        heard: DAY_100 - 500,
+        row: TaskRow {
+            of: TaskOf::Task { id: 1313 },
+            section: TaskSection::Finished,
+            title: "Optimize clone indexing".to_owned(),
+            fact: Some(TaskFact::Landed {
+                sha: "deadbeef123456".to_owned(),
+                checks: Some(PullChecks::Passing),
+            }),
+            holder: None,
+            since: DAY_100 - 2_000,
+            dropped: None,
+            asked: false,
+            proof: Some(ProofBadge {
+                state: ProofState::Verified,
+                tier: RiskTier::Standard,
+                kind: ProofKind::ProjectCheck,
+                label: "Benchmarks 3x faster".to_owned(),
+                passed: 3,
+                failed: 0,
+                ran_at: DAY_100 - 1_500,
+                commit: Some("deadbeef".to_owned()),
+                receipt_id: None,
+            }),
+            task_id: Some(1313),
+            work_id: Some("#1313".to_owned()),
+            ask_ids: Vec::new(),
+            needs_you: false,
+            lifecycle: sikemux_view::work::WorkLifecycle::Finite,
+            standing: None,
+            trigger_count: 0,
+            rule_count: 0,
+            suggested_rule_count: 0,
+            summary: Some("Switch clone indexer to incremental scan".into()),
+            result: Some("Merged lazy indexer with 3x speedup".into()),
+            group: None,
+            stage: None,
+            external_url: None,
+        },
+    };
+
+    // 3. Queued teammate task (unassigned) + legacy JSON row deserialized without new fields.
+    let legacy_row: TaskRow = serde_json::from_value(json!({
+        "of": { "kind": "task", "id": 1314 },
+        "section": "queued",
+        "title": "Audit retry backoff",
+        "fact": { "kind": "nobodySince", "at": DAY_100 - 10_000 },
+        "since": DAY_100 - 10_000
+    }))
+    .expect("legacy TaskRow JSON deserializes cleanly");
+    let queued_legacy = TeammateTask {
+        person: sujal.clone(),
+        heard: DAY_100 - 500,
+        row: legacy_row,
+    };
+
+    // 4. Waiting on teammate's input (ForYou / needs_you).
+    let waiting_input = TeammateTask {
+        person: sujal,
+        heard: DAY_100 - 500,
+        row: TaskRow {
+            of: TaskOf::Task { id: 1315 },
+            section: TaskSection::ForYou,
+            title: "Pick cache eviction policy".to_owned(),
+            fact: Some(TaskFact::Call {
+                choices: 2,
+                page: false,
+                pictures: 0,
+            }),
+            holder: Some(TaskHolder {
+                agent_id: "agent-chief".to_owned(),
+                name: "Chief".to_owned(),
+                cli: Some("claude".to_owned()),
+                face: None,
+            }),
+            since: DAY_100 - 6_000,
+            dropped: None,
+            asked: false,
+            proof: None,
+            task_id: Some(1315),
+            work_id: Some("#1315".to_owned()),
+            ask_ids: vec!["call-9".to_owned()],
+            needs_you: true,
+            lifecycle: sikemux_view::work::WorkLifecycle::Finite,
+            standing: None,
+            trigger_count: 0,
+            rule_count: 0,
+            suggested_rule_count: 0,
+            summary: None,
+            result: None,
+            group: None,
+            stage: None,
+            external_url: None,
+        },
+    };
+
+    let view = work_stream(
+        &core,
+        PROJECT,
+        WorkFoldContext {
+            now_ms: DAY_100,
+            teammate_tasks: vec![active_rich, done_rich, queued_legacy, waiting_input],
+            ..WorkFoldContext::default()
+        },
+    );
+
+    let active = view.find("teammate:mem-sujal:task:1312").unwrap();
+    assert_eq!(active.task_id, None);
+    assert_eq!(active.state, WorkState::WithOthers);
+    assert_eq!(active.owner.as_deref(), Some("Sujal rajput"));
+    assert_eq!(active.group.as_deref(), Some("Workspace"));
+    assert_eq!(active.stage.as_deref(), Some("In review"));
+    assert_eq!(
+        active.external_url.as_deref(),
+        Some("https://github.com/fernhill/analytics-web/pull/42")
+    );
+    assert_eq!(
+        active.proof_summary.as_deref(),
+        Some("14/14 clone tests passed")
+    );
+    assert_eq!(
+        active.details.as_deref(),
+        Some("Lazy-load workspace clone metadata before materializing files")
+    );
+    assert!(active.one_line_summary.contains("@Shizuru (claude)"));
+    assert!(active.one_line_summary.contains("PR #42 (checks passing)"));
+    assert_ne!(active.one_line_summary, "With Sujal rajput");
+    assert!(active
+        .baton_history
+        .iter()
+        .all(|hop| hop.summary != "Working on item" && !hop.agent));
+    assert!(active.baton_history.iter().any(|hop| {
+        hop.summary.contains("@Shizuru (claude)") && hop.summary.contains("PR #42 (checks passing)")
+    }));
+    assert!(active
+        .baton_history
+        .iter()
+        .any(|hop| hop.summary.contains("Lazy-load workspace clone metadata")));
+
+    let done = view.find("teammate:mem-sujal:task:1313").unwrap();
+    assert_eq!(done.task_id, None);
+    assert_eq!(done.state, WorkState::Done);
+    assert!(done
+        .one_line_summary
+        .contains("Merged lazy indexer with 3x speedup"));
+    assert!(done
+        .one_line_summary
+        .contains("Landed deadbee (checks passing)"));
+    assert_eq!(
+        done.details.as_deref(),
+        Some("Switch clone indexer to incremental scan")
+    );
+    assert!(done
+        .baton_history
+        .iter()
+        .any(|hop| hop.summary.contains("Merged lazy indexer with 3x speedup")));
+
+    let queued = view.find("teammate:mem-sujal:task:1314").unwrap();
+    assert_eq!(queued.task_id, None);
+    assert!(queued.one_line_summary.contains("Queued (unassigned)"));
+    assert!(queued
+        .baton_history
+        .iter()
+        .all(|hop| hop.summary != "Working on item"));
+
+    let waiting = view.find("teammate:mem-sujal:task:1315").unwrap();
+    assert_eq!(waiting.task_id, None);
+    assert!(waiting.one_line_summary.contains("Waiting on Sujal rajput"));
+    assert!(waiting.one_line_summary.contains("@Chief (claude)"));
+    assert!(waiting
+        .one_line_summary
+        .contains("Needs decision (2 options)"));
+}

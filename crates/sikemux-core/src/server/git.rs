@@ -438,6 +438,10 @@ pub(crate) fn pause_project(core: &Core, old_root: &Path, old_worktrees: &Path) 
 }
 
 pub(crate) fn follow_projects(core: &Core) {
+    // Immediately sync workspace identities (`ws:<uuid>`) and Space bindings into boards & memory
+    // before background git discovery runs, so non-git projects never observe a cold folder key.
+    super::board::rekey(core);
+    super::memory::rekey(core, &[]);
     let Some(core) = core.arc() else {
         return;
     };
@@ -452,6 +456,9 @@ pub(crate) fn follow_projects(core: &Core) {
             refresh_hosts(&core, projects);
         }
         if git_config_moved(paths.as_deref()) {
+            for project in projects {
+                core.landing().forget(project);
+            }
             refresh_identities(&core, projects.iter().map(PathBuf::from).collect());
         }
         if let Some(project) = projects.first() {
@@ -466,14 +473,21 @@ pub(crate) fn follow_projects(core: &Core) {
             }
         }
     });
-    tokio::task::spawn_blocking(move || {
-        core.git()
-            .watches
-            .follow(|| core.workspaces().project_paths(), &changed);
-        if !set_identities(&core, identities_of(core.workspaces().project_paths())) {
-            super::shares::schedule_auto_connect(&core);
-        }
-    });
+    if tokio::runtime::Handle::try_current().is_err() {
+        return;
+    }
+    sikemux_process::lanes::spawn(
+        sikemux_process::lanes::Lane::Git,
+        "git.follow_projects",
+        move || {
+            core.git()
+                .watches
+                .follow(|| core.workspaces().project_paths(), &changed);
+            if !set_identities(&core, identities_of(core.workspaces().project_paths())) {
+                super::shares::schedule_auto_connect(&core);
+            }
+        },
+    );
 }
 
 /// Keeps what each project is known by, and moves what the person keeps by a project's identity
@@ -604,14 +618,18 @@ fn git_config_moved(paths: Option<&[String]>) -> bool {
 /// pointed elsewhere changes it.
 fn refresh_identities(core: &Arc<Core>, paths: Vec<PathBuf>) {
     let core = core.clone();
-    tokio::task::spawn_blocking(move || {
-        let known = core.workspaces().project_paths();
-        let paths = paths
-            .into_iter()
-            .filter(|path| known.contains(path))
-            .collect();
-        set_identities(&core, identities_of(paths));
-    });
+    sikemux_process::lanes::spawn(
+        sikemux_process::lanes::Lane::Git,
+        "git.refresh_identities",
+        move || {
+            let known = core.workspaces().project_paths();
+            let paths = paths
+                .into_iter()
+                .filter(|path| known.contains(path))
+                .collect();
+            set_identities(&core, identities_of(paths));
+        },
+    );
 }
 
 #[cfg(test)]

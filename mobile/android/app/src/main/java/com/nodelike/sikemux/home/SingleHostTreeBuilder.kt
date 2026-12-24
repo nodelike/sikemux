@@ -27,7 +27,9 @@ fun buildSingleHostTeams(
     val leading = ancestorsAbove(leaves, activeIds)
     val main = items.filter { !it.away || it.id in leading }
     val snoozed = items.filter { it.snoozed && it.id !in leading }
-    val blockedIds = main.filter { it.agent?.group == AgentGroup.BLOCKED }.mapTo(HashSet()) { it.id }
+    val blockedIds =
+        main.filter { it.agent?.group == AgentGroup.BLOCKED || it.worker?.group == AgentGroup.BLOCKED }
+            .mapTo(HashSet()) { it.id }
     val needingAbove = ancestorsAbove(main.map { it.asLeaf() }, blockedIds)
     val teams = buildScopedTeams(host, view, main, scope, provider)
     val multiProject =

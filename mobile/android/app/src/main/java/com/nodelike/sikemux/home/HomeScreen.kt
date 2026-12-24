@@ -76,6 +76,7 @@ fun HomeScreen(
     if (hostEntries.isEmpty()) {
         EmptyHome(
             unpaired = unpaired,
+            servers = accountState.servers,
             loaded = accountState.loaded,
             problem = accountState.problem,
             accountLabel = accountState.accountLabel,
@@ -197,6 +198,7 @@ private fun HomePairedContent(
         rememberHomeSidebarData(
             hostEntries = hostEntries,
             activeEntry = activeEntry,
+            servers = accountState.servers,
             unpaired = unpaired,
             joinStates = joinStates,
             selectedCore = selectedCore,

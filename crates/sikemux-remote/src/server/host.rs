@@ -28,6 +28,7 @@ pub fn info() -> HostInfo {
         channel: channel(cfg!(debug_assertions), VERSION),
         home: sikemux_process::paths::home().unwrap_or_default(),
         access: None,
+        shed: None,
     }
 }
 

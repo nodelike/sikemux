@@ -62,6 +62,67 @@ pub struct ProjectInfo {
     pub browser_profile: Option<crate::browser_profiles::ResolvedBrowserProfile>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub space_home: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_lease: Option<ExecutionLeaseSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_badge: Option<ProjectWorkBadge>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum HomePolicy {
+    ShedPinned,
+    FailoverToShed,
+    #[default]
+    LaptopOwned,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExecutionLeaseSummary {
+    #[serde(default)]
+    pub policy: HomePolicy,
+    pub holder_host: String,
+    pub holder_name: String,
+    #[serde(default)]
+    pub holder_is_shed: bool,
+    #[serde(default)]
+    pub lease_epoch: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectWorkBadge {
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub needs_you: u32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub running: u32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub standing_watching: u32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub paused: u32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub blocked: u32,
+}
+
+impl ProjectWorkBadge {
+    pub fn from_counts(counts: &crate::work::QuietRadarCounts) -> Option<Self> {
+        let badge = Self {
+            needs_you: counts.needs_you,
+            running: counts.running,
+            standing_watching: counts.watching,
+            paused: counts.paused,
+            blocked: counts.blocked_external,
+        };
+        (badge.needs_you > 0
+            || badge.running > 0
+            || badge.standing_watching > 0
+            || badge.paused > 0
+            || badge.blocked > 0)
+            .then_some(badge)
+    }
 }
 
 pub const WORKSPACE_IDENTITY_PREFIX: &str = "ws:";
@@ -570,5 +631,61 @@ mod tests {
         assert!(!is_worktree_path(Path::new(
             "/home/nodelike/proj/sikemux.worktrees"
         )));
+    }
+
+    #[test]
+    fn v18_project_info_deserializes_without_lease_or_work_badge_and_omits_none() {
+        let v18 = r#"{
+            "id": "proj-1",
+            "name": "Ops",
+            "path": "/org/ops",
+            "pinned": true,
+            "addedAt": 1700000000000
+        }"#;
+        let info: ProjectInfo = serde_json::from_str(v18).unwrap();
+        assert_eq!(info.execution_lease, None);
+        assert_eq!(info.work_badge, None);
+
+        let wire = serde_json::to_string(&info).unwrap();
+        assert!(!wire.contains("executionLease"));
+        assert!(!wire.contains("workBadge"));
+    }
+
+    #[test]
+    fn execution_lease_and_project_work_badge_round_trip() {
+        let counts = crate::work::QuietRadarCounts {
+            needs_you: 2,
+            running: 1,
+            blocked_external: 1,
+            with_others: 0,
+            watching: 3,
+            paused: 1,
+            done_today: 4,
+        };
+        let badge = ProjectWorkBadge::from_counts(&counts).expect("non-empty badge");
+        assert_eq!(badge.needs_you, 2);
+        assert_eq!(badge.running, 1);
+        assert_eq!(badge.standing_watching, 3);
+        assert_eq!(badge.paused, 1);
+        assert_eq!(badge.blocked, 1);
+
+        assert_eq!(
+            ProjectWorkBadge::from_counts(&crate::work::QuietRadarCounts::default()),
+            None
+        );
+
+        let lease = ExecutionLeaseSummary {
+            policy: HomePolicy::FailoverToShed,
+            holder_host: "shed-eu-1".to_owned(),
+            holder_name: "VPC Shed".to_owned(),
+            holder_is_shed: true,
+            lease_epoch: 5,
+        };
+        let encoded = serde_json::to_string(&lease).unwrap();
+        let decoded: ExecutionLeaseSummary = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, lease);
+
+        let future_policy: HomePolicy = serde_json::from_str(r#""regionPinned""#).unwrap();
+        assert_eq!(future_policy, HomePolicy::Unknown);
     }
 }

@@ -103,6 +103,7 @@ impl Fold {
                 ChatEventKind::Gif
                 | ChatEventKind::Status
                 | ChatEventKind::Sourced
+                | ChatEventKind::ArtifactsChecked
                 | ChatEventKind::PermissionRequest => {}
                 _ => self.stop_waiting_for_gif(),
             }
@@ -111,6 +112,7 @@ impl Fold {
             ChatEventKind::Gif => self.gif(index, payload),
             ChatEventKind::Status => self.status(payload, at),
             ChatEventKind::Sourced => self.sourced(payload),
+            ChatEventKind::ArtifactsChecked => self.artifacts_checked(payload),
             ChatEventKind::Ready => {
                 self.head.connection = ChatConnection::Ready;
                 if let Some(capabilities) = payload
@@ -720,6 +722,7 @@ impl Fold {
                 last.drop_said_nothing();
                 last.msg.ended_at = Some(at);
                 last.finished = stop_reason == Some(StopReason::EndTurn);
+                last.stopped = stop_reason == Some(StopReason::Cancelled);
                 last.set("endedAt");
                 let position = self.main.rows.len() - 1;
                 self.main.touch(position);

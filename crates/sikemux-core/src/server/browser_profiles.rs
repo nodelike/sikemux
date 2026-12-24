@@ -21,6 +21,7 @@ use sikemux_view::workspace::{ProjectInfo, SpaceInfo};
 use sikemux_workspace::server::followed_spaces::{resolve_path_uncached, Reaches};
 
 use crate::server::changed::{ChangedCore, What};
+use crate::server::parts::Parts;
 use crate::server::workspace_state::WorkspaceParts;
 use crate::server::{preferences, workspace, Core, CoreError, CoreResult};
 
@@ -211,6 +212,9 @@ pub fn upsert(
     core: &Core,
     params: BrowserProfileUpsertParams,
 ) -> CoreResult<BrowserProfileUpsertAnswer> {
+    core.host_mode()
+        .forbid_personal_scope("browser profiles")
+        .map_err(CoreError::from)?;
     let name: String = params
         .name
         .trim()
@@ -299,6 +303,9 @@ pub fn delete(
     core: &Core,
     params: BrowserProfileDeleteParams,
 ) -> CoreResult<BrowserProfileDeleteAnswer> {
+    core.host_mode()
+        .forbid_personal_scope("browser profiles")
+        .map_err(CoreError::from)?;
     let prefs = core.preferences().get();
     let mut profiles = ensure_profiles(&prefs.browser_profiles);
     let Some(index) = profiles.iter().position(|profile| profile.id == params.id) else {
@@ -359,6 +366,9 @@ pub fn set_global(
     core: &Core,
     params: BrowserProfileSetGlobalParams,
 ) -> CoreResult<BrowserProfilesView> {
+    core.host_mode()
+        .forbid_personal_scope("browser profiles")
+        .map_err(CoreError::from)?;
     let prefs = core.preferences().get();
     let profiles = ensure_profiles(&prefs.browser_profiles);
     if !profiles.iter().any(|profile| profile.id == params.id) {
@@ -633,8 +643,15 @@ pub fn brief_line(core: &Core, project: &str) -> Option<String> {
         project_info.and_then(|entry| entry.space.as_deref()),
         Some(reaches),
     );
-    let entries: Vec<String> = profiles
-        .iter()
+    let mut ordered: Vec<_> = profiles.iter().collect();
+    ordered.sort_by(|a, b| {
+        (b.id == default.profile.id)
+            .cmp(&(a.id == default.profile.id))
+            .then_with(|| a.slug.cmp(&b.slug))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    let entries: Vec<String> = ordered
+        .into_iter()
         .map(|profile| {
             let mut tags = Vec::new();
             if profile.id == default.profile.id {
@@ -650,7 +667,7 @@ pub fn brief_line(core: &Core, project: &str) -> Option<String> {
                 (false, true) => format!(" ({})", tags.join(", ")),
                 (true, false) => format!(" ({})", crate::text::one_line(&profile.description)),
                 (false, false) => format!(
-                    " ({} — {})",
+                    " ({}: {})",
                     tags.join(", "),
                     crate::text::one_line(&profile.description)
                 ),
@@ -722,6 +739,8 @@ mod tests {
             shared: None,
             browser_profile: None,
             space_home: false,
+            execution_lease: None,
+            work_badge: None,
         }
     }
 

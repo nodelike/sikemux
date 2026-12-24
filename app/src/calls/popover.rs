@@ -17,6 +17,9 @@ use crate::theme::{self, radius_2, radius_4, Tokens, SPACE_1, SPACE_1H, SPACE_2,
 use crate::ui::{self, Button, Variant};
 use crate::workbench::Workbench;
 
+/// How large the asker's mark is on a settled notice.
+const ASKER_MARK: f32 = 14.;
+
 /// The calls an agent asks, at the end of its chat: settled notices above the activity line,
 /// and open calls below it.
 pub struct InChat {
@@ -58,8 +61,13 @@ impl InChat {
 
     pub(crate) fn settled(&self, cx: &App) -> Option<AnyElement> {
         let t = Tokens::get(cx);
+        let bench = self.bench.upgrade();
+        let mark = |call: &PersonCall| match &bench {
+            Some(bench) => asker_mark(bench.read(cx), call, ASKER_MARK, cx),
+            None => ui::mark(&call.asker.cli, ASKER_MARK, cx),
+        };
         let notices: Vec<AnyElement> = (self.calls.settled.iter())
-            .filter_map(|call| notice(call, t))
+            .filter_map(|call| notice(call, || mark(call), t))
             .collect();
         if notices.is_empty() {
             return None;

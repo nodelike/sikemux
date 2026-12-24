@@ -87,8 +87,8 @@ async fn join_by_ticket(
     }
 }
 
-/// The accounts API the film's cores sign in to, with the person and the orgs the world's
-/// `sikemuxAccount` names (see `server/api/dev/film-account.ts`).
+/// The accounts API the film's cores sign in to, as the person the world's `sikemuxAccount` names
+/// (see `server/api/dev/film-account.ts`).
 pub(super) struct Account {
     child: Child,
     input: Option<ChildStdin>,

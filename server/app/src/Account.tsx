@@ -1,4 +1,4 @@
-import { useAuth, useUser } from "@clerk/react";
+import { useAppAuth, useAppUser } from "./auth/context.tsx";
 import {
   IconCreditCard,
   IconLaptop,
@@ -80,8 +80,8 @@ export function Account({
   go: (to: string, options?: { replace?: boolean }) => void;
   onDeleted: (deletesAt?: string) => void;
 }) {
-  const { user } = useUser();
-  const { isSignedIn } = useAuth();
+  const { user } = useAppUser();
+  const { isSignedIn } = useAppAuth();
   const email = user?.primaryEmailAddress?.emailAddress;
   const [planVersion, setPlanVersion] = useState(0);
   const { account, staff, team, restored } = useAccountState(

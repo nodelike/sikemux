@@ -9,68 +9,61 @@ description: "Install Sikemux on macOS (Apple Silicon), Linux (Debian, Ubuntu, A
 curl -fsSL https://sikemux.com/install | sh
 ```
 
-On a Mac this puts Sikemux in `/Applications`. On Linux it asks whether you want the desktop app or just the core, and suggests the core on a machine with no desktop. The app comes as the `.deb` where there is apt, as a pacman package on x86_64 Arch and Omarchy, where the stable installer also adds Sikemux's signed pacman repository so `sudo pacman -Syu` updates it like any other package, or else as the AppImage, unpacked in `/usr/local/lib/sikemux/app` and added to your app launcher, on x86_64 and arm64. The app needs Ubuntu 22.04, Debian 12 or another system as new. Where a machine cannot take the app, the installer says why and installs the core instead.
-
-For the nightly build, set the channel before `sh`:
+- **macOS (Apple Silicon, macOS 11+):** installs into `/Applications`.
+- **Linux (Ubuntu 22.04+, Debian 12+, glibc 2.34+, x86_64/arm64):** installs `.deb` (apt), signed pacman repo on x86_64 Arch/Omarchy, or unpacked AppImage in `/usr/local/lib/sikemux/app`. Prompts for desktop app vs. headless core (auto-picks core when headless).
+- **Nightly channel:**
 
 ```bash
 curl -fsSL https://sikemux.com/install | SIKEMUX_CHANNEL=nightly sh
 ```
 
-Without it, the line installs the stable release, so on a Mac running a nightly it asks before replacing it.
-
-## Homebrew
-
-On a Mac with [Homebrew](https://brew.sh):
+### Homebrew (macOS)
 
 ```bash
 brew install --cask nodelike/tap/sikemux
 ```
 
-The cask follows stable releases. Sikemux then updates itself, as [Updates](/getting-started/updates/) describes, so `brew upgrade` leaves it alone unless you add `--greedy`. `brew uninstall --zap sikemux` also removes its settings, data and the core's launch agent.
+Follows stable releases; Sikemux self-updates afterward (`brew upgrade` ignores it unless `--greedy` is passed). `brew uninstall --zap sikemux` removes settings, data, and the launch agent.
 
 ## On a server
 
-A Linux machine with no screen, such as a VPS or a spare box, can run just the core, which keeps agents working with nobody watching. If you already reach it over SSH, open an SSH terminal on it in Sikemux (`⌘⇧S`), then choose **Install Sikemux here** from the menu on its row in the **Hosts** list at the top of the side rail, or, with that host chosen, **Install Sikemux on** it in the top bar or ⌘N, which is all a host without Sikemux offers besides its terminal: the installer runs over your SSH in a new terminal tab, where you type `sudo`'s password if the server asks for one, and the server signs in to your account by itself. Otherwise, run the same line there and pick the core, or skip the question:
+Run the headless core on any Linux host (x86_64/arm64, glibc 2.34+, no WebKit or musl/Alpine):
 
 ```bash
 curl -fsSL https://sikemux.com/install | sh -s -- --host
 ```
 
-`--app` picks the desktop app instead, and `--yes` takes every default without asking, as cloud-init and other scripts need. With no terminal attached, the installer asks nothing and installs the core on a machine with no desktop.
+Flags: `--host` (core only), `--app` (desktop app), `--yes` (non-interactive for cloud-init/scripts). Or open an SSH terminal (`⌘⇧S`) in Sikemux and pick **Install Sikemux here** from the host's menu in **Hosts**.
 
-The core works on x86_64 and arm64, needs no WebKit, and needs glibc 2.34 or later: Ubuntu 22.04, Debian 12, RHEL 9 and its rebuilds, Amazon Linux 2023, or anything newer. On an older system, or one built on musl such as Alpine, the installer says so and stops. The installer asks for `sudo` once: the core goes in `/usr/local/lib/sikemux`, and the `sikemux` command that runs it in `/usr/local/bin`, or in `~/.local/bin` when you are not root. With systemd, the core then starts at boot and restarts if it crashes. Last, it offers to sign the host in and prints a code: type it at app.sikemux.com/host or in Sikemux on your phone to add the host to your account, as [Your phone](/getting-started/phone/#adding-a-host-with-a-code) describes.
+- **Paths & service:** installs core to `/usr/local/lib/sikemux`, CLI to `/usr/local/bin` (or `~/.local/bin`), enables systemd auto-start/restart, and prints a pairing code for `app.sikemux.com/host` or mobile ([adding a host](/getting-started/phone/#adding-a-host-with-a-code)).
+- **No inbound ports:** connects outbound to Sikemux relays over HTTPS and to devices over UDP.
+- **Security:** host keys and sign-ins live in `/var/lib/sikemux` (readable only by the `sikemux` group). Keep your user out of that group and run the core as yourself, never as `root` or passwordless `sudo`.
+- **Multi-host projects:** signed-in servers appear in **Hosts** without SSH. Projects shared across hosts appear once in the side rail; switch copies in the tree or **on** chip, or **Copy to** another host (with optional uncommitted changes). Existing Sikemux servers reached over SSH auto-identify and offer **Sign in**, **Start Sikemux**, or **Update Sikemux** in the host menu.
 
-Once the server is signed in, your Mac and phone reach it with no SSH and nothing to approve: every device and host on your account trusts the others. The server appears as a row in the **Hosts** list at the top of the side rail. **Projects** lists each repository on your account once, wherever its copies are; a project row shows its host in quiet text only when another row shares the same name, and hovering any project or agent row shows which host it runs on. A project opens on the copy you last worked on. While it has more than one, the first row of its tree names the copy in front with its branch, and switches it; so does the **on** chip naming its host beside **New chat** and at the top of **Files**. Files, Git, Search and new chats and terminals use the copy in front. The tab rail lists the project's chats from every host, showing a host's name on an agent row only while that host is out of reach, and a worker on another host stays under its lead. To get a copy on a host that has none, choose **Copy to** that host from the copy switch or the project's right-click menu: the host clones the repository into a new checkout with its own sign-in, or takes it from the copy in front when it cannot reach the remote. **This host** is offered too when only other hosts hold the project. The copy in front's uncommitted changes go over too, as a commit on top; untick **Bring uncommitted changes** in the copy switch to leave them. While the copy is made, the project's row shows where it is going; once done, it says whether it worked and how the uncommitted changes went, until you click it away. A copy runs as long as git keeps working and stops when git goes quiet for five minutes. The copy in front is never on a host out of reach while another copy is in reach. A folder outside Git stays a project of its one host. Picking a host's row filters the side rail to that host's projects and opens one there. Hovering or right-clicking a host row opens its menu to start a chat or terminal there too, and opening a chat that runs there from the inbox, a notification or search chooses it. A server that already runs Sikemux needs nothing more: open an SSH terminal on it and the app asks it, over your own SSH and without prompting, which host it is, so a host already on your account keeps its one row under its own name, whichever SSH host reaches it. Until it answers, its row shows it is checking; if SSH cannot reach it, needs a password or key it was not offered, or gets an answer that says nothing about Sikemux, its tooltip says so and offers nothing, and it is asked again when its terminal reconnects. If it is not signed in, its menu offers **Sign in**, which signs it in over your SSH and names the host it added in a notice; if its core is stopped, **Start Sikemux**; and if it runs an older release, **Update Sikemux**, which updates it on the channel it follows and restarts its core. These run without a tab. If one stops short, the row, the top bar and the host's Sikemux tab say why, with a retry, until you dismiss it.
+### Server CLI commands
 
-The core keeps the host's key and your sign-ins in `/var/lib/sikemux`, which only a `sikemux` group may open. The core runs as a member of that group and you do not, so the agents you run cannot read or change them. Keep your account out of the group, and run the core as yourself, not as root: agents run as whoever runs the core, and an agent running as root, or with `sudo` that needs no password, can read anything on the machine. The `.deb` and the Arch package set up the same store, and their window signs in to your account as the Mac's does: their core takes only the app installed beside it in `/usr/lib/sikemux` for Sikemux's own window. An AppImage cannot set up the store itself, so for the AppImage the installer asks for `sudo` once to put a core in `/usr/local/lib/sikemux` that can, unpacks the app beside it, and the app runs that core instead of its own. That core takes only the app unpacked there for Sikemux's own window, and updates both together. Run on its own, without the installer, the AppImage keeps no sign-ins, and with the installer's core there it cannot send prompts: start Sikemux from your app launcher.
+| Command | Effect |
+| --- | --- |
+| `sikemux status [--json]` | Core state, boot status, account, channel, and structured `problems`/`fix` hints |
+| `sikemux login` / `logout` | Sign host in or remove from account (`sudo sikemux login` to switch accounts) |
+| `sikemux update` | Update core immediately on its channel ([server updates](/getting-started/updates/#on-a-server)) |
+| `sikemux restart` | Restart core in place; terminals and agents keep running |
+| `sikemux stop` | Stop core and processes; chats stay open asleep on saved history |
+| `sikemux help` | List all CLI commands |
 
-The host needs no open ports: it connects out to Sikemux's relays over HTTPS and to your devices over UDP, so a firewall or security group can block all inbound traffic.
+## Direct downloads & Linux repos
 
-Later:
-
-- `sikemux status` shows whether the core runs, whether it starts at boot, which account it is on, and how it updates. `sikemux status --json` also lists `problems`, each with a fixed `name`, what it `says` and the command or step that `fix`es it, such as `core-stopped` with `sikemux start`.
-- `sikemux login` signs the host in, if you skipped it, and `sikemux logout` takes it off your account.
-- Once signed in, a host stays with that account: after `sikemux logout` it signs back in only to the same one. To move it to another account, remove it from its account on any of your devices while it is still signed in, or run `sudo sikemux login`.
-- The server keeps its core up to date by itself, as [Updates](/getting-started/updates/#on-a-server) describes; `sikemux update` updates it now.
-- `sikemux restart` restarts the core in place, the way an update does, so its terminals and agents keep running through it; a chat in the middle of a request holds it until it can hand its agent over. `sikemux stop` ends the core and everything it runs; its chats stay open asleep, to start again on their saved conversations when you open or write to one.
-- `sikemux help` lists every command.
-
-## Download
-
-The latest `.dmg` is on [sikemux.com](https://sikemux.com) and on [GitHub Releases](https://github.com/nodelike/sikemux/releases/latest). It is about 30 MB and needs macOS 11 or later on Apple Silicon.
-
-On Linux the same release has a `.deb`, an Arch package and an `.AppImage`, for Ubuntu 22.04, Debian 12 or another system as new. These are the x86_64 names; arm64 has `_arm64` in place of `_amd64`, and no Arch package, so Arch on arm64 takes the AppImage:
+Download `.dmg` (~30 MB), `.deb`, Arch `.pkg.tar.zst`, `.AppImage`, or Windows installers from [sikemux.com](https://sikemux.com) or [GitHub Releases](https://github.com/nodelike/sikemux/releases/latest) (use `_arm64` for ARM64 Linux; Arch ARM64 uses AppImage; nightly Arch package is `sikemux-nightly-bin`).
 
 ```bash
-sudo apt install ./Sikemux_<version>_amd64.deb                 # Debian, Ubuntu
-sudo pacman -U ./sikemux-bin-<version>-1-x86_64.pkg.tar.zst    # Arch, Omarchy
-chmod +x Sikemux_<version>_amd64.AppImage                      # any other distribution
+sudo apt install ./Sikemux_<version>_amd64.deb
+sudo pacman -U ./sikemux-bin-<version>-1-x86_64.pkg.tar.zst
+chmod +x Sikemux_<version>_amd64.AppImage
 ```
 
-A nightly's Arch package is `sikemux-nightly-bin`, with the version's hyphen left out, such as `sikemux-nightly-bin-0.6.1nightly.7-1-x86_64.pkg.tar.zst`.
+> Standalone AppImage runs without a root-installed core cannot persist sign-ins; install via the one-liner and launch from your app launcher.
 
-To have `pacman -Syu` update a stable package you installed by hand, trust the key each stable release carries and add its repository to `/etc/pacman.conf`:
+**Manual Arch repo (stable):**
 
 ```bash
 curl -fsSLO https://github.com/nodelike/sikemux/releases/latest/download/sikemux-archive.asc
@@ -78,47 +71,26 @@ sudo pacman-key --add sikemux-archive.asc && sudo pacman-key --lsign-key 31BAE8B
 printf '\n[sikemux]\nSigLevel = Required DatabaseRequired\nServer = https://github.com/nodelike/sikemux/releases/latest/download\n' | sudo tee -a /etc/pacman.conf
 ```
 
-### Adding the repository by hand
-
-The `.deb` adds Sikemux's apt repository itself. To add it before installing, so apt installs Sikemux as well as updating it, fetch the key that signs it and point apt at the stable suite, or `packages-nightly` for nightly:
+**Manual Debian/Ubuntu apt repo** (use `packages-nightly/` for nightly):
 
 ```bash
-# Ubuntu 22.04, Debian 12 and newer
 sudo curl -fsSLo /usr/share/keyrings/sikemux-archive.asc https://raw.githubusercontent.com/nodelike/sikemux/main/packaging/linux/sikemux-archive.asc
 printf 'Types: deb\nURIs: https://github.com/nodelike/sikemux/releases/download\nSuites: packages-stable/\nSigned-By: /usr/share/keyrings/sikemux-archive.asc\n' | sudo tee /etc/apt/sources.list.d/sikemux.sources
 sudo apt update && sudo apt install sikemux
 ```
 
-The package takes these files over once installed, and removing it removes them.
-
 ## Windows
 
-Stable releases from v0.6.3 and nightlies on [GitHub Releases](https://github.com/nodelike/sikemux/releases) have `Sikemux_<version>_x64-setup.exe` and `Sikemux_<version>_arm64-setup.exe`, for Windows 10 22H2 or later. The installer asks for an administrator once and puts Sikemux in Program Files for every user on the machine, with the Sikemux service that later installs its updates. Other programs that have Sikemux's files open stay open.
-
-The installer is not code-signed yet, so Windows SmartScreen warns you the first time you run it: choose **More info**, then **Run anyway**.
-
-With [Scoop](https://scoop.sh), which follows stable releases:
+Windows 10 22H2+ (`x64` / `arm64`): run `Sikemux_<version>_<arch>-setup.exe` from [GitHub Releases](https://github.com/nodelike/sikemux/releases) (not yet code-signed; click **More info → Run anyway** on SmartScreen), or install via [Scoop](https://scoop.sh):
 
 ```powershell
 scoop bucket add sikemux https://github.com/nodelike/scoop-bucket
-scoop install sikemux/sikemux
+scoop install sikemux/sikemux   # update with: scoop update sikemux
 ```
 
-A Scoop install doesn't update itself: run `scoop update sikemux`.
-
-On Windows the tab bar is the window's title bar, dark like the rest of the app, with minimize, maximize and close at its right. Sikemux's own prompts, such as the one to confirm a high-integrity action or to recover your vault, are drawn in its dark theme too. Windows hosts can sign in to a Sikemux account like macOS and Linux hosts. Agents install with their native PowerShell installers, and `sikemux status` reports the Sikemux service on its **At boot** line.
-
-Agents and projects need [Git for Windows](https://gitforwindows.org). If it is missing, the welcome screen says so and gives the line that installs it: `winget install Git.Git`. Sikemux reads your saved Windows Registry `PATH` and common tool folders to find native Windows agent CLIs (preferring `.exe` and `.cmd` wrappers over POSIX shims), and detects agents installed inside your default WSL distro during first-run setup to guide you to install a native Windows agent.
+- Requires [Git for Windows](https://gitforwindows.org) (`winget install Git.Git`).
+- Prefers native `.exe`/`.cmd` Windows agent CLIs from Registry `PATH`; detects WSL agents during first launch and guides native setup.
 
 ## Next
 
-Open Sikemux and follow [First launch](/getting-started/first-launch/).
-
-<Cards>
-  <Card icon="rocket" title="First launch" href="/getting-started/first-launch">
-    Connect a working coding agent and pick your initial repositories in two steps.
-  </Card>
-  <Card icon="bot" title="Supported agents" href="/agents/supported">
-    Claude Code, Codex, OpenCode, Antigravity, Grok, and custom ACP coding agents.
-  </Card>
-</Cards>
+Continue to [First launch](/getting-started/first-launch/) or browse [Supported agents](/agents/supported/).

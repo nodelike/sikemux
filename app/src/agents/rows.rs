@@ -693,6 +693,9 @@ mod tests {
             host_kind: Default::default(),
             attention: None,
             swarm_safety: None,
+            shed: None,
+            voice_call: None,
+            thoughts_need_you: 0,
         }
     }
 
@@ -794,6 +797,8 @@ mod tests {
                 deck_release_at: None,
                 outbound_hold: false,
                 work: None,
+                task_id: None,
+                work_id: None,
             },
             sikemux_view::calls::PersonCall {
                 id: "call-2".into(),
@@ -841,6 +846,8 @@ mod tests {
                 deck_release_at: None,
                 outbound_hold: false,
                 work: None,
+                task_id: None,
+                work_id: None,
             },
         ];
 

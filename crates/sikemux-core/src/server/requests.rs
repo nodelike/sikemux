@@ -19,6 +19,7 @@ use sikemux_pty::validate_pty_dimensions;
 use tokio::sync::mpsc;
 
 use crate::server::changed::What;
+use sikemux_view::intake::THOUGHTS_OWNER;
 use sikemux_wire::protocol::{ask, encode_lines, Request, RequestId, SessionId};
 
 use super::access::{self, Peer, Rule};
@@ -99,7 +100,7 @@ fn session_or_missing(core: &Core, id: SessionId) -> CoreResult<Arc<session::Ses
         .ok_or_else(|| CoreError::from("invalid argument: pty not found"))
 }
 
-async fn send_terminal_bytes(
+pub(super) async fn send_terminal_bytes(
     core: &Arc<Core>,
     target: &session::Session,
     typist: session::Typist,
@@ -353,10 +354,18 @@ pub(super) async fn run(
             Request::List => {
                 client.answer::<ask::List>(request_id, Ok(core.session_infos()));
             }
-            Request::AcpStart(ask::AcpStart { launch }) => {
+            Request::AcpStart(ask::AcpStart { mut launch }) => {
                 let provider = launch.model_provider.as_deref();
                 let model = launch.model.as_deref();
-                let refused = super::org_routes::refused(&core, &launch.cwd, provider, model);
+                let cli_refused =
+                    super::yolo_policy::check_cli_provider(&core, &launch.cwd, &launch.provider)
+                        .denied_reason()
+                        .map(str::to_owned);
+                let refused = cli_refused
+                    .or_else(|| super::org_routes::refused(&core, &launch.cwd, provider, model));
+                let (clamped_mode, _) =
+                    super::yolo_policy::enforce_launch(&core, &launch.cwd, launch.permission_mode);
+                launch.permission_mode = clamped_mode;
                 match refused.map_or_else(
                     || chat::begin(&core, *launch, Some(&client), None, false, false),
                     |why| Err(why.into()),
@@ -479,8 +488,7 @@ pub(super) async fn run(
                     .clone()
                     .ok_or_else(|| CoreError::from("this host has nowhere to keep files"));
                 let open = core.chats().running(&agent_id).map(drop).or_else(|error| {
-                    core.open_agents()
-                        .contains(&agent_id)
+                    (agent_id == THOUGHTS_OWNER || core.open_agents().contains(&agent_id))
                         .then_some(())
                         .ok_or(error)
                 });
@@ -538,7 +546,15 @@ pub(super) async fn run(
             }
             Request::AcpSetPermissionMode(ask::AcpSetPermissionMode { agent_id, mode }) => {
                 tokio::spawn(async move {
-                    let result = chat::set_permission_mode(&core, &agent_id, mode).await;
+                    let result =
+                        match super::yolo_policy::enforce_mode_switch(&core, &agent_id, mode) {
+                            sikemux_drivers::policy::YoloDecision::Allowed => {
+                                chat::set_permission_mode(&core, &agent_id, mode).await
+                            }
+                            sikemux_drivers::policy::YoloDecision::Denied { reason } => {
+                                Err(CoreError::from(reason))
+                            }
+                        };
                     client.answer::<ask::AcpSetPermissionMode>(request_id, result);
                 });
             }
@@ -616,7 +632,12 @@ pub(super) async fn run(
                 client.watches_view.store(true, Ordering::Release);
                 core.view_watched();
                 client.answer::<ask::WatchView>(request_id, Ok(()));
-                let _ = tokio::task::spawn_blocking(move || core.send_device_view(&client)).await;
+                let _ = sikemux_process::lanes::run(
+                    sikemux_process::lanes::Lane::View,
+                    "requests.watch_view",
+                    move || core.send_device_view(&client),
+                )
+                .await;
             }
             Request::Host => {
                 tokio::spawn(async move {
@@ -625,9 +646,12 @@ pub(super) async fn run(
                         _ => None,
                     };
                     let host = blocking(move || {
+                        let base = host::info();
                         Ok(serde_json::to_value(sikemux_view::device::HostInfo {
+                            kind: core.host_mode().host_kind(),
                             access,
-                            ..host::info()
+                            shed: core.host_mode().shed_meta(),
+                            ..base
                         })?)
                     })
                     .await;

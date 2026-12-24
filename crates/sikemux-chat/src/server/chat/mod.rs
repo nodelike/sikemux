@@ -37,7 +37,7 @@ use crate::server::changed::ChangedCore;
 use crate::server::changed::What;
 use sikemux_fold::update::{notice, turn_answer};
 use sikemux_fold::UpdateKind;
-use sikemux_view::chat::{FailureKind, StopReason};
+use sikemux_view::chat::StopReason;
 use sikemux_view::questions::QuestionChoice;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -51,7 +51,6 @@ use sikemux_process::sync::Locked;
 use sikemux_wire::protocol::ErrorKind;
 use tokio::sync::{mpsc, oneshot, watch};
 
-use crate::acp::failure::PAUSED_FOR_AGENTS;
 use crate::acp::pickers::{self, current_choice};
 use crate::launch::PermissionMode;
 pub use native::Steered;
@@ -410,15 +409,29 @@ pub struct Chat {
     /// A chief's chat, or one hired for a standing role, which hands over to fresh sessions and
     /// compacts more eagerly when idle.
     chief: AtomicBool,
+    /// A persistent seat (standing work or long-lived session) eligible for generalized session
+    /// rotation and warm compaction alongside chiefs.
+    persistent: AtomicBool,
     pub rotation: rotation::State,
     streamed_at: AtomicU64,
     seen_mem_rev: AtomicU64,
     open_tools: Mutex<HashSet<String>>,
+    #[cfg(test)]
+    network_retry_policy: Mutex<Option<native::NetworkRetryPolicy>>,
 }
 
 impl Chat {
     #[cfg(test)]
     pub(crate) fn for_test(
+        launch: ChatLaunch,
+        saved: bool,
+    ) -> (Arc<Self>, mpsc::UnboundedReceiver<ChatCommand>) {
+        Self::for_core_test(Weak::new(), launch, saved)
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    pub fn for_core_test(
+        core: Weak<Core>,
         launch: ChatLaunch,
         saved: bool,
     ) -> (Arc<Self>, mpsc::UnboundedReceiver<ChatCommand>) {
@@ -453,10 +466,13 @@ impl Chat {
             given_task: Mutex::new(None),
             meter: Default::default(),
             chief: AtomicBool::new(false),
+            persistent: AtomicBool::new(false),
             rotation: Default::default(),
             streamed_at: AtomicU64::new(0),
             seen_mem_rev: AtomicU64::new(0),
             open_tools: Mutex::default(),
+            #[cfg(test)]
+            network_retry_policy: Mutex::new(None),
             wanted: tokio::sync::Notify::new(),
             person_came: tokio::sync::Notify::new(),
             answering: Mutex::new(None),
@@ -465,7 +481,7 @@ impl Chat {
             current: Mutex::new(launch.clone()),
             launch,
             origin: Origin::default(),
-            core: Weak::new(),
+            core,
         });
         (chat, rx)
     }
@@ -481,6 +497,27 @@ impl Chat {
 
     pub fn has_open_tools(&self) -> bool {
         !self.open_tools.locked().is_empty()
+    }
+
+    pub(crate) fn clear_open_tools(&self) {
+        self.open_tools.locked().clear();
+    }
+
+    pub(crate) fn turn_had_tools(&self) -> bool {
+        self.turn.locked().had_tools
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_network_retry_policy(&self, policy: native::NetworkRetryPolicy) {
+        *self.network_retry_policy.locked() = Some(policy);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn network_retry_policy(&self) -> native::NetworkRetryPolicy {
+        self.network_retry_policy
+            .locked()
+            .clone()
+            .unwrap_or_default()
     }
 
     fn note_streamed(&self) {
@@ -516,6 +553,17 @@ impl Chat {
         self.chief.store(true, Ordering::Release);
     }
 
+    /// Marks this chat as a persistent work seat so rotation and warm compaction apply across
+    /// wakes without requiring chief privileges.
+    pub fn mark_persistent(&self) {
+        self.persistent.store(true, Ordering::Release);
+    }
+
+    /// True for chiefs, standing roles, and persistent work seats eligible for session rotation.
+    pub fn is_persistent(&self) -> bool {
+        self.chief() || self.persistent.load(Ordering::Acquire)
+    }
+
     /// What Sikemux keeps for the project, as the chat began.
     pub fn brief(&self) -> Option<String> {
         self.brief.locked().clone()
@@ -548,6 +596,13 @@ impl Chat {
 
     pub fn provider(&self) -> &str {
         &self.launch.provider
+    }
+
+    /// Whether inline reaction GIFs (`[gif: ...]`) are enabled for this chat's project.
+    pub fn gifs_enabled(&self) -> bool {
+        self.core.upgrade().is_none_or(|core| {
+            (core.chat_above().gifs_enabled)(&core, self.agent_id(), &self.launch.cwd)
+        })
     }
 
     /// The launch the agent runs with now, which moves to another account or
@@ -610,6 +665,7 @@ impl Chat {
         match UpdateKind::within(&payload) {
             Some(UpdateKind::ToolCall) => {
                 self.note_streamed();
+                self.turn.locked().had_tools = true;
                 self.note_tool_state(&payload, true);
                 self.note_tool_call(&payload);
             }
@@ -626,7 +682,15 @@ impl Chat {
             _ => {}
         }
         let cost = feed::reported_cost(&payload);
-        let asks = self.feed.emit(kind, payload);
+        let may_emit_gif = UpdateKind::within(&payload) == Some(UpdateKind::AgentMessageChunk)
+            && payload
+                .pointer("/update/content/text")
+                .and_then(Value::as_str)
+                .is_some_and(|text| {
+                    text.contains("[gif:") || (self.feed.has_pending_gif() && text.contains(']'))
+                });
+        let allow_gifs = !may_emit_gif || self.gifs_enabled();
+        let asks = self.feed.emit_with_gifs(kind, payload, allow_gifs);
         if let (Some(cost), Some(core)) = (cost, self.core.upgrade()) {
             (core.chat_above().spend_reported)(&core, self.agent_id(), cost);
         }
@@ -668,6 +732,7 @@ impl Chat {
             state.unreported = true;
             state.failure = None;
             state.stop_asked = false;
+            state.had_tools = false;
             if state.turn == Turn::Held {
                 state.turn = Turn::Idle;
             }
@@ -959,11 +1024,7 @@ impl Chat {
         if let Some(core) = self.core.upgrade() {
             (core.chat_above().inbox_failed)(&core, self.agent_id(), message, fault, kind);
         }
-        let for_lead = match kind {
-            Some(FailureKind::Limit) => PAUSED_FOR_AGENTS,
-            _ => message,
-        };
-        self.turn.locked().failure = Some(for_lead.to_owned());
+        self.turn.locked().failure = Some(message.to_owned());
     }
 
     fn take_failure(&self) -> Option<String> {
@@ -982,12 +1043,13 @@ impl Chat {
         }
     }
 
-    /// Tells the agent's lead the chat has ended, when that cut a turn short
-    /// or the agent went away by itself after it had started.
+    /// Tells the agent's lead the chat has ended, when that cut a turn short,
+    /// failed to start, or went away by itself after it had started.
     fn report_end(&self, core: &Arc<Core>, result: &Result<SessionEnd, String>) {
         let mid_turn = self.take_unreported();
+        let failed = result.is_err();
         let went_away = self.is_ready() && !matches!(result, Ok(SessionEnd::Requested));
-        if !mid_turn && !went_away {
+        if !mid_turn && !went_away && !failed {
             return;
         }
         let asked = matches!(result, Ok(SessionEnd::Requested));
@@ -1290,6 +1352,11 @@ impl Chat {
         self.feed.permission_mode() == PermissionMode::Bypass
     }
 
+    /// Whether Universal Auto Mode is active for this chat (across all CLI harnesses).
+    pub fn auto_mode(&self) -> bool {
+        self.feed.permission_mode() == PermissionMode::Auto
+    }
+
     pub fn set_permission_mode(&self, mode: PermissionMode) {
         self.feed.set_permission_mode(mode);
         if let Some(core) = self.core.upgrade() {
@@ -1308,6 +1375,7 @@ impl Chat {
     ) {
         let ask = match (whose.person, self.core.upgrade()) {
             (true, Some(core)) => {
+                (core.chat_above().auto_classifier_human_turn)(&core, self.agent_id());
                 let filed = context.iter().find_map(ChatContext::reply_on);
                 (core.chat_above().now_person_asked)(&core, self.agent_id(), text, paths, filed)
             }
@@ -1323,21 +1391,33 @@ impl Chat {
         self.answering.locked().filter(|_| self.working())
     }
 
-    pub fn mark_ready(&self, start: ChatStart) {
-        let options = start.setup.get("configOptions").unwrap_or(&Value::Null);
+    pub fn mark_ready(&self, mut start: ChatStart) {
+        let raw_options = start
+            .setup
+            .get("configOptions")
+            .cloned()
+            .unwrap_or(Value::Null);
         if let Some(core) = self.core.upgrade() {
-            if let Some(launcher) = &self.origin.launcher {
-                let launch = self.current_launch();
-                let told = ModelPick {
-                    model: launch.model,
-                    effort: launch.effort,
-                };
-                core.workspaces()
-                    .note_config_options(launcher, options, &told);
+            let launch = self.current_launch();
+            let launcher = offers::launcher_for(self, &launch);
+            let told = ModelPick {
+                model: launch.model,
+                effort: launch.effort,
+            };
+            core.workspaces()
+                .note_config_options(&launcher, &raw_options, &told);
+            if !crate::acp::pickers::options_offer_any(&raw_options, "model") {
+                if let Some(hydrated) = offers::hydrate_degraded_options(&core, self, &raw_options)
+                {
+                    if let Some(setup) = start.setup.as_object_mut() {
+                        setup.insert("configOptions".to_owned(), hydrated);
+                    }
+                }
             }
             core.names()
                 .note_session(self.agent_id(), &start.session_id);
         }
+        let options = start.setup.get("configOptions").unwrap_or(&Value::Null);
         self.feed.set_start(start.clone());
         self.tell_options(&start.session_id, options);
         self.tell_saved_usage(&start.session_id, &start.setup);

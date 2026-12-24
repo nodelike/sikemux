@@ -24,10 +24,9 @@ use super::super::rpc::{error_text, Rpc};
 use super::super::session::{Telling, TurnEnd};
 
 pub(super) const COMPACT: &str = "compact";
-pub(super) const IDLE_COMPACT_WAIT: Duration = Duration::from_secs(60);
+pub(super) const IDLE_COMPACT_WAIT: Duration = Duration::from_secs(180);
 pub(super) const COMPACT_CANCEL_SETTLE: Duration = Duration::from_secs(2);
-pub(super) const MID_TURN_BOUNDARY_DEBOUNCE: Duration = Duration::from_millis(250);
-pub(super) const MID_TURN_CONTINUE: &str = "Context was automatically compacted near its window limit. Continue your task from where you left off without repeating completed work.";
+pub(super) const POST_COMPACT_DRAIN: Duration = Duration::from_secs(5);
 
 /// How long a reply the agent began on its own stays quiet after its usage before it counts as over.
 pub(super) const UNPROMPTED_QUIET: Duration = Duration::from_secs(3);
@@ -70,22 +69,67 @@ pub fn replay_saved(launch: &ChatLaunch, session: &str, sink: &Telling) -> Resul
     Ok(())
 }
 
-pub(super) const ANTIGRAVITY_COMPACT_FOCUS_CHARS: usize = 4_000;
+pub(super) use crate::server::chat::cap::ANTIGRAVITY_COMPACT_FOCUS_CHARS;
 
 pub(super) fn antigravity_compact_focus(keep_list: &str) -> String {
+    const PERSON_HEADING: &str = "\n\nThe person's messages, oldest first:";
+    const CUT: &str = " [cut]";
     let trimmed = keep_list.trim();
     if trimmed.is_empty() {
         return crate::server::chat::cap::IDLE_FOCUS.to_owned();
+    }
+    if trimmed.chars().count() <= ANTIGRAVITY_COMPACT_FOCUS_CHARS {
+        return trimmed.to_owned();
+    }
+    if let Some((before, after)) = trimmed.split_once(PERSON_HEADING) {
+        let max_person = ANTIGRAVITY_COMPACT_FOCUS_CHARS * 40 / 100;
+        let person_body = if after.chars().count() + PERSON_HEADING.len() <= max_person {
+            after.to_owned()
+        } else {
+            let room = max_person.saturating_sub(PERSON_HEADING.len());
+            let mut lines = Vec::new();
+            let mut left = room;
+            for line in after.trim_start_matches('\n').lines().rev() {
+                let len = line.chars().count() + 1;
+                if let Some(rest) = left.checked_sub(len) {
+                    left = rest;
+                    lines.push(line.to_owned());
+                } else if lines.is_empty() && left > 1 + CUT.len() {
+                    let take = left - 1 - CUT.len();
+                    let mut clipped: String = line.chars().take(take).collect();
+                    clipped.push_str(CUT);
+                    lines.push(clipped);
+                    break;
+                } else {
+                    break;
+                }
+            }
+            lines.reverse();
+            if lines.is_empty() {
+                String::new()
+            } else {
+                format!("\n{}", lines.join("\n"))
+            }
+        };
+        let suffix = if person_body.is_empty() {
+            String::new()
+        } else {
+            format!("{PERSON_HEADING}{person_body}")
+        };
+        let prefix_budget =
+            ANTIGRAVITY_COMPACT_FOCUS_CHARS.saturating_sub(suffix.chars().count() + CUT.len());
+        let mut kept: String = before.chars().take(prefix_budget).collect();
+        if kept.len() < before.len() {
+            kept.push_str(CUT);
+        }
+        kept.push_str(&suffix);
+        return kept;
     }
     let kept: String = trimmed
         .chars()
         .take(ANTIGRAVITY_COMPACT_FOCUS_CHARS)
         .collect();
-    if kept.len() < trimmed.len() {
-        format!("{kept} [cut]")
-    } else {
-        kept
-    }
+    format!("{kept}{CUT}")
 }
 
 pub(super) fn is_antigravity(launch: &ChatLaunch) -> bool {
@@ -171,6 +215,7 @@ pub(super) fn describe(error: &Value) -> String {
         .map_or_else(|_| error_text(error), |error| error.to_string())
 }
 
+#[derive(Debug)]
 pub(super) enum Refused {
     SignIn(String),
     Other(String),

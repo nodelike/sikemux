@@ -473,6 +473,7 @@ pub(super) fn happened_here(core: &Core, host: &str, params: HappenedParams) -> 
         if closed && !leads {
             core.hosts().peers.forget(&foreign.agent_id);
             core.hosts().team.close(&foreign.agent_id);
+            super::super::now::asks::closing(core, &foreign.agent_id);
             pin(core);
         }
     }
@@ -659,6 +660,7 @@ pub(super) fn team_here(core: &Core, host: &str, params: TeamParams) -> CoreResu
                 );
                 core.hosts().peers.forget(&foreign.agent_id);
                 core.hosts().team.close(&foreign.agent_id);
+                super::super::now::asks::closing(core, &foreign.agent_id);
                 if foreign.role == Role::Lead
                     && core.harness().mailbox.remote_lead_gone(&foreign.agent_id)
                 {
@@ -757,6 +759,7 @@ pub(super) fn host_gone(core: &Core, host: &str, why: &str) {
     for foreign in gone {
         core.harness()
             .note_agent(&foreign.project, Happened::Gone.kind(), &foreign.agent_id);
+        super::super::now::asks::closing(core, &foreign.agent_id);
         match foreign.role {
             Role::Worker => {
                 if let Some(lead) = foreign.parent.clone() {
@@ -976,6 +979,7 @@ fn close_local_foreign(core: &Core, agent_ids: &[String]) {
         if let Some(worker) = core.hosts().team.close(agent_id) {
             core.harness()
                 .note_agent(&worker.project, Happened::Gone.kind(), agent_id);
+            super::super::now::asks::closing(core, agent_id);
             changed = true;
         }
     }

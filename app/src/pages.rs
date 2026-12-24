@@ -25,6 +25,7 @@ use crate::toast;
 use crate::ui;
 use crate::workbench::Workbench;
 
+pub(crate) use cards::save_card_picture;
 pub(crate) use versions::Standing;
 
 /// The pages of each project held, by host and folder, plus per-agent session lists (agent + workers).

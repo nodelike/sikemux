@@ -22,7 +22,7 @@ use gpui_transcript::FilePress;
 use sikemux_view::chat::{
     is_media_reply_uri, media_reply_label, tracked_at, tracked_title, SentChip, SentChipKind,
     SentSpan, TrackedKind, AGENT_URI, ARTIFACT_URI, CALL_URI, EARLIER_URI, ELEMENT_URI, QUOTE_URI,
-    REPLY_URI, SIDE_URI, SKILL_URI, STASH_URI, WOKEN_URI,
+    REPLY_URI, SIDE_URI, SKILL_URI, STASH_URI, TERMINAL_URI, WOKEN_URI,
 };
 use sikemux_view::chat::{ChatMessage, SentContext, WhyChip, WhyKind, WhyOpen, WHY_URI};
 use sikemux_wire::protocol::ChatContext;
@@ -30,7 +30,7 @@ use sikemux_wire::protocol::{FOR_AGENT_URI, MAX_ATTACHMENT_BYTES};
 use tokio::sync::oneshot;
 
 use super::clip::Field;
-use super::mention::{self, AGENT, COMMAND, EARLIER, FILE, FOLDER, SKILL, TRACKED};
+use super::mention::{self, AGENT, COMMAND, EARLIER, FILE, FOLDER, SKILL, TERMINAL, TRACKED};
 use super::pills::{self, IMAGE};
 use super::Composing;
 use crate::agents::rows::AgentRow;
@@ -127,7 +127,12 @@ fn mark_of(id: &str, tint: Hsla, named: Option<AgentRow>, cx: &App) -> gpui_kit:
             .text_color(tint)
             .into_any_element();
     }
-    if id.starts_with(REPLY_URI) {
+    if id.starts_with(TERMINAL) {
+        return ui::icon(Icon::Terminal, 13.)
+            .text_color(tint)
+            .into_any_element();
+    }
+    if id.starts_with(REPLY_URI) || id.starts_with(QUOTE_URI) {
         return ui::icon(Icon::Reply, 13.)
             .text_color(tint)
             .into_any_element();
@@ -1588,7 +1593,7 @@ fn mention_of(written: &str, chip: &SentChip) -> Option<Mention> {
             "{SKILL}{}",
             carried.strip_prefix(SKILL_URI).unwrap_or(&carried)
         ),
-        SentChipKind::Other => return None,
+        SentChipKind::Other => format!("{TERMINAL}{}", carried.strip_prefix(TERMINAL_URI)?),
     };
     let label = match chip.kind {
         SentChipKind::Image => chip.label.replace('#', ""),
@@ -1788,6 +1793,7 @@ pub(crate) fn context_chip(
         None if uri.starts_with(CALL_URI) => (Icon::Bell, title.to_owned()),
         None if uri.starts_with(STASH_URI) => (Icon::Text, title.to_owned()),
         None if uri.starts_with(SIDE_URI) => (Icon::Message, title.to_owned()),
+        None if uri.starts_with(TERMINAL_URI) => (Icon::Terminal, title.to_owned()),
         None if uri.starts_with(SKILL_URI) => (
             Icon::Book,
             uri.strip_prefix(SKILL_URI).unwrap_or(title).to_owned(),
@@ -1803,6 +1809,7 @@ pub(crate) fn context_chip(
         || uri.starts_with(CALL_URI)
         || uri.starts_with(ELEMENT_URI)
         || uri.starts_with(QUOTE_URI)
+        || uri.starts_with(TERMINAL_URI)
     {
         true => title.clone(),
         false => uri.to_owned(),
@@ -1873,7 +1880,8 @@ pub fn sent(
         let mut chips = message.spans.iter().filter_map(|span| span.chip.as_ref());
         !is_image(Path::new(carried))
             && chips.any(|chip| {
-                chip.carried.as_deref() == Some(carried) && chip.kind != SentChipKind::Other
+                chip.carried.as_deref() == Some(carried)
+                    && (chip.kind != SentChipKind::Other || carried.starts_with(TERMINAL_URI))
             })
     };
     let files = message
@@ -1944,6 +1952,47 @@ pub fn sent(
     )
 }
 
+/// The files at `paths` that went with `said` outside a chat, as a sent message shows them:
+/// a picture opens over the window, any other file in its own app.
+pub(crate) fn carried_files(
+    id: &str,
+    paths: &[String],
+    said: &str,
+    open: impl Fn(PathBuf, &mut Window, &mut App) + Clone + 'static,
+    cx: &App,
+) -> Option<Div> {
+    if paths.is_empty() {
+        return None;
+    }
+    let t = Tokens::get(cx).clone();
+    let file: super::files::FilePressed = Rc::new(|path, press, _, cx| {
+        if matches!(press, FilePress::Open) {
+            cx.open_with_system(Path::new(path));
+        }
+    });
+    let files = paths.iter().enumerate().map(|(index, path)| {
+        let number = index + 1;
+        carried(
+            format!("{id}-file-{index}"),
+            PathBuf::from(path),
+            said.contains(&super::pills::image_tag(number))
+                .then_some(number),
+            open.clone(),
+            file.clone(),
+            &t,
+            cx,
+        )
+    });
+    Some(
+        div()
+            .flex()
+            .flex_wrap()
+            .items_end()
+            .gap(SPACE_1H)
+            .children(files),
+    )
+}
+
 /// One file a message carried: a picture as a tile that opens over the window, with the number its
 /// `[Image #n]` tag in the text names when it has one, or any other file by name.
 fn carried(
@@ -1963,35 +2012,6 @@ fn carried(
     }
     framed(id, &path, tag, name, t, cx)
         .on_click(move |_, window, cx| open(path.clone(), window, cx))
-        .into_any_element()
-}
-
-/// A picture sent with an answer, as a square thumbnail that opens over the window.
-pub fn thumbnail(
-    id: String,
-    path: PathBuf,
-    open: impl Fn(PathBuf, &mut Window, &mut App) + 'static,
-    t: &Tokens,
-) -> gpui_kit::AnyElement {
-    let picture = crate::picture::Picture::File(path.clone()).source_at(px(128.));
-    div()
-        .id(SharedString::from(id))
-        .size(px(64.))
-        .flex_none()
-        .rounded(px(7.))
-        .overflow_hidden()
-        .border(crate::theme::border())
-        .border_color(t.border)
-        .bg(t.surface_sunken)
-        .cursor_pointer()
-        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-            open(path.clone(), window, cx)
-        })
-        .child(
-            gpui_kit::img(picture)
-                .size_full()
-                .object_fit(gpui_kit::ObjectFit::Cover),
-        )
         .into_any_element()
 }
 

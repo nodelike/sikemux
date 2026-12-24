@@ -155,11 +155,53 @@ pub(crate) async fn report_as(
     worker: String,
     name: Option<String>,
     lead: String,
-    text: String,
+    mut text: String,
 ) {
-    let note = |called: &str| {
+    let brief_source = text.clone();
+    if !text.contains(crate::server::harness::pages::ARTIFACTS_HANDOFF_HEADING) {
+        let core_artifacts = core.clone();
+        let worker_artifacts = worker.clone();
+        let handoff = blocking(move || {
+            let artifacts =
+                crate::server::harness::pages::turn_artifacts(&core_artifacts, &worker_artifacts);
+            Ok(crate::server::harness::pages::format_handoff_block(
+                &artifacts,
+            ))
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some(handoff) = handoff {
+            text.push_str(&format!("\n\n{handoff}"));
+        }
+    }
+    if !text.contains(crate::server::evidence_gate::EVIDENCE_LEDGER_HANDOFF_HEADING) {
+        let core_ledger = core.clone();
+        let worker_ledger = worker.clone();
+        let ledger = blocking(move || {
+            Ok(crate::server::evidence_gate::handoff_ledger_block(
+                &core_ledger,
+                &worker_ledger,
+                crate::server::evidence_gate::LedgerRole::Handoff,
+                &brief_source,
+            ))
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some(ledger) = ledger {
+            text.push_str(&format!("\n\n{ledger}"));
+        }
+    }
+    let has_artifacts = text.contains(crate::server::harness::pages::ARTIFACTS_HANDOFF_HEADING);
+    let note = move |called: &str| {
+        let artifacts_hint = if has_artifacts {
+            " Reuse any sikemux://artifact/<id> links listed under \"Artifacts shown in this turn\" verbatim."
+        } else {
+            ""
+        };
         format!(
-            "{called} is an agent you started, and this is how its turn ended, sent by Sikemux. Reply with agent_send to it if it needs more; once its work has landed and you need nothing more, close it with agent_close."
+            "{called} is an agent you started, and this is how its turn ended, sent by Sikemux.{artifacts_hint} Reply with agent_send to it if it needs more; once its work has landed and you need nothing more, close it with agent_close."
         )
     };
     report_noted(core, worker, name, lead, text, false, note).await;

@@ -3,51 +3,19 @@ title: Linked hosts
 description: "Spawn and coordinate coding agent workers across linked Mac and Linux hosts over encrypted iroh relays with shared repos and account vault sign-ins."
 ---
 
-Every host signed in to your account links with every other on its own, so an agent on one starts workers on another. A host that turned on **Require approval for new devices** asks you first; if you turn a link down there, the other host stops asking. A host that can't be reached or is busy is tried again on its own, more slowly each time, up to every five minutes, while the rest link. **Settings → Account → Your hosts** lists them with when each was last seen, and **Add host** to set up another. Removing a host from your account unlinks it everywhere. A host that was off when it was removed learns of it the next time it reaches another, and lets the link and its teams go.
+Every host signed in to your Sikemux account automatically links over encrypted peer/iroh connections (hosts with **Require approval for new devices** prompt first). Manage linked hosts in **Settings → Account → Your hosts** and [Devices](/getting-started/hosts/).
 
-A worker on another host runs there on that host's own sign-in for its CLI, in a checkout of its own. Its commits come back to a branch in the lead's checkout each time its turn ends, and `git_commit` with `land: true` lands them on main as it would on the lead's host. A lead or worker that went to sleep stays on its team and wakes when its teammate writes to it; only closing an agent takes it off. A question a worker asks waits for you on both hosts, and answering it on either closes it on the other.
+## Remote workers & auto-placement
 
-On its lead's host a worker is a row like any other agent's, under its lead: its title, counts, turn and tags, and in the inbox what it waits on you for and how its turn went. Hover the row to see which host it runs on. Click the row to open its chat on its host. Its Close button and right-click menu work from there too: rename it, edit its title, tag, snooze, settle, sleep, resume or close it, and answer its permission requests. Its buddy, pin, project, worktree, permissions and sharing are changed on the host it runs on. While a linked host is out of reach, its chats are hidden from the agent rail, the project's faces and the notch island, and come back by themselves once the host is in reach again (a project's @Chief still shows while its home host is away, with **Take over here**). A worker that closed reopens on its host when its lead asks: tell the lead to reopen it, or write to it by name, and it takes up its session again in its checkout there.
+Workers on linked hosts appear under their lead in the tab rail like local workers, run on the remote host's CLI sign-in in their own checkout, sync commits back to the lead on turn end, and land via `git_commit(land: true)` without needing Git credentials on the remote host. Asks surface on both hosts; unreachable peers hide their chats until they reconnect (while a project's `@Chief` stays visible with **Take over here**).
 
-## Which host a worker goes to
+- **Placement (`host: "auto"` or constraints like `linux`, `macos`, `gpu`, `docker`):** picks the least busy eligible peer. Unpinned spawns stay local when idle and burst to healthy peers when local load/builds are high, skipping peers with ≤8 GB RAM for heavy native builds or expired CLI OAuth (`<cli>:auth-expired`).
+- **Fast repo sync:** large repos bootstrap shallow-first over the encrypted link with warm LRU-pruned mirrors; non-git and 0-commit folders sync with blake3-verified delta write-back.
+- **Remote CLI setup:** missing or expired CLIs on a linked host surface a one-click install/sign-in card (and `sign_in(reauth: true)`) that completes OAuth in your local browser and hands credentials to the remote host.
 
-A lead names the host for a worker, or lets Sikemux pick: with `host: "auto"`, or by what the worker needs, such as `linux`, `macos`, `gpu`, `docker` or a tool it has to run, Sikemux places it on the host that fits and is least busy, and says why. `agent_list` shows each linked host with its memory and processor, how hard it is pressed, and the tools and agent CLIs it has. Point at another host's mark for what is pressing on it and when it was last heard from.
+## What syncs across hosts
 
-A worker started with no host stays local when this host is idle, and bursts across healthy linked peers when this host is busy (such as parallel spawns, active local workers or builds, or elevated load). Unless `cli` is pinned, role-routed spawns walk the role's fallback CLIs per peer, and heavy native builds are kept off peers with 8 GB of RAM or less. Auto-placement skips hosts whose CLI OAuth has expired and reports `<cli>:auth-expired` in host summaries and `agent_list` until credentials recover. Resuming a worker whose saved CLI session no longer exists falls back to a fresh session with handoff context, or notifies its lead on fatal wake failures instead of staying asleep. It stays here when no other host fits.
-
-Remote hosts bootstrap large Git repositories shallow-first, skip SSH clone stalls on **Open on** host by filling the repository over the encrypted link, advertise warm cached mirrors with automatic LRU disk pruning, and support non-git and 0-commit folders with blake3-verified delta write-back.
-
-A worker on another host keeps its own title on its lead's host, can be moved to another host, and lands its commits with `git_commit` and `land: true` without that host holding any of your Git credentials. It stays open until its lead has read its report.
-
-## Agents on another host
-
-An agent CLI another host lacks can be installed and signed in from here: in the composer's model picker, in **Settings**, in the host's detail on the **Devices** page, or from the sign-in card an agent puts in its chat. Agents automatically emit a remote harness install and sign-in card when a linked host needs a CLI installed or re-authenticated (and `sign_in` accepts `reauth: true` to force re-authentication when a CLI reports stale status). A sign-in card for another host installs, signs in and retries the turn or reconnects the chat with one click, in the chat and on the desk's **Asks** page. The sign-in opens in your browser on this computer and is handed to the other host, or uses a device code when the agent signs in that way.
-
-## The board across hosts
-
-A project's board is the same on every linked host that holds its repository. It is kept by the project's home, the host its chief runs on, which sends it to the others after each change. A change to the board made on another host goes to the home; while the home is out of reach, the change is refused and says which host is the home. The project's [rules and knowledge](/agents/memory/) are the same on every host that holds it too, and one added on a linked host is kept at the home.
-
-## Settings and skills across hosts
-
-**Sync settings and skills**, under **Between hosts** in **Settings → Account**, keeps your settings, skills and saved themes the same on every host signed in to your account. The theme each host shows stays its own. It starts off for now. A change on one host reaches the others, and so does a deletion; when the same setting changed on two hosts, each keeps its own, and when the same file did, the one edited last wins. A new host takes the account's settings. Skills Sikemux ships, hidden files, links and files over about 44 KB stay on their host. What syncs is sealed so Sikemux's servers can't read it. A host with the switch off keeps its own.
-
-## Sign-ins
-
-An agent uses the sign-ins of the host it runs on, whichever host started or messaged it: that host's [connectors](/agents/connectors/) such as Jira, GitHub, AWS or Slack, its saved databases and its browser tabs. A worker on another host gets that host's sign-ins.
-
-A host with no Sikemux window open, such as a server, has no desk of its own. Its agents' browser tools then use the desk of your **Browser Home**: this computer when its window is open, else a linked host with its window open, a laptop before a server. A page at `localhost` on the agent's host opens there too, through the link. Agents see which host it is in `agent_list`, and can start a worker on it with `host: "browser-home"`. A sign-in in your [account vault](/agents/connectors/#account-vault) reaches every host on your account.
-
-## Sending a project to another host
-
-**Send a project to another host**, under **Settings → Account → Between hosts**, sends the project in front to another host you've linked, with its chats and tabs. Click **Send…**, pick the host, then:
-
-- **Copy** leaves the project here as it is.
-- **Move** closes here each chat the other host took and removes its saved conversation. If a chat goes on here while the move runs, none closes here and the other host drops the ones it took, so no chat is left on both. A move whose uncommitted changes don't apply on the other host sends no chats.
-
-Tick **Bring changes you haven't committed** to take the checkout's uncommitted work along. Chats come along when their agent keeps them in files, as Claude Code and Codex do; the others stay here. A chat that came along runs on the other host's sign-in the next time you send to it. Sikemux then says what went and what stayed, and opens the project on the other host.
-
-When the other host already has a checkout of the repository, the session goes into it only if it is on the same branch and commit, and, when uncommitted changes come along, has none of its own. Otherwise nothing is sent, and **Into a worktree** sends it into a new worktree of that checkout at this host's commit instead. A commit the other host lacks comes over from here. You can also send a new chat directly to a linked host that lacks the project from the host chip under the composer, which syncs the workspace inline with no dialog.
-
-## The Devices page
-
-The [Devices page](/getting-started/hosts/) shows how busy each of your hosts is and what needs you on them.
+- **Board & memory:** maintained by the project's home host (where `@Chief` runs) and replicated to all peers holding the repo ([Memory](/agents/memory/), [Living Work](/agents/work/)).
+- **Connectors & Browser Home:** synced connectors come from your [account vault](/agents/connectors/#account-vault); headless servers without a desktop window automatically route browser tools (including remote `localhost` URLs) through your **Browser Home** (`host: "browser-home"`).
+- **Settings & skills:** optional **Settings → Account → Between hosts → Sync settings and skills** E2E-syncs settings, custom skills (under 44 KB), and saved themes (active theme stays per host).
+- **Copy or move a project:** use **Settings → Account → Between hosts → Send a project to another host** (**Copy** or **Move**, optional uncommitted changes, Claude/Codex chat history preserved), or pick any linked host from the host chip under a new chat's composer (**Sync** clones inline).

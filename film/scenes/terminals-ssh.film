@@ -1,0 +1,48 @@
+# A terminal over SSH, picked from Connect…, that an agent reads and suggests a command for.
+stage 1440 900
+window 1440 900
+prefer starAsked true
+prefer keptRunningNoticeShown true
+prefer themeId aura-noir
+replies terminals.json
+project storefront terminals-shop
+chat Wren
+title "API boot check"
+say "Check the dev servers boot cleanly."
+settle 4
+core taskStart "{\"project\":\"$project\",\"taskId\":\"web\"}"
+core taskStart "{\"project\":\"$project\",\"taskId\":\"worker\"}"
+core taskStart "{\"project\":\"$project\",\"taskId\":\"api\"}"
+settle 4
+front Wren
+settle 2
+click "Terminals"
+settle 2
+key cmd-shift-s
+settle 2
+snap ssh-picker
+type "gpu-box"
+settle 1
+key enter
+settle 4
+snap ssh-terminal
+front Wren
+settle 2
+click 420,850
+type "@gpu" 60
+settle 2
+key enter
+settle 1
+type "why can't the driver see the card?" 20
+settle 1
+snap ssh-mention
+key enter
+settle 5
+move 700,60 0.2
+settle 1
+snap ssh-paste
+click "Paste"
+settle 3
+move 700,60 0.2
+settle 1
+snap ssh-pasted

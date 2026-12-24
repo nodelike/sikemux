@@ -331,6 +331,12 @@ object HostFileRules {
             else -> -1
         }
 
+    fun fileName(path: String): String {
+        val body = path.trim().trimEnd('/')
+        val name = body.substringAfterLast('/')
+        return if (body.length < path.trim().length) "$name/" else name
+    }
+
     fun namesFile(raw: String): Boolean {
         val body = raw.replace(locationRegex, "")
         if ('/' !in body) return false

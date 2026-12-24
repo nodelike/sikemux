@@ -99,5 +99,13 @@ pub const HARNESS_METHODS: &[&str] = &[
     "vault.fill",
     "bug.diagnose",
     "bug.report",
+    "mail.accounts",
+    "mail.search",
+    "mail.thread",
+    "mail.message",
+    "mail.draft",
+    "mail.label",
+    "mail.send",
     "sikemux.drive",
+    "advisor.consult",
 ];

@@ -3,7 +3,9 @@
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use gpui_kit::{App, ClipboardItem, Context, Task, Window};
+use gpui_kit::{
+    AnyElement, App, ClipboardItem, Context, ElementId, IntoElement, SharedString, Task, Window,
+};
 use sikemux_browser::{BrowserManager, BrowserSnapshot};
 use sikemux_calls::call;
 use sikemux_pages::page_id_of;
@@ -14,6 +16,7 @@ use super::engine::{run, runtime};
 use super::render::shown_address;
 use super::{DeskItem, DeskKind, PAGE_WANTED_FOR};
 use crate::toast;
+use crate::ui::{self, Clicks};
 use crate::workbench::Workbench;
 
 /// The tab on a desk that shows `url`, which Open on its page brings forward.
@@ -860,9 +863,14 @@ impl Workbench {
         else {
             return;
         };
+        let uri = format!(
+            "{}{id}/{}",
+            sikemux_view::chat::QUOTE_URI,
+            uuid::Uuid::new_v4().simple()
+        );
         let title = self.page_title(agent, id, cx).unwrap_or_default();
-        let quote = quote_context(&title, id, words);
-        self.attach_context(&owner, quote, window, cx);
+        let title = format!("Quoted from the artifact \"{title}\" (page id {id})");
+        self.quote_inline(&owner, uri, &title, words.trim(), window, cx);
     }
 
     pub(crate) fn page_has_draft(&self, page_id: &str, agent: &str, cx: &App) -> bool {
@@ -1257,6 +1265,35 @@ impl Workbench {
         });
     }
 
+    /// The speaker a row or tab shows in place of its status mark while a page on `desk` makes
+    /// sound; clicking it brings that page forward.
+    pub(crate) fn sound_mark(
+        &self,
+        id: impl Into<SharedString>,
+        desk: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        self.desks.read(cx).audible_tab(desk)?;
+        let desk = desk.to_owned();
+        let mark = ui::speaker_mark(ElementId::Name(id.into()), cx).clicks(cx.listener(
+            move |bench, _, _, cx| {
+                cx.stop_propagation();
+                bench.go_to_sound(&desk, cx);
+            },
+        ));
+        Some(mark.into_any_element())
+    }
+
+    /// Brings forward the page making sound on `desk`, opening its desk if it was shut.
+    pub(crate) fn go_to_sound(&mut self, desk: &str, cx: &mut Context<Self>) {
+        let Some(tab) = self.desks.read(cx).audible_tab(desk).map(str::to_owned) else {
+            return;
+        };
+        self.bring_pages_forward(desk, cx);
+        self.ensure_desk_open(desk, cx);
+        self.with_engine(cx, |engine| engine.switch_tab(desk, &tab));
+    }
+
     pub(crate) fn with_engine(
         &self,
         cx: &App,
@@ -1271,25 +1308,6 @@ impl Workbench {
 }
 
 /// The quote of `words` from artifact `id`: a short chip for the person, every word for the agent.
-fn quote_context(title: &str, id: &str, words: &str) -> sikemux_wire::protocol::ChatContext {
-    const CHIP: usize = 60;
-    let flat = words.split_whitespace().collect::<Vec<_>>().join(" ");
-    let chip = match flat.char_indices().nth(CHIP) {
-        Some((cut, _)) => format!("“{}…”", flat.get(..cut).unwrap_or(&flat).trim_end()),
-        None => format!("“{flat}”"),
-    };
-    let quoted: String = words.lines().map(|line| format!("> {line}\n")).collect();
-    sikemux_wire::protocol::ChatContext {
-        uri: format!(
-            "{}{id}/{}",
-            sikemux_view::chat::QUOTE_URI,
-            uuid::Uuid::new_v4().simple()
-        ),
-        title: chip,
-        text: format!("Quoted from the artifact \"{title}\" (page id {id}):\n{quoted}"),
-    }
-}
-
 pub(super) fn redacted_url(raw: &str) -> String {
     let trimmed = raw.trim();
     let Some((scheme, rest)) = trimmed.split_once("://") else {

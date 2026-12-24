@@ -227,6 +227,7 @@ fn popover(
                         TEXT_2XS,
                         FontWeight::NORMAL,
                     )
+                    .whitespace_normal()
                     .text_color(t.text_tertiary),
                 ),
             )

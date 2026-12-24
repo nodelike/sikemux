@@ -29,6 +29,10 @@ use tokio::sync::mpsc;
 use crate::desk::{DeskItem, DeskKind};
 use crate::workbench::Workbench;
 
+pub use crate::servers::stage_card as stage_server_card;
+pub use crate::voice::orb::alone as voice_orb;
+pub use crate::voice::stage as stage_voice;
+
 const SETTLE: Duration = Duration::from_millis(60);
 const FRAME: Duration = Duration::from_millis(16);
 /// As long as a person holds a click: GPUI listens for the release only once a frame has
@@ -513,6 +517,7 @@ impl Workbench {
             "tree": self.files.drive_state(),
             "git": self.git.pane.as_ref().map(|git| git.read(cx).drive_state()),
             "sky": crate::ui::grain::drive_state(window, cx),
+            "voiceFrames": crate::voice::orb::frames_moved(),
         })
     }
 }

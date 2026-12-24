@@ -68,6 +68,10 @@ name = "browser_friction"
 harness = false
 
 [[test]]
+name = "artifact_quote"
+harness = false
+
+[[test]]
 name = "window_print"
 harness = false
 
@@ -93,6 +97,10 @@ harness = false
 
 [[test]]
 name = "pdf_export"
+harness = false
+
+[[test]]
+name = "scaled_viewport_resize"
 harness = false
 
 [target.'cfg(target_os = "linux")'.dependencies]

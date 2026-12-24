@@ -1,0 +1,158 @@
+import Foundation
+
+#if DEBUG
+    import SikemuxCore
+#endif
+
+enum VoiceAudioLevel {
+    private static let minRmsFloor: Float = 1e-6
+    private static let minDb: Float = -52
+    private static let maxDb: Float = -8
+
+    static func fromRms(_ rms: Float) -> Float {
+        guard rms > minRmsFloor else { return 0 }
+        let db = 20 * log10f(rms)
+        return min(1, max(0, (db - minDb) / (maxDb - minDb)))
+    }
+}
+
+// MARK: - Defensive Wire Models
+
+struct VoiceConfigWire: Decodable {
+    let dictationProvider: String?
+    let resolvedDictationProvider: String?
+    let speakingVoice: String?
+    let defaultAgent: String?
+    let polishEnabled: Bool?
+    let liveCaptions: Bool?
+    let saveCallsToChat: Bool?
+}
+
+struct VoiceConfigSetWire: Encodable {
+    let dictationProvider: String
+    let polishEnabled: Bool
+    let speakingVoice: String
+    let defaultAgent: String
+    let liveCaptions: Bool
+    let saveCallsToChat: Bool
+}
+
+struct VoiceDictationStartWire: Encodable {
+    let project: String?
+    let agentId: String
+    let sampleRateHz: Int
+    let channels: Int
+    let encoding: String
+    let polish: Bool
+}
+
+struct VoiceDictationSessionWire: Decodable {
+    let sessionId: String
+}
+
+struct VoiceDictationAudioWire: Encodable {
+    let sessionId: String
+    let audioBase64: String
+    let sequence: UInt64
+    let isFinal: Bool
+}
+
+struct VoiceDictationChunkWire: Decodable {
+    let partialText: String?
+}
+
+struct VoiceDictationStopWire: Encodable {
+    let sessionId: String
+    let cancel: Bool
+    let polish: Bool
+    let draftContext: String?
+}
+
+struct VoiceDictationResultWire: Decodable {
+    let rawText: String?
+    let polishedText: String?
+
+    var bestText: String {
+        let polished = polishedText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !polished.isEmpty { return polished }
+        return rawText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+}
+
+enum VoiceWireError {
+    static func isUnsupportedRpc(_ error: Error) -> Bool {
+        let msg = error.localizedDescription.lowercased()
+        return msg.contains("unknown method")
+            || msg.contains("not found")
+            || msg.contains("unsupported")
+            || msg.contains("unimplemented")
+    }
+
+    static func format(_ error: Error, fallback: String) -> String {
+        if isUnsupportedRpc(error) {
+            return String(localized: "Update your host to use unified dictation.")
+        }
+        let detail = error.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
+        return detail.isEmpty ? fallback : detail
+    }
+}
+
+struct VoiceDuetStartWire: Encodable {
+    let project: String?
+    let agentId: String
+    let agentName: String
+    let sampleRateHz: Int
+}
+
+struct VoiceDuetSessionWire: Decodable {
+    let sessionId: String
+}
+
+struct VoiceDuetUpdateWire: Encodable {
+    let sessionId: String
+    let phase: String
+    let muted: Bool
+}
+
+#if DEBUG
+    @MainActor
+    extension VoiceStore {
+        func applyShowcaseVoiceLaunchIfNeeded() {
+            let args = ProcessInfo.processInfo.arguments
+            guard let idx = args.firstIndex(of: "-SikemuxShowcaseVoice"), idx + 1 < args.count else { return }
+            let mode = args[idx + 1]
+            let core = Showcase.current?.paired.first?.core ?? "showcase"
+            let chiefAgent = "chat-team"
+            switch mode {
+            case "call":
+                call = VoiceCallSessionState(
+                    sessionId: "showcase-call", core: core, agentId: chiefAgent, agentName: "@Chief",
+                    phase: .speaking, muted: false, captionsOn: true, minimized: false,
+                    startedAt: Date().addingTimeInterval(-42), statusText: "checking PR #389",
+                    captionPrev: "Walk me through what failed on the mobile voice build.",
+                    captionNow:
+                        "The iOS audio tap looks clean. Android had one detekt rule on file length, fixed now.",
+                    speakerNow: "@Chief", rmsLevel: 0.65, notice: nil
+                )
+            case "mini":
+                call = VoiceCallSessionState(
+                    sessionId: "showcase-call", core: core, agentId: chiefAgent, agentName: "@Chief",
+                    phase: .listening, muted: false, captionsOn: true, minimized: true,
+                    startedAt: Date().addingTimeInterval(-85), statusText: "checking PR #389",
+                    captionPrev: nil, captionNow: nil, speakerNow: nil, rmsLevel: 0.35, notice: nil
+                )
+            case "dictation":
+                dictation = VoiceDictationState(
+                    phase: .recording, core: core, agentId: nil, sessionId: "showcase-dict",
+                    startedAt: Date().addingTimeInterval(-6),
+                    partialText: "Check PR #389 and ping @Suzi when the mobile checks turn green",
+                    rmsLevel: 0.55
+                )
+            case "settings":
+                settingsShown = true
+            default:
+                break
+            }
+        }
+    }
+#endif

@@ -68,6 +68,13 @@ impl Workbench {
         self.parts.redraw_stage(cx);
     }
 
+    /// Draws `agent`'s transcript again, as when something its cards show has changed.
+    pub(crate) fn redraw_chat(&self, agent: &str, cx: &mut Context<Self>) {
+        if let Some(chat) = self.chats.open.get(agent) {
+            chat.reader.update(cx, |_, cx| cx.notify());
+        }
+    }
+
     pub fn ask_chat(&self, ask: ChatAsk) {
         self.chat_target(ask.agent()).ask(Ask::Chat(ask));
     }
@@ -77,8 +84,11 @@ impl Workbench {
             return chat.target.clone();
         }
         let place = match About::of(agent) {
-            Some(About::Page { agent, .. }) => return self.chat_target(agent),
+            Some(About::Page { agent, .. } | About::Work { agent, .. }) => {
+                return self.chat_target(agent)
+            }
             Some(About::Call(call)) => self.call_at(call).map(|(place, _)| place),
+            Some(About::Thoughts) => Some(crate::hosts::Place::This),
             None => self.agent_by_id(agent).map(|row| row.place),
         };
         let place = place.unwrap_or_else(|| self.place());
@@ -99,7 +109,12 @@ impl Workbench {
         chat.announcer.update(cx, |announcer, _| {
             announcer.wear(level, agent.name.as_deref())
         });
-        let calls = self.calls_of(chat.target.place(), &agent.id, chat.last_said(cx));
+        let mut calls = self.calls_of(chat.target.place(), &agent.id, chat.last_said(cx));
+        if !calls.settled.is_empty() {
+            // The answer may be a row heard since the last frame, which would draw it twice.
+            let last_row = chat.said_now(cx);
+            (calls.settled).retain(|call| crate::calls::stands_after(call, last_row));
+        }
         chat.calls.update(cx, |shown, cx| shown.show(calls, cx));
         if let Some(composing) = &chat.composer {
             composing.view.update(cx, |view, cx| {

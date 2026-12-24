@@ -1,0 +1,525 @@
+//! Lightweight Gmail REST API v1 client over already-linked `reqwest`.
+//!
+//! Uses `users.history.list` (2 quota units/call) for zero-LLM delta sync and exposes compact
+//! read/draft/label/send operations for the `mail` family tool.
+
+use base64::engine::general_purpose::{STANDARD as BASE64_STANDARD, URL_SAFE_NO_PAD};
+use base64::Engine;
+use reqwest::StatusCode;
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use super::mime::{
+    build_rfc5322_message, normalize_message_id, AttachmentMeta, OutboundMessage, ParsedHeaders,
+};
+use super::sanitize::{sanitize_html_to_text, sanitize_plain_text, strip_invisible_unicode};
+
+const GMAIL_API_BASE: &str = "https://gmail.googleapis.com/gmail/v1/users/me";
+
+#[derive(Clone, Debug)]
+pub(crate) struct GmailProfile {
+    pub(crate) email_address: String,
+    pub(crate) history_id: String,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct GmailMessage {
+    pub(crate) id: String,
+    pub(crate) thread_id: String,
+    pub(crate) message_id: Option<String>,
+    pub(crate) from: String,
+    pub(crate) to: String,
+    pub(crate) subject: String,
+    pub(crate) date: Option<String>,
+    pub(crate) snippet: String,
+    pub(crate) body_text: String,
+    pub(crate) labels: Vec<String>,
+    pub(crate) headers: ParsedHeaders,
+    pub(crate) attachments: Vec<AttachmentMeta>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct GmailHistoryDelta {
+    pub(crate) history_id: String,
+    pub(crate) added_message_ids: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum HistoryError {
+    Expired,
+    Other(String),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProfileResponse {
+    email_address: String,
+    history_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HistoryResponse {
+    #[serde(default)]
+    history: Vec<HistoryRecord>,
+    #[serde(default)]
+    history_id: Option<String>,
+    #[serde(default)]
+    next_page_token: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HistoryRecord {
+    #[serde(default)]
+    messages_added: Vec<HistoryMessageAdded>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HistoryMessageAdded {
+    message: MessageRef,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MessageListResponse {
+    #[serde(default)]
+    messages: Vec<MessageRef>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MessageRef {
+    id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawGmailMessage {
+    id: String,
+    #[serde(default)]
+    thread_id: String,
+    #[serde(default)]
+    label_ids: Vec<String>,
+    #[serde(default)]
+    snippet: String,
+    #[serde(default)]
+    payload: Option<RawGmailPart>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawGmailPart {
+    #[serde(default)]
+    mime_type: String,
+    #[serde(default)]
+    filename: String,
+    #[serde(default)]
+    headers: Vec<RawGmailHeader>,
+    #[serde(default)]
+    body: Option<RawGmailBody>,
+    #[serde(default)]
+    parts: Vec<RawGmailPart>,
+}
+
+#[derive(Deserialize)]
+struct RawGmailHeader {
+    name: String,
+    value: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawGmailBody {
+    #[serde(default)]
+    size: usize,
+    #[serde(default)]
+    data: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawGmailThread {
+    #[serde(default)]
+    messages: Vec<RawGmailMessage>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DraftResponse {
+    id: String,
+    #[serde(default)]
+    message: Option<SentMessageRef>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SentMessageRef {
+    id: String,
+    #[serde(default)]
+    thread_id: String,
+}
+
+pub(crate) async fn get_profile(
+    client: &reqwest::Client,
+    token: &str,
+) -> Result<GmailProfile, String> {
+    let resp = client
+        .get(format!("{GMAIL_API_BASE}/profile"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(|error| format!("Gmail profile request failed: {error}"))?;
+    let resp = check_status(resp, "Gmail profile").await?;
+    let body: ProfileResponse = read_json(resp, "Gmail profile").await?;
+    Ok(GmailProfile {
+        email_address: body.email_address,
+        history_id: body.history_id,
+    })
+}
+
+/// Fetches messages added since `start_history_id` (2 Gmail API quota units per page).
+pub(crate) async fn history_list_added(
+    client: &reqwest::Client,
+    token: &str,
+    start_history_id: &str,
+) -> Result<GmailHistoryDelta, HistoryError> {
+    let mut page_token: Option<String> = None;
+    let mut latest_history_id = start_history_id.to_owned();
+    let mut added_ids: Vec<String> = Vec::new();
+
+    for _ in 0..10 {
+        let mut req = client
+            .get(format!("{GMAIL_API_BASE}/history"))
+            .bearer_auth(token)
+            .query(&[
+                ("startHistoryId", start_history_id),
+                ("historyTypes", "messageAdded"),
+                ("maxResults", "100"),
+            ]);
+        if let Some(ref pt) = page_token {
+            req = req.query(&[("pageToken", pt.as_str())]);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|error| HistoryError::Other(format!("Gmail history.list failed: {error}")))?;
+        if resp.status() == StatusCode::NOT_FOUND {
+            return Err(HistoryError::Expired);
+        }
+        let resp = check_status(resp, "Gmail history.list")
+            .await
+            .map_err(HistoryError::Other)?;
+        let page: HistoryResponse = read_json(resp, "Gmail history")
+            .await
+            .map_err(HistoryError::Other)?;
+        if let Some(hid) = page.history_id {
+            latest_history_id = hid;
+        }
+        for record in page.history {
+            for added in record.messages_added {
+                if !added_ids.contains(&added.message.id) {
+                    added_ids.push(added.message.id);
+                }
+            }
+        }
+        match page.next_page_token {
+            Some(next) if !next.is_empty() => page_token = Some(next),
+            _ => break,
+        }
+    }
+
+    Ok(GmailHistoryDelta {
+        history_id: latest_history_id,
+        added_message_ids: added_ids,
+    })
+}
+
+pub(crate) async fn search_messages(
+    client: &reqwest::Client,
+    token: &str,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<GmailMessage>, String> {
+    let max_results = limit.clamp(1, 50).to_string();
+    let resp = client
+        .get(format!("{GMAIL_API_BASE}/messages"))
+        .bearer_auth(token)
+        .query(&[("q", query), ("maxResults", max_results.as_str())])
+        .send()
+        .await
+        .map_err(|error| format!("Gmail search failed: {error}"))?;
+    let resp = check_status(resp, "Gmail search").await?;
+    let list: MessageListResponse = read_json(resp, "Gmail search").await?;
+
+    let mut results = Vec::with_capacity(list.messages.len());
+    for item in list.messages {
+        if let Ok(msg) = get_message(client, token, &item.id, "metadata").await {
+            results.push(msg);
+        }
+    }
+    Ok(results)
+}
+
+pub(crate) async fn get_message(
+    client: &reqwest::Client,
+    token: &str,
+    message_id: &str,
+    format: &str,
+) -> Result<GmailMessage, String> {
+    let resp = client
+        .get(format!("{GMAIL_API_BASE}/messages/{message_id}"))
+        .bearer_auth(token)
+        .query(&[("format", format)])
+        .send()
+        .await
+        .map_err(|error| format!("Gmail messages.get failed: {error}"))?;
+    let resp = check_status(resp, "Gmail messages.get").await?;
+    let raw: RawGmailMessage = read_json(resp, "Gmail message").await?;
+    Ok(convert_gmail_message(raw))
+}
+
+pub(crate) async fn get_thread(
+    client: &reqwest::Client,
+    token: &str,
+    thread_id: &str,
+) -> Result<Vec<GmailMessage>, String> {
+    let resp = client
+        .get(format!("{GMAIL_API_BASE}/threads/{thread_id}"))
+        .bearer_auth(token)
+        .query(&[("format", "full")])
+        .send()
+        .await
+        .map_err(|error| format!("Gmail threads.get failed: {error}"))?;
+    let resp = check_status(resp, "Gmail threads.get").await?;
+    let raw: RawGmailThread = read_json(resp, "Gmail thread").await?;
+    Ok(raw
+        .messages
+        .into_iter()
+        .map(convert_gmail_message)
+        .collect())
+}
+
+pub(crate) async fn create_or_update_draft(
+    client: &reqwest::Client,
+    token: &str,
+    draft_id: Option<&str>,
+    thread_id: Option<&str>,
+    outbound: &OutboundMessage<'_>,
+) -> Result<Value, String> {
+    let raw_rfc5322 = build_rfc5322_message(outbound)?;
+    let encoded = URL_SAFE_NO_PAD.encode(raw_rfc5322.as_bytes());
+    let mut msg_obj = serde_json::Map::new();
+    msg_obj.insert("raw".to_owned(), Value::String(encoded));
+    if let Some(tid) = thread_id.filter(|t| !t.trim().is_empty()) {
+        msg_obj.insert("threadId".to_owned(), Value::String(tid.to_owned()));
+    }
+    let payload = json!({ "message": Value::Object(msg_obj) });
+
+    let resp = match draft_id.filter(|d| !d.trim().is_empty()) {
+        Some(existing) => client
+            .put(format!("{GMAIL_API_BASE}/drafts/{existing}"))
+            .bearer_auth(token)
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|error| format!("Gmail drafts.update failed: {error}"))?,
+        None => client
+            .post(format!("{GMAIL_API_BASE}/drafts"))
+            .bearer_auth(token)
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|error| format!("Gmail drafts.create failed: {error}"))?,
+    };
+    let resp = check_status(resp, "Gmail draft").await?;
+    let created: DraftResponse = read_json(resp, "Gmail draft").await?;
+    Ok(json!({
+        "draftId": created.id,
+        "messageId": created.message.as_ref().map(|m| m.id.as_str()),
+        "threadId": created.message.as_ref().map(|m| m.thread_id.as_str()),
+    }))
+}
+
+pub(crate) async fn modify_labels(
+    client: &reqwest::Client,
+    token: &str,
+    message_id: &str,
+    add_labels: &[String],
+    remove_labels: &[String],
+) -> Result<Value, String> {
+    let resp = client
+        .post(format!("{GMAIL_API_BASE}/messages/{message_id}/modify"))
+        .bearer_auth(token)
+        .json(&json!({
+            "addLabelIds": add_labels,
+            "removeLabelIds": remove_labels,
+        }))
+        .send()
+        .await
+        .map_err(|error| format!("Gmail messages.modify failed: {error}"))?;
+    let resp = check_status(resp, "Gmail messages.modify").await?;
+    let updated: Value = resp
+        .json()
+        .await
+        .map_err(|error| format!("Gmail modify decode failed: {error}"))?;
+    Ok(json!({
+        "id": updated.get("id").and_then(Value::as_str).unwrap_or(message_id),
+        "labels": updated.get("labelIds").cloned().unwrap_or_else(|| json!([])),
+    }))
+}
+
+pub(crate) async fn send_message(
+    client: &reqwest::Client,
+    token: &str,
+    draft_id: Option<&str>,
+    thread_id: Option<&str>,
+    outbound: Option<&OutboundMessage<'_>>,
+) -> Result<Value, String> {
+    let resp = if let Some(did) = draft_id.filter(|d| !d.trim().is_empty()) {
+        client
+            .post(format!("{GMAIL_API_BASE}/drafts/send"))
+            .bearer_auth(token)
+            .json(&json!({ "id": did }))
+            .send()
+            .await
+            .map_err(|error| format!("Gmail drafts.send failed: {error}"))?
+    } else if let Some(msg) = outbound {
+        let raw_rfc5322 = build_rfc5322_message(msg)?;
+        let encoded = URL_SAFE_NO_PAD.encode(raw_rfc5322.as_bytes());
+        let mut payload = serde_json::Map::new();
+        payload.insert("raw".to_owned(), Value::String(encoded));
+        if let Some(tid) = thread_id.filter(|t| !t.trim().is_empty()) {
+            payload.insert("threadId".to_owned(), Value::String(tid.to_owned()));
+        }
+        client
+            .post(format!("{GMAIL_API_BASE}/messages/send"))
+            .bearer_auth(token)
+            .json(&Value::Object(payload))
+            .send()
+            .await
+            .map_err(|error| format!("Gmail messages.send failed: {error}"))?
+    } else {
+        return Err("mail_send needs either draftId or to/subject/body".to_owned());
+    };
+    let resp = check_status(resp, "Gmail send").await?;
+    let sent: SentMessageRef = read_json(resp, "Gmail send").await?;
+    Ok(json!({
+        "sent": true,
+        "id": sent.id,
+        "threadId": sent.thread_id,
+    }))
+}
+
+async fn read_json_value(resp: reqwest::Response, label: &str) -> Result<Value, String> {
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|error| format!("{label} decode failed: {error}"))?;
+    serde_json::from_slice(&bytes).map_err(|error| format!("{label} decode failed: {error}"))
+}
+
+async fn read_json<T: serde::de::DeserializeOwned>(
+    resp: reqwest::Response,
+    label: &str,
+) -> Result<T, String> {
+    let value = read_json_value(resp, label).await?;
+    serde_json::from_value(value).map_err(|error| format!("{label} decode failed: {error}"))
+}
+
+async fn check_status(resp: reqwest::Response, label: &str) -> Result<reqwest::Response, String> {
+    if resp.status().is_success() {
+        return Ok(resp);
+    }
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    let snippet = crate::text::clipped(&crate::text::one_line(&text), 200);
+    Err(format!("{label} returned HTTP {status}: {snippet}"))
+}
+
+fn convert_gmail_message(raw: RawGmailMessage) -> GmailMessage {
+    let mut header_pairs = Vec::new();
+    let mut plain_parts = Vec::new();
+    let mut html_parts = Vec::new();
+    let mut attachments = Vec::new();
+
+    if let Some(payload) = raw.payload {
+        for h in &payload.headers {
+            header_pairs.push((h.name.clone(), h.value.clone()));
+        }
+        collect_gmail_parts(
+            &payload,
+            &mut plain_parts,
+            &mut html_parts,
+            &mut attachments,
+            0,
+        );
+    }
+
+    let headers = ParsedHeaders { raw: header_pairs };
+    let body_text = if !plain_parts.is_empty() {
+        sanitize_plain_text(&plain_parts.join("\n\n"))
+    } else if !html_parts.is_empty() {
+        sanitize_html_to_text(&html_parts.join("\n"))
+    } else {
+        sanitize_plain_text(&raw.snippet)
+    };
+
+    GmailMessage {
+        id: raw.id,
+        thread_id: raw.thread_id,
+        message_id: headers.first("Message-ID").map(normalize_message_id),
+        from: strip_invisible_unicode(headers.first("From").unwrap_or("")),
+        to: strip_invisible_unicode(headers.first("To").unwrap_or("")),
+        subject: strip_invisible_unicode(headers.first("Subject").unwrap_or("")),
+        date: headers.first("Date").map(str::to_owned),
+        snippet: strip_invisible_unicode(&raw.snippet),
+        body_text,
+        labels: raw.label_ids,
+        headers,
+        attachments,
+    }
+}
+
+fn collect_gmail_parts(
+    part: &RawGmailPart,
+    plain_parts: &mut Vec<String>,
+    html_parts: &mut Vec<String>,
+    attachments: &mut Vec<AttachmentMeta>,
+    depth: usize,
+) {
+    if depth > 8 {
+        return;
+    }
+    let mime = part.mime_type.to_ascii_lowercase();
+    if !part.filename.is_empty() && mime != "text/plain" && mime != "text/html" {
+        attachments.push(AttachmentMeta {
+            filename: strip_invisible_unicode(&part.filename),
+            content_type: mime,
+            size_bytes: part.body.as_ref().map_or(0, |b| b.size),
+        });
+        return;
+    }
+    if let Some(data) = part.body.as_ref().and_then(|b| b.data.as_deref()) {
+        if let Some(decoded) = decode_gmail_base64(data) {
+            if mime == "text/html" {
+                html_parts.push(decoded);
+            } else if mime.starts_with("text/") || mime.is_empty() {
+                plain_parts.push(decoded);
+            }
+        }
+    }
+    for child in &part.parts {
+        collect_gmail_parts(child, plain_parts, html_parts, attachments, depth + 1);
+    }
+}
+
+fn decode_gmail_base64(raw: &str) -> Option<String> {
+    let compact: String = raw.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    let bytes = URL_SAFE_NO_PAD
+        .decode(compact.as_bytes())
+        .or_else(|_| BASE64_STANDARD.decode(compact.as_bytes()))
+        .ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}

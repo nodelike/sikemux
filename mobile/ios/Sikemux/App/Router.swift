@@ -18,8 +18,9 @@ enum Route: Hashable {
     case pairing(core: String)
     case hostSignIn
     case deleteAccount
-    case share(id: String, key: String?)
-    case signIn
+    case share(id: String, key: String?, serverOrigin: String? = nil)
+    case servers
+    case signIn(email: String? = nil)
 
     /// The route a link names, from its path and query, without the scheme.
     init?(url: URL) {
@@ -49,8 +50,10 @@ enum Route: Hashable {
         case "share":
             guard words.count >= 2 else { return nil }
             // A shared chat's key rides in the link's fragment, which never reaches a server.
-            self = .share(id: words[1], key: query["key"] ?? parts?.fragment)
-        case "sign-in": self = .signIn
+            let serverOrigin = query["server"].flatMap { ServerId.canonicalOrigin($0) }
+            self = .share(id: words[1], key: query["key"] ?? parts?.fragment, serverOrigin: serverOrigin)
+        case "servers": self = .servers
+        case "sign-in", "signin": self = .signIn(email: query["email"])
         default: return nil
         }
     }
@@ -65,6 +68,8 @@ final class Router {
     static let shared = Router()
 
     var path: [Route] = []
+    /// The stack over Welcome, before anyone is signed in.
+    var entry: [Route] = []
     /// Links wait here while the app is locked, so one cannot open a chat or start anything behind the lock.
     var holding = false
     private var held: Route?
@@ -84,10 +89,15 @@ final class Router {
 
     func root() {
         path = []
+        entry = []
     }
 
     /// Opens what a link names over the devices list, unless the app is locked; it opens once it is not.
     func open(_ url: URL) {
+        if let invite = ServerInviteLink.parse(url) {
+            ServerRegistry.shared.onInvite(invite)
+            return
+        }
         guard let route = Route(url: url) else { return }
         open(route)
     }
@@ -96,6 +106,11 @@ final class Router {
         if holding {
             held = route
             return
+        }
+        if case .signIn = route {
+            entry = [route]
+            // Home isn't there yet, and would open with this over it once the person is in.
+            if Account.shared.state == .signedOut, !ServerRegistry.shared.hasSignedInServer { return }
         }
         path = route.under + [route]
     }

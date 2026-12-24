@@ -32,9 +32,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
+import com.nodelike.sikemux.core.ChatDetail
 import com.nodelike.sikemux.core.FiredRequest
 import com.nodelike.sikemux.core.PartTree
 import com.nodelike.sikemux.core.TriggerFired
+import com.nodelike.sikemux.core.normalized
 import com.nodelike.sikemux.design.BrandMark
 import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxRadius
@@ -96,7 +98,7 @@ private fun ScheduledTriggerRow(
     val palette = SikemuxTheme.palette
     val typography = SikemuxTheme.typography
     val foldKey = "$keyPrefix/fired"
-    val open = ctx.isFoldOpen(foldKey, false)
+    val open = ctx.isFoldOpen(foldKey, ctx.detail.normalized() == ChatDetail.FULL)
     Column(modifier = Modifier.fillMaxWidth()) {
         Row(
             horizontalArrangement = Arrangement.spacedBy(6.dp),

@@ -289,8 +289,15 @@ impl TabEvents for TabListener {
             .stall = stall;
         if stall == Some(TabStall::Crashed) {
             manager.clear_staged_uploads(&self.tab_id);
-            self.note(|page| page.loading = false);
+            self.note(|page| {
+                page.loading = false;
+                page.playing_audio = false;
+            });
         }
+    }
+
+    fn audible(&self, playing: bool) {
+        self.note(|page| page.playing_audio = playing);
     }
 
     fn display_desk(&self) -> Option<String> {

@@ -176,6 +176,54 @@ pub struct ApnsTokenRegistration {
     pub signature: String,
 }
 
+/// Public authentication discovery payload returned by GET /v1/auth/config before sign-in.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthConfig {
+    /// Version of the unified multi-server auth discovery contract.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schema_version: Option<i64>,
+    /// Human-readable name of this Sikemux server.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server_name: Option<String>,
+    /// Optional brand icon URL for this server.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub icon_url: Option<String>,
+    pub provider: AuthProviderKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth_mode: Option<AuthProviderKind>,
+    /// The API server's public origin.
+    pub api_origin: String,
+    /// The web app's public origin.
+    pub app_origin: String,
+    /// Email domains verified to belong to this server for auto-discovery.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allowed_domains: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clerk: Option<ClerkAuthConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oidc: Option<OidcAuthConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub network: Option<Network>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub push: Option<PushConfig>,
+    /// Capabilities enabled on this server.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub features: Option<Vec<String>>,
+}
+
+/// Which authentication provider the API server uses for sign-in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AuthProviderKind {
+    #[serde(rename = "clerk")]
+    Clerk,
+    #[serde(rename = "oidc")]
+    Oidc,
+    /// A value added after this build, which it cannot act on.
+    #[serde(other)]
+    Unknown,
+}
+
 /// Everything on sale, what it costs and what each plan includes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -461,6 +509,32 @@ pub struct CheckoutRequest {
     pub org_id: Option<OrgId>,
 }
 
+/// Public Clerk sign-in configuration returned when provider is clerk.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClerkAuthConfig {
+    /// The Clerk instance origin.
+    pub issuer: String,
+    /// The Clerk frontend API origin for mobile and desktop clients.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frontend_api: Option<String>,
+    /// Optional Clerk publishable key for the web console.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub publishable_key: Option<String>,
+    /// Optional web sign-in page URL.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sign_in_url: Option<String>,
+    /// The Clerk OAuth client ID used by desktop sign-in.
+    pub mac_client_id: String,
+    /// The OAuth authorize endpoint opened in the user's browser.
+    pub authorize_url: String,
+    /// The OAuth authorize endpoint opened for desktop PKCE sign-in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mac_authorize_url: Option<String>,
+    /// OAuth scopes requested during desktop sign-in.
+    pub scopes: Vec<String>,
+}
+
 /// An ISO 4217 code, in lowercase. The catalog prices in usd; a provider may charge in the buyer's own.
 pub type Currency = String;
 
@@ -551,6 +625,8 @@ pub enum ErrorCode {
     AddressProven,
     #[serde(rename = "same_account")]
     SameAccount,
+    #[serde(rename = "device_pending_approval")]
+    DevicePendingApproval,
     /// A value added after this build, which it cannot act on.
     #[serde(other)]
     Unknown,
@@ -1209,6 +1285,63 @@ pub struct OauthParam {
     pub value: String,
 }
 
+/// Public direct OIDC SSO configuration returned when provider is oidc.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OidcAuthConfig {
+    pub provider_kind: OidcProviderKind,
+    /// Display label for the sign-in button, such as Microsoft or Google.
+    pub label: String,
+    /// Icon identifier matching the provider brand mark.
+    pub icon: String,
+    /// The upstream OIDC issuer URL.
+    pub issuer: String,
+    /// The public OIDC client ID registered at the identity provider.
+    pub client_id: String,
+    /// The upstream OIDC authorization endpoint from discovery.
+    pub authorization_endpoint: String,
+    /// The upstream OIDC token endpoint from discovery.
+    pub token_endpoint: String,
+    /// OIDC scopes requested from the identity provider.
+    pub scopes: Vec<String>,
+    /// Server BFF entry point that starts OIDC sign-in for web and desktop clients.
+    pub authorize_url: String,
+    /// Server endpoint that exchanges a one-time web callback code for an access token.
+    pub exchange_url: String,
+    /// Optional server endpoint that exchanges a desktop PKCE code for an access token.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mac_exchange_url: Option<String>,
+    /// Optional server endpoint that exchanges a mobile PKCE code for access and refresh tokens.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mobile_exchange_url: Option<String>,
+    /// Server endpoint that rotates the web refresh cookie and issues a fresh access token.
+    pub refresh_url: String,
+    /// Server endpoint that revokes the active web session and clears its refresh cookie.
+    pub logout_url: String,
+    /// Whether PKCE (S256) is required for desktop loopback sign-in.
+    pub pkce_required: bool,
+}
+
+/// Which OIDC identity provider family backs direct SSO, for branded sign-in UI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum OidcProviderKind {
+    #[serde(rename = "microsoft")]
+    Microsoft,
+    #[serde(rename = "google")]
+    Google,
+    #[serde(rename = "okta")]
+    Okta,
+    #[serde(rename = "aws_idc")]
+    AwsIdc,
+    #[serde(rename = "keycloak")]
+    Keycloak,
+    #[serde(rename = "oidc")]
+    Oidc,
+    /// A value added after this build, which it cannot act on.
+    #[serde(other)]
+    Unknown,
+}
+
 /// An org you are in.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1579,7 +1712,7 @@ pub struct OrgMember {
     pub id: OrgMemberId,
     pub role: OrgRole,
     pub name: Option<String>,
-    /// The verified work or invite address bound to this org seat; shown to org owners and admins, and to the member on their own row.
+    /// Deprecated: omitted by servers that never expose member email addresses in org views.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seat_email: Option<String>,
     pub image_url: Option<String>,
@@ -1771,13 +1904,19 @@ pub struct OrgRepoRuleList {
 /// A Git org prefix (such as github.com/acme) or single repository URL or slug entered by an admin.
 pub type OrgRepoRuleTarget = String;
 
-/// What a member may do. owner: everything, and alone billing, ownership and deleting the org. admin: rename the org, invite people and manage admins and users. user: see the org and its members. An org always keeps at least one owner.
+/// What a member may do. owner: everything, and alone billing, ownership and deleting the org. admin: rename the org, invite people and manage roles and rules. project_manager: create and manage org projects when delegated by org policy. member: standard org member (legacy alias: user). guest: restricted external contractor with access only to explicitly granted projects and never org-wide vaults. An org always keeps at least one owner.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum OrgRole {
     #[serde(rename = "owner")]
     Owner,
     #[serde(rename = "admin")]
     Admin,
+    #[serde(rename = "project_manager")]
+    ProjectManager,
+    #[serde(rename = "member")]
+    Member,
+    #[serde(rename = "guest")]
+    Guest,
     #[serde(rename = "user")]
     User,
     /// A value added after this build, which it cannot act on.
@@ -2113,6 +2252,15 @@ pub enum PushApp {
     Unknown,
 }
 
+/// Push notification capability advertised by GET /v1/auth/config.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PushConfig {
+    pub mode: PushMode,
+    /// Whether blind push relay delivery is allowed by this server.
+    pub relay_allowed: bool,
+}
+
 /// alert shows a notification. clear removes one shown before with the same collapseId, and is delivered at a lower priority. activity updates the phone's Live Activity named by activityToken, and activity_end ends it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PushKind {
@@ -2124,6 +2272,20 @@ pub enum PushKind {
     Activity,
     #[serde(rename = "activity_end")]
     ActivityEnd,
+    /// A value added after this build, which it cannot act on.
+    #[serde(other)]
+    Unknown,
+}
+
+/// How mobile push notifications are delivered for this server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PushMode {
+    #[serde(rename = "cloud")]
+    Cloud,
+    #[serde(rename = "none")]
+    None,
+    #[serde(rename = "blind_proxy")]
+    BlindProxy,
     /// A value added after this build, which it cannot act on.
     #[serde(other)]
     Unknown,
@@ -2669,6 +2831,8 @@ pub(crate) fn round_trip(name: &str, json: &str) -> Option<super::RoundTrip> {
         "ApiError" => through::<ApiError>(json),
         "ApnsEnvironment" => through::<ApnsEnvironment>(json),
         "ApnsTokenRegistration" => through::<PushTokenRegistration>(json),
+        "AuthConfig" => through::<AuthConfig>(json),
+        "AuthProviderKind" => through::<AuthProviderKind>(json),
         "BillingCatalog" => through::<BillingCatalog>(json),
         "BillingInterval" => through::<BillingInterval>(json),
         "BillingLink" => through::<BillingLink>(json),
@@ -2691,6 +2855,7 @@ pub(crate) fn round_trip(name: &str, json: &str) -> Option<super::RoundTrip> {
         "Channel" => through::<Channel>(json),
         "Checkout" => through::<Checkout>(json),
         "CheckoutRequest" => through::<CheckoutRequest>(json),
+        "ClerkAuthConfig" => through::<ClerkAuthConfig>(json),
         "Currency" => through::<Currency>(json),
         "Device" => through::<Device>(json),
         "DeviceList" => through::<DeviceList>(json),
@@ -2752,6 +2917,8 @@ pub(crate) fn round_trip(name: &str, json: &str) -> Option<super::RoundTrip> {
         "OauthBrokerRevokeRequest" => through::<OauthBrokerRevokeRequest>(json),
         "OauthBrokerTokens" => through::<OauthBrokerTokens>(json),
         "OauthParam" => through::<OauthParam>(json),
+        "OidcAuthConfig" => through::<OidcAuthConfig>(json),
+        "OidcProviderKind" => through::<OidcProviderKind>(json),
         "Org" => through::<Org>(json),
         "OrgAuditAction" => through::<OrgAuditAction>(json),
         "OrgAuditCursor" => through::<OrgAuditCursor>(json),
@@ -2835,7 +3002,9 @@ pub(crate) fn round_trip(name: &str, json: &str) -> Option<super::RoundTrip> {
         "Platform" => through::<Platform>(json),
         "ProjectKey" => through::<ProjectKey>(json),
         "PushApp" => through::<PushApp>(json),
+        "PushConfig" => through::<PushConfig>(json),
         "PushKind" => through::<PushKind>(json),
+        "PushMode" => through::<PushMode>(json),
         "PushPlatform" => through::<PushPlatform>(json),
         "PushRef" => through::<PushRef>(json),
         "PushResult" => through::<PushResult>(json),

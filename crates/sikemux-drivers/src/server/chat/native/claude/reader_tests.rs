@@ -108,13 +108,20 @@ fn terminal_commands_are_left_out_and_mcp_ones_renamed() {
 
 struct CaptureSink {
     updates: Mutex<Vec<(String, Value)>>,
+    compaction_overs: std::sync::atomic::AtomicUsize,
 }
 
 impl CaptureSink {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             updates: Mutex::new(Vec::new()),
+            compaction_overs: std::sync::atomic::AtomicUsize::new(0),
         })
+    }
+
+    fn compaction_over_count(&self) -> usize {
+        self.compaction_overs
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     fn take(&self) -> Vec<(String, Value)> {
@@ -143,7 +150,10 @@ impl super::super::super::session::Told for CaptureSink {
     fn rotates(&self) -> bool {
         false
     }
-    fn compaction_over(&self) {}
+    fn compaction_over(&self) {
+        self.compaction_overs
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
     fn keep_list(&self) -> String {
         String::new()
     }
@@ -357,4 +367,37 @@ fn subagent_tool_result_before_task_started_is_held_not_leaked_to_parent() {
         .filter_map(|(_, update)| update["sessionUpdate"].as_str())
         .collect();
     assert_eq!(sub_updates, ["tool_call", "tool_call_update"]);
+}
+
+#[test]
+fn quiet_compaction_result_without_user_message_uuid_signals_compaction_over() {
+    let capture = CaptureSink::new();
+    let (writer, _input) = super::super::process::Writer::test_pipe();
+    let shared = Arc::new(Mutex::new(Shared::default()));
+    shared.locked().quiet = Some("compact-uuid".to_owned());
+    let mut reader = Reader::new(
+        Sink::new(capture.clone()),
+        Control::new(writer),
+        PathBuf::from("/repo"),
+        "root-session".to_owned(),
+        shared.clone(),
+        Apps::default(),
+    );
+
+    reader.handle(parse_message(json!({
+        "type": "result",
+        "subtype": "success",
+        "is_error": false,
+        "result": "Compacted"
+    })));
+
+    assert!(
+        shared.locked().quiet.is_none(),
+        "quiet compaction state must clear even when Claude omits user_message_uuid"
+    );
+    assert_eq!(
+        capture.compaction_over_count(),
+        1,
+        "compaction_over must be signalled so waiting prompts never stall"
+    );
 }

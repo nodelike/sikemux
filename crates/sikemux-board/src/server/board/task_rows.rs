@@ -13,7 +13,7 @@ pub fn task_rows(core: &Core, folder: &str) -> Vec<TaskRow> {
         return Vec::new();
     };
     (board.cards.iter())
-        .filter(|card| card.listed())
+        .filter(|card| card.listed() && !card.is_quiet_noop())
         .map(|card| row(core, board, card))
         .collect()
 }
@@ -22,16 +22,52 @@ fn row(core: &Core, board: &Board, card: &Card) -> TaskRow {
     let proof = verifier::badge_for_card(board, card);
     let section = section(core, card, proof.as_ref());
     let asked = card.asked.as_ref();
+    let ask_ids = waiting_asks(core, card);
+    let needs_you = waits_on_person(core, card);
+    let (standing, trigger_count, rule_count, suggested_rule_count) =
+        standing_view(core, board, card);
     let title = (asked.and_then(|asked| asked.name.clone()))
         .or_else(|| display_title(core, board, card))
         .unwrap_or_else(|| card.title.clone());
+    let summary = {
+        let text = one_line(&card.details);
+        (!text.is_empty()).then(|| clipped(&text, LISTED_TEXT_CHARS))
+    };
+    let result = card
+        .result
+        .as_deref()
+        .map(one_line)
+        .filter(|text| !text.is_empty())
+        .map(|text| clipped(&text, LISTED_TEXT_CHARS));
+    let group = card
+        .group
+        .as_deref()
+        .map(one_line)
+        .filter(|text| !text.is_empty());
+    let stage = card
+        .stage
+        .as_deref()
+        .map(one_line)
+        .filter(|text| !text.is_empty());
+    let external_url = (card.pulls.iter().rev())
+        .find(|pull| pull.state == PullState::Open)
+        .or_else(|| card.pulls.last())
+        .map(|pull| pull.url.as_str())
+        .or_else(|| {
+            card.ticket
+                .as_ref()
+                .and_then(|ticket| ticket.url.as_deref())
+        })
+        .map(str::trim)
+        .filter(|url| url.starts_with("https://") || url.starts_with("http://"))
+        .map(str::to_owned);
     TaskRow {
         of: TaskOf::Task { id: card.id },
         section,
         title,
-        fact: Some(fact(card, section)),
+        fact: Some(fact(card, section, standing.as_ref())),
         holder: holder_of(core, card),
-        since: since(card, section),
+        since: since(card, section, standing.as_ref()),
         dropped: card.dropped.as_ref().map(|dropped| TaskDropped {
             by: match &dropped.by {
                 DroppedBy::Agent { id, name } => {
@@ -47,6 +83,20 @@ fn row(core: &Core, board: &Board, card: &Card) -> TaskRow {
         }),
         asked: asked.is_some(),
         proof,
+        task_id: Some(card.id),
+        work_id: Some(format!("#{}", card.id)),
+        ask_ids,
+        needs_you,
+        lifecycle: card.lifecycle,
+        standing,
+        trigger_count,
+        rule_count,
+        suggested_rule_count,
+        summary,
+        result,
+        group,
+        stage,
+        external_url,
     }
 }
 
@@ -71,7 +121,13 @@ fn section(core: &Core, card: &Card, proof: Option<&ProofBadge>) -> TaskSection 
         } else {
             TaskSection::Finished
         }
-    } else if card.status == CardStatus::Progress || holder(core, card).is_some() {
+    } else if card.is_standing() {
+        TaskSection::Standing
+    } else if live_holder(core, card).is_some()
+        || (card.status == CardStatus::Progress
+            && card.asked.is_none()
+            && card.owner_id().is_none())
+    {
         TaskSection::Moving
     } else {
         TaskSection::Queued
@@ -84,9 +140,16 @@ fn nobody_since(card: &Card) -> u64 {
         .unwrap_or(card.updated_at)
 }
 
-fn since(card: &Card, section: TaskSection) -> u64 {
+fn since(
+    card: &Card,
+    section: TaskSection,
+    standing: Option<&sikemux_view::work::StandingSummary>,
+) -> u64 {
     match section {
         TaskSection::Dropped => card.ended_at(),
+        TaskSection::Standing => standing
+            .and_then(|summary| summary.last_run_at)
+            .unwrap_or(card.updated_at),
         TaskSection::Moving => card.acted_at.max(card.at),
         TaskSection::Queued => nobody_since(card),
         TaskSection::ForYou
@@ -96,7 +159,42 @@ fn since(card: &Card, section: TaskSection) -> u64 {
     }
 }
 
-fn fact(card: &Card, section: TaskSection) -> TaskFact {
+fn fact(
+    card: &Card,
+    section: TaskSection,
+    standing: Option<&sikemux_view::work::StandingSummary>,
+) -> TaskFact {
+    if section == TaskSection::Standing {
+        if card.status == CardStatus::Paused {
+            return TaskFact::Paused {
+                since: standing
+                    .and_then(|summary| summary.paused_at)
+                    .unwrap_or(card.updated_at),
+            };
+        }
+        if let Some(summary) = standing {
+            if let Some(at) = summary.last_run_at {
+                return TaskFact::LastRun {
+                    at,
+                    outcome: summary
+                        .last_run_outcome
+                        .unwrap_or(sikemux_view::work::RunOutcome::AutoHandled),
+                    summary: summary.last_run_summary.clone(),
+                };
+            }
+            if let Some(at) = summary.next_run_at {
+                return TaskFact::NextRun { at };
+            }
+            return TaskFact::StandingStats {
+                runs_30d: summary.runs_30d,
+                auto_handled_30d: summary.auto_handled_30d,
+            };
+        }
+        return TaskFact::StandingStats {
+            runs_30d: 0,
+            auto_handled_30d: 0,
+        };
+    }
     if section == TaskSection::Queued {
         return TaskFact::NobodySince {
             at: nobody_since(card),
@@ -136,10 +234,15 @@ fn fact(card: &Card, section: TaskSection) -> TaskFact {
 }
 
 fn holder_of(core: &Core, card: &Card) -> Option<TaskHolder> {
-    let agent_id = (card.asked.as_ref())
-        .and_then(|asked| asked.owners.last())
-        .map(|owner| owner.agent.as_str())
-        .or_else(|| card.owner_id())?;
+    let is_active = card.status != CardStatus::Done && card.dropped.is_none();
+    let agent_id = if is_active {
+        live_holder(core, card)?
+    } else {
+        (card.asked.as_ref())
+            .and_then(|asked| asked.owners.last())
+            .map(|owner| owner.agent.as_str())
+            .or_else(|| card.owner_id())?
+    };
     let name = match card.owner_id() == Some(agent_id) {
         true => card.owner_name(core),
         false => core.names().name(agent_id),

@@ -805,7 +805,7 @@ impl Workbench {
             .unwrap_or_default()
             .to_owned();
         if !sikemux_pages::is_page_id(&id) {
-            return answer(Err("that is not a page the core keeps".into()));
+            return answer(Err("invalid artifact id".into()));
         }
         let title = request
             .params
@@ -857,6 +857,7 @@ impl Workbench {
         let preserve_tab_id = plan.preserve_active.then_some(active_tab_id).flatten();
         let update_existing_only = plan.update_existing_only;
         let shut = update_existing_only && !desk_open;
+        let dark = crate::theme::Tokens::get(cx).dark;
         let desks = self.desks.read(cx);
         let files = desks.page_files.clone();
         let told = desks.told.clone();
@@ -919,9 +920,39 @@ impl Workbench {
                 let shut =
                     shut || matches!(outcome, Some(sikemux_browser::ArtifactOutcome::Skipped));
                 if !picture {
+                    if let Some(path) = page.path.clone().filter(|path| path.is_file()) {
+                        let media = page.media.clone().filter(|media| media.is_dir());
+                        let written_in = page.written_in.clone();
+                        let engine = engine.clone();
+                        let id = id.clone();
+                        tokio::spawn(async move {
+                            if let Ok(jpeg) = engine
+                                .artifact_card_file_jpeg(
+                                    &path,
+                                    media.as_deref(),
+                                    written_in.as_deref(),
+                                )
+                                .await
+                            {
+                                if engine.dark_pages() == dark {
+                                    let _ = tokio::task::spawn_blocking(move || {
+                                        crate::pages::save_card_picture(&id, dark, &jpeg);
+                                    })
+                                    .await;
+                                }
+                            }
+                        });
+                    }
                     return Ok(json!({ "shut": shut }));
                 }
-                let taken = engine.artifact_picture(&agent, &url).await.ok();
+                let taken = engine.artifact_card_jpeg(&agent, &url).await.ok();
+                if let Some(jpeg) = taken.as_ref().filter(|_| engine.dark_pages() == dark) {
+                    let (id, jpeg) = (id.clone(), jpeg.clone());
+                    let _ = tokio::task::spawn_blocking(move || {
+                        crate::pages::save_card_picture(&id, dark, &jpeg);
+                    })
+                    .await;
+                }
                 let picture = taken.and_then(|taken| crate::chat::page::thumbnail(&taken));
                 Ok(json!({ "picture": picture, "shut": shut }))
             };
@@ -1069,11 +1100,9 @@ impl Workbench {
 }
 
 impl Workbench {
-    /// Starts a chat in the project in front, or in the one picked when no project is in front,
-    /// or on an SSH host's strip opens its Install Sikemux pane.
+    /// Starts a chat in the project in front, or in the one picked when no project is in front.
     pub fn new_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.strip() {
-            Some(Strip::Host(alias)) => self.open_install_pane(&alias),
             Some(Strip::Project(project)) => self.start_chat_in(&project, window, cx),
             _ => self.pick_project(crate::pickers::picker::ThenPicked::StartChat, window, cx),
         }
@@ -1650,6 +1679,9 @@ mod tests {
             host_kind: Default::default(),
             attention: None,
             swarm_safety: None,
+            shed: None,
+            voice_call: None,
+            thoughts_need_you: 0,
         }
     }
 

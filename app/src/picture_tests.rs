@@ -378,3 +378,58 @@ fn media_reply_overlay_click_stops_propagation_to_tile(cx: &mut TestAppContext) 
     cx.run_until_parked();
     assert_eq!(expanded.load(Ordering::Relaxed), 1);
 }
+
+#[test]
+fn sharp_raster_preserves_thin_vertical_stems_at_1x_and_2x() {
+    assert_eq!(target_size(512, 512, 14, true), Some((14, 14)));
+    assert_eq!(target_size(600, 200, 14, true), Some((42, 14)));
+    assert_eq!(target_size(600, 200, 14, false), Some((14, 5)));
+    assert_eq!(target_size(16, 16, 28, false), None);
+
+    // Reproduce a 512x512 mark whose 30px vertical stems sit at x=130..160 and x=352..382,
+    // completely between 14px bilinear sample centers (128.0 / 164.57 and 347.43 / 384.0).
+    let mut canvas = image::RgbaImage::new(512, 512);
+    for y in 96..416 {
+        for x in (130..160).chain(352..382) {
+            canvas.put_pixel(x, y, image::Rgba([255, 255, 255, 255]));
+        }
+    }
+    let mut encoded = Vec::new();
+    image::DynamicImage::ImageRgba8(canvas)
+        .write_to(
+            &mut std::io::Cursor::new(&mut encoded),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+
+    for side in [14u32, 28u32] {
+        let rendered =
+            render_raster_at(&encoded, Some(image::ImageFormat::Png), side, true).unwrap();
+        assert_eq!(
+            rendered.size(0),
+            size(DevicePixels(side as i32), DevicePixels(side as i32))
+        );
+        let bytes = rendered.as_bytes(0).unwrap();
+        let row = (side / 2) as usize;
+        let pixel = |col: usize| {
+            let i = (row * side as usize + col) * 4;
+            (bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]) // BGRA
+        };
+        let half = (side / 2) as usize;
+        let left_peak = (0..half).map(&pixel).max_by_key(|p| p.3).unwrap();
+        let right_peak = (half..side as usize)
+            .map(pixel)
+            .max_by_key(|p| p.3)
+            .unwrap();
+        for (label, peak) in [("left", left_peak), ("right", right_peak)] {
+            assert!(
+                peak.3 >= 100,
+                "{label} vertical stem vanished at {side}px: bgra={peak:?}"
+            );
+            assert!(
+                peak.0 >= 245 && peak.1 >= 245 && peak.2 >= 245,
+                "{label} stem suffered dark-alpha fringing at {side}px: bgra={peak:?}"
+            );
+        }
+    }
+}

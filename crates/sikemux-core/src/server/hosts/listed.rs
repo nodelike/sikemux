@@ -1,18 +1,16 @@
-//! The Hosts group every client shows: the hosts linked with this one, and
-//! the SSH hosts a terminal is open to, each with how it is reached.
+//! The hosts linked with this one, each with how it is reached, and the SSH hosts the person
+//! asked to set up.
 
 use crate::server::changed::ChangedCore;
 use crate::server::changed::What;
 use crate::server::hosts::install::SetupRowExt;
 use crate::server::parts::Parts;
 use crate::server::remote_state::RemoteParts;
-use crate::server::ServerCore;
 pub use sikemux_calls::hosts::{HostRow, Reach};
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 
 use sikemux_process::sync::Locked;
-use sikemux_pty::shell_protocol::SshLink;
 use sikemux_view::device::HostKind;
 
 use super::super::access::Peer;
@@ -20,8 +18,8 @@ use super::super::changed::Topic;
 use super::super::Core;
 
 /// One row per host: the hosts linked with this one in the order they were linked, each with
-/// the SSH host it is reached at from here, then the SSH hosts a terminal is open to or a set-up
-/// runs on, by alias, one row for each host they reach.
+/// the SSH host it is reached at from here, then the SSH hosts being set up, by alias, one row
+/// for each host they reach.
 pub(crate) fn rows(core: &Core) -> Vec<HostRow> {
     rows_inner(core, true)
 }
@@ -37,7 +35,6 @@ fn rows_inner(core: &Core, trigger_probes: bool) -> Vec<HostRow> {
         core.hosts().wake.now();
     }
     let links = core.remote().links();
-    let links_moved = trigger_probes && forget_unlinked(core, &links);
     let installed = core.hosts().installed.locked().clone();
     let listening = core.remote().endpoint().is_some();
     let mut setups: BTreeMap<String, super::install::SetupRow> =
@@ -75,23 +72,14 @@ fn rows_inner(core: &Core, trigger_probes: bool) -> Vec<HostRow> {
         })
         .collect();
     let mut open: BTreeMap<String, Reach> = BTreeMap::new();
-    for (alias, setup) in &setups {
-        open.insert(alias.clone(), setup.reach());
-    }
-    for (alias, link) in core.ssh_links() {
+    for alias in super::probe::asked(core) {
         if rows.iter().any(|row| row.ssh.as_deref() == Some(&alias)) {
             continue;
         }
-        let reach = match link {
-            Some(SshLink::Connected) => Reach::Connected,
-            Some(SshLink::Connecting) => Reach::Connecting,
-            Some(SshLink::Disconnected) => Reach::Failed,
-            None => Reach::Away,
-        };
-        let best = open.entry(alias).or_insert(reach);
-        if rank(reach) > rank(*best) {
-            *best = reach;
-        }
+        open.insert(alias, Reach::Away);
+    }
+    for (alias, setup) in &setups {
+        open.insert(alias.clone(), setup.reach());
     }
     // Each alias that reaches a host already listed folds into its row, with its set-up.
     let mut reached: BTreeMap<String, usize> = rows
@@ -127,18 +115,12 @@ fn rows_inner(core: &Core, trigger_probes: bool) -> Vec<HostRow> {
             ssh: Some(alias.clone()),
         };
         answered(&mut row, super::probe::answer(core, &alias));
-        asking.push(alias);
         rows.push(row);
     }
     if trigger_probes {
         if let Some(core) = core.arc() {
-            let why = if links_moved {
-                super::probe::Why::Changed
-            } else {
-                super::probe::Why::Shown
-            };
             for alias in asking {
-                super::probe::ask(&core, &alias, why);
+                super::probe::ask(&core, &alias, super::probe::Why::Shown);
             }
         }
     }
@@ -152,40 +134,6 @@ fn answered(row: &mut HostRow, answer: super::probe::Answer) {
             row.set_up = found.set_up();
         }
         super::probe::Answer::Unanswered(unanswered) => row.unanswered = Some(unanswered),
-    }
-}
-
-/// Drops the SSH hosts of hosts no longer linked, and says whether the links moved since the
-/// hosts were last listed.
-fn forget_unlinked(core: &Core, links: &[super::super::remote::StoredLink]) -> bool {
-    let now: Vec<String> = links.iter().map(|link| link.id.clone()).collect();
-    let before = core.hosts().listed_links.locked().replace(now.clone());
-    let Some(before) = before else {
-        return false;
-    };
-    if before == now {
-        return false;
-    }
-    let save = {
-        let mut installed = core.hosts().installed.locked();
-        let count = installed.len();
-        installed.retain(|key, _| now.contains(key) || !before.contains(key));
-        (installed.len() != count)
-            .then(|| core.hosts().installed_kept.prepare(&*installed))
-            .flatten()
-    };
-    if let Some(save) = save {
-        save.write_blocking();
-    }
-    true
-}
-
-fn rank(reach: Reach) -> u8 {
-    match reach {
-        Reach::Away => 0,
-        Reach::Failed => 1,
-        Reach::Connecting => 2,
-        Reach::Connected => 3,
     }
 }
 

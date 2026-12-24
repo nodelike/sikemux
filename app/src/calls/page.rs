@@ -11,6 +11,7 @@ mod story;
 mod work;
 
 pub(super) use chat_rows::{chat_fold, chat_row, RowFrame};
+pub(crate) use snooze::next_deck_until;
 pub(super) use work::{work_files, work_stands, work_tag};
 
 use std::rc::Rc;
@@ -23,7 +24,7 @@ use super::*;
 use actions::{deck_actions, names_simulator};
 use header::{carousel_arrow, detail_header, list_header};
 use queue::queue_list;
-use snooze::{next_deck_until, snooze_dropdown};
+use snooze::snooze_dropdown;
 use story::story_card;
 
 const ARTIFACT_FOOT_WIDTH: f32 = 720.;
@@ -620,6 +621,12 @@ impl Render for Foot {
             Some((owner, view))
         });
         let Some((owner, view)) = made.ok().flatten() else {
+            let _ = self.bench.update(cx, |bench, cx| {
+                bench.with_engine(cx, |engine| {
+                    engine.set_foot(&self.agent, None);
+                    Ok(())
+                });
+            });
             return div().into_any_element();
         };
         let column = composer_column(&owner, view, &self.bench, cx);
@@ -631,14 +638,19 @@ impl Render for Foot {
             .bottom_0()
             .px(px(SIDE) - theme::SPACE_4)
             .on_children_prepainted(move |bounds, _, cx| {
-                let height = bounds
-                    .first()
-                    .map_or(0., |column| column.size.height.into());
+                let rect = bounds.first().map(|column| {
+                    (
+                        f64::from(column.origin.x),
+                        f64::from(column.origin.y),
+                        f64::from(column.size.width),
+                        f64::from(column.size.height),
+                    )
+                });
                 let Some(bench) = bench.upgrade() else {
                     return;
                 };
                 bench.read(cx).with_engine(cx, |engine| {
-                    engine.set_foot(&agent, height);
+                    engine.set_foot(&agent, rect);
                     Ok(())
                 });
             })
@@ -709,18 +721,20 @@ pub(crate) fn composer_column(
         .mx_auto()
         .flex()
         .flex_col()
-        .child(div().occlude().child(composer));
+        .child(composer);
     takes_files(stack, owner, words, bench, cx)
 }
 
-fn takes_files(
+/// Occludes drop targets behind `area` (such as the desk's open-file drop) while keeping `area`
+/// itself hovered so dropped files attach to `owner`'s composer.
+pub(crate) fn takes_files(
     area: gpui_kit::Div,
     owner: &str,
     words: &'static str,
     bench: &WeakEntity<Workbench>,
     cx: &mut App,
 ) -> AnyElement {
-    let area = crate::chat::takes_drops(area, owner, bench.clone());
+    let area = crate::chat::takes_drops(area.occlude(), owner, bench.clone());
     area.when(cx.has_active_drag(), |area| {
         let hint = bench
             .upgrade()

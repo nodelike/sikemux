@@ -70,7 +70,7 @@ class MarkdownInlineTest {
         val built = buildInline(nodes)
 
         assertEquals(3, built.inlines.size)
-        assertEquals(3, built.annotated.text.count { it == '\uFFFC' })
+        assertEquals(2, built.annotated.text.count { it == '\uFFFC' })
         assertTrue(built.annotated.text.contains("PR #123"))
         assertTrue(built.annotated.text.contains("build.gradle.kts"))
         assertTrue(built.annotated.text.contains("crash-shot.png"))

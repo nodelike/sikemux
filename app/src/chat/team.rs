@@ -95,7 +95,12 @@ pub(super) fn head(
     looks: &Drawn,
     cx: &mut App,
 ) -> AnyElement {
-    let pill = (line.latest.as_ref())
+    let detail = super::detail::current(cx);
+    let quiet = detail == sikemux_view::prefs::ChatDetail::Quiet && !open;
+    let default_open = detail == sikemux_view::prefs::ChatDetail::Full;
+    let pill = (!quiet)
+        .then_some(line.latest.as_ref())
+        .flatten()
         .filter(|said| !said.agent_id.is_empty())
         .and_then(|said| {
             let bench = looks.bench.upgrade()?;
@@ -114,12 +119,13 @@ pub(super) fn head(
                 cx,
             ))
         });
-    let words = match (&pill, &line.latest) {
-        (None, Some(said)) => format!("@{}: {}", said.name, said.text),
-        (Some(_), Some(said)) => said.text.clone(),
-        (_, None) => String::new(),
+    let words = match (quiet, &pill, &line.latest) {
+        (true, _, Some(said)) => format!("@{} · {}", said.name, said.text),
+        (false, None, Some(said)) => format!("@{}: {}", said.name, said.text),
+        (false, Some(_), Some(said)) => said.text.clone(),
+        (_, _, None) => String::new(),
     };
-    let alone = pill.is_some() && line.agents.len() == 1 && line.more == 0;
+    let alone = quiet || (pill.is_some() && line.agents.len() == 1 && line.more == 0);
     let marks = (line.agents.iter())
         .filter(|_| !alone)
         .map(|agent| looks.mark_of(&agent.agent_id, &agent.cli, MARK, cx))
@@ -136,30 +142,38 @@ pub(super) fn head(
         self::line(&format!("team:{id}"), open, looks)
             .clicks(move |_, _, cx| {
                 let id = toggled.clone();
-                toggle(cx, &move |reading| reading.toggle_team(&id));
+                toggle(cx, &move |reading| {
+                    reading.toggle_team_with(&id, default_open)
+                });
+            })
+            .when(!marks.is_empty() || (!quiet && line.more > 0), |row| {
+                row.child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(SPACE_0)
+                        .children(marks)
+                        .when(line.more > 0, |marks| {
+                            marks.child(
+                                div()
+                                    .ml(SPACE_0)
+                                    .text_size(crate::theme::ui_text(TEXT_2XS))
+                                    .text_color(looks.quiet)
+                                    .child(format!("+{}", line.more)),
+                            )
+                        }),
+                )
             })
             .child(
                 div()
                     .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap(SPACE_0)
-                    .children(marks)
-                    .when(line.more > 0, |marks| {
-                        marks.child(
-                            div()
-                                .ml(SPACE_0)
-                                .text_size(crate::theme::ui_text(TEXT_2XS))
-                                .text_color(looks.quiet)
-                                .child(format!("+{}", line.more)),
-                        )
-                    }),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(looks.ink)
+                    .font_weight(if quiet {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::SEMIBOLD
+                    })
+                    .text_color(if quiet { looks.quiet } else { looks.ink })
                     .child(count),
             )
             .children(pill)
@@ -168,13 +182,13 @@ pub(super) fn head(
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_color(looks.quiet)
+                    .text_color(if quiet { looks.faint } else { looks.quiet })
                     .child(words),
             )
             .children(line.took.map(|took| {
                 div()
                     .flex_none()
-                    .text_color(looks.quiet)
+                    .text_color(if quiet { looks.faint } else { looks.quiet })
                     .child(elapsed(took))
             }))
     };

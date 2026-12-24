@@ -269,10 +269,12 @@ pub fn prompt(
         None => uuid::Uuid::now_v7().to_string(),
     };
     mentions::fill(core, agent_id, &mut context);
-    super::side::tell(core, agent_id, &mut context);
+    if !super::prompt::is_command(&text) {
+        super::side::tell(core, agent_id, &mut context);
+    }
     (core.chat_above().messages_worked)(core, agent_id);
-    (core.chat_above().messages_person_wrote)(core, agent_id);
     if whose.person {
+        (core.chat_above().messages_person_wrote)(core, agent_id);
         let words = context.first().map(|context| context.title.as_str());
         let title = feed::title(if text.trim().is_empty() {
             words.unwrap_or_default()
@@ -282,15 +284,19 @@ pub fn prompt(
         crate::server::workspace::retitle(core, agent_id, title, true);
     }
     let chat = core.chats().running(agent_id)?;
-    context.extend((core.chat_above().board_take_note)(core, agent_id));
-    if whose.person {
-        context.extend((core.chat_above().questions_open_calls)(core, agent_id));
+    // A slash command only works as the whole prompt, so it goes without these notes.
+    if !super::prompt::is_command(&text) {
+        context.extend((core.chat_above().board_take_note)(core, agent_id));
+        if whose.person {
+            context.extend((core.chat_above().questions_open_calls)(core, agent_id));
+        }
+        context.extend((core.chat_above().memory_take_removed)(core, agent_id));
+        context.extend(mentions::quoted_terminals(core, &text));
+        context.extend(
+            (core.chat_above().turn_state_now)(core, agent_id)
+                .and_then(|turn| (core.chat_above().turn_told)(&turn)),
+        );
     }
-    context.extend((core.chat_above().memory_take_removed)(core, agent_id));
-    context.extend(
-        (core.chat_above().turn_state_now)(core, agent_id)
-            .and_then(|turn| (core.chat_above().turn_told)(&turn)),
-    );
     // The agent reads it only once it has started, which takes seconds, so the person
     // sees it sent now.
     chat.note_message_waiting();
@@ -346,7 +352,10 @@ pub async fn steer(
     shown: bool,
 ) -> CoreResult<native::Steered> {
     mentions::fill(core, agent_id, &mut context);
-    (core.chat_above().messages_person_wrote)(core, agent_id);
+    context.extend(mentions::quoted_terminals(core, &text));
+    if whose.person {
+        (core.chat_above().messages_person_wrote)(core, agent_id);
+    }
     let (reply, answer) = oneshot::channel();
     core.chats().running(agent_id)?.send(ChatCommand::Steer {
         text,
@@ -435,12 +444,34 @@ async fn tell_sleeping(core: &Arc<Core>, agent_id: &str, before: Option<&str>, t
         ChatEventKind::SessionUpdate,
         serde_json::json!({ "sessionId": agent_id, "update": notice }),
     );
+    if let Some(agent) = core.workspaces().agent(agent_id) {
+        let existing = feed.config_options();
+        if !existing
+            .as_ref()
+            .is_some_and(|opts| crate::acp::pickers::options_offer_any(opts, "model"))
+        {
+            if let Some(hydrated) = super::offers::sleeping_options(core, &agent, existing.as_ref())
+            {
+                let session = agent.resume_id.unwrap_or_else(|| agent_id.to_owned());
+                feed.emit(
+                    ChatEventKind::SessionUpdate,
+                    serde_json::json!({
+                        "sessionId": session,
+                        "update": {
+                            "sessionUpdate": UpdateKind::ConfigOptionUpdate,
+                            "configOptions": hydrated,
+                        },
+                    }),
+                );
+            }
+        }
+    }
     let _ = tokio::task::spawn_blocking(move || feed.rest()).await;
 }
 
 const MOVE_ANSWERED_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
 
-async fn send_switch(core: &Core, agent_id: &str, account: ChatAccount) -> CoreResult<()> {
+async fn send_switch(core: &Arc<Core>, agent_id: &str, account: ChatAccount) -> CoreResult<()> {
     let Some(chat) = core.chats().get(agent_id) else {
         return Ok(());
     };
@@ -455,6 +486,7 @@ async fn send_switch(core: &Core, agent_id: &str, account: ChatAccount) -> CoreR
             super::offers::tell_update(&chat, rebind::switch_notice(&launch, &account, "chosen"));
         }
         chat.set_current(rebind::on_account(chat.provider(), &launch, &account));
+        super::offers::offer_options(core, &chat);
         return Ok(());
     }
     let (moved, answered) = tokio::sync::oneshot::channel();
@@ -628,7 +660,7 @@ pub async fn authenticate(core: &Core, agent_id: &str, method_id: String) -> Cor
 }
 
 pub async fn set_config(
-    core: &Core,
+    core: &Arc<Core>,
     agent_id: &str,
     config_id: String,
     value: String,
@@ -636,6 +668,7 @@ pub async fn set_config(
     bounded_text("config id", &config_id, 256)?;
     bounded_text("config value", &value, 4096)?;
     let Ok(chat) = core.chats().running(agent_id) else {
+        unshelve(core, agent_id, None).await;
         return choose_while_asleep(core, agent_id, &config_id, value);
     };
     if chat.unstarted() {

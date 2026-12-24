@@ -418,3 +418,130 @@ async fn full_session_find_handles_large_plain_and_compressed_history() {
         "[bench] 500 turns ({expected_hits} hits): plain={plain_elapsed:?} ({plain_calls} calls), compressed={zst_elapsed:?} ({zst_calls} calls), miss={miss_elapsed:?}"
     );
 }
+
+#[tokio::test]
+async fn emit_with_gifs_strips_tags_without_emitting_when_disabled() {
+    let chunk = |text: &str| {
+        update(
+            "s",
+            json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": text } }),
+        )
+    };
+
+    let disabled = Feed::new("agent-org".into(), PermissionMode::Auto, None);
+    assert!(disabled
+        .emit_with_gifs(
+            ChatEventKind::SessionUpdate,
+            chunk("Shipped! [gif: celebration] Next step."),
+            false,
+        )
+        .is_empty());
+    assert!(disabled
+        .emit_with_gifs(ChatEventKind::SessionUpdate, chunk(" [gi"), false)
+        .is_empty());
+    assert!(disabled.has_pending_gif());
+    assert!(disabled
+        .emit_with_gifs(
+            ChatEventKind::SessionUpdate,
+            chunk("f: fist pump] Done"),
+            false
+        )
+        .is_empty());
+    assert!(!disabled.has_pending_gif());
+
+    {
+        let mut inner = disabled.inner.lock().unwrap();
+        let gif_events = inner
+            .replay
+            .fold_events()
+            .iter()
+            .filter(|(_, _, ev)| ev.kind == ChatEventKind::Gif)
+            .count();
+        assert_eq!(gif_events, 0);
+        let view = disabled.fold(&mut inner).view(false);
+        let text: String = view
+            .rows
+            .iter()
+            .flat_map(|row| row.parts.iter())
+            .filter_map(|part| match part {
+                sikemux_view::chat::ChatPart::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(!text.contains("[gif:"));
+        assert_eq!(text, "Shipped! Next step. Done");
+    }
+
+    let enabled = Feed::new("agent-personal".into(), PermissionMode::Auto, None);
+    let asks = enabled.emit_with_gifs(
+        ChatEventKind::SessionUpdate,
+        chunk("Shipped! [gif: celebration]"),
+        true,
+    );
+    assert_eq!(asks.len(), 1);
+    assert_eq!(asks[0].ask, "celebration");
+    let inner = enabled.inner.lock().unwrap();
+    let gif_events = inner
+        .replay
+        .fold_events()
+        .iter()
+        .filter(|(_, _, ev)| ev.kind == ChatEventKind::Gif)
+        .count();
+    assert_eq!(gif_events, 1);
+}
+
+#[tokio::test]
+async fn feed_handover_preserves_queued_messages_and_restore_queued_keeps_order() {
+    use super::super::queue::Queued;
+    use super::super::Whose;
+
+    let feed = Feed::new("worker-1".into(), PermissionMode::WorkspaceWrite, None);
+    let q1 = Queued::new(
+        Some("q1".into()),
+        "first typed message".into(),
+        vec!["/tmp/a.txt".into()],
+        Vec::new(),
+        Whose::PERSON,
+    );
+    let q2 = Queued::new(
+        Some("q2".into()),
+        "second typed message".into(),
+        Vec::new(),
+        Vec::new(),
+        Whose::PERSON,
+    );
+    assert!(feed.enqueue(q1));
+    assert!(feed.enqueue(q2));
+    assert!(feed.has_queued());
+
+    let (state, _) = feed.release().expect("release feed");
+    let round_tripped: FeedState =
+        serde_json::from_value(serde_json::to_value(&state).expect("serialize FeedState"))
+            .expect("deserialize FeedState");
+    let restored = Feed::restored("worker-1".into(), round_tripped);
+    assert!(restored.has_queued());
+
+    let taken = restored.take_queued(None);
+    assert_eq!(taken.len(), 2);
+    assert_eq!(taken[0].id, "q1");
+    assert_eq!(taken[0].text, "first typed message");
+    assert_eq!(taken[0].paths, ["/tmp/a.txt"]);
+    assert!(taken[0].whose.person);
+    assert_eq!(taken[1].id, "q2");
+    assert_eq!(taken[1].text, "second typed message");
+    assert!(taken[1].whose.person);
+    assert!(!restored.has_queued());
+
+    // Restoring failed-to-send queued messages puts them back ahead of any newer queued message.
+    assert!(restored.enqueue(Queued::new(
+        Some("q3".into()),
+        "third typed message".into(),
+        Vec::new(),
+        Vec::new(),
+        Whose::PERSON,
+    )));
+    restored.restore_queued(taken);
+    let ordered = restored.take_queued(None);
+    let ids: Vec<&str> = ordered.iter().map(|item| item.id.as_str()).collect();
+    assert_eq!(ids, ["q1", "q2", "q3"]);
+}

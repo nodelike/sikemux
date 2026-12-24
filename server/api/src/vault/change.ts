@@ -15,8 +15,8 @@ import { audit } from "../audit.ts";
 import type { Tables } from "../db.ts";
 import { signedByBase64Url, vaultPqKeyMessage } from "../devices/signature.ts";
 import { appendEvent } from "../events/log.ts";
+import type { ServerExtension } from "../extension.ts";
 import { ApiFailure, badRequest, notFound } from "../http.ts";
-import { vaultChanged } from "../orgvault/change.ts";
 import { ENTRY_COLUMNS, toEntry } from "./state.ts";
 
 const MAX_ENTRIES = 500;
@@ -141,6 +141,7 @@ export async function setVaultPqKey(
   db: Kysely<Tables>,
   { userId, hostKey }: Asker,
   { pqKey, signature }: VaultPqKeyPut,
+  extension?: ServerExtension,
 ): Promise<void> {
   if (!signedByBase64Url(hostKey, vaultPqKeyMessage(hostKey, pqKey), signature))
     throw badRequest("The ML-KEM-768 key signature does not match this host.");
@@ -170,13 +171,7 @@ export async function setVaultPqKey(
       .where("user_id", "=", userId)
       .execute();
     await appendEvent(trx, { userId, type: "vault.changed" });
-    const orgVaults = await trx
-      .selectFrom("org_users")
-      .innerJoin("org_vaults", "org_vaults.org_id", "org_users.org_id")
-      .select("org_users.org_id")
-      .where("org_users.user_id", "=", userId)
-      .execute();
-    for (const { org_id } of orgVaults) await vaultChanged(trx, org_id);
+    await extension?.onHostPqKeyChanged?.(trx, userId);
     await audit(trx, {
       userId,
       actor: `device:${hostKey}`,

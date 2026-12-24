@@ -19,7 +19,8 @@ use tokio::sync::{mpsc, Semaphore};
 use tokio::task::JoinSet;
 
 use super::seal::{self, AssetSeal, Seal, CHUNK_PLAIN_BYTES};
-use crate::server::account::api::{host_send_any, retry_after, Upload};
+use crate::server::account::api::{host_send_any_on, retry_after, Upload};
+use crate::server::registry::ServerContext;
 use crate::server::remote_state::RemoteParts;
 use crate::server::{Core, CoreError, CoreResult};
 
@@ -119,6 +120,11 @@ pub fn url(id: &str, key: &str) -> String {
     format!("{}/p/{id}#{key}", crate::accounts::app_base())
 }
 
+/// Where a viewer opens a page shared through a specific `server`.
+pub fn url_on(server: &ServerContext, id: &str, key: &str) -> String {
+    format!("{}/p/{id}#{key}", server.app_origin())
+}
+
 /// Opens a sealed single-blob page payload using its link `id` and `#<key>` fragment.
 pub fn open_sealed(id: &str, key: &str, sealed: &str) -> Option<Vec<u8>> {
     Seal::new(id, key)?.open(sealed)
@@ -140,15 +146,27 @@ fn encoded(words: &str) -> String {
         .collect()
 }
 
-/// Puts `html` under link `id`, replacing what it showed before.
+/// Puts `html` under link `id` on the primary server, replacing what it showed before.
 pub async fn put(
     core: &Core,
+    link: (&str, &str),
+    title: &str,
+    html: &str,
+    sharing: Sharing,
+) -> Result<(), PutError> {
+    let server = core.servers().primary();
+    put_on(&server, link, title, html, sharing).await
+}
+
+/// Puts `html` under link `id` strictly through `server`.
+pub async fn put_on(
+    server: &ServerContext,
     (id, key): (&str, &str),
     title: &str,
     html: &str,
     sharing: Sharing,
 ) -> Result<(), PutError> {
-    if core.remote().signed_in_api().is_none() {
+    if server.remote.signed_in_api().is_none() {
         return Err(PutError::SignedOut);
     }
     let seal = Seal::new(id, key)
@@ -172,7 +190,7 @@ pub async fn put(
             let short: String = kind.chars().take(KIND_CHARS).collect();
             headers.push(("x-page-kind", encoded(&short)));
         }
-        let name = core.account().shown().and_then(|person| person.name);
+        let name = server.account.shown().and_then(|person| person.name);
         if let Some(name) = name.filter(|name| !name.contains('@')) {
             headers.push(("x-page-shared-by", encoded(&name)));
         }
@@ -182,19 +200,25 @@ pub async fn put(
         content_type: "application/octet-stream".into(),
         headers,
     };
-    let response =
-        match host_send_any(core, Method::PUT, &format!("/v1/pages/{id}"), Some(upload)).await {
-            Ok(response) => response,
-            Err(error) if error.is_unreachable() => {
-                return Err(PutError::Transient {
-                    message: error.message,
-                    retry_after: None,
-                    unreachable: true,
-                });
-            }
-            Err(_) if core.remote().signed_in_api().is_none() => return Err(PutError::SignedOut),
-            Err(error) => return Err(PutError::Refused(error.message)),
-        };
+    let response = match host_send_any_on(
+        server,
+        Method::PUT,
+        &format!("/v1/pages/{id}"),
+        Some(upload),
+    )
+    .await
+    {
+        Ok(response) => response,
+        Err(error) if error.is_unreachable() => {
+            return Err(PutError::Transient {
+                message: error.message,
+                retry_after: None,
+                unreachable: true,
+            });
+        }
+        Err(_) if server.remote.signed_in_api().is_none() => return Err(PutError::SignedOut),
+        Err(error) => return Err(PutError::Refused(error.message)),
+    };
     let status = response.status();
     if status.is_success() {
         return Ok(());
@@ -446,16 +470,29 @@ async fn put_asset_stream(
 }
 
 /// Uploads a v2 shared page manifest and its chunked-AEAD assets directly to R2 via presigned PUT
-/// URLs, streaming 1 MiB chunks with bounded concurrency and committing atomically.
+/// URLs on the primary server.
 pub async fn put_chunked(
     core: &Core,
+    link: (&str, &str),
+    title: &str,
+    html: &str,
+    assets: &[ShareAsset],
+    sharing: Sharing,
+) -> Result<(), PutError> {
+    let server = core.servers().primary();
+    put_chunked_on(&server, link, title, html, assets, sharing).await
+}
+
+/// Uploads a v2 shared page manifest and its chunked-AEAD assets strictly through `server`.
+pub async fn put_chunked_on(
+    server: &ServerContext,
     (id, key): (&str, &str),
     title: &str,
     html: &str,
     assets: &[ShareAsset],
     sharing: Sharing,
 ) -> Result<(), PutError> {
-    if core.remote().signed_in_api().is_none() {
+    if server.remote.signed_in_api().is_none() {
         return Err(PutError::SignedOut);
     }
     let seal = Seal::new(id, key)
@@ -511,7 +548,8 @@ pub async fn put_chunked(
     let preview_shared_by = sharing
         .told
         .then(|| {
-            core.account()
+            server
+                .account
                 .shown()
                 .and_then(|person| person.name)
                 .filter(|name| !name.contains('@'))
@@ -547,8 +585,8 @@ pub async fn put_chunked(
         headers: Vec::new(),
     };
 
-    let start_resp = match host_send_any(
-        core,
+    let start_resp = match host_send_any_on(
+        server,
         Method::POST,
         &format!("/v1/pages/{id}/uploads"),
         Some(start_upload),
@@ -563,7 +601,7 @@ pub async fn put_chunked(
                 unreachable: true,
             });
         }
-        Err(_) if core.remote().signed_in_api().is_none() => return Err(PutError::SignedOut),
+        Err(_) if server.remote.signed_in_api().is_none() => return Err(PutError::SignedOut),
         Err(error) => return Err(PutError::Refused(error.message)),
     };
     let start_status = start_resp.status();
@@ -587,10 +625,12 @@ pub async fn put_chunked(
         .await
         .map_err(|error| PutError::Refused(format!("invalid upload session: {error}")))?;
 
-    let client = crate::accounts::client().map_err(PutError::Refused)?;
+    let client = server
+        .http_client()
+        .map_err(|error| PutError::Refused(error.message))?;
 
     put_bytes_direct(
-        client,
+        &client,
         &session.manifest.url,
         &session.manifest.content_type,
         sealed_manifest.into_bytes(),
@@ -644,8 +684,8 @@ pub async fn put_chunked(
         }
     }
 
-    let commit_resp = match host_send_any(
-        core,
+    let commit_resp = match host_send_any_on(
+        server,
         Method::POST,
         &format!("/v1/pages/{id}/uploads/{}/commit", session.revision),
         None,
@@ -660,7 +700,7 @@ pub async fn put_chunked(
                 unreachable: true,
             });
         }
-        Err(_) if core.remote().signed_in_api().is_none() => return Err(PutError::SignedOut),
+        Err(_) if server.remote.signed_in_api().is_none() => return Err(PutError::SignedOut),
         Err(error) => return Err(PutError::Refused(error.message)),
     };
     let commit_status = commit_resp.status();
@@ -673,10 +713,27 @@ pub async fn put_chunked(
 }
 
 /// Uploads a v3 universal deliverable/bundle manifest and all its chunked-AEAD file/media assets
-/// directly to R2 via presigned PUT URLs.
+/// on the primary server.
 #[allow(clippy::too_many_arguments)]
 pub async fn put_universal_chunked(
     core: &Core,
+    link: (&str, &str),
+    title: &str,
+    kind: &str,
+    html: &str,
+    items: &[Value],
+    assets: &[ShareAsset],
+    sharing: Sharing,
+) -> Result<(), PutError> {
+    let server = core.servers().primary();
+    put_universal_chunked_on(&server, link, title, kind, html, items, assets, sharing).await
+}
+
+/// Uploads a v3 universal deliverable/bundle manifest and all its chunked-AEAD file/media assets
+/// strictly through `server`.
+#[allow(clippy::too_many_arguments)]
+pub async fn put_universal_chunked_on(
+    server: &ServerContext,
     (id, key): (&str, &str),
     title: &str,
     kind: &str,
@@ -685,7 +742,7 @@ pub async fn put_universal_chunked(
     assets: &[ShareAsset],
     sharing: Sharing,
 ) -> Result<(), PutError> {
-    if core.remote().signed_in_api().is_none() {
+    if server.remote.signed_in_api().is_none() {
         return Err(PutError::SignedOut);
     }
     let seal = Seal::new(id, key)
@@ -743,7 +800,8 @@ pub async fn put_universal_chunked(
     let preview_shared_by = sharing
         .told
         .then(|| {
-            core.account()
+            server
+                .account
                 .shown()
                 .and_then(|person| person.name)
                 .filter(|name| !name.contains('@'))
@@ -781,8 +839,8 @@ pub async fn put_universal_chunked(
         headers: Vec::new(),
     };
 
-    let start_resp = match host_send_any(
-        core,
+    let start_resp = match host_send_any_on(
+        server,
         Method::POST,
         &format!("/v1/pages/{id}/uploads"),
         Some(start_upload),
@@ -797,7 +855,7 @@ pub async fn put_universal_chunked(
                 unreachable: true,
             });
         }
-        Err(_) if core.remote().signed_in_api().is_none() => return Err(PutError::SignedOut),
+        Err(_) if server.remote.signed_in_api().is_none() => return Err(PutError::SignedOut),
         Err(error) => return Err(PutError::Refused(error.message)),
     };
     let start_status = start_resp.status();
@@ -821,10 +879,12 @@ pub async fn put_universal_chunked(
         .await
         .map_err(|error| PutError::Refused(format!("invalid upload session: {error}")))?;
 
-    let client = crate::accounts::client().map_err(PutError::Refused)?;
+    let client = server
+        .http_client()
+        .map_err(|error| PutError::Refused(error.message))?;
 
     put_bytes_direct(
-        client,
+        &client,
         &session.manifest.url,
         &session.manifest.content_type,
         sealed_manifest.into_bytes(),
@@ -878,8 +938,8 @@ pub async fn put_universal_chunked(
         }
     }
 
-    let commit_resp = match host_send_any(
-        core,
+    let commit_resp = match host_send_any_on(
+        server,
         Method::POST,
         &format!("/v1/pages/{id}/uploads/{}/commit", session.revision),
         None,
@@ -894,7 +954,7 @@ pub async fn put_universal_chunked(
                 unreachable: true,
             });
         }
-        Err(_) if core.remote().signed_in_api().is_none() => return Err(PutError::SignedOut),
+        Err(_) if server.remote.signed_in_api().is_none() => return Err(PutError::SignedOut),
         Err(error) => return Err(PutError::Refused(error.message)),
     };
     let commit_status = commit_resp.status();
@@ -910,6 +970,22 @@ pub async fn put_universal_chunked(
 #[allow(clippy::too_many_arguments)]
 pub async fn put_universal_inline(
     core: &Core,
+    link: (&str, &str),
+    title: &str,
+    kind: &str,
+    html: &str,
+    items: &[Value],
+    assets: &[ShareAsset],
+    sharing: Sharing,
+) -> Result<(), PutError> {
+    let server = core.servers().primary();
+    put_universal_inline_on(&server, link, title, kind, html, items, assets, sharing).await
+}
+
+/// Fallback single-blob upload for v3 universal shares strictly through `server`.
+#[allow(clippy::too_many_arguments)]
+pub async fn put_universal_inline_on(
+    server: &ServerContext,
     (id, key): (&str, &str),
     title: &str,
     kind: &str,
@@ -920,7 +996,7 @@ pub async fn put_universal_inline(
 ) -> Result<(), PutError> {
     use base64::Engine as _;
 
-    if core.remote().signed_in_api().is_none() {
+    if server.remote.signed_in_api().is_none() {
         return Err(PutError::SignedOut);
     }
     let seal = Seal::new(id, key)
@@ -978,7 +1054,7 @@ pub async fn put_universal_inline(
             let short: String = label.chars().take(KIND_CHARS).collect();
             headers.push(("x-page-kind", encoded(&short)));
         }
-        let name = core.account().shown().and_then(|person| person.name);
+        let name = server.account.shown().and_then(|person| person.name);
         if let Some(name) = name.filter(|name| !name.contains('@')) {
             headers.push(("x-page-shared-by", encoded(&name)));
         }
@@ -988,19 +1064,25 @@ pub async fn put_universal_inline(
         content_type: "application/octet-stream".into(),
         headers,
     };
-    let response =
-        match host_send_any(core, Method::PUT, &format!("/v1/pages/{id}"), Some(upload)).await {
-            Ok(response) => response,
-            Err(error) if error.is_unreachable() => {
-                return Err(PutError::Transient {
-                    message: error.message,
-                    retry_after: None,
-                    unreachable: true,
-                });
-            }
-            Err(_) if core.remote().signed_in_api().is_none() => return Err(PutError::SignedOut),
-            Err(error) => return Err(PutError::Refused(error.message)),
-        };
+    let response = match host_send_any_on(
+        server,
+        Method::PUT,
+        &format!("/v1/pages/{id}"),
+        Some(upload),
+    )
+    .await
+    {
+        Ok(response) => response,
+        Err(error) if error.is_unreachable() => {
+            return Err(PutError::Transient {
+                message: error.message,
+                retry_after: None,
+                unreachable: true,
+            });
+        }
+        Err(_) if server.remote.signed_in_api().is_none() => return Err(PutError::SignedOut),
+        Err(error) => return Err(PutError::Refused(error.message)),
+    };
     let status = response.status();
     if status.is_success() {
         return Ok(());
@@ -1010,19 +1092,26 @@ pub async fn put_universal_inline(
     Err(map_api_error(status, hint, &body, true))
 }
 
-/// Ends link `id`. One the server no longer holds has ended already.
+/// Ends link `id` on the primary server. One the server no longer holds has ended already.
 pub async fn delete(core: &Core, id: &str) -> CoreResult<()> {
-    let answer = match host_send_any(core, Method::DELETE, &format!("/v1/pages/{id}"), None).await {
-        Ok(answer) => answer,
-        Err(error) if error.is_unreachable() => {
-            eprintln!("sikemux core: could not stop shared page {id}: {error}");
-            return Err(CoreError {
-                unreachable: true,
-                ..CoreError::from(UNREACHABLE_PROBLEM)
-            });
-        }
-        Err(error) => return Err(error),
-    };
+    let server = core.servers().primary();
+    delete_on(&server, id).await
+}
+
+/// Ends link `id` strictly through `server`.
+pub async fn delete_on(server: &ServerContext, id: &str) -> CoreResult<()> {
+    let answer =
+        match host_send_any_on(server, Method::DELETE, &format!("/v1/pages/{id}"), None).await {
+            Ok(answer) => answer,
+            Err(error) if error.is_unreachable() => {
+                eprintln!("sikemux core: could not stop shared page {id}: {error}");
+                return Err(CoreError {
+                    unreachable: true,
+                    ..CoreError::from(UNREACHABLE_PROBLEM)
+                });
+            }
+            Err(error) => return Err(error),
+        };
     let status = answer.status();
     if status.is_success() || matches!(status, StatusCode::NOT_FOUND | StatusCode::GONE) {
         return Ok(());

@@ -34,6 +34,7 @@ const AGENT_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 /// Plugins run on threads of their own, so one that blocks or spins starves
 /// other plugins but never the terminals and agents on the core's runtime.
 pub struct PluginHost {
+    data_root: PathBuf,
     plugins: BTreeMap<String, Loaded>,
     remote_mcp: Arc<RemoteMcpManager>,
     runtime: Option<Runtime>,
@@ -117,6 +118,7 @@ impl PluginHost {
             "agents",
             "board",
             "memory",
+            "mail",
             "mod",
             "page",
             "vault",
@@ -146,6 +148,7 @@ impl PluginHost {
             RemoteMcpManager::new(data_root, reserved_families).map_err(std::io::Error::other)?,
         );
         Ok(Self {
+            data_root: data_root.to_path_buf(),
             plugins: loaded,
             remote_mcp,
             spawner: runtime.handle().clone(),
@@ -248,6 +251,46 @@ impl PluginHost {
         signer: Arc<dyn sikemux_core::server::plugins::HostApiSigner>,
     ) {
         self.remote_mcp.set_host_api_signer(signer);
+    }
+
+    pub fn remote_mail_accounts(
+        &self,
+        space_scope: Option<&sikemux_view::plugins::RemoteSpaceScope>,
+    ) -> Vec<sikemux_core::server::plugins::ConnectedMailAccount> {
+        self.remote_mcp
+            .connected_mail_accounts(space_scope)
+            .into_iter()
+            .map(|account| {
+                let label = account
+                    .account_label
+                    .filter(|s| !s.trim().is_empty())
+                    .or(account.account_slug)
+                    .unwrap_or_else(|| account.name.clone());
+                sikemux_core::server::plugins::ConnectedMailAccount {
+                    plugin_id: account.id,
+                    slug: account.slug,
+                    label,
+                    space_scope: account.space_scope,
+                }
+            })
+            .collect()
+    }
+
+    pub async fn remote_fresh_access_token(
+        &self,
+        plugin_id: &str,
+    ) -> Result<String, PluginFailure> {
+        self.remote_mcp.fresh_access_token(plugin_id).await
+    }
+
+    pub async fn remote_force_refresh_access_token(
+        &self,
+        plugin_id: &str,
+        failed_token: Option<&str>,
+    ) -> Result<String, PluginFailure> {
+        self.remote_mcp
+            .force_refresh_access_token(plugin_id, failed_token)
+            .await
     }
 
     pub fn remote_agent_tools(&self) -> Vec<Value> {
@@ -366,13 +409,20 @@ impl PluginHost {
 
     /// Each plugin's sign-ins, for the account vault, with the folder the plugin keeps them in.
     pub fn vault_books(&self) -> Vec<(String, PathBuf, &'static dyn vault::Book)> {
-        self.plugins
+        let mut books: Vec<(String, PathBuf, &'static dyn vault::Book)> = self
+            .plugins
             .iter()
             .filter_map(|(id, loaded)| {
                 let book = loaded.plugin.vault()?;
                 Some((id.clone(), loaded.context.data_dir().to_path_buf(), book))
             })
-            .collect()
+            .collect();
+        books.push((
+            crate::remote_mcp::MANAGEMENT_PLUGIN_ID.to_owned(),
+            self.data_root.clone(),
+            &crate::remote_mcp::vault::VAULT_BOOK,
+        ));
+        books
     }
 
     pub fn manifests(&self) -> impl Iterator<Item = &Manifest> {

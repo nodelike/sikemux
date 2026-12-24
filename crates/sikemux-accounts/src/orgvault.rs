@@ -111,7 +111,7 @@ pub struct OrgVaultEntryRead {
 #[serde(rename_all = "camelCase")]
 pub struct OrgVaultHolder {
     pub host_key: DeviceKey,
-    /// The computer's name, as its account named it.
+    /// The computer's name for the asking host's own account, or a generic label (e.g. "Org host") for other members' hosts.
     pub computer: String,
     /// The name of the member it is on, as their sign-in names them. Null when the name cannot be told. Never an email address.
     pub member: Option<String>,
@@ -131,7 +131,7 @@ pub struct OrgVaultHolder {
 pub struct OrgVaultHost {
     pub host_key: DeviceKey,
     pub member: OrgMemberId,
-    /// The computer's name, as its account named it. Only for the asking host's own account's, and for every host to an owner's or admin's.
+    /// The computer's name, as its account named it. Only for the asking host's own account; omitted for other members' hosts.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub computer: Option<String>,
     /// The host's ML-KEM-768 encapsulation key for Envelope v3 wrapping, when published.

@@ -93,7 +93,7 @@ pub fn due(core: &Arc<Core>) -> Option<u64> {
                 let looked = kept.and_then(|kept| kept.ticket_looked);
                 let since = |at: Option<u64>| at.map_or(u64::MAX, |at| now.saturating_sub(at));
                 let wanted = match card.status {
-                    CardStatus::Open => None,
+                    CardStatus::Open | CardStatus::Watching | CardStatus::Paused => None,
                     CardStatus::Progress => Some("indeterminate"),
                     CardStatus::Done => Some("done"),
                 };

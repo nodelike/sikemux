@@ -33,13 +33,18 @@ data class PlacedRow<T>(
     val below: Int,
 )
 
-fun teamFoldKey(agentId: String): String = "team:$agentId"
-
 fun <T> layoutTree(
     items: List<T>,
     leafOf: (T) -> TreeLeaf,
     rootDepth: Int,
     folded: Set<String>,
+): List<PlacedRow<T>> = layoutTree(items, leafOf, rootDepth) { it in folded }
+
+fun <T> layoutTree(
+    items: List<T>,
+    leafOf: (T) -> TreeLeaf,
+    rootDepth: Int,
+    isFolded: (String) -> Boolean = { false },
 ): List<PlacedRow<T>> {
     if (items.isEmpty()) return emptyList()
     val leaves = items.map(leafOf)
@@ -49,7 +54,7 @@ fun <T> layoutTree(
         if (leadIndex >= 0) children[leadIndex].add(index)
     }
     val walkResult = walkTreeOrder(leaves.size, parent, children)
-    val shown = filterFoldedRows(walkResult.order, walkResult.below, leaves, folded)
+    val shown = filterFoldedRows(walkResult.order, walkResult.below, leaves, isFolded)
     val depths = shown.map { (_, depth) -> minOf(rootDepth + depth, MAX_TREE_DEPTH) }
     val lines = linesOf(depths)
     return shown.mapIndexed { row, (index, depth) ->
@@ -112,14 +117,14 @@ private fun filterFoldedRows(
     order: List<Pair<Int, Int>>,
     below: IntArray,
     leaves: List<TreeLeaf>,
-    folded: Set<String>,
+    isFolded: (String) -> Boolean,
 ): List<Pair<Int, Int>> {
     val shown = ArrayList<Pair<Int, Int>>(order.size)
     var hiddenBelow: Int? = null
     for ((index, depth) in order) {
         if (hiddenBelow != null && depth > hiddenBelow) continue
         hiddenBelow = null
-        if (below[index] > 0 && leaves[index].id in folded) hiddenBelow = depth
+        if (below[index] > 0 && isFolded(leaves[index].id)) hiddenBelow = depth
         shown.add(index to depth)
     }
     return shown
@@ -195,9 +200,14 @@ fun topOfTree(leaves: List<TreeLeaf>): Map<String, String> {
 class FoldedGroupsStore(
     private val loadInitial: () -> Set<String> = { emptySet() },
     private val persist: (Set<String>) -> Unit = {},
+    private val loadInitialOpenTeams: () -> Set<String> = { emptySet() },
+    private val persistOpenTeams: (Set<String>) -> Unit = {},
 ) {
     private val _folded = MutableStateFlow(loadInitial())
     val folded: StateFlow<Set<String>> = _folded.asStateFlow()
+
+    private val _openTeams = MutableStateFlow(loadInitialOpenTeams())
+    val openTeams: StateFlow<Set<String>> = _openTeams.asStateFlow()
 
     fun isFolded(key: String): Boolean = key in _folded.value
 
@@ -218,22 +228,37 @@ class FoldedGroupsStore(
         persist(next)
     }
 
-    fun teamFoldedIds(): Set<String> {
-        val prefix = teamFoldKey("")
-        return _folded.value.mapNotNullTo(HashSet()) { key ->
-            if (key.startsWith(prefix)) key.removePrefix(prefix) else null
-        }
+    fun isTeamOpen(agentId: String): Boolean = agentId in _openTeams.value
+
+    fun toggleTeam(agentId: String): Boolean {
+        val current = _openTeams.value
+        val nowOpen = agentId !in current
+        val next = if (nowOpen) current + agentId else current - agentId
+        _openTeams.value = next
+        persistOpenTeams(next)
+        return nowOpen
+    }
+
+    fun unfoldTeam(agentId: String) {
+        val current = _openTeams.value
+        if (agentId in current) return
+        val next = current + agentId
+        _openTeams.value = next
+        persistOpenTeams(next)
     }
 
     companion object {
         private const val PREFS_NAME = "sikemux_home_folds"
         private const val KEY_FOLDED = "folded_agent_groups"
+        private const val KEY_OPEN_TEAMS = "open_agent_teams"
 
         fun create(context: Context): FoldedGroupsStore {
             val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             return FoldedGroupsStore(
                 loadInitial = { prefs.getStringSet(KEY_FOLDED, emptySet()).orEmpty().toSet() },
                 persist = { next -> prefs.edit().putStringSet(KEY_FOLDED, next.toSet()).apply() },
+                loadInitialOpenTeams = { prefs.getStringSet(KEY_OPEN_TEAMS, emptySet()).orEmpty().toSet() },
+                persistOpenTeams = { next -> prefs.edit().putStringSet(KEY_OPEN_TEAMS, next.toSet()).apply() },
             )
         }
     }

@@ -30,6 +30,7 @@ class DeviceIdentityStore(
     private val relayDirectory: RelayDirectory,
     private val scope: CoroutineScope,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    val serverId: ServerId = ServerId.CLOUD,
     private val defaultDeviceName: () -> String = {
         chooseAndroidDeviceName(emptyList(), Build.MANUFACTURER, Build.MODEL)
     },
@@ -46,6 +47,10 @@ class DeviceIdentityStore(
         DeviceIdentity(key = bytes).id()
     },
 ) {
+    private val deviceKeyItem =
+        if (serverId.isCloud) DEVICE_KEY_ITEM else "$DEVICE_KEY_ITEM.${serverId.value}"
+    private val replacedKeysItem =
+        if (serverId.isCloud) REPLACED_KEYS_ITEM else "$REPLACED_KEYS_ITEM.${serverId.value}"
     private val mutex = Mutex()
     private var cachedIdentity: DeviceIdentity? = null
     private var online: Deferred<DeviceInterface>? = null
@@ -177,18 +182,27 @@ class DeviceIdentityStore(
         withContext(ioDispatcher) {
             val remaining = readReplacedKeys().filterNot { it in drop }
             if (remaining.isEmpty()) {
-                vault.delete(REPLACED_KEYS_ITEM)
+                vault.delete(replacedKeysItem)
             } else {
-                vault.write(REPLACED_KEYS_ITEM, remaining.joinToString(","))
+                vault.write(replacedKeysItem, remaining.joinToString(","))
             }
         }
+    }
+
+    suspend fun clearServerIdentity() {
+        withContext(ioDispatcher) {
+            vault.delete(deviceKeyItem)
+            vault.delete(replacedKeysItem)
+        }
+        mutex.withLock { cachedIdentity = null }
+        goOffline()?.join()
     }
 
     suspend fun rotateKey() {
         withContext(ioDispatcher) {
             val previousId =
                 runCatching {
-                    val stored = vault.read(DEVICE_KEY_ITEM)
+                    val stored = vault.read(deviceKeyItem)
                     if (stored != null && stored.length == 64) {
                         stored.decodeHexOrNull()?.let(keyIdForBytes)
                     } else {
@@ -199,9 +213,9 @@ class DeviceIdentityStore(
                 val updated =
                     (readReplacedKeys().filterNot { it == previousId } + previousId)
                         .takeLast(MAX_REPLACED_KEYS)
-                vault.write(REPLACED_KEYS_ITEM, updated.joinToString(","))
+                vault.write(replacedKeysItem, updated.joinToString(","))
             }
-            vault.delete(DEVICE_KEY_ITEM)
+            vault.delete(deviceKeyItem)
         }
         mutex.withLock { cachedIdentity = null }
         goOffline()?.join()
@@ -300,7 +314,7 @@ class DeviceIdentityStore(
 
     private fun readReplacedKeys(): List<String> =
         vault
-            .read(REPLACED_KEYS_ITEM)
+            .read(replacedKeysItem)
             .orEmpty()
             .split(',')
             .map(String::trim)
@@ -309,14 +323,14 @@ class DeviceIdentityStore(
             .takeLast(MAX_REPLACED_KEYS)
 
     private fun loadOrCreateKeyBytes(): ByteArray {
-        val stored = vault.read(DEVICE_KEY_ITEM)
+        val stored = vault.read(deviceKeyItem)
         if (stored != null) {
             if (stored.length != 64) throw IdentityDamagedException()
             return stored.decodeHexOrNull() ?: throw IdentityDamagedException()
         }
         val generated = generateKeyBytes()
         require(generated.size == 32) { "Expected 32-byte device key, got ${generated.size}" }
-        vault.write(DEVICE_KEY_ITEM, generated.toLowerHex())
+        vault.write(deviceKeyItem, generated.toLowerHex())
         return generated
     }
 

@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
+use sikemux_calls::chat::QueuedMessageParams;
 use sikemux_calls::chat_find::FindAnswer;
 use sikemux_calls::chat_find::FindParams;
 use sikemux_calls::workspace::AgentPatch;
@@ -20,6 +21,13 @@ use super::target::{CallError, Method, Part};
 use crate::hosts::Place;
 use crate::reads::Read;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RestartPhase {
+    Stopping,
+    ForceStopping,
+    Starting,
+}
+
 pub enum Update {
     Connected(String),
     View(Place, Box<DeviceView>),
@@ -33,6 +41,10 @@ pub enum Update {
     Stopped,
     /// Core PID holds the socket without answering; user can terminate and restart via `Ask::StartCore`.
     Stuck(u32),
+    /// Progress while stopping and restarting a stuck core.
+    Restarting(u32, RestartPhase),
+    /// Stopping or restarting a stuck core did not finish; user can retry.
+    RestartFailed(u32, String),
     ShutDown,
     Remote(Box<RemoteStatus>),
     TerminalExited(SessionId, Option<u32>),
@@ -63,6 +75,7 @@ pub enum Update {
 
 pub enum ChatNews {
     Attached(ChatAttachment),
+    AttachFailed,
     Arrived(ChatAttachment),
     Taken(Option<ChatAttachment>),
     Changes {
@@ -371,6 +384,12 @@ pub enum ChatAsk {
         context: Vec<ChatContext>,
         attach: bool,
     },
+    Steer {
+        agent: String,
+        ids: Vec<String>,
+        message: Option<QueuedMessageParams>,
+        attach: bool,
+    },
     Keep {
         agent: String,
         name: String,
@@ -428,6 +447,7 @@ impl ChatAsk {
             | ChatAsk::Around { agent, .. }
             | ChatAsk::Find { agent, .. }
             | ChatAsk::Prompt { agent, .. }
+            | ChatAsk::Steer { agent, .. }
             | ChatAsk::Keep { agent, .. }
             | ChatAsk::Cancel { agent }
             | ChatAsk::Edit { agent, .. }

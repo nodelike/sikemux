@@ -1,0 +1,30 @@
+[
+  {
+    "when": "no longer yours",
+    "steps": [
+      { "say": "Both tasks are back on the list, so I've stopped.", "perSecond": 80 }
+    ]
+  },
+  {
+    "when": "where are we with it",
+    "steps": [
+      { "say": "The discount now comes off before tax. The receipt is untouched.", "perSecond": 80 }
+    ]
+  },
+  {
+    "when": "take both checkout tasks",
+    "steps": [
+      { "tool": "mcp__sikemux-tools__task_claim", "call": "task.claim", "input": { "task": 2 }, "ms": 600 },
+      { "tool": "mcp__sikemux-tools__task_claim", "call": "task.claim", "input": { "task": 3 }, "ms": 600 },
+      { "say": "Both are mine. I'll take the cart total first, then the receipt.", "perSecond": 80 }
+    ]
+  },
+  {
+    "when": "write down the checkout work",
+    "steps": [
+      { "tool": "mcp__sikemux-tools__task_add", "call": "task.add", "input": { "title": "Take the discount off before tax" }, "ms": 600 },
+      { "tool": "mcp__sikemux-tools__task_add", "call": "task.add", "input": { "title": "Round the receipt once, at the order total" }, "ms": 600 },
+      { "say": "Both tasks are on the list.", "perSecond": 80 }
+    ]
+  }
+]

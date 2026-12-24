@@ -3,25 +3,25 @@ package com.nodelike.sikemux.app
 import android.app.Activity
 import android.content.Context
 import androidx.compose.runtime.Stable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import com.nodelike.sikemux.BuildConfig
 import com.nodelike.sikemux.artifacts.ArtifactChunkCache
 import com.nodelike.sikemux.artifacts.ArtifactStore
 import com.nodelike.sikemux.artifacts.HubArtifactSource
 import com.nodelike.sikemux.asks.CallStore
-import com.nodelike.sikemux.auth.AccountConfig
-import com.nodelike.sikemux.auth.AccountState
 import com.nodelike.sikemux.auth.AccountStore
-import com.nodelike.sikemux.auth.JoinTicket
 import com.nodelike.sikemux.auth.KeystoreSecretStore
 import com.nodelike.sikemux.auth.ProviderSignIn
-import com.nodelike.sikemux.auth.Registration
+import com.nodelike.sikemux.auth.ServerRegistry
+import com.nodelike.sikemux.auth.Servers
 import com.nodelike.sikemux.auth.SignedOutCleanup
 import com.nodelike.sikemux.auth.accountHttpClient
-import com.nodelike.sikemux.auth.accountJson
 import com.nodelike.sikemux.chat.composer.DraftStore
 import com.nodelike.sikemux.chat.composer.OutboxStore
-import com.nodelike.sikemux.core.AccountHostDescriptor
 import com.nodelike.sikemux.core.AndroidSecureKeyStore
+import com.nodelike.sikemux.core.ChatDetailStore
 import com.nodelike.sikemux.core.DeviceIdentityStore
 import com.nodelike.sikemux.core.DeviceView
 import com.nodelike.sikemux.core.HostFiles
@@ -36,8 +36,10 @@ import com.nodelike.sikemux.core.OrgLogos
 import com.nodelike.sikemux.core.PairedDevice
 import com.nodelike.sikemux.core.PairedStore
 import com.nodelike.sikemux.core.RelayDirectory
+import com.nodelike.sikemux.core.ServerId
 import com.nodelike.sikemux.core.resolveAndroidDeviceName
 import com.nodelike.sikemux.core.resolveAndroidInstallationId
+import com.nodelike.sikemux.design.ToastState
 import com.nodelike.sikemux.lock.LockStore
 import com.nodelike.sikemux.notify.AnswerFailures
 import com.nodelike.sikemux.notify.NotifyHooks
@@ -52,6 +54,7 @@ import com.nodelike.sikemux.stash.StashStore
 import com.nodelike.sikemux.updates.PrefsDismissedUpdateStore
 import com.nodelike.sikemux.updates.UpdateController
 import com.nodelike.sikemux.updates.createUpdateBackend
+import com.nodelike.sikemux.voice.VoiceStore
 import com.nodelike.sikemux.widgets.LimitsWidgetStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -77,23 +80,6 @@ internal class AppContainer(
     val hapticsPref = HapticsPref(context)
     val crashReports = CrashReports(context)
 
-    val relayDirectory =
-        RelayDirectory(
-            storageFile = File(context.filesDir, "relays.json"),
-            scope = appScope,
-            httpClient = httpClient,
-        )
-
-    val identityStore =
-        DeviceIdentityStore(
-            vault = vault,
-            relayDirectory = relayDirectory,
-            scope = appScope,
-            defaultDeviceName = { resolveAndroidDeviceName(context) },
-            installationIdProvider = { resolveAndroidInstallationId(context) },
-        )
-
-    private val deviceSigner = CoreDeviceSigner(identityStore)
     val pairedStore = PairedStore(File(context.filesDir, "paired.json"))
     val keptView = KeptView(File(context.cacheDir, "kept"), appScope)
     val networkMonitor = NetworkMonitor(context)
@@ -102,10 +88,55 @@ internal class AppContainer(
     val notifyHooks = NotifyHooks(context, notifyPrefs, appScope)
     val answerFailures = AnswerFailures(context)
 
+    val serverAttachments = ServerAttachments(context, httpClient, notifyPrefs, appScope)
+    private var onServerSignOutCleanup: (suspend (ServerId) -> Unit)? = null
+
+    val serverRegistry =
+        ServerRegistry(
+            storageDir = context.filesDir,
+            vault = vault,
+            secrets = secrets,
+            httpClient = httpClient,
+            scope = appScope,
+            defaultDeviceName = { resolveAndroidDeviceName(context) },
+            installationIdProvider = { resolveAndroidInstallationId(context) },
+            signerFactory = { store -> CoreDeviceSigner(store) },
+            cleanupForServer = { serverId ->
+                object : SignedOutCleanup {
+                    override suspend fun forgetAccountData() {
+                        onServerSignOutCleanup?.invoke(serverId)
+                    }
+
+                    override suspend fun forgetServerData() = forgetServer(serverId)
+                }
+            },
+            onPlaneAdded = serverAttachments::attach,
+            onPlaneRemoved = { serverId ->
+                serverAttachments.detach(serverId)
+                forgetHostsForServer(serverId)
+            },
+        )
+
+    var servers: Servers by mutableStateOf(LiveServers(serverRegistry, serverAttachments))
+        private set
+    val toast = ToastState()
+
+    val relayDirectory: RelayDirectory get() = serverRegistry.cloudPlane.relayDirectory
+    val identityStore: DeviceIdentityStore get() = serverRegistry.cloudPlane.identityStore
+    val accountStore: AccountStore get() = serverRegistry.cloudPlane.accountStore
+    val providerSignIn: ProviderSignIn get() = serverRegistry.cloudPlane.providerSignIn
+    val pushTokens: PushTokens get() = serverAttachments.requirePushTokens(ServerId.CLOUD)
+    val stashApi: StashApi get() = serverAttachments.stashApiFor(serverRegistry.activePlane.serverId)
+
+    fun stashApiForHost(hostKey: String?): StashApi {
+        val owner = hostKey?.let(hub::device)?.owningServerId?.takeIf { it in serverRegistry.signedInAccountsByServer }
+        return owner?.let(serverAttachments::stashApiFor) ?: stashApi
+    }
+
     private val latestViews = ConcurrentHashMap<String, DeviceView>()
     private var limitsRefresher: (() -> Unit)? = null
     private var limitsForgetter: ((String) -> Unit)? = null
-
+    private var chatDetailSyncer: ((ConnectionInterface) -> Unit)? = null
     private val hubHooks =
         object : HubHooks {
             override fun onHostOpened(
@@ -114,6 +145,7 @@ internal class AppContainer(
             ) {
                 notifyHooks.onHostOpened(core, connection)
                 limitsRefresher?.invoke()
+                chatDetailSyncer?.invoke(connection)
             }
 
             override fun onViewReceived(
@@ -134,9 +166,7 @@ internal class AppContainer(
                 limitsForgetter?.invoke(core)
             }
 
-            override fun onDevicesReloaded(devices: List<PairedDevice>) {
-                notifyHooks.onDevicesReloaded(devices)
-            }
+            override fun onDevicesReloaded(devices: List<PairedDevice>) = notifyHooks.onDevicesReloaded(devices)
         }
 
     val hub =
@@ -148,6 +178,7 @@ internal class AppContainer(
             scope = appScope,
             networkMonitor = networkMonitor,
             hooks = hubHooks,
+            deviceResolver = serverRegistry,
         )
 
     val hostFiles = HostFiles(File(context.cacheDir, "host-files"), hub, appScope)
@@ -192,39 +223,14 @@ internal class AppContainer(
 
     val limitsStore = LimitsStore(hub)
     val limitsWidgetStore = LimitsWidgetStore(context)
+    val chatDetailStore = ChatDetailStore(context, hub, appScope)
+    val voiceStore = VoiceStore(context, hub, appScope)
 
-    private var onSignOutCleanup: (suspend () -> Unit)? = null
-    private val signedOutCleanup =
-        object : SignedOutCleanup {
-            override suspend fun forgetAccountData() {
-                onSignOutCleanup?.invoke()
-            }
-        }
+    val notifySwitch = NotifySwitch(context, hub, notifyHooks, notifyPrefs, serverAttachments::syncAllPushTokens)
 
-    val accountStore =
-        AccountStore(
-            config = AccountConfig.forBuild(),
-            secrets = secrets,
-            signer = deviceSigner,
-            cleanup = signedOutCleanup,
-            scope = appScope,
-            http = httpClient,
-        )
-
-    val providerSignIn = ProviderSignIn(accountStore)
-    val pushTokens = PushTokens(context, accountStore.api, identityStore, notifyPrefs, appScope)
-    val notifySwitch = NotifySwitch(context, hub, notifyHooks, notifyPrefs, pushTokens)
-
-    val stashApi =
-        StashApi(
-            api = accountStore.api,
-            apiUrl = accountStore.config.apiUrl,
-            http = httpClient,
-            token = accountStore.tokenProvider,
-        )
     val stashStore =
         StashStore(
-            server = stashApi,
+            server = ActiveStash { stashApi },
             file = File(context.filesDir, "stash/kept.json"),
             downloads = File(context.cacheDir, "stash"),
             scope = appScope,
@@ -235,46 +241,52 @@ internal class AppContainer(
             heldFile = File(context.filesDir, "held-hosts.json"),
             identityStore = identityStore,
             hub = hub,
-            fetchTicketJson = { hostCore ->
-                val phoneId = identityStore.deviceIdentity().id()
-                val ticket = accountStore.api.join(phone = phoneId, host = hostCore)
-                accountJson.encodeToString(JoinTicket.serializer(), ticket)
-            },
+            fetchTicketJson = { hostCore -> fetchServerJoinTicket(serverRegistry, ServerId.CLOUD, hostCore) },
             scope = appScope,
+            identityStoreFor = serverRegistry::identityStoreFor,
+            fetchTicketFor = { serverId, hostCore -> fetchServerJoinTicket(serverRegistry, serverId, hostCore) },
         )
 
     val accountActions = AccountActions(accountStore, identityStore, pushTokens)
-    val router = Router(selectHost = hub::selectHost)
+    val router = Router(selectHost = hub::selectHost, onServerInvite = serverRegistry::onInviteUri)
 
     private val _showcaseMode = MutableStateFlow(false)
     val showcaseMode: StateFlow<Boolean> = _showcaseMode.asStateFlow()
 
-    private var lastSignedInUserId: String? = null
+    private var lastSignedInAccounts: Map<ServerId, String> = emptyMap()
 
     init {
         limitsStore.onUsagesChanged = { byHost, nowMs -> limitsWidgetStore.sync(byHost, nowMs) }
         limitsRefresher = { appScope.launch(Dispatchers.IO) { limitsStore.refreshIfDue() } }
         limitsForgetter = { core -> limitsStore.forgetHost(core) }
-        onSignOutCleanup = ::performSignedOutCleanup
+        chatDetailSyncer = { conn ->
+            chatDetailStore.syncFrom(conn)
+            voiceStore.syncFrom(conn)
+        }
+        onServerSignOutCleanup = ::performSignedOutCleanup
     }
 
     fun start() {
         notifySwitch.adoptSystemPermissionIfUnset()
         identityStore.warmUpNativeCore()
         hub.startObservingPlatform()
-        stashStore.follow(accountStore.stashChanges)
+        appScope.followActiveStash(serverRegistry, stashStore, showing = { !_showcaseMode.value })
         observeAccountLifecycle()
         observeNetworkAndLock()
         appScope.launch {
-            runCatching { deviceSigner.prime() }
-            accountStore.load()
+            serverRegistry.planes.forEach { plane ->
+                runCatching { (plane.deviceSigner as? CoreDeviceSigner)?.prime() }
+            }
+            serverRegistry.loadAll()
             hub.reloadDevices()
             notifySwitch.syncWithSystem()
         }
     }
 
     fun syncNotifications() {
-        appScope.launch { notifySwitch.syncWithSystem() }
+        appScope.launch {
+            notifySwitch.syncWithSystem()
+        }
     }
 
     fun startUpdatesIfNeeded() {
@@ -288,68 +300,48 @@ internal class AppContainer(
     }
 
     fun clearForegroundActivity(activity: Activity) {
-        if (foregroundActivityRef.get() === activity) {
-            foregroundActivityRef = WeakReference(null)
-        }
+        if (foregroundActivityRef.get() === activity) foregroundActivityRef = WeakReference(null)
     }
 
     fun enterShowcase(launch: ShowcaseLaunch) {
         if (!BuildConfig.DEBUG && !BuildConfig.IS_DEV) return
         _showcaseMode.value = true
+        servers = launch.servers
         updateController.disableForShowcase()
         lockStore.bypassForShowcase()
         router.setLocked(false)
         appScope.launch {
             hub.enterShowcase(launch.world)
             router.resetToHome(launch.initialTab)
-            if (launch.initialRoute != Route.Home) {
-                router.push(launch.initialRoute)
-            }
-            if (launch.openSettings) {
-                router.openAccountSheet()
-            }
+            if (launch.initialRoute != Route.Home) router.push(launch.initialRoute)
+            if (launch.openSettings) router.openAccountSheet()
             launch.openUrl?.let { router.openUri(it) }
         }
     }
 
-    fun agentNameFor(agentId: String): String {
-        latestViews.values.forEach { view ->
-            view.inbox.agents.firstOrNull { it.agentId == agentId }?.let { agent ->
-                return agent.name?.let { "@$it" } ?: agent.title.ifBlank { agentId }
-            }
-            view.chats.firstOrNull { it.agentId == agentId }?.let { chat ->
-                return chat.name?.let { "@$it" } ?: chat.title?.ifBlank { agentId } ?: agentId
-            }
-        }
-        return agentId
-    }
+    fun agentNameFor(agentId: String): String = agentNameIn(latestViews.values, agentId)
 
     private fun observeAccountLifecycle() {
         appScope.launch {
-            accountStore.phoneRegistered.collect { createdAtMs ->
-                if (!_showcaseMode.value) pushTokens.phoneAdded(createdAtMs)
+            serverRegistry.phoneRegistered.collect { (serverId, createdAtMs) ->
+                if (!_showcaseMode.value) serverAttachments.pushTokensFor(serverId)?.phoneAdded(createdAtMs)
             }
         }
         appScope.launch {
-            accountStore.state.collect { state ->
+            serverRegistry.servers.collect {
                 if (_showcaseMode.value) return@collect
-                val signedIn = state as? AccountState.SignedIn
-                val userId = signedIn?.profile?.userId
-                lockStore.followSignedIn(signedIn != null)
-                crashReports.account(userId)
-                if (userId != lastSignedInUserId) {
-                    lastSignedInUserId = userId
-                    hostJoins.followAccount(userId)
-                    if (signedIn != null) {
-                        pushTokens.syncSoon()
-                        appScope.launch { stashStore.refresh() }
+                val accounts = serverRegistry.signedInAccountsByServer
+                lockStore.followSignedIn(accounts.isNotEmpty())
+                crashReports.account(accounts[ServerId.CLOUD] ?: accounts.values.firstOrNull())
+                if (accounts != lastSignedInAccounts) {
+                    lastSignedInAccounts = accounts
+                    hostJoins.followAccounts(accounts)
+                    if (accounts.isNotEmpty()) {
+                        serverAttachments.syncAllPushTokens()
                     }
                 }
-                if (signedIn != null && signedIn.registration == Registration.Registered && signedIn.hosts.loaded) {
-                    val descriptors =
-                        signedIn.hosts.hosts.map { AccountHostDescriptor(it.key, it.name ?: it.key.take(8)) }
-                    hostJoins.joinNew(descriptors)
-                }
+                val descriptors = registeredHostDescriptors(serverRegistry)
+                if (descriptors.isNotEmpty()) hostJoins.joinNew(descriptors)
             }
         }
     }
@@ -357,9 +349,7 @@ internal class AppContainer(
     private fun observeNetworkAndLock() {
         appScope.launch {
             networkMonitor.changes.collect { transition ->
-                if (transition.kind != NetworkChangeKind.Lost) {
-                    accountStore.networkBack()
-                }
+                if (transition.kind != NetworkChangeKind.Lost) serverRegistry.networkBackAll()
             }
         }
         appScope.launch {
@@ -374,23 +364,36 @@ internal class AppContainer(
         }
     }
 
-    private suspend fun performSignedOutCleanup() {
-        pushTokens.forget()
-        answerFailures.clearAll()
-        stashStore.forget()
-        hostFiles.trimMemory()
-        limitsStore.forget()
-        limitsWidgetStore.forget()
-        crashReports.account(null)
-        crashReports.forget()
-        lockStore.setEnabled(false)
-        lockStore.clearPasscode()
-        hostJoins.followAccount(null)
-        latestViews.clear()
-        AppShortcuts.clear(context)
-        hub.paired.value.devices.forEach { device ->
-            hub.forget(device.core)
+    private suspend fun forgetServer(serverId: ServerId) {
+        serverAttachments.pushTokensFor(serverId)?.forget()
+        forgetHostsForServer(serverId)
+    }
+
+    private suspend fun forgetHostsForServer(serverId: ServerId) {
+        hostJoins.forgetServer(serverId)
+        hub.paired.value.devices
+            .filter { it.owningServerId == serverId }
+            .forEach { hub.forget(it.core) }
+    }
+
+    private suspend fun performSignedOutCleanup(serverId: ServerId) {
+        forgetServer(serverId)
+        val remaining = serverRegistry.signedInAccountsByServer - serverId
+        if (remaining.isEmpty()) {
+            stashStore.forget()
+            pushTokens.forget()
+            answerFailures.clearAll()
+            hostFiles.trimMemory()
+            limitsStore.forget()
+            limitsWidgetStore.forget()
+            crashReports.account(null)
+            crashReports.forget()
+            lockStore.setEnabled(false)
+            lockStore.clearPasscode()
+            hostJoins.followAccounts(emptyMap())
+            latestViews.clear()
+            AppShortcuts.clear(context)
+            router.resetToHome()
         }
-        router.resetToHome()
     }
 }

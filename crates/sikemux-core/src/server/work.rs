@@ -1,0 +1,785 @@
+//! Workstream v2 core projection, single-RTT mobile Work feed/detail, and
+//! external-blocker refresh hook (Decision #1010, Track 2 PR 2.1).
+
+use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use sikemux_board::server::board::work::{self as board_work, WorkBatonSignal, WorkFoldContext};
+use sikemux_calls::board::BoardParams;
+use sikemux_calls::work::{
+    DeviceHostSummary, WorkActivityRow, WorkCheckExternalParams, WorkCheckExternalResult,
+    WorkDeliverableView, WorkDetailParams, WorkDetailResult, WorkFeedCounts, WorkFeedEntry,
+    WorkFeedParams, WorkFeedResult, WorkFeedScope, WorkPromoteRunParams, WorkPromoteRunResult,
+    WorkRunNowParams, WorkRunNowResult, WorkRunsParams, WorkRunsResult, WorkSetLifecycleParams,
+    WorkSetLifecycleResult, WorkSetPausedParams, WorkSetPausedResult,
+};
+use sikemux_process::clock::epoch_ms;
+use sikemux_view::calls::{CallState, PersonCall};
+use sikemux_view::work::{
+    BatonHop, RunOutcome, WorkExecutionHost, WorkState, WorkStreamItem, WorkStreamView,
+};
+
+use super::board;
+use super::board_state::BoardParts;
+use super::connection::blocking;
+use super::parts::Parts;
+use super::remote_state::RemoteParts;
+use super::workspace_state::WorkspaceParts;
+use super::Core;
+
+pub(crate) async fn read(core: &Arc<Core>, params: BoardParams) -> Result<WorkStreamView, String> {
+    let read = core.clone();
+    blocking(move || {
+        let folder = board::project_at(&read, &params.project)?;
+        Ok(of_folder(&read, &folder))
+    })
+    .await
+    .map_err(|error| error.to_string())
+}
+
+/// Cross-project Living Work feed for mobile & desktop in a single round-trip.
+pub(crate) async fn feed(
+    core: &Arc<Core>,
+    params: WorkFeedParams,
+) -> Result<WorkFeedResult, String> {
+    let read = core.clone();
+    blocking(move || Ok(feed_sync(&read, params)))
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// Full One-Column Living Work hydration for a single Work item in one round-trip.
+pub(crate) async fn detail(
+    core: &Arc<Core>,
+    params: WorkDetailParams,
+) -> Result<WorkDetailResult, String> {
+    let read = core.clone();
+    blocking(move || detail_sync(&read, params).map_err(Into::into))
+        .await
+        .map_err(|error| error.to_string())
+}
+
+fn host_summary(core: &Core) -> DeviceHostSummary {
+    let host_id = core
+        .remote()
+        .host_key()
+        .map(|key| key.public().to_string())
+        .unwrap_or_else(|| super::hosts::machine::LOCAL_KEY.to_owned());
+    let host_name = super::host::shown_name(core);
+    let kind = super::host::kind();
+    let frozen = super::swarm_safety::summary(core).frozen;
+    DeviceHostSummary {
+        host_id,
+        host_name,
+        kind,
+        shed: None,
+        frozen,
+    }
+}
+
+fn execution_host_from_summary(host: &DeviceHostSummary) -> WorkExecutionHost {
+    WorkExecutionHost {
+        host_id: host.host_id.clone(),
+        host_name: host.host_name.clone(),
+        is_shed: host.shed.is_some(),
+        org_name: host.shed.as_ref().map(|shed| shed.org_name.clone()),
+    }
+}
+
+fn open_calls_by_id(core: &Core) -> HashMap<String, PersonCall> {
+    super::person_calls::shown(core)
+        .into_iter()
+        .filter(|call| call.state == CallState::Open && !call.snoozed())
+        .map(|call| (call.id.clone(), call))
+        .collect()
+}
+
+pub(crate) fn feed_sync(core: &Core, params: WorkFeedParams) -> WorkFeedResult {
+    let now_ms = epoch_ms();
+    let host = host_summary(core);
+    let exec_host = execution_host_from_summary(&host);
+    let workspace = core.workspaces().view();
+    let spaces: HashMap<String, String> = workspace
+        .spaces
+        .into_iter()
+        .map(|space| (space.id, space.name))
+        .collect();
+    let open_calls = open_calls_by_id(core);
+
+    let scope = params.scope.unwrap_or(WorkFeedScope::All);
+    let limit = params.limit.unwrap_or(100).clamp(1, 500) as usize;
+
+    let mut counts = WorkFeedCounts::default();
+    let mut entries = Vec::new();
+
+    for project in workspace.projects {
+        let folder = project.path.to_string_lossy().into_owned();
+        let space_name = project
+            .space
+            .as_deref()
+            .and_then(|id| spaces.get(id).cloned());
+        let stream = of_folder_at(core, &folder, now_ms);
+
+        for mut item in stream.items {
+            if item.execution_host.is_none() {
+                item.execution_host = Some(exec_host.clone());
+            }
+
+            counts.total = counts.total.saturating_add(1);
+            if item.lifecycle.is_standing() {
+                counts.standing = counts.standing.saturating_add(1);
+            }
+            match item.state {
+                WorkState::NeedsYou => counts.needs_you = counts.needs_you.saturating_add(1),
+                WorkState::Running => counts.running = counts.running.saturating_add(1),
+                WorkState::BlockedExternal => {
+                    counts.blocked_external = counts.blocked_external.saturating_add(1)
+                }
+                WorkState::WithOthers => counts.with_others = counts.with_others.saturating_add(1),
+                WorkState::Watching => counts.watching = counts.watching.saturating_add(1),
+                WorkState::Paused => counts.paused = counts.paused.saturating_add(1),
+                WorkState::Done => {
+                    if item.done_today {
+                        counts.done_today = counts.done_today.saturating_add(1);
+                    }
+                }
+            }
+
+            if !params.include_done && item.state.is_done() {
+                continue;
+            }
+            let matches_scope = match scope {
+                WorkFeedScope::All | WorkFeedScope::Unknown => true,
+                WorkFeedScope::NeedsYou => item.state == WorkState::NeedsYou,
+                WorkFeedScope::Standing => item.lifecycle.is_standing(),
+                WorkFeedScope::Active => item.state.is_active(),
+            };
+            if !matches_scope {
+                continue;
+            }
+
+            let pending_ask = item
+                .ask_id
+                .as_deref()
+                .and_then(|id| open_calls.get(id).cloned());
+            let state_label = item.state.clean_label().to_owned();
+
+            entries.push(WorkFeedEntry {
+                project: folder.clone(),
+                project_id: project.id.clone(),
+                project_name: project.name.clone(),
+                project_identity: project.identity.clone(),
+                space_name: space_name.clone(),
+                state_label,
+                item,
+                pending_ask,
+                execution_lease: project.execution_lease.clone(),
+            });
+        }
+    }
+
+    entries.sort_by(|left, right| {
+        left.item
+            .state
+            .sort_rank()
+            .cmp(&right.item.state.sort_rank())
+            .then_with(|| Reverse(left.item.updated_at).cmp(&Reverse(right.item.updated_at)))
+            .then_with(|| left.project.cmp(&right.project))
+            .then_with(|| left.item.id.cmp(&right.item.id))
+    });
+    entries.truncate(limit);
+
+    WorkFeedResult {
+        items: entries,
+        counts,
+        host,
+        computed_at: now_ms,
+    }
+}
+
+pub(crate) fn detail_sync(
+    core: &Core,
+    params: WorkDetailParams,
+) -> Result<WorkDetailResult, String> {
+    let now_ms = epoch_ms();
+    let folder = board::project_at(core, &params.project)?;
+    let host = host_summary(core);
+    let exec_host = execution_host_from_summary(&host);
+
+    let workspace = core.workspaces().view();
+    let project_info = workspace
+        .projects
+        .iter()
+        .find(|project| project.path.to_string_lossy() == folder);
+    let project_name = project_info
+        .map(|project| project.name.clone())
+        .unwrap_or_else(|| {
+            std::path::Path::new(&folder)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or(&folder)
+                .to_owned()
+        });
+    let project_identity = project_info.and_then(|project| project.identity.clone());
+    let space_name = project_info
+        .and_then(|project| project.space.as_deref())
+        .and_then(|space_id| {
+            workspace
+                .spaces
+                .iter()
+                .find(|space| space.id == space_id)
+                .map(|space| space.name.clone())
+        });
+    let execution_lease = project_info.and_then(|project| project.execution_lease.clone());
+
+    let stream = of_folder_at(core, &folder, now_ms);
+    let work_key = format!("task:{}", params.work_id);
+    let mut item = stream
+        .items
+        .into_iter()
+        .find(|entry| entry.id == work_key || entry.task_id == Some(params.work_id))
+        .ok_or_else(|| {
+            format!(
+                "Work #{} was not found in {}",
+                params.work_id, params.project
+            )
+        })?;
+
+    if item.execution_host.is_none() {
+        item.execution_host = Some(exec_host);
+    }
+
+    let open_calls = open_calls_by_id(core);
+    let pending_ask = item
+        .ask_id
+        .as_deref()
+        .and_then(|id| open_calls.get(id).cloned());
+
+    let run_limit = params.run_limit.unwrap_or(20).clamp(1, 200) as usize;
+    let (runs, runs_next_before) =
+        match board::standing_trigger_target(core, &folder, params.work_id) {
+            Ok(target) => {
+                core.boards()
+                    .runs
+                    .list(&target.key, params.work_id, None, None, run_limit)
+            }
+            Err(_) => (Vec::new(), None),
+        };
+    let runs_has_more = runs_next_before.is_some();
+
+    let graduation_candidates = super::person_calls::graduation_candidates(core, &folder)
+        .into_iter()
+        .filter(|cand| {
+            !item.rules.iter().any(|rule| {
+                rule.text
+                    .trim()
+                    .eq_ignore_ascii_case(cand.proposed_rule.trim())
+            })
+        })
+        .collect();
+
+    let deliverables = resolve_deliverables(core, &item, pending_ask.as_ref(), &runs, &open_calls);
+    let activity = fold_activity(&item.baton_history);
+
+    let board_owner = board::project_view(core, &folder)
+        .cards
+        .into_iter()
+        .find(|card| card.id == params.work_id)
+        .and_then(|card| card.owner);
+    let steer_agent_id = pending_ask
+        .as_ref()
+        .map(|call| call.asker.agent_id.clone())
+        .filter(|id| !id.is_empty())
+        .or_else(|| {
+            item.standing
+                .as_ref()
+                .and_then(|standing| standing.standing_seat.clone())
+        })
+        .or_else(|| runs.first().and_then(|run| run.agent_id.clone()))
+        .or(board_owner)
+        .or_else(|| project_info.and_then(|project| project.chief.clone()));
+
+    let triggers = item.triggers.clone();
+    let playbook = item.rules.clone();
+    let state_label = item.state.clean_label().to_owned();
+
+    Ok(WorkDetailResult {
+        project: folder,
+        project_name,
+        project_identity,
+        space_name,
+        state_label,
+        item,
+        pending_ask,
+        runs,
+        runs_has_more,
+        runs_next_before,
+        triggers,
+        playbook,
+        graduation_candidates,
+        deliverables,
+        activity,
+        steer_agent_id,
+        execution_lease,
+        host,
+    })
+}
+
+fn resolve_deliverables(
+    core: &Core,
+    item: &WorkStreamItem,
+    pending_ask: Option<&PersonCall>,
+    runs: &[sikemux_view::work::WorkRun],
+    open_calls: &HashMap<String, PersonCall>,
+) -> Vec<WorkDeliverableView> {
+    let mut call_titles: HashMap<&str, &str> = HashMap::new();
+    let mut ordered_ids: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    for id in &item.artifact_ids {
+        if !id.trim().is_empty() && seen.insert(id.clone()) {
+            ordered_ids.push(id.clone());
+        }
+    }
+    if let Some(call) = pending_ask {
+        for page in call.page.iter().chain(call.more_pages.iter()) {
+            call_titles.insert(page.id.as_str(), page.title.as_str());
+            if !page.id.trim().is_empty() && seen.insert(page.id.clone()) {
+                ordered_ids.push(page.id.clone());
+            }
+        }
+    }
+    for run in runs {
+        for id in &run.artifact_ids {
+            if !id.trim().is_empty() && seen.insert(id.clone()) {
+                ordered_ids.push(id.clone());
+            }
+        }
+    }
+
+    if ordered_ids.is_empty() {
+        return Vec::new();
+    }
+
+    let open_call_ids: HashSet<String> = open_calls.keys().cloned().collect();
+    let page_index = &core.harness().page_index;
+
+    ordered_ids
+        .into_iter()
+        .map(|id| {
+            if let Ok(Some(listed)) = page_index.get(&id, &open_call_ids) {
+                WorkDeliverableView {
+                    id,
+                    title: listed.title,
+                    asset_kind: (!listed.kind.is_empty()).then_some(listed.kind),
+                    shown_at: Some(listed.shown_at),
+                }
+            } else {
+                let title = call_titles
+                    .get(id.as_str())
+                    .copied()
+                    .unwrap_or(&id)
+                    .to_owned();
+                WorkDeliverableView {
+                    id,
+                    title,
+                    asset_kind: None,
+                    shown_at: None,
+                }
+            }
+        })
+        .collect()
+}
+
+fn fold_activity(hops: &[BatonHop]) -> Vec<WorkActivityRow> {
+    let mut rows = Vec::with_capacity(hops.len());
+    let mut held_since = hops.first().map_or(0, |hop| hop.at);
+    let mut before: Option<&BatonHop> = None;
+
+    for hop in hops {
+        let is_handoff = before.is_some_and(|prev| {
+            prev.actor != hop.actor
+                || prev.agent != hop.agent
+                || matches!(
+                    (hop.from_group.as_deref(), hop.to_group.as_deref()),
+                    (Some(from), Some(to)) if from != to
+                )
+        });
+        let (from_actor, held_ms) = if let (true, Some(prev)) = (is_handoff, before) {
+            let start = held_since;
+            held_since = hop.at;
+            (Some(prev.actor.clone()), Some(hop.at.saturating_sub(start)))
+        } else {
+            (None, None)
+        };
+        rows.push(WorkActivityRow {
+            actor: hop.actor.clone(),
+            agent: hop.agent,
+            at: hop.at,
+            summary: hop.summary.clone(),
+            from_actor,
+            held_ms,
+            from_group: hop.from_group.clone(),
+            to_group: hop.to_group.clone(),
+        });
+        before = Some(hop);
+    }
+
+    rows.reverse();
+    rows
+}
+
+pub(crate) fn of_folder(core: &Core, folder: &str) -> WorkStreamView {
+    of_folder_at(core, folder, epoch_ms())
+}
+
+pub(crate) fn of_folder_at(core: &Core, folder: &str, now_ms: u64) -> WorkStreamView {
+    let calls = super::person_calls::shown(core)
+        .into_iter()
+        .filter(|call| call.state == CallState::Open && !call.snoozed() && call.project == folder)
+        .collect();
+
+    let teammate_tasks = super::peer::tasks(core, folder);
+    let batons = baton_signals(core, folder);
+    let external_triggers = super::triggers::external_waits(core, folder);
+
+    board_work::work_stream(
+        core,
+        folder,
+        WorkFoldContext {
+            now_ms,
+            calls,
+            teammate_tasks,
+            batons,
+            external_triggers,
+        },
+    )
+}
+
+/// Handles "Check now" for a `BlockedExternal` work item by firing any linked external
+/// trigger immediately and stamping the card's `last_checked_at` timestamp.
+pub(crate) async fn check_external(
+    core: &Arc<Core>,
+    params: WorkCheckExternalParams,
+) -> Result<WorkCheckExternalResult, String> {
+    let folder = board::project_at(core, &params.project)?;
+    let before = of_folder(core, &folder);
+    let Some(item) = before.find(&params.work_id).cloned() else {
+        return Ok(WorkCheckExternalResult {
+            checked: false,
+            triggered: false,
+            message: format!("Work item {} was not found", params.work_id),
+            work: None,
+        });
+    };
+
+    let Some(blocker) = item.external_blocker.as_ref() else {
+        return Ok(WorkCheckExternalResult {
+            checked: false,
+            triggered: false,
+            message: "Work item has no active external blocker".to_owned(),
+            work: Some(item),
+        });
+    };
+
+    if !blocker.can_check_now {
+        return Ok(WorkCheckExternalResult {
+            checked: false,
+            triggered: false,
+            message: format!("{} cannot be polled on demand", blocker.label),
+            work: Some(item),
+        });
+    }
+
+    let triggered = match blocker.trigger_id {
+        Some(trigger_id) => super::triggers::check_now(core, trigger_id).await,
+        None => false,
+    };
+
+    let now = epoch_ms();
+    if let Some(card_id) = item.task_id {
+        let _ = board_work::mark_external_checked(core, &folder, card_id, now)?;
+    }
+
+    let updated = of_folder(core, &folder).find(&params.work_id).cloned();
+    let message = if triggered {
+        format!("Checked {} now", blocker.label)
+    } else {
+        format!("Refreshed {}", blocker.label)
+    };
+
+    Ok(WorkCheckExternalResult {
+        checked: true,
+        triggered,
+        message,
+        work: updated,
+    })
+}
+
+/// Paginated sidecar run history for a Standing Work card.
+pub(crate) async fn runs(
+    core: &Arc<Core>,
+    params: WorkRunsParams,
+) -> Result<WorkRunsResult, String> {
+    let read = core.clone();
+    blocking(move || {
+        let folder = board::project_at(&read, &params.project)?;
+        let target = board::standing_trigger_target(&read, &folder, params.work_id)?;
+        let limit = params.limit.unwrap_or(20).clamp(1, 200);
+        let (runs, next_before) = read.boards().runs.list(
+            &target.key,
+            params.work_id,
+            params.filter,
+            params.before.as_deref(),
+            limit,
+        );
+        let has_more = next_before.is_some();
+        Ok(WorkRunsResult {
+            runs,
+            has_more,
+            next_before,
+        })
+    })
+    .await
+    .map_err(|error| error.to_string())
+}
+
+/// Pauses or resumes a Standing Work card without deleting its triggers or rules.
+pub(crate) async fn set_paused(
+    core: &Arc<Core>,
+    params: WorkSetPausedParams,
+) -> Result<WorkSetPausedResult, String> {
+    let read = core.clone();
+    blocking(move || {
+        let folder = board::project_at(&read, &params.project)?;
+        let _ = board::set_paused(
+            &read,
+            &folder,
+            &board::By::Person,
+            params.work_id,
+            params.paused,
+            params.reason,
+        )?;
+        let board_view = board::project_view(&read, &folder);
+        let work_key = format!("task:{}", params.work_id);
+        let work = of_folder(&read, &folder).find(&work_key).cloned();
+        let message = if params.paused {
+            format!("Paused standing work #{}", params.work_id)
+        } else {
+            format!("Resumed standing work #{}", params.work_id)
+        };
+        Ok(WorkSetPausedResult {
+            board: board_view,
+            work,
+            message,
+        })
+    })
+    .await
+    .map_err(|error| error.to_string())
+}
+
+/// Triggers an immediate manual run on a Standing Work card.
+pub(crate) async fn run_now(
+    core: &Arc<Core>,
+    params: WorkRunNowParams,
+) -> Result<WorkRunNowResult, String> {
+    let target = {
+        let read = core.clone();
+        let project = params.project.clone();
+        let work_id = params.work_id;
+        blocking(move || {
+            let folder = board::project_at(&read, &project)?;
+            let target = board::standing_trigger_target(&read, &folder, work_id)?;
+            if !target.is_standing {
+                return Err(format!(
+                    "Work #{work_id} is finite work; switch it to standing work first"
+                )
+                .into());
+            }
+            Ok(target)
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    };
+
+    let prompt = params
+        .prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            if target.details.trim().is_empty() {
+                format!("Run standing work #{}: {}", target.work_id, target.title)
+            } else {
+                format!(
+                    "Run standing work #{}: {}\n\n{}",
+                    target.work_id, target.title, target.details
+                )
+            }
+        });
+
+    let now = epoch_ms();
+    let run = core.boards().runs.start_run(
+        &target.key,
+        &target.project,
+        target.work_id,
+        None,
+        Some("Manual run".to_owned()),
+        None,
+        now,
+    );
+
+    if let Err(error) = board::hand_off::take_up_standing(
+        core.clone(),
+        target.project.clone(),
+        target.key.clone(),
+        target.work_id,
+        run.run_id.clone(),
+        prompt,
+        target.standing_seat,
+        |_, _| {},
+    )
+    .await
+    {
+        let _ = core.boards().runs.finish_run(
+            &target.key,
+            target.work_id,
+            &run.run_id,
+            RunOutcome::Failed,
+            format!("Failed to start run: {error}"),
+            None,
+            None,
+            epoch_ms(),
+        );
+        return Err(error);
+    }
+
+    let updated = core
+        .boards()
+        .runs
+        .get(&target.key, target.work_id, &run.run_id)
+        .unwrap_or(run);
+    let work_key = format!("task:{}", target.work_id);
+    let work = of_folder(core, &target.project).find(&work_key).cloned();
+    Ok(WorkRunNowResult { run: updated, work })
+}
+
+/// Promotes a Standing Work run into a Finite child Work inheriting the parent's playbook rules.
+pub(crate) async fn promote_run(
+    core: &Arc<Core>,
+    params: WorkPromoteRunParams,
+) -> Result<WorkPromoteRunResult, String> {
+    let read = core.clone();
+    blocking(move || {
+        let folder = board::project_at(&read, &params.project)?;
+        let (child, run) = board::promote_run(
+            &read,
+            &folder,
+            &board::By::Person,
+            params.work_id,
+            &params.run_id,
+            params.title,
+            params.details,
+        )?;
+        let board_view = board::project_view(&read, &folder);
+        Ok(WorkPromoteRunResult {
+            child_work_id: child.id,
+            board: board_view,
+            run,
+        })
+    })
+    .await
+    .map_err(|error| error.to_string())
+}
+
+/// Transitions any Work card between `Finite` and `Standing`.
+pub(crate) async fn set_lifecycle(
+    core: &Arc<Core>,
+    params: WorkSetLifecycleParams,
+) -> Result<WorkSetLifecycleResult, String> {
+    let read = core.clone();
+    blocking(move || {
+        let folder = board::project_at(&read, &params.project)?;
+        let (_, paused_triggers) = board::set_lifecycle(
+            &read,
+            &folder,
+            &board::By::Person,
+            params.work_id,
+            params.lifecycle,
+            params.reason,
+        )?;
+        let board_view = board::project_view(&read, &folder);
+        let work_key = format!("task:{}", params.work_id);
+        let work = of_folder(&read, &folder).find(&work_key).cloned();
+        let message = match params.lifecycle {
+            sikemux_view::work::WorkLifecycle::Standing => {
+                format!("Switched work #{} to standing work", params.work_id)
+            }
+            sikemux_view::work::WorkLifecycle::Finite => {
+                if paused_triggers > 0 {
+                    format!(
+                        "Switched work #{} to finite work (paused {paused_triggers} trigger{})",
+                        params.work_id,
+                        if paused_triggers == 1 { "" } else { "s" }
+                    )
+                } else {
+                    format!("Switched work #{} to finite work", params.work_id)
+                }
+            }
+        };
+        Ok(WorkSetLifecycleResult {
+            board: board_view,
+            work,
+            paused_triggers,
+            message,
+        })
+    })
+    .await
+    .map_err(|error| error.to_string())
+}
+
+fn baton_signals(core: &Core, folder: &str) -> Vec<WorkBatonSignal> {
+    let mut signals: Vec<WorkBatonSignal> = Vec::new();
+    for baton in core.batons().for_project(folder) {
+        let actor = baton
+            .from_teammate
+            .as_ref()
+            .map(|person| person.name.clone())
+            .or_else(|| baton.source_agent_name.clone())
+            .unwrap_or_else(|| "Handoff".to_owned());
+        let summary = if !baton.summary.trim().is_empty() {
+            baton.summary.clone()
+        } else {
+            format!("Handed off {}", baton.title)
+        };
+        signals.push(WorkBatonSignal {
+            at: baton.created_at,
+            actor,
+            summary,
+            from_group: None,
+            to_group: None,
+            task_id: None,
+            agent_id: baton.source_agent_id.clone(),
+        });
+        if let (Some(resumed_agent_id), Some(resumed_at)) =
+            (baton.resumed_agent_id.as_ref(), baton.resumed_at)
+        {
+            let resumed_actor = core
+                .names()
+                .name(resumed_agent_id)
+                .unwrap_or_else(|| "Owner".to_owned());
+            signals.push(WorkBatonSignal {
+                at: resumed_at,
+                actor: resumed_actor,
+                summary: "Resumed from baton".to_owned(),
+                from_group: None,
+                to_group: None,
+                task_id: None,
+                agent_id: Some(resumed_agent_id.clone()),
+            });
+        }
+    }
+    signals
+}

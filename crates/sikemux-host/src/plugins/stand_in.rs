@@ -17,7 +17,7 @@ use sikemux_plugin_api::{vault, FailureCategory};
 
 use super::host::PluginHost;
 
-const FAILS_FIRST: &str = "sikemux.vercel";
+const FAILS_FIRST: &str = "mcp.vercel";
 const SIGNING_IN: Duration = Duration::from_secs(4);
 
 pub struct StandIn {
@@ -170,5 +170,24 @@ impl Plugins for StandIn {
         signer: std::sync::Arc<dyn sikemux_core::server::plugins::HostApiSigner>,
     ) {
         Plugins::set_host_api_signer(&self.host, signer);
+    }
+
+    fn remote_mail_accounts(
+        &self,
+        space_scope: Option<&sikemux_view::plugins::RemoteSpaceScope>,
+    ) -> Vec<sikemux_core::server::plugins::ConnectedMailAccount> {
+        Plugins::remote_mail_accounts(&self.host, space_scope)
+    }
+
+    fn remote_fresh_access_token<'a>(&'a self, plugin_id: &'a str) -> Answer<'a, String> {
+        Plugins::remote_fresh_access_token(&self.host, plugin_id)
+    }
+
+    fn remote_force_refresh_access_token<'a>(
+        &'a self,
+        plugin_id: &'a str,
+        failed_token: Option<&'a str>,
+    ) -> Answer<'a, String> {
+        Plugins::remote_force_refresh_access_token(&self.host, plugin_id, failed_token)
     }
 }

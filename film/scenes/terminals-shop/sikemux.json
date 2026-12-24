@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "tasks": [
+    { "id": "web", "label": "web", "command": "sh scripts/web.sh", "port": 5173 },
+    { "id": "worker", "label": "worker", "command": "sh scripts/worker.sh" },
+    { "id": "api", "label": "api", "command": "sh scripts/api.sh" }
+  ]
+}

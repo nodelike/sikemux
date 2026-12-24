@@ -18,6 +18,15 @@ on:
         description: The Release run that published this version; empty publishes nothing
         type: string
         default: ""
+      signing_policy:
+        description: SignPath Windows Authenticode policy (auto signs stable releases when SIGNPATH_RELEASE_SIGNING=1)
+        type: choice
+        default: auto
+        options:
+          - auto
+          - none
+          - test-signing
+          - release-signing
 
 permissions:
   contents: read
@@ -31,8 +40,53 @@ env:
   DEPS_OPT_LEVEL: 1
   SIKEMUX_SENTRY_DSN: https://f980bd76fa1efc1c3446bbebf4ef1a69@o4512409824919552.ingest.de.sentry.io/4512409865814096
   DO_NOT_TRACK: "1"
+  SIGNPATH_ORGANIZATION_ID: 761c3564-dcec-4339-90bc-2d4f0bb4b2ef
+  SIGNPATH_PROJECT_SLUG: sikemux
 
 jobs:
+  plan:
+    name: Plan Windows signing
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      signing_policy: ${{ steps.resolve.outputs.signing_policy }}
+    steps:
+      - name: Resolve SignPath signing policy
+        id: resolve
+        env:
+          VERSION: ${{ inputs.version }}
+          RELEASE_RUN: ${{ inputs.release_run }}
+          REQUESTED: ${{ inputs.signing_policy }}
+          ENABLE_RELEASE_SIGNING: ${{ vars.SIGNPATH_RELEASE_SIGNING }}
+        run: |
+          policy=""
+          case "${REQUESTED:-auto}" in
+            none)
+              policy=""
+              ;;
+            test-signing)
+              if [ -n "$RELEASE_RUN" ]; then
+                echo "::error::Refusing to publish test-signed installers to a release"
+                exit 1
+              fi
+              policy="test-signing"
+              ;;
+            release-signing)
+              policy="release-signing"
+              ;;
+            auto)
+              if [ -n "$VERSION" ] && [[ "$VERSION" != *-nightly.* ]] && [ "$ENABLE_RELEASE_SIGNING" = "1" ]; then
+                policy="release-signing"
+              fi
+              ;;
+            *)
+              echo "::error::Unknown signing_policy: $REQUESTED"
+              exit 1
+              ;;
+          esac
+          echo "signing_policy=$policy" >>"$GITHUB_OUTPUT"
+          echo "Windows Authenticode signing policy: ${policy:-none}" >>"$GITHUB_STEP_SUMMARY"
+
   build:
     name: ${{ matrix.part.name }} for Windows ${{ matrix.target.arch }}
     strategy:
@@ -120,8 +174,6 @@ jobs:
         env:
           SIKEMUX_USAGE_REPORTING: app
           BITBUCKET_OAUTH_SECRET: ${{ secrets.BITBUCKET_OAUTH_SECRET }}
-          JIRA_OAUTH_SECRET: ${{ secrets.JIRA_OAUTH_SECRET }}
-          VERCEL_OAUTH_SECRET: ${{ secrets.VERCEL_OAUTH_SECRET }}
           KLIPY_API_KEY: ${{ secrets.KLIPY_API_KEY }}
         run: cargo build --locked --release -p ${{ matrix.part.package }} --bin ${{ matrix.part.bin }}
 
@@ -175,9 +227,77 @@ jobs:
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY" || true
 
+  sign-binaries:
+    name: Sign Windows binaries (${{ needs.plan.outputs.signing_policy }})
+    needs: [plan, build]
+    if: ${{ needs.plan.outputs.signing_policy != '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    environment: ${{ needs.plan.outputs.signing_policy == 'release-signing' && 'release' || 'signpath-test' }}
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Fetch x64 binaries
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: windows-sikemux*-x64
+          merge-multiple: true
+          path: ${{ runner.temp }}/unsigned/x64
+
+      - name: Fetch arm64 binaries
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: windows-sikemux*-arm64
+          merge-multiple: true
+          path: ${{ runner.temp }}/unsigned/arm64
+
+      - name: Verify unsigned binaries layout
+        run: |
+          for f in x64/sikemux.exe x64/sikemux-host.exe arm64/sikemux.exe arm64/sikemux-host.exe; do
+            test -s "${{ runner.temp }}/unsigned/$f"
+          done
+
+      - name: Bundle unsigned binaries for SignPath
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-binaries-unsigned
+          if-no-files-found: error
+          path: ${{ runner.temp }}/unsigned
+
+      - name: Submit binaries to SignPath
+        id: sign
+        uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ env.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ env.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ needs.plan.outputs.signing_policy }}
+          artifact-configuration-slug: windows-binaries
+          github-artifact-id: ${{ steps.upload.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: ${{ needs.plan.outputs.signing_policy == 'release-signing' && 18000 || 600 }}
+          output-artifact-directory: ${{ runner.temp }}/signed
+
+      - name: Verify signed binaries output
+        run: |
+          for f in x64/sikemux.exe x64/sikemux-host.exe arm64/sikemux.exe arm64/sikemux-host.exe; do
+            test -s "${{ runner.temp }}/signed/$f"
+          done
+          echo "Binaries signing request: ${{ steps.sign.outputs.signing-request-web-url }}" >>"$GITHUB_STEP_SUMMARY"
+
+      - name: Keep signed binaries
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-binaries-signed
+          if-no-files-found: error
+          path: ${{ runner.temp }}/signed
+
   installer:
     name: Installer for Windows ${{ matrix.arch }}
-    needs: build
+    needs: [plan, build, sign-binaries]
+    if: ${{ always() && needs.plan.result == 'success' && needs.build.result == 'success' && (needs.sign-binaries.result == 'success' || needs.sign-binaries.result == 'skipped') }}
     strategy:
       fail-fast: false
       matrix:
@@ -208,12 +328,32 @@ jobs:
           echo "version=$VERSION" >>"$GITHUB_OUTPUT"
           echo "Sikemux $VERSION for Windows ${{ matrix.arch }}" >>"$GITHUB_STEP_SUMMARY"
 
-      - name: Fetch the app and core
+      - name: Fetch the unsigned app and core
+        if: ${{ needs.plan.outputs.signing_policy == '' }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: windows-sikemux*-${{ matrix.arch }}
           merge-multiple: true
           path: ${{ runner.temp }}/binaries
+
+      - name: Fetch the signed app and core
+        if: ${{ needs.plan.outputs.signing_policy != '' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-binaries-signed
+          path: ${{ runner.temp }}/signed-binaries
+
+      - name: Stage and verify signed binaries
+        if: ${{ needs.plan.outputs.signing_policy != '' }}
+        shell: pwsh
+        env:
+          SIGNING_POLICY: ${{ needs.plan.outputs.signing_policy }}
+        run: |
+          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\binaries" | Out-Null
+          Copy-Item "$env:RUNNER_TEMP\signed-binaries\${{ matrix.arch }}\*.exe" "$env:RUNNER_TEMP\binaries"
+          foreach ($name in "sikemux.exe", "sikemux-host.exe") {
+            packaging\windows\check-signature.ps1 -Path "$env:RUNNER_TEMP\binaries\$name" -Policy $env:SIGNING_POLICY
+          }
 
       - name: Fetch the programs that check the core's children
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -265,10 +405,71 @@ jobs:
           name: windows-install-logs-${{ matrix.arch }}
           path: ${{ runner.temp }}/proof
 
+  sign-installers:
+    name: Sign Windows installers (${{ needs.plan.outputs.signing_policy }})
+    needs: [plan, installer]
+    if: ${{ needs.plan.outputs.signing_policy != '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    environment: ${{ needs.plan.outputs.signing_policy == 'release-signing' && 'release' || 'signpath-test' }}
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Fetch the installers
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: windows-installer-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/unsigned
+
+      - name: Verify unsigned installers layout
+        run: |
+          ls -la "${{ runner.temp }}/unsigned"
+          test "$(find "${{ runner.temp }}/unsigned" -maxdepth 1 -name 'Sikemux_*_x64-setup.exe' | wc -l)" -eq 1
+          test "$(find "${{ runner.temp }}/unsigned" -maxdepth 1 -name 'Sikemux_*_arm64-setup.exe' | wc -l)" -eq 1
+
+      - name: Bundle unsigned installers for SignPath
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-installers-unsigned
+          if-no-files-found: error
+          path: ${{ runner.temp }}/unsigned
+
+      - name: Submit installers to SignPath
+        id: sign
+        uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ env.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ env.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ needs.plan.outputs.signing_policy }}
+          artifact-configuration-slug: windows-installers
+          github-artifact-id: ${{ steps.upload.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: ${{ needs.plan.outputs.signing_policy == 'release-signing' && 18000 || 600 }}
+          output-artifact-directory: ${{ runner.temp }}/signed
+
+      - name: Verify signed installers output
+        run: |
+          ls -la "${{ runner.temp }}/signed"
+          test "$(find "${{ runner.temp }}/signed" -maxdepth 1 -name 'Sikemux_*_x64-setup.exe' | wc -l)" -eq 1
+          test "$(find "${{ runner.temp }}/signed" -maxdepth 1 -name 'Sikemux_*_arm64-setup.exe' | wc -l)" -eq 1
+          echo "Installers signing request: ${{ steps.sign.outputs.signing-request-web-url }}" >>"$GITHUB_STEP_SUMMARY"
+
+      - name: Keep signed installers
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-installers-signed
+          if-no-files-found: error
+          path: ${{ runner.temp }}/signed
+
   # Apart from publish, so a manifest winget would refuse never keeps Windows out of a nightly.
   manifests:
     name: winget and Scoop manifests
-    needs: installer
+    needs: [plan, installer, sign-installers]
+    if: ${{ always() && needs.plan.result == 'success' && needs.installer.result == 'success' && (needs.sign-installers.result == 'success' || needs.sign-installers.result == 'skipped') }}
     runs-on: windows-latest
     timeout-minutes: 10
     steps:
@@ -278,12 +479,30 @@ jobs:
           ref: ${{ inputs.ref }}
           persist-credentials: false
 
-      - name: Fetch the installers
+      - name: Fetch the unsigned installers
+        if: ${{ needs.plan.outputs.signing_policy == '' }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: windows-installer-*
           merge-multiple: true
           path: ${{ runner.temp }}/installer
+
+      - name: Fetch the signed installers
+        if: ${{ needs.plan.outputs.signing_policy != '' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-installers-signed
+          path: ${{ runner.temp }}/installer
+
+      - name: Verify installer Authenticode signatures
+        if: ${{ needs.plan.outputs.signing_policy != '' }}
+        shell: pwsh
+        env:
+          SIGNING_POLICY: ${{ needs.plan.outputs.signing_policy }}
+        run: |
+          Get-Item "$env:RUNNER_TEMP\installer\*-setup.exe" | ForEach-Object {
+            packaging\windows\check-signature.ps1 -Path $_.FullName -Policy $env:SIGNING_POLICY
+          }
 
       - name: Write and validate them
         shell: pwsh
@@ -306,8 +525,8 @@ jobs:
   # Publishing builds nothing, so it runs the scripts of this workflow's commit, not the release's.
   publish:
     name: Add the installers to the release
-    needs: [installer]
-    if: ${{ inputs.release_run != '' }}
+    needs: [plan, installer, sign-installers]
+    if: ${{ always() && inputs.release_run != '' && needs.plan.outputs.signing_policy != 'test-signing' && needs.plan.result == 'success' && needs.installer.result == 'success' && (needs.sign-installers.result == 'success' || needs.sign-installers.result == 'skipped') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     environment: release
@@ -330,11 +549,19 @@ jobs:
         with:
           node-version: 22
 
-      - name: Fetch the installers
+      - name: Fetch the unsigned installers
+        if: ${{ needs.plan.outputs.signing_policy == '' }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: windows-installer-*
           merge-multiple: true
+          path: target/windows
+
+      - name: Fetch the signed installers
+        if: ${{ needs.plan.outputs.signing_policy != '' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-installers-signed
           path: target/windows
 
       - name: Fetch the Windows desktop helpers

@@ -11,9 +11,8 @@ import kotlinx.coroutines.launch
 import java.io.Closeable
 
 internal class HubPlatformBridge(
-    private val identityStore: DeviceIdentityStore,
+    private val deviceResolver: ServerDeviceResolver,
     private val keptView: KeptView,
-    private val relayDirectory: RelayDirectory,
     private val networkMonitor: NetworkMonitor?,
     private val scope: CoroutineScope,
     private val mainDispatcher: CoroutineDispatcher,
@@ -68,7 +67,7 @@ internal class HubPlatformBridge(
                     delay(AWAY_AFTER_MS)
                     away = true
                     hostsProvider().forEach { it.closeHost("Paused while the app is away.") }
-                    identityStore.goOffline()
+                    deviceResolver.allIdentityStores().forEach { it.goOffline() }
                 }
         }
     }
@@ -81,7 +80,7 @@ internal class HubPlatformBridge(
             leavingJob = null
             val wasAway = away || (clockMs() - leftAtMs > AWAY_AFTER_MS)
             away = false
-            relayDirectory.askAgain()
+            deviceResolver.allRelayDirectories().forEach { it.askAgain() }
             if (wasAway) resumeAfterAway() else resumeWarm()
         }
     }
@@ -89,7 +88,7 @@ internal class HubPlatformBridge(
     fun onNetworkChanged() {
         scope.launch(mainDispatcher) {
             if (away || backgrounded) return@launch
-            identityStore.notifyNetworkChange()
+            deviceResolver.allIdentityStores().forEach { it.notifyNetworkChange() }
             val toOpen = mutableListOf<HostLive>()
             for (found in hostsProvider()) {
                 if (found.connection != null) {
@@ -99,7 +98,7 @@ internal class HubPlatformBridge(
                 }
             }
             if (toOpen.isNotEmpty() && canRefreshEndpoint(toOpen.mapTo(HashSet()) { it.core })) {
-                identityStore.refreshDevice()
+                deviceResolver.allIdentityStores().forEach { it.refreshDevice() }
             }
             toOpen.forEach { found ->
                 found.attempt = 0
@@ -118,7 +117,7 @@ internal class HubPlatformBridge(
 
     private fun resumeAfterAway() {
         hostsProvider().filter { it.connection != null }.forEach { it.closeHost("Reconnecting.") }
-        identityStore.refreshDevice()
+        deviceResolver.allIdentityStores().forEach { it.refreshDevice() }
         hostsProvider()
             .filter { it.watchers > 0 && it.currentSnapshot.blocked !is HostBlocked.Unpaired }
             .forEach { found ->
@@ -130,7 +129,7 @@ internal class HubPlatformBridge(
 
     private fun resumeWarm() {
         tellForeground(true)
-        identityStore.notifyNetworkChange()
+        deviceResolver.allIdentityStores().forEach { it.notifyNetworkChange() }
         val toOpen = mutableListOf<HostLive>()
         for (found in hostsProvider()) {
             if (found.connection != null) {
@@ -142,7 +141,7 @@ internal class HubPlatformBridge(
         val shouldRefresh =
             toOpen.any { it.currentListener != null } &&
                 canRefreshEndpoint(toOpen.mapTo(HashSet()) { it.core })
-        if (shouldRefresh) identityStore.refreshDevice()
+        if (shouldRefresh) deviceResolver.allIdentityStores().forEach { it.refreshDevice() }
         toOpen.forEach { found ->
             found.attempt = 0
             found.tryingSinceMs = clockMs()

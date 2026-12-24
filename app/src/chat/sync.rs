@@ -25,11 +25,21 @@ impl Chat {
         cx: &mut App,
     ) -> Option<ChatAsk> {
         if let ChatAttachment::Missing = attachment {
-            let feed = self.mark.as_ref().filter(|_| self.detached)?.feed.clone();
-            return Some(ChatAsk::Latest {
-                agent: agent.to_owned(),
-                feed,
-            });
+            if self.detached {
+                let feed = self.mark.as_ref()?.feed.clone();
+                return Some(ChatAsk::Latest {
+                    agent: agent.to_owned(),
+                    feed,
+                });
+            }
+            self.mark = None;
+            if let Some(head) = self.state.as_mut() {
+                if head.running {
+                    head.running = false;
+                    self.head_moved = true;
+                }
+            }
+            return None;
         }
         (self.detached, self.newer_after, self.asked_later) = (false, None, false);
         match attachment {
@@ -90,7 +100,11 @@ impl Chat {
     }
 
     fn show(&mut self, view: ChatView, cx: &mut App) {
-        let subagents = rows_by_session(view.subagents);
+        let mut subagents = rows_by_session(view.subagents);
+        if let Some(opened) = &self.subagent {
+            let rows = subagents.remove(&opened.session).unwrap_or_default();
+            opened.push(Change::Reset(rows), cx);
+        }
         self.reader.update(cx, |reading, cx| {
             reading.subagents = subagents;
             cx.notify();
@@ -153,6 +167,15 @@ impl Chat {
                 self.move_failed = false;
                 if let Some(next) = self.attached(agent, attachment, cx) {
                     ask(self, next);
+                }
+            }
+            ChatNews::AttachFailed => {
+                self.mark = None;
+                if let Some(head) = self.state.as_mut() {
+                    if head.running {
+                        head.running = false;
+                        self.head_moved = true;
+                    }
                 }
             }
             ChatNews::Taken(attachment) => {
@@ -231,12 +254,16 @@ impl Chat {
                         }
                         _ => None,
                     };
-                    composing.stage = ComposeStage::Returned(held.unwrap_or_else(|| Sent {
-                        content: text.into(),
-                        attachments: Vec::new(),
-                        context: Vec::new(),
-                        tracked_context: HashMap::new(),
-                    }));
+                    if let Some(held) = held {
+                        composing.stage = ComposeStage::Returned(held);
+                    } else if !text.is_empty() {
+                        composing.stage = ComposeStage::Returned(Sent {
+                            content: text.into(),
+                            attachments: Vec::new(),
+                            context: Vec::new(),
+                            tracked_context: HashMap::new(),
+                        });
+                    }
                 }
                 self.head_moved = true;
             }
@@ -343,11 +370,17 @@ impl Chat {
     pub fn trim(&mut self, cx: &mut App) {
         let transcript = self.transcript.read(cx);
         let rows = transcript.rows();
+        // Folded rows draw nothing, so any number of them can be in view.
+        let Some(drawn) = transcript.drawn() else {
+            return;
+        };
+        // An older page on its way joins the first row held, so that row has to stay.
+        let trims_top = !self.asked_earlier;
         let mut drops = Vec::new();
         let mut kept = 0..rows.len();
         if transcript.away() {
-            let top = transcript.list().logical_scroll_top().item_ix;
-            let from = (top > HELD_AROUND + SLACK_ROWS)
+            let top = drawn.start;
+            let from = (trims_top && top > HELD_AROUND + SLACK_ROWS)
                 .then(|| rows.get(top - HELD_AROUND))
                 .flatten();
             if let Some(from) = from {
@@ -357,14 +390,15 @@ impl Chat {
                     kept.start = top - HELD_AROUND;
                 }
             }
-            let edge = (rows.len() > top + 2 * HELD_AROUND + SLACK_ROWS)
-                .then(|| rows.get(top + 2 * HELD_AROUND - 1..=top + 2 * HELD_AROUND))
+            let end = drawn.end.max(top + 2 * HELD_AROUND);
+            let edge = (rows.len() > end + SLACK_ROWS)
+                .then(|| rows.get(end - 1..=end))
                 .flatten();
             if let Some([last, cut]) = edge {
                 if let Some(event) = last.first_event() {
                     (self.newer_after, self.detached) = (Some(event), true);
                     drops.push(Change::DropFrom(cut.id().to_owned().into()));
-                    kept.end = top + 2 * HELD_AROUND;
+                    kept.end = end;
                 }
             }
         } else {
@@ -378,6 +412,8 @@ impl Chat {
             let by_rows = (rows.len() > HELD_ROWS + SLACK_ROWS).then(|| rows.len() - HELD_ROWS);
             let cut = by_turns
                 .max(by_rows)
+                .map(|at| at.min(drawn.start))
+                .filter(|at| trims_top && *at > 0)
                 .and_then(|at| Some((at, rows.get(at)?)));
             if let Some((at, row)) = cut {
                 if let Some(event) = row.first_event() {
@@ -429,6 +465,10 @@ impl Chat {
                     row,
                     within: Some(session),
                 } => {
+                    if let Some(opened) = self.subagent_open(&session) {
+                        opened.push(Change::Put(ChatRow::new(row)), cx);
+                        continue;
+                    }
                     self.reader.update(cx, |reading, cx| {
                         let held = reading.subagents.entry(session).or_default();
                         match held.iter_mut().find(|held| held.message.id == row.id) {
@@ -493,6 +533,12 @@ impl Chat {
         change: impl FnOnce(&mut ChatRow) + 'static,
         cx: &mut App,
     ) {
+        if let Some(opened) = within
+            .as_deref()
+            .and_then(|session| self.subagent_open(session))
+        {
+            return opened.push(Change::Update(row.into(), Box::new(change)), cx);
+        }
         match within {
             Some(session) => self.reader.update(cx, |reading, cx| {
                 let held = reading
@@ -516,4 +562,441 @@ fn rows_by_session(
         .into_iter()
         .map(|(session, rows)| (session, rows.into_iter().map(ChatRow::new).collect()))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::{px, size, AppContext, Entity, VisualTestContext};
+    use serde_json::json;
+    use sikemux_view::chat::{ChatCapabilities, ChatConnection, ChatHead};
+    use sikemux_view::device::DeviceView;
+    use sikemux_view::layout::{Layout, Pane, PaneKind, ProjectLayout, Tab};
+    use sikemux_wire::protocol::{ChatAttachment, ChatMark};
+    use tokio::sync::mpsc;
+
+    use crate::core::{Ask, ChatAsk, ChatNews, Link, Update};
+    use crate::hosts::Place;
+    use crate::workbench::Workbench;
+
+    fn settle(window: &mut VisualTestContext) {
+        for _ in 0..4 {
+            window.update(|window, _| window.refresh());
+            window.run_until_parked();
+        }
+    }
+
+    /// A window on the chat of `worker-1`, with both ends of its line to the core.
+    fn chatting(
+        cx: &mut gpui::TestAppContext,
+    ) -> (
+        Entity<Workbench>,
+        mpsc::UnboundedSender<Update>,
+        mpsc::UnboundedReceiver<Ask>,
+        &mut VisualTestContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::install(cx);
+            crate::chat::install(cx);
+        });
+        let (updates, from_core) = mpsc::unbounded_channel();
+        let (asks, asked) = mpsc::unbounded_channel();
+        let link = Link {
+            updates: from_core,
+            asks,
+        };
+        let mut made = None;
+        let (_, window) = cx.add_window_view(|window, cx| {
+            let bench = cx.new(|cx| Workbench::new(link, window, cx));
+            made = Some(bench.clone());
+            gpui_kit::base::Root::new(bench, window, cx)
+        });
+        let bench: Entity<Workbench> = made.expect("workbench");
+        window.update(|window, _| window.activate_window());
+        window.simulate_resize(size(px(1200.), px(800.)));
+
+        let mut workspace = sikemux_view::workspace::Workspace::default();
+        workspace.projects.push(
+            serde_json::from_value(json!({
+                "id": "p1",
+                "name": "sikemux",
+                "path": "/tmp/sikemux",
+                "createdAt": 1,
+            }))
+            .expect("project"),
+        );
+        workspace.agents.push(
+            serde_json::from_value(json!({
+                "id": "worker-1",
+                "project": "p1",
+                "provider": "claude",
+                "title": "Worker",
+                "cwd": "/tmp/sikemux",
+                "permissionMode": "auto",
+                "createdAt": 1,
+            }))
+            .expect("agent"),
+        );
+        let mut layout = Layout {
+            active_project: Some("p1".into()),
+            ..Layout::default()
+        };
+        layout.projects.insert(
+            "p1".into(),
+            ProjectLayout {
+                active: Some("t1".into()),
+                tabs: vec![Tab {
+                    id: "t1".into(),
+                    title: None,
+                    pane: Pane::View {
+                        id: "v1".into(),
+                        kind: PaneKind::Agent,
+                        target: "worker-1".into(),
+                    },
+                    preview: false,
+                }],
+            },
+        );
+        let mut inbox = sikemux_view::inbox::Inbox::default();
+        inbox.agents.push(
+            serde_json::from_value(json!({
+                "agentId": "worker-1",
+                "cli": "claude",
+                "title": "Worker",
+                "status": "idle",
+                "group": "idle",
+                "label": "Idle",
+                "unread": false,
+                "subagents": 0,
+                "tasks": 0,
+                "busy": false,
+                "failed": false,
+                "background": false,
+                "activeAt": null,
+                "face": null,
+                "project": "p1",
+            }))
+            .expect("inbox agent"),
+        );
+        let view = DeviceView {
+            workspace,
+            sessions: Vec::new(),
+            chats: Vec::new(),
+            attentions: Vec::new(),
+            recent: Vec::new(),
+            inbox,
+            calls: Vec::new(),
+            now: Vec::new(),
+            pins: Vec::new(),
+            layout: Box::new(layout),
+            account: None,
+            face_style: Default::default(),
+            load: None,
+            alerts: Vec::new(),
+            updates: None,
+            chief_targets: Vec::new(),
+            host_kind: Default::default(),
+            attention: None,
+            swarm_safety: None,
+            shed: None,
+            voice_call: None,
+            thoughts_need_you: 0,
+        };
+        updates
+            .send(Update::View(Place::This, Box::new(view)))
+            .expect("send view");
+        settle(window);
+        (bench, updates, asked, window)
+    }
+
+    #[gpui::test]
+    fn steer_refusal_restores_draft_and_attach_failure_clears_stale_running(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (bench, updates, mut asked, window) = chatting(cx);
+
+        let head = ChatHead {
+            connection: ChatConnection::Ready,
+            running: true,
+            capabilities: ChatCapabilities {
+                steering: true,
+                ..ChatCapabilities::default()
+            },
+            ..ChatHead::default()
+        };
+        let chat_view = json!({
+            "head": head,
+            "rows": [],
+            "subagents": {},
+            "olderBefore": null,
+        });
+        updates
+            .send(Update::Connected("test".into()))
+            .expect("connected");
+        updates
+            .send(Update::Chat(
+                "worker-1".into(),
+                ChatNews::Attached(ChatAttachment::Live {
+                    view: chat_view,
+                    mark: ChatMark {
+                        feed: "f1".into(),
+                        seq: 1,
+                    },
+                }),
+            ))
+            .expect("attached");
+        settle(window);
+        while asked.try_recv().is_ok() {}
+
+        // 1. Typing and sending while steering is active emits ChatAsk::Steer (tracked, not fire-and-forget).
+        window.update(|window, cx| {
+            bench.update(cx, |bench, cx| {
+                let draft = bench.composing("worker-1").expect("composer").draft.clone();
+                draft.update(cx, |draft, cx| draft.set_value("ping worker", window, cx));
+                bench.send("worker-1", false, window, cx);
+            });
+        });
+        settle(window);
+
+        let mut saw_steer = false;
+        while let Ok(ask) = asked.try_recv() {
+            if let Ask::Chat(ChatAsk::Steer {
+                agent,
+                message: Some(message),
+                ..
+            }) = ask
+            {
+                assert_eq!(agent, "worker-1");
+                assert_eq!(message.text, "ping worker");
+                saw_steer = true;
+            }
+        }
+        assert!(saw_steer, "expected tracked Ask::Chat(ChatAsk::Steer)");
+
+        // 2. When core refuses the steer, the refusal is surfaced and the draft is restored.
+        updates
+            .send(Update::Chat(
+                "worker-1".into(),
+                ChatNews::Refused {
+                    error: "The chat is not running".into(),
+                    text: "ping worker".into(),
+                },
+            ))
+            .expect("send refused");
+        settle(window);
+
+        window.update(|_, cx| {
+            let bench = bench.read(cx);
+            let composing = bench.composing("worker-1").expect("composer");
+            assert_eq!(
+                composing.refusal.as_deref(),
+                Some("The chat is not running")
+            );
+            assert_eq!(composing.draft.read(cx).value().as_ref(), "ping worker");
+        });
+
+        // 3. AttachFailed clears stale mark and stale head.running so the next send prompts with attach: true.
+        updates
+            .send(Update::Chat("worker-1".into(), ChatNews::AttachFailed))
+            .expect("send attach failed");
+        settle(window);
+        while asked.try_recv().is_ok() {}
+
+        window.update(|_, cx| {
+            let chat = bench.read(cx).chats.open.get("worker-1").expect("chat");
+            assert!(chat.mark.is_none());
+            assert!(!chat.running());
+        });
+
+        window.update(|window, cx| {
+            bench.update(cx, |bench, cx| {
+                bench.send("worker-1", false, window, cx);
+            });
+        });
+        settle(window);
+
+        let mut saw_prompt_attach = false;
+        while let Ok(ask) = asked.try_recv() {
+            if let Ask::Chat(ChatAsk::Prompt {
+                agent,
+                text,
+                attach,
+                ..
+            }) = ask
+            {
+                assert_eq!(agent, "worker-1");
+                assert_eq!(text, "ping worker");
+                assert!(attach);
+                saw_prompt_attach = true;
+            }
+        }
+        assert!(
+            saw_prompt_attach,
+            "expected ChatAsk::Prompt with attach: true after AttachFailed"
+        );
+    }
+
+    /// Row `at` of one long running turn, whose work is thoughts but for a failed call every
+    /// `fails` rows, which stays out of the fold.
+    fn worked(at: u64, fails: u64) -> serde_json::Value {
+        let part = match at.is_multiple_of(fails) {
+            true => json!({
+                "kind": "tool",
+                "id": format!("p{at}"),
+                "tool": {
+                    "toolCallId": format!("p{at}"),
+                    "title": "read",
+                    "status": "failed",
+                    "row": { "action": "read", "target": "a.rs", "family": "files" },
+                },
+                "failure": "No such file",
+            }),
+            false => json!({ "kind": "thought", "id": format!("p{at}"), "text": "Hm." }),
+        };
+        json!({ "id": format!("m{at}"), "role": "assistant", "parts": [part], "fromEvent": at })
+    }
+
+    /// Opens the chat on the last `held` of `whole` rows of that turn.
+    fn open_long_turn(
+        updates: &mpsc::UnboundedSender<Update>,
+        whole: u64,
+        held: u64,
+        fails: u64,
+        window: &mut VisualTestContext,
+    ) {
+        let head = ChatHead {
+            connection: ChatConnection::Ready,
+            running: true,
+            ..ChatHead::default()
+        };
+        updates
+            .send(Update::Connected("test".into()))
+            .expect("connected");
+        let from = whole - held;
+        let rows: Vec<_> = (from..whole).map(|at| worked(at, fails)).collect();
+        updates
+            .send(Update::Chat(
+                "worker-1".into(),
+                ChatNews::Attached(ChatAttachment::Live {
+                    view: json!({
+                        "head": head,
+                        "rows": rows,
+                        "subagents": {},
+                        "olderBefore": (from > 0).then_some(from),
+                    }),
+                    mark: ChatMark {
+                        feed: "f1".into(),
+                        seq: 1,
+                    },
+                }),
+            ))
+            .expect("attached");
+        settle(window);
+    }
+
+    /// Answers each ask for older rows as the core would, and says how many came.
+    fn answer_older(
+        updates: &mpsc::UnboundedSender<Update>,
+        asked: &mut mpsc::UnboundedReceiver<Ask>,
+        fails: u64,
+        most: usize,
+        window: &mut VisualTestContext,
+    ) -> usize {
+        let mut answered = 0;
+        while answered < most {
+            let Ok(ask) = asked.try_recv() else { break };
+            let Ask::Chat(ChatAsk::History { before, .. }) = ask else {
+                continue;
+            };
+            let from = before.saturating_sub(15);
+            let page = serde_json::from_value(json!({
+                "rows": (from..before).map(|at| worked(at, fails)).collect::<Vec<_>>(),
+                "olderBefore": (from > 0).then_some(from),
+            }))
+            .expect("page");
+            updates
+                .send(Update::Chat("worker-1".into(), ChatNews::Page(Some(page))))
+                .expect("page sent");
+            settle(window);
+            answered += 1;
+        }
+        answered
+    }
+
+    fn scroll_up(by: f32, window: &mut VisualTestContext) {
+        window.simulate_event(gpui_kit::ScrollEvent {
+            position: gpui_kit::point(px(700.), px(300.)),
+            delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(by))),
+            ..Default::default()
+        });
+        settle(window);
+    }
+
+    #[gpui::test]
+    fn a_long_folded_turn_loads_older_rows_until_it_scrolls(cx: &mut gpui::TestAppContext) {
+        let (bench, updates, mut asked, window) = chatting(cx);
+        open_long_turn(&updates, 3000, 185, 20, window);
+        for _ in 0..12 {
+            scroll_up(200., window);
+            answer_older(&updates, &mut asked, 20, 2, window);
+        }
+        window.update(|_, cx| {
+            let chat = bench.read(cx).chats.open.get("worker-1").expect("chat");
+            let transcript = chat.transcript.read(cx);
+            assert!(transcript.list().max_offset_for_scrollbar().y > px(100.));
+            let held: Vec<u64> = (transcript.rows().iter())
+                .filter_map(|row| row.message.from_event)
+                .collect();
+            assert!(
+                held.windows(2).all(|pair| pair[0] + 1 == pair[1]),
+                "older rows join with none missing"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn opened_work_stays_open_while_older_rows_load(cx: &mut gpui::TestAppContext) {
+        let (bench, updates, mut asked, window) = chatting(cx);
+        open_long_turn(&updates, 3000, 20, 20, window);
+        let reader = window.update(|_, cx| {
+            let chat = bench.read(cx).chats.open.get("worker-1").expect("chat");
+            chat.reader.clone()
+        });
+        reader.update(window, |reading, cx| {
+            reading.live_open = true;
+            cx.notify();
+        });
+        settle(window);
+        let first = reader.read_with(window, |reading, _| reading.live_work.clone());
+        assert!(answer_older(&updates, &mut asked, 20, 2, window) > 0);
+        reader.read_with(window, |reading, _| {
+            assert_ne!(reading.live_work, first);
+            assert!(reading.live_open);
+        });
+
+        let asks = json!({
+            "id": "asked",
+            "role": "user",
+            "parts": [{ "kind": "text", "id": "said", "text": "And now this." }],
+            "fromEvent": 3000,
+        });
+        let changes = json!([
+            { "op": "row", "row": asks },
+            { "op": "row", "row": worked(3001, 20) },
+        ]);
+        updates
+            .send(Update::Chat(
+                "worker-1".into(),
+                ChatNews::Changes {
+                    seq: 2,
+                    changes: crate::chat::changes::read(changes),
+                },
+            ))
+            .expect("changed");
+        settle(window);
+        reader.read_with(window, |reading, _| {
+            assert_eq!(reading.live_work.as_deref(), Some("m3001"));
+            assert!(!reading.live_open, "the next message's work starts folded");
+        });
+    }
 }

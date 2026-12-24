@@ -507,3 +507,117 @@ fn syncing_goes_onto_origin_when_the_base_here_is_behind_commits_the_worker_buil
     let why = sync_from(&worktree, &signing).err().unwrap();
     assert!(why.contains("git rebase origin/main"), "{why}");
 }
+
+#[test]
+fn landing_onto_lead_linked_worktree_updates_index_files_and_refuses_clashes() {
+    let root = tempfile::tempdir().unwrap();
+    let root = sikemux_process::files::real_path(root.path()).unwrap();
+    let main = root.join("project");
+    std::fs::create_dir(&main).unwrap();
+    git_in(&main, &["init", "-q", "-b", "main"]);
+    std::fs::write(main.join("keep.txt"), "one\ntwo\nthree\nfour\nfive\n").unwrap();
+    std::fs::write(main.join("drop.txt"), "remove me\n").unwrap();
+    git_in(&main, &["add", "."]);
+    git_in(&main, &["commit", "-qm", "base"]);
+    let main_head = git_in(&main, &["rev-parse", "HEAD"]);
+
+    // Lead works on a PR branch in its own linked worktree while main stays on `main`.
+    let lead = root.join("lead-pr");
+    git_in(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feat/pr-457",
+            &lead.to_string_lossy(),
+        ],
+    );
+    let lead_start = git_in(&lead, &["rev-parse", "HEAD"]);
+
+    // Subagent branches from the lead's PR branch and lands changes (edit + add + delete).
+    let worker = root.join("worker");
+    git_in(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "worker/subtask",
+            &worker.to_string_lossy(),
+            "feat/pr-457",
+        ],
+    );
+    std::fs::write(worker.join("keep.txt"), "ONE\ntwo\nthree\nfour\nfive\n").unwrap();
+    std::fs::write(worker.join("added.txt"), "hello from worker\n").unwrap();
+    std::fs::remove_file(worker.join("drop.txt")).unwrap();
+    git_in(&worker, &["add", "-A"]);
+    git_in(&worker, &["commit", "-qm", "worker: edit, add, delete"]);
+
+    let worktree = AgentWorktree {
+        repo: main.clone(),
+        path: worker.clone(),
+        branch: "worker/subtask".into(),
+        base: Some("feat/pr-457".into()),
+        start_sha: lead_start,
+        name: String::new(),
+        first_port: None,
+    };
+    let signing = Signing {
+        key: None,
+        hosts: Vec::new(),
+    };
+
+    let merged = land_from(&worktree, &signing).unwrap();
+    assert!(merged.is_empty());
+
+    // Lead's HEAD, working tree, and index all advance cleanly — no stale reverse diff.
+    let landed_sha = git_in(&main, &["rev-parse", "refs/heads/feat/pr-457"]);
+    assert_eq!(git_in(&lead, &["rev-parse", "HEAD"]), landed_sha);
+    assert_eq!(
+        std::fs::read_to_string(lead.join("keep.txt")).unwrap(),
+        "ONE\ntwo\nthree\nfour\nfive\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(lead.join("added.txt")).unwrap(),
+        "hello from worker\n"
+    );
+    assert!(!lead.join("drop.txt").exists());
+    assert_eq!(git_in(&lead, &["diff", "--cached", "--name-only"]), "");
+    assert_eq!(git_in(&lead, &["status", "--porcelain"]), "");
+    assert_eq!(git_in(&main, &["rev-parse", "HEAD"]), main_head);
+
+    // Non-overlapping dirty edits in lead's linked worktree merge cleanly.
+    std::fs::write(lead.join("keep.txt"), "ONE\ntwo\nthree\nfour\nFIVE\n").unwrap();
+    std::fs::write(worker.join("keep.txt"), "ONE\nTWO\nthree\nfour\nfive\n").unwrap();
+    git_in(&worker, &["commit", "-qam", "worker: second line"]);
+    let merged = land_from(&worktree, &signing).unwrap();
+    assert_eq!(merged, ["keep.txt"]);
+    assert_eq!(
+        std::fs::read_to_string(lead.join("keep.txt")).unwrap(),
+        "ONE\nTWO\nthree\nfour\nFIVE\n"
+    );
+    assert_eq!(git_in(&lead, &["diff", "--cached", "--name-only"]), "");
+
+    // Overlapping dirty edit in lead's linked worktree refuses the land before moving HEAD.
+    std::fs::write(
+        worker.join("keep.txt"),
+        "ONE\nTWO\nthree\nfour\nfive-worker\n",
+    )
+    .unwrap();
+    git_in(&worker, &["commit", "-qam", "worker: clashing last line"]);
+    let before = git_in(&lead, &["rev-parse", "HEAD"]);
+    let err = land_from(&worktree, &signing).unwrap_err();
+    assert!(err.contains("keep.txt"), "{err}");
+    assert_eq!(
+        git_in(&main, &["rev-parse", "refs/heads/feat/pr-457"]),
+        before
+    );
+    assert_eq!(git_in(&lead, &["rev-parse", "HEAD"]), before);
+    assert_eq!(
+        std::fs::read_to_string(lead.join("keep.txt")).unwrap(),
+        "ONE\nTWO\nthree\nfour\nFIVE\n"
+    );
+}

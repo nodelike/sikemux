@@ -126,13 +126,16 @@ pub(crate) fn repo_key_for_project(core: &Core, project: &str) -> String {
     } else {
         resolved
     };
-    let remote = crate::git::remote::project_identity(&folder).or_else(|| {
-        core.workspaces()
-            .projects()
-            .into_iter()
-            .find(|known| known.path.to_string_lossy() == folder)
-            .and_then(|known| known.identity)
-    });
+    let remote = crate::git::is_git_repo(Path::new(&folder))
+        .then(|| crate::git::remote::project_identity(&folder))
+        .flatten()
+        .or_else(|| {
+            core.workspaces()
+                .projects()
+                .into_iter()
+                .find(|known| known.path.to_string_lossy() == folder)
+                .and_then(|known| known.identity)
+        });
     shares::key(remote.as_deref().unwrap_or(&folder))
 }
 
@@ -246,7 +249,10 @@ fn parse_scope(core: &Core, request: &HarnessRequest, is_write: bool) -> Result<
         .trim()
         .to_ascii_lowercase();
     match raw.as_str() {
-        "personal" => Ok(Scope::Personal),
+        "personal" => {
+            core.host_mode().forbid_personal_scope("space")?;
+            Ok(Scope::Personal)
+        }
         "space" => {
             let project = crate::server::caller::project_of(core, request);
             let caller_space = core.workspaces().space_of_path(Path::new(&project));
@@ -293,7 +299,7 @@ fn parse_scope(core: &Core, request: &HarnessRequest, is_write: bool) -> Result<
             })
         }
         "project" => {
-            let project = core.workspaces().project_of(Path::new(&request.project));
+            let project = crate::server::caller::project_of(core, request);
             if project.is_empty() {
                 return Err("project scope requires an active project".into());
             }
@@ -309,10 +315,7 @@ fn parse_scope(core: &Core, request: &HarnessRequest, is_write: bool) -> Result<
                 .map(str::trim)
                 .filter(|id| !id.is_empty())
                 .map(str::to_owned)
-                .or_else(|| {
-                    let project = crate::server::caller::project_of(core, request);
-                    shares::effective_shared_org(core, &project).map(|shared| shared.org)
-                })
+                .or_else(|| caller_space_and_org(core, request).1)
                 .ok_or_else(|| {
                     "org scope requires orgId (this project is not shared with an org)".to_owned()
                 })?;
@@ -1251,5 +1254,230 @@ mod tests {
             archived_ref_ok.is_ok(),
             "referencing archived + latest page_index versions should succeed: {archived_ref_ok:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn non_git_org_project_supports_ws_identity_tasks_memory_decide_and_space_scoping() {
+        use crate::server::board::{
+            self,
+            goal::{self, Change, List},
+            Adding, By,
+        };
+        use crate::server::memory;
+        use crate::server::workspace::{
+            add_project, set_spaces, AddProjectParams, AddProjectParamsExt,
+        };
+        use sikemux_board::server::board_state::BoardParts;
+        use sikemux_calls::workspace::SpacesParams;
+        use sikemux_process::sync::Locked;
+        use sikemux_view::workspace::{is_workspace_identity, SpaceInfo};
+
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let project_dir = dir.path().join("acme-product-org");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&project_dir).unwrap();
+        std::fs::write(project_dir.join("brief.md"), "Q3 launch brief").unwrap();
+        assert!(!crate::git::is_git_repo(&project_dir));
+
+        let core = Core::new(Default::default(), Some(&data)).unwrap();
+        set_spaces(
+            &core,
+            SpacesParams {
+                spaces: vec![SpaceInfo {
+                    id: "space-org-acme".into(),
+                    name: "Acme Product".into(),
+                    icon: "briefcase".into(),
+                    org_id: Some("org-acme".into()),
+                    chief: None,
+                    browser_profile: None,
+                    overlap_spaces: Vec::new(),
+                }],
+            },
+        )
+        .unwrap();
+
+        let added = add_project(
+            &core,
+            AddProjectParams {
+                space: Some("space-org-acme".into()),
+                ..AddProjectParams::named(project_dir.clone(), "Acme Product".into())
+            },
+        )
+        .await
+        .unwrap();
+        let ws_id = added
+            .identity
+            .as_deref()
+            .expect("non-git project has ws:<uuid> identity");
+        assert!(
+            is_workspace_identity(ws_id),
+            "expected ws:<uuid> identity, got {ws_id}"
+        );
+        let folder = added.path.to_string_lossy().into_owned();
+        assert_eq!(core.boards().state.locked().key(&folder), ws_id);
+
+        // Tasks (task_add / task_list) work natively on a non-git project keyed by ws:<uuid>.
+        let (card_id, _) = board::add_card(
+            &core,
+            &folder,
+            &By::Person,
+            Adding {
+                title: "Ship Q3 positioning".into(),
+                details: "Finalize launch brief".into(),
+                ..Adding::default()
+            },
+            None,
+        )
+        .unwrap();
+        let listed = crate::server::task_list::of_folder(&core, &folder);
+        assert_eq!(listed.rows.len(), 1);
+        assert_eq!(listed.rows[0].task_id, Some(card_id));
+
+        // Decisions (`decide`) work without git and produce no anchored git sha.
+        let decided_note = goal::change(
+            &core,
+            &folder,
+            None,
+            List::Decisions,
+            Change::New {
+                text: "Target design partners before general launch".into(),
+                why: Some("Faster feedback loop".into()),
+                pinned: false,
+                supersedes: None,
+            },
+            goal::learned(&core, Some("agent-pm")),
+        )
+        .unwrap();
+        assert!(decided_note.contains("Decision #1"));
+        let standing = goal::standing(&core, &folder);
+        assert_eq!(standing.len(), 1);
+        assert!(standing[0].anchored_sha.is_none());
+
+        // Memory (`memory_add` + `memory_list`) works in both project (`ws:<uuid>`) and space scopes.
+        let mem_project = memory::tool_add(
+            &core,
+            &HarnessRequest {
+                id: "m1".into(),
+                project: folder.clone(),
+                agent_id: Some("agent-pm".into()),
+                method: "memory.add".into(),
+                params: json!({
+                    "kind": "knowledge",
+                    "scope": "project",
+                    "text": "Launch notes live in brief.md",
+                    "about": ["brief.md"]
+                }),
+            },
+        )
+        .await;
+        assert!(
+            mem_project.is_ok(),
+            "non-git project memory_add failed: {mem_project:?}"
+        );
+        let mem_space = memory::tool_add(
+            &core,
+            &HarnessRequest {
+                id: "m2".into(),
+                project: folder.clone(),
+                agent_id: Some("agent-pm".into()),
+                method: "memory.add".into(),
+                params: json!({
+                    "kind": "rule",
+                    "scope": "space",
+                    "text": "Keep product briefs concise"
+                }),
+            },
+        )
+        .await;
+        assert!(
+            mem_space.is_ok(),
+            "non-git space memory_add failed: {mem_space:?}"
+        );
+        let mem_listed = memory::tool_list(
+            &core,
+            &HarnessRequest {
+                id: "m3".into(),
+                project: folder.clone(),
+                agent_id: Some("agent-pm".into()),
+                method: "memory.list".into(),
+                params: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+        let mem_json = mem_listed.to_string();
+        assert!(mem_json.contains("Launch notes live in brief.md"));
+        assert!(mem_json.contains("Keep product briefs concise"));
+
+        // Shared Space works in project (`ws:<uuid>`), space, AND org scope (inherited from Space.org_id).
+        assert_eq!(repo_key_for_project(&core, &folder), shares::key(ws_id));
+        for (req_id, scope) in [("s1", "project"), ("s2", "space"), ("s3", "org")] {
+            let parsed = parse_scope(
+                &core,
+                &HarnessRequest {
+                    id: format!("{req_id}-parse"),
+                    project: folder.clone(),
+                    agent_id: Some("agent-pm".into()),
+                    method: "space.call".into(),
+                    params: json!({ "scope": scope }),
+                },
+                true,
+            );
+            assert!(
+                parsed.is_ok(),
+                "parse_scope failed for non-git org project in scope {scope}: {parsed:?}"
+            );
+            if scope == "org" {
+                assert_eq!(
+                    parsed.unwrap(),
+                    Scope::Org {
+                        org_id: "org-acme".into(),
+                        repo_key: Some(shares::key(ws_id)),
+                    }
+                );
+            }
+            let written = tool(
+                &core,
+                &HarnessRequest {
+                    id: req_id.into(),
+                    project: folder.clone(),
+                    agent_id: Some("agent-pm".into()),
+                    method: "space.call".into(),
+                    params: json!({
+                        "action": "blob_put",
+                        "scope": scope,
+                        "name": format!("launch-{scope}.txt"),
+                        "content": format!("Launch plan for {scope}")
+                    }),
+                },
+            )
+            .await;
+            assert!(
+                written.is_ok(),
+                "space blob_put failed for non-git org project in scope {scope}: {written:?}"
+            );
+            let blob_id = written.unwrap()["id"]
+                .as_str()
+                .expect("blob id returned")
+                .to_owned();
+            let read = tool(
+                &core,
+                &HarnessRequest {
+                    id: format!("{req_id}-r"),
+                    project: folder.clone(),
+                    agent_id: Some("agent-pm".into()),
+                    method: "space.call".into(),
+                    params: json!({
+                        "action": "blob_get",
+                        "scope": scope,
+                        "id": blob_id
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(read["text"], json!(format!("Launch plan for {scope}")));
+        }
     }
 }

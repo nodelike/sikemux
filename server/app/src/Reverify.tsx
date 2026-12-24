@@ -1,210 +1,71 @@
-import { useClerk, useReverification, useSession } from "@clerk/react";
-import { chooseFactor } from "./shared/account/account";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, type ReactNode } from "react";
 
-import "./account.css";
-import { problemText } from "./api.ts";
-import { CodeEntry, PasswordField } from "./SignIn.tsx";
-import { Btn, Dialog, Problem } from "./ui.tsx";
+import { errorCode } from "./shared/account/account";
+import { useAppAuth, type ReverificationLevel } from "./auth/context.tsx";
 
-type Ask = {
-  level: "first_factor" | "second_factor" | "multi_factor" | undefined;
-  complete: () => void;
-  cancel: () => void;
+type ReverifyMarker = {
+  readonly clerk_error: {
+    readonly reason: "reverification-error";
+    readonly metadata?: {
+      readonly reverification?: {
+        readonly level?: ReverificationLevel;
+      };
+    };
+  };
 };
 
+type UnwrapReverify<R> = Exclude<Awaited<R>, ReverifyMarker>;
+
+function isReverifyMarker(value: unknown): value is ReverifyMarker {
+  if (typeof value !== "object" || value === null) return false;
+  const candidate = value as { clerk_error?: { reason?: unknown } };
+  return candidate.clerk_error?.reason === "reverification-error";
+}
+
 /**
- * Clerk's `useReverification`, with our own dialog in place of Clerk's prompt, which this app never
- * loads. `confirm` is the dialog while a recent sign-in is being asked for, to show over the page.
+ * Runs an action that may require a recent sign-in. Works uniformly across Clerk (in-place
+ * verification dialog) and Direct OIDC (step-up `prompt=login` redirect dialog), without
+ * importing `@clerk/react` in OIDC builds.
  */
-export function useReverified<
-  Fetcher extends Parameters<typeof useReverification>[0],
->(fetcher: Fetcher) {
-  const [ask, setAsk] = useState<Ask>();
-  const run = useReverification(fetcher, {
-    onNeedsReverification: ({ level, complete, cancel }) =>
-      setAsk({
-        level,
-        complete: () => {
-          setAsk(undefined);
-          complete();
-        },
-        cancel: () => {
-          setAsk(undefined);
-          cancel();
-        },
-      }),
-  });
-  return { run, confirm: ask ? <Reverify ask={ask} /> : null };
-}
+export function useReverified<Args extends unknown[], Result>(
+  fetcher: (...args: Args) => Promise<Result>,
+): {
+  run: (...args: Args) => Promise<UnwrapReverify<Result>>;
+  confirm: ReactNode;
+} {
+  const { requestReverification } = useAppAuth();
 
-type Step =
-  | { kind: "starting" }
-  | { kind: "email"; email: string }
-  | { kind: "password" }
-  | { kind: "authenticator" }
-  | { kind: "unsupported" };
-
-function Reverify({ ask }: { ask: Ask }) {
-  const { session } = useSession();
-  const { signOut } = useClerk();
-  const [step, setStep] = useState<Step>({ kind: "starting" });
-  const [code, setCode] = useState("");
-  const [password, setPassword] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [problem, setProblem] = useState<string>();
-  const started = useRef<Ask>(undefined);
-
-  useEffect(() => {
-    if (!session || started.current === ask) return;
-    started.current = ask;
-    void (async () => {
+  const run = useCallback(
+    async (...args: Args): Promise<UnwrapReverify<Result>> => {
       try {
-        const verification = await session.startVerification({
-          level: ask.level ?? "first_factor",
-        });
-        if (verification.status === "complete") return ask.complete();
-        if (verification.status === "needs_second_factor")
-          return setStep(secondStep(verification.supportedSecondFactors));
-        const factor = chooseFactor(verification.supportedFirstFactors ?? []);
-        if (factor?.strategy === "email_code") {
-          await session.prepareFirstFactorVerification({
-            strategy: "email_code",
-            emailAddressId: factor.emailAddressId,
-          });
-          setStep({ kind: "email", email: factor.to });
-        } else {
-          setStep(factor ? { kind: "password" } : { kind: "unsupported" });
+        const result = await fetcher(...args);
+        if (isReverifyMarker(result)) {
+          await requestReverification(
+            result.clerk_error.metadata?.reverification?.level,
+          );
+          const retried = await fetcher(...args);
+          if (isReverifyMarker(retried)) {
+            throw new Error("Reverification did not complete. Try again.");
+          }
+          return retried as UnwrapReverify<Result>;
         }
+        return result as UnwrapReverify<Result>;
       } catch (error) {
-        setProblem(problemText(error));
+        if (errorCode(error) === "session_reverification_required") {
+          await requestReverification("first_factor");
+          const retried = await fetcher(...args);
+          if (isReverifyMarker(retried)) {
+            throw new Error("Reverification did not complete. Try again.", {
+              cause: error,
+            });
+          }
+          return retried as UnwrapReverify<Result>;
+        }
+        throw error;
       }
-    })();
-  }, [session, ask]);
-
-  const attempt = async (
-    verify: () => ReturnType<NonNullable<typeof session>["startVerification"]>,
-  ) => {
-    setBusy(true);
-    setProblem(undefined);
-    try {
-      const verification = await verify();
-      if (verification.status === "complete") return ask.complete();
-      setCode("");
-      setStep(secondStep(verification.supportedSecondFactors));
-    } catch (error) {
-      setCode("");
-      setProblem(problemText(error));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const typeCode = (typed: string) => {
-    setCode(typed);
-    if (typed.length !== 6 || !session) return;
-    void attempt(() =>
-      step.kind === "authenticator"
-        ? session.attemptSecondFactorVerification({
-            strategy: "totp",
-            code: typed,
-          })
-        : session.attemptFirstFactorVerification({
-            strategy: "email_code",
-            code: typed,
-          }),
-    );
-  };
-
-  const submitPassword = () => {
-    if (!session || !password) return;
-    void attempt(() =>
-      session.attemptFirstFactorVerification({
-        strategy: "password",
-        password,
-      }),
-    );
-  };
-
-  const digits = (
-    <CodeEntry
-      code={code}
-      onChange={typeCode}
-      disabled={busy}
-      failed={problem !== undefined && code.length === 0}
-    />
+    },
+    [fetcher, requestReverification],
   );
 
-  return (
-    <Dialog
-      title="Confirm it's you"
-      busy={busy}
-      onClose={ask.cancel}
-      onSubmit={step.kind === "password" ? submitPassword : undefined}
-      foot={
-        <>
-          <Btn quiet onClick={ask.cancel} disabled={busy}>
-            Cancel
-          </Btn>
-          {step.kind === "password" ? (
-            <Btn type="submit" disabled={!password} busy={busy}>
-              Confirm
-            </Btn>
-          ) : step.kind === "unsupported" ? (
-            <Btn
-              disabled={busy}
-              onClick={() => void signOut({ redirectUrl: "/" })}
-            >
-              Sign out
-            </Btn>
-          ) : null}
-        </>
-      }
-    >
-      {step.kind === "starting" && !problem ? (
-        <p className="rv-busy">
-          <span className="rv-spin" aria-hidden="true" />
-          One moment…
-        </p>
-      ) : null}
-      {step.kind === "email" ? (
-        <>
-          <p>
-            This needs a recent sign-in. Sikemux sent a code to{" "}
-            <span className="lit">{step.email}</span>.
-          </p>
-          {digits}
-        </>
-      ) : null}
-      {step.kind === "authenticator" ? (
-        <>
-          <p>Enter the code from your authenticator app.</p>
-          {digits}
-        </>
-      ) : null}
-      {step.kind === "password" ? (
-        <>
-          <p>This needs a recent sign-in. Enter your password.</p>
-          <PasswordField
-            value={password}
-            onChange={setPassword}
-            autoComplete="current-password"
-          />
-        </>
-      ) : null}
-      {step.kind === "unsupported" ? (
-        <p>
-          Your account can&rsquo;t confirm here. Sign out and sign in again,
-          then try once more.
-        </p>
-      ) : null}
-      <Problem>{problem}</Problem>
-    </Dialog>
-  );
-}
-
-function secondStep(factors: { strategy: string }[] | null): Step {
-  return factors?.some((factor) => factor.strategy === "totp")
-    ? { kind: "authenticator" }
-    : { kind: "unsupported" };
+  return { run, confirm: null };
 }

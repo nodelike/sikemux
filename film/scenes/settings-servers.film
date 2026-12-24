@@ -1,0 +1,20 @@
+# Settings → Servers: Sikemux Cloud and a company server, one opened, one out of reach, then Cloud alone.
+stage 1440 900
+window 1440 900
+prefer themeId aura-noir
+project storefront shop
+servers servers-both.json
+settle 4
+settings Servers
+settle 3
+snap servers-both
+click "Manage"
+settle 2
+snap servers-open
+click "Done"
+servers servers-offline.json
+settle 2
+snap servers-offline
+servers servers-cloud.json
+settle 2
+snap servers-one

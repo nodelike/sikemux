@@ -37,7 +37,7 @@ pub(in crate::settings) const ENTRIES: &[crate::settings::index::Entry] = &[
     crate::settings::index::section(
         crate::settings::index::Page::Skills,
         "Every agent",
-        "skills skill SKILL.md library claude codex opencode pi omp hermes grok remove show in files reveal in finder",
+        "skills skill SKILL.md library claude codex opencode pi omp hermes grok empryo remove show in files reveal in finder",
     ),
     crate::settings::index::row(
         crate::settings::index::Page::Skills,

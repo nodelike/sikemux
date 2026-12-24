@@ -131,6 +131,8 @@ pub struct FeedState {
     permission_mode: PermissionMode,
     title: Option<String>,
     reach: Option<(String, Reach)>,
+    #[serde(default)]
+    queued: Vec<Queued>,
 }
 
 pub struct Feed {
@@ -154,6 +156,8 @@ pub struct Feed {
     detached_at: AtomicU64,
     /// Share viewers' messages wait for the person, read without the chat's lock.
     guests_waiting: AtomicBool,
+    /// `gif_cut` is holding an unfinished `[gif:` tag prefix from an earlier chunk.
+    pending_gif: AtomicBool,
     earlier: Mutex<Option<Earlier>>,
     /// What the core reads of the chat each time it works out how its turn stands, apart from
     /// the lock the chat streams under.
@@ -249,6 +253,31 @@ impl Feed {
         self.drop_warm_fold();
     }
 
+    #[cfg(any(test, feature = "testing"))]
+    pub fn gif_event_count(&self) -> usize {
+        self.inner
+            .locked()
+            .replay
+            .fold_events()
+            .iter()
+            .filter(|(_, _, ev)| ev.kind == ChatEventKind::Gif)
+            .count()
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    pub fn folded_text(&self) -> String {
+        let mut inner = self.inner.locked();
+        let view = self.fold(&mut inner).view(false);
+        view.rows
+            .iter()
+            .flat_map(|row| row.parts.iter())
+            .filter_map(|part| match part {
+                sikemux_view::chat::ChatPart::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// With `history`, everything the chat says is also kept in a file there,
     /// for clients to page back through.
     pub fn new(
@@ -292,6 +321,7 @@ impl Feed {
             warm_fold: AtomicBool::new(false),
             detached_at: AtomicU64::new(0),
             guests_waiting: AtomicBool::new(false),
+            pending_gif: AtomicBool::new(false),
             earlier: Mutex::new(None),
             stand: Mutex::default(),
             inner: Mutex::new(Inner {
@@ -411,6 +441,7 @@ impl Feed {
             warm_fold: AtomicBool::new(false),
             detached_at: AtomicU64::new(0),
             guests_waiting: AtomicBool::new(false),
+            pending_gif: AtomicBool::new(false),
             earlier: Mutex::new(None),
             stand: Mutex::default(),
             inner: Mutex::new(Inner {
@@ -430,7 +461,7 @@ impl Feed {
                 cost_usd: None,
                 closed: false,
                 holding: false,
-                queued: Vec::new(),
+                queued: state.queued,
                 guests: Vec::new(),
                 triggers: Vec::new(),
                 asked_by: Vec::new(),
@@ -482,6 +513,7 @@ impl Feed {
             permission_mode: inner.permission_mode,
             title: inner.title.clone(),
             reach: inner.reach.clone(),
+            queued: std::mem::take(&mut inner.queued),
         };
         Some((state, subscribers))
     }
@@ -609,25 +641,44 @@ impl Feed {
         }
     }
 
+    /// Whether an earlier streamed chunk ended with a partial `[gif:` prefix.
+    pub fn has_pending_gif(&self) -> bool {
+        self.pending_gif.load(Ordering::Relaxed)
+    }
+
     /// Streamed updates go out once a frame; anything else goes out at once,
     /// after what streamed before it. Answers the GIFs the reply asked for, each by the index of
     /// the event that holds its place and what it asked.
     pub fn emit(self: &Arc<Self>, kind: ChatEventKind, payload: Value) -> Vec<GifAsk> {
+        self.emit_with_gifs(kind, payload, true)
+    }
+
+    /// Like [`Self::emit`], stripping `[gif: ...]` tags without emitting or resolving GIFs when
+    /// `allow_gifs` is false.
+    pub fn emit_with_gifs(
+        self: &Arc<Self>,
+        kind: ChatEventKind,
+        payload: Value,
+        allow_gifs: bool,
+    ) -> Vec<GifAsk> {
         self.heard
             .store(epoch_ms(), std::sync::atomic::Ordering::Relaxed);
         let mut inner = self.inner.locked();
         let pieces = inner.gif_cut.take(kind, payload);
+        self.pending_gif
+            .store(inner.gif_cut.has_held(), Ordering::Relaxed);
         let mut asks = Vec::new();
         for piece in pieces {
             match piece {
                 gifs::Piece::Event(kind, payload) => {
                     self.emit_locked(&mut inner, kind, payload);
                 }
-                gifs::Piece::Ask { session, ask } => {
+                gifs::Piece::Ask { session, ask } if allow_gifs => {
                     let payload = json!({ "sessionId": session, "ask": ask });
                     let slot = self.emit_locked(&mut inner, ChatEventKind::Gif, payload);
                     asks.push(GifAsk { slot, ask });
                 }
+                gifs::Piece::Ask { .. } => {}
             }
         }
         asks
@@ -735,6 +786,19 @@ impl Feed {
         self.inner.locked().replay.for_agent_of(message_id)
     }
 
+    pub fn has_context_prefix(&self, prefix: &str) -> bool {
+        let mut inner = self.inner.locked();
+        inner.replay.reload();
+        self.account(&inner);
+        inner.replay.has_context_prefix(prefix)
+            || inner.queued.iter().any(|queued| {
+                queued
+                    .context
+                    .iter()
+                    .any(|item| item.uri.starts_with(prefix))
+            })
+    }
+
     /// The person took the chat back to before their message `message_id`:
     /// it goes, and everything after it.
     pub fn rewound(&self, message_id: &str) {
@@ -791,6 +855,17 @@ impl Feed {
             self.queue_changed(&mut inner);
         }
         taken
+    }
+
+    pub fn restore_queued(&self, mut messages: Vec<Queued>) {
+        if messages.is_empty() {
+            return;
+        }
+        let mut inner = self.inner.locked();
+        messages.append(&mut inner.queued);
+        messages.truncate(MAX_QUEUED);
+        inner.queued = messages;
+        self.queue_changed(&mut inner);
     }
 
     pub fn clear_queue(&self) {

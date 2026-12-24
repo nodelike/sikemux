@@ -35,6 +35,8 @@ struct SikemuxVoice {
                 await dictation.stop()
             case "cancel":
                 await dictation.cancel()
+            case "transcribeFile":
+                await dictation.transcribeFile(path: command.path ?? "")
             default:
                 Output.failure("protocol", "Unknown command \(command.type)")
             }

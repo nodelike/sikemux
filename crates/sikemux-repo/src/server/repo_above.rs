@@ -175,4 +175,6 @@ pub struct RepoAbove {
     ) -> Done<'a>,
     /// Notifies a teammate's host that a forwarded ask was reclaimed or settled on the sender's host.
     pub peer_cancel_forwarded_ask: fn(&Arc<Core>, String, String, String),
+    /// Refreshes linked board card projections when an ask is snoozed, unsnoozed, or resurfaces.
+    pub board_ask_snooze_changed: fn(&Core, &str, Option<u64>, &str),
 }

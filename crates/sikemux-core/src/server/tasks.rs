@@ -17,7 +17,7 @@ pub use sikemux_calls::tasks::{
     TrustQuestion,
 };
 pub use sikemux_calls::tasks::{TaskStartParams, TaskStarted};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -97,6 +97,8 @@ struct State {
     trust: TrustRecord,
     /// Questions waiting on the person, by id.
     asking: HashMap<String, Asked>,
+    /// One-shot org-policy escalations approved by the person, by ask id.
+    one_shot_approved: HashSet<String>,
     /// Results a finished test run left, by execution id.
     tests: HashMap<String, TestResults>,
     /// Ports a detected task's app moved to, by project and task id.
@@ -691,7 +693,11 @@ pub(crate) async fn launch(
             .map_err(|error| error.to_string())??
     };
     let (mut task, config) = resolved;
-    if !bypasses(core, run.agent_id.as_deref()) {
+    if let Some((ask, reason)) = policy_trust_for(core, &project, &task, run.agent_id.as_deref()) {
+        if !ask_person(core, &run.project, ask, Some(execution_id)).await {
+            return Err(reason);
+        }
+    } else if !bypasses(core, run.agent_id.as_deref()) {
         if let Some(ask) = trust_for(core, &project, &task, run.agent_id.as_deref()) {
             if !ask_person(core, &run.project, ask, Some(execution_id)).await {
                 return Err("The person did not approve it".into());

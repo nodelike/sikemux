@@ -222,6 +222,68 @@ export const schema = {
       pattern:
         "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*)?$",
     },
+    AuthConfig: {
+      description:
+        "Public authentication discovery payload returned by GET /v1/auth/config before sign-in.",
+      type: "object",
+      properties: {
+        schemaVersion: {
+          description:
+            "Version of the unified multi-server auth discovery contract.",
+          type: "integer",
+          minimum: 1,
+          maximum: 1000,
+        },
+        serverName: {
+          description: "Human-readable name of this Sikemux server.",
+          type: "string",
+          minLength: 1,
+          maxLength: 120,
+        },
+        iconUrl: {
+          description: "Optional brand icon URL for this server.",
+          type: "string",
+          format: "uri",
+        },
+        provider: { $ref: "#/$defs/AuthProviderKind" },
+        authMode: { $ref: "#/$defs/AuthProviderKind" },
+        apiOrigin: {
+          description: "The API server's public origin.",
+          type: "string",
+          format: "uri",
+        },
+        appOrigin: {
+          description: "The web app's public origin.",
+          type: "string",
+          format: "uri",
+        },
+        allowedDomains: {
+          description:
+            "Email domains verified to belong to this server for auto-discovery.",
+          type: "array",
+          items: { type: "string", minLength: 1, maxLength: 253 },
+          maxItems: 64,
+        },
+        clerk: { $ref: "#/$defs/ClerkAuthConfig" },
+        oidc: { $ref: "#/$defs/OidcAuthConfig" },
+        network: { $ref: "#/$defs/Network" },
+        push: { $ref: "#/$defs/PushConfig" },
+        features: {
+          description: "Capabilities enabled on this server.",
+          type: "array",
+          items: { type: "string", minLength: 1, maxLength: 64 },
+          maxItems: 64,
+        },
+      },
+      required: ["provider", "apiOrigin", "appOrigin"],
+      additionalProperties: false,
+    },
+    AuthProviderKind: {
+      description:
+        "Which authentication provider the API server uses for sign-in.",
+      type: "string",
+      enum: ["clerk", "oidc"],
+    },
     BillingCatalog: {
       description:
         "Everything on sale, what it costs and what each plan includes.",
@@ -539,6 +601,61 @@ export const schema = {
       required: ["product", "interval", "quantity"],
       additionalProperties: false,
     },
+    ClerkAuthConfig: {
+      description:
+        "Public Clerk sign-in configuration returned when provider is clerk.",
+      type: "object",
+      properties: {
+        issuer: {
+          description: "The Clerk instance origin.",
+          type: "string",
+          format: "uri",
+        },
+        frontendApi: {
+          description:
+            "The Clerk frontend API origin for mobile and desktop clients.",
+          type: "string",
+          format: "uri",
+        },
+        publishableKey: {
+          description: "Optional Clerk publishable key for the web console.",
+          type: "string",
+          minLength: 1,
+          maxLength: 256,
+        },
+        signInUrl: {
+          description: "Optional web sign-in page URL.",
+          type: "string",
+          format: "uri",
+        },
+        macClientId: {
+          description: "The Clerk OAuth client ID used by desktop sign-in.",
+          type: "string",
+          minLength: 1,
+          maxLength: 256,
+        },
+        authorizeUrl: {
+          description:
+            "The OAuth authorize endpoint opened in the user's browser.",
+          type: "string",
+          format: "uri",
+        },
+        macAuthorizeUrl: {
+          description:
+            "The OAuth authorize endpoint opened for desktop PKCE sign-in.",
+          type: "string",
+          format: "uri",
+        },
+        scopes: {
+          description: "OAuth scopes requested during desktop sign-in.",
+          type: "array",
+          items: { type: "string", minLength: 1, maxLength: 128 },
+          maxItems: 32,
+        },
+      },
+      required: ["issuer", "macClientId", "authorizeUrl", "scopes"],
+      additionalProperties: false,
+    },
     Currency: {
       description:
         "An ISO 4217 code, in lowercase. The catalog prices in usd; a provider may charge in the buyer's own.",
@@ -636,6 +753,7 @@ export const schema = {
         "reverify_required",
         "address_proven",
         "same_account",
+        "device_pending_approval",
       ],
     },
     ErrorDetail: {
@@ -2157,6 +2275,119 @@ export const schema = {
       required: ["key", "value"],
       additionalProperties: false,
     },
+    OidcAuthConfig: {
+      description:
+        "Public direct OIDC SSO configuration returned when provider is oidc.",
+      type: "object",
+      properties: {
+        providerKind: { $ref: "#/$defs/OidcProviderKind" },
+        label: {
+          description:
+            "Display label for the sign-in button, such as Microsoft or Google.",
+          type: "string",
+          minLength: 1,
+          maxLength: 128,
+        },
+        icon: {
+          description: "Icon identifier matching the provider brand mark.",
+          type: "string",
+          minLength: 1,
+          maxLength: 64,
+        },
+        issuer: {
+          description: "The upstream OIDC issuer URL.",
+          type: "string",
+          format: "uri",
+        },
+        clientId: {
+          description:
+            "The public OIDC client ID registered at the identity provider.",
+          type: "string",
+          minLength: 1,
+          maxLength: 256,
+        },
+        authorizationEndpoint: {
+          description:
+            "The upstream OIDC authorization endpoint from discovery.",
+          type: "string",
+          format: "uri",
+        },
+        tokenEndpoint: {
+          description: "The upstream OIDC token endpoint from discovery.",
+          type: "string",
+          format: "uri",
+        },
+        scopes: {
+          description: "OIDC scopes requested from the identity provider.",
+          type: "array",
+          items: { type: "string", minLength: 1, maxLength: 128 },
+          maxItems: 32,
+        },
+        authorizeUrl: {
+          description:
+            "Server BFF entry point that starts OIDC sign-in for web and desktop clients.",
+          type: "string",
+          format: "uri",
+        },
+        exchangeUrl: {
+          description:
+            "Server endpoint that exchanges a one-time web callback code for an access token.",
+          type: "string",
+          format: "uri",
+        },
+        macExchangeUrl: {
+          description:
+            "Optional server endpoint that exchanges a desktop PKCE code for an access token.",
+          type: "string",
+          format: "uri",
+        },
+        mobileExchangeUrl: {
+          description:
+            "Optional server endpoint that exchanges a mobile PKCE code for access and refresh tokens.",
+          type: "string",
+          format: "uri",
+        },
+        refreshUrl: {
+          description:
+            "Server endpoint that rotates the web refresh cookie and issues a fresh access token.",
+          type: "string",
+          format: "uri",
+        },
+        logoutUrl: {
+          description:
+            "Server endpoint that revokes the active web session and clears its refresh cookie.",
+          type: "string",
+          format: "uri",
+        },
+        pkceRequired: {
+          description:
+            "Whether PKCE (S256) is required for desktop loopback sign-in.",
+          type: "boolean",
+        },
+      },
+      required: [
+        "providerKind",
+        "label",
+        "icon",
+        "issuer",
+        "clientId",
+        "authorizationEndpoint",
+        "tokenEndpoint",
+        "scopes",
+        "authorizeUrl",
+        "exchangeUrl",
+        "refreshUrl",
+        "logoutUrl",
+        "pkceRequired",
+      ],
+      additionalProperties: false,
+    },
+    OidcProviderKind: {
+      description:
+        "Which OIDC identity provider family backs direct SSO, for branded sign-in UI.",
+      type: "string",
+      enum: ["microsoft", "google", "okta", "aws_idc", "keycloak", "oidc"],
+    },
     Org: {
       description: "An org you are in.",
       type: "object",
@@ -2622,7 +2853,7 @@ export const schema = {
         name: { type: ["string", "null"], maxLength: 256 },
         seatEmail: {
           description:
-            "The verified work or invite address bound to this org seat; shown to org owners and admins, and to the member on their own row.",
+            "Deprecated: omitted by servers that never expose member email addresses in org views.",
           type: "string",
           minLength: 3,
           maxLength: 320,
@@ -2889,9 +3120,9 @@ export const schema = {
     },
     OrgRole: {
       description:
-        "What a member may do. owner: everything, and alone billing, ownership and deleting the org. admin: rename the org, invite people and manage admins and users. user: see the org and its members. An org always keeps at least one owner.",
+        "What a member may do. owner: everything, and alone billing, ownership and deleting the org. admin: rename the org, invite people and manage roles and rules. project_manager: create and manage org projects when delegated by org policy. member: standard org member (legacy alias: user). guest: restricted external contractor with access only to explicitly granted projects and never org-wide vaults. An org always keeps at least one owner.",
       type: "string",
-      enum: ["owner", "admin", "user"],
+      enum: ["owner", "admin", "project_manager", "member", "guest", "user"],
     },
     OrgRoleChange: {
       type: "object",
@@ -3198,7 +3429,8 @@ export const schema = {
       properties: {
         hostKey: { $ref: "#/$defs/DeviceKey" },
         computer: {
-          description: "The computer's name, as its account named it.",
+          description:
+            "The computer's name for the asking host's own account, or a generic label (e.g. \"Org host\") for other members' hosts.",
           type: "string",
         },
         member: {
@@ -3245,7 +3477,7 @@ export const schema = {
         member: { $ref: "#/$defs/OrgMemberId" },
         computer: {
           description:
-            "The computer's name, as its account named it. Only for the asking host's own account's, and for every host to an owner's or admin's.",
+            "The computer's name, as its account named it. Only for the asking host's own account; omitted for other members' hosts.",
           type: "string",
         },
         pqKey: {
@@ -3801,11 +4033,32 @@ export const schema = {
       type: "string",
       enum: ["production", "dev"],
     },
+    PushConfig: {
+      description:
+        "Push notification capability advertised by GET /v1/auth/config.",
+      type: "object",
+      properties: {
+        mode: { $ref: "#/$defs/PushMode" },
+        relayAllowed: {
+          description:
+            "Whether blind push relay delivery is allowed by this server.",
+          type: "boolean",
+        },
+      },
+      required: ["mode", "relayAllowed"],
+      additionalProperties: false,
+    },
     PushKind: {
       description:
         "alert shows a notification. clear removes one shown before with the same collapseId, and is delivered at a lower priority. activity updates the phone's Live Activity named by activityToken, and activity_end ends it.",
       type: "string",
       enum: ["alert", "clear", "activity", "activity_end"],
+    },
+    PushMode: {
+      description:
+        "How mobile push notifications are delivered for this server.",
+      type: "string",
+      enum: ["cloud", "none", "blind_proxy"],
     },
     PushPlatform: {
       description:

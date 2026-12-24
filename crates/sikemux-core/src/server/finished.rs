@@ -18,14 +18,14 @@ use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;
 use sikemux_view::now::{ClosedWhy, FixAt, NowClosed};
 use sikemux_view::turn::{TurnPhase, TurnState, WorkAt};
-use sikemux_view::workspace::WorkspaceAgent;
+use sikemux_view::workspace::{AgentWorktree, WorkspaceAgent};
 
 use super::wake::Wake;
 use super::Core;
 use crate::git::Git;
 
 /// How long an agent the person wrote to stays open after they last did.
-const PERSON_KEEPS_MS: u64 = 60 * 60 * 1000;
+pub(super) const PERSON_KEEPS_MS: u64 = 60 * 60 * 1000;
 
 pub(crate) struct Finishing {
     pub(crate) wake: Wake,
@@ -136,17 +136,46 @@ fn read(
             }
             continue;
         }
-        let wrote = core.seen().person_at(&agent.id).unwrap_or_default();
-        let free_at = wrote.max(core.finishing().started) + PERSON_KEEPS_MS;
-        if now < free_at {
-            next = Some(next.map_or(free_at, |next| next.min(free_at)));
-            continue;
+        if let Some(free_at) = person_keep_until(core, &agent) {
+            if now < free_at {
+                next = Some(next.map_or(free_at, |next| next.min(free_at)));
+                continue;
+            }
         }
         if let Some(left) = work_left(core, &agent, &turn) {
             finished.push((agent, left));
         }
     }
     (finished, next)
+}
+
+/// Board-trigger agents spawn without a lead (`lead: None`) and get marked unread on turn end,
+/// so exclude finished, unwritten ones from person-chat unread/startup holds.
+fn is_unwritten_done_trigger_agent(core: &Core, agent: &WorkspaceAgent) -> bool {
+    agent.lead.is_none()
+        && core.seen().person_at(&agent.id).is_none()
+        && !core.workspaces().person_wrote_to(&agent.id)
+        && !core
+            .chats()
+            .heard(&agent.id)
+            .is_some_and(|feed| feed.has_person_prompt())
+        && !core
+            .chats()
+            .get(&agent.id)
+            .is_some_and(|chat| chat.is_persistent())
+        && super::board::agent_card(core, &agent.id)
+            .is_some_and(|card| card.trigger.is_some() && (card.done || card.dropped))
+}
+
+fn person_keep_until(core: &Core, agent: &WorkspaceAgent) -> Option<u64> {
+    if let Some(wrote) = core.seen().person_at(&agent.id) {
+        return Some(wrote + PERSON_KEEPS_MS);
+    }
+    if agent.created_at < core.finishing().started && !is_unwritten_done_trigger_agent(core, agent)
+    {
+        return Some(core.finishing().started + PERSON_KEEPS_MS);
+    }
+    None
 }
 
 /// The open agents some other agent waits on: one an agent's wait names, the lead of an open
@@ -174,6 +203,7 @@ fn at_rest(
         || waited.contains(&agent.id)
         || core.seen().viewed(&agent.id)
         || super::goals::has_live_page(core, &agent.id)
+        || core.harness().questions.has_open(&agent.id)
         || core.harness().questions.has_open_tab_ask(&agent.id)
         || core.harness().questions.has_open_about(&agent.id)
         || core.agent_vault().has_open_for(&agent.id)
@@ -185,10 +215,10 @@ fn at_rest(
     if turn.since < agent.created_at {
         return false;
     }
-    if turn.state != TurnPhase::Done
-        || turn.call.is_some()
-        || agent.lead.is_none() && core.seen().unread(&agent.id)
-    {
+    let waits_for_person_read = agent.lead.is_none()
+        && !is_unwritten_done_trigger_agent(core, agent)
+        && core.seen().unread(&agent.id);
+    if turn.state != TurnPhase::Done || turn.call.is_some() || waits_for_person_read {
         return false;
     }
     if matches!(
@@ -212,25 +242,95 @@ fn at_rest(
 }
 
 /// Whether a process the agent started still runs.
-fn runs(core: &Core, agent_id: &str) -> bool {
+pub(super) fn runs(core: &Core, agent_id: &str) -> bool {
     (core.harness().all_runs().iter())
         .any(|run| run.status.is_active() && run.agent_id.as_deref() == Some(agent_id))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WorktreeIssue {
+    Uncommitted,
+    Unlanded,
+}
+
+/// Verifies an isolated worktree or snapshot on disk so shell-made edits or commits that never
+/// passed through tracked edit hooks still block auto-close and `@Chief` close.
+pub(super) fn worktree_issue(tree: &AgentWorktree) -> Option<WorktreeIssue> {
+    if !tree.path.exists() {
+        return None;
+    }
+    if super::worktree::snapshot::is_snapshot(&tree.path) || tree.branch.starts_with("snapshot/") {
+        return (super::worktree::snapshot::changed_count(&tree.path) > 0)
+            .then_some(WorktreeIssue::Uncommitted);
+    }
+    if !tree.path.join(".git").exists() {
+        return None;
+    }
+    let clean = Git::quick(&tree.path)
+        .trimmed(&["status", "--porcelain"])
+        .is_ok_and(|status| status.is_empty());
+    if !clean {
+        return Some(WorktreeIssue::Uncommitted);
+    }
+    let current = Git::quick(&tree.path)
+        .trimmed(&["symbolic-ref", "--short", "-q", "HEAD"])
+        .ok()
+        .filter(|branch| !branch.is_empty());
+    if let Some(remote) = current
+        .as_deref()
+        .and_then(|branch| super::turn_state::own_remote_ref(&tree.path, branch))
+    {
+        if super::turn_state::commit_on_ref(&tree.path, "HEAD", &remote) {
+            return None;
+        }
+    }
+    if let Some(base) = tree.base.as_deref().filter(|base| !base.is_empty()) {
+        if super::turn_state::on_branch_or_remote(&tree.path, &tree.repo, base, "HEAD") {
+            return None;
+        }
+        if super::turn_state::existing_branch_ref(&tree.repo, base).is_some() {
+            return Some(WorktreeIssue::Unlanded);
+        }
+    }
+    if !tree.start_sha.is_empty() && commits_ahead(&tree.path, &tree.start_sha) {
+        return Some(WorktreeIssue::Unlanded);
+    }
+    None
+}
+
+fn commits_ahead(cwd: &Path, base: &str) -> bool {
+    Git::quick(cwd)
+        .trimmed(&["rev-list", "--count", &format!("{base}..HEAD")])
+        .ok()
+        .and_then(|count| count.parse::<usize>().ok())
+        .is_none_or(|count| count > 0)
+}
+
 /// How the agent left its work, when nothing of it is off the project's branch on its remote.
-fn work_left(core: &Core, agent: &WorkspaceAgent, turn: &TurnState) -> Option<Left> {
+pub(super) fn work_left(core: &Core, agent: &WorkspaceAgent, turn: &TurnState) -> Option<Left> {
     if super::spawn::held_work(core, &agent.id).is_some() {
         return None;
     }
     let changed = turn.done.as_ref()?.changes != WorkAt::None;
     if !changed {
+        if agent.worktree.as_ref().and_then(worktree_issue).is_some() {
+            return None;
+        }
         return Some(Left::NothingChanged);
+    }
+    if agent.worktree.as_ref().and_then(worktree_issue) == Some(WorktreeIssue::Uncommitted) {
+        return None;
     }
     let repo = match &agent.worktree {
         Some(tree) => tree.repo.clone(),
         None => core.workspaces().project_path(&agent.project).ok()?,
     };
     let repo = repo.as_path();
+    if let Some(base) = super::turn_state::non_default_base(repo, agent.worktree.as_ref()) {
+        if super::turn_state::on_branch_or_remote(&agent.cwd, repo, base, "HEAD") {
+            return Some(Left::Landed);
+        }
+    }
     let branch = super::landing::project_branch(repo)?;
     let local = format!("refs/heads/{branch}");
     let Some(remote) = super::landing::remote_of(repo, &branch) else {

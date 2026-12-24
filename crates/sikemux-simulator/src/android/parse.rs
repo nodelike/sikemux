@@ -619,6 +619,62 @@ pub(super) fn format_package_sizes_limit(packages: &[(String, u64)], limit: usiz
     shown.join(", ")
 }
 
+pub(super) const MIN_INSTALL_RESERVE_KB: u64 = 64 * 1024;
+pub(super) const MAX_INSTALL_RESERVE_KB: u64 = 500 * 1024;
+// Installed APK + extracted native libs + dex2oat artifacts typically expand to ~2.5-3x APK size.
+const APK_INSTALL_MULTIPLIER: u64 = 3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ReinstallSpaceCheck {
+    pub(super) available_kb: u64,
+    pub(super) existing_pkg_kb: u64,
+    pub(super) projected_free_kb: u64,
+    pub(super) apk_kb: u64,
+    pub(super) required_kb: u64,
+}
+
+impl ReinstallSpaceCheck {
+    pub(super) fn evaluate(space: DataSpace, apk_kb: u64, existing_pkg_kb: u64) -> Self {
+        let reserve_kb =
+            (space.total_kb / 20).clamp(MIN_INSTALL_RESERVE_KB, MAX_INSTALL_RESERVE_KB);
+        let required_kb = apk_kb
+            .saturating_mul(APK_INSTALL_MULTIPLIER)
+            .saturating_add(reserve_kb);
+        let projected_free_kb = space.available_kb.saturating_add(existing_pkg_kb);
+        Self {
+            available_kb: space.available_kb,
+            existing_pkg_kb,
+            projected_free_kb,
+            apk_kb,
+            required_kb,
+        }
+    }
+
+    pub(super) fn fits(self) -> bool {
+        self.projected_free_kb >= self.required_kb
+    }
+
+    pub(super) fn available_mb(self) -> u64 {
+        self.available_kb / 1024
+    }
+
+    pub(super) fn existing_pkg_mb(self) -> u64 {
+        self.existing_pkg_kb / 1024
+    }
+
+    pub(super) fn projected_free_mb(self) -> u64 {
+        self.projected_free_kb / 1024
+    }
+
+    pub(super) fn apk_mb(self) -> u64 {
+        self.apk_kb.div_ceil(1024).max(1)
+    }
+
+    pub(super) fn required_mb(self) -> u64 {
+        self.required_kb.div_ceil(1024)
+    }
+}
+
 pub(super) fn is_insufficient_storage(error: &str) -> bool {
     error.contains("INSTALL_FAILED_INSUFFICIENT_STORAGE")
 }
@@ -639,6 +695,52 @@ pub(super) fn insufficient_storage_error(
             space.total_mb(),
         ),
         None => "/data partition is full even after trimming caches".to_owned(),
+    };
+    if !packages.is_empty() {
+        detail.push_str("; largest third-party apps (APK/code): ");
+        detail.push_str(&format_package_sizes(packages));
+    }
+    detail.push_str(
+        ". Free space with sim uninstall <bundleId> on unused apps, or wipe/recreate the AVD with a larger data partition in Android Studio.",
+    );
+    format!("{error} ({detail})")
+}
+
+pub(super) fn reinstall_refused_storage_error(
+    error: &str,
+    package: &str,
+    space: Option<DataSpace>,
+    check: Option<ReinstallSpaceCheck>,
+    packages: &[(String, u64)],
+) -> String {
+    let mut detail = match (space, check) {
+        (Some(space), Some(check)) if check.existing_pkg_kb >= 1024 => format!(
+            "refused to uninstall existing {package} (~{} MB) because /data has {} MB free ({}% used of {} MB; ~{} MB after uninstall) and installing this {} MB APK needs at least ~{} MB free (APK + unpacked dex/oat + Android storage reserve); existing {package} was left intact",
+            check.existing_pkg_mb(),
+            check.available_mb(),
+            space.used_percent,
+            space.total_mb(),
+            check.projected_free_mb(),
+            check.apk_mb(),
+            check.required_mb(),
+        ),
+        (Some(space), Some(check)) => format!(
+            "refused to uninstall existing {package} because /data has {} MB free ({}% used of {} MB) and installing this {} MB APK needs at least ~{} MB free (APK + unpacked dex/oat + Android storage reserve); existing {package} was left intact",
+            check.available_mb(),
+            space.used_percent,
+            space.total_mb(),
+            check.apk_mb(),
+            check.required_mb(),
+        ),
+        (Some(space), None) => format!(
+            "refused to uninstall existing {package} because the APK size could not be verified against /data ({} MB free, {}% used of {} MB); existing {package} was left intact",
+            space.available_mb(),
+            space.used_percent,
+            space.total_mb(),
+        ),
+        (None, _) => format!(
+            "refused to uninstall existing {package} because available /data space could not be verified before reinstalling; existing {package} was left intact",
+        ),
     };
     if !packages.is_empty() {
         detail.push_str("; largest third-party apps (APK/code): ");

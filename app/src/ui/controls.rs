@@ -285,6 +285,7 @@ const SIZED_ROUNDING: f32 = 0.2;
 #[derive(IntoElement)]
 pub struct Button {
     solid: Option<(Hsla, Hsla)>,
+    ink: Option<Hsla>,
     sized: Option<(f32, f32, f32)>,
     id: ElementId,
     label: SharedString,
@@ -317,6 +318,7 @@ impl Button {
     pub fn new(id: impl Into<ElementId>, label: impl Into<SharedString>, variant: Variant) -> Self {
         Self {
             solid: None,
+            ink: None,
             sized: None,
             id: id.into(),
             label: label.into(),
@@ -380,6 +382,12 @@ impl Button {
     /// A borderless fill that hides what is behind it, for a button on a busy ground.
     pub fn solid(mut self, rest: Hsla, hovered: Hsla) -> Self {
         self.solid = Some((rest, hovered));
+        self
+    }
+
+    /// The label's own colour, for a button in another company's dress.
+    pub fn ink(mut self, ink: Hsla) -> Self {
+        self.ink = Some(ink);
         self
     }
 
@@ -531,6 +539,7 @@ impl RenderOnce for Button {
                     button.font_weight(FontWeight::SEMIBOLD).gap(SPACE_3)
                 })
         });
+        let base = base.when_some(self.ink, |button, ink| button.text_color(ink));
         let (glyph, rest) = match (self.variant, self.disabled) {
             (Variant::Primary, true) => (13., t.text_disabled),
             (Variant::Primary, false) => (13., t.on_accent),

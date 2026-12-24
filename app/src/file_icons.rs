@@ -90,7 +90,9 @@ fn bundle(icons: &FileIcons) -> Option<&Bundle> {
                 .ok()?
                 .read_to_string(&mut json)
                 .ok()?;
-            serde_json::from_str(&json).ok()
+            serde_json::from_str::<serde_json::Value>(&json)
+                .and_then(serde_json::from_value)
+                .ok()
         })
         .as_ref()
 }
@@ -133,7 +135,7 @@ pub fn named(icon: &str, cx: &App) -> Option<Arc<Image>> {
 /// A file's icon at `size`, or the plain file glyph when the bundle has none for it.
 pub fn glyph(name: &str, size: f32, cx: &App) -> AnyElement {
     match icon(name, cx) {
-        Some(icon) => gpui_kit::img(icon)
+        Some(icon) => gpui_kit::img(crate::picture::sharp_contain(icon, size))
             .size(px(size))
             .flex_none()
             .into_any_element(),

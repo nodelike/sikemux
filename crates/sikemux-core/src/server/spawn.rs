@@ -11,6 +11,8 @@ mod terminal;
 
 pub(crate) use super::chat::Ending;
 pub(crate) use launch::{checkout_branch, start_for_host, ForHost};
+#[cfg(test)]
+pub(crate) use report::quiet;
 pub(super) use report::report_to_lead;
 pub(crate) use report::terminal_turn_ended;
 
@@ -216,9 +218,10 @@ pub(crate) async fn spawn(core: &Arc<Core>, request: &HarnessRequest) -> Result<
                     )?,
                 };
                 let has_git_head = !auto_omitted
-                    || crate::git::Git::quick(&cwd)
-                        .trimmed(&["rev-parse", "--verify", "HEAD"])
-                        .is_ok();
+                    || (crate::git::is_git_repo(&cwd)
+                        && crate::git::Git::quick(&cwd)
+                            .trimmed(&["rev-parse", "--verify", "HEAD"])
+                            .is_ok());
                 Ok((plan, cwd, has_git_head))
             })
             .await
@@ -481,7 +484,8 @@ pub(crate) async fn spawn(core: &Arc<Core>, request: &HarnessRequest) -> Result<
                     &task_title(&request.params)?,
                 )?),
             };
-            let needs_freshen = resolved_role.is_none().then_some(provider);
+            let needs_freshen =
+                (resolved_role.is_none() || explicit_cli.is_some()).then_some(provider);
             (hired, needs_freshen)
         }
         _ => (None, None),
@@ -569,14 +573,24 @@ pub(crate) async fn spawn(core: &Arc<Core>, request: &HarnessRequest) -> Result<
         .get("title")
         .and_then(Value::as_str)
         .unwrap_or("");
-    let mut answer = match (&saved, &request.agent_id) {
+    let (mut answer, dynamic_tail) = match (&saved, &request.agent_id) {
         (None, Some(lead)) => {
             let answer = with_overlap(core, lead, &started.agent_id, &prompt, answer).await;
-            let answer =
-                with_related_context(core, &request.project, spawn_title, &prompt, answer).await;
-            with_team(core, lead, &started.agent_id, answer)
+            let (answer, dynamic_tail) = with_related_context(
+                core,
+                &request.project,
+                &started.agent_id,
+                spawn_title,
+                &prompt,
+                answer,
+            )
+            .await;
+            (
+                with_team(core, lead, &started.agent_id, answer),
+                dynamic_tail,
+            )
         }
-        _ => answer,
+        _ => (answer, None),
     };
     if let Some(fields) = answer.as_object_mut() {
         if let Some(role) = &started.role {
@@ -594,7 +608,7 @@ pub(crate) async fn spawn(core: &Arc<Core>, request: &HarnessRequest) -> Result<
         }
     }
     let core = core.clone();
-    tokio::spawn(async move { hand_task(&core, started, prompt).await });
+    tokio::spawn(async move { hand_task(&core, started, prompt, dynamic_tail).await });
     Ok(woken_by_answers(answer, reports))
 }
 

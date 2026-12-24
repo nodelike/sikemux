@@ -75,6 +75,14 @@ pub(super) fn space_chief_row(
             None
         }
     });
+    let offline = (space.org_id.as_deref())
+        .and_then(|org| bench.servers.offline(org))
+        .map(|server| crate::servers::offline_ring(&space.id, server, cx));
+    let detail = match offline {
+        Some(_) => t!("offline").to_owned(),
+        None => space.name.clone(),
+    };
+    let status = offline.or(status);
     let space_id_chief = space.id.clone();
     let space_id_playbook = space.id.clone();
     let playbook_btn = IconButton::new(
@@ -95,7 +103,7 @@ pub(super) fn space_chief_row(
     .quiet()
     .bold(active)
     .chosen(active)
-    .detail(space.name.clone())
+    .detail(detail)
     .status(status)
     .child(div().ml_auto().flex_none().child(playbook_btn))
     .on_click(cx.listener(move |bench, _, _, cx| {

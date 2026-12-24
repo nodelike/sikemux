@@ -1,0 +1,31 @@
+[
+  {
+    "when": "which store should the product pages read from",
+    "steps": [
+      { "send": { "type": "system", "subtype": "status", "status": null }, "ms": 9000 },
+      { "think": "Redis it is, with the cart left out. The staging cluster already runs it, so the page cache only needs a key per product and a clear on every price change.", "perSecond": 6 },
+      { "say": "Redis it is, and the cart stays out of it. Product pages now read from the cache." },
+      { "tool": "mcp__sikemux-tools__ask", "call": "agent.ask", "input": { "question": "How long may a cached product page live before it is read again from the database?", "kind": "taste", "title": "Cache lifetime" }, "ms": 400 }
+    ]
+  },
+  {
+    "when": "how long may a cached product page live",
+    "steps": [
+      { "say": "An hour, cleared early when a price changes. That is in." },
+      { "tool": "mcp__sikemux-tools__ask", "call": "agent.ask", "input": { "question": "Should the cache be warmed on deploy, or filled by the first visit to each page?", "kind": "taste", "title": "Warm the cache", "choices": [{ "label": "Warm on deploy" }, { "label": "First visit fills it" }], "pick": "Warm on deploy" }, "ms": 400 }
+    ]
+  },
+  {
+    "when": "should the cache be warmed on deploy",
+    "steps": [
+      { "say": "Warming it on every deploy. The cache is ready to ship." }
+    ]
+  },
+  {
+    "when": "cache the product pages before the sale",
+    "steps": [
+      { "say": "Two stores would work for the product pages, and the choice is yours." },
+      { "tool": "mcp__sikemux-tools__ask", "call": "agent.ask", "input": { "question": "I measured both stores for the product page cache on staging: `Redis` answers in 41 ms and a price change clears one key, while three copies of `SQLite` each have to be cleared by hand.\n\n**Pick:** Redis, which the staging cluster already runs, so nothing new has to be started, paid for or watched.\n**Against:** One more service to keep up, where SQLite is a file on each server.\n\nWhich store should the product pages read from?", "kind": "taste", "title": "Cache store", "choices": [{ "label": "Redis, shared by every server" }, { "label": "SQLite, a file per server" }], "pick": "Redis, shared by every server" }, "ms": 400 }
+    ]
+  }
+]

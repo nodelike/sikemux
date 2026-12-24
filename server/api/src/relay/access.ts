@@ -3,6 +3,7 @@ import { Hono } from "hono";
 import type { Kysely } from "kysely";
 
 import type { Tables } from "../db.ts";
+import type { ServerExtension } from "../extension.ts";
 import type { Env } from "../http.ts";
 import type { AccountWatcher } from "../live/listener.ts";
 import { standingDevices } from "../devices/standing.ts";
@@ -29,10 +30,16 @@ export class RelayAccess implements AccountWatcher {
   private readonly byUser = new Map<string, Set<string>>();
   private readonly db: Kysely<Tables>;
   private readonly now: () => number;
+  private readonly extension: ServerExtension | undefined;
 
-  constructor(db: Kysely<Tables>, now: () => number = Date.now) {
+  constructor(
+    db: Kysely<Tables>,
+    now: () => number = Date.now,
+    extension?: ServerExtension,
+  ) {
     this.db = db;
     this.now = now;
+    this.extension = extension;
   }
 
   async allows(key: string): Promise<boolean> {
@@ -40,12 +47,23 @@ export class RelayAccess implements AccountWatcher {
     const remembered = this.allowed.get(key);
     if (remembered && remembered.until > now) return true;
     const device = await standingDevices(this.db)
-      .select("devices.user_id")
+      .select(["devices.user_id", "devices.role"])
       .where("devices.key", "=", key)
       .executeTakeFirst();
     if (!device) {
       this.remove(key);
       return false;
+    }
+    if (this.extension?.isDeviceStanding) {
+      const standing = await this.extension.isDeviceStanding(this.db, {
+        userId: device.user_id,
+        key,
+        role: device.role,
+      });
+      if (!standing.standing) {
+        this.remove(key);
+        return false;
+      }
     }
     if (this.allowed.size >= MAX_REMEMBERED) this.sweep(now);
     this.remember(key, device.user_id, now + REMEMBER_MS);

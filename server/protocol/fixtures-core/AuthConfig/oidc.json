@@ -1,0 +1,48 @@
+{
+  "schemaVersion": 1,
+  "serverName": "Acme Corp",
+  "iconUrl": "https://api.sikemux.internal/brand/icon.png",
+  "provider": "oidc",
+  "authMode": "oidc",
+  "apiOrigin": "https://api.sikemux.internal",
+  "appOrigin": "https://app.sikemux.internal",
+  "allowedDomains": ["acme.example"],
+  "oidc": {
+    "providerKind": "microsoft",
+    "label": "Microsoft",
+    "icon": "microsoft",
+    "issuer": "https://login.microsoftonline.com/11111111-2222-3333-4444-555555555555/v2.0",
+    "clientId": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+    "authorizationEndpoint": "https://login.microsoftonline.com/11111111-2222-3333-4444-555555555555/oauth2/v2.0/authorize",
+    "tokenEndpoint": "https://login.microsoftonline.com/11111111-2222-3333-4444-555555555555/oauth2/v2.0/token",
+    "scopes": ["openid", "profile", "email", "offline_access"],
+    "authorizeUrl": "https://api.sikemux.internal/v1/auth/oidc/start",
+    "exchangeUrl": "https://api.sikemux.internal/v1/auth/oidc/exchange",
+    "macExchangeUrl": "https://api.sikemux.internal/v1/auth/oidc/mac/exchange",
+    "mobileExchangeUrl": "https://api.sikemux.internal/v1/auth/oidc/mobile/exchange",
+    "refreshUrl": "https://api.sikemux.internal/v1/auth/oidc/refresh",
+    "logoutUrl": "https://api.sikemux.internal/v1/auth/oidc/logout",
+    "pkceRequired": true
+  },
+  "network": {
+    "relays": [
+      {
+        "url": "https://relay.sikemux.internal/",
+        "region": "ap-south-1",
+        "quicPort": 7842
+      }
+    ],
+    "minimumVersions": {
+      "macos": { "nightly": "0.5.0-nightly.1", "stable": "0.5.0" },
+      "linux": { "nightly": "0.0.0", "stable": "0.0.0" },
+      "windows": { "nightly": "0.0.0", "stable": "0.0.0" },
+      "ios": { "nightly": "0.2.0", "stable": "0.2.0" },
+      "android": { "nightly": "0.2.0", "stable": "0.2.0" }
+    }
+  },
+  "push": {
+    "mode": "none",
+    "relayAllowed": false
+  },
+  "features": ["orgs", "orgVault", "directOidc", "privateRelay"]
+}

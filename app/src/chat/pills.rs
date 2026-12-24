@@ -81,7 +81,7 @@ pub(super) fn moved(
     InlineToken::new(format!("{kind}{named}"), tag)
 }
 
-fn image_tag(number: usize) -> String {
+pub(super) fn image_tag(number: usize) -> String {
     format!("[Image #{number}]")
 }
 

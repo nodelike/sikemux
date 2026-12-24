@@ -1,9 +1,9 @@
 import { sql, type Kysely } from "kysely";
 
 import { audit } from "../audit.ts";
-import { holdsOpenSubscriptions } from "../billing/deleted.ts";
 import type { Tables } from "../db.ts";
 import { pruneChallenges } from "../devices/challenge.ts";
+import type { ServerExtension } from "../extension.ts";
 import type { Logger } from "../log.ts";
 
 /**
@@ -27,6 +27,7 @@ const DAY_MS = 24 * 60 * 60_000;
 export async function purgeAccounts(
   db: Kysely<Tables>,
   log: Logger,
+  extension?: ServerExtension,
 ): Promise<number> {
   const overdue = await db
     .selectFrom("users")
@@ -49,7 +50,10 @@ export async function purgeAccounts(
   let purged = 0;
   let stillPaying = 0;
   for (const { id, purge_after: purgeAfter } of due) {
-    if (await holdsOpenSubscriptions(db, id)) {
+    if (
+      extension?.hasOpenSubscriptions &&
+      (await extension.hasOpenSubscriptions(db, id))
+    ) {
       if (purgeAfter && purgeAfter.getTime() < Date.now() - DAY_MS)
         stillPaying += 1;
       continue;
@@ -76,30 +80,9 @@ export async function purgeAccounts(
         .execute();
       await trx.deleteFrom("audit").where("user_id", "=", id).execute();
       await trx.deleteFrom("challenges").where("user_id", "=", id).execute();
-      const orgs = await trx
-        .deleteFrom("orgs")
-        .where((eb) =>
-          eb(
-            "id",
-            "in",
-            eb
-              .selectFrom("org_users")
-              .select("org_id")
-              .where("user_id", "=", id),
-          ),
-        )
-        .where((eb) =>
-          eb.not(
-            eb.exists(
-              eb
-                .selectFrom("org_users as other")
-                .select("other.user_id")
-                .whereRef("other.org_id", "=", "orgs.id")
-                .where("other.user_id", "<>", id),
-            ),
-          ),
-        )
-        .executeTakeFirst();
+      const { orgs } = extension?.onBeforePurgeAccount
+        ? await extension.onBeforePurgeAccount(trx, id)
+        : { orgs: 0 };
       await trx.deleteFrom("users").where("id", "=", id).execute();
       await audit(trx, {
         userId: null,
@@ -107,7 +90,7 @@ export async function purgeAccounts(
         action: "account.purged",
         detail: {
           devices: Number(removed.n),
-          orgs: Number(orgs.numDeletedRows),
+          orgs,
         },
       });
       return true;
@@ -148,6 +131,7 @@ async function inBatches(run: () => Promise<number>): Promise<number> {
 export async function pruneHistory(
   db: Kysely<Tables>,
   log: Logger,
+  extension?: ServerExtension,
 ): Promise<Pruned> {
   const events = await inBatches(async () => {
     const { rows } = await sql<{ n: string }>`
@@ -208,12 +192,9 @@ export async function pruneHistory(
     return Number(rows[0]?.n ?? 0);
   });
   const challenges = await pruneChallenges(db);
-  const unconfirmed = await db
-    .deleteFrom("account_folds")
-    .where("done_at", "is", null)
-    .where("expires_at", "<", sql<Date>`now() - interval '1 day'`)
-    .executeTakeFirst();
-  const folds = Number(unconfirmed.numDeletedRows);
+  const { folds } = extension?.onPruneHistory
+    ? await extension.onPruneHistory(db)
+    : { folds: 0 };
   const pruned = { events, removedDevices, audit, shares, challenges, folds };
   log.info(pruned, "pruned old history");
   return pruned;

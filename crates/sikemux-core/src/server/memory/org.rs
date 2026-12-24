@@ -481,11 +481,18 @@ struct Sharing {
     wide: HashMap<String, Shared>,
 }
 
-/// None until this host has heard the registry and the account's orgs.
+/// None until this host has heard the registry and at least one server's account orgs.
 async fn sharing(core: &Arc<Core>) -> Option<Sharing> {
     let registry = crate::server::account::shares::read(core).await?;
-    let account = core.account().shown()?;
-    let orgs = sikemux_accounts::orgs(Some(&account));
+    let any_account = core
+        .servers()
+        .list()
+        .iter()
+        .any(|server| server.account.shown().is_some());
+    if !any_account {
+        return None;
+    }
+    let orgs = core.servers().all_orgs();
     // Every active org gets a vault, so its own store syncs before any project is shared.
     for list in &registry.orgs {
         let active = orgs.iter().any(|org| org.id == list.org && org.active);

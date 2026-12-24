@@ -60,6 +60,45 @@ pub const PRESETS: &[Preset] = &[
         default_scopes: &[],
     },
     Preset {
+        slug: "linear",
+        id: "mcp.linear",
+        name: "Linear",
+        url: "https://mcp.linear.app/mcp",
+        category: "issues",
+        summary: "Issues, cycles, teams and project updates.",
+        icon_key: "linear",
+        request_offline_access: true,
+        optional_auth: false,
+        oauth_broker: None,
+        default_scopes: &[],
+    },
+    Preset {
+        slug: "vercel",
+        id: "mcp.vercel",
+        name: "Vercel",
+        url: "https://mcp.vercel.com",
+        category: "cloud",
+        summary: "Deployments, build logs, domains and project environment.",
+        icon_key: "vercel",
+        request_offline_access: true,
+        optional_auth: false,
+        oauth_broker: None,
+        default_scopes: &[],
+    },
+    Preset {
+        slug: "cloudflare",
+        id: "mcp.cloudflare",
+        name: "Cloudflare",
+        url: "https://mcp.cloudflare.com/mcp",
+        category: "cloud",
+        summary: "DNS records, zones, Workers, Pages and Cloudflare API.",
+        icon_key: "cloudflare",
+        request_offline_access: true,
+        optional_auth: false,
+        oauth_broker: None,
+        default_scopes: &[],
+    },
+    Preset {
         slug: "stripe",
         id: "mcp.stripe",
         name: "Stripe",
@@ -292,7 +331,8 @@ pub const PRESETS: &[Preset] = &[
         optional_auth: false,
         oauth_broker: Some("google"),
         default_scopes: &[
-            "https://www.googleapis.com/auth/gmail.modify",
+            "https://www.googleapis.com/auth/gmail.readonly",
+            "https://www.googleapis.com/auth/gmail.compose",
             "https://www.googleapis.com/auth/userinfo.email",
         ],
     },
@@ -308,7 +348,7 @@ pub const PRESETS: &[Preset] = &[
         optional_auth: false,
         oauth_broker: Some("google"),
         default_scopes: &[
-            "https://www.googleapis.com/auth/drive",
+            "https://www.googleapis.com/auth/drive.file",
             "https://www.googleapis.com/auth/userinfo.email",
         ],
     },
@@ -324,7 +364,42 @@ pub const PRESETS: &[Preset] = &[
         optional_auth: false,
         oauth_broker: Some("google"),
         default_scopes: &[
-            "https://www.googleapis.com/auth/calendar",
+            "https://www.googleapis.com/auth/calendar.events",
+            "https://www.googleapis.com/auth/calendar.readonly",
+            "https://www.googleapis.com/auth/userinfo.email",
+        ],
+    },
+    Preset {
+        slug: "google_docs",
+        id: "mcp.google_docs",
+        name: "Google Docs",
+        url: "https://docsmcp.googleapis.com/mcp/v1",
+        category: "data",
+        summary: "Google Workspace Docs remote MCP for reading, creating and editing documents.",
+        icon_key: "google_docs",
+        request_offline_access: true,
+        optional_auth: false,
+        oauth_broker: Some("google"),
+        default_scopes: &[
+            "https://www.googleapis.com/auth/documents",
+            "https://www.googleapis.com/auth/drive.file",
+            "https://www.googleapis.com/auth/userinfo.email",
+        ],
+    },
+    Preset {
+        slug: "google_sheets",
+        id: "mcp.google_sheets",
+        name: "Google Sheets",
+        url: "https://sheetsmcp.googleapis.com/mcp/v1",
+        category: "data",
+        summary: "Google Workspace Sheets remote MCP for reading and updating spreadsheets.",
+        icon_key: "google_sheets",
+        request_offline_access: true,
+        optional_auth: false,
+        oauth_broker: Some("google"),
+        default_scopes: &[
+            "https://www.googleapis.com/auth/spreadsheets",
+            "https://www.googleapis.com/auth/drive.file",
             "https://www.googleapis.com/auth/userinfo.email",
         ],
     },
@@ -381,11 +456,138 @@ pub fn by_slug(slug: &str) -> Option<&'static Preset> {
 
 pub fn lookup(named: &str) -> Option<&'static Preset> {
     let trimmed = named.trim();
+    let (base, _) = split_instance_id(trimmed);
+    let bare = base
+        .strip_prefix("sikemux.")
+        .or_else(|| base.strip_prefix("SIKEMUX."))
+        .unwrap_or(base);
+    if bare.eq_ignore_ascii_case("jira") || bare.eq_ignore_ascii_case("confluence") {
+        return by_slug("atlassian");
+    }
     PRESETS.iter().find(|preset| {
-        preset.id.eq_ignore_ascii_case(trimmed)
-            || preset.slug.eq_ignore_ascii_case(trimmed)
-            || preset.name.eq_ignore_ascii_case(trimmed)
+        preset.id.eq_ignore_ascii_case(base)
+            || preset.slug.eq_ignore_ascii_case(bare)
+            || preset.name.eq_ignore_ascii_case(bare)
     })
+}
+
+/// Splits a Remote MCP server id into its base preset id and optional opaque account slug
+/// (e.g. `"mcp.gmail:work"` -> `("mcp.gmail", Some("work"))`).
+pub fn split_instance_id(id: &str) -> (&str, Option<&str>) {
+    match id.split_once(':') {
+        Some((base, suffix)) => (base, Some(suffix)),
+        None => (id, None),
+    }
+}
+
+/// Builds a multi-account preset instance id (e.g. `"mcp.gmail:work"`).
+pub fn instance_id(preset_id: &str, account_slug: &str) -> String {
+    format!("{preset_id}:{account_slug}")
+}
+
+/// Resolves either a base preset id (`"mcp.gmail"`) or a valid multi-account preset instance id
+/// (`"mcp.gmail:work"`) to its curated preset and optional account slug.
+pub fn parse_instance_id(id: &str) -> Option<(&'static Preset, Option<&str>)> {
+    let (base, suffix) = split_instance_id(id);
+    let preset = by_id(base)?;
+    match suffix {
+        None => Some((preset, None)),
+        Some(slug) if is_valid_account_slug(slug) => Some((preset, Some(slug))),
+        Some(_) => None,
+    }
+}
+
+/// Resolves a base preset id or multi-account instance id to its curated preset.
+pub fn for_instance_id(id: &str) -> Option<&'static Preset> {
+    parse_instance_id(id).map(|(preset, _)| preset)
+}
+
+pub fn is_google_preset(preset: &Preset) -> bool {
+    preset.oauth_broker == Some("google")
+}
+
+/// Returns `true` when `raw` looks like or embeds an email address (PII forbidden in UI labels).
+pub fn contains_email_pii(raw: &str) -> bool {
+    raw.split(|c: char| {
+        c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')' | '<' | '>' | '"' | '\'')
+    })
+    .any(|token| {
+        let Some((local, domain)) = token.split_once('@') else {
+            return false;
+        };
+        if local.is_empty() || domain.is_empty() || domain.contains('@') {
+            return false;
+        }
+        let mut parts = domain.split('.');
+        let first = parts.next().unwrap_or_default();
+        let rest_valid = parts.clone().any(|part| !part.is_empty());
+        !first.is_empty() && rest_valid && !domain.starts_with('.') && !domain.ends_with('.')
+    })
+}
+
+pub fn is_valid_account_slug(slug: &str) -> bool {
+    !slug.is_empty()
+        && slug.len() <= 40
+        && !slug.starts_with('_')
+        && !slug.ends_with('_')
+        && slug
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// Normalizes a user/org-chosen opaque account slug (e.g. `"personal"`, `"work"`, `"acme_ops"`),
+/// rejecting email addresses so raw PII never enters connector IDs or tool family names.
+pub fn sanitize_account_slug(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("enter an opaque account slug such as \"personal\" or \"work\"".into());
+    }
+    if contains_email_pii(trimmed) {
+        return Err(
+            "account slug cannot be an email address; use an opaque label like \"personal\" or \"work\""
+                .into(),
+        );
+    }
+    let mut out = String::new();
+    let mut prev_sep = false;
+    for ch in trimmed.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_sep = false;
+        } else if !prev_sep && !out.is_empty() {
+            out.push('_');
+            prev_sep = true;
+        }
+    }
+    let cleaned = out.trim_end_matches('_').to_owned();
+    if !is_valid_account_slug(&cleaned) {
+        return Err(
+            "account slug must contain 1 to 40 ASCII letters, digits or underscores".into(),
+        );
+    }
+    Ok(cleaned)
+}
+
+/// Validates an opaque UI account label (e.g. `"Personal"`, `"Work"`, `"Ops"`), rejecting raw
+/// email addresses so PII is never displayed in connector lists.
+pub fn sanitize_account_label(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("account label cannot be empty".into());
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err("account label cannot contain control characters".into());
+    }
+    if trimmed.chars().count() > 48 {
+        return Err("account label must be 48 characters or fewer".into());
+    }
+    if contains_email_pii(trimmed) {
+        return Err(
+            "account label cannot contain an email address; use an opaque label like \"Personal\" or \"Work\""
+                .into(),
+        );
+    }
+    Ok(trimmed.to_owned())
 }
 
 /// Infers a stateless OAuth broker provider for custom remote MCP servers hosted on
@@ -404,5 +606,114 @@ pub fn inferred_broker_for_url(url: &Url) -> Option<&'static str> {
         "mcp.asana.com" => Some("asana"),
         "mcp.hubspot.com" => Some("hubspot"),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn google_workspace_presets_and_least_privilege_scopes() {
+        let expected = [
+            (
+                "mcp.gmail",
+                "gmail",
+                "https://gmailmcp.googleapis.com/mcp/v1",
+                &[
+                    "https://www.googleapis.com/auth/gmail.readonly",
+                    "https://www.googleapis.com/auth/gmail.compose",
+                    "https://www.googleapis.com/auth/userinfo.email",
+                ][..],
+            ),
+            (
+                "mcp.google_drive",
+                "google_drive",
+                "https://drivemcp.googleapis.com/mcp/v1",
+                &[
+                    "https://www.googleapis.com/auth/drive.file",
+                    "https://www.googleapis.com/auth/userinfo.email",
+                ][..],
+            ),
+            (
+                "mcp.google_calendar",
+                "google_calendar",
+                "https://calendarmcp.googleapis.com/mcp/v1",
+                &[
+                    "https://www.googleapis.com/auth/calendar.events",
+                    "https://www.googleapis.com/auth/calendar.readonly",
+                    "https://www.googleapis.com/auth/userinfo.email",
+                ][..],
+            ),
+            (
+                "mcp.google_docs",
+                "google_docs",
+                "https://docsmcp.googleapis.com/mcp/v1",
+                &[
+                    "https://www.googleapis.com/auth/documents",
+                    "https://www.googleapis.com/auth/drive.file",
+                    "https://www.googleapis.com/auth/userinfo.email",
+                ][..],
+            ),
+            (
+                "mcp.google_sheets",
+                "google_sheets",
+                "https://sheetsmcp.googleapis.com/mcp/v1",
+                &[
+                    "https://www.googleapis.com/auth/spreadsheets",
+                    "https://www.googleapis.com/auth/drive.file",
+                    "https://www.googleapis.com/auth/userinfo.email",
+                ][..],
+            ),
+        ];
+
+        for (id, slug, url, scopes) in expected {
+            let preset = by_id(id).expect("Google preset missing");
+            assert_eq!(preset.slug, slug);
+            assert_eq!(preset.url, url);
+            assert_eq!(preset.oauth_broker, Some("google"));
+            assert!(is_google_preset(preset));
+            assert_eq!(preset.default_scopes, scopes);
+            assert_eq!(
+                inferred_broker_for_url(&Url::parse(url).unwrap()),
+                Some("google")
+            );
+        }
+
+        // Broad scopes must not appear in defaults.
+        let gmail = by_id("mcp.gmail").unwrap();
+        assert!(!gmail
+            .default_scopes
+            .contains(&"https://www.googleapis.com/auth/gmail.modify"));
+        let drive = by_id("mcp.google_drive").unwrap();
+        assert!(!drive
+            .default_scopes
+            .contains(&"https://www.googleapis.com/auth/drive"));
+        let cal = by_id("mcp.google_calendar").unwrap();
+        assert!(!cal
+            .default_scopes
+            .contains(&"https://www.googleapis.com/auth/calendar"));
+    }
+
+    #[test]
+    fn instance_id_parsing_and_email_pii_rejection() {
+        let (preset, slug) = parse_instance_id("mcp.gmail:work").unwrap();
+        assert_eq!(preset.id, "mcp.gmail");
+        assert_eq!(slug, Some("work"));
+        assert_eq!(
+            for_instance_id("mcp.google_docs:acme_ops").unwrap().slug,
+            "google_docs"
+        );
+        assert!(parse_instance_id("mcp.gmail:Bad!Slug").is_none());
+        assert!(parse_instance_id("mcp.unknown:work").is_none());
+
+        assert_eq!(sanitize_account_slug("Personal").unwrap(), "personal");
+        assert_eq!(sanitize_account_slug("Acme Ops 2").unwrap(), "acme_ops_2");
+        assert!(sanitize_account_slug("alice@example.com").is_err());
+
+        assert_eq!(sanitize_account_label("Work").unwrap(), "Work");
+        assert_eq!(sanitize_account_label("Client Ops").unwrap(), "Client Ops");
+        assert!(sanitize_account_label("alice@company.io").is_err());
+        assert!(sanitize_account_label("Work (alice@company.io)").is_err());
     }
 }

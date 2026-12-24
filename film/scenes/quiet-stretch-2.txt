@@ -1,0 +1,3 @@
+<agent-message from="@Otter" agent-id="agent-otter" cli="claude">
+Signed in, reading the sync dashboard
+</agent-message>

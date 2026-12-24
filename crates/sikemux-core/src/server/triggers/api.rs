@@ -19,8 +19,9 @@ use super::super::chat::reset::when;
 use super::super::Core;
 use super::dispatch::{next_after, next_daily, show};
 use super::{
-    check, ci, on_mod, park, rundeck, FiringGuard, Trigger, MAX_AHEAD_SECONDS, MAX_PER_AGENT,
-    MAX_PER_BOARD, MAX_PROMPT_CHARS, MAX_TITLE_CHARS, MAX_TRIGGERS, MIN_EVERY_SECONDS, WEEKDAYS,
+    check, ci, mail, on_mod, park, rundeck, webhook_filter, FiringGuard, Trigger,
+    MAX_AHEAD_SECONDS, MAX_PER_AGENT, MAX_PER_BOARD, MAX_PROMPT_CHARS, MAX_TITLE_CHARS,
+    MAX_TRIGGERS, MIN_EVERY_SECONDS, WEEKDAYS,
 };
 
 const TIMES: [&str; 4] = ["in", "at", "every", "daily"];
@@ -35,15 +36,36 @@ pub(crate) async fn add(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
         Some(Value::Bool(true)) => Some(crate::server::caller::project_of(core, request)),
         Some(_) => return Err("board must be a boolean".into()),
     };
+    let work_id = match params.get("work").or_else(|| params.get("task")) {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_u64()
+                .filter(|id| *id >= 1)
+                .ok_or("work must be a task number")?,
+        ),
+    };
+    if board.is_some() && work_id.is_some() {
+        return Err("Give either board or work, not both".into());
+    }
+    let work_project = match work_id {
+        Some(id) => {
+            let project = crate::server::caller::project_of(core, request);
+            super::super::board::standing_trigger_target(core, &project, id)?;
+            Some(project)
+        }
+        None => None,
+    };
+    let project_scoped = work_project.clone().or_else(|| board.clone());
     let now = epoch_ms();
     let ci = match params.get("ci") {
         None | Some(Value::Null) => None,
         Some(Value::String(on)) if !on.trim().is_empty() => {
-            if board.is_some()
+            if project_scoped.is_some()
                 || given(params, "webhook")
                 || TIMES.iter().any(|key| given(params, key))
             {
-                return Err("A CI trigger prompts this chat once CI ends, so give it no time, webhook or board".into());
+                return Err("A CI trigger prompts this chat once CI ends, so give it no time, webhook, board or work".into());
             }
             let (mut watch, shown) = ci::watch(core, &request.project, on.trim()).await?;
             match ci::ended(core, &watch, true).await? {
@@ -63,12 +85,12 @@ pub(crate) async fn add(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
         false => None,
         true => {
             if ci.is_some()
-                || board.is_some()
+                || project_scoped.is_some()
                 || given(params, "webhook")
                 || given(params, "check")
                 || TIMES.iter().any(|key| given(params, key))
             {
-                return Err("A process or agent trigger prompts this chat once what it waits on happens, so give it only until and timeout, no time, ci, check, webhook or board".into());
+                return Err("A process or agent trigger prompts this chat once what it waits on happens, so give it only until and timeout, no time, ci, check, webhook, board or work".into());
             }
             let timeout = park::timeout(params)?;
             match park::set(core, request).await? {
@@ -86,12 +108,12 @@ pub(crate) async fn add(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
         Some(on) => {
             if ci.is_some()
                 || park.is_some()
-                || board.is_some()
+                || project_scoped.is_some()
                 || given(params, "webhook")
                 || given(params, "check")
                 || TIMES.iter().any(|key| given(params, key))
             {
-                return Err("A Rundeck trigger prompts this chat once its run ends, so give it only timeout, no time, ci, process, agent, check, webhook or board".into());
+                return Err("A Rundeck trigger prompts this chat once its run ends, so give it only timeout, no time, ci, process, agent, check, webhook, board or work".into());
             }
             let gives_up_at = now + park::timeout(params)? * 1000;
             match rundeck::asked(core, on, now, gives_up_at).await? {
@@ -110,7 +132,9 @@ pub(crate) async fn add(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
             if !given(params, "every") && !given(params, "daily") {
                 return Err("A check runs each time a repeating trigger comes due, so give it every or daily".into());
             }
-            let dir = board.clone().unwrap_or_else(|| request.project.clone());
+            let dir = project_scoped
+                .clone()
+                .unwrap_or_else(|| request.project.clone());
             let command = command.trim();
             if !command_allowed(core, &agent_id, &request.project, &dir, command).await {
                 return Err("The person did not approve the check's command".into());
@@ -138,10 +162,38 @@ pub(crate) async fn add(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
             )
         }
     };
-    if watch.is_none() && given(params, "where") {
-        return Err("where goes with mod".into());
+    let is_webhook = matches!(params.get("webhook"), Some(Value::Bool(true)));
+    if watch.is_none() && !is_webhook && given(params, "where") {
+        return Err("where goes with mod or webhook".into());
     }
+    let mail_watch = match params.get("mail") {
+        None | Some(Value::Null) => None,
+        Some(spec_val) => {
+            if ci.is_some()
+                || park.is_some()
+                || rundeck.is_some()
+                || watch.is_some()
+                || given(params, "webhook")
+                || given(params, "check")
+                || TIMES.iter().any(|key| given(params, key))
+            {
+                return Err("A mail trigger fires when a matching email arrives, so give it no time, ci, process, agent, rundeck, mod, check or webhook".into());
+            }
+            Some(mail::MailWatch::from_params(core, spec_val)?)
+        }
+    };
+    let webhook_filter = match (is_webhook, params.get("where")) {
+        (true, Some(value)) if !value.is_null() => webhook_filter::WebhookFilter::parse(value)?,
+        _ => None,
+    };
     let (rule, next_at, hook_id) = match params.get("webhook") {
+        _ if mail_watch.is_some() => {
+            let (account, summary) = mail_watch
+                .as_ref()
+                .map(|m| (m.account_alias.clone(), m.summary()))
+                .unwrap_or_default();
+            (TriggerWhen::Mail { account, summary }, None, None)
+        }
         _ if watch.is_some() => {
             let on = watch.as_ref().map(on_mod::Watch::on).unwrap_or_default();
             (TriggerWhen::Mod { on }, None, None)
@@ -184,12 +236,12 @@ pub(crate) async fn add(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
         Some(_) => return Err("webhook must be a boolean".into()),
     };
     let added = core.triggers().change(|state| {
-        let (own, most, whose) = match &board {
+        let (own, most, whose) = match project_scoped.as_deref() {
             Some(project) => (
                 state
                     .triggers
                     .iter()
-                    .filter(|trigger| trigger.board.as_ref() == Some(project))
+                    .filter(|trigger| trigger.project_folder() == Some(project))
                     .count(),
                 MAX_PER_BOARD,
                 "This project's board",
@@ -219,6 +271,8 @@ pub(crate) async fn add(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
             id: state.next_id,
             agent_id: agent_id.clone(),
             board,
+            work_project,
+            work_id,
             title,
             prompt,
             when: rule,
@@ -230,6 +284,8 @@ pub(crate) async fn add(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
             rundeck: rundeck.clone().map(|(run, _)| run),
             check,
             watch: watch.clone(),
+            mail: mail_watch.clone(),
+            webhook_filter: webhook_filter.clone(),
             stopped: None,
             set: Some(learned(core, Some(&agent_id))),
             held: Vec::new(),
@@ -255,9 +311,12 @@ pub(crate) async fn add(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
     if trigger.ci.is_some() {
         super::super::codehost::ci::start(core);
     }
-    let what = match &trigger.board {
-        Some(_) => "it adds a card to this project's board, titled as the trigger with its prompt as the details, which Auto carries when it is on. It stays after this chat closes.",
-        None => "it sends this chat its prompt, as a message you read like any other.",
+    let what = match (trigger.work_id, &trigger.board) {
+        (Some(id), _) => format!(
+            "it starts a new run on standing work #{id} (skipping if paused). It stays after this chat closes."
+        ),
+        (None, Some(_)) => "it adds a card to this project's board, titled as the trigger with its prompt as the details, which Auto carries when it is on. It stays after this chat closes.".to_owned(),
+        (None, None) => "it sends this chat its prompt, as a message you read like any other.".to_owned(),
     };
     let mut answer = serde_json::Map::new();
     answer.insert("trigger".into(), trigger.id.into());
@@ -284,7 +343,16 @@ pub(crate) async fn add(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
         }
         (TriggerWhen::Webhook { url }, _) => {
             answer.insert("url".into(), url.clone().into());
-            answer.insert("note".into(), format!("Each time something posts to url, {what} The request comes with it, marked as untrusted. Anyone with the url can fire it, so give it only to the service that needs it.").into());
+            let filtered = match trigger.webhook_filter.is_some() {
+                true => " that matches where",
+                false => "",
+            };
+            answer.insert("note".into(), format!("Each time something posts to url{filtered}, {what} The request comes with it, marked as untrusted. Anyone with the url can fire it, so give it only to the service that needs it.").into());
+        }
+        (TriggerWhen::Mail { account, summary }, _) => {
+            answer.insert("account".into(), account.clone().into());
+            answer.insert("filter".into(), summary.clone().into());
+            answer.insert("note".into(), format!("Watches `{account}` ({summary}) natively with 0 LLM tokens and 0 browser tabs. When a genuine matching human email arrives (autoresponders and bulk lists ignored), {what} The email comes sanitized in an <untrusted_mail> envelope and marks the waking agent tainted.").into());
         }
         (_, Some(next)) => {
             answer.insert("next".into(), when(next).into());
@@ -311,18 +379,26 @@ pub(crate) async fn add_own(
         ));
     }
     let title = own_title(params.title.as_deref(), &prompt);
-    let (agent_id, board) = match params.wakes {
+    let (agent_id, board, work_project, work_id) = match params.wakes {
         TriggerWakes::Chat { agent } => {
             if core.names().get(&agent).is_none() || core.workspaces().closed(&agent) {
                 return Err("That chat is not open".into());
             }
-            (agent, None)
+            (agent, None, None, None)
         }
         TriggerWakes::Project { project } => (
             String::new(),
             Some(super::super::board::project_at(core, &project)?),
+            None,
+            None,
         ),
+        TriggerWakes::Work { project, work_id } => {
+            let folder = super::super::board::project_at(core, &project)?;
+            super::super::board::standing_trigger_target(core, &folder, work_id)?;
+            (String::new(), None, Some(folder), Some(work_id))
+        }
     };
+    let project_scoped = work_project.clone().or_else(|| board.clone());
     let now = epoch_ms();
     let (rule, next_at, hook_id) = match params.when {
         TriggerOn::Webhook => {
@@ -341,10 +417,10 @@ pub(crate) async fn add_own(
         }
     };
     let added = core.triggers().change(|state| {
-        let (own, most) = match &board {
+        let (own, most) = match project_scoped.as_deref() {
             Some(project) => (
                 (state.triggers.iter())
-                    .filter(|trigger| trigger.board.as_ref() == Some(project))
+                    .filter(|trigger| trigger.project_folder() == Some(project))
                     .count(),
                 MAX_PER_BOARD,
             ),
@@ -366,6 +442,8 @@ pub(crate) async fn add_own(
             id: state.next_id,
             agent_id,
             board,
+            work_project,
+            work_id,
             title,
             prompt,
             when: rule,
@@ -377,6 +455,8 @@ pub(crate) async fn add_own(
             rundeck: None,
             check: None,
             watch: None,
+            mail: None,
+            webhook_filter: None,
             stopped: None,
             set: Some(learned(core, None)),
             held: Vec::new(),
@@ -463,7 +543,7 @@ pub(crate) fn list(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, 
     let listed: Vec<Value> = triggers
         .into_iter()
         .map(|trigger| {
-            json!({
+            let mut obj = json!({
                 "trigger": trigger.id,
                 "title": trigger.title,
                 "prompt": trigger.prompt,
@@ -471,7 +551,24 @@ pub(crate) fn list(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, 
                 "board": trigger.board.is_some(),
                 "next": trigger.next_at.map(when),
                 "nextAt": trigger.next_at,
-            })
+            });
+            if let (Some(map), Some(work_id)) = (obj.as_object_mut(), trigger.work_id) {
+                map.insert("work".into(), work_id.into());
+            }
+            if let (Some(map), Some(stopped)) = (obj.as_object_mut(), trigger.stopped) {
+                map.insert("pausedAt".into(), stopped.into());
+            }
+            if let Some(where_value) = trigger
+                .webhook_filter
+                .as_ref()
+                .map(webhook_filter::WebhookFilter::to_value)
+                .or_else(|| trigger.watch.as_ref().and_then(on_mod::Watch::where_value))
+            {
+                if let Some(map) = obj.as_object_mut() {
+                    map.insert("where".into(), where_value);
+                }
+            }
+            obj
         })
         .collect();
     Ok(json!({ "triggers": listed }))
@@ -498,8 +595,8 @@ pub(crate) fn remove_by_agent(core: &Arc<Core>, request: &HarnessRequest) -> Res
 }
 
 fn yours(trigger: &Trigger, agent_id: &str, project: &str) -> bool {
-    match &trigger.board {
-        Some(board) => board == project,
+    match trigger.project_folder() {
+        Some(folder) => folder == project,
         None => trigger.prompts(agent_id),
     }
 }
@@ -534,8 +631,8 @@ pub(crate) fn for_playbook(core: &Core, project: &str) -> Vec<RunsAlone> {
     let mut lines: Vec<(Option<u64>, RunsAlone)> = state
         .triggers
         .iter()
-        .filter(|trigger| match &trigger.board {
-            Some(board) => board == project,
+        .filter(|trigger| match trigger.project_folder() {
+            Some(folder) => folder == project,
             None => core
                 .names()
                 .get(&trigger.agent_id)

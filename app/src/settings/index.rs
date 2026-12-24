@@ -11,10 +11,12 @@ use crate::workbench::Workbench;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Page {
     Account,
+    Servers,
     Team,
     Vault,
     #[default]
     General,
+    Voice,
     Workspaces,
     Browser,
     Appearance,
@@ -30,10 +32,13 @@ pub enum Page {
 
 use Page::*;
 
-/// The pages in the list on the left, under their groups. Account, Usage and About
-/// close it, outside any group.
+/// The pages in the list on the left, under their groups. Account, Servers, Usage
+/// and About close it, outside any group.
 pub const GROUPS: [(&str, &[Page]); 3] = [
-    (n!("App"), &[General, Workspaces, Appearance, Keyboard]),
+    (
+        n!("App"),
+        &[General, Voice, Workspaces, Appearance, Keyboard],
+    ),
     (n!("Agents"), &[Agents, Models, Skills]),
     (n!("Access"), &[Connectors, Browser, Vault, Developer]),
 ];
@@ -87,7 +92,7 @@ const MAC_ONLY_SECTIONS: &[(Page, &str)] = &[
 const MAC_ONLY_ROWS: &[(Page, &str)] = &[
     (Appearance, "See-through window"),
     (Appearance, "Blur behind the window"),
-    (General, "Hold right ⌥ to dictate"),
+    (Voice, "Offline Mac fallback (Parakeet)"),
     (General, "Notch island"),
     (General, "Play a sound"),
 ];
@@ -100,6 +105,11 @@ impl Page {
                 n!("Account"),
                 n!("Who you are here, and the hosts you've linked."),
                 Icon::User,
+            ),
+            Servers => (
+                n!("Servers"),
+                n!("Where you are signed in. Each one keeps its own orgs, hosts and sign-in."),
+                Icon::Server,
             ),
             Team => (
                 n!("Team"),
@@ -115,6 +125,11 @@ impl Page {
                 n!("General"),
                 n!("How Sikemux behaves on this host."),
                 Icon::Settings,
+            ),
+            Voice => (
+                n!("Voice"),
+                n!("One voice system for dictation and live calls. Your phone uses these same settings."),
+                Icon::Mic,
             ),
             Workspaces => (
                 n!("Workspaces"),
@@ -191,7 +206,7 @@ impl Page {
         GROUPS
             .iter()
             .flat_map(|(_, pages)| pages.iter().copied())
-            .chain([Account, Team])
+            .chain([Account, Servers, Team])
             .chain(FOOT)
     }
 
@@ -265,9 +280,11 @@ pub(super) const fn within(sub: Sub, entry: Entry) -> Entry {
 fn entries() -> impl Iterator<Item = &'static Entry> {
     [
         pages::account::ENTRIES,
+        pages::servers::ENTRIES,
         pages::team::ENTRIES,
         pages::vault::ENTRIES,
         pages::general::ENTRIES,
+        pages::voice::ENTRIES,
         pages::workspaces::ENTRIES,
         pages::browser_profiles::ENTRIES,
         pages::keybindings::ENTRIES,

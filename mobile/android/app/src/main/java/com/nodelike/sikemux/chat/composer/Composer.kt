@@ -25,6 +25,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.dp
 import com.nodelike.sikemux.core.CatalogAgent
@@ -38,6 +39,10 @@ import com.nodelike.sikemux.design.SikemuxRadius
 import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.design.SikemuxTheme
 import com.nodelike.sikemux.haptics.LocalHaptics
+import com.nodelike.sikemux.voice.ComposerDictation
+import com.nodelike.sikemux.voice.ComposerVoiceBanner
+import com.nodelike.sikemux.voice.DictationPromise
+import com.nodelike.sikemux.voice.dictationIn
 
 private val PULL_UP = 18.dp
 
@@ -148,7 +153,6 @@ private fun Writing(
     slots: ComposerSlots,
     hostFiles: HostFiles?,
 ) {
-    val palette = SikemuxTheme.palette
     val haptics = LocalHaptics.current
     val scope = rememberCoroutineScope()
     val draft = session.draft
@@ -165,22 +169,19 @@ private fun Writing(
     val hasPermissions = PermissionBanner(session, chat)
     if (!hasPermissions) slots.calls?.invoke()
     val menus = Menus(session, mentions)
+    ComposerVoiceBanner()
+    val dictation = dictationIn(session.core, session.agentId)
     session.notice?.let { Notice(it) }
     if (!hasPermissions && !menus) slots.strip?.invoke()
+    if (dictation != null) DictationPromise(dictation)
 
-    val edge =
-        when {
-            session.permissionMode == PermissionMode.BYPASS -> palette.accent.copy(alpha = YOLO_EDGE_ALPHA)
-            focused -> palette.borderSelected
-            else -> palette.border
-        }
     val onRecent by rememberUpdatedState(slots.onRecent)
     ComposerCard(
         focused = focused,
-        borderColor = edge,
+        borderColor = edge(session, dictating = dictation != null, focused = focused),
         modifier =
             Modifier
-                .pullUp(empty && slots.onRecent != null) {
+                .pullUp(empty && dictation == null && slots.onRecent != null) {
                     haptics.pullThreshold()
                     onRecent?.invoke()
                 }.onFocusChanged { focused = it.hasFocus },
@@ -195,6 +196,10 @@ private fun Writing(
                 core = session.core,
                 hostFiles = hostFiles,
             )
+        }
+        if (dictation != null) {
+            ComposerDictation(dictation, kept = draft.text)
+            return@ComposerCard
         }
         ComposerInput(
             draft = draft,
@@ -226,6 +231,21 @@ private fun Writing(
         onStashPrompt = if (sendable && !draft.uploading) sender::stashPrompt else null,
     )
     if (configuring) Settings(session, chat) { configuring = false }
+}
+
+@Composable
+private fun edge(
+    session: ComposerSession,
+    dictating: Boolean,
+    focused: Boolean,
+): Color {
+    val palette = SikemuxTheme.palette
+    return when {
+        dictating -> palette.borderStrong
+        session.permissionMode == PermissionMode.BYPASS -> palette.accent.copy(alpha = YOLO_EDGE_ALPHA)
+        focused -> palette.borderSelected
+        else -> palette.border
+    }
 }
 
 // The slash commands or the things to name that match what is typed, answering whether any menu is up.

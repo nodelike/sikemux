@@ -2,6 +2,7 @@ use crate::agent_updates::Updating;
 use serde::{Deserialize, Serialize};
 use sikemux_view::agent_accounts::Book;
 use sikemux_view::agent_accounts::Profile;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 #[derive(Serialize, Deserialize)]
@@ -192,6 +193,8 @@ pub struct Installed {
     pub updating: Option<Updating>,
     #[serde(default)]
     pub unlocks: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub login_env: BTreeMap<String, String>,
 }
 
 #[derive(Serialize, Deserialize)]

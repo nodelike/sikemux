@@ -97,10 +97,10 @@ internal fun NewChatHostScreen(
     val lastHostStore = remember(context) { LastNewChatHostStore(context) }
     val paired by container.hub.paired.collectAsState()
     val snapshots by container.hub.snapshots.collectAsState()
-    val accountState by container.accountStore.state.collectAsState()
+    val servers by container.servers.all.collectAsState()
     val hostOptions =
-        remember(paired.devices, snapshots, accountState) {
-            buildNewChatHostOptions(paired.devices, snapshots, accountState)
+        remember(paired.devices, snapshots, servers) {
+            buildNewChatHostOptions(paired.devices, snapshots, servers)
         }
     val initialCore =
         remember(route.core, paired.devices) {
@@ -320,7 +320,7 @@ private fun rememberNewChatParts(
                     recent = launcher.recentModels.orEmpty(),
                 )
             },
-            sending = { sending, provider, step ->
+            sending = { sending, _, step ->
                 Column(
                     verticalArrangement = Arrangement.spacedBy(SikemuxSpace.s2),
                     modifier = Modifier.fillMaxWidth().padding(horizontal = SikemuxSpace.s4),
@@ -328,7 +328,7 @@ private fun rememberNewChatParts(
                     if (sending.text.isNotBlank()) {
                         Text(sending.text, style = SikemuxTheme.typography.body, color = SikemuxTheme.palette.ink)
                     }
-                    ActivityStatusLine(provider, false, DoingLine.of(step ?: "Starting chat"), sending.since)
+                    ActivityStatusLine(DoingLine.of(step ?: "Starting chat"), sending.since)
                 }
             },
             smartPick = { move, _ -> AccountMoveRow(move) },

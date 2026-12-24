@@ -122,7 +122,7 @@ mod system {
         Some(std::ffi::OsStr::from_bytes(buffer.get(..length)?).into())
     }
 
-    fn folder(pid: u32) -> Option<std::path::PathBuf> {
+    pub(super) fn folder(pid: u32) -> Option<std::path::PathBuf> {
         use std::os::unix::ffi::OsStrExt;
         let mut info = MaybeUninit::<libc::proc_vnodepathinfo>::zeroed();
         let size = size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
@@ -744,6 +744,29 @@ pub fn is_zombie(pid: u32) -> bool {
     system::is_zombie(pid)
 }
 
+/// Whether `pid` currently names a live (non-zombie) process.
+pub fn is_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        let Ok(pid_t) = libc::pid_t::try_from(pid) else {
+            return false;
+        };
+        // SAFETY: signal 0 checks process existence/permission without delivering a signal.
+        let rc = unsafe { libc::kill(pid_t, 0) };
+        if rc == 0 {
+            return !is_zombie(pid);
+        }
+        std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+    #[cfg(not(unix))]
+    {
+        started(pid).is_some()
+    }
+}
+
 /// `pid`'s parent, with `pid`'s start time.
 pub fn parent(pid: u32) -> Option<(u32, u64)> {
     system::parent(pid)
@@ -751,6 +774,19 @@ pub fn parent(pid: u32) -> Option<(u32, u64)> {
 
 pub fn name(pid: u32) -> Option<String> {
     system::name(pid)
+}
+
+/// The folder `pid` works in now, where the system says.
+pub fn folder(pid: u32) -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "macos")]
+    return system::folder(pid);
+    #[cfg(target_os = "linux")]
+    return std::fs::read_link(format!("/proc/{pid}/cwd")).ok();
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = pid;
+        None
+    }
 }
 
 /// The program `pid` runs, by its path.

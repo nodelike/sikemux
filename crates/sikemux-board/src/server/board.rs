@@ -59,13 +59,15 @@ fn launch_own(
 }
 
 mod archive;
-mod arrival;
+pub mod arrival;
+pub mod ask_links;
 pub mod asked;
 pub mod audit;
 pub mod briefing;
 pub mod chat_goal;
 pub mod failing;
 pub mod goal;
+pub mod grader;
 pub mod hand_off;
 mod handlers;
 mod key;
@@ -73,18 +75,28 @@ mod migrate;
 mod mutations;
 pub mod own_writes;
 pub mod record;
+pub mod runs;
 mod spend;
 mod task_rows;
 pub mod tickets;
 mod tidy;
 pub mod verifier;
 mod views;
+pub mod work;
+pub mod working_state;
 
+pub use arrival::ThoughtDumpKey;
+pub use ask_links::{
+    card_exists, link_ask, on_ask_answered, on_ask_snooze_changed, on_ask_withdrawn,
+    working_card_id,
+};
 pub use handlers::*;
 pub use mutations::{
     add_card, add_for_trigger, change_card, check_passed, ci_card, claim_card, committed,
-    pull_seen, taken_up, triggers_changed, Subject, TriggerCard,
+    promote_run, pull_seen, record_standing_seat, set_lifecycle, set_paused,
+    standing_trigger_target, taken_up, triggers_changed, StandingTarget, Subject, TriggerCard,
 };
+pub use runs::on_agent_turn_ended;
 pub use views::{
     agent_card, asked_for_name, attach_recording, card_line, cards_done_since, goal_of,
     goals_to_name, open_person_requests, ticket_of_agent, titles, told_to_teammate, unnamed_goals,
@@ -159,6 +171,9 @@ pub struct Card {
     /// for or took since.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     ci: Vec<failing::Failure>,
+    /// Thought-dump arrival identity for idempotent replay deduplication.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    thought_dump: Option<arrival::ThoughtDumpKey>,
     /// Its ticket, trigger or CI failure arriving again while it was open,
     /// oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -191,11 +206,92 @@ pub struct Card {
     /// What the person asked, when it is their ask.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     asked: Option<asked::Asked>,
+    /// Optional org-defined free-form group label (never a hardcoded enum).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) group: Option<String>,
+    /// Optional org-defined free-form stage label (never a hardcoded enum).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) stage: Option<String>,
+    /// Structural trust tier (`Internal` vs `Production` only; Decision #998).
+    #[serde(default, skip_serializing_if = "is_internal_tier")]
+    pub(super) trust_tier: sikemux_view::work::WorkTrustTier,
+    /// External party, service, or check this card currently waits on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) external_blocker: Option<sikemux_view::work::ExternalBlocker>,
+    /// Ordered history of handoffs and state changes recorded on this card.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) baton_history: Vec<sikemux_view::work::BatonHop>,
+    /// Open ask / question IDs explicitly linked to this work item.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) active_asks: Vec<String>,
+    /// Prior status remembered when linking an ask moved an `Open` card into `Progress`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) status_before_ask: Option<CardStatus>,
+    /// Whether this work item finishes (`Finite`) or runs continuously (`Standing`).
+    #[serde(default, skip_serializing_if = "is_finite_lifecycle")]
+    pub(super) lifecycle: sikemux_view::work::WorkLifecycle,
+    /// Hot rollup summary for Standing Works; full run history lives in `<data_dir>/runs/`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) standing: Option<sikemux_view::work::StandingSummary>,
+    /// Domain-agnostic correlation keys (e.g. `github:pr:owner/repo#42`, `sentry:issue:PROJ-1`,
+    /// `linear:ENG-42`, `mail:thread:abc`, `stripe:invoice:in_123`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subject_keys: Vec<String>,
+    /// Trigger card that finished with a quiet no-op outcome and stays suppressed from Done feeds.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) quiet_noop: bool,
+}
+
+fn is_internal_tier(tier: &sikemux_view::work::WorkTrustTier) -> bool {
+    !tier.is_production()
+}
+
+fn is_finite_lifecycle(lifecycle: &sikemux_view::work::WorkLifecycle) -> bool {
+    !lifecycle.is_standing()
+}
+
+impl Card {
+    pub fn is_standing(&self) -> bool {
+        self.lifecycle.is_standing()
+    }
+
+    pub fn canonical_subject_keys(&self) -> Vec<String> {
+        arrival::keys_from_card(self)
+    }
+
+    pub fn add_subject_keys(&mut self, keys: &[String]) -> bool {
+        let mut changed = false;
+        for raw in keys {
+            let Some(norm) = arrival::normalize_subject_key(raw) else {
+                continue;
+            };
+            if self.subject_keys.len() >= arrival::MAX_SUBJECT_KEYS {
+                break;
+            }
+            if !self
+                .subject_keys
+                .iter()
+                .any(|existing| arrival::normalize_subject_key(existing).as_deref() == Some(&norm))
+            {
+                self.subject_keys.push(norm);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    pub fn is_quiet_noop(&self) -> bool {
+        self.quiet_noop
+            || (self.trigger.is_some()
+                && self.asked.is_none()
+                && self.status == CardStatus::Done
+                && self.result.as_deref().is_some_and(arrival::is_noop_outcome))
+    }
 }
 
 /// Bumped by a change to what a board file holds that an earlier file needs
 /// carried over to, which `migrate` does.
-const VERSION: u32 = 9;
+const VERSION: u32 = 10;
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -250,6 +346,56 @@ impl Board {
         (self.cards.iter())
             .filter(|card| card.owner_id() == Some(agent) && card.status != CardStatus::Done)
             .max_by_key(|card| card.work_rank())
+    }
+
+    /// Finds the best Finite Work card matching any key in `keys` (open/active first, then
+    /// recently closed within the 7-day reopen window). Never matches `Standing` Work.
+    pub fn find_by_subject(&self, keys: &[String]) -> Option<&Card> {
+        self.find_by_subject_at(keys, epoch_ms())
+    }
+
+    pub fn find_by_subject_at(&self, keys: &[String], now: u64) -> Option<&Card> {
+        let id = self.find_by_subject_id_at(keys, now)?;
+        self.card(id).ok()
+    }
+
+    pub(crate) fn find_by_subject_id_at(&self, keys: &[String], now: u64) -> Option<u64> {
+        let normalized: Vec<String> = keys
+            .iter()
+            .filter_map(|raw| arrival::normalize_subject_key(raw))
+            .collect();
+        if normalized.is_empty() {
+            return None;
+        }
+        let matches_any = |card: &Card| {
+            let card_keys = card.canonical_subject_keys();
+            normalized.iter().any(|wanted| card_keys.contains(wanted))
+        };
+        let active = self
+            .cards
+            .iter()
+            .filter(|card| {
+                !card.is_standing()
+                    && card.dropped.is_none()
+                    && card.status != CardStatus::Done
+                    && matches_any(card)
+            })
+            .max_by_key(|card| (card.updated_at, card.id));
+        if let Some(card) = active {
+            return Some(card.id);
+        }
+        self.cards
+            .iter()
+            .filter(|card| {
+                !card.is_standing()
+                    && card.dropped.is_none()
+                    && card.status == CardStatus::Done
+                    && now.saturating_sub(card.ended_at().max(card.updated_at))
+                        <= arrival::REOPEN_WINDOW_MS
+                    && matches_any(card)
+            })
+            .max_by_key(|card| (card.updated_at, card.id))
+            .map(|card| card.id)
     }
 
     pub fn empty(key: &str, folder: &str) -> Self {
@@ -551,6 +697,10 @@ pub struct Boards {
     chat_goals: chat_goal::ChatGoals,
     /// How many steps of its project's spend amount each chat had passed when last looked at.
     spend_told: Mutex<HashMap<String, u32>>,
+    /// Sidecar append-only run ledger for Standing Works.
+    pub runs: runs::RunStore,
+    /// Bounded persistent working-state checkpoints per Work.
+    pub working_state: working_state::WorkingStateStore,
 }
 
 /// Writes boards out in the order they are handed over, at once, on a thread
@@ -668,6 +818,8 @@ impl Boards {
             wake: Wake::default(),
             chat_goals: chat_goal::ChatGoals::new(data_dir),
             spend_told: Mutex::default(),
+            runs: runs::RunStore::new(data_dir),
+            working_state: working_state::WorkingStateStore::new(data_dir),
         };
         {
             let mut state = boards.state.locked();
@@ -696,6 +848,64 @@ impl Boards {
                 .hand(folder.join(kept::file_for(key)), board.saved());
         }
     }
+}
+
+/// Reconciles orphaned `Running` runs left behind by a prior crashed or killed host process
+/// across all loaded boards and refreshes each affected Standing Work's summary and rest state.
+pub fn reconcile_orphans(core: &Core) -> usize {
+    let now = epoch_ms();
+    let boards = core.boards();
+    let mut state = boards.state.locked();
+    let keys: Vec<(String, String, Vec<u64>)> = state
+        .boards
+        .iter()
+        .map(|(key, board)| {
+            let work_ids = board.cards.iter().map(|card| card.id).collect();
+            (key.clone(), board.folder.clone(), work_ids)
+        })
+        .collect();
+    let mut total = 0usize;
+    let mut dirty_projects = Vec::new();
+    for (key, project, work_ids) in keys {
+        let reconciled = boards
+            .runs
+            .reconcile_orphaned_runs_for_key(&key, &work_ids, now);
+        if reconciled.is_empty() {
+            continue;
+        }
+        total += reconciled.len();
+        if let Some(board) = state.boards.get_mut(&key) {
+            let mut touched_ids = Vec::new();
+            for (work_id, _) in &reconciled {
+                if !touched_ids.contains(work_id) {
+                    touched_ids.push(*work_id);
+                }
+            }
+            for work_id in touched_ids {
+                if let Ok(card) = board.card_mut(work_id) {
+                    card.standing = Some(boards.runs.summary(
+                        &key,
+                        work_id,
+                        now,
+                        card.standing.as_ref(),
+                    ));
+                    if card.is_standing()
+                        && card.status == CardStatus::Progress
+                        && card.active_asks.is_empty()
+                        && !boards.runs.has_active_run(&key, work_id)
+                    {
+                        card.status = CardStatus::Watching;
+                    }
+                    card.updated_at = now;
+                }
+            }
+            dirty_projects.push(project);
+        }
+    }
+    for project in dirty_projects {
+        boards.save(&mut state, &project);
+    }
+    total
 }
 
 /// Moves the cards' tickets and audits on, and sends the window the boards that changed. Runs

@@ -83,6 +83,7 @@ pub(super) fn read_seen(bench: &mut Workbench, _: &mut Window, cx: &mut Context<
     super::change_pages(bench, cx, |pages, _| {
         pages.account.seen.get_or_insert_default();
     });
+
     let asked = Target::here(&bench.asks).request_typed::<call::RemotePairing>(NoParams {});
     cx.spawn(async move |bench, cx| {
         let Ok(pairing) = asked.await else {
@@ -173,7 +174,7 @@ fn signed_out(
     this: &Entity<Workbench>,
     cx: &App,
 ) -> AnyElement {
-    let waiting = bench.signing_in;
+    let waiting = bench.signing_in_to().is_some();
     let (title, about) = match waiting {
         true => (
             t!("Finish signing in in your browser"),
@@ -189,14 +190,10 @@ fn signed_out(
     let this = this.clone();
     let action = match waiting {
         true => ui::Button::new("devices-cancel-sign-in", t!("Cancel"), ui::Variant::Outline)
-            .on_click(move |_, _, cx| {
-                this.update(cx, |bench, cx| {
-                    bench.cancel_sign_in();
-                    cx.notify();
-                })
-            }),
-        false => ui::Button::new("devices-sign-in", t!("Sign in"), ui::Variant::Primary)
-            .on_click(move |_, _, cx| this.update(cx, |bench, cx| bench.sign_in(cx))),
+            .on_click(move |_, _, cx| this.update(cx, |bench, cx| bench.stop_adding_server(cx))),
+        false => ui::Button::new("devices-sign-in", t!("Sign in"), ui::Variant::Primary).on_click(
+            move |_, window, cx| this.update(cx, |bench, cx| bench.add_server(window, cx)),
+        ),
     };
     top_row(
         ui::icon(Icon::Logo, 18.).into_any_element(),
@@ -205,6 +202,42 @@ fn signed_out(
         action.into_any_element(),
         cx,
     )
+}
+
+fn pending_approval_banner(reason: &str, cx: &App) -> AnyElement {
+    let t = Tokens::get(cx);
+    div()
+        .mx(SPACE_4)
+        .mb(SPACE_2H)
+        .px(SPACE_2H)
+        .py(SPACE_2)
+        .rounded(theme::radius_2())
+        .bg(t.surface_raised)
+        .border(theme::border())
+        .border_color(t.border_strong)
+        .flex()
+        .items_start()
+        .gap(SPACE_2)
+        .child(div().pt(px(2.)).child(ui::dot(ui::Tone::Pending, cx)))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .text_size(theme::ui_text(TEXT_XS))
+                        .text_color(t.text_primary)
+                        .child("Device pending admin approval"),
+                )
+                .child(
+                    div()
+                        .text_size(theme::ui_text(TEXT_2XS_H))
+                        .text_color(t.text_secondary)
+                        .child(reason.to_owned()),
+                ),
+        )
+        .into_any_element()
 }
 
 fn sign_out(this: &Entity<Workbench>) -> ui::Button {
@@ -638,6 +671,14 @@ pub fn render(
     let known = bench.this_view().is_some();
     let account = bench.this_view().and_then(|view| view.account.as_deref());
     let link = (bench.remote.as_ref()).and_then(|status| status.account.as_ref());
+    let pending_reason = account
+        .filter(|account| account.pending_approval)
+        .and_then(|account| account.pending_approval_reason.as_deref())
+        .or_else(|| {
+            (bench.servers.shown())
+                .find(|server| server.primary && server.pending_approval)
+                .and_then(|server| server.pending_approval_reason.as_deref())
+        });
     let hero: AnyElement = match account {
         None if !known => top_row(
             div()
@@ -663,8 +704,15 @@ pub fn render(
         ),
     };
     let signed_in = account.is_some();
+    let account_body = div()
+        .flex()
+        .flex_col()
+        .child(hero)
+        .when_some(pending_reason, |body, reason| {
+            body.child(pending_approval_banner(reason, cx))
+        });
     let mut sections = vec![
-        rows::section(n!("Account"), None, None, lit("Account"), hero, cx),
+        rows::section(n!("Account"), None, None, lit("Account"), account_body, cx),
         your_hosts(bench, fields, signed_in, lit("Your hosts"), this, cx),
     ];
     if signed_in {

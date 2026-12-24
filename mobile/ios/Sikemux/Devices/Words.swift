@@ -52,18 +52,22 @@ final class Folded {
         UserDefaults.standard.set(shut.map(\.rawValue), forKey: Self.key)
     }
 
-    /// The agents whose teams are folded shut, by id.
-    private(set) var teams = Set(UserDefaults.standard.stringArray(forKey: teamsKey) ?? [])
-    private static let teamsKey = "sikemux.folded-agent-teams"
+    /// The agents whose teams are expanded open, by id; any unseen team starts folded shut.
+    private(set) var openTeams = Set(UserDefaults.standard.stringArray(forKey: openTeamsKey) ?? [])
+    private static let openTeamsKey = "sikemux.open-agent-teams"
+
+    func isTeamOpen(_ agentId: String) -> Bool {
+        openTeams.contains(agentId)
+    }
 
     func toggleTeam(_ agentId: String) {
-        if teams.contains(agentId) { teams.remove(agentId) } else { teams.insert(agentId) }
-        UserDefaults.standard.set(Array(teams), forKey: Self.teamsKey)
+        if openTeams.contains(agentId) { openTeams.remove(agentId) } else { openTeams.insert(agentId) }
+        UserDefaults.standard.set(Array(openTeams), forKey: Self.openTeamsKey)
     }
 
     func unfoldTeam(_ agentId: String) {
-        guard teams.remove(agentId) != nil else { return }
-        UserDefaults.standard.set(Array(teams), forKey: Self.teamsKey)
+        guard openTeams.insert(agentId).inserted else { return }
+        UserDefaults.standard.set(Array(openTeams), forKey: Self.openTeamsKey)
     }
 }
 

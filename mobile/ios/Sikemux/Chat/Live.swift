@@ -302,7 +302,7 @@ struct LiveSheet: View {
             if !work.subagents.isEmpty {
                 SectionLabel(LiveWork.kindWord("subagent", work.subagents.count), count: work.subagents.count)
                 ForEach(work.subagents, id: \.sessionId) { subagent in
-                    Line(title: subagent.name, detail: LiveWork.activity(subagent), cost: SubagentRow.cost(subagent)) {
+                    Line(title: subagent.name, detail: LiveWork.activity(subagent), cost: subagent.cost) {
                         AgentMark(provider: provider, size: 16)
                     } end: {
                         if canAct && subagent.canStop == true {

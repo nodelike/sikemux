@@ -20,7 +20,7 @@ use super::notify::Signal;
 use super::parts::Parts;
 use super::session::{self, Session};
 use super::spawn::{self, Ending};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use sikemux_view::prefs::{Belongs, PreferenceChange};
 use sikemux_view::turn::TurnPhase;
@@ -36,9 +36,9 @@ use super::roster;
 use super::workspace_above::WorkspaceAbove;
 use super::ServerCore;
 use super::{
-    about, backdrop, board, calls, chat, chief, codehost, git, goal_summary, harness, hosts,
-    lifecycle, messages, pins, requests, session_watch, ssh, tasks, themes, triggers, upgrade,
-    worktree, Core, CoreResult,
+    about, auto_classifier, backdrop, board, calls, chat, chief, codehost, git, goal_summary,
+    harness, hosts, lifecycle, messages, pins, requests, session_watch, ssh, tasks, themes,
+    triggers, upgrade, worktree, Core, CoreResult,
 };
 use super::{
     finished, followed_releases, hooks, inbox, mods, org_routes, shares, stash, swarm_safety,
@@ -61,7 +61,6 @@ pub(super) fn above() -> Above {
         terminal_colors: |core| core.look().terminal_colors(),
         ports_changed: |core| core.ports().changed(),
         ssh_moved: ssh::moved,
-        ssh_connected: |core, alias| hosts::probe::ask(core, alias, hosts::probe::Why::Connected),
         task_ended,
         agent_exited,
         agent_moved,
@@ -115,6 +114,8 @@ pub(super) fn workspace_above() -> WorkspaceAbove {
             messages::recheck_calm_for_child(core, agent_id);
             core.line().agent_closed(core, agent_id);
             swarm_safety::forget_agent(core, agent_id);
+            auto_classifier::reset_turn_breaker(core, agent_id);
+            core.egress_proxy().revoke_agent(agent_id);
             launching::clear_temp(core, agent_id);
         },
         worktrees_closed: worktree::build_output::closed,
@@ -124,6 +125,7 @@ pub(super) fn workspace_above() -> WorkspaceAbove {
         settled: |core| {
             triggers::resume(core);
             session_watch::follow(core);
+            finished::moved(core);
         },
         foreign_agents: |core| core.hosts().team.ids(),
         chat_draft_changed: |core, agent| {
@@ -143,6 +145,7 @@ pub(super) fn workspace_above() -> WorkspaceAbove {
             finished::moved(core);
         },
         chat_agents: |core| core.chats().ids(),
+        open_chat_agents: |core| core.chats().open_ids(),
         permit: |core, peer, needs| core.permit(peer, needs),
         chat_place,
         preference_changed,
@@ -301,6 +304,9 @@ pub(super) fn chat_above() -> ChatAbove {
         stopped_by_agent: |core, agent_id| core.inbox().stopped_by(agent_id).is_some(),
         tool_updated,
         new_token: tools::new_token,
+        gifs_enabled: shares::gifs_enabled,
+        evaluate_auto_permission: auto_classifier::evaluate_driver_permission,
+        auto_classifier_human_turn: auto_classifier::reset_turn_breaker,
         new_edits: || Box::<edits::Open>::default(),
         account_with_room,
         refill_at_limit: |core, provider, launch| {
@@ -329,6 +335,7 @@ pub(super) fn chat_above() -> ChatAbove {
         start_saved: |core, agent_id, waits| {
             Box::pin(launching::start_saved(core, agent_id, waits))
         },
+        restart_untracked: |core, plan| Box::pin(launching::restart_untracked(core, plan)),
         ensure_running: |core, agent_id, waits| {
             Box::pin(lifecycle::ensure_running(core, agent_id, waits))
         },
@@ -347,6 +354,7 @@ pub(super) fn chat_above() -> ChatAbove {
             Box::pin(async move {
                 let mut context = chief::digest(core, agent).await;
                 context.extend(messages::calm_reports(core, agent));
+                context.extend(super::tool_wal::reconciliation_context(core, agent));
                 context
             })
         },
@@ -355,6 +363,7 @@ pub(super) fn chat_above() -> ChatAbove {
         turn_picture_path: |core, id| core.pictures().file_of(id),
         turn_digest_result: |core, agent, ok| {
             chief::digest_delivered(core, agent, ok);
+            core.tool_wal().confirm_directive_delivered(agent, ok);
         },
         agent_accounts_note_live: agent_accounts::note_live,
         board_standing_since: memory::spec::standing_since,
@@ -413,7 +422,9 @@ pub(super) fn remote_above() -> RemoteAbove {
         },
         hosts_relink: |core| core.hosts().relink.now(),
         serve_link: |core, connection| Box::pin(hosts::serve(core, connection)),
-        serve_peer: |core, connection| Box::pin(super::peer::serve(core, connection)),
+        serve_peer: |core, server_id, connection| {
+            Box::pin(super::peer::serve(core, server_id, connection))
+        },
         host_look: backdrop::host_look,
         forget_hosts_off_account: hosts::account::forget_hosts_off_account,
         host_rows: hosts::rows,
@@ -599,6 +610,9 @@ pub(super) fn repo_above() -> RepoAbove {
         memory_land_diff: memory::on_land_diff,
         peer_reply_forwarded_ask: super::peer_send::reply_forwarded_ask,
         peer_cancel_forwarded_ask: super::peer_send::cancel_forwarded_ask_async,
+        board_ask_snooze_changed: |core, project, task_id, ask_id| {
+            board::on_ask_snooze_changed(core, project, task_id, ask_id);
+        },
     }
 }
 
@@ -636,19 +650,49 @@ pub(super) fn board_above() -> BoardAbove {
         questions_blocks_on_person: |core, agent| {
             core.harness()
                 .questions
-                .blocks_on_person_active(agent, |id| {
+                .blocks_on_person_unlinked_active(agent, |id| {
                     core.person_calls().question_snoozed_until(id).is_none()
                 })
                 || super::sign_in_asks::waiting(core, agent).is_some()
                 || core.agent_vault().has_open_for(agent)
                 || core.bug_reports().has_open_for(agent)
         },
-        questions_blocking: |core, agent| core.harness().questions.blocking(agent),
+        questions_blocking: |core, agent| {
+            core.harness().questions.blocking_unlinked(agent, |id| {
+                core.person_calls().question_snoozed_until(id).is_none()
+            })
+        },
+        ask_waits_on_person: |core, id| {
+            if core.harness().questions.is_open(id) {
+                core.harness().questions.waits_on_person_id(id, |qid| {
+                    core.person_calls().question_snoozed_until(qid).is_none()
+                })
+            } else {
+                super::person_calls::open_call(core, id)
+                    .is_some_and(|call| !call.snoozed() && !call.is_forwarded())
+            }
+        },
         questions_boards_changed: |core| core.harness().questions.boards_changed(),
         goal_title: |core, project, card| core.goal_summaries().title(project, card),
         goal_name_new: goal_summary::name_new,
         triggers_next_after: triggers::next_after,
         triggers_on_board: |core, project| core.triggers().on_board(project),
+        work_trigger_summary: |core, project, work_id| {
+            core.triggers().work_summary(project, work_id)
+        },
+        work_triggers: |core, project, work_id| core.triggers().for_work(project, work_id),
+        work_pause_triggers: |core, project, work_id| {
+            let paused = core.triggers().pause_for_work(
+                project,
+                work_id,
+                sikemux_process::clock::epoch_ms(),
+            );
+            if paused > 0 {
+                core.changed(What::Read(Topic::Playbook));
+            }
+            paused
+        },
+        work_rule_suggestion_count: |_core, _project, _work_id| 0,
         chief_decided: chief::decided,
         chief_overruled: chief::overruled,
         chief_undoable: chief::undoable,
@@ -659,8 +703,15 @@ pub(super) fn board_above() -> BoardAbove {
         },
         chief_card_closed: chief::card_closed,
         chief_card_reopened: chief::card_reopened,
-        task_closed: super::now::asks::task_closed,
-        card_done: super::peer_work::on_task_done,
+        task_closed: |core, owner, by_self| {
+            super::now::asks::task_closed(core, owner, by_self);
+            finished::moved(core);
+        },
+        card_done: |core, project, id, result| {
+            super::advisor::maybe_grade_completed_card(core, project, id, result);
+            super::peer_work::on_task_done(core, project, id, result);
+            finished::moved(core);
+        },
         org_moved: |core, cwd, provider, model| {
             org_routes::refused(core, cwd, provider, model)
                 .map(|why| org_routes::moved_notice(&why))
@@ -926,6 +977,7 @@ fn agents_moved(core: &Core) {
     core.harness().questions.wake.now();
     core.boards().wake.now();
     core.updates().chats_changed();
+    super::peer::changed(core);
 }
 
 fn view_moved(core: &Core) {
@@ -959,12 +1011,8 @@ fn mention_elsewhere(
     name: &str,
 ) -> Option<sikemux_view::chat::NamedAgent> {
     let projects = core.workspaces().projects();
-    let project_id = |raw: &str| {
-        projects
-            .iter()
-            .find(|project| project.id == raw || project.path == Path::new(raw))
-            .map(|project| project.id.as_str())
-    };
+    let project_id =
+        |raw: &str| hosts::team::find_project(&projects, raw).map(|project| project.id.as_str());
     let caller_project = core
         .workspaces()
         .agent(caller)

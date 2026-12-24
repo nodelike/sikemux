@@ -13,6 +13,12 @@ struct RowLook: Equatable {
     /// The folded work whose summary goes above this row, its first.
     var summary: WorkFold?
     var workOpen = false
+    /// The running turn's line, over the first row of its work.
+    var headline: LiveLine?
+    /// How wide the column of the calls' verbs is, the same down a whole turn.
+    var verb: CGFloat = 0
+    /// The parts that stand beside the spine of opened work.
+    var beside = Set<String>()
     /// The run of messages between agents this row opens, and how far it is open.
     var team: TeamLine?
     var teamId: String?
@@ -25,6 +31,7 @@ struct RowLook: Equatable {
     var followsOwn = false
     var followedByOwn = false
     var followsTeamLetter = false
+    var detail: ChatDetail = .quiet
 }
 
 struct RowEntry: Equatable {
@@ -41,7 +48,8 @@ final class TranscriptActions {
     var cancelEdit: () -> Void = {}
     /// Sends the person's message `row` again as these words.
     var sendEdit: (String, String) -> Void = { _, _ in }
-    var toggleWork: (String) -> Void = { _ in }
+    /// Keeps the rows where they are while something opens or shuts under the one pressed.
+    var stay: () -> Void = {}
     var toggleRun: (String) -> Void = { _ in }
     var showRunEarlier: (String) -> Void = { _ in }
 }
@@ -61,6 +69,9 @@ final class TranscriptScroll {
 
     /// Keeps the rows in view where they are through the next change, as when a fold above them opens.
     func hold() { controller?.holdPlace() }
+
+    /// Stops following the end for a moment, so what opens grows downward from the row pressed.
+    func stay() { controller?.stay() }
 }
 
 struct TranscriptHeaderKey: Equatable {
@@ -138,6 +149,7 @@ final class TranscriptController: UIViewController, UICollectionViewDelegate, UI
     private var footerKey: AnyHashable?
     /// The reader is at the end, so the list follows what comes in.
     private var pinned = true
+    private var settling: Task<Void, Never>?
     /// The content's distance from its bottom to the top of the view, kept through a change above the rows in view.
     private var heldFromBottom: CGFloat?
     private var sizeWatch: NSKeyValueObservation?
@@ -228,7 +240,6 @@ final class TranscriptController: UIViewController, UICollectionViewDelegate, UI
         }
         self.drawn = drawn
         guard initial || reordered || !changed.isEmpty || reconfigureHeader || reconfigureFooter else {
-            askForEarlierInReach()
             return
         }
         var snapshot: NSDiffableDataSourceSnapshot<Int, Item>
@@ -250,12 +261,32 @@ final class TranscriptController: UIViewController, UICollectionViewDelegate, UI
         if !edges.isEmpty { snapshot.reconfigureItems(edges) }
         source.apply(snapshot, animatingDifferences: false)
         if pinned { stickToEnd() }
-        askForEarlierInReach()
     }
 
-    /// Earlier rows are fetched as the top comes into reach, including a chat too short to scroll at all.
+    static func shouldAutoLoadEarlier(
+        hasEarlier: Bool,
+        pinned: Bool,
+        contentHeight: CGFloat,
+        visibleHeight: CGFloat,
+        distanceFromTop: CGFloat
+    ) -> Bool {
+        hasEarlier && !pinned && contentHeight > visibleHeight + 1 && distanceFromTop < earlierReach
+    }
+
+    /// Earlier rows are fetched only once the reader scrolls up into reach on an overflowing transcript.
     private func askForEarlierInReach() {
-        guard hasEarlier, collection.contentOffset.y + collection.adjustedContentInset.top < Self.earlierReach else {
+        let inset = collection.adjustedContentInset
+        let visibleHeight = collection.bounds.height - inset.top - inset.bottom
+        let distanceFromTop = collection.contentOffset.y + inset.top
+        guard
+            Self.shouldAutoLoadEarlier(
+                hasEarlier: hasEarlier,
+                pinned: pinned,
+                contentHeight: collection.contentSize.height,
+                visibleHeight: visibleHeight,
+                distanceFromTop: distanceFromTop
+            )
+        else {
             return
         }
         loadEarlier()
@@ -297,6 +328,17 @@ final class TranscriptController: UIViewController, UICollectionViewDelegate, UI
         heldFromBottom = collection.contentSize.height - collection.contentOffset.y
     }
 
+    /// Holds the rows still while something opens or shuts, then follows the end again only if it is still on screen.
+    func stay() {
+        pinned = false
+        settling?.cancel()
+        settling = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(350))
+            guard let self, !Task.isCancelled, !collection.isDragging, !collection.isDecelerating else { return }
+            pinned = bottomOffset - collection.contentOffset.y < 1
+        }
+    }
+
     private func sizeChanged(from old: CGSize?, to new: CGSize?) {
         guard old != new else { return }
         if let held = heldFromBottom {
@@ -305,6 +347,10 @@ final class TranscriptController: UIViewController, UICollectionViewDelegate, UI
         } else if pinned, !collection.isDragging, !collection.isDecelerating {
             let bottom = bottomOffset
             if abs(collection.contentOffset.y - bottom) > 0.5 { collection.contentOffset.y = bottom }
+        } else if !pinned, !collection.isDragging, !collection.isDecelerating {
+            let fromEnd = bottomOffset - collection.contentOffset.y
+            let away = fromEnd > Self.pinSlack
+            if scroll?.away != away { scroll?.away = away }
         }
     }
 
@@ -324,12 +370,13 @@ final class TranscriptController: UIViewController, UICollectionViewDelegate, UI
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
         let fromEnd = bottomOffset - scrollView.contentOffset.y
-        if scrollView.isDragging || scrollView.isDecelerating {
+        let userScrolling = scrollView.isDragging || scrollView.isDecelerating
+        if userScrolling {
             pinned = fromEnd < Self.pinSlack
         }
         let away = !pinned && fromEnd > Self.pinSlack
         if scroll?.away != away { scroll?.away = away }
-        askForEarlierInReach()
+        if userScrolling { askForEarlierInReach() }
     }
 
     func scrollViewDidEndScrollingAnimation(_ scrollView: UIScrollView) {

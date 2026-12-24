@@ -20,15 +20,15 @@ core closeChat {"agentId":"$chat"}
 chat Rimuru
 title "Receipt rounding"
 say "Some orders come out a cent off on the receipt, like @Nami saw with tax"
-core boardAdd {"project":"$project","title":"Receipt\u0020rounding","owner":"$chat"}
+settle 2
 chat Yuno
 title "Search order"
 say "Search puts sold-out items first"
-core boardAdd {"project":"$project","title":"Search\u0020order","owner":"$chat"}
+settle 2
 chat Nami
 title "Tax per country"
 say "Tax shows 19% for every country"
-core boardAdd {"project":"$project","title":"Tax\u0020per\u0020country","owner":"$chat"}
+settle 2
 core shareProject {"project":"$project","org":"org_acme"}
 settle 4
 ask Theo Pike 12 "Will the tax table cover the EU only, or the US too?"

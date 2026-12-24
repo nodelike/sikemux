@@ -11,7 +11,7 @@ const CUSTOM_SNOOZE_TIMES: [(u32, u32, &str); 4] = [
     (21, 0, "21:00"),
 ];
 
-pub(super) fn next_deck_until(bench: &WeakEntity<Workbench>, cx: &App) -> u64 {
+pub(crate) fn next_deck_until(bench: &WeakEntity<Workbench>, cx: &App) -> u64 {
     if let Some(until) = bench.upgrade().and_then(|bench| {
         let read = bench.read(cx);
         read.view_at(&read.place())

@@ -39,6 +39,7 @@ use super::access::Peer;
 use super::changed::Topic;
 use super::connection::ClientConn;
 use super::notify::Signal;
+use super::registry::ServerContext;
 use super::remote::StoredShare;
 use super::{chat, Core, CoreError, CoreResult};
 use seal::Seal;
@@ -118,23 +119,17 @@ pub struct Shares {
     next_request: AtomicU64,
 }
 
-/// Where a share's link opens: the web app, which hands it on to the Mac or
-/// phone app when one is installed. The key stays after `#`, which browsers
-/// never send to a server.
-fn url_of(stored: &StoredShare) -> String {
-    format!(
-        "{}/s/{}#{}",
-        crate::accounts::app_base(),
-        stored.id,
-        stored.key
-    )
+/// Where a share's link opens: the owning server's web app, which hands it on to the Mac or
+/// phone app when one is installed. The key stays after `#`, which browsers never send to a server.
+fn url_of_on(server: &ServerContext, stored: &StoredShare) -> String {
+    format!("{}/s/{}#{}", server.app_origin(), stored.id, stored.key)
 }
 
-fn view_of(running: &Running) -> ShareView {
+fn view_of_on(server: &ServerContext, running: &Running) -> ShareView {
     ShareView {
         id: running.stored.id.clone(),
         agent_id: running.stored.agent_id.clone(),
-        url: url_of(&running.stored),
+        url: url_of_on(server, &running.stored),
         expires_at: running.stored.expires_at,
         viewers: running.viewers,
         anyone: running.stored.anyone,
@@ -149,7 +144,7 @@ fn changed(core: &Core) {
     core.changed(What::Read(Topic::Shares));
 }
 
-fn save(core: &Core, inner: &Inner) {
+fn save_on(core: &Core, server: &ServerContext, inner: &Inner) {
     changed(core);
     let mut shares: Vec<StoredShare> = inner
         .running
@@ -161,21 +156,26 @@ fn save(core: &Core, inner: &Inner) {
         ..stored.clone()
     }));
     shares.sort_by(|a, b| a.id.cmp(&b.id));
-    if let Err(error) = core.remote().keep_shares(shares) {
+    if let Err(error) = server.remote.keep_shares(shares) {
         eprintln!("sikemux core: could not save the shared chats: {error}");
     }
 }
 
-/// Has a link waiting out a failure connect again now, if one runs.
+/// Has links waiting out a failure connect again now, across all configured servers.
 pub fn network_back(core: &Core) {
-    if let Some(link) = &core.shares().inner.locked().link {
+    for server in core.servers().list() {
+        network_back_on(&server);
+    }
+}
+
+pub fn network_back_on(server: &ServerContext) {
+    if let Some(link) = &server.shares.inner.locked().link {
         let _ = link.send(ToLink::Retry);
     }
 }
 
-/// Sends `message` to the share connection, starting it first if it is not
-/// running.
-fn tell(core: &Arc<Core>, inner: &mut Inner, message: ToLink) {
+/// Sends `message` to `server`'s share connection, starting it first if it is not running.
+fn tell_on(core: &Arc<Core>, server: &Arc<ServerContext>, inner: &mut Inner, message: ToLink) {
     let message = match &inner.link {
         Some(link) => match link.send(message) {
             Ok(()) => return,
@@ -183,16 +183,26 @@ fn tell(core: &Arc<Core>, inner: &mut Inner, message: ToLink) {
         },
         None => message,
     };
-    let Some(base) = core.remote().signed_in_api() else {
+    let Some(base) = server.remote.signed_in_api() else {
         return;
     };
     let (sender, receiver) = mpsc::unbounded_channel();
     let _ = sender.send(message);
     inner.link = Some(sender);
-    tokio::spawn(link::run(Arc::downgrade(core), base, receiver));
+    tokio::spawn(link::run(
+        Arc::downgrade(core),
+        server.clone(),
+        base,
+        receiver,
+    ));
 }
 
-fn begin(core: &Arc<Core>, inner: &mut Inner, stored: StoredShare) -> CoreResult<()> {
+fn begin_on(
+    core: &Arc<Core>,
+    server: &Arc<ServerContext>,
+    inner: &mut Inner,
+    stored: StoredShare,
+) -> CoreResult<()> {
     let seal = Seal::new(&stored.id, &stored.key).ok_or("the share's key is not valid")?;
     let (client, mut frames) = ClientConn::inside(
         core,
@@ -203,17 +213,23 @@ fn begin(core: &Arc<Core>, inner: &mut Inner, stored: StoredShare) -> CoreResult
     let id = stored.id.clone();
     let reader = client.clone();
     let weak = Arc::downgrade(core);
+    let server_weak = Arc::downgrade(server);
     let pump = tokio::spawn(async move {
         while let Some(frame) = frames.recv().await {
             let taken = Taken {
                 client: reader.clone(),
                 bytes: frame.len(),
             };
-            let Some(core) = weak.upgrade() else {
+            let (Some(core), Some(server)) = (weak.upgrade(), server_weak.upgrade()) else {
                 return;
             };
-            let mut inner = core.shares().inner.locked();
-            tell(&core, &mut inner, ToLink::Heard(id.clone(), frame, taken));
+            let mut inner = server.shares.inner.locked();
+            tell_on(
+                &core,
+                &server,
+                &mut inner,
+                ToLink::Heard(id.clone(), frame, taken),
+            );
         }
     });
     let id = stored.id.clone();
@@ -232,15 +248,27 @@ fn begin(core: &Arc<Core>, inner: &mut Inner, stored: StoredShare) -> CoreResult
             chat: None,
         },
     );
-    tell(core, inner, ToLink::Open(id));
+    tell_on(core, server, inner, ToLink::Open(id));
     Ok(())
 }
 
-/// Shares the chat of `agent_id` for `lifetime_ms`, or answers with the share
-/// it already has. A share whose chat the app renamed tells its viewers; one
-/// whose `anyone` changed tells the server who may read it now.
+/// Shares the chat of `agent_id` for `lifetime_ms` on the primary server, or answers with the
+/// share it already has.
 pub fn share_chat(
     core: &Arc<Core>,
+    agent_id: &str,
+    lifetime_ms: u64,
+    title: Option<String>,
+    anyone: bool,
+) -> CoreResult<ShareView> {
+    let server = core.servers().primary();
+    share_chat_on(core, &server, agent_id, lifetime_ms, title, anyone)
+}
+
+/// Shares the chat of `agent_id` strictly through `server`'s `/v1/share` plane and `app_origin`.
+pub fn share_chat_on(
+    core: &Arc<Core>,
+    server: &Arc<ServerContext>,
     agent_id: &str,
     lifetime_ms: u64,
     title: Option<String>,
@@ -250,13 +278,13 @@ pub fn share_chat(
         true => Some(sikemux_view::chat::CHIEF_ROLE.to_owned()),
         false => title.as_deref().and_then(chat::feed::title),
     };
-    if core.remote().signed_in_api().is_none() {
-        return Err("Sign in to Sikemux to share chats.".into());
+    if server.remote.signed_in_api().is_none() {
+        return Err(format!("Sign in to {} to share chats.", server.server_name()).into());
     }
     if core.chats().get(agent_id).is_none() {
         return Err("This chat is not running, so there is nothing to share yet.".into());
     }
-    let mut inner = core.shares().inner.locked();
+    let mut inner = server.shares.inner.locked();
     if let Some(running) = inner
         .running
         .values_mut()
@@ -264,20 +292,20 @@ pub fn share_chat(
     {
         if running.stored.anyone != anyone {
             running.stored.anyone = anyone;
-            let (id, view) = (running.stored.id.clone(), view_of(running));
-            tell(core, &mut inner, ToLink::Open(id));
-            save(core, &inner);
+            let (id, view) = (running.stored.id.clone(), view_of_on(server, running));
+            tell_on(core, server, &mut inner, ToLink::Open(id));
+            save_on(core, server, &inner);
             return Ok(view);
         }
-        let view = view_of(running);
+        let view = view_of_on(server, running);
         if title.is_none() || running.stored.title == title {
             return Ok(view);
         }
         running.stored.title = title;
         let id = running.stored.id.clone();
-        save(core, &inner);
+        save_on(core, server, &inner);
         drop(inner);
-        take_snapshot(core, &id);
+        take_snapshot_on(core, server, &id);
         return Ok(view);
     }
     let random = || seal::random_text(16).ok_or_else(|| CoreError::from("no randomness"));
@@ -293,22 +321,30 @@ pub fn share_chat(
     inner
         .running
         .retain(|_, running| running.stored.agent_id != agent_id);
-    begin(core, &mut inner, stored)?;
-    save(core, &inner);
+    begin_on(core, server, &mut inner, stored)?;
+    save_on(core, server, &inner);
     Ok(inner
         .running
         .get(&id)
-        .map(view_of)
+        .map(|running| view_of_on(server, running))
         .ok_or("the share did not start")?)
 }
 
-/// Stops a share for good. Its viewers are told it was stopped.
+/// Stops a share for good on whichever server owns `id`. Its viewers are told it was stopped.
 pub fn stop(core: &Arc<Core>, id: &str) -> CoreResult<()> {
-    let mut inner = core.shares().inner.locked();
-    let running = inner
-        .running
-        .remove(id)
-        .ok_or("that share has already ended")?;
+    for server in core.servers().list() {
+        if stop_on(core, &server, id)? {
+            return Ok(());
+        }
+    }
+    Err("that share has already ended".into())
+}
+
+fn stop_on(core: &Arc<Core>, server: &Arc<ServerContext>, id: &str) -> CoreResult<bool> {
+    let mut inner = server.shares.inner.locked();
+    let Some(running) = inner.running.remove(id) else {
+        return Ok(false);
+    };
     chat::detach(core, running.client.id, &running.stored.agent_id);
     let agent_id = &running.stored.agent_id;
     let still_shared = inner
@@ -325,36 +361,64 @@ pub fn stop(core: &Arc<Core>, id: &str) -> CoreResult<()> {
     drop(running);
     if !refused {
         inner.closing.push(stored);
-        tell(core, &mut inner, ToLink::Close(id.to_owned()));
+        tell_on(core, server, &mut inner, ToLink::Close(id.to_owned()));
     }
-    save(core, &inner);
-    Ok(())
+    save_on(core, server, &inner);
+    Ok(true)
+}
+
+/// Tears down every running share and closes the `/v1/share` channel on `server`.
+pub fn stop_all_on(core: &Arc<Core>, server: &Arc<ServerContext>) {
+    let mut inner = server.shares.inner.locked();
+    let ids: Vec<String> = inner.running.keys().cloned().collect();
+    for id in ids {
+        if let Some(running) = inner.running.remove(&id) {
+            chat::detach(core, running.client.id, &running.stored.agent_id);
+        }
+    }
+    inner.closing.clear();
+    inner.link = None;
+    changed(core);
 }
 
 pub fn list(core: &Core) -> Vec<ShareView> {
-    let inner = core.shares().inner.locked();
-    let mut views: Vec<ShareView> = inner.running.values().map(view_of).collect();
+    let mut views = Vec::new();
+    for server in core.servers().list() {
+        let inner = server.shares.inner.locked();
+        views.extend(
+            inner
+                .running
+                .values()
+                .map(|running| view_of_on(&server, running)),
+        );
+    }
     views.sort_by(|a, b| a.id.cmp(&b.id));
     views
 }
 
-/// Takes up the shares a core before this one ran.
+/// Takes up the shares a core before this one ran, across every configured server.
 pub fn restore(core: &Arc<Core>) {
+    for server in core.servers().list() {
+        restore_on(core, &server);
+    }
+}
+
+pub fn restore_on(core: &Arc<Core>, server: &Arc<ServerContext>) {
     let now = epoch_ms();
-    let mut inner = core.shares().inner.locked();
-    for stored in core.remote().shares() {
+    let mut inner = server.shares.inner.locked();
+    for stored in server.remote.shares() {
         if stored.expires_at <= now {
             continue;
         }
         if stored.agent_id.is_empty() {
             let id = stored.id.clone();
             inner.closing.push(stored);
-            tell(core, &mut inner, ToLink::Close(id));
-        } else if let Err(error) = begin(core, &mut inner, stored) {
+            tell_on(core, server, &mut inner, ToLink::Close(id));
+        } else if let Err(error) = begin_on(core, server, &mut inner, stored) {
             eprintln!("sikemux core: a shared chat did not carry on: {error}");
         }
     }
-    save(core, &inner);
+    save_on(core, server, &inner);
 }
 
 /// What a chat's head says that a share does not carry: the pages its turns changed, which nobody
@@ -455,7 +519,12 @@ const CHAT_EVENT: &[u8] = br#"{"type":"event","event":{"kind":"chat","#;
 /// What a share publishes for a frame its client heard, if anything, and
 /// whether it is a snapshot. A chat event goes out as the core wrote it; the
 /// answer to the share's attach becomes a snapshot.
-fn published<'a>(core: &Core, id: &str, frame: &'a [u8]) -> Option<(Cow<'a, [u8]>, bool)> {
+fn published_on<'a>(
+    core: &Core,
+    server: &ServerContext,
+    id: &str,
+    frame: &'a [u8],
+) -> Option<(Cow<'a, [u8]>, bool)> {
     use sikemux_wire::protocol::{Event, FrameKind, Response, ServerMessage};
     let (kind, payload) = frame.get(4..)?.split_first()?;
     if *kind != FrameKind::Control as u8 {
@@ -469,7 +538,7 @@ fn published<'a>(core: &Core, id: &str, frame: &'a [u8]) -> Option<(Cow<'a, [u8]
             response: Response::ChatAttached { attachment },
             ..
         } => {
-            let mut inner = core.shares().inner.locked();
+            let mut inner = server.shares.inner.locked();
             let running = inner.running.get_mut(id)?;
             running.feed = match &attachment {
                 ChatAttachment::Live { mark, .. } | ChatAttachment::Resumed { mark, .. } => {
@@ -492,9 +561,10 @@ fn published<'a>(core: &Core, id: &str, frame: &'a [u8]) -> Option<(Cow<'a, [u8]
 
 /// Asks the chat for everything a viewer starting now needs, which comes back
 /// through the share's client as a snapshot.
-fn take_snapshot(core: &Arc<Core>, id: &str) {
+fn take_snapshot_on(core: &Arc<Core>, server: &ServerContext, id: &str) {
     let Some((client, agent_id)) =
-        core.shares()
+        server
+            .shares
             .inner
             .locked()
             .running
@@ -509,7 +579,7 @@ fn take_snapshot(core: &Arc<Core>, id: &str) {
     else {
         return;
     };
-    let request_id = core.shares().next_request.fetch_add(1, Ordering::Relaxed);
+    let request_id = server.shares.next_request.fetch_add(1, Ordering::Relaxed);
     let core = core.clone();
     tokio::spawn(async move {
         chat::attach(&core, &client, request_id, &agent_id, None).await;
@@ -518,15 +588,16 @@ fn take_snapshot(core: &Arc<Core>, id: &str) {
 
 /// A viewer's sealed question and the core's sealed answer, or nothing for a
 /// question it cannot read.
-async fn answer(
+async fn answer_on(
     core: Arc<Core>,
+    server: Arc<ServerContext>,
     id: String,
     viewer: String,
     sealed: String,
     signed_in: bool,
 ) -> Option<ToLink> {
     let (seal, agent_id) = {
-        let inner = core.shares().inner.locked();
+        let inner = server.shares.inner.locked();
         let running = inner.running.get(&id)?;
         (running.seal.clone(), running.stored.agent_id.clone())
     };
@@ -687,8 +758,18 @@ async fn pasted_picture(core: &Core, path: PathBuf) -> CoreResult<String> {
 }
 
 pub fn share_chat_for(core: &Arc<Core>, params: ShareChatParams) -> CoreResult<ShareView> {
-    share_chat(
+    let server = core.servers().primary();
+    share_chat_for_on(core, &server, params)
+}
+
+pub fn share_chat_for_on(
+    core: &Arc<Core>,
+    server: &Arc<ServerContext>,
+    params: ShareChatParams,
+) -> CoreResult<ShareView> {
+    share_chat_on(
         core,
+        server,
         &params.agent_id,
         params.lifetime_ms,
         params.title,

@@ -12,6 +12,8 @@ use crate::macos;
 use crate::PARKED_ORIGIN;
 use crate::{viewport, BrowserBounds, Tab};
 
+pub(crate) type AppliedLayout = (viewport::Layout, bool, bool, Option<(f64, f64, f64, f64)>);
+
 impl BrowserManager {
     /// `None` parks every tab of the agent off screen: the pane is hidden,
     /// showing its blank page, or an app overlay needs to paint over it. A
@@ -46,12 +48,26 @@ impl BrowserManager {
         Ok(())
     }
 
-    /// Keeps the end of the agent's artifact scrolling clear of the bottom `height` of its pane,
-    /// which the app draws over.
-    pub fn set_foot(&self, agent_id: &str, height: f64) {
-        let moved = (self.agents.locked().get_mut(agent_id))
-            .is_some_and(|agent| std::mem::replace(&mut agent.foot, height) != height);
-        if moved {
+    /// Keeps the end of the agent's artifact scrolling clear of the floating composer at `bounds`
+    /// (`(x, y, width, height)` top-down in window points), and lets external drops over that
+    /// composer pass through the native webview back to the app window.
+    pub fn set_foot(&self, agent_id: &str, bounds: Option<(f64, f64, f64, f64)>) {
+        let bounds = bounds.filter(|(_, _, w, h)| *w > 0.0 && *h > 0.0);
+        let height = bounds.map_or(0.0, |(_, _, _, h)| h);
+        let (height_moved, bounds_moved) = {
+            let mut agents = self.agents.locked();
+            let agent = match agents.get_mut(agent_id) {
+                Some(agent) => agent,
+                None if bounds.is_some() => agents.entry(agent_id.to_owned()).or_default(),
+                None => return,
+            };
+            let height_moved = std::mem::replace(&mut agent.foot, height) != height;
+            let bounds_moved = std::mem::replace(&mut agent.foot_bounds, bounds) != bounds;
+            (height_moved, bounds_moved)
+        };
+        if bounds_moved {
+            self.relayout(agent_id);
+        } else if height_moved {
             self.clear_foot(agent_id);
         }
     }
@@ -73,11 +89,7 @@ impl BrowserManager {
         }) else {
             return;
         };
-        let script = format!(
-            "{}({covered});{}({covered})",
-            crate::PAGE_FOOT_SCRIPT,
-            crate::quote::PAGE_QUOTE_SCRIPT
-        );
+        let script = crate::artifact_page_script(covered, &crate::quote::look());
         crate::spawn(async move {
             let _ = view.eval(&script).await;
         });
@@ -272,20 +284,22 @@ impl BrowserManager {
             }
         }
         let now = Instant::now();
-        let plan: Vec<(Tab, viewport::Layout, bool, bool)> = {
+        let plan: Vec<(Tab, AppliedLayout)> = {
             let mut agents = self.agents.locked();
-            let (desk_bounds, desk_seen, active_projected) = match agents.get(agent_id) {
-                Some(desk) => (
-                    desk.bounds.clone(),
-                    desk.seen.unwrap_or(PARKED_SIZE),
-                    desk.active_projected.clone(),
-                ),
-                None if projected_here.is_empty() => return,
-                None => (None, PARKED_SIZE, None),
-            };
+            let (desk_bounds, desk_seen, active_projected, desk_foot_bounds) =
+                match agents.get(agent_id) {
+                    Some(desk) => (
+                        desk.bounds.clone(),
+                        desk.seen.unwrap_or(PARKED_SIZE),
+                        desk.active_projected.clone(),
+                        desk.foot_bounds,
+                    ),
+                    None if projected_here.is_empty() => return,
+                    None => (None, PARKED_SIZE, None, None),
+                };
             let mut plan = Vec::new();
             if let Some(agent) = agents.get_mut(agent_id) {
-                let wanted: Vec<(String, Tab, viewport::Layout, bool, bool)> = agent
+                let wanted: Vec<(String, Tab, AppliedLayout)> = agent
                     .views
                     .iter()
                     .filter(|(id, _)| !projected_away.contains(*id))
@@ -296,16 +310,28 @@ impl BrowserManager {
                             .pages
                             .get(id)
                             .is_none_or(|page| self.allow_history_swipe_for_page(page));
+                        let is_artifact = agent
+                            .strip
+                            .pages
+                            .get(id)
+                            .is_some_and(|page| self.is_artifact_page(page));
+                        let drop_passthrough = (matches!(layout, viewport::Layout::Shown { .. })
+                            && is_artifact)
+                            .then_some(agent.foot_bounds)
+                            .flatten();
                         (
                             id.clone(),
                             view.clone(),
-                            layout,
-                            agent.strip.awake(id),
-                            allow_history_swipe,
+                            (
+                                layout,
+                                agent.strip.awake(id),
+                                allow_history_swipe,
+                                drop_passthrough,
+                            ),
                         )
                     })
                     .collect();
-                for (id, _, layout, awake, _) in &wanted {
+                for (id, _, (layout, awake, _, _)) in &wanted {
                     if *awake || matches!(layout, viewport::Layout::Shown { .. }) {
                         agent.strip.hidden_since.remove(id);
                     } else {
@@ -314,13 +340,12 @@ impl BrowserManager {
                 }
                 let views = &agent.views;
                 agent.applied.retain(|id, _| views.contains_key(id));
-                for (id, view, layout, awake, allow_history_swipe) in wanted {
-                    let next = (layout.clone(), awake, allow_history_swipe);
+                for (id, view, next) in wanted {
                     if agent.applied.get(&id) == Some(&next) {
                         continue;
                     }
-                    agent.applied.insert(id, next);
-                    plan.push((view, layout, awake, allow_history_swipe));
+                    agent.applied.insert(id, next.clone());
+                    plan.push((view, next));
                 }
             }
             for tab_id in &projected_here {
@@ -346,6 +371,15 @@ impl BrowserManager {
                     .pages
                     .get(tab_id)
                     .is_none_or(|page| self.allow_history_swipe_for_page(page));
+                let is_artifact = owner
+                    .strip
+                    .pages
+                    .get(tab_id)
+                    .is_some_and(|page| self.is_artifact_page(page));
+                let drop_passthrough = (matches!(layout, viewport::Layout::Shown { .. })
+                    && is_artifact)
+                    .then_some(desk_foot_bounds)
+                    .flatten();
                 if awake || matches!(layout, viewport::Layout::Shown { .. }) {
                     owner.strip.hidden_since.remove(tab_id);
                 } else {
@@ -355,17 +389,17 @@ impl BrowserManager {
                         .entry(tab_id.clone())
                         .or_insert(now);
                 }
-                let next = (layout.clone(), awake, allow_history_swipe);
+                let next = (layout, awake, allow_history_swipe, drop_passthrough);
                 if owner.applied.get(tab_id) != Some(&next) {
-                    owner.applied.insert(tab_id.clone(), next);
-                    plan.push((view, layout, awake, allow_history_swipe));
+                    owner.applied.insert(tab_id.clone(), next.clone());
+                    plan.push((view, next));
                 }
             }
             plan
         };
-        for (view, layout, awake, allow_history_swipe) in plan {
+        for (view, (layout, awake, allow_history_swipe, drop_passthrough)) in plan {
             let shown = matches!(layout, viewport::Layout::Shown { .. });
-            place(&view, layout, awake, allow_history_swipe);
+            place(&view, layout, awake, allow_history_swipe, drop_passthrough);
             if shown || awake {
                 view.show();
             } else {
@@ -560,7 +594,13 @@ impl BrowserManager {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn place(view: &Tab, layout: viewport::Layout, awake: bool, allow_history_swipe: bool) {
+pub(crate) fn place(
+    view: &Tab,
+    layout: viewport::Layout,
+    awake: bool,
+    allow_history_swipe: bool,
+    drop_passthrough: Option<(f64, f64, f64, f64)>,
+) {
     use objc2_foundation::{NSPoint, NSRect, NSSize};
     view.run(move |tab| {
         macos::keep_running_when_covered(tab, awake);
@@ -568,6 +608,7 @@ pub(crate) fn place(view: &Tab, layout: viewport::Layout, awake: bool, allow_his
             tab,
             allow_history_swipe && matches!(layout, viewport::Layout::Shown { .. }),
         );
+        macos::set_drop_passthrough(tab, drop_passthrough);
         match layout {
             viewport::Layout::Shown { frame, page } => {
                 macos::place(
@@ -615,7 +656,13 @@ pub(crate) fn place(view: &Tab, layout: viewport::Layout, awake: bool, allow_his
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn place(view: &Tab, layout: viewport::Layout, _awake: bool, allow_history_swipe: bool) {
+pub(crate) fn place(
+    view: &Tab,
+    layout: viewport::Layout,
+    _awake: bool,
+    allow_history_swipe: bool,
+    _drop_passthrough: Option<(f64, f64, f64, f64)>,
+) {
     view.set_history_swipe(allow_history_swipe && matches!(layout, viewport::Layout::Shown { .. }));
     match layout {
         viewport::Layout::Shown { frame, page } => view.place_shown(
@@ -630,7 +677,13 @@ pub(crate) fn place(view: &Tab, layout: viewport::Layout, _awake: bool, allow_hi
 
 /// Elsewhere a fixed viewport can only be had by zooming the page.
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-pub(crate) fn place(view: &Tab, layout: viewport::Layout, _awake: bool, allow_history_swipe: bool) {
+pub(crate) fn place(
+    view: &Tab,
+    layout: viewport::Layout,
+    _awake: bool,
+    allow_history_swipe: bool,
+    _drop_passthrough: Option<(f64, f64, f64, f64)>,
+) {
     view.set_history_swipe(allow_history_swipe && matches!(layout, viewport::Layout::Shown { .. }));
     let (frame, sides, zoom) = match layout {
         viewport::Layout::Shown { frame, page } => (

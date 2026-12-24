@@ -15,6 +15,7 @@ use crate::server::chat::states::{self, Subagent, UNNAMED_TASK};
 
 use super::super::session::TurnEnd;
 use super::tools::{self, Call};
+use super::v1_events;
 
 /// What one event does to the chat.
 pub enum Effect {
@@ -196,12 +197,37 @@ impl Session {
         self.quiet = !self.running();
     }
 
+    pub fn compacting(&self) -> bool {
+        self.quiet
+    }
+
+    pub fn clear_quiet(&mut self) {
+        self.quiet = false;
+    }
+
     fn holds(&self, session: &str) -> bool {
         session == self.id || self.children.contains_key(session)
     }
 
     /// The event `event`, from the stream or the session's log.
     pub fn handle(&mut self, event: &Value) -> Vec<Effect> {
+        let Some(events) = v1_events::translated(event) else {
+            return self.handle_current(event);
+        };
+        let seen = event
+            .pointer("/durable/seq")
+            .and_then(Value::as_u64)
+            .is_some_and(|seq| seq <= self.seq && text(&event["data"], "sessionID") == self.id);
+        if seen {
+            return Vec::new();
+        }
+        events
+            .iter()
+            .flat_map(|event| self.handle_current(event))
+            .collect()
+    }
+
+    fn handle_current(&mut self, event: &Value) -> Vec<Effect> {
         let data = &event["data"];
         let kind = text(event, "type");
         match kind {
@@ -472,7 +498,15 @@ impl Session {
     }
 
     fn compaction_ended(&mut self, status: &str, error: Option<&str>) -> Vec<Effect> {
-        let mut effects = vec![Effect::CompactionOver];
+        let mut effects = Vec::new();
+        // A quiet compaction finishes only when its execution ends; releasing earlier lets a
+        // waiting prompt overwrite Turn::Quiet and get closed early by execution.succeeded.
+        if self.turn != Turn::Quiet {
+            if self.turn == Turn::Idle {
+                self.quiet = false;
+            }
+            effects.push(Effect::CompactionOver);
+        }
         if let Some(id) = self.compacting.take() {
             effects.push(Effect::Update(update::compaction(
                 &id, false, status, error,
@@ -648,4 +682,75 @@ fn chunk(data: &Value, thinking: bool, said: &str) -> Value {
         "messageId": message_id(data, thinking),
         "content": { "type": "text", "text": said },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quiet_compaction_holds_compaction_over_until_execution_ends() {
+        let mut session = Session::new("ses-1".to_owned(), PathBuf::from("/tmp"));
+        session.compact_quietly();
+
+        let started = session.handle(&json!({
+            "type": "session.execution.started",
+            "data": { "sessionID": "ses-1" },
+        }));
+        assert!(started.is_empty());
+        assert!(session.running());
+
+        let comp_started = session.handle(&json!({
+            "type": "session.compaction.started",
+            "data": { "sessionID": "ses-1" },
+        }));
+        assert!(comp_started.is_empty());
+
+        let comp_ended = session.handle(&json!({
+            "type": "session.compaction.ended",
+            "data": { "sessionID": "ses-1" },
+        }));
+        assert!(
+            comp_ended.iter().any(|e| matches!(e, Effect::Compacted)),
+            "compaction.ended must record Compacted"
+        );
+        assert!(
+            !comp_ended
+                .iter()
+                .any(|e| matches!(e, Effect::CompactionOver)),
+            "quiet compaction must not signal CompactionOver before execution ends"
+        );
+        assert!(session.running());
+
+        let exec_done = session.handle(&json!({
+            "type": "session.execution.succeeded",
+            "data": { "sessionID": "ses-1" },
+        }));
+        assert!(
+            exec_done
+                .iter()
+                .any(|e| matches!(e, Effect::CompactionOver)),
+            "execution.succeeded must signal CompactionOver once quiet compaction finishes"
+        );
+        assert!(!session.running());
+
+        // Subsequent user turn completes cleanly without being closed early.
+        assert!(session.send(1).is_empty());
+        assert!(session
+            .handle(&json!({
+                "type": "session.execution.started",
+                "data": { "sessionID": "ses-1" },
+            }))
+            .is_empty());
+        let user_done = session.handle(&json!({
+            "type": "session.execution.succeeded",
+            "data": { "sessionID": "ses-1" },
+        }));
+        assert!(
+            user_done
+                .iter()
+                .any(|e| matches!(e, Effect::End(1, TurnEnd::Completed(_)))),
+            "user turn after quiet compaction must complete normally"
+        );
+    }
 }

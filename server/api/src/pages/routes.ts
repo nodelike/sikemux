@@ -355,7 +355,15 @@ export function pageRoutes({
             "cache-control": "private, no-store",
           });
         }
-        const stream = await stored().read(page.storedAs, c.get("log"));
+        const stream = await stored().read(
+          page.storedAs,
+          c.get("log"),
+          c.req.raw.signal,
+        );
+        if (c.req.raw.signal.aborted) {
+          await stream?.cancel().catch(() => {});
+          return new Response(null, { status: 499 });
+        }
         if (!stream) {
           log.error({ id }, "a shared page's file is missing");
           throw notFound("No page is shared under that link.");

@@ -85,6 +85,12 @@ pub(super) struct Question {
     /// rather than going to the person as well.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) holds: Vec<String>,
+    /// Linked board task number (Plane 2 -> Plane 1 linkage).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) task_id: Option<u64>,
+    /// Optional work identifier linked to this question (e.g. `"#7"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) work_id: Option<String>,
 }
 
 impl Question {
@@ -185,6 +191,8 @@ impl Question {
                 .as_ref()
                 .is_some_and(|approval| approval.is_budget_hold()),
             work: None,
+            task_id: self.task_id,
+            work_id: self.work_id.clone(),
         }
     }
 
@@ -332,6 +340,8 @@ pub(super) struct Asked {
     pub(super) front: Option<CallFront>,
     pub(super) approval: Option<Approval>,
     pub(super) dialog: Option<String>,
+    pub(super) task_id: Option<u64>,
+    pub(super) work_id: Option<String>,
 }
 
 impl Questions {
@@ -499,11 +509,47 @@ impl Questions {
         })
     }
 
-    /// The question the agent stopped for that waits on the person, by id.
-    pub(crate) fn blocking(&self, agent_id: &str) -> Option<String> {
+    /// Like [`Self::blocks_on_person_active`], matching only questions not already explicitly
+    /// linked to a board task (`task_id.is_none()`), so an ask linked to card #1 does not also
+    /// mark sibling cards owned by the same agent as `needs_you`.
+    pub(crate) fn blocks_on_person_unlinked_active(
+        &self,
+        agent_id: &str,
+        active: impl Fn(&str) -> bool,
+    ) -> bool {
+        self.state.locked().open.iter().any(|question| {
+            question.agent_id == agent_id
+                && question.task_id.is_none()
+                && question.blocked
+                && question.asks_person()
+                && active(&question.id)
+        })
+    }
+
+    /// Whether question `id` is currently open, routed to the person, and passes `active`
+    /// (for example, not snoozed).
+    pub(crate) fn waits_on_person_id(&self, id: &str, active: impl Fn(&str) -> bool) -> bool {
+        self.state
+            .locked()
+            .open
+            .iter()
+            .find(|question| question.id == id)
+            .is_some_and(|question| question.asks_person() && active(&question.id))
+    }
+
+    /// The unlinked question the agent stopped for that actively waits on the person, by id.
+    pub(crate) fn blocking_unlinked(
+        &self,
+        agent_id: &str,
+        active: impl Fn(&str) -> bool,
+    ) -> Option<String> {
         (self.state.locked().open.iter())
             .find(|question| {
-                question.agent_id == agent_id && question.blocked && question.asks_person()
+                question.agent_id == agent_id
+                    && question.task_id.is_none()
+                    && question.blocked
+                    && question.asks_person()
+                    && active(&question.id)
             })
             .map(|question| question.id.clone())
     }
@@ -711,6 +757,14 @@ impl Questions {
         self.state.locked().open.push(question);
     }
 
+    #[cfg(test)]
+    pub(crate) fn clear_for(&self, agent_id: &str) {
+        self.state
+            .locked()
+            .open
+            .retain(|question| question.agent_id != agent_id);
+    }
+
     /// What `lead` is told with a report from `worker` while calls of the lead's about it are open.
     pub(crate) fn calls_about_note(&self, lead: &str, worker: &str) -> Option<String> {
         let calls = self.calls_of(lead, |call| call.is_about(worker));
@@ -830,6 +884,8 @@ mod store_tests {
             approval: None,
             dialog: None,
             holds: Vec::new(),
+            task_id: None,
+            work_id: None,
         }
     }
 

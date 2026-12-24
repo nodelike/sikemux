@@ -18,6 +18,7 @@ pub(crate) mod code;
 pub(crate) mod copies;
 pub mod install;
 mod join;
+pub mod lease;
 mod link;
 mod listed;
 pub(crate) mod machine;
@@ -184,8 +185,6 @@ pub(crate) struct Hosts {
     setups: Mutex<HashMap<String, install::Setup>>,
     /// What each SSH host was found to run when last asked, by alias.
     probes: Mutex<probe::Probes>,
-    /// The linked hosts when the hosts were last listed, to see links come and go.
-    listed_links: Mutex<Option<Vec<String>>>,
     /// What each host an agent's teammates run on was last told this host shows of it, by
     /// that host's key and the agent's id.
     pub(crate) rows_told: Mutex<HashMap<(String, String), team::Said>>,
@@ -217,7 +216,6 @@ impl Hosts {
             installed_kept,
             setups: Mutex::default(),
             probes: Mutex::default(),
-            listed_links: Mutex::default(),
             rows_told: Mutex::default(),
             rows: Wake::default(),
             rows_due: AtomicBool::new(false),
@@ -506,11 +504,18 @@ fn addresses_of(value: &Value) -> Vec<String> {
 }
 
 pub(crate) fn addr_of(core: &Core, id: &str, addresses: &[String]) -> Result<EndpointAddr, String> {
+    addr_of_on(core.remote(), id, addresses)
+}
+
+pub(crate) fn addr_of_on(
+    remote: &crate::server::remote::Remote,
+    id: &str,
+    addresses: &[String],
+) -> Result<EndpointAddr, String> {
     let key: iroh::PublicKey = id
         .parse()
         .map_err(|_| "that is not a host's key".to_owned())?;
-    let with_relays = core
-        .remote()
+    let with_relays = remote
         .relays()
         .iter()
         .filter_map(|relay| relay.url.parse::<RelayUrl>().ok())
@@ -981,6 +986,23 @@ fn adopt(core: &Arc<Core>, host: &str, connection: Connection) -> Connection {
     };
     if let Some(replaced) = replaced {
         replaced.close(DUPLICATE.into(), b"replaced by a newer connection");
+        let agent_ids: Vec<String> = core
+            .hosts()
+            .team
+            .on(host)
+            .into_iter()
+            .map(|foreign| foreign.agent_id)
+            .collect();
+        core.tool_wal().mark_uncertain_for_host(host, &agent_ids);
+    } else if was_down.is_some() {
+        let agent_ids: Vec<String> = core
+            .hosts()
+            .team
+            .on(host)
+            .into_iter()
+            .map(|foreign| foreign.agent_id)
+            .collect();
+        core.tool_wal().mark_uncertain_for_host(host, &agent_ids);
     }
     core.remote().link_seen(host, None);
     tokio::spawn(answer_asks(

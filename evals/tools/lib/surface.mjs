@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 
 export const REPO = `${join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..')}/`;
 
-export const SIGNED_IN_PLUGINS = ['aws', 'jira', 'rundeck', 'signoz', 'vercel'];
+export const SIGNED_IN_PLUGINS = ['aws', 'rundeck', 'signoz'];
 
 export function readRepo(path, at) {
   if (!at) return readFileSync(join(REPO, path), 'utf8');

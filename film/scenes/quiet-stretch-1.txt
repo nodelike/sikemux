@@ -1,0 +1,5 @@
+<agent-message from="Trigger" agent-id="trigger">
+Sync watcher (21:30)
+
+Check the nightly order sync.
+</agent-message>

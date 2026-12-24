@@ -309,7 +309,7 @@ pub(super) fn move_to(
     let by = named(core, by);
     let mut state = core.memory().state.locked();
     if state.promoting == Some(id) {
-        return Err(format!("#{id} is being written into AGENTS.md"));
+        return Err(format!("#{id} is being promoted to the workspace playbook"));
     }
     let from_key = state.key_holding(project, id)?;
     let to_key = match to {
@@ -532,7 +532,7 @@ pub(crate) fn take_out(core: &Core, project: &str, id: u64, from: Store) -> Resu
     let by = named(core, super::learned(core, None));
     let mut state = core.memory().state.locked();
     if state.promoting == Some(id) {
-        return Err(format!("#{id} is being written into AGENTS.md"));
+        return Err(format!("#{id} is being promoted to the workspace playbook"));
     }
     let key = state.key_for(project, from);
     let to_key = state.key_for(project, from.other());

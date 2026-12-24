@@ -29,6 +29,7 @@ use super::helpers::{
     account_of, antigravity_compact_focus, compact_word, describe, initialize, is_antigravity,
     on_free_models, params, server_names, set, spawn, with_pictures, Refused, IDLE_COMPACT_WAIT,
 };
+use super::prefix_diff::PrefixFingerprint;
 use super::prompt::{Driver, PromptTarget};
 use super::turns::{reconcile_adopted_turns, Turns};
 use super::Asked;
@@ -60,7 +61,7 @@ pub(super) struct AcpState {
 }
 
 #[derive(Clone, Copy)]
-enum Reopens {
+pub(super) enum Reopens {
     Load,
     Resume,
     No,
@@ -71,14 +72,70 @@ enum Steering {
     Answering(Sent),
 }
 
-enum BeginError {
+pub(super) enum BeginError {
     McpPreloadFailed,
+    SignIn(String),
     Other(String),
 }
 
 impl From<String> for BeginError {
     fn from(error: String) -> Self {
         Self::Other(error)
+    }
+}
+
+pub(super) async fn begin_with_retries<T, F, Fut>(
+    agent_id: &str,
+    mcp_backoff: std::time::Duration,
+    auth_backoffs: &[std::time::Duration],
+    mut on_needs_sign_in: impl FnMut(),
+    mut attempt: F,
+) -> Result<T, String>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, BeginError>>,
+{
+    let mut mcp_retries = 0usize;
+    let mut auth_retries = 0usize;
+    loop {
+        match attempt().await {
+            Ok(started) => return Ok(started),
+            Err(BeginError::McpPreloadFailed) if mcp_retries == 0 => {
+                mcp_retries += 1;
+                eprintln!(
+                    "sikemux core: Antigravity failed to preload {} for {}; retrying once",
+                    crate::launch::tools::TOOLS_SERVER,
+                    agent_id
+                );
+                if !mcp_backoff.is_zero() {
+                    tokio::time::sleep(mcp_backoff).await;
+                }
+            }
+            Err(BeginError::McpPreloadFailed) => {
+                return Err(antigravity::MCP_PRELOAD_FAILED_ERROR.to_owned());
+            }
+            Err(BeginError::SignIn(said)) => {
+                if let Some(&wait) = auth_backoffs.get(auth_retries) {
+                    auth_retries += 1;
+                    eprintln!(
+                        "sikemux core: Antigravity returned transient sign-in error for {} during start (attempt {}/{}): {}; retrying",
+                        agent_id,
+                        auth_retries,
+                        auth_backoffs.len(),
+                        said
+                    );
+                    if !wait.is_zero() {
+                        tokio::time::sleep(wait).await;
+                    }
+                    continue;
+                }
+                if !sounds_offline(&said) {
+                    on_needs_sign_in();
+                }
+                return Err(said);
+            }
+            Err(BeginError::Other(error)) => return Err(error),
+        }
     }
 }
 
@@ -97,24 +154,15 @@ impl Acp {
         brief: Option<&str>,
         sink: Sink,
     ) -> Result<(Self, Opened), String> {
-        for attempt in 0..2 {
-            match Self::begin_once(launch, brief, sink.clone()).await {
-                Ok(started) => return Ok(started),
-                Err(BeginError::McpPreloadFailed) if attempt == 0 => {
-                    eprintln!(
-                        "sikemux core: Antigravity failed to preload {} for {}; retrying once",
-                        crate::launch::tools::TOOLS_SERVER,
-                        launch.agent_id
-                    );
-                    tokio::time::sleep(antigravity::MCP_RETRY_BACKOFF).await;
-                }
-                Err(BeginError::McpPreloadFailed) => {
-                    return Err(antigravity::MCP_PRELOAD_FAILED_ERROR.to_owned());
-                }
-                Err(BeginError::Other(error)) => return Err(error),
-            }
-        }
-        Err(antigravity::MCP_PRELOAD_FAILED_ERROR.to_owned())
+        let sign_in_sink = sink.clone();
+        begin_with_retries(
+            &launch.agent_id,
+            antigravity::MCP_RETRY_BACKOFF,
+            &antigravity::AUTH_RETRY_BACKOFFS,
+            move || sign_in_sink.needs_sign_in(),
+            || Self::begin_once(launch, brief, sink.clone()),
+        )
+        .await
     }
 
     async fn begin_once(
@@ -230,7 +278,21 @@ impl Acp {
         let (session_id, setup) = match opened {
             Ok(opened) => opened,
             Err(Refused::SignIn(said)) if signs_in => {
-                driver.sink.needs_sign_in();
+                // On wake or server restart, an already-authenticated Antigravity session can
+                // hit transient ACP -32000 while OAuth refresh settles. Restart agy and retry
+                // before surfacing a permanent sign-in failure.
+                let retry_transient = driver.antigravity
+                    && (account.is_some()
+                        || launch.resume_id.is_some()
+                        || driver.sink.reloading()
+                        || driver.sink.has_answered());
+                if retry_transient {
+                    process.stop().await;
+                    return Err(BeginError::SignIn(said));
+                }
+                if !sounds_offline(&said) {
+                    driver.sink.needs_sign_in();
+                }
                 return Err(BeginError::Other(said));
             }
             Err(Refused::SignIn(error) | Refused::Other(error)) => {
@@ -322,6 +384,8 @@ impl Acp {
             &acp.kept.setup,
         )? {
             acp.set_mode(mode_id).await?;
+        } else {
+            acp.apply_approval_option(launch.permission_mode).await?;
         }
         acp.apply_saved_choices(launch.model.as_deref(), launch.effort.as_deref())
             .await;
@@ -349,10 +413,22 @@ impl Acp {
             .or(launch.effort);
         self.process.stop().await;
         self.driver.sink.hush();
+        let (prev_baseline, prev_turns) = {
+            let turns = self.driver.turns.locked();
+            (turns.prefix_baseline.clone(), turns.completed_prompt_turns)
+        };
         let brief = self.kept.brief.clone();
-        *self = Self::begin(&launch, brief.as_deref(), self.driver.sink.clone())
+        let reopened = Self::begin(&launch, brief.as_deref(), self.driver.sink.clone())
             .await?
             .0;
+        if prev_baseline.is_some() || prev_turns > 0 {
+            let mut turns = reopened.driver.turns.locked();
+            if let Some(baseline) = prev_baseline {
+                turns.prefix_baseline = Some(baseline);
+            }
+            turns.completed_prompt_turns = prev_turns;
+        }
+        *self = reopened;
         Ok(())
     }
 
@@ -386,18 +462,23 @@ impl Acp {
         if driver.antigravity {
             let offers = servers::offers_sikemux_tools(servers);
             let tools = offers.then(|| driver.sink.tool_instructions()).flatten();
-            let extras: &[&str] = if offers {
-                &[
-                    crate::server::gestures::PERSONALITY,
-                    crate::server::gestures::CHAT_VISUALS,
-                    antigravity::COLLISIONS,
-                ]
-            } else {
-                &[]
-            };
+            let mut labeled_extras: Vec<(&str, &str)> = Vec::new();
+            if offers {
+                if driver.sink.gifs_enabled() {
+                    labeled_extras.push(("personality", crate::server::gestures::PERSONALITY));
+                }
+                labeled_extras.push(("antigravity_collisions", antigravity::COLLISIONS));
+            }
+            let extras: Vec<&str> = labeled_extras.iter().map(|(_, text)| *text).collect();
             let mut ag = serde_json::Map::new();
-            if let Some(append) = Self::antigravity_system_prompt(tools, extras, brief) {
+            if let Some(append) = Self::antigravity_system_prompt(tools, &extras, brief) {
                 ag.insert("systemPrompt".into(), json!({ "append": append }));
+                let fp = PrefixFingerprint::from_antigravity_parts(tools, &labeled_extras, brief);
+                let mut turns = driver.turns.locked();
+                if turns.prefix_baseline.is_none() {
+                    turns.prefix_baseline = fp.clone();
+                }
+                turns.prefix_current = fp;
             }
             if !ag.is_empty() {
                 meta.get_or_insert_with(Meta::new)
@@ -432,7 +513,7 @@ impl Acp {
         Ok((session_id, setup))
     }
 
-    async fn open(
+    pub(super) async fn open(
         driver: &Driver,
         launch: &ChatLaunch,
         brief: Option<&str>,
@@ -478,11 +559,13 @@ impl Acp {
                 Self::open_new(driver, launch, brief, servers).await
             }
             Err(error) => match Refused::of(&error) {
-                Refused::Other(said)
-                    if session_gone(&said)
-                        || (driver.antigravity
-                            && driver.sink.account_moved()
-                            && !sounds_offline(&said)) =>
+                Refused::Other(said) | Refused::SignIn(said) if session_gone(&said) => {
+                    Self::open_new(driver, launch, brief, servers).await
+                }
+                Refused::Other(said) | Refused::SignIn(said)
+                    if driver.antigravity
+                        && driver.sink.account_moved()
+                        && !sounds_offline(&said) =>
                 {
                     Self::open_new(driver, launch, brief, servers).await
                 }
@@ -525,14 +608,21 @@ impl Acp {
         Ok(())
     }
 
-    /// Applies saved model and effort when still offered, skipping stale choices.
+    /// Applies saved model and effort when still offered; for Antigravity, re-resolves stale or
+    /// retired model keys against the live offered catalog instead of leaving the session wedged.
     async fn apply_saved_choices(&mut self, model: Option<&str>, effort: Option<&str>) {
-        if let Some(model) = model.filter(|model| pickers::offers(&self.kept.setup, "model", model))
-        {
+        let chosen_model = if self.driver.antigravity {
+            resolve_antigravity_model(&self.kept.setup, model)
+        } else {
+            model
+                .filter(|model| pickers::offers(&self.kept.setup, "model", model))
+                .map(str::to_owned)
+        };
+        if let Some(model) = chosen_model {
             let applied = if self.kept.model_outside_config {
-                self.set_model(model).await
+                self.set_model(&model).await
             } else {
-                self.set_option("model", model).await
+                self.set_option("model", &model).await
             };
             if let Err(error) = applied {
                 eprintln!("The agent did not take the saved model {model}: {error}");
@@ -595,6 +685,17 @@ impl Acp {
             .await
             .map(drop)
     }
+
+    async fn apply_approval_option(&mut self, mode: PermissionMode) -> Result<(), String> {
+        let target = match mode {
+            PermissionMode::Bypass => "full",
+            PermissionMode::WorkspaceWrite | PermissionMode::Auto => "review",
+        };
+        if pickers::offers(&self.kept.setup, "approvals", target) {
+            self.set_option("approvals", target).await?;
+        }
+        Ok(())
+    }
 }
 
 impl Backend for Acp {
@@ -635,12 +736,13 @@ impl Backend for Acp {
             if !turns.native_compact {
                 return Err("this Antigravity version does not advertise /compact".to_owned());
             }
-            if self.driver.sink.running() || turns.unanswered > 0 || turns.unprompted {
+            if turns.unanswered > 0 || turns.unprompted {
                 return Err("the chat is working".to_owned());
             }
             if turns.compacting {
                 return Ok(());
             }
+            turns.clear_post_compact_drain();
             turns.compacting = true;
         }
         let focus = antigravity_compact_focus(&self.driver.sink.keep_list());
@@ -709,6 +811,8 @@ impl Backend for Acp {
         }
         if let Some(mode_id) = permission_mode_id(&self.launch.provider, mode, &self.kept.setup)? {
             self.set_mode(mode_id).await?;
+        } else {
+            self.apply_approval_option(mode).await?;
         }
         self.launch.permission_mode = mode;
         Ok(())
@@ -819,12 +923,6 @@ impl Backend for Acp {
         if adopted.stale_compacting {
             driver.sink.compaction_over();
         }
-        if let Some((turn, session_id)) = adopted.resume_mid_turn_compact {
-            let resuming = driver.clone();
-            tokio::spawn(async move {
-                resuming.run_mid_turn_compact(turn, session_id).await;
-            });
-        }
         if let Some((turn, end)) = adopted.orphaned_turn {
             let ending = driver.clone();
             tokio::spawn(async move {
@@ -843,5 +941,56 @@ impl Backend for Acp {
 
     fn responder(&self, reply: Asked) -> Respond {
         self.driver.responder(reply)
+    }
+}
+
+fn find_offered_choice(choices: &Value, default_only: bool) -> Option<String> {
+    let list = choices.as_array()?;
+    for choice in list {
+        if let Some(value) = choice
+            .get("value")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+        {
+            if !default_only
+                || choice
+                    .get("isDefault")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+            {
+                return Some(value.to_owned());
+            }
+        }
+        if let Some(nested) = find_offered_choice(&choice["options"], default_only) {
+            return Some(nested);
+        }
+    }
+    None
+}
+
+fn fallback_offered_model(setup: &Value) -> Option<String> {
+    let options =
+        pickers::config_option(setup, |option| option["id"] == "model")?.get("options")?;
+    find_offered_choice(options, true).or_else(|| find_offered_choice(options, false))
+}
+
+/// Resolves which model Antigravity should apply after `session/new` or `session/load`.
+/// Keeps `saved` when offered; when `saved` or the resumed session's current model is
+/// stale/retired while the live catalog is populated, falls back to a live offered model.
+pub(super) fn resolve_antigravity_model(setup: &Value, saved: Option<&str>) -> Option<String> {
+    if let Some(saved) = saved.filter(|model| pickers::offers(setup, "model", model)) {
+        return Some(saved.to_owned());
+    }
+    if !pickers::offers_any(setup, "model") {
+        return None;
+    }
+    let current = pickers::current_choice(setup, "model")
+        .filter(|value| !value.is_empty() && pickers::offers(setup, "model", value));
+    if saved.is_some() {
+        current.or_else(|| fallback_offered_model(setup))
+    } else if current.is_some() {
+        None
+    } else {
+        fallback_offered_model(setup)
     }
 }

@@ -23,7 +23,16 @@ pub fn place(webview: &WKWebView, frame: NSRect, page: Option<NSSize>) {
         )
     };
     let page_size = page.unwrap_or(frame.size);
-    if view.frame().size != frame.size || view.bounds().size != page_size {
+    if !sizes_match(view.frame().size, frame.size) || !sizes_match(view.bounds().size, page_size) {
+        // Drop any bounds scale first so `setFrameSize:` neither inflates bounds
+        // nor looks like a scaled no-op when switching back to Fit at this size.
+        let current_frame = view.frame().size;
+        if !sizes_match(view.bounds().size, current_frame)
+            && current_frame.width > 0.0
+            && current_frame.height > 0.0
+        {
+            view.setBoundsSize(current_frame);
+        }
         // WebKit lays the page out at whatever size its own `setFrameSize:` is
         // given, so it hears the page's size, and the view then takes the
         // smaller frame through NSView's method, which WebKit never sees.

@@ -1,0 +1,72 @@
+# Thoughts: the rail's row above the projects opens a transcript of what the person dumped, each
+# thought with the receipt of where it went. A named project routes by itself after a short
+# hold; one with no project named asks which, and can be kept as a note instead.
+stage 1440 900
+window 1440 900
+prefer themeId aura-noir
+project storefront line-shop
+core openChief {"project":"storefront"}
+project docs shop-site
+core openChief {"project":"docs"}
+settle 6
+click 970,862
+settle 1
+snap thoughts-rail
+click "Thoughts"
+settle 2
+snap thoughts-empty
+click 760,790
+type "@storefront cart totals come out a cent off when a bundle has a discount"
+key enter
+settle 1.5
+snap thoughts-hold
+settle 6
+click 760,790
+type "@docs the refunds page still says 14 days, it is 30 now"
+key enter
+settle 1
+click 555,725
+settle 0.5
+snap thoughts-route-menu
+key escape
+settle 6
+click 760,790
+type "renew the domain before March"
+key enter
+settle 3
+snap thoughts-which-project
+click 608,725
+settle 2
+click 760,790
+type "ask the accountant about the GST filing"
+key enter
+settle 3
+move 476,541 0.3
+settle 0.6
+click 548,541
+move 594,569 0.2
+settle 0.6
+snap thoughts-more-menu
+click "Forward to another project"
+settle 0.8
+snap thoughts-forward-menu
+move 804,596 0.2
+click 804,624
+settle 1
+snap thoughts-forwarded
+settle 5
+move 420,663 0.3
+settle 0.6
+click 478,663
+settle 0.6
+snap thoughts-send-note-menu
+key escape
+settle 0.5
+move 700,300 0.3
+settle 1
+snap thoughts-settled
+click 760,790
+type "the storefront and docs pages disagree on the shipping fee"
+key enter
+settle 3
+snap thoughts-chips

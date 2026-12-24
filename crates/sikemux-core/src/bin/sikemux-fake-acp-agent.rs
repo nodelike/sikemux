@@ -754,7 +754,7 @@ fn handle(agent: &Arc<Agent>, message: Value, sessions: &AtomicU64) {
                 agent.cancelled.store(false, Ordering::Release);
                 let text = prompt_text(&params);
                 let stop_reason = match (text.trim(), scripted_reply(&text)) {
-                    ("context", _) => {
+                    ("context" | "/context", _) => {
                         agent.say(&session_id, "agent_message_chunk", &prompt_all(&params));
                         "end_turn"
                     }

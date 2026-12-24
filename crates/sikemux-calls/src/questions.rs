@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use sikemux_wire::protocol::ChatContext;
 
+pub const ALREADY_ANSWERED: &str = "That question has been answered already";
+
 #[derive(Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AnswerParams {

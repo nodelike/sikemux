@@ -6,16 +6,76 @@ use gpui_kit::{ClickEvent, ElementId, Pixels};
 
 use super::draft::Quoted;
 use super::*;
+use crate::calls::answered::{self, Answered};
 use crate::ui::Clicks;
 use sikemux_view::chat::{
-    ChiefWeek, DeliverableSet, GoalMoment, PageRef, TaskNotice, ToolCall, TriggerFired, REPLY_URI,
+    ChatMessage, ChiefWeek, DeliverableSet, GoalMoment, PageRef, TaskNotice, ToolCall,
+    TriggerFired, WorkDid, WorkKind, REPLY_URI,
 };
+use sikemux_view::prefs::ChatDetail;
 use sikemux_view::slice::SliceState;
 
 use crate::theme::{
     SPACE_0, SPACE_1, SPACE_1H, SPACE_2, SPACE_2H, SPACE_3, SPACE_3H, SPACE_5, TEXT_2XS_H,
     TEXT_3XS_H, TEXT_XS, TEXT_XS_H,
 };
+
+/// A clean one-line peek of a thinking block for the live status bar and collapsed Compact folds.
+pub(super) fn thought_preview(text: &str) -> Option<SharedString> {
+    let plain = sikemux_markdown::words(text);
+    let line = sikemux_base::text::one_line(&plain);
+    if line.is_empty() {
+        return None;
+    }
+    const MAX_CHARS: usize = 88;
+    let clipped = if line.chars().count() > MAX_CHARS {
+        let head: String = line.chars().take(MAX_CHARS - 1).collect();
+        format!("{}…", head.trim_end())
+    } else {
+        line
+    };
+    Some(SharedString::from(clipped))
+}
+
+/// Where the work of the turn still running starts: the agent's rows at the end of the chat
+/// that no fold has taken yet, back to where the agent began them.
+pub(super) fn live_from(rows: &[ChatRow], running: bool) -> Option<usize> {
+    if !running {
+        return None;
+    }
+    let mut from = rows.len();
+    while let Some(message) = from
+        .checked_sub(1)
+        .and_then(|at| rows.get(at))
+        .map(|row| &row.message)
+    {
+        if message.role != ChatRole::Assistant || message.fold.is_some() || message.team.is_some() {
+            break;
+        }
+        from -= 1;
+        if message.opens_turn.is_some() {
+            break;
+        }
+    }
+    (from < rows.len()).then_some(from)
+}
+
+/// Parts tucked while an agent is actively streaming in `Quiet` mode until the reader clicks the
+/// live bar to expand them (replies, artifacts, failures, and system dividers always stay visible).
+pub(super) fn tucked_while_live(part: &ChatPart) -> bool {
+    matches!(
+        part,
+        ChatPart::Thought { .. }
+            | ChatPart::Tool {
+                page: None,
+                deliverables: None,
+                app: None,
+                gif: None,
+                failure: None,
+                ..
+            }
+    )
+}
 
 /// The chat's looks with what the reader has open, for drawing its rows once.
 pub(super) struct Drawn<'a> {
@@ -45,10 +105,22 @@ pub(super) fn row(
     let Some(row) = rows.get(ix) else {
         return div().into_any_element();
     };
+    let detail = super::detail::current(cx);
+    let quiet = detail == ChatDetail::Quiet;
     let message = &row.message;
     let user = message.role == ChatRole::User;
+    // Only a quiet stretch folds what woke the agent, and its trace says it in the row's place.
+    if user && message.fold.is_some() {
+        return div()
+            .children(earlier_lost(ix, looks, cx))
+            .into_any_element();
+    }
+    let stretch = (message.fold.as_ref())
+        .and_then(|fold| looks.reading.row_index.stretch(rows, fold).map(|_| fold));
     let team = message.team.as_ref();
-    let team_open = team.is_some_and(|team| looks.reading.team_open(&team.id));
+    let team_default_open = detail == ChatDetail::Full;
+    let team_open =
+        team.is_some_and(|team| looks.reading.team_open_with(&team.id, team_default_open));
     let before = ix.checked_sub(1).and_then(|at| rows.get(at));
     let from_here = rows.get(ix..).unwrap_or_default();
     let opens_run = team.filter(|team| {
@@ -72,13 +144,32 @@ pub(super) fn row(
             .children(team_head)
             .into_any_element();
     }
-    // A run folds a turn's work with it, so its rows show whole once it is open.
-    let fold = message.fold.as_ref().filter(|_| team.is_none());
-    let folded = fold.is_some_and(|fold| !looks.reading.opened.contains(&fold.id));
+    // Only Quiet tucks a turn behind an outer `Worked for Ns` curtain; Compact and Full show each
+    // thinking block and tool run individually at its own fold level. A quiet stretch stays
+    // folded in all three, its work said by its trace.
+    let fold = message
+        .fold
+        .as_ref()
+        .filter(|_| team.is_none() && (quiet || stretch.is_some()));
+    // The work of the turn still running folds like a finished turn's, behind the line that
+    // says what the agent is doing, until the reader opens it.
+    let live = live_from(rows, looks.reading.running.get())
+        .filter(|from| quiet && team.is_none() && ix >= *from);
+    let folded = quiet
+        && match fold {
+            Some(fold) => !looks.reading.opened.contains(&fold.id),
+            None => live.is_some() && !looks.reading.live_open,
+        };
+    let live_head = (live == Some(ix) && looks.reading.live_work.is_some())
+        .then(|| looks.reading.live_head.clone())
+        .flatten();
     let opens = fold.filter(|fold| {
-        before.is_none_or(|before| {
-            (before.message.fold.as_ref()).is_none_or(|before| before.id != fold.id)
-        })
+        quiet
+            && !user
+            && (message.id == fold.id
+                || before.is_none_or(|before| {
+                    (before.message.fold.as_ref()).is_none_or(|before| before.id != fold.id)
+                }))
     });
     let work_shown = if user || team_open {
         1.
@@ -94,11 +185,12 @@ pub(super) fn row(
     };
     let mut segments: Vec<(bool, Vec<&ChatPart>)> = Vec::new();
     for (index, part) in message.parts.iter().enumerate() {
-        let tucked = match team {
-            Some(team) => !team.shown.contains(&(index as u64)),
-            None => fold.is_some_and(|fold| !fold.shown.contains(&(index as u64))),
+        let tucked = match (team, fold) {
+            (Some(team), _) => !team.shown.contains(&(index as u64)),
+            (None, Some(fold)) => !fold.shown.contains(&(index as u64)),
+            (None, None) => live.is_some() && tucked_while_live(part),
         };
-        if tucked && work_shown <= 0. {
+        if tucked && (stretch.is_some() || work_shown <= 0.) {
             continue;
         }
         match segments.last_mut() {
@@ -106,7 +198,6 @@ pub(super) fn row(
             _ => segments.push((tucked, vec![part])),
         }
     }
-    let live = ix + 1 == rows.len() && looks.reading.running.get();
     let follows_own = user && before.is_some_and(plainly_sent);
     let followed_by_own = user && rows.get(ix + 1).is_some_and(plainly_sent);
     let summed = if user {
@@ -114,45 +205,86 @@ pub(super) fn row(
     } else {
         motion::fold_share(
             SharedString::from(format!("work-line:{}", message.id)),
-            opens.is_some(),
+            opens.is_some() || live_head.is_some(),
             window,
             cx,
         )
     };
     let summary = opens
         .filter(|_| summed > 0.)
-        .map(|fold| work(fold, !folded, looks, cx))
+        .map(|fold| {
+            let stretch = looks.reading.row_index.stretch(rows, fold);
+            work(fold, stretch, !folded, looks, cx)
+        })
         .map(|line| {
             let key = format!("work-line-slot:{}", message.id);
             tucked(key, summed, false, vec![line], window, cx)
         });
-    let whole_row_tucked =
-        summary.is_none() && !segments.is_empty() && segments.iter().all(|(tucked, _)| *tucked);
-    let last_segment = segments.len().saturating_sub(1);
+    let whole_row_tucked = summary.is_none()
+        && live_head.is_none()
+        && !segments.is_empty()
+        && segments.iter().all(|(tucked, _)| *tucked);
+    let word = word_column(rows, ix);
+    let says_something = |group: &Shown| match group {
+        Shown::Part(part @ ChatPart::Text { .. }) if !user => {
+            let restored = looks
+                .reading
+                .opened
+                .contains(&left_out_key(row))
+                .then(|| row.restored(part.id()))
+                .flatten();
+            restored
+                .or_else(|| row.doc(part.id()))
+                .is_some_and(|doc| !doc.markdown.blocks().is_empty())
+        }
+        _ => true,
+    };
+    let segments: Vec<(bool, Option<String>, Vec<Shown>)> = (segments.into_iter())
+        .map(|(tucked_away, shown)| {
+            let first = shown.first().map(|part| part.id().to_owned());
+            let mut groups = runs(shown.into_iter(), fold.is_some() && !tucked_away);
+            groups.retain(says_something);
+            (tucked_away, first, groups)
+        })
+        .collect();
+    let traces: Vec<bool> = (segments.iter())
+        .flat_map(|(_, _, groups)| groups)
+        .map(|group| matches!(group, Shown::Trace(_)))
+        .collect();
+    let under_line = summary.is_some() || live_head.is_some();
+    let away = |message: &ChatMessage, at: usize, part: &ChatPart| {
+        let at = at as u64;
+        match (&message.team, &message.fold) {
+            (Some(team), _) => !team_open && !team.shown.contains(&at),
+            (None, Some(fold)) => folded && !fold.shown.contains(&at),
+            (None, None) => folded && tucked_while_live(part),
+        }
+    };
+    // How the trace at `at` among the row's groups meets the ones around it, here or in the
+    // rows before and after.
+    let meets = |at: usize| {
+        let traced = |at: Option<usize>| at.and_then(|at| traces.get(at)).copied();
+        let last = at + 1 == traces.len();
+        trace::Meets {
+            above: match traced(at.checked_sub(1)) {
+                Some(more) => more.then_some(PART_GAP / 2.),
+                None if under_line => Some(PART_GAP),
+                None => trace_joins(rows, ix, false, &away).then_some(ROW_PAD),
+            },
+            below: match traced(Some(at + 1)) {
+                Some(more) => more.then_some(PART_GAP / 2.),
+                None => trace_joins(rows, ix, true, &away).then_some(ROW_PAD),
+            },
+            live: last && looks.reading.running.get() && ix + 1 == rows.len(),
+        }
+    };
     let mut parts: Vec<AnyElement> = Vec::new();
-    for (at_segment, (tucked_away, shown)) in segments.into_iter().enumerate() {
-        let first = shown.first().map(|part| part.id().to_owned());
-        let groups = runs(shown.into_iter(), fold.is_some() && !tucked_away);
-        let count = groups.len();
-        let live = live && at_segment == last_segment;
-        let mut drawn = Vec::with_capacity(count);
-        for (at, group) in groups.into_iter().enumerate() {
-            if let Shown::Part(part @ ChatPart::Text { .. }) = &group {
-                if !user {
-                    let restored = looks
-                        .reading
-                        .opened
-                        .contains(&left_out_key(row))
-                        .then(|| row.restored(part.id()))
-                        .flatten();
-                    if restored
-                        .or_else(|| row.doc(part.id()))
-                        .is_none_or(|doc| doc.markdown.blocks().is_empty())
-                    {
-                        continue;
-                    }
-                }
-            }
+    let mut at = 0;
+    for (tucked_away, first, groups) in segments {
+        let mut drawn = Vec::with_capacity(groups.len());
+        for group in groups {
+            let here = at;
+            at += 1;
             drawn.push(match group {
                 Shown::Part(ChatPart::Notice { notice, .. })
                     if let Some(card) = notice
@@ -160,22 +292,16 @@ pub(super) fn row(
                         .as_deref()
                         .and_then(|session| card_of(rows, &looks.reading.row_index, session)) =>
                 {
-                    self::subagent(card, pen, looks, window, cx)
+                    self::subagent(card, looks, cx)
                 }
                 Shown::Part(part @ ChatPart::Text { .. }) if !drawn.is_empty() && !user => div()
                     .pt(SPACE_2H)
                     .child(self::part(row, part, user, pen, looks, window, cx))
                     .into_any_element(),
                 Shown::Part(part) => self::part(row, part, user, pen, looks, window, cx),
-                Shown::Run(calls) => tools::run(
-                    &row.message.id,
-                    &calls,
-                    &row.message.named,
-                    live && at + 1 == count,
-                    looks,
-                    window,
-                    cx,
-                ),
+                Shown::Trace(work) => {
+                    trace::block(row, &work, meets(here), word, pen, looks, window, cx)
+                }
                 Shown::Sent(part, call) => {
                     sent_letter(row, part.id(), call, pen, looks, window, cx)
                 }
@@ -190,26 +316,53 @@ pub(super) fn row(
             continue;
         }
         let key = format!("work-parts:{}:{}", message.id, first.unwrap_or_default());
-        parts.push(tucked(key, work_shown, folded, drawn, window, cx));
+        parts.push(tucked_work(key, work_shown, folded, drawn, window, cx));
+    }
+    let wake = stretch
+        .filter(|_| work_shown > 0.)
+        .and_then(|fold| Some((fold, looks.reading.row_index.wake(rows, fold, &message.id)?)));
+    let said = !parts.is_empty();
+    // The rail runs unbroken from one wake's row into the next, so a row gives up its own
+    // space above and below where a wake takes its place.
+    let leads = wake.is_some() && summary.is_none();
+    let trails = wake.is_some_and(|(_, (_, _, last))| !last) && !said;
+    let trace_alone = leads && !said;
+    if let Some((fold, (wake, first, last))) = wake {
+        let width =
+            (pen.width()).map(|width| width.min(super::column::rows(cx)) - px(2. * ROW_SIDE));
+        let ends = last || said;
+        let drawn = stretch::wake(
+            rows,
+            ix,
+            fold,
+            (wake, first, ends),
+            width,
+            looks,
+            window,
+            cx,
+        );
+        let drawn = match trace_alone {
+            true => drawn,
+            false => {
+                let key = format!("work-trace:{}", message.id);
+                let slot = tucked(key, work_shown, folded, vec![drawn], window, cx);
+                div()
+                    .min_w_0()
+                    .when(summary.is_some(), |slot| slot.mt(px(-11.)))
+                    .child(slot)
+                    .into_any_element()
+            }
+        };
+        parts.insert(0, drawn);
     }
     let carried = !message.attachments.is_empty() || !message.context.is_empty();
-    let lost = (ix == 0 && looks.reading.earlier_lost).then(|| {
-        div()
-            .w_full()
-            .pt(SPACE_3)
-            .pb(SPACE_2)
-            .flex()
-            .justify_center()
-            .child(
-                ui::text(
-                    t!("Earlier messages are no longer kept."),
-                    TEXT_XS,
-                    FontWeight::NORMAL,
-                )
-                .text_color(Tokens::get(cx).text_tertiary),
-            )
-    });
-    if parts.is_empty() && message.letters.is_empty() && summary.is_none() && !carried {
+    let lost = earlier_lost(ix, looks, cx);
+    if parts.is_empty()
+        && message.letters.is_empty()
+        && summary.is_none()
+        && live_head.is_none()
+        && !carried
+    {
         return div().children(lost).into_any_element();
     }
     let lettered = !message.letters.is_empty();
@@ -305,11 +458,16 @@ pub(super) fn row(
                     .flex_col()
                     .gap(px(PART_GAP))
                     .min_w_0()
+                    .children(live_head)
                     .children(summary)
                     .children(parts)
                     .children(left_out(row, looks, cx)),
             )
-            .children(meta::line(rows, ix, &group, looks, cx))
+            .children(
+                (stretch.is_none() || said)
+                    .then(|| meta::line(rows, ix, &group, looks, cx))
+                    .flatten(),
+            )
     };
     let user = user && !lettered;
     let ended = shown::ended_at(
@@ -350,7 +508,9 @@ pub(super) fn row(
                             .flex()
                             .justify_end()
                     } else {
-                        row.py(px(5.))
+                        let given_up = ROW_PAD * (1. - work_shown);
+                        row.pt(px(if leads { given_up } else { ROW_PAD }))
+                            .pb(px(if trails { given_up } else { ROW_PAD }))
                     }
                 })
                 .when(ix == 0 && !looks.reading.earlier_lost, |row| {
@@ -359,7 +519,7 @@ pub(super) fn row(
                 .child(content),
         )
         .children(after);
-    if !whole_row_tucked {
+    if !whole_row_tucked && !trace_alone {
         return drawn.into_any_element();
     }
     let key = SharedString::from(format!("work-row:{}", message.id));
@@ -367,6 +527,26 @@ pub(super) fn row(
         true => motion::folding_away(key, work_shown, drawn, window, cx),
         false => motion::folded(key, work_shown, drawn, window, cx),
     }
+}
+
+/// The line over the first row once the chat no longer keeps what came before it.
+fn earlier_lost(ix: usize, looks: &Drawn, cx: &App) -> Option<Div> {
+    (ix == 0 && looks.reading.earlier_lost).then(|| {
+        div()
+            .w_full()
+            .pt(SPACE_3)
+            .pb(SPACE_2)
+            .flex()
+            .justify_center()
+            .child(
+                ui::text(
+                    t!("Earlier messages are no longer kept."),
+                    TEXT_XS,
+                    FontWeight::NORMAL,
+                )
+                .text_color(Tokens::get(cx).text_tertiary),
+            )
+    })
 }
 
 /// A message the person sent themselves, as opposed to letters or a trigger's prompt.
@@ -393,9 +573,39 @@ pub(super) const LATEST_RISE: f32 = 6.;
 
 pub(super) const PART_GAP: f32 = 10.;
 
+/// The space over and under what an agent's row holds.
+const ROW_PAD: f32 = 5.;
+
 /// Parts a finished turn folds away, drawn `shown` of the way open; the gap after them folds
 /// with them, so nothing below moves once they are gone.
 pub(super) fn tucked(
+    key: String,
+    shown: f32,
+    closing: bool,
+    parts: Vec<AnyElement>,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    tucked_below(0., key, shown, closing, parts, window, cx)
+}
+
+/// Work tucked under the line it folds behind. Its slot holds the gap between them too, so the
+/// rail that hangs from the line is there from the first frame it opens.
+fn tucked_work(
+    key: String,
+    shown: f32,
+    closing: bool,
+    parts: Vec<AnyElement>,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    tucked_below(PART_GAP, key, shown, closing, parts, window, cx)
+}
+
+/// `parts` in a slot that opens and closes, which also holds the `above` it stands clear of
+/// what is over it.
+fn tucked_below(
+    above: f32,
     key: String,
     shown: f32,
     closing: bool,
@@ -408,6 +618,7 @@ pub(super) fn tucked(
         .flex()
         .flex_col()
         .gap(px(PART_GAP))
+        .pt(px(above))
         .pb(px(PART_GAP))
         .min_w_0()
         .children(parts);
@@ -417,7 +628,8 @@ pub(super) fn tucked(
     };
     div()
         .min_w_0()
-        .mb(px(-PART_GAP))
+        .mt(px(-above))
+        .mb(px(above * (1. - shown) - PART_GAP))
         .child(slot)
         .into_any_element()
 }
@@ -462,7 +674,8 @@ fn trigger_letter(
     }
     let id = SharedString::from(format!("{}:{}", row.message.id, letter_doc(ix)));
     let key = format!("fired:{id}");
-    let open = looks.reading.opened.contains(&key);
+    let default_open = super::detail::current(cx) == ChatDetail::Full;
+    let open = looks.reading.fold_open(&key, default_open);
     let says = vec![
         ui::icon(Icon::Timer, 13.)
             .text_color(Tokens::get(cx).cmd)
@@ -473,7 +686,7 @@ fn trigger_letter(
             .child(trigger.title.clone())
             .into_any_element(),
     ];
-    let line = fold_toggle(&key, open, says, looks).min_w_0();
+    let line = fold_toggle_with(&key, open, default_open, says, looks).min_w_0();
     let opened = unfolding(&key, open, window, cx, |window, cx| {
         let prompt = row.doc(&letter_doc(ix)).map(|doc| {
             let look = looks.styles.borrow().user.clone();
@@ -501,7 +714,7 @@ fn trigger_letter(
 }
 
 /// What a line the reader opens by `key` holds, while any of it shows.
-fn unfolding(
+pub(super) fn unfolding(
     key: &str,
     open: bool,
     window: &mut Window,
@@ -535,7 +748,7 @@ fn sent_letter(
     let (toggle, toggled) = (team::holding(looks), key.clone());
     let to = tools::agents_reached(&call.row, &row.message.named, TEXT_XS_H, looks, cx)
         .unwrap_or_else(|| {
-            let to = div().flex_none().child(call.row.target.clone());
+            let to = div().min_w_0().truncate().child(call.row.target.clone());
             vec![to.into_any_element()]
         });
     let line = team::line(&key, open, looks)
@@ -928,7 +1141,11 @@ pub(super) fn letters(
         .children(drawn)
 }
 
-/// A run of answers to one agent's questions, drawn as one thread with the files each carried.
+/// How large a picture sent with an answer draws at most, at its own shape.
+const SENT_PICTURE: (f32, f32) = (192., 108.);
+
+/// A run of answers to one agent's questions as one card: each question on a line with what the
+/// person said under it, and the whole question in the line's place once opened.
 fn answer_thread(
     row: &ChatRow,
     answers: &[AgentLetter],
@@ -939,76 +1156,156 @@ fn answer_thread(
     cx: &mut App,
 ) -> AnyElement {
     let t = Tokens::get(cx).clone();
-    let Some(asker) = answers.first() else {
-        return div().into_any_element();
+    let key = format!("answer-ask:{}:{first}", row.message.id);
+    let default_open = super::detail::current(cx) == ChatDetail::Full;
+    let open = looks.reading.fold_open(&key, default_open);
+    let toggle = {
+        let (reader, key) = (looks.reader.clone(), key.clone());
+        Rc::new(move |cx: &mut App| {
+            reader.update(cx, |reading, cx| {
+                reading.toggle_fold(&key, default_open);
+                cx.notify();
+            });
+        })
     };
-    let texts: Vec<&str> = answers
-        .iter()
-        .map(|letter| letter.question.as_str())
-        .collect();
-    let base = looks.styles.borrow().user.clone();
-    let look = Rc::new(Style {
-        line_height: 1.6,
-        gap: px(8.),
-        ..(*base).clone()
-    });
-    let look = attach::with_agent_chips(
-        look,
-        &texts,
-        &row.message.named,
-        &looks.agent,
-        &looks.bench,
-        window,
-        cx,
-    );
-    let answered: Vec<Answered> = answers
-        .iter()
-        .enumerate()
+    let label = if open {
+        t!("Hide question")
+    } else {
+        t!("Show question")
+    };
+    let ink = t.text_primary;
+    let folds = div()
+        .id(SharedString::from(format!("toggle:{key}")))
+        .flex_none()
+        .h(px(20.))
+        .pl(SPACE_2)
+        .flex()
+        .items_center()
+        .gap(SPACE_1H)
+        .text_color(t.text_tertiary)
+        .cursor_pointer()
+        .hover(move |style| style.text_color(ink))
+        .role(gpui::Role::Button)
+        .aria_label(label)
+        .test_support()
+        .clicks({
+            let toggle = toggle.clone();
+            move |_, _, cx| toggle(cx)
+        })
+        .children((row.message.sent_at.and_then(meta::clock)).map(|when| answered::clock(when, &t)))
+        .child(motion::turn(
+            format!("{key}:chevron"),
+            motion::fold_angle(open),
+            motion::DETAIL_FOLD,
+            ui::icon(Icon::Chevron, 9.),
+        ));
+    let mut folds = Some(folds);
+    let mut look = None;
+
+    let answered = (answers.iter().enumerate())
         .map(|(at, letter)| {
-            let files: Vec<AnyElement> = letter
-                .attachments
-                .iter()
-                .enumerate()
+            let fold = format!("{key}:{at}");
+            let line = sikemux_base::text::one_line(&sikemux_markdown::words(&letter.question));
+            let folded = unfolding(&format!("{fold}:line"), !open, window, cx, |_, _| {
+                let toggle = toggle.clone();
+                div().child(
+                    answered::asked_line(line, &t)
+                        .id(SharedString::from(format!("line:{fold}")))
+                        .cursor_pointer()
+                        .clicks(move |_, _, cx| toggle(cx)),
+                )
+            });
+            let whole = unfolding(&fold, open, window, cx, |window, cx| {
+                let look = look.get_or_insert_with(|| {
+                    let texts: Vec<&str> = (answers.iter())
+                        .map(|letter| letter.question.as_str())
+                        .collect();
+                    let base = looks.styles.borrow().user.clone();
+                    let look = Rc::new(Style {
+                        line_height: 1.6,
+                        gap: px(8.),
+                        ..(*base).clone()
+                    });
+                    attach::with_agent_chips(
+                        look,
+                        &texts,
+                        &row.message.named,
+                        &looks.agent,
+                        &looks.bench,
+                        window,
+                        cx,
+                    )
+                });
+                let doc_key = question_doc(first + at);
+                let id = SharedString::from(format!("{}:{doc_key}", row.message.id));
+                div().w_full().pb(SPACE_2).child(match row.doc(&doc_key) {
+                    Some(doc) => pen.markdown_with(look, id, &doc.markdown, window, cx),
+                    None => div().child(letter.question.clone()).into_any_element(),
+                })
+            });
+            let asker = (letter.agent_id != looks.agent).then(|| {
+                div()
+                    .text_size(crate::theme::ui_text(TEXT_XS))
+                    .text_color(t.text_tertiary)
+                    .child(format!("@{}", letter.name))
+            });
+            let asked = div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .items_start()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .children(asker)
+                        .children(folded)
+                        .children(whole),
+                )
+                .children(folds.take());
+            let words = letter.text.trim();
+            let said = (!words.is_empty()).then(|| {
+                answered::said(words.to_owned(), &t)
+                    .when(!open, |said| said.line_clamp(3).text_ellipsis())
+                    .into_any_element()
+            });
+            let files = (letter.attachments.iter().enumerate())
                 .map(|(index, path)| {
                     let id = format!("{}:{}:{index}", row.message.id, letter_doc(first + at));
                     let path = PathBuf::from(path);
-                    let bench = looks.bench.clone();
-                    let open = move |path, window: &mut Window, cx: &mut App| {
-                        bench
-                            .update(cx, |bench, cx| bench.show_picture(path, window, cx))
-                            .ok();
-                    };
                     match attach::is_image(&path) {
-                        true => attach::thumbnail(id, path, open, &t),
+                        true => crate::picture::thumb(
+                            SharedString::from(id),
+                            crate::picture::Picture::File(path),
+                            px(SENT_PICTURE.0),
+                            px(SENT_PICTURE.1),
+                            looks.bench.clone(),
+                            looks.quiet,
+                            None,
+                            cx,
+                        )
+                        .into_any_element(),
                         false => attach::file_pill(id, path, looks.file_pressed(), &t, cx),
                     }
                 })
                 .collect();
-            let doc_key = question_doc(first + at);
-            let id = SharedString::from(format!("{}:{doc_key}", row.message.id));
-            let question = match row.doc(&doc_key) {
-                Some(doc) => pen.markdown_with(&look, id, &doc.markdown, window, cx),
-                None => div().child(letter.question.clone()).into_any_element(),
-            };
             Answered {
-                question,
-                answer: &letter.text,
+                mark: looks.mark_of(&letter.agent_id, &letter.cli, 14., cx),
+                asked: asked.into_any_element(),
+                said,
                 files,
             }
         })
         .collect();
-    answered_questions(
-        looks.mark_of(&asker.agent_id, &asker.cli, questions::ASKER_MARK, cx),
-        (asker.agent_id != looks.agent).then_some(asker.name.as_str()),
-        answered,
-        looks,
-    )
-    .into_any_element()
+    answered::card(answered, &t).into_any_element()
 }
 
 pub(super) enum Shown<'a> {
     Part(&'a ChatPart),
-    Run(Vec<&'a ChatPart>),
+    /// Thoughts and calls one after another, drawn as one trace.
+    Trace(Vec<&'a ChatPart>),
     Sent(&'a ChatPart, &'a ToolCall),
     /// Pages the agent showed, from the part named on.
     Tabs(&'a str, Vec<&'a PageRef>),
@@ -1016,9 +1313,9 @@ pub(super) enum Shown<'a> {
     Files(&'a str, &'a DeliverableSet),
 }
 
-/// A message's parts with each run of tool calls together, and pages shown one after another
-/// in one frame. With `apart`, a message sent to another agent stands out of its run.
-fn runs<'a>(parts: impl Iterator<Item = &'a ChatPart>, apart: bool) -> Vec<Shown<'a>> {
+/// A message's parts with each run of work together as one trace, and pages shown one after
+/// another in one frame. With `apart`, a message sent to another agent stands out of its trace.
+pub(super) fn runs<'a>(parts: impl Iterator<Item = &'a ChatPart>, apart: bool) -> Vec<Shown<'a>> {
     let mut shown = Vec::new();
     for part in parts {
         match (part, shown.last_mut()) {
@@ -1049,28 +1346,109 @@ fn runs<'a>(parts: impl Iterator<Item = &'a ChatPart>, apart: bool) -> Vec<Shown
                 },
                 _,
             ) => shown.push(Shown::Files(part.id(), set)),
-            (
-                ChatPart::Tool {
-                    page: None,
-                    gif: None,
-                    app: None,
-                    ..
-                },
-                Some(Shown::Run(calls)),
-            ) => calls.push(part),
-            (
-                ChatPart::Tool {
-                    page: None,
-                    gif: None,
-                    app: None,
-                    ..
-                },
-                _,
-            ) => shown.push(Shown::Run(vec![part])),
+            (part, Some(Shown::Trace(work))) if traced(part) => work.push(part),
+            (part, _) if traced(part) => shown.push(Shown::Trace(vec![part])),
             _ => shown.push(Shown::Part(part)),
         }
     }
     shown
+}
+
+/// Whether a part is a line of the trace: a thought, or a call with nothing of its own to show
+/// in the chat.
+fn traced(part: &ChatPart) -> bool {
+    matches!(
+        part,
+        ChatPart::Thought { .. }
+            | ChatPart::Tool {
+                page: None,
+                gif: None,
+                app: None,
+                ..
+            }
+    )
+}
+
+/// Whether the trace row `ix` ends on runs into the next row of its turn that draws anything,
+/// or with `down` false, whether the one it starts with runs on from the row before. `away`
+/// says which parts are folded out of sight.
+fn trace_joins(
+    rows: &[ChatRow],
+    ix: usize,
+    down: bool,
+    away: &impl Fn(&ChatMessage, usize, &ChatPart) -> bool,
+) -> bool {
+    let same_turn = |above: &ChatMessage, below: &ChatMessage| {
+        above.role == ChatRole::Assistant
+            && below.role == ChatRole::Assistant
+            && above.meta.is_none()
+            && below.opens_turn.is_none()
+            && above.fold.as_ref().map(|fold| &fold.id) == below.fold.as_ref().map(|fold| &fold.id)
+            && above.team.as_ref().map(|team| &team.id) == below.team.as_ref().map(|team| &team.id)
+    };
+    // Whether what a row draws nearest to row `ix` is a trace, if it draws anything.
+    let traced_edge = |message: &ChatMessage| {
+        let mut drawn = (message.parts.iter().enumerate()).filter(|&(at, part)| match part {
+            ChatPart::Thought { text, .. } | ChatPart::Text { text, .. }
+                if text.trim().is_empty() =>
+            {
+                false
+            }
+            part => !away(message, at, part),
+        });
+        let (at, part) = if down {
+            drawn.next()
+        } else {
+            drawn.next_back()
+        }?;
+        let apart = (message.fold.as_ref()).is_some_and(|fold| fold.shown.contains(&(at as u64)));
+        let group = runs(std::iter::once(part), apart).pop();
+        Some(matches!(group, Some(Shown::Trace(_))))
+    };
+    let mut near = ix;
+    loop {
+        let far = if down {
+            near.checked_add(1)
+        } else {
+            near.checked_sub(1)
+        };
+        let beside =
+            far.and_then(|far| Some((far, &rows.get(near)?.message, &rows.get(far)?.message)));
+        let Some((far, here, beside)) = beside else {
+            return false;
+        };
+        let (above, below) = if down { (here, beside) } else { (beside, here) };
+        if !same_turn(above, below) {
+            return false;
+        }
+        if let Some(traced) = traced_edge(beside) {
+            return traced;
+        }
+        near = far;
+    }
+}
+
+/// The column the calls' words get in the trace row `ix` is part of: cut for the longest
+/// across its turn's rows, so what the calls were about starts on one line down the turn.
+fn word_column(rows: &[ChatRow], ix: usize) -> f32 {
+    /// Far enough either way for a long turn, and no further for one that never ends.
+    const REACH: usize = 48;
+    fn turn(row: &ChatRow) -> Option<&str> {
+        row.message.fold.as_ref().map(|fold| fold.id.as_str())
+    }
+    let own = rows.get(ix).and_then(turn);
+    let same = |row: &&ChatRow| row.message.role == ChatRole::Assistant && turn(row) == own;
+    let before = rows.get(..ix).unwrap_or_default().iter().rev();
+    let after = rows.get(ix..).unwrap_or_default().iter();
+    let turn_rows = (before.take(REACH).take_while(same)).chain(after.take(REACH).take_while(same));
+    trace::word_column(
+        turn_rows
+            .flat_map(|row| &row.message.parts)
+            .filter_map(|part| match part {
+                ChatPart::Tool { tool, .. } => Some(tools::word(&tool.row).chars().count()),
+                _ => None,
+            }),
+    )
 }
 
 /// Where a goal began, passed a step or ended, as a milestone: its state in its colour, its
@@ -1093,14 +1471,7 @@ fn goal_marker(notice: &AgentNotice, looks: &Drawn, cx: &App) -> AnyElement {
         true => notice.title.clone(),
         false => goal.name.clone(),
     };
-    div()
-        .h(px(36.))
-        .my(SPACE_1H)
-        .flex()
-        .items_center()
-        .gap(px(9.))
-        .min_w_0()
-        .text_size(crate::theme::ui_text(TEXT_XS_H))
+    notice_box(looks)
         .child(crate::ui::slice_state::state_mark(state, cx))
         .child(
             div()
@@ -1133,42 +1504,122 @@ fn goal_marker(notice: &AgentNotice, looks: &Drawn, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
-/// The line a finished turn folds behind: who worked, for how long, with how many tool calls.
-pub(super) fn work(fold: &WorkFold, open: bool, looks: &Drawn, cx: &App) -> AnyElement {
-    let worked = match (fold.thought, fold.took) {
-        (true, None) => t!("Thought").to_owned(),
-        (false, None) => t!("Worked").to_owned(),
-        (true, Some(took)) => t!("Thought for {time}", time = crate::ui::time::took(took)),
-        (false, Some(took)) => t!("Worked for {time}", time = crate::ui::time::took(took)),
+/// The line a finished turn folds behind: the agent's mark, how long it worked and what it
+/// did, over a hairline. A quiet stretch also says how many times it woke, and how many of
+/// those were messages.
+pub(super) fn work(
+    fold: &WorkFold,
+    stretch: Option<&WorkStretch>,
+    open: bool,
+    looks: &Drawn,
+    cx: &App,
+) -> AnyElement {
+    let took = stretch.map_or(fold.took, |stretch| stretch.took);
+    let time = took.and_then(trace::took);
+    let worked = match (fold.stopped, fold.thought && stretch.is_none(), time) {
+        (true, _, None) => t!("Stopped").to_owned(),
+        (true, _, Some(time)) => t!("Stopped after {time}", time = time),
+        (false, true, None) => t!("Thought").to_owned(),
+        (false, false, None) => t!("Worked").to_owned(),
+        (false, true, Some(time)) => t!("Thought for {time}", time = time),
+        (false, false, Some(time)) => t!("Worked for {time}", time = time),
     };
-    let calls = (fold.calls > 0).then(|| match fold.calls {
-        1 => t!("· 1 tool call").to_owned(),
-        calls => t!("· {calls} tool calls", calls = calls),
-    });
-    let aria = SharedString::from(calls.clone().unwrap_or_else(|| worked.clone()));
-    let toggle = fold_toggle(
-        &fold.id,
-        open,
-        vec![
-            looks.mark_of(&looks.agent, &looks.provider, 17., cx),
-            worked.into_any_element(),
-        ]
-        .into_iter()
-        .chain(calls.map(IntoElement::into_any_element))
-        .collect(),
-        looks,
-    )
-    .role(gpui::Role::Button)
-    .aria_label(aria)
-    .test_support();
+    let did = match stretch {
+        Some(stretch) => did_said(&stretch.did, stretch.calls),
+        None => did_said(&fold.did, fold.calls),
+    };
+    let messages = match stretch.map_or(0, |stretch| stretch.messages) {
+        0 => None,
+        1 => Some(t!("1 message").to_owned()),
+        messages => Some(t!("{messages} messages", messages = messages)),
+    };
+    let counted: Vec<String> = (stretch.map(stretch::wakes_said).into_iter())
+        .chain(did)
+        .chain(messages)
+        .collect();
+    let aria = SharedString::from(counted.first().unwrap_or(&worked).clone());
+    let says = [
+        line_slot(looks.mark_of(&looks.agent, &looks.provider, LINE_SLOT, cx)),
+        worked.into_any_element(),
+    ]
+    .into_iter()
+    .chain((counted.into_iter()).map(|counted| format!("· {counted}").into_any_element()))
+    .collect();
+    let toggle = fold_toggle(&fold.id, open, says, looks)
+        .role(gpui::Role::Button)
+        .aria_label(aria)
+        .test_support();
+    line_ruled(toggle, looks.rule).into_any_element()
+}
+
+/// What a turn did, as its line says it: its first two kinds of work in words, and how many
+/// calls more; a count of calls alone where none of them has a kind worth naming.
+fn did_said(did: &[WorkDid], calls: u64) -> Option<String> {
+    let named: Vec<String> = (did.iter())
+        .filter_map(|did| {
+            let count = did.count;
+            Some(match (did.kind, count) {
+                (WorkKind::Edited, 1) => t!("edited 1 file").to_owned(),
+                (WorkKind::Edited, _) => t!("edited {count} files", count = count),
+                (WorkKind::Ran, 1) => t!("ran 1 command").to_owned(),
+                (WorkKind::Ran, _) => t!("ran {count} commands", count = count),
+                (WorkKind::Read, 1) => t!("read 1 file").to_owned(),
+                (WorkKind::Read, _) => t!("read {count} files", count = count),
+                (WorkKind::Searched, 1) => t!("1 search").to_owned(),
+                (WorkKind::Searched, _) => t!("{count} searches", count = count),
+                (WorkKind::Browsed, 1) => t!("1 browser step").to_owned(),
+                (WorkKind::Browsed, _) => t!("{count} browser steps", count = count),
+                (WorkKind::Fetched, 1) => t!("fetched 1 page").to_owned(),
+                (WorkKind::Fetched, _) => t!("fetched {count} pages", count = count),
+                (WorkKind::Messaged, 1) => t!("sent 1 message").to_owned(),
+                (WorkKind::Messaged, _) => t!("sent {count} messages", count = count),
+                (WorkKind::Other, _) => return None,
+            })
+        })
+        .collect();
+    if named.is_empty() {
+        return match calls {
+            0 => None,
+            1 => Some(t!("1 tool call").to_owned()),
+            calls => Some(t!("{count} tool calls", count = calls)),
+        };
+    }
+    /// How many kinds of work the line names before it only counts.
+    const NAMED: usize = 2;
+    let named_kinds = did.iter().filter(|did| did.kind != WorkKind::Other);
+    let more: u64 = (named_kinds.skip(NAMED).map(|did| did.count))
+        .chain((did.iter()).filter_map(|did| (did.kind == WorkKind::Other).then_some(did.count)))
+        .sum();
+    let more = (more > 0).then(|| t!("{count} more", count = more));
+    let said: Vec<String> = named.into_iter().take(NAMED).chain(more).collect();
+    Some(said.join(", "))
+}
+
+/// The slot at the head of a turn's line: the matrix while the agent works, its mark after.
+pub(super) const LINE_SLOT: f32 = 17.;
+
+/// What stands in the slot at the head of a turn's line, held to the slot's size whatever its own.
+pub(super) fn line_slot(mark: AnyElement) -> AnyElement {
+    div()
+        .size(px(LINE_SLOT))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(mark)
+        .into_any_element()
+}
+
+/// A turn's line over the hairline it stands on. The line of a turn still running and the one
+/// it folds behind once it ends are both set here, so nothing moves when the turn ends.
+pub(super) fn line_ruled(line: impl IntoElement, rule: Hsla) -> Div {
     div()
         .mt(px(3.))
         .flex()
         .flex_col()
         .gap(SPACE_1)
-        .child(div().flex().child(toggle))
-        .child(div().h(px(1.)).bg(looks.rule))
-        .into_any_element()
+        .child(div().flex().min_w_0().child(line))
+        .child(div().h(px(1.)).bg(rule))
 }
 
 /// A line that folds something away beneath it, opened and closed by the reader under `key`:
@@ -1179,7 +1630,38 @@ pub(super) fn fold_toggle(
     says: Vec<AnyElement>,
     looks: &Drawn,
 ) -> gpui::Stateful<Div> {
+    fold_toggle_with(key, open, false, says, looks)
+}
+
+/// Like `fold_toggle`, but respects a per-detail `default_open` state so items open by default in
+/// `Full` mode can still be collapsed on click.
+fn fold_toggle_with(
+    key: &str,
+    open: bool,
+    default_open: bool,
+    says: Vec<AnyElement>,
+    looks: &Drawn,
+) -> gpui::Stateful<Div> {
     let (reader, id) = (looks.reader.clone(), key.to_owned());
+    fold_line(key, open, says, looks).clicks(move |_, _, cx| {
+        reader.update(cx, |reading, cx| {
+            if default_open {
+                reading.toggle_fold(&id, true);
+            } else {
+                reading.toggle(&id);
+            }
+            cx.notify();
+        })
+    })
+}
+
+/// The shape of a line that folds something away: `says`, then a chevron that turns as it opens.
+pub(super) fn fold_line(
+    key: &str,
+    open: bool,
+    says: Vec<AnyElement>,
+    looks: &Looks,
+) -> gpui::Stateful<Div> {
     let (hover, ink) = (looks.hover, looks.ink);
     div()
         .id(SharedString::from(format!("work:{key}")))
@@ -1189,6 +1671,7 @@ pub(super) fn fold_toggle(
         .flex()
         .items_center()
         .gap(SPACE_2)
+        .min_w_0()
         .rounded(theme::radius_2())
         .text_size(crate::theme::ui_text(TEXT_XS_H))
         .font_weight(FontWeight::MEDIUM)
@@ -1196,18 +1679,12 @@ pub(super) fn fold_toggle(
         .cursor_pointer()
         .hover(move |toggle| toggle.bg(hover).text_color(ink))
         .children(says)
-        .child(motion::turn(
+        .child(div().flex_none().child(motion::turn(
             format!("work-chevron:{key}"),
             motion::fold_angle(open),
             motion::DETAIL_FOLD,
             ui::icon(Icon::Chevron, 10.).text_color(looks.quiet),
-        ))
-        .clicks(move |_, _, cx| {
-            reader.update(cx, |reading, cx| {
-                reading.toggle(&id);
-                cx.notify();
-            })
-        })
+        )))
 }
 
 /// Where the reader's choice to see what was left out of `row` is kept.
@@ -1310,7 +1787,6 @@ fn task_ended(notice: &TaskNotice, looks: &Drawn, cx: &App) -> AnyElement {
         .map(|line| line.trim().to_owned())
         .filter(|line| !line.is_empty() && *line != name);
     div()
-        .relative()
         .h(px(22.))
         .pr(SPACE_1H)
         .flex()
@@ -1319,8 +1795,6 @@ fn task_ended(notice: &TaskNotice, looks: &Drawn, cx: &App) -> AnyElement {
         .min_w_0()
         .font_family(theme::mono_font())
         .text_size(crate::theme::ui_text(crate::theme::TEXT_3XS))
-        .child(super::tools::spine(true, looks))
-        .child(div().w(px(9.)).flex_none())
         .child(
             div()
                 .w(px(16.))
@@ -1819,104 +2293,32 @@ pub(super) fn notice_summary(summary: String) -> Div {
     div().min_w_0().truncate().child(summary)
 }
 
-/// A subagent the agent started: its name, its task and how it stands, opening onto
-/// what it did. A closed card draws none of its rows, though they keep arriving.
-pub(super) fn subagent(
-    card: &SubagentCard,
-    pen: &Pen,
-    looks: &Drawn,
-    window: &mut Window,
-    cx: &mut App,
-) -> AnyElement {
+/// A subagent the agent started, as one row: its mark, its name, what it is doing or was asked,
+/// and how it stands. Pressing it opens the subagent's own chat.
+pub(super) fn subagent(card: &SubagentCard, looks: &Drawn, cx: &App) -> AnyElement {
     let t = Tokens::get(cx).clone();
-    let key = format!("subagent:{}", card.session_id);
-    let open = looks.reading.opened.contains(&key);
-    let chevron = motion::turn(
-        format!("{key}:chevron"),
-        motion::fold_angle(open),
-        motion::DETAIL_FOLD,
-        ui::icon(Icon::Chevron, 12.).text_color(t.text_tertiary),
-    );
-    let (reader, toggled) = (looks.reader.clone(), key.clone());
-    let summary = div()
-        .id(SharedString::from(key.clone()))
+    let opens = ui::icon(Icon::Chevron, 10.).text_color(t.text_tertiary);
+    let (bench, agent) = (looks.bench.clone(), looks.agent.clone());
+    let session = card.session_id.clone();
+    div()
+        .id(SharedString::from(format!("subagent:{}", card.session_id)))
+        .mx(-SPACE_2H)
+        .cursor_pointer()
         .clicks(move |_, _, cx| {
-            reader.update(cx, |reading, cx| {
-                reading.toggle(&toggled);
-                cx.notify();
-            })
+            bench
+                .update(cx, |bench, cx| bench.open_subagent(&agent, &session, cx))
+                .ok();
         })
+        .role(gpui::Role::Button)
+        .aria_label(SharedString::from(card.name.clone()))
+        .test_support()
         .child(super::live::subagent_line(
             card,
             &looks.provider,
-            Some(chevron.into_any_element()),
+            Some(opens.into_any_element()),
             &t,
             cx,
-        ));
-    let body = open.then(|| {
-        let rows = looks
-            .reading
-            .subagents
-            .get(&card.session_id)
-            .map_or(&[][..], Vec::as_slice);
-        let live = card.state == SubagentState::Running;
-        let mut drawn = Vec::new();
-        for (ix, row) in rows.iter().enumerate() {
-            let groups = runs(row.message.parts.iter(), false);
-            let count = groups.len();
-            for (at, group) in groups.into_iter().enumerate() {
-                drawn.push(match group {
-                    Shown::Part(part) => self::part(row, part, false, pen, looks, window, cx),
-                    Shown::Sent(part, call) => {
-                        sent_letter(row, part.id(), call, pen, looks, window, cx)
-                    }
-                    Shown::Tabs(first, pages) => self::page::tabs(first, &pages, looks, window, cx),
-                    Shown::Files(part, set) => {
-                        self::deliverable::tiles(part, set, pen.width(), looks, window, cx)
-                    }
-                    Shown::Run(calls) => tools::run(
-                        &row.message.id,
-                        &calls,
-                        &row.message.named,
-                        live && ix + 1 == rows.len() && at + 1 == count,
-                        looks,
-                        window,
-                        cx,
-                    ),
-                });
-            }
-        }
-        if drawn.is_empty() {
-            drawn.push(
-                div()
-                    .text_size(crate::theme::ui_text(TEXT_3XS_H))
-                    .text_color(looks.faint)
-                    .child(t!("No output yet."))
-                    .into_any_element(),
-            );
-        }
-        div()
-            .id(SharedString::from(format!("{key}:body")))
-            .mx(SPACE_3)
-            .max_h(px(420.))
-            .overflow_y_scroll()
-            .pt(SPACE_1)
-            .pb(SPACE_2)
-            .pl(px(13.))
-            .pr(SPACE_2H)
-            .flex()
-            .flex_col()
-            .gap(SPACE_2)
-            .children(drawn)
-    });
-    div()
-        .flex()
-        .flex_col()
-        .p(SPACE_1)
-        .rounded(theme::radius_3())
-        .bg(t.surface_raised)
-        .child(summary)
-        .children(body)
+        ))
         .into_any_element()
 }
 
@@ -2231,7 +2633,7 @@ fn with_reply(
 /// The room right of an answer's text that holds a paragraph's reply button.
 const REPLY_GUTTER: f32 = 32.;
 /// The room at each side of a row.
-pub(super) const ROW_SIDE: f32 = 22.;
+pub(crate) const ROW_SIDE: f32 = 22.;
 const REPLY_BUTTON: f32 = 24.;
 /// How tall a reply button and the Copy button under it are, beside a quote's part or a table.
 /// One over the other about a part of one line, they stay clear of the blocks above and below.
@@ -2309,39 +2711,44 @@ pub(super) fn part(
                 ChatPart::Text { .. } => with_media_reply(look, row, part.id(), looks, cx),
                 _ => look,
             };
-            let cut = (doc.units > LONG_TEXT && looks.reading.folds(&row.message.id, &id))
-                .then(|| doc.markdown.cut(LONG_TEXT))
-                .flatten();
-            let Some((blocks, hidden)) = cut else {
-                return pen.markdown_with(&look, id, &doc.markdown, window, cx);
-            };
-            let reader = looks.reader.clone();
-            let label = t!(
-                "Show the rest · {thousands}k more characters",
-                thousands = (hidden + 500) / 1000
-            );
-            let more = Button::new(
-                SharedString::from(format!("rest:{id}")),
-                label,
-                Variant::Outline,
-            )
-            .on_click({
-                let id = id.clone();
-                move |_, _, cx| {
-                    reader.update(cx, |reading, cx| {
-                        reading.unfolded.insert(id.clone());
-                        cx.notify();
-                    })
+            let rendered = {
+                let cut = (doc.units > LONG_TEXT && looks.reading.folds(&row.message.id, &id))
+                    .then(|| doc.markdown.cut(LONG_TEXT))
+                    .flatten();
+                match cut {
+                    None => pen.markdown_with(&look, id, &doc.markdown, window, cx),
+                    Some((blocks, hidden)) => {
+                        let reader = looks.reader.clone();
+                        let label = t!(
+                            "Show the rest · {thousands}k more characters",
+                            thousands = (hidden + 500) / 1000
+                        );
+                        let more = Button::new(
+                            SharedString::from(format!("rest:{id}")),
+                            label,
+                            Variant::Outline,
+                        )
+                        .on_click({
+                            let id = id.clone();
+                            move |_, _, cx| {
+                                reader.update(cx, |reading, cx| {
+                                    reading.unfolded.insert(id.clone());
+                                    cx.notify();
+                                })
+                            }
+                        });
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(SPACE_2)
+                            .min_w_0()
+                            .child(pen.blocks_with(&look, id, &doc.markdown, blocks, window, cx))
+                            .child(div().flex().child(more))
+                            .into_any_element()
+                    }
                 }
-            });
-            div()
-                .flex()
-                .flex_col()
-                .gap(SPACE_2)
-                .min_w_0()
-                .child(pen.blocks_with(&look, id, &doc.markdown, blocks, window, cx))
-                .child(div().flex().child(more))
-                .into_any_element()
+            };
+            rendered
         }
         ChatPart::Tool {
             app: Some(app),
@@ -2359,7 +2766,7 @@ pub(super) fn part(
             };
             line(Icon::Run, tool.title.clone(), tint)
         }
-        ChatPart::Subagent { subagent, .. } => self::subagent(subagent, pen, looks, window, cx),
+        ChatPart::Subagent { subagent, .. } => self::subagent(subagent, looks, cx),
         ChatPart::Notice { notice, .. } => task_ended(notice, looks, cx),
         ChatPart::Tasks { id: part, tasks } => {
             super::ended::tasks(&row.message.id, part, tasks, looks, window, cx)

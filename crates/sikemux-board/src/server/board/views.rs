@@ -102,6 +102,91 @@ pub struct Adding {
     pub about: Option<String>,
     /// What CI kept failing on, on the project's branch.
     pub ci: Option<failing::Broke>,
+    /// Thought-dump arrival identity (`dump_id`, `part_idx`) for idempotent deduplication.
+    pub thought_dump: Option<arrival::ThoughtDumpKey>,
+    /// Optional org-defined free-form group label.
+    pub group: Option<String>,
+    /// Optional org-defined free-form stage label.
+    pub stage: Option<String>,
+    /// Structural trust tier (`Internal` vs `Production`).
+    pub trust_tier: sikemux_view::work::WorkTrustTier,
+    /// Optional external blocker when waiting on a third party or external check.
+    pub external_blocker: Option<sikemux_view::work::ExternalBlocker>,
+    /// Initial baton history hops recorded on creation.
+    pub baton_history: Vec<sikemux_view::work::BatonHop>,
+    /// Whether this card is finite (closes to Done) or standing (continuous).
+    pub lifecycle: sikemux_view::work::WorkLifecycle,
+    /// Domain-agnostic correlation keys (e.g. `github:pr:owner/repo#42`, `stripe:invoice:in_123`).
+    pub subject_keys: Vec<String>,
+}
+
+fn optional_lifecycle(
+    params: &Value,
+    key: &str,
+) -> Result<Option<sikemux_view::work::WorkLifecycle>, String> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => match text.trim().to_ascii_lowercase().as_str() {
+            "finite" => Ok(Some(sikemux_view::work::WorkLifecycle::Finite)),
+            "standing" => Ok(Some(sikemux_view::work::WorkLifecycle::Standing)),
+            _ => Err(format!("{key} must be finite or standing")),
+        },
+        Some(_) => Err(format!("{key} must be finite or standing")),
+    }
+}
+
+fn optional_label(params: &Value, key: &str) -> Result<Option<String>, String> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            if chars(trimmed) > MAX_TITLE_CHARS || trimmed.contains('\n') {
+                return Err(format!(
+                    "{key} must be one line of at most {MAX_TITLE_CHARS} characters"
+                ));
+            }
+            Ok(Some(trimmed.to_owned()))
+        }
+        Some(_) => Err(format!("{key} must be text")),
+    }
+}
+
+fn optional_clearable_label(params: &Value, key: &str) -> Result<Option<Option<String>>, String> {
+    match params.get(key) {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(Value::String(text)) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return Ok(Some(None));
+            }
+            if chars(trimmed) > MAX_TITLE_CHARS || trimmed.contains('\n') {
+                return Err(format!(
+                    "{key} must be one line of at most {MAX_TITLE_CHARS} characters"
+                ));
+            }
+            Ok(Some(Some(trimmed.to_owned())))
+        }
+        Some(_) => Err(format!("{key} must be text")),
+    }
+}
+
+fn optional_trust_tier(
+    params: &Value,
+    key: &str,
+) -> Result<Option<sikemux_view::work::WorkTrustTier>, String> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => match text.trim().to_ascii_lowercase().as_str() {
+            "internal" => Ok(Some(sikemux_view::work::WorkTrustTier::Internal)),
+            "production" => Ok(Some(sikemux_view::work::WorkTrustTier::Production)),
+            _ => Err(format!("{key} must be internal or production")),
+        },
+        Some(_) => Err(format!("{key} must be internal or production")),
+    }
 }
 
 pub trait AddingExt: Sized {
@@ -123,6 +208,22 @@ impl AddingExt for Adding {
                 None | Some(Value::Null) => Vec::new(),
                 Some(value) => card_ids(value, "dependsOn")?,
             },
+            group: optional_label(params, "group")?,
+            stage: optional_label(params, "stage")?,
+            trust_tier: optional_trust_tier(params, "trustTier")?.unwrap_or_default(),
+            lifecycle: optional_lifecycle(params, "lifecycle")?.unwrap_or_default(),
+            subject_keys: match params.get("subjectKeys") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(Value::Array(items)) => items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter_map(arrival::normalize_subject_key)
+                    .collect(),
+                Some(Value::String(one)) => {
+                    arrival::normalize_subject_key(one).into_iter().collect()
+                }
+                Some(_) => return Err("subjectKeys must be a string or list of strings".into()),
+            },
             ..Self::default()
         })
     }
@@ -139,6 +240,12 @@ pub struct Changes {
     pub parent: Option<Option<u64>>,
     pub drop: Option<Dropping>,
     pub opened: bool,
+    pub group: Option<Option<String>>,
+    pub stage: Option<Option<String>>,
+    pub trust_tier: Option<sikemux_view::work::WorkTrustTier>,
+    pub external_blocker: Option<Option<sikemux_view::work::ExternalBlocker>>,
+    pub baton_hop: Option<sikemux_view::work::BatonHop>,
+    pub lifecycle: Option<sikemux_view::work::WorkLifecycle>,
 }
 
 #[derive(Clone)]
@@ -171,6 +278,12 @@ impl Changes {
             parent: optional_id(params.get("parent"), "parent")?,
             drop: None,
             opened: false,
+            group: optional_clearable_label(params, "group")?,
+            stage: optional_clearable_label(params, "stage")?,
+            trust_tier: optional_trust_tier(params, "trustTier")?,
+            external_blocker: None,
+            baton_hop: None,
+            lifecycle: optional_lifecycle(params, "lifecycle")?,
         }
         .dropping(params)
     }
@@ -203,6 +316,12 @@ impl Changes {
             parent,
             drop,
             opened,
+            group,
+            stage,
+            trust_tier,
+            external_blocker,
+            baton_hop,
+            lifecycle,
         } = self;
         title.is_none()
             && details.is_none()
@@ -213,6 +332,12 @@ impl Changes {
             && parent.is_none()
             && drop.is_none()
             && !opened
+            && group.is_none()
+            && stage.is_none()
+            && trust_tier.is_none()
+            && external_blocker.is_none()
+            && baton_hop.is_none()
+            && lifecycle.is_none()
     }
 }
 
@@ -279,6 +404,39 @@ pub(super) fn name_of(core: &Core, agent_id: &str) -> String {
 /// counts as nobody's and can't be left stuck.
 pub(super) fn holder<'a>(core: &Core, card: &'a Card) -> Option<&'a str> {
     card.owner_id().filter(|owner| core.agent_now(owner).open())
+}
+
+/// The open agent currently holding a card, including person-asked cards whose
+/// active holders live in `card.asked.owners` instead of `card.owner`.
+pub(super) fn live_holder<'a>(core: &Core, card: &'a Card) -> Option<&'a str> {
+    if let Some(asked) = &card.asked {
+        if let Some(owner) = asked
+            .owners
+            .iter()
+            .rev()
+            .find(|owner| core.agent_now(&owner.agent).open())
+        {
+            return Some(owner.agent.as_str());
+        }
+    }
+    holder(core, card)
+}
+
+pub(super) fn at_name_of(core: &Core, card: &Card, agent_id: &str) -> String {
+    let fallback = card
+        .owner
+        .as_ref()
+        .filter(|owner| owner.id == agent_id)
+        .and_then(|owner| owner.name.as_deref());
+    let name = core
+        .names()
+        .name(agent_id)
+        .or_else(|| fallback.map(str::to_owned))
+        .filter(|name| name != agent_id);
+    match name {
+        Some(name) => crate::server::names::at_name(&name),
+        None => agent_id.to_owned(),
+    }
 }
 
 /// Whether `agent_id` may change a card `holder` answers for: its own, one held by
@@ -515,8 +673,42 @@ pub(super) fn remember_team(core: &Core, board: &mut Board, id: u64) {
     }
 }
 
-/// Whether `card` waits on the person: its owner asked them something it is blocked on.
+/// Open, non-snoozed asks currently waiting on the person for `card`: explicitly linked
+/// `active_asks` first, else any unlinked blocking ask on its owner when in progress.
+pub(super) fn waiting_asks(core: &Core, card: &Card) -> Vec<String> {
+    if card.status == CardStatus::Done || card.dropped.is_some() {
+        return Vec::new();
+    }
+    let mut active: Vec<String> = card
+        .active_asks
+        .iter()
+        .filter(|id| (core.board_above().ask_waits_on_person)(core, id))
+        .cloned()
+        .collect();
+    if active.is_empty() && card.status == CardStatus::Progress {
+        if let Some(id) = card
+            .owner_id()
+            .and_then(|owner| (core.board_above().questions_blocking)(core, owner))
+        {
+            active.push(id);
+        }
+    }
+    active
+}
+
+/// Whether `card` waits on the person: either an explicitly linked open non-snoozed ask waits on
+/// them, or (when in progress) its owner has an unlinked blocking ask/hold waiting on them.
 pub(super) fn waits_on_person(core: &Core, card: &Card) -> bool {
+    if card.status == CardStatus::Done || card.dropped.is_some() {
+        return false;
+    }
+    if card
+        .active_asks
+        .iter()
+        .any(|id| (core.board_above().ask_waits_on_person)(core, id))
+    {
+        return true;
+    }
     card.status == CardStatus::Progress
         && card
             .owner_id()
@@ -529,7 +721,7 @@ pub(super) fn column_of(core: &Core, card: &Card) -> BoardColumn {
     match card.status {
         _ if waits_on_person(core, card) => BoardColumn::Needs,
         CardStatus::Done => BoardColumn::Done,
-        CardStatus::Open => BoardColumn::Open,
+        CardStatus::Open | CardStatus::Watching | CardStatus::Paused => BoardColumn::Open,
         CardStatus::Progress => BoardColumn::Progress,
     }
 }
@@ -548,10 +740,45 @@ pub(super) fn state_of(core: &Core, card: &Card) -> SliceState {
     }
 }
 
+pub(super) fn standing_view(
+    core: &Core,
+    board: &Board,
+    card: &Card,
+) -> (Option<sikemux_view::work::StandingSummary>, u32, u32, u32) {
+    let (trigger_count, next_run_at) =
+        (core.board_above().work_trigger_summary)(core, &board.folder, card.id);
+    let rule_count = u32::try_from(
+        card.goal
+            .rules()
+            .iter()
+            .filter(|rule| rule.retired.is_none())
+            .count(),
+    )
+    .unwrap_or(u32::MAX);
+    let suggested_rule_count =
+        (core.board_above().work_rule_suggestion_count)(core, &board.folder, card.id);
+    let standing = if card.is_standing() || card.standing.is_some() {
+        let mut summary = card.standing.clone().unwrap_or_default();
+        if card.is_standing() && card.status != CardStatus::Paused {
+            summary.next_run_at = next_run_at.or(summary.next_run_at);
+        } else if card.status == CardStatus::Paused {
+            summary.next_run_at = None;
+        }
+        Some(summary)
+    } else {
+        None
+    };
+    (standing, trigger_count, rule_count, suggested_rule_count)
+}
+
 pub(super) fn card_view(core: &Core, board: &Board, card: &Card) -> BoardCard {
     let column = column_of(core, card);
+    let waiting = waiting_asks(core, card);
+    let needs_you = column == BoardColumn::Needs;
     let team = team_of(core, board, card);
     let is_goal = board.is_goal(card);
+    let (standing, trigger_count, rule_count, suggested_rule_count) =
+        standing_view(core, board, card);
     BoardCard {
         id: card.id,
         title: card.title.clone(),
@@ -577,9 +804,11 @@ pub(super) fn card_view(core: &Core, board: &Board, card: &Card) -> BoardCard {
         ticket: card.ticket.clone(),
         ticket_above: ticket_above(board, card),
         column,
-        question: (column == BoardColumn::Needs)
-            .then(|| (core.board_above().questions_blocking)(core, card.owner_id()?))
-            .flatten(),
+        question: waiting.first().cloned().or_else(|| {
+            needs_you
+                .then(|| (core.board_above().questions_blocking)(core, card.owner_id()?))
+                .flatten()
+        }),
         recordings: card.recordings.clone(),
         is_goal,
         display_title: display_title(core, board, card),
@@ -593,6 +822,13 @@ pub(super) fn card_view(core: &Core, board: &Board, card: &Card) -> BoardCard {
         dropped: card.dropped.clone(),
         commits: card.commits.clone(),
         pulls: card.pulls.clone(),
+        active_asks: card.active_asks.clone(),
+        needs_you,
+        lifecycle: card.lifecycle,
+        standing,
+        trigger_count,
+        rule_count,
+        suggested_rule_count,
     }
 }
 
@@ -637,6 +873,14 @@ pub(super) fn agent_view(core: &Core, board: &Board, card: &Card, full: bool) ->
     fields.insert("task".into(), json!(card.id));
     fields.insert("title".into(), json!(card.title));
     fields.insert("status".into(), json!(card.status.words()));
+    if card.is_standing() || full {
+        fields.insert("lifecycle".into(), json!(card.lifecycle));
+    }
+    if card.is_standing() {
+        if let Some(summary) = &card.standing {
+            fields.insert("standing".into(), json!(summary));
+        }
+    }
     fields.insert("owner".into(), json!(card.owner_at_name(core)));
     fields.insert("createdBy".into(), json!(card.creator_at_name(core)));
     if let Some(owner) = card.owner_id() {
@@ -677,6 +921,13 @@ pub(super) fn agent_view(core: &Core, board: &Board, card: &Card, full: bool) ->
     }
     if waits_on_person(core, card) {
         fields.insert("waitingOnThePerson".into(), true.into());
+        fields.insert("needsYou".into(), true.into());
+    }
+    if !card.active_asks.is_empty() {
+        fields.insert("activeAsks".into(), json!(card.active_asks));
+    }
+    if full && !card.subject_keys.is_empty() {
+        fields.insert("subjectKeys".into(), json!(card.subject_keys));
     }
     if let Some(dropped) = &card.dropped {
         fields.insert("dropped".into(), dropped.why.clone().into());
@@ -749,7 +1000,18 @@ pub fn told_to_teammate(
     if let Some(fields) = facts.as_object_mut().filter(|_| !decisions.is_empty()) {
         fields.insert("decisions".into(), decisions.into());
     }
-    Ok((facts, card.owner_id().map(str::to_owned)))
+    let is_active = card.status != CardStatus::Done && card.dropped.is_none();
+    let live = live_holder(core, card);
+    if let Some(fields) = facts.as_object_mut() {
+        if let Some(agent_id) = live {
+            fields.insert("owner".into(), json!(at_name_of(core, card, agent_id)));
+            fields.insert("ownerId".into(), agent_id.into());
+        } else if is_active {
+            fields.insert("owner".into(), Value::Null);
+            fields.remove("ownerId");
+        }
+    }
+    Ok((facts, live.map(str::to_owned)))
 }
 
 /// The titles of `project`'s tasks `ids`, of those it still holds.
@@ -819,6 +1081,8 @@ pub struct Summary {
     pub goal: Option<u64>,
     pub title: String,
     pub done: bool,
+    pub dropped: bool,
+    pub trigger: Option<u64>,
     pub owner: Option<String>,
     pub owner_name: Option<String>,
     pub result: Option<String>,
@@ -834,6 +1098,8 @@ impl Card {
             goal: Some(board.goal_above(self).id).filter(|goal| *goal != self.id),
             title: display_title(core, board, self).unwrap_or_else(|| self.title.clone()),
             done: self.status == CardStatus::Done,
+            dropped: self.dropped.is_some(),
+            trigger: self.trigger,
             owner: self.owner_id().map(str::to_owned),
             owner_name: self.owner_name(core),
             result: self.result.clone(),
@@ -858,7 +1124,9 @@ pub fn cards_done_since(core: &Core, since: u64) -> Vec<Summary> {
     state.boards.values().for_each(Board::place_cards);
     let cards = (state.boards.values())
         .flat_map(|board| board.cards.iter().map(move |card| (board, card)))
-        .filter(|(_, card)| card.status == CardStatus::Done && card.updated_at >= since)
+        .filter(|(_, card)| {
+            card.status == CardStatus::Done && !card.is_quiet_noop() && card.updated_at >= since
+        })
         .map(|(board, card)| card.summary(core, board))
         .collect();
     state.boards.values().for_each(Board::forget_places);
@@ -895,6 +1163,9 @@ pub fn attach_recording(core: &Arc<Core>, agent_id: &str, recording: InboxRecord
 pub struct GoalRef {
     pub project: String,
     pub card: u64,
+    /// The agent's own card when different from (or equal to) the top goal card, used for
+    /// playbook rule inheritance along the parent chain.
+    pub own_card: Option<u64>,
     /// The title and details of the agent's own card, the work it does now.
     pub live: String,
 }
@@ -914,6 +1185,7 @@ pub fn goal_of(core: &Core, agent_id: &str) -> Option<GoalRef> {
     Some(GoalRef {
         project,
         card: goal.id,
+        own_card: Some(live.id),
         live: text,
     })
 }

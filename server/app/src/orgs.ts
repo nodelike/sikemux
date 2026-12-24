@@ -5,7 +5,7 @@ import type {
   OrgRole,
   TeamAccess,
 } from "@sikemux/protocol";
-import { useAuth } from "@clerk/react";
+import { useAppAuth } from "./auth/context.tsx";
 import { useCallback, useEffect, useEffectEvent, useState } from "react";
 
 import { problemText } from "./api.ts";
@@ -18,6 +18,9 @@ const LAST_KEY = "sikemux.org";
 export const ROLE_WORDS: Record<OrgRole, string> = {
   owner: "Owner",
   admin: "Admin",
+  project_manager: "Project manager",
+  member: "Member",
+  guest: "Guest",
   user: "Member",
 };
 
@@ -57,7 +60,7 @@ export type Orgs = {
 /** The orgs the person is in, read again whenever `key` changes. */
 export function useOrgs(ready: boolean, key: string): Orgs {
   const client = useClient();
-  const { getToken } = useAuth();
+  const { getToken } = useAppAuth();
   const [state, setState] = useState<Omit<Orgs, "reload">>({});
   const read = useCallback(async () => {
     try {

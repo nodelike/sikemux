@@ -12,8 +12,8 @@ pub use sikemux_hostkit::login_item::IDENTIFIER;
 pub use target::{typed_call, CallError, Method, Part, Streaming, Target};
 pub(crate) use types::paths_affect_folder;
 pub use types::{
-    Ask, ChatAsk, ChatNews, Detection, Link, NewChat, RemoteAsk, Screenful, TerminalAsk, Update,
-    Watch,
+    Ask, ChatAsk, ChatNews, Detection, Link, NewChat, RemoteAsk, RestartPhase, Screenful,
+    TerminalAsk, Update, Watch,
 };
 
 use std::collections::HashMap;
@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 use sikemux_client::client::{ClientError, ClientEvent, CoreClient};
 use sikemux_hostkit::cli_paths;
-use sikemux_hostkit::core_start::{self, StartError, Started};
+use sikemux_hostkit::core_start::{self, StartError, Started, StopPhase};
 use sikemux_linked::{Happened, Linked};
 use sikemux_process::sync::Locked;
 use sikemux_view::changed::Topic;
@@ -32,7 +32,7 @@ use sikemux_view::device::HostInfo;
 use sikemux_wire::protocol::{ask, Event, LaunchIdentity, NetworkChange, SessionId, SpawnTarget};
 use tokio::sync::{mpsc, oneshot};
 
-use self::chat::{chat, open_chat_on, report, Beginning};
+use self::chat::{chat, open_chat_on, refuse_chat_ask, report, Beginning};
 use self::home::{forced_update_marker, start_at_login};
 use self::hosts::{
     call_linked, follow_links, heard_from, reach_hosts_later, read, read_device_view, read_on,
@@ -81,6 +81,7 @@ const DEFERRED_HANDOVER_WINDOW: Duration = Duration::from_secs(150);
 const HANDOVER_WINDOW: Duration = Duration::from_secs(30);
 const HANDOVER_RECONNECT: Duration = Duration::from_secs(5);
 const STOPPED_LOOK: Duration = Duration::from_secs(2);
+const WAIT_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Default)]
 struct Handover(Mutex<Option<Instant>>);
@@ -134,6 +135,14 @@ async fn run(
             match core_start::start(IDENTIFIER, launch, build, force).await {
                 Ok(Started::Ready) | Err(StartError::Unreachable(_)) => {}
                 Ok(Started::Upgrading) => deferred_handover = true,
+                Err(StartError::Stuck { pid }) => {
+                    eprintln!("sikemux: the core, pid {pid}, holds the socket but does not answer");
+                    if !handle_stuck(&home, pid, &updates, &mut asks, &mut watches).await {
+                        return;
+                    }
+                    reconnect.reset();
+                    continue;
+                }
                 Err(StartError::Incompatible { reason, .. }) => {
                     eprintln!("sikemux: the core cannot be used: {reason}");
                     let _ = updates.send(Update::Lost(reason));
@@ -523,16 +532,11 @@ async fn run(
                                             None => None,
                                         }) else {
                                             eprintln!("sikemux: {host}'s chats are out of reach");
-                                            if let ChatAsk::Move { agent, .. }
-                                            | ChatAsk::Restart { agent, held: true } = ask
-                                            {
-                                                let _ = updates.send(Update::Chat(
-                                                    agent,
-                                                    ChatNews::MoveFailed {
-                                                        error: format!("{host} is out of reach"),
-                                                    },
-                                                ));
-                                            }
+                                            refuse_chat_ask(
+                                                ask,
+                                                format!("{host} is out of reach"),
+                                                &updates,
+                                            );
                                             return;
                                         };
                                         let (told, mut heard) = mpsc::unbounded_channel();
@@ -653,7 +657,10 @@ async fn run(
                 }
                 if stopping.load(Ordering::Acquire) {
                     let _ = updates.send(Update::Stopped);
-                    if !wait_to_start(&home, &mut asks, &mut watches).await {
+                    if matches!(
+                        wait_to_start(&home, &updates, &mut asks, &mut watches).await,
+                        WaitOutcome::Closed
+                    ) {
                         return;
                     }
                     reconnect.reset();
@@ -701,18 +708,9 @@ async fn run(
                         continue;
                     };
                     eprintln!("sikemux: the core, pid {pid}, holds the socket but does not answer");
-                    let _ = updates.send(Update::Stuck(pid));
-                    if !wait_to_start(&home, &mut asks, &mut watches).await {
+                    if !handle_stuck(&home, pid, &updates, &mut asks, &mut watches).await {
                         return;
                     }
-                    let socket = home.socket.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        if core_start::stuck(&socket) == Some(pid) && !core_start::end(&socket, pid)
-                        {
-                            eprintln!("sikemux: the core, pid {pid}, would not stop");
-                        }
-                    })
-                    .await;
                     reconnect.reset();
                     continue;
                 }
@@ -722,34 +720,133 @@ async fn run(
     }
 }
 
-async fn wait_to_start(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WaitOutcome {
+    Closed,
+    RequestedStart,
+    CoreAnswered,
+}
+
+async fn handle_stuck(
     home: &Home,
+    pid: u32,
+    updates: &mpsc::UnboundedSender<Update>,
     asks: &mut mpsc::UnboundedReceiver<Ask>,
     watches: &mut Watches,
 ) -> bool {
-    let mut look = tokio::time::interval(STOPPED_LOOK);
+    let _ = updates.send(Update::Stuck(pid));
+    loop {
+        match wait_to_start(home, updates, asks, watches).await {
+            WaitOutcome::Closed => return false,
+            WaitOutcome::CoreAnswered => return true,
+            WaitOutcome::RequestedStart => {
+                let _ = updates.send(Update::Restarting(pid, RestartPhase::Stopping));
+                let socket = home.socket.clone();
+                let phase_updates = updates.clone();
+                let ended = tokio::task::spawn_blocking(move || {
+                    core_start::end_with_progress(&socket, pid, |phase| {
+                        let mapped = match phase {
+                            StopPhase::Stopping => RestartPhase::Stopping,
+                            StopPhase::ForceStopping => RestartPhase::ForceStopping,
+                        };
+                        let _ = phase_updates.send(Update::Restarting(pid, mapped));
+                    })
+                })
+                .await
+                .unwrap_or(false);
+                if ended {
+                    let _ = updates.send(Update::Restarting(pid, RestartPhase::Starting));
+                    return true;
+                }
+                eprintln!("sikemux: the core, pid {pid}, would not stop");
+                let _ = updates.send(Update::RestartFailed(
+                    pid,
+                    format!(
+                        "Its core (pid {pid}) did not stop after force-stopping. Open core.log or try again."
+                    ),
+                ));
+            }
+        }
+    }
+}
+
+async fn probe_socket(socket: std::path::PathBuf) -> bool {
+    if !socket.exists() {
+        return false;
+    }
+    tokio::time::timeout(WAIT_PROBE_TIMEOUT, CoreClient::connect(&socket))
+        .await
+        .is_ok_and(|res| res.is_ok())
+}
+
+async fn wait_to_start(
+    home: &Home,
+    updates: &mpsc::UnboundedSender<Update>,
+    asks: &mut mpsc::UnboundedReceiver<Ask>,
+    watches: &mut Watches,
+) -> WaitOutcome {
+    wait_to_start_every(home, updates, asks, watches, STOPPED_LOOK).await
+}
+
+async fn wait_to_start_every(
+    home: &Home,
+    updates: &mpsc::UnboundedSender<Update>,
+    asks: &mut mpsc::UnboundedReceiver<Ask>,
+    watches: &mut Watches,
+    look_every: Duration,
+) -> WaitOutcome {
+    let mut look = tokio::time::interval_at(tokio::time::Instant::now() + look_every, look_every);
     look.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut probe_task: Option<tokio::task::JoinHandle<bool>> = None;
     loop {
         tokio::select! {
+            biased;
             ask = asks.recv() => match ask {
-                Some(Ask::StartCore) => return true,
+                Some(Ask::StartCore) => {
+                    if let Some(task) = probe_task.take() {
+                        task.abort();
+                    }
+                    return WaitOutcome::RequestedStart;
+                }
                 Some(Ask::Watch(key, watch)) => {
                     watches.set(None, key, watch);
                 }
                 Some(Ask::Unwatch(key)) => watches.remove(None, key),
+                Some(Ask::Chat(ask)) => {
+                    refuse_chat_ask(ask, "Sikemux core is not running".to_owned(), updates);
+                }
                 Some(Ask::On(host, ask)) => match *ask {
                     Ask::Watch(key, watch) => {
                         watches.set(Some(&host), key, watch);
                     }
                     Ask::Unwatch(key) => watches.remove(Some(&host), key),
+                    Ask::Chat(ask) => {
+                        refuse_chat_ask(ask, "Sikemux core is not running".to_owned(), updates);
+                    }
                     _ => {}
                 },
                 Some(_) => {}
-                None => return false,
+                None => {
+                    if let Some(task) = probe_task.take() {
+                        task.abort();
+                    }
+                    return WaitOutcome::Closed;
+                }
             },
+            probed = async {
+                match probe_task.as_mut() {
+                    Some(task) => task.await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                probe_task = None;
+                if matches!(probed, Ok(true)) {
+                    return WaitOutcome::CoreAnswered;
+                }
+            }
             _ = look.tick() => {
-                if home.socket.exists() && CoreClient::connect(&home.socket).await.is_ok() {
-                    return true;
+                if probe_task.is_none() && home.socket.exists() {
+                    probe_task = Some(tokio::spawn(probe_socket(home.socket.clone())));
                 }
             }
         }
@@ -759,11 +856,13 @@ async fn wait_to_start(
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::AtomicBool;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use sikemux_client::client::ClientError;
 
-    use super::{should_report_call_error, Handover};
+    use super::{
+        should_report_call_error, wait_to_start_every, Ask, Handover, Home, WaitOutcome, Watches,
+    };
 
     #[test]
     fn suppresses_disconnect_toast_only_for_expected_handover_or_restart() {
@@ -802,5 +901,156 @@ mod tests {
             &stopping,
             false,
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wait_to_start_handles_start_core_immediately_on_hung_socket() {
+        use std::os::unix::net::{UnixListener, UnixStream};
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let socket = dir.path().join("hung.sock");
+        let listener = UnixListener::bind(&socket).expect("bind hung socket");
+        let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let acceptor = std::thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                let _ = accepted_tx.send(());
+                let _ = release_rx.recv();
+                drop(stream);
+            }
+        });
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let home = Home::at(socket.clone());
+        let (updates_tx, _updates_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut watches = Watches::default();
+
+        let (outcome, elapsed) = runtime.block_on(async {
+            let sender = tx.clone();
+            let sent = tokio::spawn(async move {
+                accepted_rx.await.expect("probe connected to hung socket");
+                let at = Instant::now();
+                let _ = sender.send(Ask::StartCore);
+                at
+            });
+            let outcome = wait_to_start_every(
+                &home,
+                &updates_tx,
+                &mut rx,
+                &mut watches,
+                Duration::from_millis(10),
+            )
+            .await;
+            let sent_at = sent.await.expect("sender");
+            (outcome, sent_at.elapsed())
+        });
+
+        let _ = release_tx.send(());
+        let _ = UnixStream::connect(&socket);
+        let _ = acceptor.join();
+
+        assert_eq!(outcome, WaitOutcome::RequestedStart);
+        assert!(
+            elapsed < Duration::from_millis(100),
+            "Ask::StartCore waited {elapsed:?} while a hung socket probe was in flight"
+        );
+    }
+
+    #[test]
+    fn wait_to_start_refuses_chat_sends_and_attach_instead_of_dropping() {
+        use sikemux_calls::chat::QueuedMessageParams;
+
+        use super::{ChatAsk, ChatNews, Update};
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let home = Home::at(dir.path().join("missing.sock"));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let (updates_tx, mut updates_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut watches = Watches::default();
+
+        tx.send(Ask::Chat(ChatAsk::Prompt {
+            agent: "w1".into(),
+            text: "hello worker".into(),
+            paths: Vec::new(),
+            context: Vec::new(),
+            attach: true,
+        }))
+        .unwrap();
+        tx.send(Ask::Chat(ChatAsk::Steer {
+            agent: "w2".into(),
+            ids: Vec::new(),
+            message: Some(QueuedMessageParams {
+                text: "steer worker".into(),
+                paths: Vec::new(),
+                context: Vec::new(),
+            }),
+            attach: false,
+        }))
+        .unwrap();
+        tx.send(Ask::Chat(ChatAsk::Edit {
+            agent: "w3".into(),
+            message: "m1".into(),
+            text: "edited text".into(),
+            paths: Vec::new(),
+        }))
+        .unwrap();
+        tx.send(Ask::Chat(ChatAsk::Attach {
+            agent: "w4".into(),
+            since: None,
+        }))
+        .unwrap();
+        tx.send(Ask::On(
+            "remote".into(),
+            Box::new(Ask::Chat(ChatAsk::Prompt {
+                agent: "w5".into(),
+                text: "remote worker".into(),
+                paths: Vec::new(),
+                context: Vec::new(),
+                attach: false,
+            })),
+        ))
+        .unwrap();
+        tx.send(Ask::StartCore).unwrap();
+
+        let outcome = runtime.block_on(wait_to_start_every(
+            &home,
+            &updates_tx,
+            &mut rx,
+            &mut watches,
+            Duration::from_secs(10),
+        ));
+        assert_eq!(outcome, WaitOutcome::RequestedStart);
+
+        let mut refused = Vec::new();
+        let mut attach_failed = Vec::new();
+        while let Ok(update) = updates_rx.try_recv() {
+            match update {
+                Update::Chat(agent, ChatNews::Refused { error, text }) => {
+                    assert!(!error.is_empty());
+                    refused.push((agent, text));
+                }
+                Update::Chat(agent, ChatNews::AttachFailed) => attach_failed.push(agent),
+                _ => {}
+            }
+        }
+        assert_eq!(
+            refused,
+            vec![
+                ("w1".into(), "hello worker".into()),
+                ("w2".into(), "steer worker".into()),
+                ("w3".into(), "edited text".into()),
+                ("w5".into(), "remote worker".into()),
+            ]
+        );
+        assert_eq!(attach_failed, vec!["w4".to_owned()]);
     }
 }

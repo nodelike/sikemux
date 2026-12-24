@@ -25,6 +25,7 @@ use super::super::account::devices::{approve_host_sign_in, SignInCodeParams};
 use super::super::changed::Topic;
 use super::super::{session, spare, Core, CoreResult};
 use super::probe::{self, Why};
+use sikemux_view::layout::At;
 use sikemux_wire::protocol::SessionId;
 
 /// Long enough to download a release and hand the core over to it.
@@ -61,24 +62,17 @@ impl SetupRowExt for SetupRow {
 /// How a set-up ended: the name of the host it added to the account, or why it stopped short.
 type Done = Result<Option<String>, String>;
 
-/// An alias from ~/.ssh/config, never something ssh would read as an option.
-fn checked_alias(alias: &str) -> CoreResult<&str> {
-    let plain = !alias.is_empty()
-        && !alias.starts_with('-')
-        && alias
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@'));
-    if plain {
-        Ok(alias)
-    } else {
-        Err("that is not an SSH host from ~/.ssh/config".into())
-    }
+/// Asks the SSH host the person means to set up what it runs, so its page can offer the next step.
+pub(crate) fn check_ssh_host(core: &Arc<Core>, params: AliasParams) -> CoreResult<()> {
+    let alias = spare::checked_address(&params.alias)?;
+    probe::ask(core, alias, Why::Asked);
+    Ok(())
 }
 
 /// Starts `work` on the SSH host `alias`, and answers with the terminal it runs in, when it
 /// needs one. `hostSetup` waits for the end, and the host's row says how it went.
 pub(crate) async fn install_host(core: &Arc<Core>, params: InstallParams) -> CoreResult<Value> {
-    let alias = checked_alias(&params.alias)?.to_owned();
+    let alias = spare::checked_address(&params.alias)?.to_owned();
     let signs_in = matches!(params.work, SetUpWork::Install | SetUpWork::SignIn);
     if signs_in && core.remote().owner().is_none() {
         return Err(format!(
@@ -108,10 +102,15 @@ pub(crate) async fn install_host(core: &Arc<Core>, params: InstallParams) -> Cor
     core.changed(What::Read(Topic::Hosts));
     let terminal = match params.work {
         SetUpWork::Install => {
-            let startup = format!("ssh -t -- {alias} {}", single_quoted(&installer()));
+            let startup = format!(
+                "ssh -t -- {} {}",
+                single_quoted(&alias),
+                single_quoted(&installer())
+            );
+            let at = params.at.unwrap_or_else(At::terminals);
             let started = async {
-                let id = spare::setup_shell(core, &alias, startup).await?;
-                let tab = super::super::layout::show_ssh_terminal(core, alias.clone(), id)?;
+                let id = spare::setup_shell(core, &alias, &at, startup).await?;
+                let tab = super::super::layout::show_terminal(core, at, id, None)?;
                 CoreResult::Ok((id, tab))
             }
             .await;
@@ -133,7 +132,7 @@ pub(crate) async fn install_host(core: &Arc<Core>, params: InstallParams) -> Cor
     tokio::spawn(async move {
         let ended = set_up(&core, &alias, work, id).await;
         settle(&core, &alias, run, ended);
-        probe::ask(&core, &alias, Why::Changed);
+        probe::ask(&core, &alias, Why::Asked);
     });
     Ok(match terminal {
         Some((id, tab)) => json!({ "terminal": id, "tab": tab }),

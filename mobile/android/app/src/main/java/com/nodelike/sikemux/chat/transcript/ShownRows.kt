@@ -1,15 +1,14 @@
 package com.nodelike.sikemux.chat.transcript
 
 import androidx.compose.runtime.Immutable
-import com.nodelike.sikemux.core.AgentLetter
+import com.nodelike.sikemux.core.ChatDetail
 import com.nodelike.sikemux.core.ChatMessage
 import com.nodelike.sikemux.core.ChatPart
 import com.nodelike.sikemux.core.ChatRole
-import com.nodelike.sikemux.core.DeliverableSet
 import com.nodelike.sikemux.core.LetterKind
-import com.nodelike.sikemux.core.PageRef
 import com.nodelike.sikemux.core.TeamLine
 import com.nodelike.sikemux.core.WorkFold
+import com.nodelike.sikemux.core.normalized
 
 @Immutable
 data class TeamRowState(
@@ -50,6 +49,10 @@ data class RowLook(
     val hidden: Boolean = false,
     val summary: WorkFold? = null,
     val workOpen: Boolean = false,
+    val stretchRows: List<ChatMessage> = emptyList(),
+    val liveLine: LiveLine? = null,
+    val underLine: Boolean = false,
+    val verbChars: Int = VERB_CHARS_MIN,
     val team: TeamLine? = null,
     val teamId: String? = null,
     val teamOpen: Boolean = false,
@@ -80,9 +83,15 @@ object FoldKeys {
 
     fun sent(id: String): String = "sent/$id"
 
-    fun subagent(sessionId: String): String = "subagent/$sessionId"
-
     fun notice(id: String): String = "notice/$id"
+
+    fun answer(id: String): String = "answer/$id"
+
+    fun wake(id: String): String = "wake/$id"
+
+    fun more(partId: String): String = "more/$partId"
+
+    fun call(toolCallId: String): String = "call/$toolCallId"
 }
 
 object ShownRows {
@@ -130,48 +139,115 @@ object ShownRows {
         row: ChatMessage,
         isWorkOpen: (String) -> Boolean,
         run: TeamRowState?,
+        detail: ChatDetail = ChatDetail.QUIET,
+        liveTuck: Boolean = false,
+        stretchIds: Set<String> = emptySet(),
     ): RowFoldState {
+        if (row.fold != null && row.fold.id in stretchIds) return stretchFold(row, row.fold)
         if (run != null) return RowFoldState(summary = null, hidden = run.hidden, kept = run.shown)
+        if (liveTuck) {
+            val kept =
+                row.parts.mapIndexedNotNull { idx, part ->
+                    if (ChatDetailFolding.partTuckedWhileLive(part)) null else idx
+                }
+            if (kept.size < row.parts.size) {
+                return RowFoldState(summary = null, hidden = kept.isEmpty(), kept = kept)
+            }
+        }
+        val clean = detail.normalized()
+        if (clean != ChatDetail.QUIET) return RowFoldState(summary = null, hidden = false, kept = null)
         val work = row.fold ?: return RowFoldState(summary = null, hidden = false, kept = null)
         val summary = if (row.id == work.id) work else null
         if (isWorkOpen(work.id)) return RowFoldState(summary = summary, hidden = false, kept = null)
-        val kept = work.shown.map { it.toInt() }
+        val failed =
+            row.parts.mapIndexedNotNull { idx, part ->
+                if (part is ChatPart.Tool && ChatDetailFolding.isToolFailure(part)) idx else null
+            }
+        val shown = work.shown.map { it.toInt() }
+        val kept = if (failed.isEmpty()) shown else (shown + failed).distinct().sorted()
         return RowFoldState(summary = summary, hidden = kept.isEmpty(), kept = kept)
+    }
+
+    private fun stretchFold(
+        row: ChatMessage,
+        work: WorkFold,
+    ): RowFoldState {
+        val kept = if (row.role == ChatRole.ASSISTANT) work.shown.map { it.toInt() } else emptyList()
+        return RowFoldState(summary = work.takeIf { it.id == row.id }, hidden = kept.isEmpty(), kept = kept)
+    }
+
+    private fun stretchRows(
+        messages: List<ChatMessage>,
+        from: Int,
+        id: String,
+    ): List<ChatMessage> {
+        var end = from + 1
+        while (end < messages.size && messages[end].fold?.id == id) end += 1
+        return messages.subList(from, end)
     }
 
     fun buildEntries(
         rows: ChatRows,
         isOpen: (String, Boolean) -> Boolean,
+        detail: ChatDetail = ChatDetail.QUIET,
+        live: LiveLine? = null,
         decorate: (ChatMessage, RowLook) -> RowLook = { _, look -> look },
     ): List<ShownRowEntry> {
+        val clean = detail.normalized()
         val messages = rows.messages
+        val teamDefaultOpen = clean == ChatDetail.FULL
         val runs =
             teamRows(messages) { id ->
                 when {
-                    isOpen(FoldKeys.teamAll(id), false) -> RunOpen.All
-                    isOpen(FoldKeys.team(id), false) -> RunOpen.Open
+                    isOpen(FoldKeys.teamAll(id), teamDefaultOpen) -> RunOpen.All
+                    isOpen(FoldKeys.team(id), teamDefaultOpen) -> RunOpen.Open
                     else -> RunOpen.Closed
                 }
             }
+        val stretchIds = rows.stretchIds
+        val running = if (clean == ChatDetail.QUIET) live?.start ?: ChatDetailFolding.liveTurnStart(rows) else null
+        val liveStart = running.takeIf { live?.open != true }
+        val verbs = verbColumns(messages)
         val liveId = if (rows.running) messages.lastOrNull()?.id else null
         val out = ArrayList<ShownRowEntry>(messages.size)
         for ((index, message) in messages.withIndex()) {
             val run = runs[message.id]
-            val fold = fold(message, { isOpen(FoldKeys.work(it), false) }, run)
-            if (fold.hidden && fold.summary == null && run?.head == null) continue
-            val baseLook =
-                entryLook(
-                    messages = messages,
-                    index = index,
-                    liveId = liveId,
-                    run = run,
-                    fold = fold,
-                    runs = runs,
-                    isOpen = isOpen,
-                )
-            out.add(ShownRowEntry(message = message, look = decorate(message, baseLook)))
+            val liveTuck = liveStart != null && index >= liveStart
+            val fold = fold(message, { isOpen(FoldKeys.work(it), false) }, run, clean, liveTuck, stretchIds)
+            val liveLine = live?.takeIf { running != null && it.start == index }
+            val heads = fold.summary != null || run?.head != null || liveLine != null
+            if (heads || !fold.hidden) {
+                val baseLook =
+                    entryLook(
+                        messages,
+                        index,
+                        liveId,
+                        run,
+                        fold,
+                        runs,
+                        isOpen,
+                        clean,
+                        liveStart,
+                        stretchIds,
+                    )
+                val opened =
+                    clean == ChatDetail.QUIET && run == null && underOpenLine(message, index, live, stretchIds, isOpen)
+                val look = baseLook.copy(liveLine = liveLine, underLine = opened, verbChars = verbs[index])
+                out.add(ShownRowEntry(message = message, look = decorate(message, look)))
+            }
         }
         return out
+    }
+
+    private fun underOpenLine(
+        message: ChatMessage,
+        index: Int,
+        live: LiveLine?,
+        stretchIds: Set<String>,
+        isOpen: (String, Boolean) -> Boolean,
+    ): Boolean {
+        val work = message.fold ?: return live?.open == true && index >= live.start
+        return work.id !in stretchIds && isOpen(FoldKeys.work(work.id), false)
     }
 
     private fun entryLook(
@@ -182,22 +258,29 @@ object ShownRows {
         fold: RowFoldState,
         runs: Map<String, TeamRowState>,
         isOpen: (String, Boolean) -> Boolean,
+        detail: ChatDetail,
+        liveStart: Int?,
+        stretchIds: Set<String>,
     ): RowLook {
         val message = messages[index]
         val prev = messages.getOrNull(index - 1)
         val next = messages.getOrNull(index + 1)
         val teamHead = run?.head
+        val teamDefaultOpen = detail == ChatDetail.FULL
+        val stretch = fold.summary?.takeIf { it.stretch != null }
         return RowLook(
             live = message.id == liveId,
             kept = fold.kept,
             hidden = fold.hidden,
             summary = fold.summary,
             workOpen = fold.summary?.let { isOpen(FoldKeys.work(it.id), false) } == true,
+            stretchRows = stretch?.let { stretchRows(messages, index, it.id) }.orEmpty(),
             team = teamHead,
             teamId = run?.id,
-            teamOpen = teamHead != null && isOpen(FoldKeys.team(run.id), false),
-            teamAll = teamHead != null && isOpen(FoldKeys.teamAll(run.id), false),
-            followsTeamLetter = followsPlainTeamLetter(prev, run, fold, runs, isOpen),
+            teamOpen = teamHead != null && isOpen(FoldKeys.team(run.id), teamDefaultOpen),
+            teamAll = teamHead != null && isOpen(FoldKeys.teamAll(run.id), teamDefaultOpen),
+            followsTeamLetter =
+                followsPlainTeamLetter(prev, run, fold, runs, isOpen, detail, liveStart, index, stretchIds),
             followsOwn = message.plainlySent && prev?.plainlySent == true,
             followedByOwn = message.plainlySent && next?.plainlySent == true,
         )
@@ -209,10 +292,17 @@ object ShownRows {
         fold: RowFoldState,
         runs: Map<String, TeamRowState>,
         isOpen: (String, Boolean) -> Boolean,
+        detail: ChatDetail,
+        liveStart: Int?,
+        index: Int,
+        stretchIds: Set<String>,
     ): Boolean {
         if (prev == null || run == null) return false
         if (run.head != null || fold.hidden || !prev.hasPlainLetter()) return false
-        return !fold(prev, { id -> isOpen(FoldKeys.work(id), false) }, runs[prev.id]).hidden
+        val prevLiveTuck = liveStart != null && (index - 1) >= liveStart
+        val prevFold =
+            fold(prev, { id -> isOpen(FoldKeys.work(id), false) }, runs[prev.id], detail, prevLiveTuck, stretchIds)
+        return !prevFold.hidden
     }
 }
 
@@ -275,88 +365,5 @@ object StripHelper {
         val start = minOf(from, index)
         return (start..index).mapNotNull { i -> messageText(messages[i]).takeIf { it.isNotEmpty() } }
             .joinToString("\n\n")
-    }
-}
-
-@Immutable
-sealed interface PartGroup {
-    val id: String
-
-    @Immutable
-    data class Tools(override val id: String, val parts: List<ChatPart.Tool>) : PartGroup
-
-    @Immutable
-    data class Pages(override val id: String, val pages: List<PageRef>) : PartGroup
-
-    @Immutable
-    data class Deliverables(override val id: String, val set: DeliverableSet) : PartGroup
-
-    @Immutable
-    data class Single(val part: ChatPart) : PartGroup {
-        override val id: String get() = part.partId
-    }
-
-    companion object {
-        fun of(
-            parts: List<ChatPart>,
-            apart: Set<String> = emptySet(),
-        ): List<PartGroup> {
-            val groups = ArrayList<PartGroup>()
-            for (part in parts) appendPart(groups, part, apart)
-            return groups
-        }
-
-        private fun appendPart(
-            groups: MutableList<PartGroup>,
-            part: ChatPart,
-            apart: Set<String>,
-        ) {
-            val last = groups.lastOrNull()
-            when {
-                part is ChatPart.Tool && part.page != null ->
-                    if (last is Pages) {
-                        groups[groups.lastIndex] = last.copy(pages = last.pages + part.page)
-                    } else {
-                        groups.add(Pages(part.id, listOf(part.page)))
-                    }
-                part is ChatPart.Tool && part.deliverables != null && part.deliverables.items.isNotEmpty() ->
-                    groups.add(Deliverables(part.id, part.deliverables))
-                part is ChatPart.Tool && part.gif == null && (part.sent == null || part.id !in apart) ->
-                    if (last is Tools) {
-                        groups[groups.lastIndex] = last.copy(parts = last.parts + part)
-                    } else {
-                        groups.add(Tools(part.id, listOf(part)))
-                    }
-                else -> groups.add(Single(part))
-            }
-        }
-    }
-}
-
-@Immutable
-sealed interface LetterGroup {
-    val at: Int
-
-    @Immutable
-    data class Answers(override val at: Int, val answers: List<AgentLetter>) : LetterGroup
-
-    @Immutable
-    data class Single(override val at: Int, val letter: AgentLetter) : LetterGroup
-
-    companion object {
-        fun of(letters: List<AgentLetter>): List<LetterGroup> {
-            val groups = ArrayList<LetterGroup>()
-            for ((index, letter) in letters.withIndex()) {
-                val last = groups.lastOrNull()
-                if (letter.kind != LetterKind.ANSWER) {
-                    groups.add(Single(index, letter))
-                } else if (last is Answers && last.answers.firstOrNull()?.agentId == letter.agentId) {
-                    groups[groups.lastIndex] = last.copy(answers = last.answers + letter)
-                } else {
-                    groups.add(Answers(index, listOf(letter)))
-                }
-            }
-            return groups
-        }
     }
 }

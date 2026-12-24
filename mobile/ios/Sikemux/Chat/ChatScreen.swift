@@ -184,13 +184,23 @@ private struct ChatPane: View {
                 onStop: watchOnly || session.attached != .live ? nil : { await session.stopChat() })
         }
         .onChange(of: provider) { _, provider in context.provider = provider }
+        .onChange(of: ChatDetailStore.shared.detail, initial: true) { old, now in
+            context.detail = now
+            if old != now {
+                session.folds.clearOverrides()
+                context.liveOpen = false
+            }
+        }
         .onChange(of: listed?.project, initial: true) { _, project in
             ShareExtension.noteOpenProject(core: core, project: project)
         }
         .onChange(of: session.rows.head.chief, initial: true) { _, chief in context.chief = chief == true }
         .onChange(of: rows.subagentRows) { _, rows in context.subagentRows = rows }
         .onChange(of: rows.running, initial: true) { was, running in
-            if was && !running { Haptics.success() }
+            if was && !running {
+                Haptics.success()
+                context.liveOpen = false
+            }
             // A streaming reply needs the main thread more than the moving backdrop does.
             stillness?()
             stillness = running ? BackdropPause.shared.hold() : nil
@@ -232,14 +242,11 @@ private struct ChatPane: View {
             editing = nil
             scroll.toEnd()
         }
-        actions.toggleWork = { [weak session] id in
-            guard let folds = session?.folds else { return }
-            folds.set(Folds.work(id), !folds.isOpen(Folds.work(id), false))
-        }
-        actions.toggleRun = { [weak session, scroll] id in
+        actions.toggleRun = { [weak session, context, scroll] id in
             guard let folds = session?.folds else { return }
             scroll.hold()
-            folds.set(Folds.team(id), !folds.isOpen(Folds.team(id), false))
+            let was = folds.isOpen(Folds.team(id), context.detail.normalized == .full)
+            folds.set(Folds.team(id), !was)
             folds.set(Folds.teamAll(id), false)
         }
         actions.showRunEarlier = { [weak session, scroll] id in
@@ -252,16 +259,28 @@ private struct ChatPane: View {
         editing = nil
         let folds = session.folds
         find = ChatFind(session: session) { [weak session, scroll] hit in
-            guard let session, let row = session.rows.messages.first(where: { $0.id == hit.row }) else { return }
-            if let fold = row.fold, !folds.isOpen(Folds.work(fold.id), false) {
+            let rows = session?.rows.messages ?? []
+            guard let row = rows.first(where: { $0.id == hit.row }) else { return }
+            var shown = hit.row
+            if let fold = row.fold {
                 let kept = fold.shown
                 let tucked = !row.parts.enumerated().contains { kept.contains($0.offset) && $0.element.id == hit.part }
                 if tucked { folds.set(Folds.work(fold.id), true) }
+                // A quiet stretch draws what it tucked in its trace, on the row that carries its line.
+                if tucked, let wakes = rows.first(where: { $0.id == fold.id })?.fold?.stretch?.wakes {
+                    shown = fold.id
+                    let wake = wakes.first { wake in
+                        (wake.causes ?? []).contains { $0.rowId == hit.row }
+                            || (wake.entries ?? []).contains { $0.rowId == hit.row }
+                    }
+                    if let wake { folds.set(Folds.wake(wake.id), true) }
+                }
             }
+            folds.set(Folds.more(hit.part), true)
             if let team = row.team { folds.set(Folds.teamAll(team.id), true) }
             let length = row.parts.first { $0.id == hit.part }.map(Self.length) ?? 0
-            let at = length > 0 ? CGFloat(hit.range.first) / CGFloat(length) : 0
-            Task { @MainActor in scroll.reveal(hit.row, at: at) }
+            let at = shown == hit.row && length > 0 ? CGFloat(hit.range.first) / CGFloat(length) : 0
+            Task { @MainActor in scroll.reveal(shown, at: at) }
         }
     }
 
@@ -307,11 +326,17 @@ private struct ChatPane: View {
             && session.attached == .live
         let messages = rows.messages
         let unsent = session.unsent
+        let live = LiveLine.of(
+            rows, detail: context.detail, stopping: session.stoppingTurn, asked: !session.permissions.isEmpty,
+            since: session.turnSince)
+        let headed = ChatDetailFolding.hasLiveWork(messages, running: rows.running)
         return Transcript(
             rows: rows, drawn: session.drawn, touched: { session.takeTouched() }, context: context, scroll: scroll,
-            hasEarlier: session.hasEarlier, earlier: session.earlier, loadEarlier: { session.loadEarlier() },
+            live: live, hasEarlier: session.hasEarlier, earlier: session.earlier,
+            loadEarlier: { session.loadEarlier() },
             footerKey: AnyHashable([
                 AnyHashable(provider), AnyHashable(hostName), AnyHashable(!watchOnly), AnyHashable(full),
+                AnyHashable(context.detail), AnyHashable(headed), AnyHashable(live?.peek),
             ]),
             look: { [open, editing] message, look in
                 look.unsent = unsent[message.id]
@@ -430,52 +455,6 @@ private struct ChatPane: View {
 
     private func steerable(_ rows: ChatRows) -> Bool {
         rows.head.capabilities.steering == true && rows.running && !watchOnly
-    }
-}
-
-/// Below the last row: what waits to be sent, what the agent is doing or how its turn stands, and what went wrong.
-private struct TranscriptFooter: View {
-    let session: ChatSession
-    let core: String
-    let agentId: String
-    let provider: String
-    let hostName: String
-    let canAct: Bool
-    let full: Bool
-    let focus: ComposerFocus
-
-    /// Opens the call the turn waits on, else the composer, which answers what is docked there.
-    private func look(_ turn: TurnState) {
-        if let call = HostCalls.of(core).open(in: nil).first(where: { $0.id == turn.call?.id }) {
-            Router.shared.push(.call(core: core, call: call.id))
-        } else {
-            focus.request()
-        }
-    }
-
-    var body: some View {
-        let rows = session.rows
-        let namedStep = rows.head.turn?.on != nil
-        let activity =
-            session.stoppingTurn
-            ? Doing(String(localized: "Stopping"))
-            : session.permissions.isEmpty && !namedStep ? ChatWords.doing(rows.head.activity) : nil
-        let reachable = canAct && session.attached == .live && Hub.shared.live(core).isOpen
-        VStack(alignment: .leading, spacing: 0) {
-            if !rows.queued.isEmpty { QueuedLines(held: rows.queued) }
-            if let activity {
-                ActivityLine(
-                    provider: provider, doing: activity, since: session.turnSince, agentId: agentId,
-                    chief: rows.head.chief == true)
-            } else if let turn = rows.head.turn {
-                TurnLine(
-                    core: core, agentId: agentId, provider: provider, chief: rows.head.chief == true, turn: turn,
-                    canAct: reachable,
-                    docked: !HostCalls.of(core).queue(for: agentId).isEmpty, onLook: { look(turn) })
-            }
-            Trouble(session: session, provider: provider, hostName: hostName, canAct: reachable)
-        }
-        .padding(.bottom, 28)
     }
 }
 

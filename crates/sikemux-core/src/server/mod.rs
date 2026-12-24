@@ -1,9 +1,11 @@
 pub mod about;
 mod account_calls;
 pub use sikemux_remote::server::account;
+pub use sikemux_remote::server::registry;
 pub(crate) use sikemux_serve::server::above;
 pub(crate) use sikemux_serve::server::access;
 mod activity;
+pub mod advisor;
 pub(crate) use sikemux_serve::server::agent;
 pub use sikemux_workspace::server::activity_log;
 pub mod agent_accounts;
@@ -14,6 +16,11 @@ pub mod agent_updates;
 pub mod agent_vault;
 pub mod agent_view;
 mod approvals;
+pub mod auditor;
+pub(crate) mod auto_classifier;
+pub(crate) mod egress_proxy;
+pub mod evidence_gate;
+pub(crate) mod tool_wal;
 pub use sikemux_workspace::server::attachments;
 mod attention_calls;
 mod backdrop;
@@ -38,6 +45,8 @@ pub(crate) use sikemux_chat::server::chat_above;
 mod board_tests;
 #[cfg(test)]
 mod chat_feed_tests;
+#[cfg(test)]
+mod noca_gate_wal_tests;
 #[cfg(test)]
 mod remote_tests;
 #[cfg(test)]
@@ -80,12 +89,16 @@ mod hooks;
 mod org_spaces;
 pub(crate) mod peer_send;
 pub(crate) mod peer_work;
+mod servers_calls;
 mod team_presence;
 mod teammate_asks;
+pub(crate) mod yolo_policy;
 pub use sikemux_remote::server::host;
+pub mod host_mode;
 pub mod host_stats;
 pub mod hosts;
 pub mod inbox;
+pub(crate) mod intake;
 pub(crate) use sikemux_remote::server::join;
 pub use sikemux_repo::server::landing;
 pub(crate) use sikemux_serve::server::kept;
@@ -100,6 +113,8 @@ pub(crate) use sikemux_repo::server::listed;
 pub use sikemux_repo::server::lsp;
 pub(crate) use sikemux_serve::server::local_peer;
 pub(crate) use sikemux_serve::server::log_times;
+pub mod mail;
+pub mod mcp_discovery;
 pub mod memory;
 pub mod messages;
 pub(crate) use sikemux_chat::server::model_proxy;
@@ -114,6 +129,7 @@ mod notch;
 mod now;
 pub(crate) use sikemux_remote::server::notify;
 pub use sikemux_workspace::server::open_files;
+pub mod org_catalog;
 mod outbound_budget;
 pub mod outside;
 pub(crate) use sikemux_repo::server::overlap;
@@ -132,6 +148,7 @@ pub use sikemux_workspace::server::project_files;
 pub use sikemux_workspace::server::project_roots;
 pub(crate) mod project_cards;
 pub mod questions;
+pub(crate) mod shed_health;
 pub use sikemux_remote::server::remote;
 pub(crate) use sikemux_remote::server::remote_above;
 pub use sikemux_remote::server::remote_image;
@@ -183,11 +200,14 @@ mod trust;
 pub mod turn_state;
 mod update_reports;
 pub mod updates;
+pub(crate) mod work;
 pub(crate) use sikemux_serve::server::updating;
 mod upgrade;
 pub mod usage;
 pub use sikemux_remote::server::vault;
+pub mod voice;
 mod wait_for;
+mod watchdog;
 mod watched_folder;
 pub(crate) use sikemux_serve::server::waits;
 pub(crate) use sikemux_serve::server::wake;
@@ -251,6 +271,9 @@ const IDLE_TRIM: Duration = Duration::from_secs(10 * 60);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 /// How long one step of stopping may take before the core gives up on it and stops anyway.
 const STOP_STEP_LIMIT: Duration = Duration::from_secs(5);
+/// Shutdown caps for `SIGTERM` exit so restart recovery completes cleanly within ~2.2s.
+const FLUSH_STOP_LIMIT: Duration = Duration::from_secs(1);
+const REMOTE_STOP_LIMIT: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
@@ -293,6 +316,12 @@ pub struct ServerConfig {
     /// The process this core stops everything with once it is gone, so a run that starts a
     /// throwaway core and dies leaves nothing behind.
     pub ends_with: Option<u32>,
+    /// Execution mode: Personal host (default) or self-hosted Org Shed.
+    pub host_mode: host_mode::HostMode,
+    /// Optional org ID override when running in `HostMode::OrgShed`.
+    pub shed_org_id: Option<String>,
+    /// Optional HTTP health/readiness bind address (`/healthz`, `/readyz`) for Org Shed mode.
+    pub shed_health_bind: Option<String>,
 }
 
 impl ServerConfig {
@@ -313,6 +342,9 @@ impl ServerConfig {
             update_patience: upgrade::UPDATE_PATIENCE,
             notch: false,
             ends_with: None,
+            host_mode: host_mode::HostMode::Personal,
+            shed_org_id: None,
+            shed_health_bind: None,
         }
     }
 
@@ -325,6 +357,7 @@ impl ServerConfig {
         build: BuildIdentity,
         plugins: Option<plugins::Provided>,
     ) -> Self {
+        let accounts_api = Some(account::load_server_config(data_dir.as_deref()));
         Self {
             socket,
             idle_exit,
@@ -333,7 +366,7 @@ impl ServerConfig {
             attachment_dir: data_dir.as_deref().and_then(attachments::pasted_dir),
             data_dir,
             remote_direct_only: false,
-            accounts_api: Some(crate::accounts::api_base()),
+            accounts_api,
             secret_store: true,
             plugins,
             restart_wait: chat::RESTART_WAIT,
@@ -341,6 +374,9 @@ impl ServerConfig {
             update_patience: upgrade::UPDATE_PATIENCE,
             notch: true,
             ends_with: None,
+            host_mode: host_mode::HostMode::Personal,
+            shed_org_id: None,
+            shed_health_bind: None,
         }
     }
 }
@@ -488,6 +524,15 @@ impl ServerCore for Core {
         });
         let attention =
             sikemux_repo::server::attention::AttentionKernel::new(data_dir, activity_log.clone());
+        let host_mode = host_mode::HostModeState::new(
+            config.host_mode,
+            config.shed_org_id.clone(),
+            config.shed_health_bind.clone(),
+            data_dir,
+        );
+        let leases = hosts::lease::LeaseStore::new(data_dir);
+        let tool_wal = tool_wal::ToolWal::new(data_dir);
+        let evidence_gate = evidence_gate::EvidenceLedger::new(data_dir);
         let core = Core::build(started, listening, |me| {
             vec![
                 Box::new(serving::ServeFields {
@@ -533,15 +578,11 @@ impl ServerCore for Core {
                     chat_above: base::chat_above(),
                     restart_wait: config.restart_wait,
                 }) as sikemux_kernel::Parts,
-                Box::new(remote_state::RemoteFields {
-                    remote: remote::Remote::default(),
-                    vault: vault::Vault::default(),
-                    notify: notify::Notifier::default(),
-                    shares: share::Shares::default(),
-                    account: Default::default(),
-                    joins: Default::default(),
-                    remote_above: base::remote_above(),
-                }) as sikemux_kernel::Parts,
+                Box::new(remote_state::RemoteFields::new(
+                    data_dir,
+                    config.accounts_api.as_deref(),
+                    base::remote_above(),
+                )) as sikemux_kernel::Parts,
                 Box::new(repo_state::RepoFields {
                     plugins: config.plugins,
                     repo_above: base::repo_above(),
@@ -584,6 +625,7 @@ impl ServerCore for Core {
                     goal_summaries: goal_summary::Summaries::new(data_dir),
                     goals: goals::Goals::default(),
                     pictures: pictures::Pictures::new(data_dir),
+                    mail: mail::Mail::new(data_dir),
                     memory: memory::Memory::new(data_dir),
                     triggers: triggers::Triggers::new(data_dir),
                     spares: spare::Spares::default(),
@@ -605,11 +647,22 @@ impl ServerCore for Core {
                     batons: batons::Batons::new(data_dir),
                     project_cards: project_cards::ProjectCards::new(data_dir),
                     swarm_safety: swarm_safety::SwarmSafety::default(),
+                    auto_classifier: auto_classifier::AutoClassifier::default(),
+                    egress_proxy: egress_proxy::EgressProxy::default(),
+                    voice: voice::Voice::new(data_dir),
+                    host_mode,
+                    leases,
+                    tool_wal,
+                    evidence_gate,
+                    intake: intake::Intake::new(data_dir),
+                    exact_call_auth: sikemux_trust::ExactCallAuthGate::new(),
+                    mcp_discovery: mcp_discovery::McpDiscoveryIndex::default(),
                 }) as sikemux_kernel::Parts,
             ]
         });
         from_app::carry(&core, data_dir);
         board::rekey(&core);
+        board::reconcile_orphans(&core);
         let weak_core = Arc::downgrade(&core);
         core.activity_log()
             .set_spend_listener(Arc::new(move |agent_id, project, usd| {
@@ -764,17 +817,48 @@ impl ServerCore for Core {
     }
 }
 
-/// Waits for `step` of stopping the core, or gives up on it after `STOP_STEP_LIMIT`, saying
+/// Waits for `step` of stopping the core, or gives up on it after `limit`, saying
 /// which step it was, so one that hangs cannot keep the core from exiting.
-async fn within_stop_limit<T>(step: &str, stopping: impl std::future::Future<Output = T>) {
-    if tokio::time::timeout(STOP_STEP_LIMIT, stopping)
-        .await
-        .is_err()
-    {
+async fn within_limit<T>(
+    step: &str,
+    limit: Duration,
+    stopping: impl std::future::Future<Output = T>,
+) {
+    if tokio::time::timeout(limit, stopping).await.is_err() {
         eprintln!(
-            "sikemux core: stopping {step} took over {}s; stopping without it",
-            STOP_STEP_LIMIT.as_secs()
+            "sikemux core: stopping {step} took over {}ms; stopping without it",
+            limit.as_millis()
         );
+    }
+}
+
+async fn flush_parts_within(core: &Arc<Core>, limit: Duration) {
+    let core = core.clone();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    let deadline = Instant::now() + limit;
+    let spawned = std::thread::Builder::new()
+        .name("sikemux-flush".into())
+        .spawn(move || {
+            let unfinished = core.flush_parts_until(deadline);
+            let _ = done_tx.send(unfinished);
+        });
+    if spawned.is_err() {
+        return;
+    }
+    match tokio::time::timeout(limit, done_rx).await {
+        Ok(Ok(0)) => {}
+        Ok(Ok(unfinished)) => {
+            eprintln!(
+                "sikemux core: {unfinished} parts were still flushing after {}ms; stopping without waiting",
+                limit.as_millis()
+            );
+        }
+        Ok(Err(_)) | Err(_) => {
+            eprintln!(
+                "sikemux core: flushing state took over {}ms; stopping without waiting",
+                limit.as_millis()
+            );
+        }
     }
 }
 
@@ -1015,10 +1099,19 @@ pub(crate) async fn run_core(
         tokio::spawn(network_watch::run(core.clone())),
         tokio::spawn(agent_accounts::follow_custom_agents(core.clone())),
     ]);
+    if core.host_mode().is_org_shed() {
+        if let Some(bind_addr) = core.host_mode().health_bind() {
+            background.push(tokio::spawn(shed_health::serve(core.clone(), bind_addr)));
+        }
+    }
     #[cfg(unix)]
     if let Some(starter) = config.ends_with {
         background.push(tokio::spawn(end_with(core.clone(), starter)));
     }
+    let watchdog = watchdog::start(
+        tokio::runtime::Handle::current(),
+        sikemux_process::paths::logs_dir(),
+    );
     let mut shutdown = core.shutdown().subscribe();
     let mut frozen = core.updating().watch();
     crate::waiting::wake(&config.socket);
@@ -1073,13 +1166,21 @@ pub(crate) async fn run_core(
             }
         }
     }
+    drop(watchdog);
+    if core.host_mode().is_org_shed() {
+        let drained = shed_health::begin_shed_drain(&core);
+        eprintln!(
+            "sikemux shed: drained before stop (interrupted_runs={}, released_leases={})",
+            drained.interrupted_runs, drained.released_leases
+        );
+    }
     say_stopping(&core).await;
     for task in background {
         task.abort();
     }
-    core.flush_parts();
+    flush_parts_within(&core, FLUSH_STOP_LIMIT).await;
     remote::stop_network(&core);
-    within_stop_limit("remote access", remote::stop(&core)).await;
+    within_limit("remote access", REMOTE_STOP_LIMIT, remote::stop(&core)).await;
     remote::stop_live(&core);
     let tools = core.tools().locked().take();
     if let Some(tools) = tools {
@@ -1213,5 +1314,142 @@ mod tests {
         drop(replacement);
         drop(permits);
         assert_eq!(capacity.active.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test]
+    async fn local_discovery_deduplicates_ports_and_checks_send_isolation_headers_only_to_local() {
+        use std::collections::BTreeSet;
+        use std::net::Ipv4Addr;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+        // 1. Live loopback probe deduplication + manifest claim suppression
+        let probe_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind probe");
+        let probe_port = probe_listener.local_addr().expect("probe addr").port();
+        let probe_task = tokio::spawn(async move {
+            let body = r#"{"data":[{"id":"qwen3-coder-30b","owned_by":"omlx"}]}"#;
+            loop {
+                let Ok((mut stream, _)) = probe_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = stream.read(&mut buf).await;
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nServer: omlx\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+
+        let discovered = sikemux_workspace::server::local_models::probe::probe_loopback_ports(
+            &[probe_port, probe_port],
+            &BTreeSet::new(),
+        )
+        .await;
+        assert_eq!(discovered.len(), 1, "duplicate port probed once");
+        assert_eq!(discovered[0].models, vec!["qwen3-coder-30b".to_owned()]);
+
+        let claimed = BTreeSet::from([
+            sikemux_workspace::server::local_models::manifest::HostPort::loopback(probe_port),
+        ]);
+        let suppressed = sikemux_workspace::server::local_models::probe::probe_loopback_ports(
+            &[probe_port],
+            &claimed,
+        )
+        .await;
+        assert!(suppressed.is_empty());
+        probe_task.abort();
+
+        // 2. Live wire check for probe-isolation headers on local vs built-in cloud
+        async fn capture_req(listener: &TcpListener, body: &'static str) -> String {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut buf = vec![0u8; 8192];
+            let n = stream.read(&mut buf).await.expect("read");
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(reply.as_bytes()).await.expect("write");
+            String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase()
+        }
+
+        let check_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind check");
+        let check_port = check_listener.local_addr().expect("check addr").port();
+        let openai_ok = r#"{"choices":[{"message":{"tool_calls":[{"function":{"name":"get_weather","arguments":"{\"city\":\"Paris\"}"}}]}}]}"#;
+        let anthropic_ok =
+            r#"{"content":[{"type":"tool_use","name":"get_weather","input":{"city":"Paris"}}]}"#;
+        let check_server = tokio::spawn(async move {
+            let mut local_hdrs = Vec::new();
+            for _ in 0..2 {
+                let (mut stream, _) = check_listener.accept().await.expect("accept");
+                let mut buf = vec![0u8; 8192];
+                let n = stream.read(&mut buf).await.expect("read");
+                let raw = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                let body = if raw.contains("/v1/messages") {
+                    anthropic_ok
+                } else {
+                    openai_ok
+                };
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(reply.as_bytes()).await.expect("write");
+                local_hdrs.push(raw);
+            }
+            let cloud_hdrs = capture_req(&check_listener, openai_ok).await;
+            (local_hdrs, cloud_hdrs)
+        });
+
+        let checks = sikemux_workspace::server::model_providers::checks::Checks::new(None);
+        let local = sikemux_agents::launch::providers::Custom {
+            id: "local-wire".to_owned(),
+            label: "Local Wire".to_owned(),
+            base_url: format!("http://127.0.0.1:{check_port}/v1"),
+            keyed: false,
+            responses: true,
+            anthropic: Some(format!("http://127.0.0.1:{check_port}")),
+        }
+        .provider();
+        let _ = checks.run(&local, None, "test-model").await;
+
+        let mut cloud = sikemux_agents::launch::providers::Custom {
+            id: "cloud-wire".to_owned(),
+            label: "Cloud Wire".to_owned(),
+            base_url: format!("http://127.0.0.1:{check_port}/v1"),
+            keyed: true,
+            responses: false,
+            anthropic: None,
+        }
+        .provider();
+        cloud.kind = sikemux_agents::launch::providers::Kind::Api;
+        cloud.custom = false;
+        let _ = checks.run(&cloud, Some("sk-test"), "test-model").await;
+
+        let (local_hdrs, cloud_hdrs) = check_server.await.expect("check server");
+        for hdrs in &local_hdrs {
+            assert!(
+                hdrs.contains("x-sikemux-purpose: check"),
+                "local check missing X-Sikemux-Purpose: {hdrs}"
+            );
+            assert!(
+                hdrs.contains("x-omlx-cache-store: off"),
+                "local check missing X-oMLX-Cache-Store: {hdrs}"
+            );
+        }
+        assert!(!cloud_hdrs.contains("x-sikemux-purpose"));
+        assert!(!cloud_hdrs.contains("x-omlx-cache-store"));
     }
 }

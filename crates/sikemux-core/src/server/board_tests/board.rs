@@ -52,6 +52,7 @@ fn fire(core: &std::sync::Arc<Core>, action: &str, about: Option<&str>) -> Trigg
     let subject = about.map(|about| Subject {
         about: about.to_owned(),
         head: None,
+        ..Subject::default()
     });
     let details = format!("{{\"action\":\"{action}\"}}");
     add_for_trigger(
@@ -211,10 +212,10 @@ async fn auto_trigger_routes_pr_fan_to_neon_and_falls_back_cleanly() {
 
     assert_eq!(
         auto_trigger_role("pr-fan: GitHub pull request event"),
-        "triage"
+        "fast"
     );
-    assert_eq!(auto_trigger_role("Sentry alert"), "triage");
-    assert_eq!(auto_trigger_role("Daily phone port"), "engineering");
+    assert_eq!(auto_trigger_role("Sentry alert"), "fast");
+    assert_eq!(auto_trigger_role("Daily phone port"), "deep");
 
     let picked = resolve_auto_worker(
         &core,
@@ -477,4 +478,184 @@ async fn task_list_surfaces_recent_person_tasks_before_stale_and_closed_tasks() 
     .unwrap();
     assert_eq!(single["task"].as_u64(), Some(person_older));
     assert_eq!(single["title"].as_str(), Some("Older person request"));
+}
+
+#[tokio::test]
+async fn subject_keys_correlate_across_pr_webhook_user_ask_sentry_and_non_dev_invoice_without_hijacking_standing(
+) {
+    use crate::server::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
+    use sikemux_view::work::WorkLifecycle;
+
+    let dir = tempfile::tempdir().unwrap();
+    let project_dir = dir.path().join("org-workspace");
+    std::fs::create_dir_all(&project_dir).unwrap();
+
+    let core = Core::new(Default::default(), None).unwrap();
+    let project = add_project(&core, AddProjectParams::at(project_dir.clone()))
+        .await
+        .unwrap();
+    let folder = project.path.to_string_lossy().into_owned();
+    let chief = serde_json::json!({
+        "id": "chief",
+        "provider": "claude",
+        "project": project.id,
+        "cwd": project_dir,
+        "title": "chief",
+        "permissionMode": "auto",
+    });
+    core.workspaces()
+        .put_agent_draft(chief.as_object().cloned().unwrap())
+        .unwrap();
+
+    // 1. Standing Work holding a subject_key must NEVER be hijacked by finite arrivals.
+    let (standing_id, _) = add_card(
+        &core,
+        &folder,
+        &By::Person,
+        Adding {
+            title: "Watch unpaid invoices".to_owned(),
+            lifecycle: WorkLifecycle::Standing,
+            subject_keys: vec!["stripe:invoice:in_123".to_owned()],
+            ..Adding::default()
+        },
+        None,
+    )
+    .unwrap();
+
+    // 2. Non-dev finance Work (`stripe:invoice:in_123`) creates a Finite card and correlates
+    //    both a follow-up Stripe webhook AND a user ask referencing the key to that 1 card.
+    let (invoice_id, _) = add_card(
+        &core,
+        &folder,
+        &By::Person,
+        Adding {
+            title: "Collect overdue invoice in_123".to_owned(),
+            subject_keys: vec!["stripe:invoice:in_123".to_owned()],
+            ..Adding::default()
+        },
+        None,
+    )
+    .unwrap();
+    assert_ne!(invoice_id, standing_id);
+
+    let invoice_hook = add_for_trigger(
+        &core,
+        &folder,
+        (90, "host-a"),
+        "Billing webhook",
+        "{\"type\":\"invoice.payment_failed\"}",
+        Some(Subject {
+            about: "stripe:invoice:in_123".to_owned(),
+            head: None,
+            keys: vec!["stripe:invoice:in_123".to_owned()],
+            title: Some("Stripe invoice in_123: INV-2026-09".to_owned()),
+        }),
+    )
+    .unwrap();
+    assert!(matches!(
+        invoice_hook,
+        TriggerCard::TakeUp { card, .. } if card == invoice_id
+    ));
+    let invoice_ask = crate::server::now::asks::asked(
+        &core,
+        "chief",
+        "Follow up on stripe:invoice:in_123 with finance",
+        &[],
+        None,
+    );
+    assert_eq!(invoice_ask, Some(invoice_id));
+
+    // 3. GitHub PR webhook + rapid burst + user ask with PR URL all correlate to 1 Finite card
+    //    with derived human title (NOT raw trigger title).
+    let TriggerCard::TakeUp {
+        card: pr_card_id,
+        task: pr_task,
+    } = add_for_trigger(
+        &core,
+        &folder,
+        (91, "host-a"),
+        "pr-fan",
+        "{\"action\":\"opened\"}",
+        Some(Subject {
+            about: "nodelike/sikemux#455".to_owned(),
+            head: Some("deadbeef".to_owned()),
+            keys: vec!["github:pr:nodelike/sikemux#455".to_owned()],
+            title: Some("PR #455: Harden auth".to_owned()),
+        }),
+    )
+    .unwrap()
+    else {
+        panic!("expected TakeUp for new PR card");
+    };
+    assert!(pr_task.starts_with("PR #455: Harden auth\n\n"));
+
+    // Concurrent/burst second webhook on same PR while `taking_up` is true -> Kept (no duplicate).
+    let burst = add_for_trigger(
+        &core,
+        &folder,
+        (91, "host-a"),
+        "pr-fan",
+        "{\"action\":\"synchronize\"}",
+        Some(Subject {
+            about: "nodelike/sikemux#455".to_owned(),
+            head: Some("cafebabe".to_owned()),
+            keys: vec!["github:pr:nodelike/sikemux#455".to_owned()],
+            title: Some("PR #455: Harden auth".to_owned()),
+        }),
+    )
+    .unwrap();
+    assert_eq!(burst, TriggerCard::Kept);
+
+    // User ask mentioning the PR URL correlates onto `pr_card_id` instead of spawning a duplicate.
+    let pr_ask = crate::server::now::asks::asked(
+        &core,
+        "chief",
+        "Please review https://github.com/nodelike/sikemux/pull/455 today",
+        &[],
+        None,
+    );
+    assert_eq!(pr_ask, Some(pr_card_id));
+
+    // 4. Sentry webhook + user ask with `sentry:issue:SIKEMUX-API-M` correlate to 1 Finite card.
+    let TriggerCard::TakeUp {
+        card: sentry_card_id,
+        ..
+    } = add_for_trigger(
+        &core,
+        &folder,
+        (92, "host-a"),
+        "Sentry alerts",
+        "{\"action\":\"created\"}",
+        Some(Subject {
+            about: "SIKEMUX-API-M".to_owned(),
+            head: None,
+            keys: vec!["sentry:issue:SIKEMUX-API-M".to_owned()],
+            title: Some("SIKEMUX-API-M: Timeout in sync".to_owned()),
+        }),
+    )
+    .unwrap()
+    else {
+        panic!("expected TakeUp for Sentry card");
+    };
+    let sentry_ask = crate::server::now::asks::asked(
+        &core,
+        "chief",
+        "Investigate sentry:issue:SIKEMUX-API-M right away",
+        &[],
+        None,
+    );
+    assert_eq!(sentry_ask, Some(sentry_card_id));
+
+    // Total cards on board: 1 Standing + 3 correlated Finite cards (invoice, PR, Sentry).
+    let state = core.boards().state.locked();
+    let board = state.of(&folder).unwrap();
+    assert_eq!(board.cards.len(), 4);
+    assert_eq!(
+        board.card(pr_card_id).unwrap().title(),
+        "PR #455: Harden auth"
+    );
+    assert_eq!(
+        board.card(sentry_card_id).unwrap().title(),
+        "SIKEMUX-API-M: Timeout in sync"
+    );
 }

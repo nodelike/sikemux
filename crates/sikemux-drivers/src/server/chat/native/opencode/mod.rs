@@ -5,6 +5,7 @@
 mod options;
 mod state;
 mod tools;
+mod v1_events;
 
 use std::sync::{Arc, Mutex};
 
@@ -19,7 +20,7 @@ use crate::launch::PermissionMode;
 use crate::server::chat::prompt::command_parts;
 use crate::sessions::for_agent::context_text;
 use crate::sessions::opencode_server::{
-    new_password, ready_url, start_gate, Client, Refused, PASSWORD_ENV, READY_WAIT, SERVE_ARGS,
+    new_password, ready_url, server_env, start_gate, Client, Refused, READY_WAIT, SERVE_ARGS,
 };
 use sikemux_wire::protocol::ChatLaunch;
 
@@ -61,6 +62,7 @@ struct Driver {
     sink: Sink,
     session: Arc<Mutex<Session>>,
     servers: Arc<[String]>,
+    shape: Shape,
 }
 
 impl Driver {
@@ -113,10 +115,7 @@ impl Driver {
                     form,
                     input,
                 } => self.put_question(session, form, &input),
-                Effect::Compacted => {
-                    self.sink.compacted(0);
-                    self.sink.compaction_over();
-                }
+                Effect::Compacted => self.sink.compacted(0),
                 Effect::CompactionOver => self.sink.compaction_over(),
                 Effect::Settled(id) => self.sink.withdraw_permission(&id),
                 Effect::Called(context) => self.sink.called(context),
@@ -229,6 +228,7 @@ struct Kept {
     commands: Vec<String>,
     permission_mode: PermissionMode,
     session: Session,
+    shape: Shape,
 }
 
 struct EventTask(JoinHandle<()>);
@@ -353,8 +353,27 @@ fn offered_commands(commands: &[Value]) -> Value {
     })
 }
 
+/// Where a message's text and files go: OpenCode 1 takes them under `prompt`, later versions
+/// at the top of the request.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+enum Shape {
+    Nested,
+    Flat,
+}
+
+impl Shape {
+    fn of(version: Option<&str>) -> Self {
+        let major = version.and_then(|version| version.split('.').next()?.parse::<u32>().ok());
+        if major.is_some_and(|major| major < 2) {
+            Self::Nested
+        } else {
+            Self::Flat
+        }
+    }
+}
+
 /// The person's message as OpenCode takes it: its text, and the files they attached.
-fn prompt_body(prompt: &Prompt) -> Result<Value, String> {
+fn prompt_body(prompt: &Prompt, shape: Shape) -> Result<Value, String> {
     let mut text = Vec::new();
     let mut files = Vec::new();
     for part in parts(prompt)? {
@@ -371,7 +390,11 @@ fn prompt_body(prompt: &Prompt) -> Result<Value, String> {
             )),
         }
     }
-    Ok(json!({ "text": text.join("\n"), "files": files }))
+    let message = json!({ "text": text.join("\n"), "files": files });
+    Ok(match shape {
+        Shape::Nested => json!({ "prompt": message }),
+        Shape::Flat => message,
+    })
 }
 
 impl Opencode {
@@ -475,7 +498,7 @@ impl Opencode {
             Some((name, rest)) if self.commands.iter().any(|command| command == name) => {
                 Ok(("/command", json!({ "name": name, "text": rest })))
             }
-            _ => Ok(("/prompt", prompt_body(prompt)?)),
+            _ => Ok(("/prompt", prompt_body(prompt, self.driver.shape)?)),
         }
     }
 }
@@ -514,24 +537,18 @@ pub fn replay_saved(
 
 async fn ready(process: &Process, lines: &mut Lines) -> Result<String, String> {
     let started = tokio::time::timeout(READY_WAIT, async {
-        loop {
-            tokio::select! {
-                biased;
-                line = lines.next::<Value>() => {
-                    let Some(line) = line else {
-                        let error = process
-                            .exit_or("OpenCode's server stopped".to_owned())
-                            .await;
-                        return Err(process.start_error(error));
-                    };
-                    if let Ok(url) = ready_url(&line) {
-                        return Ok(url);
+        tokio::select! {
+            biased;
+            url = lines.next_with(|line| ready_url(std::str::from_utf8(line).ok()?)) => {
+                match url {
+                    Some(url) => Ok(url),
+                    None => {
+                        let error = process.exit_or("OpenCode's server stopped".to_owned()).await;
+                        Err(process.start_error(error))
                     }
                 }
-                exited = process.exited() => {
-                    return Err(process.start_error(exited));
-                }
             }
+            exited = process.exited() => Err(process.start_error(exited)),
         }
     })
     .await;
@@ -551,23 +568,25 @@ impl Backend for Opencode {
     ) -> Result<(Self, Opened), String> {
         let password = new_password();
         let gate = start_gate().await;
-        let (process, _writer, mut lines) = Process::spawn(
+        let (mut process, _writer, mut lines) = Process::spawn(
             launch,
             SERVE_ARGS.map(str::to_owned),
-            [(PASSWORD_ENV.to_owned(), password.clone())],
+            server_env(&password).map(|(key, value)| (key.to_owned(), value.to_owned())),
         )?;
+        process.stop_gently(std::time::Duration::from_secs(2));
         let url = ready(&process, &mut lines).await?;
         drop(gate);
         let failed = |error: String| process.start_error(error);
         let client = Client::new(url, password, &launch.cwd);
-        let (catalog, commands) = tokio::select! {
+        let (catalog, commands, shape) = tokio::select! {
             result = async {
                 let catalog = Catalog::read(&client).await?;
-                let ((), commands) = tokio::try_join!(
+                let ((), commands, version) = tokio::try_join!(
                     Self::register_tools(&client, launch),
                     Self::read_commands(&client),
+                    async { Ok(client.version().await) },
                 )?;
-                Ok::<_, String>((catalog, commands))
+                Ok::<_, String>((catalog, commands, Shape::of(version.as_deref())))
             } => result.map_err(failed)?,
             exited = process.exited() => return Err(failed(exited)),
         };
@@ -578,6 +597,7 @@ impl Backend for Opencode {
             sink: sink.clone(),
             session: Arc::new(Mutex::new(Session::new(String::new(), launch.cwd.clone()))),
             servers: server_names(launch),
+            shape,
         };
         let events = EventTask(driver.follow().await.map_err(failed)?);
         let opened = Self::open(
@@ -686,7 +706,7 @@ impl Backend for Opencode {
         prompt: Prompt,
     ) -> impl std::future::Future<Output = Result<Steered, String>> + Send + 'static {
         let running = self.driver.session.locked().running();
-        let body = prompt_body(&prompt);
+        let body = prompt_body(&prompt, self.driver.shape);
         let driver = self.driver.clone();
         async move {
             if !running {
@@ -721,13 +741,23 @@ impl Backend for Opencode {
     }
 
     async fn compact(&mut self) -> Result<(), String> {
-        self.driver.session.locked().compact_quietly();
+        {
+            let mut session = self.driver.session.locked();
+            if session.running() {
+                return Err("the chat is working".to_owned());
+            }
+            if session.compacting() {
+                return Ok(());
+            }
+            session.compact_quietly();
+        }
         self.driver
             .client
             .post(&self.driver.path("/compact"), json!({}))
             .await
             .map(drop)
             .map_err(refused)
+            .inspect_err(|_| self.driver.session.locked().clear_quiet())
     }
 
     async fn set_permission_mode(&mut self, mode: PermissionMode) -> Result<(), String> {
@@ -825,6 +855,7 @@ impl Backend for Opencode {
             commands,
             permission_mode,
             session,
+            shape: driver.shape,
         })
         .await
     }
@@ -842,6 +873,7 @@ impl Backend for Opencode {
             sink,
             session: Arc::new(Mutex::new(kept.session)),
             servers: server_names(launch),
+            shape: kept.shape,
         };
         let (reading, _) = Reading::start(Quiet, lines);
         let follower = driver.clone();
@@ -883,5 +915,42 @@ impl Backend for Opencode {
 
     fn responder(&self, reply: Asked) -> Respond {
         self.driver.responder(reply)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn said(text: &str) -> Prompt {
+        Prompt {
+            message_id: None,
+            text: text.to_owned(),
+            paths: Vec::new(),
+            context: Vec::new(),
+            letter: false,
+            resent: false,
+        }
+    }
+
+    #[test]
+    fn opencode_1_takes_the_message_under_prompt() {
+        let shape = Shape::of(Some("1.18.19"));
+        assert_eq!(shape, Shape::Nested);
+        assert_eq!(
+            prompt_body(&said("hi"), shape).unwrap(),
+            json!({ "prompt": { "text": "hi", "files": [] } })
+        );
+    }
+
+    #[test]
+    fn later_or_unknown_versions_take_the_message_at_the_top() {
+        assert_eq!(Shape::of(None), Shape::Flat);
+        let shape = Shape::of(Some("2.5.1"));
+        assert_eq!(shape, Shape::Flat);
+        assert_eq!(
+            prompt_body(&said("hi"), shape).unwrap(),
+            json!({ "text": "hi", "files": [] })
+        );
     }
 }

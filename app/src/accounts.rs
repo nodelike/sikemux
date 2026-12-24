@@ -52,6 +52,7 @@ use sikemux_view::agent_accounts::BUILT_IN;
 
 const RELAY_TTL: Duration = Duration::from_secs(5 * 60);
 const MAX_RELAY_REQUEST_BYTES: usize = 16 * 1024;
+const BOOK_RETRY_BACKOFF: Duration = Duration::from_secs(2);
 
 /// An account's sign-in while it runs or after it failed.
 pub enum SignIn {
@@ -99,22 +100,93 @@ impl Dialog {
 type StatusMap = HashMap<(String, Option<String>), Result<AccountStatus, String>>;
 
 #[derive(Default)]
-struct RemoteAccounts {
+struct HostAccounts {
     book: Option<Book>,
-    asked_book: bool,
+    wanted: bool,
+    book_in_flight: Option<u64>,
+    book_generation: u64,
+    book_failed_at: Option<Instant>,
     status: StatusMap,
     asking: HashSet<(String, Option<String>)>,
+    status_generation: u64,
     signing: HashMap<String, SignIn>,
+}
+
+impl HostAccounts {
+    fn begin_read(&mut self, now: Instant) -> Option<u64> {
+        self.wanted = true;
+        if self.book.is_some() || self.book_in_flight.is_some() {
+            return None;
+        }
+        if self
+            .book_failed_at
+            .is_some_and(|at| now.saturating_duration_since(at) < BOOK_RETRY_BACKOFF)
+        {
+            return None;
+        }
+        self.start_book_fetch()
+    }
+
+    fn start_book_fetch(&mut self) -> Option<u64> {
+        self.wanted = true;
+        self.book_failed_at = None;
+        self.book_generation = self.book_generation.wrapping_add(1);
+        let generation = self.book_generation;
+        self.book_in_flight = Some(generation);
+        Some(generation)
+    }
+
+    fn begin_refresh(&mut self) -> Option<u64> {
+        self.wanted.then(|| self.start_book_fetch()).flatten()
+    }
+
+    fn begin_reconnect(&mut self, force: bool) -> Option<u64> {
+        if !force && !self.wanted {
+            return None;
+        }
+        self.status_generation = self.status_generation.wrapping_add(1);
+        self.asking.clear();
+        self.status.retain(|_, status| status.is_ok());
+        self.start_book_fetch()
+    }
+
+    fn finish_book_fetch(
+        &mut self,
+        generation: u64,
+        result: Result<Book, String>,
+        now: Instant,
+    ) -> Option<Book> {
+        if self.book_generation != generation {
+            return None;
+        }
+        if self.book_in_flight == Some(generation) {
+            self.book_in_flight = None;
+        }
+        match result {
+            Ok(book) => {
+                self.book_failed_at = None;
+                Some(book)
+            }
+            Err(_) => {
+                self.book_failed_at = Some(now);
+                None
+            }
+        }
+    }
+
+    fn adopt_book(&mut self, book: Book) {
+        self.wanted = true;
+        self.book_generation = self.book_generation.wrapping_add(1);
+        self.book_in_flight = None;
+        self.book_failed_at = None;
+        self.book = Some(book);
+    }
 }
 
 #[derive(Default)]
 pub struct Accounts {
-    pub book: Option<Book>,
-    asked_book: bool,
-    status: StatusMap,
-    asking: HashSet<(String, Option<String>)>,
-    pub signing: HashMap<String, SignIn>,
-    remote: HashMap<String, RemoteAccounts>,
+    this: HostAccounts,
+    remote: HashMap<String, HostAccounts>,
     /// Ephemeral loopback OAuth callback relay cancellation handles keyed by `sign_in_id`.
     relay_stops: HashMap<String, tokio::sync::oneshot::Sender<()>>,
     /// Open in-transcript sign-in cards waiting on `(place, profile_id) -> card_agent_id`.
@@ -178,7 +250,9 @@ const CHECK_ON_RETURN_AT_MOST_EVERY: Duration = Duration::from_secs(30);
 
 /// An account's avatar picture at `size`, as every list of accounts draws it.
 pub fn avatar(picture: Arc<Image>, size: f32) -> impl IntoElement {
-    img(picture).size(px(size)).flex_none()
+    img(crate::picture::sharp_contain(picture, size))
+        .size(px(size))
+        .flex_none()
 }
 
 /// An account's avatar with its agent's mark on its corner, as the limits list draws it. The mark
@@ -284,11 +358,29 @@ fn redraw(bench: &Workbench, cx: &mut Context<Workbench>) {
 }
 
 impl Accounts {
-    pub fn book_on(&self, place: &Place) -> Option<&Book> {
+    fn host(&self, place: &Place) -> Option<&HostAccounts> {
         match place {
-            Place::This => self.book.as_ref(),
-            Place::Account(host) => self.remote.get(host)?.book.as_ref(),
+            Place::This => Some(&self.this),
+            Place::Account(host) => self.remote.get(host),
         }
+    }
+
+    fn host_mut(&mut self, place: &Place) -> &mut HostAccounts {
+        match place {
+            Place::This => &mut self.this,
+            Place::Account(host) => self.remote.entry(host.clone()).or_default(),
+        }
+    }
+
+    fn host_mut_existing(&mut self, place: &Place) -> Option<&mut HostAccounts> {
+        match place {
+            Place::This => Some(&mut self.this),
+            Place::Account(host) => self.remote.get_mut(host),
+        }
+    }
+
+    pub fn book_on(&self, place: &Place) -> Option<&Book> {
+        self.host(place)?.book.as_ref()
     }
 
     pub fn profile(&self, id: &str) -> Option<&Profile> {
@@ -349,38 +441,23 @@ impl Accounts {
     }
 
     pub fn signing_on(&self, place: &Place, id: &str) -> Option<&SignIn> {
-        match place {
-            Place::This => self.signing.get(id),
-            Place::Account(host) => self.remote.get(host)?.signing.get(id),
-        }
+        self.host(place)?.signing.get(id)
     }
 
     fn signing_map_mut(&mut self, place: &Place) -> &mut HashMap<String, SignIn> {
-        match place {
-            Place::This => &mut self.signing,
-            Place::Account(host) => &mut self.remote.entry(host.clone()).or_default().signing,
-        }
+        &mut self.host_mut(place).signing
     }
 
     fn status_map(&self, place: &Place) -> Option<&StatusMap> {
-        match place {
-            Place::This => Some(&self.status),
-            Place::Account(host) => self.remote.get(host).map(|r| &r.status),
-        }
+        self.host(place).map(|host| &host.status)
     }
 
     fn status_map_mut(&mut self, place: &Place) -> &mut StatusMap {
-        match place {
-            Place::This => &mut self.status,
-            Place::Account(host) => &mut self.remote.entry(host.clone()).or_default().status,
-        }
+        &mut self.host_mut(place).status
     }
 
     fn asking_map_mut(&mut self, place: &Place) -> &mut HashSet<(String, Option<String>)> {
-        match place {
-            Place::This => &mut self.asking,
-            Place::Account(host) => &mut self.remote.entry(host.clone()).or_default().asking,
-        }
+        &mut self.host_mut(place).asking
     }
 
     /// Drops what the core said each chat may move to and would pick, so the next look asks again.
@@ -393,12 +470,13 @@ impl Accounts {
     /// Whether new chats go to the account whose week ends soonest, as they do unless the person
     /// turned it off.
     pub fn smart(&self) -> bool {
-        self.book.as_ref().is_none_or(|book| book.smart)
+        self.this.book.as_ref().is_none_or(|book| book.smart)
     }
 
     /// Whether smart accounts picks among `provider`'s accounts at chat start.
     pub fn smart_for(&self, provider: &str) -> bool {
-        self.book
+        self.this
+            .book
             .as_ref()
             .is_none_or(|book| book.smart_for(provider))
     }
@@ -410,49 +488,64 @@ pub fn read(bench: &mut Workbench, cx: &mut Context<Workbench>) {
 }
 
 pub fn read_on(bench: &mut Workbench, place: &Place, cx: &mut Context<Workbench>) {
-    let asked = match place {
-        Place::This => std::mem::replace(&mut bench.accounts.asked_book, true),
-        Place::Account(host) => std::mem::replace(
-            &mut bench
-                .accounts
-                .remote
-                .entry(host.clone())
-                .or_default()
-                .asked_book,
-            true,
-        ),
-    };
-    if !asked {
-        fetch_on(bench, place.clone(), cx);
+    if let Some(generation) = bench.accounts.host_mut(place).begin_read(Instant::now()) {
+        fetch_on(bench, place.clone(), generation, false, cx);
     }
 }
 
 /// Reads the accounts again when the core says they changed, once something showed them.
-pub fn book_moved_on(bench: &Workbench, place: &Place, cx: &mut Context<Workbench>) {
-    let asked = match place {
-        Place::This => bench.accounts.asked_book,
-        Place::Account(host) => bench
-            .accounts
-            .remote
-            .get(host)
-            .is_some_and(|r| r.asked_book),
-    };
-    if asked {
-        fetch_on(bench, place.clone(), cx);
+pub fn book_moved_on(bench: &mut Workbench, place: &Place, cx: &mut Context<Workbench>) {
+    if let Some(generation) = bench
+        .accounts
+        .host_mut_existing(place)
+        .and_then(HostAccounts::begin_refresh)
+    {
+        fetch_on(bench, place.clone(), generation, false, cx);
     }
 }
 
-fn fetch_on(bench: &Workbench, place: Place, cx: &mut Context<Workbench>) {
+/// Re-fetches the local core's accounts and refreshes statuses after a core connect/reconnect.
+pub fn reconnected(bench: &mut Workbench, cx: &mut Context<Workbench>) {
+    bench.accounts.forget_takers();
+    if let Some(generation) = bench.accounts.this.begin_reconnect(true) {
+        fetch_on(bench, Place::This, generation, true, cx);
+    }
+}
+
+/// Re-fetches a remote host's accounts when it comes back into reach, if already requested.
+pub fn host_reached(bench: &mut Workbench, place: &Place, cx: &mut Context<Workbench>) {
+    if let Some(generation) = bench
+        .accounts
+        .host_mut_existing(place)
+        .and_then(|host| host.begin_reconnect(false))
+    {
+        fetch_on(bench, place.clone(), generation, true, cx);
+    }
+}
+
+fn fetch_on(
+    bench: &Workbench,
+    place: Place,
+    generation: u64,
+    refresh_statuses: bool,
+    cx: &mut Context<Workbench>,
+) {
     let asks = bench.asks.clone();
     cx.spawn(async move |bench, cx| {
         let book = Target::new(&asks, place.clone())
             .request_typed::<call::AgentAccounts>(NoParams {})
             .await;
         let _ = bench.update(cx, |bench, cx| {
-            if let Ok(book) = book {
+            let adopted =
+                bench
+                    .accounts
+                    .host_mut(&place)
+                    .finish_book_fetch(generation, book, Instant::now());
+            if let Some(book) = adopted {
                 adopt_on(bench, &place, book, cx);
-            } else if place == Place::This {
-                adopt_on(bench, &place, Book::default(), cx);
+                if refresh_statuses {
+                    statuses_moved_on(bench, &place, cx);
+                }
             }
         });
     })
@@ -578,10 +671,8 @@ pub fn sign_in_then_move(
 fn adopt_on(bench: &mut Workbench, place: &Place, book: Book, cx: &mut Context<Workbench>) {
     if *place == Place::This {
         bench.accounts.forget_takers();
-        bench.accounts.book = Some(book);
-    } else if let Place::Account(host) = place {
-        bench.accounts.remote.entry(host.clone()).or_default().book = Some(book);
     }
+    bench.accounts.host_mut(place).adopt_book(book);
     ask_statuses_on(bench, place, cx);
     redraw(bench, cx);
 }
@@ -827,6 +918,7 @@ fn ask_on(
     accounts: Vec<(String, Option<String>)>,
     cx: &mut Context<Workbench>,
 ) {
+    let generation = bench.accounts.host_mut(place).status_generation;
     let unasked: Vec<_> = accounts
         .into_iter()
         .filter(|key| !bench.accounts.asking_map_mut(place).contains(key))
@@ -844,11 +936,12 @@ fn ask_on(
                 .request_typed::<call::AgentAccountStatus>(params)
                 .await;
             let _ = bench.update(cx, |bench, cx| {
-                bench.accounts.asking_map_mut(&place_owned).remove(&asked);
-                bench
-                    .accounts
-                    .status_map_mut(&place_owned)
-                    .insert(asked, status);
+                let host = bench.accounts.host_mut(&place_owned);
+                if host.status_generation != generation {
+                    return;
+                }
+                host.asking.remove(&asked);
+                host.status.insert(asked, status);
                 if place_owned == Place::This {
                     bench.accounts.forget_takers();
                 }
@@ -866,15 +959,18 @@ pub fn statuses_moved(bench: &mut Workbench, cx: &mut Context<Workbench>) {
 }
 
 pub fn statuses_moved_on(bench: &mut Workbench, place: &Place, cx: &mut Context<Workbench>) {
-    let asked_book = match place {
-        Place::This => bench.accounts.asked_book,
-        Place::Account(host) => bench
-            .accounts
-            .remote
-            .get(host)
-            .is_some_and(|r| r.asked_book),
+    let Some((wanted, has_book)) = bench
+        .accounts
+        .host(place)
+        .map(|host| (host.wanted, host.book.is_some()))
+    else {
+        return;
     };
-    if !asked_book {
+    if !wanted {
+        return;
+    }
+    if !has_book {
+        read_on(bench, place, cx);
         return;
     }
     let accounts = bench
@@ -895,7 +991,11 @@ pub fn check_on_return(bench: &mut Workbench, cx: &mut Context<Workbench>) {
         .accounts
         .checked_on_return
         .is_some_and(|at| now.duration_since(at) < CHECK_ON_RETURN_AT_MOST_EVERY);
-    if recent || !bench.accounts.asked_book {
+    if recent || !bench.accounts.this.wanted {
+        return;
+    }
+    if bench.accounts.this.book.is_none() {
+        read(bench, cx);
         return;
     }
     bench.accounts.checked_on_return = Some(now);
@@ -1212,18 +1312,11 @@ fn begin_sign_in(
 
 /// Hands each waiting sign-in the page its agent opened, when the core says one did.
 pub fn pages_moved_on(bench: &Workbench, place: &Place, cx: &mut Context<Workbench>) {
-    let any_waiting = match place {
-        Place::This => bench
-            .accounts
-            .signing
+    let any_waiting = bench.accounts.host(place).is_some_and(|host| {
+        host.signing
             .values()
-            .any(|s| matches!(s, SignIn::Waiting { .. })),
-        Place::Account(host) => bench.accounts.remote.get(host).is_some_and(|r| {
-            r.signing
-                .values()
-                .any(|s| matches!(s, SignIn::Waiting { .. }))
-        }),
-    };
+            .any(|s| matches!(s, SignIn::Waiting { .. }))
+    });
     if !any_waiting {
         return;
     }
@@ -1971,12 +2064,13 @@ mod tests {
     use std::sync::Arc;
     use std::task::{Context, Poll, Wake, Waker};
     use std::thread::{self, Thread};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use sikemux_calls::agent_sign_in::{RelayCallback, RelayedCallback};
     use sikemux_calls::call;
+    use sikemux_view::agent_accounts::{AccountStatus, Book, Profile};
 
-    use super::{spawn_loopback_relay, LoopbackRelay};
+    use super::{spawn_loopback_relay, HostAccounts, LoopbackRelay, BOOK_RETRY_BACKOFF};
     use crate::core::Ask;
     use crate::hosts::Place;
 
@@ -2103,5 +2197,176 @@ mod tests {
         stop_tx.send(()).expect("send cancel");
         let outcome = poll_outside_tokio(relay.done).expect("relay task must exit on cancel");
         assert_eq!(outcome, Ok(()));
+    }
+
+    fn sample_book() -> Book {
+        Book {
+            profiles: vec![
+                Profile {
+                    id: "profile-claude-work".to_owned(),
+                    name: "Work".to_owned(),
+                    provider: "claude".to_owned(),
+                    accent: "#d97757".to_owned(),
+                    executable_path: None,
+                    config_path: Some("/tmp/claude-work".to_owned()),
+                    environment_keys: Vec::new(),
+                },
+                Profile {
+                    id: "profile-agy-main".to_owned(),
+                    name: "Main".to_owned(),
+                    provider: "antigravity".to_owned(),
+                    accent: "#60a5fa".to_owned(),
+                    executable_path: None,
+                    config_path: Some("/tmp/agy-main".to_owned()),
+                    environment_keys: Vec::new(),
+                },
+            ],
+            ..Book::default()
+        }
+    }
+
+    fn signed_in_status(name: &str) -> AccountStatus {
+        AccountStatus {
+            signed_in: true,
+            name: Some(name.to_owned()),
+            email: None,
+            plan: Some("Max".to_owned()),
+            organization: None,
+            method: Some("subscription".to_owned()),
+            sessions: None,
+        }
+    }
+
+    #[test]
+    fn failed_initial_fetch_keeps_book_none_and_retries_after_backoff() {
+        let mut host = HostAccounts::default();
+        let t0 = Instant::now();
+
+        let gen1 = host.begin_read(t0).expect("initial fetch starts");
+        assert!(
+            host.begin_read(t0).is_none(),
+            "in-flight fetch is deduplicated"
+        );
+
+        let adopted = host.finish_book_fetch(gen1, Err("the core is not connected".into()), t0);
+        assert!(adopted.is_none());
+        assert!(
+            host.book.is_none(),
+            "failed fetch must not poison book with Book::default()"
+        );
+
+        let too_soon = t0 + BOOK_RETRY_BACKOFF - Duration::from_millis(1);
+        assert!(
+            host.begin_read(too_soon).is_none(),
+            "retries are suppressed during backoff"
+        );
+
+        let after_backoff = t0 + BOOK_RETRY_BACKOFF;
+        let gen2 = host
+            .begin_read(after_backoff)
+            .expect("retry starts once backoff elapses");
+        assert_ne!(gen1, gen2);
+
+        let book = host
+            .finish_book_fetch(gen2, Ok(sample_book()), after_backoff)
+            .expect("retry yields loaded book");
+        host.adopt_book(book);
+        assert_eq!(host.book.as_ref().map(|b| b.profiles.len()), Some(2));
+        assert!(host.begin_read(after_backoff).is_none());
+    }
+
+    #[test]
+    fn reconnect_bypasses_backoff_and_clears_failed_statuses() {
+        let mut host = HostAccounts::default();
+        let t0 = Instant::now();
+
+        let gen1 = host.begin_read(t0).expect("initial fetch starts");
+        assert!(host
+            .finish_book_fetch(gen1, Err("timed out".into()), t0)
+            .is_none());
+
+        let ok_key = ("claude".to_owned(), Some("/tmp/claude-work".to_owned()));
+        let err_key = ("antigravity".to_owned(), Some("/tmp/agy-main".to_owned()));
+        host.status
+            .insert(ok_key.clone(), Ok(signed_in_status("Work")));
+        host.status
+            .insert(err_key.clone(), Err("the core is not connected".into()));
+        host.asking.insert(err_key.clone());
+        let old_status_gen = host.status_generation;
+
+        // Reconnect must retry immediately even before BOOK_RETRY_BACKOFF elapses.
+        let gen2 = host
+            .begin_reconnect(true)
+            .expect("reconnect starts immediate fetch");
+        assert_ne!(gen1, gen2);
+        assert_ne!(host.status_generation, old_status_gen);
+        assert!(host.asking.is_empty());
+        assert!(host.status.contains_key(&ok_key));
+        assert!(!host.status.contains_key(&err_key));
+
+        let book = host
+            .finish_book_fetch(gen2, Ok(sample_book()), t0)
+            .expect("reconnect fetch succeeds");
+        host.adopt_book(book);
+        assert_eq!(host.book.as_ref().map(|b| b.profiles.len()), Some(2));
+    }
+
+    #[test]
+    fn failed_refresh_preserves_existing_book() {
+        let mut host = HostAccounts::default();
+        let t0 = Instant::now();
+        host.adopt_book(sample_book());
+
+        let gen = host.begin_refresh().expect("refresh starts when wanted");
+        assert!(host
+            .finish_book_fetch(gen, Err("the core is not connected".into()), t0)
+            .is_none());
+        assert_eq!(
+            host.book.as_ref().map(|b| b.profiles.len()),
+            Some(2),
+            "existing saved accounts must survive a failed refresh"
+        );
+    }
+
+    #[test]
+    fn stale_in_flight_fetch_is_ignored_after_reconnect_or_adopt() {
+        let mut host = HostAccounts::default();
+        let t0 = Instant::now();
+
+        let gen1 = host.begin_read(t0).expect("initial fetch starts");
+        let gen2 = host
+            .begin_reconnect(true)
+            .expect("reconnect supersedes in-flight fetch");
+
+        // Late failure from the pre-reconnect fetch must not clear the new in-flight state.
+        assert!(host
+            .finish_book_fetch(gen1, Err("timed out".into()), t0)
+            .is_none());
+        assert_eq!(host.book_in_flight, Some(gen2));
+        assert!(host.book_failed_at.is_none());
+
+        // Adopting a newer mutation result must cause the older in-flight fetch to be ignored.
+        let mut newer = sample_book();
+        newer.profiles.truncate(1);
+        host.adopt_book(newer);
+        assert!(host
+            .finish_book_fetch(gen2, Ok(sample_book()), t0)
+            .is_none());
+        assert_eq!(host.book.as_ref().map(|b| b.profiles.len()), Some(1));
+    }
+
+    #[test]
+    fn remote_reconnect_only_refetches_if_wanted() {
+        let mut host = HostAccounts::default();
+        let t0 = Instant::now();
+
+        assert!(host.begin_reconnect(false).is_none());
+
+        let gen1 = host.begin_read(t0).expect("remote read starts");
+        assert!(host
+            .finish_book_fetch(gen1, Err("host unreachable".into()), t0)
+            .is_none());
+
+        assert!(host.begin_reconnect(false).is_some());
     }
 }

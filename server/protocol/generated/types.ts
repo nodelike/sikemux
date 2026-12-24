@@ -139,6 +139,37 @@ export interface ApprovedHost {
 /** A semantic version, such as 0.5.0 or 0.6.0-nightly.3. */
 export type AppVersion = string;
 
+/** Public authentication discovery payload returned by GET /v1/auth/config before sign-in. */
+export interface AuthConfig {
+  /** Version of the unified multi-server auth discovery contract. */
+  schemaVersion?: number;
+  /** Human-readable name of this Sikemux server. */
+  serverName?: string;
+  /** Optional brand icon URL for this server. */
+  iconUrl?: string;
+  provider: AuthProviderKind;
+  authMode?: AuthProviderKind;
+  /** The API server's public origin. */
+  apiOrigin: string;
+  /** The web app's public origin. */
+  appOrigin: string;
+  /** Email domains verified to belong to this server for auto-discovery. */
+  allowedDomains?: string[];
+  clerk?: ClerkAuthConfig;
+  oidc?: OidcAuthConfig;
+  network?: Network;
+  push?: PushConfig;
+  /** Capabilities enabled on this server. */
+  features?: string[];
+}
+
+/** Which authentication provider the API server uses for sign-in. */
+export type AuthProviderKind = "clerk" | "oidc";
+export const authProviderKindValues: readonly AuthProviderKind[] = [
+  "clerk",
+  "oidc",
+];
+
 /** Everything on sale, what it costs and what each plan includes. */
 export interface BillingCatalog {
   products: BillingProduct[];
@@ -330,6 +361,26 @@ export interface CheckoutRequest {
   orgId?: OrgId;
 }
 
+/** Public Clerk sign-in configuration returned when provider is clerk. */
+export interface ClerkAuthConfig {
+  /** The Clerk instance origin. */
+  issuer: string;
+  /** The Clerk frontend API origin for mobile and desktop clients. */
+  frontendApi?: string;
+  /** Optional Clerk publishable key for the web console. */
+  publishableKey?: string;
+  /** Optional web sign-in page URL. */
+  signInUrl?: string;
+  /** The Clerk OAuth client ID used by desktop sign-in. */
+  macClientId: string;
+  /** The OAuth authorize endpoint opened in the user's browser. */
+  authorizeUrl: string;
+  /** The OAuth authorize endpoint opened for desktop PKCE sign-in. */
+  macAuthorizeUrl?: string;
+  /** OAuth scopes requested during desktop sign-in. */
+  scopes: string[];
+}
+
 /** An ISO 4217 code, in lowercase. The catalog prices in usd; a provider may charge in the buyer's own. */
 export type Currency = string;
 
@@ -388,7 +439,8 @@ export type ErrorCode =
   | "unavailable"
   | "reverify_required"
   | "address_proven"
-  | "same_account";
+  | "same_account"
+  | "device_pending_approval";
 export const errorCodeValues: readonly ErrorCode[] = [
   "bad_request",
   "unauthorized",
@@ -402,6 +454,7 @@ export const errorCodeValues: readonly ErrorCode[] = [
   "reverify_required",
   "address_proven",
   "same_account",
+  "device_pending_approval",
 ];
 
 export interface ErrorDetail {
@@ -1171,6 +1224,51 @@ export interface OauthParam {
   value: string;
 }
 
+/** Public direct OIDC SSO configuration returned when provider is oidc. */
+export interface OidcAuthConfig {
+  providerKind: OidcProviderKind;
+  /** Display label for the sign-in button, such as Microsoft or Google. */
+  label: string;
+  /** Icon identifier matching the provider brand mark. */
+  icon: string;
+  /** The upstream OIDC issuer URL. */
+  issuer: string;
+  /** The public OIDC client ID registered at the identity provider. */
+  clientId: string;
+  /** The upstream OIDC authorization endpoint from discovery. */
+  authorizationEndpoint: string;
+  /** The upstream OIDC token endpoint from discovery. */
+  tokenEndpoint: string;
+  /** OIDC scopes requested from the identity provider. */
+  scopes: string[];
+  /** Server BFF entry point that starts OIDC sign-in for web and desktop clients. */
+  authorizeUrl: string;
+  /** Server endpoint that exchanges a one-time web callback code for an access token. */
+  exchangeUrl: string;
+  /** Optional server endpoint that exchanges a desktop PKCE code for an access token. */
+  macExchangeUrl?: string;
+  /** Optional server endpoint that exchanges a mobile PKCE code for access and refresh tokens. */
+  mobileExchangeUrl?: string;
+  /** Server endpoint that rotates the web refresh cookie and issues a fresh access token. */
+  refreshUrl: string;
+  /** Server endpoint that revokes the active web session and clears its refresh cookie. */
+  logoutUrl: string;
+  /** Whether PKCE (S256) is required for desktop loopback sign-in. */
+  pkceRequired: boolean;
+}
+
+/** Which OIDC identity provider family backs direct SSO, for branded sign-in UI. */
+export type OidcProviderKind =
+  "microsoft" | "google" | "okta" | "aws_idc" | "keycloak" | "oidc";
+export const oidcProviderKindValues: readonly OidcProviderKind[] = [
+  "microsoft",
+  "google",
+  "okta",
+  "aws_idc",
+  "keycloak",
+  "oidc",
+];
+
 /** An org you are in. */
 export interface Org {
   id: OrgId;
@@ -1459,7 +1557,7 @@ export interface OrgMember {
   id: OrgMemberId;
   role: OrgRole;
   name: string | null;
-  /** The verified work or invite address bound to this org seat; shown to org owners and admins, and to the member on their own row. */
+  /** Deprecated: omitted by servers that never expose member email addresses in org views. */
   seatEmail?: string;
   imageUrl: string | null;
   /** What their picture is drawn from when they have no imageUrl: a short hash of their account, the same in every org and for everyone who sees them. */
@@ -1601,9 +1699,17 @@ export interface OrgRepoRuleList {
 /** A Git org prefix (such as github.com/acme) or single repository URL or slug entered by an admin. */
 export type OrgRepoRuleTarget = string;
 
-/** What a member may do. owner: everything, and alone billing, ownership and deleting the org. admin: rename the org, invite people and manage admins and users. user: see the org and its members. An org always keeps at least one owner. */
-export type OrgRole = "owner" | "admin" | "user";
-export const orgRoleValues: readonly OrgRole[] = ["owner", "admin", "user"];
+/** What a member may do. owner: everything, and alone billing, ownership and deleting the org. admin: rename the org, invite people and manage roles and rules. project_manager: create and manage org projects when delegated by org policy. member: standard org member (legacy alias: user). guest: restricted external contractor with access only to explicitly granted projects and never org-wide vaults. An org always keeps at least one owner. */
+export type OrgRole =
+  "owner" | "admin" | "project_manager" | "member" | "guest" | "user";
+export const orgRoleValues: readonly OrgRole[] = [
+  "owner",
+  "admin",
+  "project_manager",
+  "member",
+  "guest",
+  "user",
+];
 
 export interface OrgRoleChange {
   role: OrgRole;
@@ -1749,7 +1855,7 @@ export interface OrgVaultEntryRead {
 /** A member's computer that holds the org's key and would seal it for the asking host. */
 export interface OrgVaultHolder {
   hostKey: DeviceKey;
-  /** The computer's name, as its account named it. */
+  /** The computer's name for the asking host's own account, or a generic label (e.g. "Org host") for other members' hosts. */
   computer: string;
   /** The name of the member it is on, as their sign-in names them. Null when the name cannot be told. Never an email address. */
   member: string | null;
@@ -1767,7 +1873,7 @@ export interface OrgVaultHolder {
 export interface OrgVaultHost {
   hostKey: DeviceKey;
   member: OrgMemberId;
-  /** The computer's name, as its account named it. Only for the asking host's own account's, and for every host to an owner's or admin's. */
+  /** The computer's name, as its account named it. Only for the asking host's own account; omitted for other members' hosts. */
   computer?: string;
   /** The host's ML-KEM-768 encapsulation key for Envelope v3 wrapping, when published. */
   pqKey?: VaultPqKey;
@@ -2056,6 +2162,13 @@ export type ProjectKey = string;
 export type PushApp = "production" | "dev";
 export const pushAppValues: readonly PushApp[] = ["production", "dev"];
 
+/** Push notification capability advertised by GET /v1/auth/config. */
+export interface PushConfig {
+  mode: PushMode;
+  /** Whether blind push relay delivery is allowed by this server. */
+  relayAllowed: boolean;
+}
+
 /** alert shows a notification. clear removes one shown before with the same collapseId, and is delivered at a lower priority. activity updates the phone's Live Activity named by activityToken, and activity_end ends it. */
 export type PushKind = "alert" | "clear" | "activity" | "activity_end";
 export const pushKindValues: readonly PushKind[] = [
@@ -2063,6 +2176,14 @@ export const pushKindValues: readonly PushKind[] = [
   "clear",
   "activity",
   "activity_end",
+];
+
+/** How mobile push notifications are delivered for this server. */
+export type PushMode = "cloud" | "none" | "blind_proxy";
+export const pushModeValues: readonly PushMode[] = [
+  "cloud",
+  "none",
+  "blind_proxy",
 ];
 
 /** Which service delivers to the phone: Apple's push service, or Firebase Cloud Messaging. */
@@ -2986,6 +3107,8 @@ export interface Definitions {
   ApnsTokenRegistration: ApnsTokenRegistration;
   ApprovedHost: ApprovedHost;
   AppVersion: AppVersion;
+  AuthConfig: AuthConfig;
+  AuthProviderKind: AuthProviderKind;
   BillingCatalog: BillingCatalog;
   BillingInterval: BillingInterval;
   BillingLink: BillingLink;
@@ -3009,6 +3132,7 @@ export interface Definitions {
   ChannelVersions: ChannelVersions;
   Checkout: Checkout;
   CheckoutRequest: CheckoutRequest;
+  ClerkAuthConfig: ClerkAuthConfig;
   Currency: Currency;
   Device: Device;
   DeviceKey: DeviceKey;
@@ -3119,6 +3243,8 @@ export interface Definitions {
   OauthBrokerRevokeRequest: OauthBrokerRevokeRequest;
   OauthBrokerTokens: OauthBrokerTokens;
   OauthParam: OauthParam;
+  OidcAuthConfig: OidcAuthConfig;
+  OidcProviderKind: OidcProviderKind;
   Org: Org;
   OrgAuditAction: OrgAuditAction;
   OrgAuditCursor: OrgAuditCursor;
@@ -3226,7 +3352,9 @@ export interface Definitions {
   PluginId: PluginId;
   ProjectKey: ProjectKey;
   PushApp: PushApp;
+  PushConfig: PushConfig;
   PushKind: PushKind;
+  PushMode: PushMode;
   PushPlatform: PushPlatform;
   PushRef: PushRef;
   PushResult: PushResult;

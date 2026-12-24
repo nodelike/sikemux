@@ -6,6 +6,7 @@ use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;
 use sikemux_view::chat::{FiredRequest, TriggerFired, TriggerWhen};
 
+use crate::server::board_state::BoardParts;
 use crate::server::changed::{ChangedCore, What};
 use crate::server::chat_state::ChatParts;
 use crate::server::parts::Parts;
@@ -28,7 +29,8 @@ pub(crate) fn next_after(when: &TriggerWhen, due: u64, now: u64) -> Option<u64> 
         TriggerWhen::Once { .. }
         | TriggerWhen::Webhook { .. }
         | TriggerWhen::Ci { .. }
-        | TriggerWhen::Mod { .. } => None,
+        | TriggerWhen::Mod { .. }
+        | TriggerWhen::Mail { .. } => None,
         TriggerWhen::Every { seconds } => {
             let step = seconds * 1000;
             let behind = now.saturating_sub(due) / step + 1;
@@ -162,7 +164,7 @@ pub(crate) fn settle(core: &Arc<Core>) {
         unhook(core, trigger);
         show(core, trigger);
     }
-    if super::super::swarm_safety::is_frozen(core) {
+    if super::super::swarm_safety::is_frozen(core) || core.host_mode().is_draining_or_standby() {
         return;
     }
     let Due {
@@ -185,6 +187,38 @@ pub(crate) fn settle(core: &Arc<Core>) {
     }
 }
 
+pub(super) fn project_lease_epoch_for_firing(
+    core: &Core,
+    project_folder: &str,
+    now: u64,
+) -> Option<u64> {
+    if core.host_mode().is_draining_or_standby() {
+        return None;
+    }
+    let identity = core
+        .workspaces()
+        .projects()
+        .into_iter()
+        .find(|project| project.path.as_os_str() == project_folder)
+        .and_then(|project| project.identity);
+    let Some(identity) = identity else {
+        return Some(0);
+    };
+    let host_id = core.remote().core_id().unwrap_or_default();
+    match core
+        .leases()
+        .can_fire_or_unmanaged(&identity, &host_id, now)
+    {
+        Ok(epoch) => Some(epoch),
+        Err(denial) => {
+            eprintln!(
+                "sikemux core: skipped trigger firing for {identity} due to execution lease ({denial:?})"
+            );
+            None
+        }
+    }
+}
+
 pub(super) async fn on_board(
     core: Arc<Core>,
     trigger: &Trigger,
@@ -192,14 +226,24 @@ pub(super) async fn on_board(
     request: Option<&FiredRequest>,
     subject: Option<Subject>,
 ) {
+    if project_lease_epoch_for_firing(&core, project, epoch_ms()).is_none() {
+        return;
+    }
     let details = match request {
-        Some(request) => format!("{}\n\n{}", trigger.prompt, fired::request_text(request)),
+        Some(request) if trigger.mail.is_some() => {
+            format!("{}\n\n{}", trigger.prompt, request.body)
+        }
+        Some(request) => {
+            let wrapped =
+                super::super::mail::sanitize::wrap_untrusted_webhook(&fired::request_text(request));
+            format!("{}\n\n{wrapped}", trigger.prompt)
+        }
         None => trigger.prompt.clone(),
     };
     let here = core.remote().core_id().unwrap_or_default();
     let fired = (trigger.id, here.as_str());
-    let title = &trigger.title;
-    match super::super::board::add_for_trigger(&core, project, fired, title, &details, subject) {
+    let title = derive_board_trigger_title(trigger, request, subject.as_ref());
+    match super::super::board::add_for_trigger(&core, project, fired, &title, &details, subject) {
         Ok(went) => {
             super::super::board::hand_off::carry(core.clone(), project.to_owned(), went).await
         }
@@ -207,6 +251,134 @@ pub(super) async fn on_board(
             "sikemux core: trigger {} added no card to {project}'s board: {error}",
             trigger.id
         ),
+    }
+}
+
+pub(super) fn derive_board_trigger_title(
+    trigger: &Trigger,
+    request: Option<&FiredRequest>,
+    subject: Option<&Subject>,
+) -> String {
+    let candidate = subject
+        .and_then(|sub| sub.title.as_deref())
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .or_else(|| {
+            request
+                .and_then(|req| req.summary.as_deref())
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+        })
+        .unwrap_or(&trigger.title);
+    crate::text::clipped_line(candidate, 160)
+}
+
+fn taint_agent_for_trigger(core: &Core, trigger: &Trigger, agent_id: &str, has_request: bool) {
+    let is_mail = trigger.mail.is_some() || matches!(trigger.when, TriggerWhen::Mail { .. });
+    let is_webhook = trigger.hook_id.is_some()
+        || matches!(trigger.when, TriggerWhen::Webhook { .. })
+        || (!is_mail && has_request);
+    if is_mail {
+        let alias = trigger
+            .mail
+            .as_ref()
+            .map(|m| m.account_alias.as_str())
+            .unwrap_or("mail");
+        core.space()
+            .taint()
+            .mark_untrusted(agent_id, &format!("mail_trigger:{alias}"));
+        if let Some(watch) = &trigger.mail {
+            if let Some(account) = core
+                .mail()
+                .list_accounts_internal(core)
+                .into_iter()
+                .find(|a| a.id == watch.account_id())
+            {
+                if let super::super::mail::MailSpaceScope::Org { org_id } = account.space_scope {
+                    core.space().taint().mark_org(agent_id, &org_id);
+                }
+            }
+        }
+    } else if is_webhook {
+        core.space()
+            .taint()
+            .mark_untrusted(agent_id, "webhook_trigger");
+    }
+}
+
+pub(super) async fn on_work(
+    core: Arc<Core>,
+    trigger: &Trigger,
+    project: &str,
+    work_id: u64,
+    request: Option<&FiredRequest>,
+) {
+    let now = epoch_ms();
+    let Some(lease_epoch) = project_lease_epoch_for_firing(&core, project, now) else {
+        return;
+    };
+    let target = match super::super::board::standing_trigger_target(&core, project, work_id) {
+        Ok(target) => target,
+        Err(error) => {
+            eprintln!(
+                "sikemux core: trigger {} could not find standing work #{work_id} in {project}: {error}",
+                trigger.id
+            );
+            return;
+        }
+    };
+    if target.paused {
+        return;
+    }
+    let prompt = match request {
+        Some(request) if trigger.mail.is_some() => {
+            format!("{}\n\n{}", trigger.prompt, request.body)
+        }
+        Some(request) => {
+            let wrapped =
+                super::super::mail::sanitize::wrap_untrusted_webhook(&fired::request_text(request));
+            format!("{}\n\n{wrapped}", trigger.prompt)
+        }
+        None => trigger.prompt.clone(),
+    };
+    let has_request = request.is_some();
+    let run = core.boards().runs.start_run_with_epoch(
+        &target.key,
+        &target.project,
+        work_id,
+        Some(trigger.id),
+        Some(trigger.title.clone()),
+        None,
+        (lease_epoch > 0).then_some(lease_epoch),
+        now,
+    );
+    if let Err(error) = super::super::board::hand_off::take_up_standing(
+        core.clone(),
+        target.project.clone(),
+        target.key.clone(),
+        work_id,
+        run.run_id.clone(),
+        prompt,
+        target.standing_seat,
+        |core, agent_id| taint_agent_for_trigger(core, trigger, agent_id, has_request),
+    )
+    .await
+    {
+        let _ = core.boards().runs.finish_run(
+            &target.key,
+            work_id,
+            &run.run_id,
+            sikemux_view::work::RunOutcome::Failed,
+            format!("Failed to start run: {error}"),
+            None,
+            None,
+            epoch_ms(),
+        );
+        super::super::board::triggers_changed(&core, &target.project);
+        eprintln!(
+            "sikemux core: trigger {} could not wake standing work #{work_id}: {error}",
+            trigger.id
+        );
     }
 }
 
@@ -226,6 +398,17 @@ pub(super) async fn fire(core: Arc<Core>, mut firing: Firing) {
         }
     }
     let trigger = &firing.trigger;
+    if let (Some(project), Some(work_id)) = (&trigger.work_project, trigger.work_id) {
+        on_work(
+            core.clone(),
+            trigger,
+            project,
+            work_id,
+            firing.request.as_ref(),
+        )
+        .await;
+        return;
+    }
     if let Some(project) = &trigger.board {
         on_board(
             core.clone(),
@@ -257,6 +440,8 @@ pub(super) async fn fire(core: Arc<Core>, mut firing: Firing) {
         )),
         None => {}
     }
+    let is_mail = trigger.mail.is_some() || matches!(trigger.when, TriggerWhen::Mail { .. });
+    taint_agent_for_trigger(&core, trigger, &trigger.agent_id, firing.request.is_some());
     let text = fired::text(&TriggerFired {
         title: trigger.title.clone(),
         prompt,
@@ -264,6 +449,10 @@ pub(super) async fn fire(core: Arc<Core>, mut firing: Firing) {
     });
     let after = match (firing.last, &firing.request) {
         (true, _) => "It will not fire again.".to_owned(),
+        (false, Some(_)) if is_mail => format!(
+            "It fires on each matching email; trigger_remove {} stops it.",
+            trigger.id
+        ),
         (false, Some(_)) => format!(
             "It fires on each request to its address; trigger_remove {} stops it.",
             trigger.id
@@ -326,16 +515,109 @@ async fn look(core: Arc<Core>, id: u64) {
     }
 }
 
+/// Immediately runs an external status check for `id` if it is an active CI, Rundeck, or check trigger.
+pub(crate) async fn check_now(core: &Arc<Core>, id: u64) -> bool {
+    let can_look = {
+        let state = core.triggers().state.locked();
+        state.triggers.iter().any(|trigger| {
+            trigger.id == id
+                && !trigger.rests()
+                && (trigger.ci.is_some() || trigger.rundeck.is_some() || trigger.check.is_some())
+        })
+    };
+    if !can_look {
+        return false;
+    }
+    look(core.clone(), id).await;
+    true
+}
+
+/// Active one-shot external waits (CI, Rundeck, unfired checks) for `folder`.
+/// Standing listeners (webhooks, schedules, board-fan and standing-work triggers) are excluded.
+pub(crate) fn external_waits(
+    core: &Core,
+    folder: &str,
+) -> Vec<sikemux_board::server::board::work::WorkExternalTrigger> {
+    let project_ids: Vec<String> = (core.workspaces().projects().into_iter())
+        .filter(|project| project.path == std::path::Path::new(folder))
+        .map(|project| project.id)
+        .collect();
+    let project_agents: std::collections::HashSet<String> = core
+        .workspaces()
+        .agents()
+        .into_iter()
+        .filter(|agent| project_ids.contains(&agent.project))
+        .map(|agent| agent.id)
+        .collect();
+    let now = epoch_ms();
+    let state = core.triggers().state.locked();
+    state
+        .triggers
+        .iter()
+        .filter(|trigger| {
+            !trigger.rests()
+                && !trigger.is_project_scoped()
+                && trigger.work_id.is_none()
+                && !trigger.after_push()
+                && project_agents.contains(&trigger.agent_id)
+        })
+        .filter_map(|trigger| {
+            let (label, can_check_now, source_hint) = if trigger.ci.is_some() {
+                let on = match &trigger.when {
+                    TriggerWhen::Ci { on } if !on.trim().is_empty() => {
+                        format!("Waiting on CI ({on})")
+                    }
+                    _ => format!("Waiting on CI: {}", trigger.title),
+                };
+                (on, true, Some("github".to_owned()))
+            } else if trigger.rundeck.is_some() {
+                (
+                    format!("Waiting on run: {}", trigger.title),
+                    true,
+                    Some("rundeck".to_owned()),
+                )
+            } else if trigger.check.as_ref().is_some_and(|check| !check.fired()) {
+                (format!("Waiting on check: {}", trigger.title), true, None)
+            } else {
+                return None;
+            };
+            let since = trigger
+                .set
+                .as_ref()
+                .map(|set| set.at)
+                .filter(|at| *at > 0)
+                .unwrap_or(now);
+            Some(sikemux_board::server::board::work::WorkExternalTrigger {
+                id: trigger.id,
+                title: trigger.title.clone(),
+                label,
+                since,
+                next_check_at: trigger.shown_next_at(),
+                can_check_now,
+                source_hint,
+                agent_id: Some(trigger.agent_id.clone()),
+                card_id: None,
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+pub(crate) fn push_for_test(core: &Core, raw: serde_json::Value) {
+    let trigger: Trigger = serde_json::from_value(raw).expect("valid test trigger JSON");
+    core.triggers().state.locked().triggers.push(trigger);
+}
+
 pub(super) fn show(core: &Core, trigger: &Trigger) {
     core.changed(What::Read(super::super::changed::Topic::Playbook));
     super::super::hosts::route::rows_moved(core);
     if trigger.is_replicable() {
         if let Some(arc) = core.arc() {
-            let identity = if let Some(board) = &trigger.board {
+            let identity = if let Some(folder) = trigger.project_folder() {
                 core.workspaces()
                     .projects()
                     .into_iter()
-                    .find(|project| project.path.as_os_str() == board.as_str())
+                    .find(|project| project.path.as_os_str() == folder)
                     .and_then(|project| project.identity)
             } else {
                 core.workspaces()
@@ -349,7 +631,7 @@ pub(super) fn show(core: &Core, trigger: &Trigger) {
             }
         }
     }
-    if let Some(project) = &trigger.board {
+    if let Some(project) = trigger.project_folder() {
         super::super::board::triggers_changed(core, project);
         return;
     }
@@ -374,19 +656,28 @@ pub(crate) fn record(core: &Core, identity: &str) -> Option<Value> {
         .iter()
         .filter(|trigger| {
             trigger.is_replicable()
-                && (trigger.board.as_deref() == Some(folder.as_ref())
-                    || (trigger.board.is_none() && chief.is_some_and(|id| trigger.agent_id == id)))
+                && (trigger.project_folder() == Some(folder.as_ref())
+                    || (!trigger.is_project_scoped()
+                        && chief.is_some_and(|id| trigger.agent_id == id)))
         })
         .map(|trigger| ReplicatedTrigger {
             for_board: trigger.board.is_some(),
+            work_id: trigger.work_id,
+            binding: Some(trigger.binding()),
             title: trigger.title.clone(),
             prompt: trigger.prompt.clone(),
             when: trigger.when.clone(),
             next_at: trigger.next_at,
+            hook_id: trigger.hook_id.clone(),
+            ci: trigger.ci.clone(),
+            rundeck: trigger.rundeck.clone(),
             check: trigger.check.clone(),
             watch: trigger.watch.clone(),
+            mail: trigger.mail.clone(),
+            webhook_filter: trigger.webhook_filter.clone(),
             stopped: trigger.stopped,
             set: trigger.set.clone(),
+            from_github: trigger.from_github,
         })
         .collect();
     serde_json::to_value(list).ok()
@@ -431,11 +722,12 @@ pub(crate) fn kept_here(core: &Core, identity: &str, project_folder: &str, chief
         for item in list {
             let duplicate = state.triggers.iter().any(|existing| {
                 existing.board.is_some() == item.for_board
+                    && existing.work_id == item.work_id
                     && existing.title == item.title
                     && existing.prompt == item.prompt
                     && existing.when == item.when
-                    && if item.for_board {
-                        existing.board.as_deref() == Some(project_folder)
+                    && if item.for_board || item.work_id.is_some() {
+                        existing.project_folder() == Some(project_folder)
                     } else {
                         existing.agent_id == chief_id
                     }
@@ -453,22 +745,26 @@ pub(crate) fn kept_here(core: &Core, identity: &str, project_folder: &str, chief
                 id: state.next_id,
                 agent_id: chief_id.to_owned(),
                 board: item.for_board.then(|| project_folder.to_owned()),
+                work_project: item.work_id.map(|_| project_folder.to_owned()),
+                work_id: item.work_id,
                 title: item.title,
                 prompt: item.prompt,
                 when: item.when,
                 next_at,
-                hook_id: None,
+                hook_id: item.hook_id,
                 paused: None,
-                ci: None,
+                ci: item.ci,
                 park: None,
-                rundeck: None,
+                rundeck: item.rundeck,
                 check: item.check,
                 watch: item.watch,
+                mail: item.mail,
+                webhook_filter: item.webhook_filter,
                 stopped: item.stopped,
                 set: item.set,
                 held: Vec::new(),
                 dropped: 0,
-                from_github: false,
+                from_github: item.from_github,
             });
         }
     });
@@ -489,8 +785,8 @@ pub(crate) fn stood_down(
         let mut kept = Vec::with_capacity(state.triggers.len());
         for trigger in state.triggers.drain(..) {
             let matches = trigger.is_replicable()
-                && (trigger.board.as_deref() == Some(project_folder)
-                    || (trigger.board.is_none() && trigger.agent_id == chief_id));
+                && (trigger.project_folder() == Some(project_folder)
+                    || (!trigger.is_project_scoped() && trigger.agent_id == chief_id));
             if matches {
                 demoted.push(trigger);
             } else {
@@ -506,16 +802,27 @@ pub(crate) fn stood_down(
     if let Some(identity) = identity {
         let list: Vec<ReplicatedTrigger> = removed
             .into_iter()
-            .map(|trigger| ReplicatedTrigger {
-                for_board: trigger.board.is_some(),
-                title: trigger.title,
-                prompt: trigger.prompt,
-                when: trigger.when,
-                next_at: trigger.next_at,
-                check: trigger.check,
-                watch: trigger.watch,
-                stopped: trigger.stopped,
-                set: trigger.set,
+            .map(|trigger| {
+                let binding = Some(trigger.binding());
+                ReplicatedTrigger {
+                    for_board: trigger.board.is_some(),
+                    work_id: trigger.work_id,
+                    binding,
+                    title: trigger.title,
+                    prompt: trigger.prompt,
+                    when: trigger.when,
+                    next_at: trigger.next_at,
+                    hook_id: trigger.hook_id,
+                    ci: trigger.ci,
+                    rundeck: trigger.rundeck,
+                    check: trigger.check,
+                    watch: trigger.watch,
+                    mail: trigger.mail,
+                    webhook_filter: trigger.webhook_filter,
+                    stopped: trigger.stopped,
+                    set: trigger.set,
+                    from_github: trigger.from_github,
+                }
             })
             .collect();
         let save = {
@@ -529,4 +836,123 @@ pub(crate) fn stood_down(
     }
     super::super::board::triggers_changed(core, project_folder);
     core.changed(What::Read(super::super::changed::Topic::Playbook));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::triggers::{github, hooks, mail};
+
+    fn sample_trigger(title: &str) -> Trigger {
+        Trigger {
+            id: 1,
+            agent_id: "chief".to_owned(),
+            board: Some("/project".to_owned()),
+            work_project: None,
+            work_id: None,
+            title: title.to_owned(),
+            prompt: "Handle event".to_owned(),
+            when: TriggerWhen::Webhook {
+                url: "https://hook.test/1".to_owned(),
+            },
+            next_at: None,
+            hook_id: Some("hk_1".to_owned()),
+            paused: None,
+            ci: None,
+            park: None,
+            rundeck: None,
+            check: None,
+            watch: None,
+            mail: None,
+            webhook_filter: None,
+            stopped: None,
+            set: None,
+            held: Vec::new(),
+            dropped: 0,
+            from_github: false,
+        }
+    }
+
+    #[test]
+    fn trigger_cards_derive_human_subject_titles_across_github_sentry_stripe_and_mail() {
+        let trigger = sample_trigger("raw-trigger-name");
+
+        // 1. GitHub PR event derives `PR #455: Harden auth` and canonical key.
+        let gh_headers = vec![("X-GitHub-Event".to_owned(), "pull_request".to_owned())];
+        let gh_body = serde_json::json!({
+            "action": "opened",
+            "number": 455,
+            "pull_request": { "number": 455, "title": "Harden auth", "head": { "sha": "abc" } },
+            "repository": { "full_name": "nodelike/sikemux" },
+            "sender": { "type": "User", "login": "alice" }
+        })
+        .to_string();
+        let github::Read::About(Some(gh_sub)) = github::read(&gh_headers, gh_body.as_bytes())
+        else {
+            panic!("expected github subject");
+        };
+        assert_eq!(gh_sub.keys, vec!["github:pr:nodelike/sikemux#455"]);
+        assert_eq!(
+            derive_board_trigger_title(&trigger, None, Some(&gh_sub)),
+            "PR #455: Harden auth"
+        );
+
+        // 2. Sentry webhook derives shortId + title and canonical key.
+        let sentry_body = serde_json::json!({
+            "data": { "issue": { "shortId": "SIKEMUX-API-M", "title": "Timeout in sync" } }
+        })
+        .to_string();
+        let sentry_sub = hooks::generic_subject(&[], sentry_body.as_bytes()).unwrap();
+        assert_eq!(sentry_sub.keys, vec!["sentry:issue:SIKEMUX-API-M"]);
+        assert_eq!(
+            derive_board_trigger_title(&trigger, None, Some(&sentry_sub)),
+            "SIKEMUX-API-M: Timeout in sync"
+        );
+
+        // 3. Stripe webhook (non-dev finance) derives object title and canonical key.
+        let stripe_body = serde_json::json!({
+            "type": "invoice.payment_failed",
+            "data": { "object": { "object": "invoice", "id": "in_123", "number": "INV-2026-09" } }
+        })
+        .to_string();
+        let stripe_sub = hooks::generic_subject(&[], stripe_body.as_bytes()).unwrap();
+        assert_eq!(stripe_sub.keys, vec!["stripe:invoice:in_123"]);
+        assert_eq!(
+            derive_board_trigger_title(&trigger, None, Some(&stripe_sub)),
+            "Stripe invoice in_123: INV-2026-09"
+        );
+
+        // 4. Mail event derives thread key and strips email addresses from title (Rule #15).
+        let mail_event = mail::InboundMailEvent {
+            thread_id: "thr_77".to_owned(),
+            subject: "Renewal redline from legal@vendor.com for Q4".to_owned(),
+            ..Default::default()
+        };
+        let mail_sub = mail::build_mail_subject(&mail_event).unwrap();
+        assert_eq!(mail_sub.keys, vec!["mail:thread:thr_77"]);
+        assert_eq!(
+            derive_board_trigger_title(&trigger, None, Some(&mail_sub)),
+            "Renewal redline from for Q4"
+        );
+
+        // 5. Fallback to FiredRequest.summary when Subject has no title, then trigger.title.
+        let req = FiredRequest {
+            method: "POST".to_owned(),
+            received: "now".to_owned(),
+            query: String::new(),
+            headers: Vec::new(),
+            body: String::new(),
+            body_tree: None,
+            sender: None,
+            summary: Some("Webhook summary title".to_owned()),
+        };
+        assert_eq!(
+            derive_board_trigger_title(&trigger, Some(&req), None),
+            "Webhook summary title"
+        );
+        assert_eq!(
+            derive_board_trigger_title(&trigger, None, None),
+            "raw-trigger-name"
+        );
+    }
 }

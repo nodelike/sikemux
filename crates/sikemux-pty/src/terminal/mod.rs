@@ -146,6 +146,11 @@ impl Terminal {
         *self.term.mode()
     }
 
+    /// The number of the screen's top row.
+    pub fn top_line(&self) -> u64 {
+        self.pushed
+    }
+
     pub fn alternate_screen(&self) -> bool {
         self.term.mode().contains(TermMode::ALT_SCREEN)
     }

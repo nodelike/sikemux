@@ -219,6 +219,8 @@ final class TwinkleGridView: NSView {
     private static let values = (0...samples).map { opacity(at: Double($0) / Double(samples)) }
 
     private let cellLayers: [CALayer] = cells.map { _ in CALayer() }
+    private var twinkling = false
+    private var occlusionObserver: NSObjectProtocol?
 
     var colour: CGColor = NSColor.white.cgColor {
         didSet { cellLayers.forEach { $0.backgroundColor = colour } }
@@ -227,16 +229,22 @@ final class TwinkleGridView: NSView {
     init() {
         super.init(frame: CGRect(x: 0, y: 0, width: Self.side, height: Self.side))
         wantsLayer = true
-        for cell in cellLayers {
+        for (index, cell) in cellLayers.enumerated() {
             cell.cornerRadius = 0.75
             cell.backgroundColor = colour
+            cell.opacity = Float(Self.stillOpacity(index))
             layer?.addSublayer(cell)
         }
-        startTwinkling()
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError() }
+
+    deinit {
+        if let observer = occlusionObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
 
     override var intrinsicContentSize: NSSize { NSSize(width: Self.side, height: Self.side) }
 
@@ -261,11 +269,49 @@ final class TwinkleGridView: NSView {
         CATransaction.commit()
     }
 
+    override func viewDidHide() {
+        super.viewDidHide()
+        updateTwinkling()
+    }
+
+    override func viewDidUnhide() {
+        super.viewDidUnhide()
+        updateTwinkling()
+    }
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        if window != nil {
+        if let observer = occlusionObserver {
+            NotificationCenter.default.removeObserver(observer)
+            occlusionObserver = nil
+        }
+        if let window {
+            occlusionObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.didChangeOcclusionStateNotification,
+                object: window,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.updateTwinkling()
+                }
+            }
+        }
+        updateTwinkling()
+    }
+
+    private var shouldTwinkle: Bool {
+        guard let window, !isHiddenOrHasHiddenAncestor else { return false }
+        return window.occlusionState.contains(.visible)
+    }
+
+    private func updateTwinkling() {
+        if shouldTwinkle {
+            guard !twinkling else { return }
+            twinkling = true
             startTwinkling()
         } else {
+            guard twinkling else { return }
+            twinkling = false
             stopTwinkling()
         }
     }

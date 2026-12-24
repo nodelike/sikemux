@@ -39,6 +39,12 @@ pub struct DeviceView {
     pub attention: Option<crate::attention::AttentionSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub swarm_safety: Option<crate::swarm_safety::SwarmSafetySummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shed: Option<ShedMeta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_call: Option<crate::voice::VoiceCallSnapshot>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub thoughts_need_you: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -132,6 +138,10 @@ pub struct AccountInfo {
     pub orgs: Vec<AccountOrg>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_fold_id: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending_approval: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_approval_reason: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -149,12 +159,108 @@ pub struct AccountOrg {
     pub logo: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// Reachability and authentication status of a single configured server plane (`ServerContext`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub enum ServerReach {
+    Connected,
+    Connecting,
+    Unreachable,
+    AuthExpired,
+    #[default]
+    SignedOut,
+    PendingApproval,
+    Removed,
+    #[serde(other)]
+    Unknown,
+}
+
+/// An organization scoped to a specific server (`ServerContext`), carrying both its canonical
+/// cross-server identifier (`id`, e.g. `org_1` on Cloud or `srv_<hash>/org_1` on self-hosted) and
+/// its raw server-local `org_id`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerOrgView {
+    pub id: String,
+    pub org_id: String,
+    pub name: String,
+    pub role: OrgRole,
+    pub active: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub preview: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidden: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logo: Option<String>,
+    pub server_id: String,
+    pub server_name: String,
+    pub server_reach: ServerReach,
+}
+
+/// Public UI/mobile projection of one `ServerContext` in `ServerRegistry`.
+/// Deliberately excludes PII such as email addresses.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerAccountView {
+    pub server_id: String,
+    pub server_name: String,
+    pub server_url: String,
+    pub app_origin: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_url: Option<String>,
+    pub is_cloud: bool,
+    pub primary: bool,
+    pub auth_mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_label: Option<String>,
+    pub status: ServerReach,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_reason: Option<String>,
+    pub signed_in: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picture_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending_approval: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_approval_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub orgs: Vec<ServerOrgView>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum OrgRole {
     Owner,
     Admin,
-    User,
+    #[serde(alias = "projectManager")]
+    ProjectManager,
+    #[serde(alias = "user")]
+    Member,
+    Guest,
+}
+
+impl OrgRole {
+    pub fn is_admin(self) -> bool {
+        matches!(self, Self::Owner | Self::Admin)
+    }
+
+    pub fn is_guest(self) -> bool {
+        matches!(self, Self::Guest)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Owner => "owner",
+            Self::Admin => "admin",
+            Self::ProjectManager => "project_manager",
+            Self::Member => "member",
+            Self::Guest => "guest",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -228,6 +334,31 @@ pub enum HostKind {
     Server,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ShedDrainState {
+    #[default]
+    Active,
+    Draining,
+    Standby,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShedMeta {
+    pub shed_id: String,
+    pub org_id: String,
+    pub org_name: String,
+    #[serde(default)]
+    pub always_on: bool,
+    #[serde(default)]
+    pub drain_state: ShedDrainState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_version: Option<u64>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HostInfo {
@@ -240,11 +371,45 @@ pub struct HostInfo {
     pub home: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access: Option<DeviceAccess>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shed: Option<ShedMeta>,
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{AccountInfo, HostInfo, HostKind};
+    use super::{AccountInfo, HostInfo, HostKind, OrgRole, ShedDrainState, ShedMeta};
+
+    #[test]
+    fn org_role_normalizes_legacy_user_and_supports_all_five_roles() {
+        let cases = [
+            ("\"owner\"", OrgRole::Owner, "\"owner\""),
+            ("\"admin\"", OrgRole::Admin, "\"admin\""),
+            (
+                "\"project_manager\"",
+                OrgRole::ProjectManager,
+                "\"project_manager\"",
+            ),
+            (
+                "\"projectManager\"",
+                OrgRole::ProjectManager,
+                "\"project_manager\"",
+            ),
+            ("\"member\"", OrgRole::Member, "\"member\""),
+            ("\"user\"", OrgRole::Member, "\"member\""),
+            ("\"guest\"", OrgRole::Guest, "\"guest\""),
+        ];
+        for (input, expected, canonical_json) in cases {
+            let parsed: Result<OrgRole, _> = serde_json::from_str(input);
+            assert_eq!(parsed.ok(), Some(expected), "failed parsing {input}");
+            let serialized = serde_json::to_string(&expected);
+            assert_eq!(serialized.ok().as_deref(), Some(canonical_json));
+        }
+        assert!(OrgRole::Owner.is_admin());
+        assert!(OrgRole::Admin.is_admin());
+        assert!(!OrgRole::ProjectManager.is_admin());
+        assert!(!OrgRole::Member.is_admin());
+        assert!(OrgRole::Guest.is_guest());
+    }
 
     #[test]
     fn an_older_linked_host_account_still_reads() {
@@ -261,11 +426,39 @@ mod tests {
         )
         .unwrap();
         assert_eq!(info.kind, HostKind::Laptop);
+        assert_eq!(info.shed, None);
+        let wire = serde_json::to_string(&info).unwrap();
+        assert!(!wire.contains("\"shed\""));
 
         let server: HostInfo = serde_json::from_str(
             r#"{"name":"prod","model":"vServer","kind":"server","version":"0.6.4","channel":"nightly","home":"/root"}"#,
         )
         .unwrap();
         assert_eq!(server.kind, HostKind::Server);
+        assert_eq!(server.shed, None);
+    }
+
+    #[test]
+    fn shed_meta_round_trips_and_unknown_drain_state_falls_back() {
+        let meta = ShedMeta {
+            shed_id: "shed-eu-1".to_owned(),
+            org_id: "org-acme".to_owned(),
+            org_name: "Acme Corp".to_owned(),
+            always_on: true,
+            drain_state: ShedDrainState::Draining,
+            policy_version: Some(7),
+        };
+        let encoded = serde_json::to_string(&meta).unwrap();
+        assert!(encoded.contains("\"shedId\":\"shed-eu-1\""));
+        assert!(encoded.contains("\"drainState\":\"draining\""));
+        let decoded: ShedMeta = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, meta);
+
+        let future: ShedMeta = serde_json::from_str(
+            r#"{"shedId":"s1","orgId":"o1","orgName":"Org","alwaysOn":true,"drainState":"quarantined"}"#,
+        )
+        .unwrap();
+        assert_eq!(future.drain_state, ShedDrainState::Unknown);
+        assert_eq!(future.policy_version, None);
     }
 }

@@ -80,6 +80,9 @@ const ROLES: OrgRole[] = ["owner", "admin", "user"];
 const ROLE_DETAIL: Record<OrgRole, string> = {
   owner: "Everything, with the bill",
   admin: "People, domains and rules",
+  project_manager: "Creates and manages org projects",
+  member: "Works in the org",
+  guest: "Assigned projects only",
   user: "Works in the org",
 };
 
@@ -87,14 +90,30 @@ const ROLE_FILTER_LABELS: Record<"any" | OrgRole, string> = {
   any: "Any role",
   owner: "Owners",
   admin: "Admins",
+  project_manager: "Project managers",
+  member: "Members",
+  guest: "Guests",
   user: "Members",
 };
 
 const MEMBER_COLS =
   "minmax(210px, 1.6fr) 112px minmax(140px, 1.1fr) 118px 44px";
 
-const roleArticle = (role: OrgRole) =>
-  role === "owner" ? "an Owner" : role === "admin" ? "an Admin" : "a Member";
+const roleArticle = (role: OrgRole) => {
+  switch (role) {
+    case "owner":
+      return "an Owner";
+    case "admin":
+      return "an Admin";
+    case "project_manager":
+      return "a Project manager";
+    case "guest":
+      return "a Guest";
+    case "member":
+    case "user":
+      return "a Member";
+  }
+};
 
 function expiresIn(iso: string): string {
   const days = Math.ceil((Date.parse(iso) - Date.now()) / 86_400_000);
@@ -287,7 +306,7 @@ export function PeoplePage({
           const groupNames = teamsOf(member.id)
             .map((each) => each.name)
             .join(" ");
-          return `${nameOf(member)} ${member.seatEmail ?? ""} ${groupNames}`
+          return `${nameOf(member)} ${groupNames}`
             .toLowerCase()
             .includes(trimmed);
         });
@@ -688,7 +707,6 @@ function MemberRow({
               {member.you ? <Chip tone="you">You</Chip> : null}
             </>
           }
-          detail={member.seatEmail}
           phone={[
             ROLE_WORDS[member.role],
             ...groups.map((each) => each.name),

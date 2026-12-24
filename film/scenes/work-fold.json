@@ -1,0 +1,120 @@
+[
+  {
+    "when": "login button is cut off",
+    "steps": [
+      {
+        "think": "The login button is cut off on phones, so the form probably has a fixed width somewhere. I should find where it is set before changing anything, and check what the tests expect of it. If the width lives in the stylesheet the fix is one line, but the signup form may share it, and a test may pin the old value, so I will read the form first, search the auth folder for the number, and only then edit.",
+        "perSecond": 200
+      },
+      {
+        "tool": "Read",
+        "input": { "file_path": "src/auth/LoginForm.tsx" },
+        "result": "import './LoginForm.css';\n\nexport function LoginForm() {\n  return <form className=\"login\">...</form>;\n}",
+        "ms": 400
+      },
+      {
+        "tool": "Grep",
+        "input": { "pattern": "width: 480", "path": "src/auth" },
+        "result": "src/auth/LoginForm.css:12:  width: 480px;",
+        "ms": 300
+      },
+      {
+        "say": "The form has a fixed width of 480px, so it overflows on phones. I'll let it fill the screen up to that width, with the usual gutter.",
+        "perSecond": 200
+      },
+      {
+        "tool": "Edit",
+        "input": {
+          "file_path": "src/auth/LoginForm.css",
+          "old_string": "  width: 480px;",
+          "new_string": "  width: min(480px, 100% - 32px);"
+        },
+        "result": "The file src/auth/LoginForm.css has been updated.",
+        "ms": 500
+      },
+      {
+        "tool": "Bash",
+        "input": { "command": "pnpm test src/auth" },
+        "result": "FAIL src/auth/login.test.ts\n  expected form width '480px', received 'min(480px, 100% - 32px)'\n\n 1 failed, 11 passed",
+        "error": true,
+        "ms": 2400
+      },
+      {
+        "tool": "Edit",
+        "input": {
+          "file_path": "src/auth/login.test.ts",
+          "old_string": "toBe('480px')",
+          "new_string": "toBe('min(480px, 100% - 32px)')"
+        },
+        "result": "The file src/auth/login.test.ts has been updated.",
+        "ms": 400
+      },
+      {
+        "tool": "Bash",
+        "input": { "command": "pnpm test src/auth" },
+        "result": "PASS src/auth/login.test.ts\nPASS src/auth/signup.test.ts\n\n 12 passed",
+        "ms": 2100
+      },
+      {
+        "say": "Fixed. The login form now fills the screen up to 480px with a 16px gutter, and the auth tests pass.",
+        "perSecond": 200
+      }
+    ]
+  },
+  {
+    "when": "signup form",
+    "steps": [
+      {
+        "think": "Same check for the signup form: look for a fixed width in its stylesheet, then run the auth tests again.",
+        "perSecond": 200
+      },
+      {
+        "tool": "Read",
+        "input": { "file_path": "src/auth/SignupForm.tsx" },
+        "result": "import './SignupForm.css';\n\nexport function SignupForm() {\n  return <form className=\"signup\">...</form>;\n}",
+        "ms": 400
+      },
+      {
+        "tool": "Bash",
+        "input": { "command": "pnpm test src/auth --watch=false" },
+        "result": "",
+        "ms": 600000
+      }
+    ]
+  },
+  {
+    "when": "share one width",
+    "steps": [
+      {
+        "think": "Both forms could read one width from the theme, but that changes the signup page too, which nobody asked for.",
+        "perSecond": 200
+      },
+      {
+        "tool": "Read",
+        "input": { "file_path": "src/theme/spacing.ts" },
+        "result": "export const formWidth = 480;",
+        "ms": 400
+      },
+      {
+        "ask": {
+          "questions": [
+            {
+              "question": "Move the signup form to the shared width too?",
+              "header": "Form width",
+              "options": [
+                {
+                  "label": "Both forms (recommended)",
+                  "description": "One width in the theme, so the two pages cannot drift apart"
+                },
+                {
+                  "label": "Login only",
+                  "description": "Leaves the signup page exactly as it is"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    ]
+  }
+]

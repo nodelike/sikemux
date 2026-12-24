@@ -24,7 +24,8 @@ use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 
 use super::activity_log::{
-    ReportedAgent, ReportedAnswers, ReportedAskOutcomes, ReportedDay, ReportedTokens,
+    ReportedAgent, ReportedAnswers, ReportedAskOutcomes, ReportedCalibration, ReportedDay,
+    ReportedTokens,
 };
 use super::Core;
 use sikemux_view::prefs::UpdateChannel;
@@ -529,6 +530,7 @@ fn activity_events(
             "waited_on_person_seconds": day.waited_ms / 1000,
             "model_calls": day.model_use.calls,
             "cold_cache_rewrites": day.model_use.cold_rewrites,
+            "calibration": calibration(&day.calibration),
             "compactions": {
                 "by_agent": day.model_use.compacted_by_agent,
                 "by_person": day.model_use.compacted_by_person,
@@ -629,6 +631,36 @@ fn ask_outcomes(
                     "custom_reply": counts.custom_reply,
                     "withdrawn": counts.withdrawn,
                     "snoozed": counts.snoozed,
+                }),
+            )
+        })
+        .collect()
+}
+
+fn calibration(rows: &BTreeMap<String, ReportedCalibration>) -> serde_json::Map<String, Value> {
+    rows.iter()
+        .map(|(harness, counts)| {
+            (
+                harness.clone(),
+                json!({
+                    "asks_opened": counts.asks_opened,
+                    "asks_withdrawn": counts.asks_withdrawn,
+                    "asks_taste_answered": counts.asks_taste_answered,
+                    "asks_taste_picked_first": counts.asks_taste_picked_first,
+                    "completed_works": counts.completed_works,
+                    "work_reopened": counts.work_reopened,
+                    "grader_revisions": counts.grader_revisions,
+                    "tool_calls": counts.tool_calls,
+                    "tool_failures": counts.tool_failures,
+                    "tool_retries_after_error": counts.tool_retries_after_error,
+                    "fresh_input_tokens": counts.fresh_input_tokens,
+                    "cache_read_tokens": counts.cache_read_tokens,
+                    "output_tokens": counts.output_tokens,
+                    "cache_eligible_turns": counts.cache_eligible_turns,
+                    "cache_cliff_turns": counts.cache_cliff_turns,
+                    "cold_rewrites": counts.cold_rewrites,
+                    "guard_blocks": counts.guard_blocks,
+                    "guard_false_blocks": counts.guard_false_blocks,
                 }),
             )
         })

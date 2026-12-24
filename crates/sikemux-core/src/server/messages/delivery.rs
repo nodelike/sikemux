@@ -9,12 +9,11 @@ use sikemux_process::sync::Locked;
 use super::format::{joined, read_as, Letter, Sender};
 use super::log::MessageOutcome;
 use super::mailbox::{
-    awaited, by_person, capped, in_charge, put_back, settle_ms, Admitted, Held, Mailbox, Origin,
-    Pasted, Queued, State,
+    awaited, by_person, put_back, settle_ms, Admitted, Held, Mailbox, Origin, Pasted, Queued, State,
 };
 use super::{
-    at_name, carry, log, ENTER_AFTER_PASTE, MAX_AUTO_TURNS, MAX_MISSED_PASTES, MESSAGING_TOOLS,
-    PAIR_WINDOW_MS, TURN_OUTPUT_MS, WAKE_RETRY_MS,
+    at_name, carry, log, ENTER_AFTER_PASTE, MAX_MISSED_PASTES, MESSAGING_TOOLS, PAIR_WINDOW_MS,
+    SETTLE_MS, TURN_OUTPUT_MS, WAKE_RETRY_MS,
 };
 use crate::server::changed::{ChangedCore, What};
 use crate::server::chat::{self, Delivery};
@@ -58,6 +57,7 @@ pub(super) async fn deliver_as(
         }),
         mark: letter.puts.clone(),
         paths: letter.paths.clone(),
+        after_turn: false,
     };
     let edge =
         (Sender::of(&letter.from_id).is_none() && letter.from_id != target.agent_id).then(|| {
@@ -150,13 +150,9 @@ async fn handed(
     } else if agent_stop::may_start(core, &letter.from_id, &target.agent_id) {
         core.inbox().may_start(&target.agent_id);
     }
-    if in_charge(core, &letter.from_id, &target.agent_id) {
-        let_go(core, &target.agent_id);
-    }
     if letter.kind == MessageKind::Report {
         mailbox.note_reported(&letter.from_id, &target.agent_id);
     }
-    let stopped = capped(core, &target.agent_id, queued) && mailbox.stopped(&target.agent_id);
     let mut woke = "";
     let not_woken;
     let mut held = None;
@@ -167,31 +163,52 @@ async fn handed(
         let by = core.names().name_or_id(&by);
         format!("was stopped by @{by} and starts again only for it, a lead above it or the person")
     });
+    let urgent_report = letter.kind == MessageKind::Report && letter.calm.is_none();
+    let wake_stopped = target.reach == Reach::Stopped
+        && urgent_report
+        && core.workspaces().agent(&target.agent_id).is_some();
     match target.reach {
-        Reach::Chat | Reach::Terminal | Reach::Asleep
+        Reach::Stopped
+            if !wake_stopped
+                && (letter.answers.is_some()
+                    || letter.kind == MessageKind::Report
+                    || letter.waits) =>
+        {
+            held = Some("has stopped")
+        }
+        Reach::Stopped if !wake_stopped => {
+            return Err(format!(
+                "{name} has stopped; it gets messages again once the person opens it"
+            ))
+        }
+        Reach::Chat | Reach::Terminal | Reach::Asleep | Reach::Stopped
             if crate::server::swarm_safety::is_frozen(core)
                 && Sender::of(&letter.from_id) != Some(Sender::Person) =>
         {
             held = Some("is frozen while the swarm is paused")
         }
-        Reach::Chat | Reach::Terminal | Reach::Asleep if halted.is_some() => {
+        Reach::Chat | Reach::Terminal | Reach::Asleep | Reach::Stopped if halted.is_some() => {
             held = halted.as_deref()
         }
-        Reach::Chat | Reach::Terminal | Reach::Asleep if stopped => held = Some(STOPPED_NOTE),
-        Reach::Chat | Reach::Terminal | Reach::Asleep if letter.calm.is_some() => {
+        Reach::Chat | Reach::Terminal | Reach::Asleep | Reach::Stopped if letter.calm.is_some() => {
             held = Some("reads calm reports with its next turn")
         }
         Reach::Chat | Reach::Terminal => {}
         Reach::Asleep if notice => held = Some("is asleep"),
         Reach::Asleep
-            if !core.window().is_open() && core.hosts().team.get(&letter.from_id).is_none() =>
+            if !core.window().is_open()
+                && core.hosts().team.get(&letter.from_id).is_none()
+                && core.hosts().peers.get(&letter.from_id).is_none()
+                && !urgent_report =>
         {
             held = Some("is asleep while Sikemux is closed")
         }
-        Reach::Asleep if core.workspaces().held(&target.agent_id) && !lifts_hold(core, &letter) => {
+        Reach::Asleep | Reach::Stopped
+            if core.workspaces().held(&target.agent_id) && !lifts_hold(core, &letter) =>
+        {
             held = Some("was put to sleep when the person stopped everything")
         }
-        Reach::Asleep => {
+        Reach::Asleep | Reach::Stopped => {
             let woken = match launching::wake(core, target.agent_id.clone()).await {
                 Ok(()) => Ok(()),
                 Err(_) => launching::wake(core, target.agent_id.clone()).await,
@@ -200,31 +217,28 @@ async fn handed(
                 Ok(()) => {
                     mailbox.state.locked().wake_failed.remove(&target.agent_id);
                     woke = " Sikemux woke it first.";
-                    if core.agent_session(&target.agent_id).is_some() {
-                        reach = Reach::Terminal;
-                    }
+                    reach = if core.agent_session(&target.agent_id).is_some() {
+                        Reach::Terminal
+                    } else {
+                        Reach::Chat
+                    };
                 }
                 Err(error) => {
                     let reason = error.to_string();
                     let fatal = note_wake_failed(core, &target.agent_id, &reason);
-                    not_woken = if fatal {
-                        format!("is asleep and could not wake ({reason})")
+                    let state = if target.reach == Reach::Stopped {
+                        "has stopped"
                     } else {
-                        format!("is asleep and did not wake twice ({reason}); Sikemux tries again within a minute")
+                        "is asleep"
+                    };
+                    not_woken = if fatal {
+                        format!("{state} and could not wake ({reason})")
+                    } else {
+                        format!("{state} and did not wake twice ({reason}); Sikemux tries again within a minute")
                     };
                     held = Some(not_woken.as_str());
                 }
             }
-        }
-        Reach::Stopped
-            if letter.answers.is_some() || letter.kind == MessageKind::Report || letter.waits =>
-        {
-            held = Some("has stopped")
-        }
-        Reach::Stopped => {
-            return Err(format!(
-                "{name} has stopped; it gets messages again once the person opens it"
-            ))
         }
         Reach::Remote => return Err(format!("{name} runs on another host")),
     }
@@ -238,7 +252,7 @@ async fn handed(
         if state
             .waiting
             .get(&target.agent_id)
-            .is_some_and(|waiting| !waiting.iter().all(Queued::is_calm))
+            .is_some_and(|waiting| waiting.iter().any(Queued::is_urgent))
         {
             held = Some("already has messages waiting");
         } else if reach == Reach::Terminal {
@@ -322,14 +336,8 @@ async fn handed(
             MessageOutcome::Dropped,
         ));
     }
-    let (waiting, superseded) = match stopped {
-        true => (mailbox.cap(&target.agent_id, queued.clone()), Vec::new()),
-        false => mailbox.wait(&target.agent_id, queued.clone()),
-    };
+    let (waiting, superseded) = mailbox.wait(&target.agent_id, queued.clone());
     log(core, &target.agent_id, &superseded, MessageOutcome::Dropped);
-    if stopped {
-        core.changed(What::View);
-    }
     let busy = held.unwrap_or_default();
     Ok((
         answer(
@@ -372,6 +380,12 @@ async fn hand(core: &Core, agent_id: &str, queued: &[Queued]) -> Result<Delivery
         chat.start_agent();
         return Err("is still starting");
     }
+    if chat.message_waiting() {
+        return Err("has a prompt waiting");
+    }
+    if chat.turn_running() && !queued.iter().any(Queued::is_urgent) {
+        return Err("is working");
+    }
     if !chat.turn_running() && !rested(core, agent_id, settle_ms(core, agent_id, queued)) {
         return Err("has just finished a turn");
     }
@@ -380,10 +394,7 @@ async fn hand(core: &Core, agent_id: &str, queued: &[Queued]) -> Result<Delivery
         .flat_map(|queued| queued.paths.clone())
         .collect();
     match chat::letter(core, agent_id, joined(queued), paths, by_person(queued)).await {
-        Ok(Delivery::NewTurn) => {
-            took_turn(core, agent_id, queued);
-            Ok(Delivery::NewTurn)
-        }
+        Ok(Delivery::NewTurn) => Ok(Delivery::NewTurn),
         Ok(Delivery::Steered) => Ok(Delivery::Steered),
         Ok(Delivery::TurnEnded) => Err("has just finished a turn"),
         Ok(Delivery::Refused) | Err(_) => Err("is working and cannot read messages mid-turn"),
@@ -423,7 +434,6 @@ fn ready_terminal(
 /// meanwhile.
 fn paste(core: &Arc<Core>, agent_id: &str, terminal: Arc<Session>, texts: Vec<Queued>) {
     let typed = session::pasted(&terminal, &joined(&texts));
-    took_turn(core, agent_id, &texts);
     core.harness().mailbox.change(|state| {
         state.delivering.insert(agent_id.to_owned());
         state.pasted.insert(
@@ -517,61 +527,39 @@ pub(crate) fn from_person(core: &Arc<Core>, agent_id: &str, text: String) -> Cor
             origin: None,
             mark: None,
             paths: Vec::new(),
+            after_turn: false,
         },
     );
     mailbox.wake.now();
     Ok(())
 }
 
-const STOPPED_NOTE: &str =
-    "has taken turn after turn on triggers and other agents' messages, and waits for the person, its lead or its chief to write to it";
-
-/// The agent started a turn on `queued`. One nobody waits on counts toward [`MAX_AUTO_TURNS`].
-fn took_turn(core: &Core, agent_id: &str, queued: &[Queued]) {
-    if awaited(queued) || !queued.iter().any(|queued| capped(core, agent_id, queued)) {
-        return;
-    }
-    let stopped = {
-        let mut state = core.harness().mailbox.state.locked();
-        let turns = state.auto_turns.entry(agent_id.to_owned()).or_default();
-        turns.taken += 1;
-        let stops = turns.taken >= MAX_AUTO_TURNS && turns.stopped_at.is_none();
-        if stops {
-            turns.stopped_at = Some(epoch_ms());
-        }
-        stops
-    };
-    if stopped {
-        core.changed(What::View);
-    }
-}
-
-/// The person wrote to the agent, so it may take turns of its own again, and what waited for
-/// them goes on.
+/// The person wrote to the agent: keep any waiting background triggers/messages for after their
+/// turn instead of racing ahead of or steering into their prompt.
 pub(crate) fn person_wrote(core: &Core, agent_id: &str) {
     core.seen().person_wrote(agent_id);
     core.inbox().may_start(agent_id);
     core.harness().questions.steered(agent_id);
-    core.harness().mailbox.clear_consult_hop(agent_id);
-    let_go(core, agent_id);
-    core.changed(What::View);
-}
-
-/// Someone wrote to the agent, so it may take turns of its own again, and what waited goes on.
-fn let_go(core: &Core, agent_id: &str) {
     let mailbox = &core.harness().mailbox;
-    let turns = mailbox.state.locked().auto_turns.remove(agent_id);
-    if turns.is_some_and(|turns| turns.stopped_at.is_some()) {
-        mailbox.change(|state| {
-            let capped = state.capped.remove(agent_id).unwrap_or_default();
+    mailbox.clear_consult_hop(agent_id);
+    {
+        let mut state = mailbox.state.locked();
+        let mut deferred = false;
+        if let Some(waiting) = state.waiting.get_mut(agent_id) {
+            for queued in waiting.iter_mut() {
+                if !queued.is_calm() && !awaited([&*queued]) {
+                    queued.after_turn = true;
+                    deferred = true;
+                }
+            }
+        }
+        if deferred {
             state
-                .waiting
-                .entry(agent_id.to_owned())
-                .or_default()
-                .extend(capped);
-        });
-        core.changed(What::View);
+                .prompt_until
+                .insert(agent_id.to_owned(), epoch_ms().saturating_add(SETTLE_MS));
+        }
     }
+    core.changed(What::View);
 }
 
 /// The agent did something besides messaging other agents, which ends any
@@ -667,6 +655,14 @@ pub(crate) fn prompt_settled(core: &Core, agent_id: &str, last_output_ms: u64) {
     }
 }
 
+/// Whether `agent_id` is gone from this host (neither saved in the workspace nor still running
+/// as an untracked chat or terminal, such as a remote worker in a managed host mirror).
+fn agent_closed(core: &Core, agent_id: &str) -> bool {
+    core.workspaces().closed(agent_id)
+        && core.chats().get(agent_id).is_none()
+        && core.agent_session(agent_id).is_none()
+}
+
 /// Gives each agent that has rested since its turn ended the messages
 /// waiting for it, wakes an asleep chat that has some, and drops those for
 /// agents that are gone. Runs when an agent's state or its messages change,
@@ -676,17 +672,15 @@ pub(crate) fn settle(core: &Arc<Core>) {
     show(core);
     let held: HashSet<String> = {
         let state = mailbox.state.locked();
-        (state.capped.keys())
-            .chain(state.waiting.keys())
+        (state.waiting.keys())
             .chain(state.pasted.keys())
             .cloned()
             .collect()
     };
     for agent_id in held
         .into_iter()
-        .filter(|agent_id| core.workspaces().closed(agent_id))
+        .filter(|agent_id| agent_closed(core, agent_id))
     {
-        mailbox.state.locked().auto_turns.remove(&agent_id);
         drop_waiting(core, &agent_id);
     }
     let pasted: Vec<String> = mailbox.state.locked().pasted.keys().cloned().collect();
@@ -700,6 +694,7 @@ pub(crate) fn settle(core: &Arc<Core>) {
     }
     let due: Vec<String> = {
         let mut state = mailbox.state.locked();
+        let now = epoch_ms();
         let State {
             waiting,
             pasted,
@@ -707,9 +702,11 @@ pub(crate) fn settle(core: &Arc<Core>) {
             missed_pastes,
             delivering,
             unsteered,
+            prompt_until,
             ..
         } = &mut *state;
         unsteered.retain(|agent_id| waiting.contains_key(agent_id));
+        prompt_until.retain(|agent_id, until| waiting.contains_key(agent_id) && *until > now);
         wake_failed.retain(|agent_id, _| waiting.contains_key(agent_id));
         missed_pastes
             .retain(|agent_id, _| waiting.contains_key(agent_id) || pasted.contains_key(agent_id));
@@ -728,7 +725,7 @@ pub(crate) fn settle(core: &Arc<Core>) {
         .collect();
     for agent_id in last
         .into_iter()
-        .filter(|agent_id| core.workspaces().closed(agent_id))
+        .filter(|agent_id| agent_closed(core, agent_id))
     {
         mailbox.state.locked().offered_last.remove(&agent_id);
     }
@@ -752,7 +749,7 @@ pub(crate) fn settle(core: &Arc<Core>) {
     }
     let mut next = None;
     for agent_id in due {
-        if core.inbox().stopped_by(&agent_id).is_some() && !core.workspaces().closed(&agent_id) {
+        if core.inbox().stopped_by(&agent_id).is_some() && !agent_closed(core, &agent_id) {
             continue;
         }
         if mailbox.has_calm_waiting_on_worker(&agent_id) {
@@ -768,6 +765,10 @@ pub(crate) fn settle(core: &Arc<Core>) {
             continue;
         }
         if !mailbox.has_urgent_waiting(&agent_id) {
+            if let Some(until) = mailbox.prompt_until(&agent_id) {
+                next = sooner(next, Some(until));
+                continue;
+            }
             if let Some(until) = super::reports::child_reporting_until(core, &agent_id) {
                 next = sooner(next, until);
                 continue;
@@ -777,6 +778,10 @@ pub(crate) fn settle(core: &Arc<Core>) {
         if let Some(chat) = core.chats().get(&agent_id) {
             if !chat.is_ready() {
                 chat.start_agent();
+                continue;
+            }
+            if chat.message_waiting() {
+                next = sooner(next, Some(epoch_ms().saturating_add(SETTLE_MS)));
                 continue;
             }
             if chat.turn_running() {
@@ -809,12 +814,11 @@ pub(crate) fn settle(core: &Arc<Core>) {
                     }
                 }
             }
-        } else if core
-            .workspaces()
-            .agent(&agent_id)
-            .is_some_and(|agent| agent.asleep || agent.terminal)
-        {
-            if !core.window().is_open() || core.workspaces().held(&agent_id) {
+        } else if core.workspaces().agent(&agent_id).is_some_and(|agent| {
+            agent.asleep || agent.terminal || mailbox.has_urgent_report(&agent_id)
+        }) {
+            let urgent_report = mailbox.has_urgent_report(&agent_id);
+            if (!core.window().is_open() && !urgent_report) || core.workspaces().held(&agent_id) {
                 continue;
             }
             let failed = mailbox.state.locked().wake_failed.get(&agent_id).copied();
@@ -838,7 +842,6 @@ pub(crate) fn drop_waiting(core: &Core, agent_id: &str) -> usize {
         let state = core.harness().mailbox.state.locked();
         state.pasted.contains_key(agent_id)
             || state.waiting.contains_key(agent_id)
-            || state.capped.contains_key(agent_id)
             || state.missed_pastes.contains_key(agent_id)
             || state.offered.contains_key(agent_id)
             || state.offered_last.contains_key(agent_id)
@@ -850,13 +853,13 @@ pub(crate) fn drop_waiting(core: &Core, agent_id: &str) -> usize {
         state.missed_pastes.remove(agent_id);
         state.offered.remove(agent_id);
         state.offered_last.remove(agent_id);
+        state.prompt_until.remove(agent_id);
         let pasted = state.pasted.remove(agent_id).map(|pasted| pasted.texts);
         if pasted.is_some() {
             state.delivering.remove(agent_id);
         }
         (pasted.into_iter().flatten())
             .chain(state.waiting.remove(agent_id).into_iter().flatten())
-            .chain(state.capped.remove(agent_id).into_iter().flatten())
             .collect::<Vec<Queued>>()
     });
     log(core, agent_id, &dropped, MessageOutcome::Dropped);
@@ -874,7 +877,11 @@ pub(crate) fn seed(core: &Core, feed: &crate::server::chat::feed::Feed, agent_id
 
 pub(crate) fn waiting_texts(core: &Core, agent_id: &str) -> Vec<String> {
     let state = core.harness().mailbox.state.locked();
-    (state.waiting.get(agent_id).into_iter().flatten())
+    state
+        .waiting
+        .get(agent_id)
+        .into_iter()
+        .flatten()
         .map(|queued| queued.text.clone())
         .collect()
 }

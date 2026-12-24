@@ -4,8 +4,7 @@ import { sql, type Transaction } from "kysely";
 import { audit, type Actor } from "../audit.ts";
 import type { Tables } from "../db.ts";
 import { appendEvent } from "../events/log.ts";
-import { endHostShares } from "../orgs/shares.ts";
-import { leaveOrgVaults } from "../orgvault/leave.ts";
+import type { ServerExtension } from "../extension.ts";
 import { leaveVault } from "../vault/leave.ts";
 
 interface Removal {
@@ -34,6 +33,7 @@ export interface Removed {
 export async function removeDevice(
   trx: Transaction<Tables>,
   { userId, key, reason, actor, detail = {}, endsSession = true }: Removal,
+  extension?: ServerExtension,
 ): Promise<Removed | undefined> {
   const row = await trx
     .deleteFrom("devices")
@@ -65,8 +65,7 @@ export async function removeDevice(
       .where("ended_at", "is", null)
       .execute();
     await leaveVault(trx, userId, key);
-    await leaveOrgVaults(trx, key);
-    await endHostShares(trx, key);
+    await extension?.onHostRemoved?.(trx, key);
     const added = await trx
       .selectFrom("devices")
       .select("key")
@@ -74,14 +73,18 @@ export async function removeDevice(
       .where("user_id", "=", userId)
       .execute();
     for (const app of added)
-      await removeDevice(trx, {
-        userId,
-        key: app.key,
-        reason,
-        actor,
-        detail: { ...detail, with: key },
-        endsSession,
-      });
+      await removeDevice(
+        trx,
+        {
+          userId,
+          key: app.key,
+          reason,
+          actor,
+          detail: { ...detail, with: key },
+          endsSession,
+        },
+        extension,
+      );
   }
   await appendEvent(trx, {
     userId,

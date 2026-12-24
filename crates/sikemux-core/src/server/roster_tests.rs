@@ -401,3 +401,572 @@ async fn chief_alias_space_fence_and_rule83_explicit_id_reporting() {
         "chief:<project> alias across org boundary must remain blocked"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn move_account_refusal_for_accounts_by_hand_guides_lead_not_to_ask_person() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("shop");
+    std::fs::create_dir_all(&repo).unwrap();
+    let core = Core::new(Default::default(), Some(dir.path())).unwrap();
+    let project = crate::server::workspace::add_project(&core, AddProjectParams::at(repo))
+        .await
+        .unwrap();
+    let folder = project.path.to_string_lossy().into_owned();
+
+    let register = |id: &str, name: &str, parent: Option<&str>| {
+        let draft: serde_json::Map<String, Value> = serde_json::from_value(json!({
+            "id": id,
+            "provider": "antigravity",
+            "project": project.id,
+            "cwd": project.path,
+            "title": id,
+            "permissionMode": "auto",
+            "terminal": true,
+        }))
+        .unwrap();
+        core.workspaces().put_agent_draft(draft).unwrap();
+        core.names().adopt(
+            crate::server::names::Adopted {
+                agent_id: id,
+                name,
+                project: folder.clone(),
+                parent,
+                provider: "antigravity",
+                reports: parent.is_some(),
+                task: None,
+            },
+            [id.to_owned()].into(),
+        );
+    };
+    register("agent-chief", "Chief", None);
+    register("agent-haiba", "Haiba", Some("agent-chief"));
+
+    let req = HarnessRequest {
+        id: "1".into(),
+        project: folder,
+        agent_id: Some("agent-chief".into()),
+        method: "agent.account".into(),
+        params: json!({
+            "agents": ["@Haiba"],
+            "account": "acct-2",
+        }),
+    };
+    let res = move_account(&core, &req)
+        .await
+        .expect("move_account returns result");
+    assert_eq!(res["moved"], json!([]));
+    let refused = res["refused"].as_array().expect("refused list");
+    assert_eq!(refused.len(), 1);
+    let reason = refused[0]["reason"].as_str().expect("refusal reason");
+    assert!(
+        reason.contains("only the person moves Antigravity's running chats to another account (provider policy)"),
+        "{reason}"
+    );
+    assert!(
+        reason.contains("one-tap move card")
+            && reason.contains("do not raise a duplicate ask to the person")
+            && reason.contains("decide internally"),
+        "{reason}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn project_chief_can_close_finished_board_trigger_agent_with_guards() {
+    use crate::server::activity::{Activity, ActivityCore};
+    use crate::server::board::{
+        add_card, change_card, claim_card, Adding, By, CardStatus, Changes,
+    };
+    use crate::server::turn_state::Work;
+    use crate::server::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
+    use sikemux_view::turn::WorkAt;
+
+    let core = Core::new(Default::default(), None).unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let sikemux_dir = root.path().join("sikemux");
+    let other_dir = root.path().join("other");
+    std::fs::create_dir_all(&sikemux_dir).unwrap();
+    std::fs::create_dir_all(&other_dir).unwrap();
+
+    let sikemux = add_project(&core, AddProjectParams::at(sikemux_dir))
+        .await
+        .unwrap();
+    let other = add_project(&core, AddProjectParams::at(other_dir))
+        .await
+        .unwrap();
+    let sikemux_path = sikemux.path.to_string_lossy().into_owned();
+    let other_path = other.path.to_string_lossy().into_owned();
+
+    core.workspaces()
+        .set_chief(&sikemux.id, "agent-chief-sikemux", 1)
+        .unwrap();
+    core.workspaces()
+        .set_chief(&other.id, "agent-chief-other", 1)
+        .unwrap();
+
+    let register =
+        |id: &str, name: &str, project_id: &str, project_path: &str, cwd: &std::path::Path| {
+            let draft: serde_json::Map<String, Value> = serde_json::from_value(json!({
+                "id": id,
+                "provider": "claude",
+                "project": project_id,
+                "cwd": cwd,
+                "title": name,
+                "permissionMode": "bypass",
+            }))
+            .unwrap();
+            core.workspaces().put_agent_draft(draft).unwrap();
+            core.names().adopt(
+                crate::server::names::Adopted {
+                    agent_id: id,
+                    name,
+                    project: project_path.to_owned(),
+                    parent: None,
+                    provider: "claude",
+                    reports: false,
+                    task: None,
+                },
+                [id.to_owned()].into(),
+            );
+        };
+
+    register(
+        "agent-chief-sikemux",
+        "Chief",
+        &sikemux.id,
+        &sikemux_path,
+        &sikemux.path,
+    );
+    register(
+        "agent-chief-other",
+        "Chief",
+        &other.id,
+        &other_path,
+        &other.path,
+    );
+    register(
+        "agent-peer",
+        "Peer",
+        &sikemux.id,
+        &sikemux_path,
+        &sikemux.path,
+    );
+    register(
+        "agent-gine",
+        "Gine",
+        &sikemux.id,
+        &sikemux_path,
+        &sikemux.path,
+    );
+    register(
+        "agent-person",
+        "PersonChat",
+        &sikemux.id,
+        &sikemux_path,
+        &sikemux.path,
+    );
+
+    let (card_id, _) = add_card(
+        &core,
+        &sikemux_path,
+        &By::Person,
+        Adding {
+            title: "pr-fan: GitHub pull request event".to_owned(),
+            trigger: Some(8820),
+            ..Adding::default()
+        },
+        None,
+    )
+    .unwrap();
+    claim_card(&core, &sikemux_path, "agent-gine", card_id).unwrap();
+    change_card(
+        &core,
+        &sikemux_path,
+        &By::Agent("agent-gine".to_owned()),
+        card_id,
+        Changes {
+            status: Some(CardStatus::Done),
+            ..Changes::default()
+        },
+    )
+    .unwrap();
+    core.inbox().ended("agent-gine", None, None);
+    core.inbox().keep_work(
+        "agent-gine",
+        Work {
+            changes: WorkAt::None,
+            head: None,
+            head_at: None,
+            project: sikemux_path.clone(),
+            can_try: false,
+            own: Vec::new(),
+            shared: 0,
+        },
+    );
+
+    let agents = listed(&core);
+    let waited = HashMap::new();
+
+    // Project @Chief can close a finished board-trigger agent in its project.
+    let ok = closable(
+        &core,
+        &agents,
+        &waited,
+        "@Gine",
+        &sikemux_path,
+        "agent-chief-sikemux",
+    )
+    .expect("project @Chief must be allowed to close finished board-trigger agent");
+    assert_eq!(ok.agent_id, "agent-gine");
+
+    // A non-chief peer or another project's chief cannot close @Gine.
+    assert!(
+        closable(
+            &core,
+            &agents,
+            &waited,
+            "@Gine",
+            &sikemux_path,
+            "agent-peer"
+        )
+        .is_err(),
+        "non-chief peer must not close board-trigger agent"
+    );
+    assert!(
+        closable(
+            &core,
+            &agents,
+            &waited,
+            "@Gine",
+            &other_path,
+            "agent-chief-other",
+        )
+        .is_err(),
+        "other project's chief must not close @Gine"
+    );
+
+    // Project @Chief still cannot close a regular non-trigger person chat.
+    assert!(
+        closable(
+            &core,
+            &agents,
+            &waited,
+            "@PersonChat",
+            &sikemux_path,
+            "agent-chief-sikemux",
+        )
+        .is_err(),
+        "non-trigger person chat must stay protected from @Chief close"
+    );
+
+    // Project @Chief cannot close @Gine if it has uncommitted changes.
+    core.inbox().keep_work(
+        "agent-gine",
+        Work {
+            changes: WorkAt::Uncommitted,
+            head: None,
+            head_at: None,
+            project: sikemux_path.clone(),
+            can_try: false,
+            own: Vec::new(),
+            shared: 0,
+        },
+    );
+    let err = closable(
+        &core,
+        &agents,
+        &waited,
+        "@Gine",
+        &sikemux_path,
+        "agent-chief-sikemux",
+    )
+    .err()
+    .expect("uncommitted work must block @Chief close");
+    assert!(err.contains("uncommitted"), "unexpected reason: {err}");
+
+    // Restore clean changes, then reopen the card and clear the ended turn -> refused.
+    core.inbox().keep_work(
+        "agent-gine",
+        Work {
+            changes: WorkAt::None,
+            head: None,
+            head_at: None,
+            project: sikemux_path.clone(),
+            can_try: false,
+            own: Vec::new(),
+            shared: 0,
+        },
+    );
+    change_card(
+        &core,
+        &sikemux_path,
+        &By::Agent("agent-gine".to_owned()),
+        card_id,
+        Changes {
+            status: Some(CardStatus::Open),
+            ..Changes::default()
+        },
+    )
+    .unwrap();
+    core.note_activity("agent-gine", Activity::Started);
+    let err = closable(
+        &core,
+        &agents,
+        &waited,
+        "@Gine",
+        &sikemux_path,
+        "agent-chief-sikemux",
+    )
+    .err()
+    .expect("in-progress board-trigger agent must block @Chief close");
+    assert!(
+        err.contains("working") || err.contains("finished"),
+        "unexpected reason: {err}"
+    );
+
+    // Mark done again, then view @Gine on screen -> refused until person looks away.
+    change_card(
+        &core,
+        &sikemux_path,
+        &By::Agent("agent-gine".to_owned()),
+        card_id,
+        Changes {
+            status: Some(CardStatus::Done),
+            ..Changes::default()
+        },
+    )
+    .unwrap();
+    core.inbox().ended("agent-gine", None, None);
+    core.seen().show(1, ["agent-gine".to_owned()], true);
+    let err = closable(
+        &core,
+        &agents,
+        &waited,
+        "@Gine",
+        &sikemux_path,
+        "agent-chief-sikemux",
+    )
+    .err()
+    .expect("agent currently on screen must block @Chief close");
+    assert!(err.contains("on screen"), "unexpected reason: {err}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn webhook_board_prompts_do_not_trip_person_recent_guard_for_chief() {
+    use crate::server::board::{
+        add_card, change_card, claim_card, Adding, By, CardStatus, Changes,
+    };
+    use crate::server::chat::{ChatCommand, Origin as ChatOrigin, Steered, Whose};
+    use crate::server::chat_state::ChatParts;
+    use crate::server::names::Adopted;
+    use crate::server::turn_state::Work;
+    use crate::server::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
+    use sikemux_view::turn::WorkAt;
+    use sikemux_wire::protocol::{ChatLaunch, ChatStart, PermissionMode};
+    use std::collections::HashSet;
+
+    let data = tempfile::tempdir().unwrap();
+    let repo_dir = tempfile::tempdir().unwrap();
+    let core = Core::new(Default::default(), Some(data.path())).unwrap();
+    let project = add_project(&core, AddProjectParams::at(repo_dir.path().to_owned()))
+        .await
+        .unwrap();
+    let project_path = project.path.to_string_lossy().into_owned();
+
+    let put_agent = |id: &str, name: &str| {
+        let draft: serde_json::Map<String, serde_json::Value> = serde_json::from_value(json!({
+            "id": id,
+            "provider": "claude",
+            "project": project.id,
+            "cwd": project.path,
+            "title": name,
+            "permissionMode": "bypass",
+        }))
+        .unwrap();
+        core.workspaces().put_agent_draft(draft).unwrap();
+        core.names().adopt(
+            Adopted {
+                agent_id: id,
+                name,
+                project: project_path.clone(),
+                parent: None,
+                provider: "claude",
+                reports: false,
+                task: None,
+            },
+            HashSet::new(),
+        );
+    };
+
+    put_agent("agent-chief", "Chief");
+    core.workspaces()
+        .set_chief(&project.id, "agent-chief", 1)
+        .unwrap();
+    put_agent("agent-erza", "Erza");
+
+    let launch = ChatLaunch {
+        agent_id: "agent-erza".into(),
+        provider: "claude".into(),
+        cwd: project.path.clone(),
+        program: "/bin/false".into(),
+        args: Vec::new(),
+        env: Default::default(),
+        mcp_servers: Vec::new(),
+        resume_id: None,
+        permission_mode: PermissionMode::Bypass,
+        model: None,
+        model_provider: None,
+        effort: None,
+        account: None,
+        fallbacks: Vec::new(),
+    };
+    let mut inserted = core
+        .chats()
+        .insert(&core, launch, ChatOrigin::default(), None)
+        .unwrap();
+    inserted.chat.mark_ready(ChatStart {
+        session_id: "ses-erza".into(),
+        capabilities: serde_json::Value::Null,
+        setup: serde_json::Value::Null,
+    });
+    tokio::spawn(async move {
+        while let Some(cmd) = inserted.queue.recv().await {
+            if let ChatCommand::Steer { reply, .. } = cmd {
+                let _ = reply.send(Ok(Steered::Injected));
+            }
+        }
+    });
+
+    // Exercise the exact prompt + steer paths used by board/webhook handoff (`Whose::NOT_PERSON`).
+    crate::server::chat::prompt(
+        &core,
+        "agent-erza",
+        None,
+        "pr-fan: GitHub pull request event".into(),
+        Vec::new(),
+        Vec::new(),
+        Whose::NOT_PERSON,
+    )
+    .unwrap();
+    crate::server::chat::steer(
+        &core,
+        "agent-erza",
+        "Webhook update".into(),
+        Vec::new(),
+        Vec::new(),
+        Whose::NOT_PERSON,
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(
+        core.seen().person_at("agent-erza").is_none(),
+        "non-person webhook/board prompt and steer must never stamp seen().person_at"
+    );
+
+    let (card_id, _) = add_card(
+        &core,
+        &project_path,
+        &By::Person,
+        Adding {
+            title: "pr-fan: GitHub pull request event".to_owned(),
+            trigger: Some(8820),
+            ..Adding::default()
+        },
+        None,
+    )
+    .unwrap();
+    claim_card(&core, &project_path, "agent-erza", card_id).unwrap();
+    change_card(
+        &core,
+        &project_path,
+        &By::Agent("agent-erza".to_owned()),
+        card_id,
+        Changes {
+            status: Some(CardStatus::Done),
+            ..Changes::default()
+        },
+    )
+    .unwrap();
+    core.inbox().ended("agent-erza", None, None);
+    core.inbox().keep_work(
+        "agent-erza",
+        Work {
+            changes: WorkAt::None,
+            head: None,
+            head_at: None,
+            project: project_path.clone(),
+            can_try: false,
+            own: Vec::new(),
+            shared: 0,
+        },
+    );
+
+    let agents = listed(&core);
+    let waited = HashMap::new();
+    let ok = closable(
+        &core,
+        &agents,
+        &waited,
+        "@Erza",
+        &project_path,
+        "agent-chief",
+    )
+    .expect("@Chief must be allowed to close idle webhook agent never written to by the person");
+    assert_eq!(ok.agent_id, "agent-erza");
+
+    // An open ask filed by @Erza must block @Chief close.
+    core.harness().questions.hold(json!({
+        "id": "q-erza",
+        "agentId": "agent-erza",
+        "name": "Erza",
+        "cli": "claude",
+        "project": project_path,
+        "asked": "Should I merge this?",
+        "text": "Should I merge this?",
+        "choices": [],
+        "blocked": false,
+        "secret": false,
+        "kind": "choice",
+        "at": 100,
+        "stage": { "stage": "person", "lead": null }
+    }));
+    let err = closable(
+        &core,
+        &agents,
+        &waited,
+        "@Erza",
+        &project_path,
+        "agent-chief",
+    )
+    .err()
+    .expect("open ask must block @Chief close");
+    assert!(err.contains("open request"), "unexpected reason: {err}");
+    core.harness().questions.clear_for("agent-erza");
+
+    // Once the person genuinely writes to @Erza, the recent-person guard MUST trip.
+    crate::server::chat::prompt(
+        &core,
+        "agent-erza",
+        None,
+        "Actually check one more file".into(),
+        Vec::new(),
+        Vec::new(),
+        Whose::PERSON,
+    )
+    .unwrap();
+    assert!(core.seen().person_at("agent-erza").is_some());
+    let err = closable(
+        &core,
+        &agents,
+        &waited,
+        "@Erza",
+        &project_path,
+        "agent-chief",
+    )
+    .err()
+    .expect("genuine person prompt must trip recent-person guard");
+    assert!(
+        err.contains("written to by the person recently"),
+        "unexpected reason: {err}"
+    );
+}

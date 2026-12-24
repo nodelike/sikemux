@@ -34,6 +34,7 @@ final class Panels {
     private static let maxParked = 2
     private static let fallbackInterval: TimeInterval = 8
     private static let dragCheckInterval: TimeInterval = 0.1
+    private static let rebuildDebounce: TimeInterval = 0.2
 
     private struct PanelEntry {
         let panel: NotchPanel
@@ -51,23 +52,28 @@ final class Panels {
     private var workspaceObservers: [NSObjectProtocol] = []
     private var fallbackTimer: Timer?
     private var pointerTimer: Timer?
+    private var rebuildWork: DispatchWorkItem?
     private var dragCount = 0
     private var dragIsFile: Bool?
     private var lastDragCheck: TimeInterval = 0
     private var pointerScreen: CGDirectDisplayID?
     private var devRunning = false
     private var fullScreen: Set<CGDirectDisplayID> = []
+    private var frontmost = FrontmostAppCache()
     private var looking = false
-    private var asleep = false
+    private var lookAgain = false
+    private var rebuildGate = RebuildGate()
+    private var lastDisplays: NotchSettings.Displays
 
     init(store: NotchStore) {
         self.store = store
+        self.lastDisplays = store.settings.displays
         store.onPeek = { [weak self] peek in self?.peek(peek) }
         store.onView = { [weak self] in self?.applyVisibility() }
         NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
-        ) { [weak self] _ in self?.rebuild() }
-        store.onSettings = { [weak self] in self?.rebuild() }
+        ) { [weak self] _ in self?.scheduleRebuild() }
+        store.onSettings = { [weak self] in self?.applySettings() }
         watchWorkspace()
         watchDrags()
         rebuild()
@@ -75,34 +81,98 @@ final class Panels {
 
     private func watchWorkspace() {
         let center = NSWorkspace.shared.notificationCenter
-        let refreshNames: [NSNotification.Name] = [
-            NSWorkspace.didActivateApplicationNotification,
-            NSWorkspace.activeSpaceDidChangeNotification,
-            NSWorkspace.didLaunchApplicationNotification,
-            NSWorkspace.didTerminateApplicationNotification,
-        ]
-        for name in refreshNames {
+        workspaceObservers.append(
+            center.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] note in
+                guard let self else { return }
+                if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication {
+                    self.frontmost.activate(app.processIdentifier)
+                } else {
+                    self.frontmost.invalidate()
+                }
+                self.refreshEnvironment()
+            }
+        )
+        for name in [NSWorkspace.didHideApplicationNotification, NSWorkspace.didTerminateApplicationNotification] {
             workspaceObservers.append(
-                center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                    self?.refreshEnvironment()
+                center.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+                    guard let self else { return }
+                    if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication {
+                        self.frontmost.clear(ifMatching: app.processIdentifier)
+                    }
+                    self.refreshEnvironment()
                 }
             )
         }
         workspaceObservers.append(
-            center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            center.addObserver(forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
                 guard let self else { return }
-                self.asleep = true
-                self.stopTimers()
+                self.frontmost.invalidate()
+                self.refreshEnvironment()
+            }
+        )
+        workspaceObservers.append(
+            center.addObserver(forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main) { [weak self] _ in
+                self?.refreshEnvironment()
+            }
+        )
+        workspaceObservers.append(
+            center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+                self?.enterSleep(system: true)
             }
         )
         workspaceObservers.append(
             center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
-                guard let self else { return }
-                self.asleep = false
-                self.rescheduleTimers()
-                self.tick()
+                self?.leaveSleep(system: true)
             }
         )
+        workspaceObservers.append(
+            center.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
+                self?.enterSleep(system: false)
+            }
+        )
+        workspaceObservers.append(
+            center.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
+                self?.leaveSleep(system: false)
+            }
+        )
+    }
+
+    private func enterSleep(system: Bool) {
+        let hadWork = rebuildWork != nil
+        rebuildWork?.cancel()
+        rebuildWork = nil
+        if system {
+            rebuildGate.noteSystemSleep(hadScheduledWork: hadWork)
+        } else {
+            rebuildGate.noteScreensSleep(hadScheduledWork: hadWork)
+        }
+        stopTimers()
+    }
+
+    private func leaveSleep(system: Bool) {
+        let result = system ? rebuildGate.noteSystemWake() : rebuildGate.noteScreensWake()
+        guard result.woke else { return }
+        frontmost.invalidate()
+        rescheduleTimers()
+        refreshEnvironment()
+        applyVisibility()
+        if result.needsRebuild { scheduleRebuild() }
+    }
+
+    private func applySettings() {
+        let displays = store.settings.displays
+        if displays != lastDisplays {
+            lastDisplays = displays
+            if rebuildGate.isSleeping {
+                scheduleRebuild()
+            } else {
+                rebuild()
+            }
+            return
+        }
+        rescheduleTimers()
+        refreshEnvironment()
+        applyVisibility()
     }
 
     private func stopTimers() {
@@ -114,7 +184,7 @@ final class Panels {
 
     private func rescheduleTimers() {
         stopTimers()
-        guard !asleep else { return }
+        guard !rebuildGate.isSleeping else { return }
         if store.settings.displays == .pointer {
             pointerTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
                 self?.checkPointerScreen()
@@ -130,7 +200,7 @@ final class Panels {
     }
 
     private func checkPointerScreen() {
-        guard !asleep, store.settings.displays == .pointer else { return }
+        guard !rebuildGate.isSleeping, store.settings.displays == .pointer else { return }
         let current = wantedScreens().first.flatMap(Self.displayId)
         if current != pointerScreen { rebuild() }
     }
@@ -175,13 +245,43 @@ final class Panels {
         }
     }
 
+    /// AppKit aligns window frames to integral points; matching that here stops
+    /// notched screens with half-point centers from resizing on every rebuild.
+    static func panelFrame(for screenFrame: CGRect, geometry: NotchGeometry) -> CGRect {
+        CGRect(
+            x: (geometry.centerX - width / 2).rounded(),
+            y: screenFrame.minY.rounded(),
+            width: width,
+            height: screenFrame.height.rounded()
+        )
+    }
+
+    /// Defers display-reconfigure rebuilds off AppKit's synchronous screen-invalidation callback,
+    /// suppresses them while displays sleep, and debounces wake/hotplug bursts into one pass.
+    private func scheduleRebuild() {
+        rebuildWork?.cancel()
+        rebuildWork = nil
+        guard rebuildGate.requestRebuild() else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.rebuildWork = nil
+            guard !self.rebuildGate.isSleeping else { return }
+            self.rebuild()
+        }
+        rebuildWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.rebuildDebounce, execute: work)
+    }
+
     func rebuild() {
-        let wanted = Dictionary(wantedScreens().compactMap { screen in Self.displayId(screen).map { ($0, screen) } },
+        rebuildWork?.cancel()
+        rebuildWork = nil
+        rebuildGate.didRebuild()
+        let screens = wantedScreens()
+        let wanted = Dictionary(screens.compactMap { screen in Self.displayId(screen).map { ($0, screen) } },
                                 uniquingKeysWith: { first, _ in first })
         let before = parked.count
         for (id, entry) in panels where wanted[id] == nil {
-            entry.island.set(.closed)
-            entry.island.hidden = true
+            entry.island.park()
             parked.append((id, entry))
             panels[id] = nil
         }
@@ -196,19 +296,14 @@ final class Panels {
         while parked.count > Self.maxParked {
             destroy(parked.removeFirst().entry)
         }
-        parked.forEach { $0.entry.panel.orderOut(nil) }
+        parked.filter(\.entry.panel.isVisible).forEach { $0.entry.panel.orderOut(nil) }
         for (id, screen) in wanted {
             let geometry = NotchGeometry.of(screen)
-            let frame = CGRect(
-                x: geometry.centerX - Self.width / 2,
-                y: screen.frame.minY,
-                width: Self.width,
-                height: screen.frame.height
-            )
+            let frame = Self.panelFrame(for: screen.frame, geometry: geometry)
             if let entry = panels[id] {
-                entry.panel.setFrame(frame, display: true)
                 entry.island.canvas = frame
                 if entry.island.geometry != geometry { entry.island.geometry = geometry }
+                if entry.panel.frame != frame { entry.panel.setFrame(frame, display: false) }
                 continue
             }
             let island = IslandModel(geometry: geometry)
@@ -231,7 +326,9 @@ final class Panels {
             }
             let becomeKey = NotificationCenter.default.addObserver(
                 forName: NSWindow.didBecomeKeyNotification, object: panel, queue: .main
-            ) { [weak island] _ in island?.hasKeyboard = true }
+            ) { [weak island] _ in
+                if let island, !island.hasKeyboard { island.hasKeyboard = true }
+            }
             let resignKey = NotificationCenter.default.addObserver(
                 forName: NSWindow.didResignKeyNotification, object: panel, queue: .main
             ) { [weak island] _ in island?.keyboardLost() }
@@ -243,14 +340,14 @@ final class Panels {
             panels[id] = PanelEntry(panel: panel, island: island, swipe: swipe, observers: [becomeKey, resignKey])
         }
         unparked.filter { !$0.isVisible }.forEach { $0.orderFrontRegardless() }
-        pointerScreen = wantedScreens().first.flatMap(Self.displayId)
+        pointerScreen = screens.first.flatMap(Self.displayId)
         rescheduleTimers()
-        tick()
+        refreshEnvironment()
+        applyVisibility()
     }
 
     private func destroy(_ entry: PanelEntry) {
-        entry.island.set(.closed)
-        entry.island.hidden = true
+        entry.island.stopTimers()
         entry.observers.forEach { NotificationCenter.default.removeObserver($0) }
         entry.panel.orderOut(nil)
         entry.panel.contentView = nil
@@ -265,7 +362,7 @@ final class Panels {
     }
 
     private func refreshEnvironment() {
-        guard !asleep else { return }
+        guard !rebuildGate.isSleeping else { return }
         let watchingDev = !store.options.dev && store.settings.yieldToDev
         let checkFullScreen = store.settings.fullScreen != .always
         lookAround(watchingDev: watchingDev, checkFullScreen: checkFullScreen)
@@ -289,29 +386,47 @@ final class Panels {
         }
     }
 
-    /// Opening Dev's lock file and listing the windows have each stalled the main thread for
-    /// seconds on some Macs, so both run off it and update visibility once ready.
+    /// Dev's lock file, LaunchServices' frontmost lookup and listing the windows can each stall
+    /// the main thread for seconds, so all run off it and update visibility once ready.
     private func lookAround(watchingDev: Bool, checkFullScreen: Bool) {
         if !watchingDev && !checkFullScreen {
             let changed = devRunning || !fullScreen.isEmpty
             devRunning = false
             fullScreen = []
+            lookAgain = false
             if changed { applyVisibility() }
             return
         }
-        guard !looking else { return }
+        guard !looking else {
+            lookAgain = true
+            return
+        }
         looking = true
         let stateDir = store.options.stateDir
-        let front = checkFullScreen ? NSWorkspace.shared.frontmostApplication?.processIdentifier : nil
+        let cachedFront = checkFullScreen ? frontmost.pid : nil
+        let frontGeneration = frontmost.generation
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let running = watchingDev && Handover.devIsRunning(stateDir: stateDir)
+            let front = checkFullScreen ? (cachedFront ?? NSWorkspace.shared.frontmostApplication?.processIdentifier) : nil
             let filled = checkFullScreen ? FullScreen.displays(filledBy: front) : []
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.devRunning = running
-                self.fullScreen = filled
+                let frontUnchanged = !checkFullScreen || self.frontmost.generation == frontGeneration
+                if frontUnchanged {
+                    if checkFullScreen, cachedFront == nil {
+                        self.frontmost.applyFallback(front, generation: frontGeneration)
+                    }
+                    self.fullScreen = filled
+                } else {
+                    self.lookAgain = true
+                }
                 self.looking = false
                 self.applyVisibility()
+                if self.lookAgain {
+                    self.lookAgain = false
+                    self.refreshEnvironment()
+                }
             }
         }
     }
@@ -381,6 +496,90 @@ final class Panels {
         default:
             break
         }
+    }
+}
+
+/// Tracks system and display sleep so screen-change rebuilds wait until displays wake.
+struct RebuildGate {
+    struct WakeResult: Equatable {
+        let woke: Bool
+        let needsRebuild: Bool
+    }
+
+    private(set) var systemAsleep = false
+    private(set) var screensAsleep = false
+    private(set) var pendingRebuild = false
+
+    var isSleeping: Bool { systemAsleep || screensAsleep }
+
+    mutating func requestRebuild() -> Bool {
+        if isSleeping {
+            pendingRebuild = true
+            return false
+        }
+        return true
+    }
+
+    mutating func noteSystemSleep(hadScheduledWork: Bool) {
+        systemAsleep = true
+        if hadScheduledWork { pendingRebuild = true }
+    }
+
+    mutating func noteScreensSleep(hadScheduledWork: Bool) {
+        screensAsleep = true
+        if hadScheduledWork { pendingRebuild = true }
+    }
+
+    mutating func noteSystemWake() -> WakeResult {
+        let wasSleeping = isSleeping
+        systemAsleep = false
+        screensAsleep = false
+        return finishWake(wasSleeping: wasSleeping)
+    }
+
+    mutating func noteScreensWake() -> WakeResult {
+        let wasSleeping = isSleeping
+        screensAsleep = false
+        return finishWake(wasSleeping: wasSleeping)
+    }
+
+    mutating func didRebuild() {
+        pendingRebuild = false
+    }
+
+    private mutating func finishWake(wasSleeping: Bool) -> WakeResult {
+        guard wasSleeping, !isSleeping else { return WakeResult(woke: false, needsRebuild: false) }
+        let needsRebuild = pendingRebuild
+        pendingRebuild = false
+        return WakeResult(woke: true, needsRebuild: needsRebuild)
+    }
+}
+
+/// Caches the frontmost app PID from workspace notifications so main-thread ticks avoid
+/// synchronous LaunchServices IPC, falling back to an off-main lookup when invalidated.
+struct FrontmostAppCache {
+    private(set) var pid: pid_t?
+    private(set) var generation: UInt64 = 0
+
+    mutating func activate(_ pid: pid_t) {
+        self.pid = pid > 0 ? pid : nil
+        generation &+= 1
+    }
+
+    mutating func clear(ifMatching pid: pid_t) {
+        guard self.pid == pid else { return }
+        self.pid = nil
+        generation &+= 1
+    }
+
+    mutating func invalidate() {
+        pid = nil
+        generation &+= 1
+    }
+
+    mutating func applyFallback(_ pid: pid_t?, generation expected: UInt64) {
+        guard generation == expected else { return }
+        self.pid = pid.flatMap { $0 > 0 ? $0 : nil }
     }
 }
 

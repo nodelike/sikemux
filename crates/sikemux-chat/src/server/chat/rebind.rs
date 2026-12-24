@@ -52,6 +52,14 @@ impl Replay {
     }
 }
 
+/// Retry state carried across a process rebind (e.g. Antigravity empty-catalog restart
+/// while offline), so backoff and the retry window keep advancing instead of looping forever.
+#[derive(Clone)]
+pub struct NetworkRetryCarry {
+    pub started_at: std::time::Instant,
+    pub attempts: u32,
+}
+
 /// Starts the chat's agent again on the same session.
 pub struct Rebind {
     pub launch: ChatLaunch,
@@ -66,6 +74,11 @@ pub struct Rebind {
     /// Set after restarting the agent once to re-hydrate an empty/stale model catalog,
     /// so a second failure on the same turn surfaces rather than looping.
     pub catalog_restarted: bool,
+    /// Set after restarting the agent once to re-attach missing `sikemux-tools` MCP,
+    /// so a second failure on the same turn surfaces rather than looping.
+    pub mcp_restarted: bool,
+    /// Carried backoff state when a network auto-retry triggers a catalog rebind.
+    pub network_retry: Option<NetworkRetryCarry>,
     /// Said in the transcript once the agent is back.
     pub notice: Option<Value>,
 }
@@ -77,6 +90,8 @@ pub struct Carried {
     pub signed_in_again: bool,
     pub poisoned_recovered: bool,
     pub catalog_restarted: bool,
+    pub mcp_restarted: bool,
+    pub network_retry: Option<NetworkRetryCarry>,
     pub notice: Option<Value>,
     /// A session loaded again under a running chat replays history the chat
     /// already shows.
@@ -92,6 +107,8 @@ impl Carried {
                 signed_in_again: rebind.signed_in_again,
                 poisoned_recovered: rebind.poisoned_recovered,
                 catalog_restarted: rebind.catalog_restarted,
+                mcp_restarted: rebind.mcp_restarted,
+                network_retry: rebind.network_retry,
                 notice: rebind.notice,
                 quiet_load: true,
             },
@@ -101,6 +118,8 @@ impl Carried {
                 signed_in_again: false,
                 poisoned_recovered: false,
                 catalog_restarted: false,
+                mcp_restarted: false,
+                network_retry: None,
                 notice: None,
                 quiet_load: false,
             },
@@ -115,6 +134,15 @@ pub fn on_account(provider: &str, launch: &ChatLaunch, account: &ChatAccount) ->
         moved.env.remove(variable);
     }
     moved.env.extend(account.env.clone());
+    if provider == "antigravity" {
+        moved
+            .env
+            .remove(sikemux_process::vars::ANTIGRAVITY_FILE_STORE);
+        let folder = crate::launch::named_account(provider, &moved.env);
+        if let Some((name, value)) = crate::agent_accounts::antigravity::file_store(folder) {
+            moved.env.insert(name.to_owned(), value.to_owned());
+        }
+    }
     moved.fallbacks.retain(|fallback| fallback.id != account.id);
     if let Some(previous) = moved.account.replace(account.clone()) {
         if previous.id != account.id {
@@ -215,4 +243,71 @@ pub fn account_notice(from: Option<&str>, to: &ChatAccount, reason: &str) -> Val
 
 pub fn error_message(message: impl std::fmt::Display) -> Value {
     json!({ "message": message.to_string() })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+
+    use super::*;
+    use crate::launch::PermissionMode;
+
+    fn antigravity_launch(account: ChatAccount, env: BTreeMap<String, String>) -> ChatLaunch {
+        ChatLaunch {
+            agent_id: "agent-test".into(),
+            provider: "antigravity".into(),
+            program: PathBuf::from("/usr/bin/true"),
+            args: Vec::new(),
+            cwd: PathBuf::from("/tmp"),
+            env,
+            mcp_servers: Vec::new(),
+            permission_mode: PermissionMode::Auto,
+            resume_id: Some("conv-1".into()),
+            model: Some("claude-opus-5-5".into()),
+            model_provider: None,
+            effort: None,
+            account: Some(account),
+            fallbacks: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn switching_antigravity_from_added_to_builtin_clears_file_token_store_override() {
+        let var = crate::launch::account_variable("antigravity").expect("account env var");
+        let file_store = sikemux_process::vars::ANTIGRAVITY_FILE_STORE;
+
+        let added = ChatAccount {
+            id: "acct-2".into(),
+            label: "Account 2".into(),
+            env: BTreeMap::from([(var.to_owned(), "~/.gemini-acct-2".into())]),
+        };
+        let builtin = ChatAccount {
+            id: "builtin-antigravity".into(),
+            label: "Antigravity".into(),
+            env: BTreeMap::new(),
+        };
+
+        let mut env = added.env.clone();
+        env.insert(file_store.to_owned(), "1".into());
+        let launch = antigravity_launch(added.clone(), env);
+
+        let moved_to_builtin = on_account("antigravity", &launch, &builtin);
+        assert!(!moved_to_builtin.env.contains_key(var));
+        let expected_builtin = crate::agent_accounts::antigravity::file_store(None).map(|(_, v)| v);
+        assert_eq!(
+            moved_to_builtin.env.get(file_store).map(String::as_str),
+            expected_builtin
+        );
+
+        let moved_back_to_added = on_account("antigravity", &moved_to_builtin, &added);
+        assert_eq!(
+            moved_back_to_added.env.get(var).map(String::as_str),
+            Some("~/.gemini-acct-2")
+        );
+        assert_eq!(
+            moved_back_to_added.env.get(file_store).map(String::as_str),
+            Some("1")
+        );
+    }
 }

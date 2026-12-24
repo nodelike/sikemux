@@ -8,14 +8,19 @@ import UIKit
 final class Identity {
     static let shared = Identity()
 
-    private static let keyItem = "sikemux.device-key"
-    private static let replacedKeysItem = "sikemux.replaced-keys"
+    private static let keyItemBase = "sikemux.device-key"
+    private static let replacedKeysItemBase = "sikemux.replaced-keys"
     private static let installationIdItem = "sikemux.installation-id"
     private static let maxReplacedKeys = 8
     /// Coming online takes a second; one that has not by now never will, and the next call starts again.
     private static let onlineWait: Duration = .seconds(12)
     /// Cap endpoint close so a wedged socket after sleep never holds up the next bind.
     private static let closeWait: Duration = .milliseconds(200)
+
+    let serverId: ServerId
+    let network: Network
+    private let keyItem: String
+    private let replacedKeysItem: String
 
     private var identity: DeviceIdentity?
     private var online: Task<Device, Error>?
@@ -24,6 +29,14 @@ final class Identity {
     private var refreshing: Task<Void, Never>?
     private var generation: UInt64 = 0
     private var joining = 0
+
+    init(serverId: ServerId = .cloud, network: Network = .shared) {
+        self.serverId = serverId
+        self.network = network
+        self.keyItem = serverId.isCloud ? Self.keyItemBase : "\(Self.keyItemBase).\(serverId.rawValue)"
+        self.replacedKeysItem =
+            serverId.isCloud ? Self.replacedKeysItemBase : "\(Self.replacedKeysItemBase).\(serverId.rawValue)"
+    }
 
     /// This phone's key, for proving who it is to the accounts server; it never goes on the network.
     func deviceIdentity() throws -> DeviceIdentity {
@@ -54,10 +67,10 @@ final class Identity {
             if self.generation != gen {
                 throw MobileError.Connection(message: String(localized: "The network changed."))
             }
-            if Network.shared.updateRequired != nil {
+            if self.network.updateRequired != nil {
                 throw MobileError.Outdated(macIsOlder: false)
             }
-            let made = try await Device.create(identity: me, relays: await Network.shared.relaySettings())
+            let made = try await Device.create(identity: me, relays: await self.network.relaySettings())
             if self.generation != gen {
                 Task { await made.close() }
                 throw MobileError.Connection(message: String(localized: "The network changed."))
@@ -116,7 +129,7 @@ final class Identity {
 
     /// Tells a live endpoint that the OS network changed so iroh re-probes routes and relay links.
     func notifyNetworkChange() {
-        Network.shared.askAgain()
+        network.askAgain()
         guard let device = ready else { return }
         Task { await device.networkChanged() }
     }
@@ -124,13 +137,13 @@ final class Identity {
     /// Refreshes the underlying endpoint in place on the same key using current relays while keeping remembered direct host addresses.
     @discardableResult
     func refreshDevice() -> Task<Void, Never>? {
-        Network.shared.askAgain()
+        network.askAgain()
         guard joining == 0 else { return closing }
         if let device = ready {
             let prior = refreshing
             let next = Task {
                 await prior?.value
-                let relays = await Network.shared.relaySettings()
+                let relays = await self.network.relaySettings()
                 _ = await raceTimeout(for: .seconds(3)) { await device.refresh(relays: relays) }
             }
             refreshing = next
@@ -155,7 +168,7 @@ final class Identity {
     }
 
     func replacedKeys() -> [String] {
-        guard let stored = try? Keychain.app.read(Self.replacedKeysItem) else { return [] }
+        guard let stored = try? Keychain.app.read(replacedKeysItem) else { return [] }
         var seen = Set<String>()
         var keys: [String] = []
         for part in stored.split(separator: ",") {
@@ -172,21 +185,29 @@ final class Identity {
         let drop = Set(sent)
         let remaining = replacedKeys().filter { !drop.contains($0) }
         if remaining.isEmpty {
-            Keychain.app.delete(Self.replacedKeysItem)
+            Keychain.app.delete(replacedKeysItem)
         } else {
-            try? Keychain.app.write(Self.replacedKeysItem, remaining.joined(separator: ","))
+            try? Keychain.app.write(replacedKeysItem, remaining.joined(separator: ","))
         }
     }
 
     /// Makes this phone a new device: the account may still hold the old key, and anything it signed for that
     /// account must not follow the phone into another one.
     func rotateKey() async {
-        let hadKey = identity != nil || ((try? Keychain.app.read(Self.keyItem)) != nil)
+        let hadKey = identity != nil || ((try? Keychain.app.read(keyItem)) != nil)
         if hadKey, let previous = try? deviceIdentity().id(), Self.isDeviceKey(previous) {
             let updated = (replacedKeys().filter { $0 != previous } + [previous]).suffix(Self.maxReplacedKeys)
-            try? Keychain.app.write(Self.replacedKeysItem, updated.joined(separator: ","))
+            try? Keychain.app.write(replacedKeysItem, updated.joined(separator: ","))
         }
-        Keychain.app.delete(Self.keyItem)
+        Keychain.app.delete(keyItem)
+        identity = nil
+        await goOffline()?.value
+    }
+
+    /// Removes all Keychain key material and tears down any live endpoint for a removed server plane.
+    func clearServerIdentity() async {
+        Keychain.app.delete(keyItem)
+        Keychain.app.delete(replacedKeysItem)
         identity = nil
         await goOffline()?.value
     }
@@ -196,14 +217,14 @@ final class Identity {
     }
 
     private func key() throws -> Data {
-        if let stored = try Keychain.app.read(Self.keyItem) {
+        if let stored = try Keychain.app.read(keyItem) {
             guard stored.count == 64, let bytes = Data(hex: stored) else {
                 throw IdentityError.damaged
             }
             return bytes
         }
         let key = newDeviceKey()
-        try Keychain.app.write(Self.keyItem, key.hex)
+        try Keychain.app.write(keyItem, key.hex)
         return key
     }
 }

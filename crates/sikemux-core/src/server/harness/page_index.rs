@@ -31,6 +31,7 @@ const FROM_TEAMMATE_VERSION: i64 = 5;
 const DELIVERABLE_SHARES_VERSION: i64 = 6;
 const PROJECT_GROUPS_VERSION: i64 = 7;
 const ASSET_REF_ANCHORS_VERSION: i64 = 8;
+const DERIVED_FROM_VERSION: i64 = 9;
 const WAL_SIZE_LIMIT: i64 = 8 * 1024 * 1024;
 const SWEEP_EVERY: Duration = Duration::from_secs(60 * 60);
 /// How many pages an agent's page_list gives.
@@ -152,6 +153,13 @@ pub(crate) struct RecentArtifact {
     pub(crate) title: String,
     pub(crate) agent_id: String,
     pub(crate) agent_name: String,
+    pub(crate) at: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AgentArtifact {
+    pub(crate) id: String,
+    pub(crate) title: String,
     pub(crate) at: u64,
 }
 
@@ -826,11 +834,11 @@ impl PageIndex {
                 "INSERT INTO pages
                     (id, title, project, agent, name, at, ask, call, kept, pinned, settled, seen,
                      from_teammate, starred, work_id, version_group, version, asset_kind,
-                     source_path, media_meta_json)
+                     source_path, media_meta_json, derived_from_json)
                  SELECT
                     ?2, ?3, project, agent, name, at, ask, call, kept, pinned, settled, seen,
                     from_teammate, starred, work_id, ?4, version, asset_kind,
-                    source_path, media_meta_json
+                    source_path, media_meta_json, derived_from_json
                  FROM pages
                  WHERE id = ?1",
                 params![
@@ -1127,6 +1135,50 @@ impl PageIndex {
         });
     }
 
+    /// Stores optional Layer 3 provenance references (`src:<id>@<anchor>`, signal IDs, etc.)
+    /// on page `id`. Passing an empty slice clears the stored provenance list.
+    pub(crate) fn set_derived_from(&self, id: &str, derived_from: &[String]) -> Result<(), String> {
+        let mut clean = Vec::new();
+        for raw in derived_from {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && !clean.iter().any(|item| item == trimmed) {
+                clean.push(trimmed.to_owned());
+            }
+        }
+        let encoded = if clean.is_empty() {
+            None
+        } else {
+            Some(serde_json::to_string(&clean).map_err(|error| error.to_string())?)
+        };
+        self.with(|connection| {
+            connection
+                .execute(
+                    "UPDATE pages SET derived_from_json = ?2 WHERE id = ?1",
+                    params![id, encoded],
+                )
+                .map_err(|error| error.to_string())?;
+            Ok(())
+        })
+    }
+
+    /// Reads optional Layer 3 provenance references attached to page `id`.
+    pub(crate) fn derived_from(&self, id: &str) -> Result<Vec<String>, String> {
+        self.with(|connection| {
+            let raw: Option<String> = connection
+                .query_row(
+                    "SELECT derived_from_json FROM pages WHERE id = ?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|error| error.to_string())?
+                .flatten();
+            Ok(raw
+                .and_then(|json| serde_json::from_str::<Vec<String>>(&json).ok())
+                .unwrap_or_default())
+        })
+    }
+
     pub(crate) fn has_page(&self, id: &str) -> bool {
         self.with(|connection| {
             connection
@@ -1298,6 +1350,64 @@ impl PageIndex {
         })
         .ok()
         .flatten()
+    }
+
+    /// Latest kept artifacts created or shown by `agent`, newest first, optionally filtered to
+    /// items created or re-shown at or after `since_ms`.
+    pub(crate) fn agent_artifacts(
+        &self,
+        agent: &str,
+        since_ms: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<AgentArtifact>, String> {
+        if limit == 0 || agent.is_empty() {
+            return Ok(Vec::new());
+        }
+        let scope_bare = page_scope_sql("");
+        let min_at = since_ms.map(|at| i64::try_from(at).unwrap_or(i64::MAX));
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        self.with(|connection| {
+            let sql = format!(
+                "SELECT p.id, p.title, p.touched_at
+                 FROM (
+                     SELECT id, title, MAX(at, seen) AS touched_at, rowid,
+                         ROW_NUMBER() OVER (PARTITION BY {scope_bare}, title ORDER BY at DESC, rowid DESC) AS newest
+                     FROM pages
+                     WHERE agent = ?1
+                       AND from_teammate IS NULL
+                       AND asset_kind IN ('artifact', 'markdown', 'html')
+                 ) AS p
+                 WHERE p.newest = 1
+                   AND (?2 IS NULL OR p.touched_at >= ?2)
+                 ORDER BY p.touched_at DESC, p.rowid DESC
+                 LIMIT ?3"
+            );
+            let mut stmt = connection
+                .prepare_cached(&sql)
+                .map_err(|error| error.to_string())?;
+            let rows = stmt
+                .query_map(params![agent, min_at, limit_i64], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                })
+                .map_err(|error| error.to_string())?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (id, title, touched_at) = row.map_err(|error| error.to_string())?;
+                if !crate::pages::is_page_id(&id) {
+                    continue;
+                }
+                out.push(AgentArtifact {
+                    id,
+                    title,
+                    at: u64::try_from(touched_at).unwrap_or(0),
+                });
+            }
+            Ok(out)
+        })
     }
 
     /// The latest version of at most `most` pages whose title holds every one of `words`, newest
@@ -2063,7 +2173,7 @@ impl PageIndex {
                 .execute(&update_sql, params![id, epoch_ms() as i64])
                 .map_err(|error| error.to_string())?;
             if changed == 0 {
-                return Err("that page is gone".into());
+                return Err("that artifact could not be found".into());
             }
             let clear_other_sql = format!(
                 "DELETE FROM page_shares
@@ -2397,10 +2507,8 @@ impl PageIndex {
                     let _ = insert.execute(params![id, title, at, now]);
                 }
             }
-            tx.execute_batch(&format!(
-                "PRAGMA user_version = {ASSET_REF_ANCHORS_VERSION};"
-            ))
-            .map_err(|error| error.to_string())?;
+            tx.execute_batch(&format!("PRAGMA user_version = {DERIVED_FROM_VERSION};"))
+                .map_err(|error| error.to_string())?;
             tx.commit().map_err(|error| error.to_string())
         })
     }
@@ -2480,15 +2588,16 @@ fn open(path: &Path) -> Result<Connection, String> {
         add_deliverable_shares(&mut connection).map_err(failed)?;
         migrate_project_groups(&mut connection).map_err(failed)?;
         assets::migrate_asset_ref_anchors(&mut connection).map_err(failed)?;
+        add_derived_from(&mut connection).map_err(failed)?;
         let next = if version == 1 {
-            ASSET_REF_ANCHORS_VERSION
+            DERIVED_FROM_VERSION
         } else {
             SCHEMA_VERSION
         };
         connection
             .execute_batch(&format!("PRAGMA user_version = {next};"))
             .map_err(failed)?;
-    } else if version < ASSET_REF_ANCHORS_VERSION {
+    } else if version < DERIVED_FROM_VERSION {
         if version < PINNED_VERSION {
             add_pinned(&mut connection).map_err(failed)?;
         }
@@ -2501,16 +2610,35 @@ fn open(path: &Path) -> Result<Connection, String> {
         if version < PROJECT_GROUPS_VERSION {
             migrate_project_groups(&mut connection).map_err(failed)?;
         }
-        assets::migrate_asset_ref_anchors(&mut connection).map_err(failed)?;
+        if version < ASSET_REF_ANCHORS_VERSION {
+            assets::migrate_asset_ref_anchors(&mut connection).map_err(failed)?;
+        }
+        add_derived_from(&mut connection).map_err(failed)?;
         if version >= BACKFILLED_VERSION {
             connection
-                .execute_batch(&format!(
-                    "PRAGMA user_version = {ASSET_REF_ANCHORS_VERSION};"
-                ))
+                .execute_batch(&format!("PRAGMA user_version = {DERIVED_FROM_VERSION};"))
                 .map_err(failed)?;
         }
     }
     Ok(connection)
+}
+
+fn add_derived_from(connection: &mut Connection) -> rusqlite::Result<()> {
+    let has = |connection: &Connection| {
+        connection.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('pages') WHERE name = 'derived_from_json'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+    };
+    if has(connection)? > 0 {
+        return Ok(());
+    }
+    let adding = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if has(&adding)? == 0 {
+        adding.execute_batch("ALTER TABLE pages ADD COLUMN derived_from_json TEXT;")?;
+    }
+    adding.commit()
 }
 
 /// Migrates `page_shares` from `(agent, title)` to canonical `(scope, title)` project-scoped

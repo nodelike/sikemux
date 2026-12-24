@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use iroh::SecretKey;
 use sha2::{Digest, Sha256};
+use sikemux_client::accounts::config::ServerId;
 
 use super::{CoreError, CoreResult};
 
@@ -41,19 +42,47 @@ pub enum Keeper {
 
 impl Keeper {
     pub fn new(socket: &Path, secret_store: bool) -> CoreResult<Self> {
+        Self::for_server(socket, &ServerId::cloud(), secret_store)
+    }
+
+    /// Isolates host keypairs per `(socket, server_id)` so Cloud and self-hosted
+    /// servers never observe the same Ed25519 host identity. Cloud keeps the
+    /// legacy slot name so existing hosts migrate with zero data loss.
+    pub fn for_server(socket: &Path, server_id: &ServerId, secret_store: bool) -> CoreResult<Self> {
         if !secret_store {
             let mut path = socket.as_os_str().to_owned();
+            if !server_id.is_cloud() {
+                path.push(".");
+                path.push(server_id.as_str());
+            }
             path.push(".host");
             return Ok(Self::File(path.into()));
         }
         let digest = Sha256::digest(socket.as_os_str().as_encoded_bytes());
-        Ok(Self::Store {
-            account: format!(
-                "{}-{}",
-                socket_name(socket)?,
-                hex::encode(digest.get(..8).unwrap_or_default())
-            ),
-        })
+        let base = format!(
+            "{}-{}",
+            socket_name(socket)?,
+            hex::encode(digest.get(..8).unwrap_or_default())
+        );
+        let account = if server_id.is_cloud() {
+            base
+        } else {
+            format!("{base}-{server_id}")
+        };
+        Ok(Self::Store { account })
+    }
+
+    /// Removes the stored host key entry when a server is removed.
+    pub fn remove(&self) -> CoreResult<()> {
+        match self {
+            Self::Store { account } => sikemux_keychain::delete(SERVICE, account)
+                .map_err(|error| CoreError::from(error.to_string())),
+            Self::File(path) => match std::fs::remove_file(path) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(error.into()),
+            },
+        }
     }
 
     /// The entry format 1 data folders kept, named for the socket's file name
@@ -128,4 +157,62 @@ fn decode(text: &str) -> Option<HostKey> {
             .filter(|written| !written.is_empty())
             .map(str::to_owned),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_keys_are_isolated_per_server_id() {
+        let dir =
+            std::env::temp_dir().join(format!("sikemux-host-key-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let socket = dir.join("core.sock");
+
+        let cloud = ServerId::cloud();
+        let ee = ServerId::from_origin("https://sikemux.fernhill.example").unwrap();
+
+        let cloud_keeper = Keeper::for_server(&socket, &cloud, false).unwrap();
+        let ee_keeper = Keeper::for_server(&socket, &ee, false).unwrap();
+
+        let cloud_secret = SecretKey::generate();
+        let ee_secret = SecretKey::generate();
+        assert_ne!(cloud_secret.public(), ee_secret.public());
+
+        cloud_keeper
+            .save(&HostKey {
+                secret: cloud_secret.clone(),
+                trusted: "cloud-hash".into(),
+                account: Some("user_cloud".into()),
+                retired: None,
+                written: None,
+            })
+            .unwrap();
+        ee_keeper
+            .save(&HostKey {
+                secret: ee_secret.clone(),
+                trusted: "ee-hash".into(),
+                account: Some("user_ee".into()),
+                retired: None,
+                written: None,
+            })
+            .unwrap();
+
+        let loaded_cloud = cloud_keeper.load().unwrap().unwrap();
+        let loaded_ee = ee_keeper.load().unwrap().unwrap();
+        assert_eq!(loaded_cloud.secret.public(), cloud_secret.public());
+        assert_eq!(loaded_ee.secret.public(), ee_secret.public());
+        assert_ne!(loaded_cloud.secret.public(), loaded_ee.secret.public());
+
+        // Removing the EE key leaves Cloud untouched.
+        ee_keeper.remove().unwrap();
+        assert!(ee_keeper.load().unwrap().is_none());
+        assert_eq!(
+            cloud_keeper.load().unwrap().unwrap().secret.public(),
+            cloud_secret.public()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

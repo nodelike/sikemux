@@ -33,6 +33,7 @@ final class ShareSession {
     private static let answerWait: Duration = .seconds(30)
 
     @ObservationIgnored private let link: SharedChatLink
+    @ObservationIgnored private let serverOrigin: String?
     @ObservationIgnored private var socket: URLSessionWebSocketTask?
     @ObservationIgnored private var stopped = true
     @ObservationIgnored private var failures = 0
@@ -46,8 +47,13 @@ final class ShareSession {
     @ObservationIgnored private var asked = 0
     @ObservationIgnored private var answers: [Int: CheckedContinuation<ShareReply?, Never>] = [:]
 
-    init(link: SharedChatLink) {
+    init(link: SharedChatLink, serverOrigin: String? = nil) {
         self.link = link
+        self.serverOrigin = serverOrigin
+    }
+
+    private var plane: ServerPlane {
+        ServerRegistry.shared.plane(forOrigin: serverOrigin)
     }
 
     var hasEarlier: Bool { feed != nil && rows.olderBefore != nil }
@@ -115,7 +121,7 @@ final class ShareSession {
     // MARK: The socket
 
     private func open() {
-        var url = URLComponents(url: Config.apiUrl.appending(path: "v1/share"), resolvingAgainstBaseURL: false)!
+        var url = URLComponents(url: plane.origin.appending(path: "v1/share"), resolvingAgainstBaseURL: false)!
         url.scheme = url.scheme == "https" ? "wss" : "ws"
         let socket = URLSession.shared.webSocketTask(with: url.url!)
         self.socket = socket
@@ -183,7 +189,7 @@ final class ShareSession {
         switch message {
         case .challenge:
             let token: String
-            do { token = try await Account.shared.token() } catch { return finish(.signedOut) }
+            do { token = try await plane.token(fresh: false) } catch { return finish(.signedOut) }
             send(
                 socket,
                 .hello(ShareHello(role: .viewer, token: token, share: link.id, proof: link.viewerProof, since: seq)))
@@ -228,7 +234,7 @@ final class ShareSession {
             try? await Task.sleep(for: .seconds(max(0, expiry.timeIntervalSinceNow - 15)))
             guard !Task.isCancelled else { return }
             do {
-                send(socket, .auth(ShareAuth(token: try await Account.shared.token(fresh: true))))
+                send(socket, .auth(ShareAuth(token: try await plane.token(fresh: true))))
             } catch {
                 print("sikemux: could not renew the sign-in for a shared chat: \(error)")
             }

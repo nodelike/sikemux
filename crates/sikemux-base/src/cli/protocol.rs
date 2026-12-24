@@ -284,7 +284,7 @@ pub enum CliCloseReason {
     AppExit,
 }
 
-pub const PLUGIN_METHODS: &[&str] = &["plugins.tools", "plugins.call"];
+pub const PLUGIN_METHODS: &[&str] = &["plugins.tools", "plugins.call", "plugins.search"];
 /// The tools server waits on this to hear that plugins may offer its agent
 /// different tools, such as after the person signs in to one.
 pub const PLUGINS_CHANGED_METHOD: &str = "plugins.changed";
@@ -327,6 +327,13 @@ pub const SETUP_OFFER: &str = "setup";
 /// What a tool is offered for that acts on things only one agent uses at a time, such as `hold`:
 /// only agents whose project's `sikemux.json` names some.
 pub const RESOURCES_OFFER: &str = "resources";
+/// A tool offered only when the workspace is inside a Git repository.
+pub const GIT_OFFER: &str = "git";
+/// A tool offered only when the executor is eligible for the mid-turn frontier advisor (`consult`).
+pub const ADVISOR_OFFER: &str = "advisor";
+
+/// The tools server asks this as it starts: whether its agent gets the mid-turn frontier advisor.
+pub const ADVISOR_OFFERED_METHOD: &str = "advisor.offered";
 
 /// The tools server asks this as it starts: whether its agent gets the simulator tools.
 pub const SIM_OFFERED_METHOD: &str = "sim.offered";
@@ -391,6 +398,7 @@ pub fn validate_harness(request: &HarnessRequest) -> Result<(), String> {
         && request.method != OUTSIDE_SIGN_IN_METHOD
         && request.method != OUTSIDE_SIGN_IN_WAIT_METHOD
         && request.method != OUTSIDE_CALL_METHOD
+        && request.method != ADVISOR_OFFERED_METHOD
     {
         return Err("unknown harness method".into());
     }

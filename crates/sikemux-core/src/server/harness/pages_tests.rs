@@ -1633,3 +1633,235 @@ async fn page_show_with_same_id_creates_distinct_readable_versions_and_deduplica
     .expect_err("archived v1 snapshot must stay immutable");
     assert!(err.contains("older snapshot"), "{err}");
 }
+
+#[tokio::test]
+async fn worker_page_show_attaches_verified_artifacts_to_reports_and_agent_read() {
+    use crate::server::names::Worker;
+    use crate::server::roster::{Listed, Reach};
+    use sikemux_wire::protocol::AgentStatus;
+
+    let data = tempfile::tempdir().unwrap();
+    let core = Core::new(Default::default(), Some(data.path())).unwrap();
+    let project = data.path().join("proj");
+    std::fs::create_dir_all(&project).unwrap();
+    let project_path = project.to_string_lossy().into_owned();
+    core.names().name_chief("agent-chief", &project_path);
+    core.names()
+        .hire(
+            Worker {
+                agent_id: "agent-suetsugu",
+                lead: "agent-chief",
+                project: Some(project_path.clone()),
+                provider: "antigravity",
+                session: Some("ses-suetsugu"),
+                reports: true,
+                task: None,
+            },
+            HashSet::new(),
+        )
+        .unwrap();
+
+    turn_started("agent-suetsugu");
+    let md = project.join("ux-spec.md");
+    std::fs::write(&md, "# Universal Work Detail UX\n\nSpec body.\n").unwrap();
+    let shown = show_page(
+        &core,
+        HarnessRequest {
+            id: "show-worker-spec".into(),
+            project: project_path.clone(),
+            agent_id: Some("agent-suetsugu".into()),
+            method: "page.show".into(),
+            params: json!({
+                "path": md.to_string_lossy(),
+                "title": "Universal Work Detail UX: Simple, Org-Wide & Agentic Scale",
+            }),
+        },
+    )
+    .await
+    .unwrap();
+    let id = shown["page"]["id"].as_str().unwrap().to_owned();
+    let note = shown["note"].as_str().unwrap();
+    assert!(
+        note.contains("attaches a verified link automatically to your lead report"),
+        "{note}"
+    );
+
+    let artifacts = turn_artifacts(&core, "agent-suetsugu");
+    assert_eq!(artifacts.len(), 1);
+    assert_eq!(artifacts[0].id, id);
+
+    let handoff = format_handoff_block(&artifacts).unwrap();
+    let expected_link = format!(
+        "[Universal Work Detail UX: Simple, Org-Wide & Agentic Scale](sikemux://artifact/{id})"
+    );
+    assert!(handoff.contains(ARTIFACTS_HANDOFF_HEADING), "{handoff}");
+    assert!(handoff.contains(&expected_link), "{handoff}");
+
+    let calm = format_calm_handoff(&artifacts).unwrap();
+    assert!(calm.contains(&expected_link), "{calm}");
+
+    // `agent_read` (via `follow::read_target`) includes structured verified artifacts.
+    let target = Listed {
+        agent_id: "agent-suetsugu".into(),
+        name: Some("Suetsugu".into()),
+        project: project_path,
+        cli: "antigravity".into(),
+        title: Some("UX spec".into()),
+        status: AgentStatus::Idle,
+        parent: Some("agent-chief".into()),
+        active_at: None,
+        rank: 0,
+        reach: Reach::Chat,
+    };
+    let read = crate::server::follow::read_target(&core, &target, None).unwrap();
+    let list = read["artifacts"].as_array().expect("artifacts array");
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0]["id"], json!(id));
+    assert_eq!(
+        list[0]["title"],
+        json!("Universal Work Detail UX: Simple, Org-Wide & Agentic Scale")
+    );
+    assert_eq!(list[0]["link"], json!(expected_link));
+}
+
+#[tokio::test]
+async fn turn_end_verification_downgrades_mangled_and_missing_artifact_links_only() {
+    use sikemux_chat::server::chat::{Origin as ChatOrigin, Whose};
+    use sikemux_wire::protocol::{ChatLaunch, ChatStart, PermissionMode};
+
+    let data = tempfile::tempdir().unwrap();
+    let project = data.path().join("proj");
+    std::fs::create_dir_all(&project).unwrap();
+    let project_path = project.to_string_lossy().into_owned();
+    let core = Core::new(Default::default(), Some(data.path())).unwrap();
+
+    // Publish one real artifact.
+    let md = project.join("real.md");
+    std::fs::write(&md, "# Real Spec\n\nBody.\n").unwrap();
+    let shown = show_page(
+        &core,
+        HarnessRequest {
+            id: "show-real".into(),
+            project: project_path.clone(),
+            agent_id: Some("agent-chief".into()),
+            method: "page.show".into(),
+            params: json!({
+                "path": md.to_string_lossy(),
+                "title": "Real Spec",
+            }),
+        },
+    )
+    .await
+    .unwrap();
+    let real_id = shown["page"]["id"].as_str().unwrap().to_owned();
+    let mangled_id = "3c1411e9eecb4b9899246cd917563a89c"; // 33-char hex typo from Kishore's report
+    let missing_id = "0123456789abcdef0123456789abcdef"; // valid 32-hex shape, does not exist
+
+    let launch = ChatLaunch {
+        agent_id: "agent-chief".into(),
+        provider: "antigravity".into(),
+        cwd: project,
+        program: "/bin/false".into(),
+        args: Vec::new(),
+        env: Default::default(),
+        mcp_servers: Vec::new(),
+        resume_id: None,
+        permission_mode: PermissionMode::Auto,
+        model: None,
+        model_provider: None,
+        effort: None,
+        account: None,
+        fallbacks: Vec::new(),
+    };
+    let running = core
+        .chats()
+        .insert(&core, launch, ChatOrigin::default(), None)
+        .unwrap();
+    running.chat.mark_ready(ChatStart {
+        session_id: "ses-chief".into(),
+        capabilities: json!({}),
+        setup: json!({}),
+    });
+    running
+        .chat
+        .record_prompt(None, "Share the spec", &[], &[], Whose::PERSON);
+    running.chat.start_prompted();
+    running
+        .chat
+        .emit(sikemux_fold::ChatEventKind::TurnStarted, json!({}));
+    running.chat.emit(
+        sikemux_fold::ChatEventKind::SessionUpdate,
+        json!({
+            "sessionId": "ses-chief",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {
+                    "type": "text",
+                    "text": format!(
+                        "Read [Real Spec](sikemux://artifact/{real_id}), [Mangled Spec](sikemux://artifact/{mangled_id}), and [Missing Spec](sikemux://artifact/{missing_id})."
+                    )
+                }
+            }
+        }),
+    );
+    running.chat.emit(
+        sikemux_fold::ChatEventKind::TurnCompleted,
+        json!({ "stopReason": "end_turn" }),
+    );
+
+    verify_turn_artifact_links(&core, "agent-chief").await;
+
+    let page = running
+        .chat
+        .feed
+        .page(
+            running.chat.feed.id(),
+            sikemux_chat::server::chat::feed::Anchor::Before(u64::MAX),
+            40,
+            None,
+        )
+        .unwrap();
+    let reply = page
+        .rows
+        .iter()
+        .rev()
+        .find(|row| row.role == sikemux_view::chat::ChatRole::Assistant)
+        .expect("assistant reply row");
+    let text = match reply.parts.first() {
+        Some(sikemux_view::chat::ChatPart::Text { text, .. }) => text.as_str(),
+        other => panic!("expected text part, got {other:?}"),
+    };
+    assert_eq!(
+        text,
+        format!("Read [Real Spec](sikemux://artifact/{real_id}), Mangled Spec, and Missing Spec.")
+    );
+
+    // Report prose sanitizer also scrubs mangled/missing links before handing off to a lead.
+    let raw_report = format!(
+        "Done: [Real Spec](sikemux://artifact/{real_id}) and [Mangled Spec](sikemux://artifact/{mangled_id}) and [Missing](sikemux://artifact/{missing_id})."
+    );
+    assert_eq!(
+        sanitize_report_artifact_links(&core, &raw_report),
+        format!("Done: [Real Spec](sikemux://artifact/{real_id}) and Mangled Spec and Missing.")
+    );
+}
+
+#[tokio::test]
+async fn read_page_uses_clean_artifact_error_copy_without_fuzzy_matching() {
+    let data = tempfile::tempdir().unwrap();
+    let core = Core::new(Default::default(), Some(data.path())).unwrap();
+
+    let invalid = match read_page(&core, PageParams::new("3c1411e9eecb4b9899246cd917563a89c")).await
+    {
+        Ok(_) => panic!("33-char typo must be rejected strictly"),
+        Err(error) => error,
+    };
+    assert_eq!(invalid.message, "invalid artifact id");
+
+    let missing = match read_page(&core, PageParams::new("3c1411e9eecb4b9899246cd917565466")).await
+    {
+        Ok(_) => panic!("nonexistent 32-hex id must fail cleanly"),
+        Err(error) => error,
+    };
+    assert_eq!(missing.message, "that artifact could not be found");
+}

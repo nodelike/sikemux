@@ -58,6 +58,7 @@ impl ActivityCore for Core {
                     self.activity_log().turn_started(agent_id, place.cwd);
                 }
                 super::board::chat_goal::turn_started(self, agent_id);
+                super::harness::pages::turn_started(agent_id);
                 super::why::turn_started(agent_id);
                 self.seen().started(agent_id);
                 super::settling::turn_started(self, agent_id);
@@ -88,7 +89,9 @@ impl ActivityCore for Core {
                 self.came_to_rest(agent_id);
                 super::questions::turn_ended(self, agent_id);
                 super::pins::turn_ended(self, agent_id, !cancelled);
+                super::board::on_agent_turn_ended(self, agent_id, cancelled.then_some("Stopped"));
                 super::hosts::copies::chief_rested(self, agent_id);
+                super::harness::pages::turn_ended(self, agent_id);
                 super::why::turn_ended(self, agent_id);
                 if cancelled {
                     self.seen().active(agent_id);
@@ -143,6 +146,7 @@ impl ActivityCore for Core {
                 self.came_to_rest(agent_id);
                 super::questions::turn_ended(self, agent_id);
                 super::pins::turn_ended(self, agent_id, false);
+                super::board::on_agent_turn_ended(self, agent_id, Some(message));
                 self.seen().wants_a_look(agent_id);
                 self.inbox().ended(agent_id, Some(message), None);
                 super::messages::recheck_calm_for_child(self, agent_id);

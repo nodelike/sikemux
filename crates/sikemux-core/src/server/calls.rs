@@ -387,7 +387,7 @@ calls! { core, client, method, params;
     "duplicateTab" = DuplicateTab: Full, counted => super::layout::duplicate_tab(&core, params).await?,
     "activateProject" = ActivateProject: Full => super::layout::activate_project(&core, params)?,
     "openPaths" = OpenPaths: Owner => super::layout::open_paths(&core, params).await?,
-    "chooseHost" = ChooseHost: Full => super::layout::choose_host(&core, params).await?,
+    "chooseHost" = ChooseHost: Full => super::layout::choose_host(&core, params)?,
     "splitPane" = SplitPane: Full, counted_unless("keepFront") => super::layout::split_pane(&core, params)?,
     "closePane" = ClosePane: Full => super::layout::close_pane(&core, params)?,
     "separatePane" = SeparatePane: Full, counted => super::layout::separate_pane(&core, params)?,
@@ -398,10 +398,8 @@ calls! { core, client, method, params;
     "remoteImage" = RemoteImage: Watch => super::remote_image::fetch(core.remote_images(), params).await?,
     "accountPicture" = AccountPicture: Watch => super::account::picture(&core, &params.hash).await,
     "orgLogo" = OrgLogo: Watch => super::account::org_logo(&core, &params.logo).await,
-    "accountSignIn" = AccountSignIn: Owner, signs("Sign this computer in to your Sikemux account.") => super::account::sign_in(&core, client.peer.clone()).await?,
     "accountSignInByCode" = AccountSignInByCode: NoDevice, until(signed), signs("Sign this computer in to your Sikemux account.") => super::account::sign_in_by_code(&core, client.peer.clone()).await?,
     "accountSignInFinish" = AccountSignInFinish: Owner, until(signed) => super::account::sign_in_finished(&core).await?,
-    "accountSignInCancel" = AccountSignInCancel: Owner => super::account::cancel_sign_in(&core),
     "accountSignOut" = AccountSignOut: Owner => super::account::sign_out(&core, &client.peer).await?,
     "accountBringSeat" = AccountBringSeat: Owner => super::account::start_seat_fold(&core).await?,
     "accountJoinOrg" = AccountJoinOrg: Owner => super::account::join_org(&core, params.token).await?,
@@ -443,7 +441,13 @@ calls! { core, client, method, params;
     "authenticateChat" = AuthenticateChat: NoDevice => {
         super::chat::authenticate(&core, &params.agent_id, params.method_id).await?
     },
-    "shareChat" = ShareChat: Owner, signs("Share a chat through a link."), counted => share::share_chat_for(&core, params)?,
+    "shareChat" = ShareChat: Owner, signs("Share a chat through a link."), counted => {
+        let server = match core.workspaces().agent(&params.agent_id) {
+            Some(agent) => super::shares::server_for_project(&core, std::path::Path::new(&agent.project))?,
+            None => core.servers().primary(),
+        };
+        share::share_chat_for_on(&core, &server, params)?
+    },
     "stopShare" = StopShare: Owner => share::stop(&core, &params.id)?,
     "shares" = Shares: Full, any_program => share::list(&core),
     "pairing" = RemotePairing: Owner, any_program => remote::pairing(&core),
@@ -517,6 +521,12 @@ calls! { core, client, method, params;
     "orgModelKeyRemove" = OrgModelKeyRemove: Owner => super::vault::org::remove_entry(&core, params).await?,
     "orgVaultRemake" = OrgVaultRemake: Owner, counted => super::vault::org::remake(&core, params).await?,
     "orgVaultLetIn" = OrgVaultLetIn: Owner, counted => super::vault::org::let_in(&core, params).await?,
+    "org_catalog.list" = OrgCatalogList: Owner, any_program => super::org_catalog::list(&core, params).await?,
+    "org_catalog.git_token" = OrgCatalogGitToken: NoDevice, any_program => super::org_catalog::git_token(&core, params).await?,
+    "org_catalog.clone_repo" = OrgCatalogCloneRepo: Owner, any_program, counted => super::org_catalog::clone_repo(&core, params).await?,
+    "org_catalog.break_glass" = OrgCatalogBreakGlass: Owner, any_program, counted => super::org_catalog::break_glass(&core, params).await?,
+    "org_catalog.rbac_settings" = OrgCatalogRbacSettings: Owner, any_program => super::org_catalog::rbac_settings(&core, params).await?,
+    "org_catalog.update_rbac_settings" = OrgCatalogUpdateRbacSettings: Owner, any_program, counted => super::org_catalog::update_rbac_settings(&core, params).await?,
     "vaultRecoverySaved" = VaultRecoverySaved: Owner => super::vault::shown::recovery_saved(&core).await?,
     "vaultShowRecovery" = VaultShowRecovery: Owner => super::vault::shown::show_recovery(&core).await?,
     "vaultRecover" = VaultRecover: Owner => super::vault::shown::recover(&core, params).await?,
@@ -559,9 +569,11 @@ calls! { core, client, method, params;
     "theme" = Theme: Watch, any_program => super::themes::palette_for(&core, params.unwrap_or_default()),
     "typeWhenReady": Full => super::session::type_when_asked(&core, client, parse(params)?),
     "reconnectSsh" = ReconnectSsh: Full => super::session::reconnect(&core, params).await?,
+    "stopReading" = StopReading: Full => super::session::stop_reading(&core, params)?,
     "terminalText" = TerminalText: Watch => super::session::terminal_text(&core, params).await?,
     "typeInTerminal" = TypeInTerminal: Full => super::requests::type_in_terminal(&core, client, params).await?,
     "newTerminal" = NewTerminal: Full => super::spare::new_terminal(&core, params).await?,
+    "runCommand" = RunCommand: Full => super::spare::run_command(&core, params).await?,
     "showTerminals" = ShowTerminals: Full => super::spare::show_terminals(&core).await?,
     "stripShell" = StripShell: Full => super::spare::strip_shell(&core, params).await?,
     "openSshTerminal" = OpenSshTerminal: Full, counted => super::spare::open_ssh_terminal(&core, params).await?,
@@ -583,6 +595,7 @@ calls! { core, client, method, params;
     "hostStats" = HostStats: Watch => super::host_stats::read(&core, params),
     "hostDiagnosis" = HostDiagnosis: Watch => super::diagnosis::diagnose(&core, params),
     "appIcon" = AppIcon: Watch => super::host_stats::apps::icon(&core, params).await?,
+    "checkSshHost" = CheckSshHost: Owner => super::hosts::install::check_ssh_host(&core, params)?,
     "installHost" = InstallHost: Owner => super::hosts::install::install_host(&core, params).await?,
     "hostSetup" = HostSetup: Owner => super::hosts::install::host_setup(&core, params).await?,
     "dismissHostSetup" = DismissHostSetup: Owner => super::hosts::install::dismiss_host_setup(&core, params)?,
@@ -623,7 +636,6 @@ calls! { core, client, method, params;
     "sendHtmlToTeammate" = SendHtmlToTeammate: Full, counted => super::peer_send::send_html(&core, &client.peer, params).await?,
     "sendChatToTeammate" = SendChatToTeammate: Full, counted => super::peer_send::send_chat(&core, &client.peer, params).await?,
     "sendScreenshotToTeammate" = SendScreenshotToTeammate: Full, counted => super::peer_send::send_screenshot(&core, &client.peer, params).await?,
-    "sendWorkRequest" = SendWorkRequest: Full, counted => super::peer_work::send_work_request(&core, &client.peer, params).await?,
     "cancelTeammateSend" = CancelTeammateSend: Full => super::peer_send::cancel_send(&core, &client.peer, params).await?,
     "continueReceivedChat" = ContinueReceivedChat: Full, counted => super::peer_send::continue_received_chat(&core, params).await?,
     "attentionState" = AttentionState: Watch => super::attention_calls::state(&core).await?,
@@ -648,6 +660,15 @@ calls! { core, client, method, params;
     "boards" = Boards: Watch, any_program => board::boards(&core),
     "board" = Board: Watch, any_program => board::board(&core, params).await?,
     "projectTasks" = ProjectTasks: Watch => super::task_list::read(&core, params).await?,
+    "workFeed" = WorkFeed: Watch => super::work::feed(&core, params).await?,
+    "workDetail" = WorkDetail: Watch => super::work::detail(&core, params).await?,
+    "workStream": Watch => answer(super::work::read(&core, parse(params)?).await?),
+    "workCheckExternal" = WorkCheckExternal: Full => super::work::check_external(&core, params).await?,
+    "workRuns" = WorkRuns: Watch => super::work::runs(&core, params).await?,
+    "workSetPaused" = WorkSetPaused: Full, counted => super::work::set_paused(&core, params).await?,
+    "workRunNow" = WorkRunNow: Full, counted => super::work::run_now(&core, params).await?,
+    "workPromoteRun" = WorkPromoteRun: Full, counted => super::work::promote_run(&core, params).await?,
+    "workSetLifecycle" = WorkSetLifecycle: Full, counted => super::work::set_lifecycle(&core, params).await?,
     "teammateAsking" = TeammateAsking: Full, counted => super::teammate_asks::set_asking(&core, params).await?,
     "setTeammateAskTrust" = SetTeammateAskTrust: Full, counted => super::teammate_asks::set_trust(&core, params).await?,
     "boardUpdate" = BoardUpdate: Full, counted => board::person_update(&core, params).await?,
@@ -689,6 +710,185 @@ calls! { core, client, method, params;
     "memoryUpdate" = MemoryUpdate: Full => memory::person_update(&core, client.peer.clone(), params).await?,
     "promoteRules" = PromoteRules: Owner => memory::promote_all(&core, client.peer.clone(), params).await?,
     "memoryCheckStale" = MemoryCheckStale: Owner => memory::check_stale(&core, client.peer.clone(), params).await?,
+    "memoryDreamNow": Owner => {
+        let mut req: memory::dream::DreamRequest = parse(params)?;
+        req.manual = true;
+        let backend = memory::dream::ProviderDreamBackend::new(core.clone(), reqwest::Client::new());
+        let remine_hook = memory::SourceReMineHook::new(core.clone());
+        let hooks: [&dyn memory::dream::DreamReMineHook; 1] = [&remine_hook];
+        answer(
+            memory::dream::run_dream_pass(
+                &core,
+                req,
+                &backend,
+                &hooks,
+                sikemux_process::clock::epoch_ms(),
+            )
+            .await?,
+        )
+    },
+    "sourceList": Watch => {
+        let req: SourceListParams = parse(params)?;
+        answer(memory::list_sources(
+            &core,
+            &req.store_key,
+            req.org_id.as_deref(),
+            req.kind.as_deref(),
+            req.include_archived,
+            req.limit.unwrap_or(50),
+        )?)
+    },
+    "sourceGet": Watch => {
+        let req: SourceGetParams = parse(params)?;
+        if req.anchor.is_some() || req.char_offset.is_some() {
+            answer(memory::read_source_window(
+                &core,
+                &req.source_id,
+                req.org_id.as_deref(),
+                req.anchor.as_deref(),
+                req.char_offset,
+                req.window_chars.unwrap_or(3_600),
+                req.agent_id.as_deref(),
+            )?)
+        } else {
+            answer(memory::get_source(
+                &core,
+                &req.source_id,
+                req.org_id.as_deref(),
+                req.agent_id.as_deref(),
+            )?)
+        }
+    },
+    "sourceIngest": Full => {
+        let req: memory::IngestSourceRequest = parse(params)?;
+        answer(memory::ingest_source(&core, req)?)
+    },
+    "sourceDelete": Full => {
+        let req: SourceDeleteParams = parse(params)?;
+        let deleted = memory::delete_source(
+            &core,
+            &req.source_id,
+            req.org_id.as_deref(),
+        )?;
+        answer(json!({ "ok": true, "deleted": deleted, "sourceId": req.source_id }))
+    },
+    "memoryDreamRollback": Owner => {
+        let req: DreamRollbackParams = parse(params)?;
+        memory::dream::rollback_dream_run(
+            &core,
+            &req.store_key,
+            req.org_id.as_deref(),
+            &req.dream_run_id,
+            sikemux_process::clock::epoch_ms(),
+        )?;
+        answer(json!({ "ok": true, "dreamRunId": req.dream_run_id }))
+    },
+    "memoryCandidateDismiss": Full => {
+        let req: CandidateDismissParams = parse(params)?;
+        let dismissed = memory::dream::dismiss_candidate(
+            &core,
+            &req.store_key,
+            req.org_id.as_deref(),
+            &req.candidate_id,
+            sikemux_process::clock::epoch_ms(),
+        )?;
+        answer(dismissed)
+    },
+    "memoryCandidateObserve": Full => {
+        let req: CandidateObserveParams = parse(params)?;
+        let now_ms = sikemux_process::clock::epoch_ms();
+        let taint = req.read_untrusted.then(|| super::space::taint::TaintState {
+            read_untrusted: true,
+            untrusted_sources: vec!["rpc_candidate_observe".to_owned()],
+            updated_at: now_ms,
+            ..super::space::taint::TaintState::default()
+        });
+        let input = memory::dream::disambiguate::CandidateSignalInput {
+            store_key: req.store_key,
+            org_id: req.org_id,
+            proposed_text: req.proposed_text,
+            proposed_kind: req.proposed_kind,
+            about: req.about,
+            session_id: req.session_id,
+            work_id: req.work_id,
+            author_id: req.author_id,
+            source_refs: req.source_refs,
+            taint,
+            sensitive: req.sensitive,
+            person_authored: req.person_authored,
+            now_ms,
+        };
+        answer(memory::dream::record_candidate_observation(&core, input)?)
+    },
+    "memoryDreamEdges": Watch => {
+        let req: DreamEdgesParams = parse(params)?;
+        answer(memory::dream::list_edges(
+            &core,
+            &req.store_key,
+            req.org_id.as_deref(),
+        )?)
+    },
+    "auditorRun": Owner => {
+        let trace: super::auditor::stage0::CompletedRunTrace = parse(params)?;
+        let backend = super::auditor::ProviderAuditBackend::new(core.clone(), reqwest::Client::new());
+        answer(
+            super::auditor::audit_completed_run(
+                &core,
+                &trace,
+                &backend,
+                None,
+                sikemux_process::clock::epoch_ms(),
+            )
+            .await?,
+        )
+    },
+    "auditorRuns": Watch => {
+        let req: AuditorRunsParams = parse(params)?;
+        answer(super::auditor::list_audit_runs(
+            &core,
+            &req.project_key,
+            req.org_id.as_deref(),
+            req.limit.unwrap_or(50),
+        )?)
+    },
+    "auditorEvaluate": Full => {
+        let call: super::auditor::detector::LiveToolCall = parse(params)?;
+        answer(super::auditor::evaluate_live_detectors(&core, &call)?)
+    },
+    "detectorList": Watch => {
+        let req: DetectorListParams = parse(params)?;
+        answer(super::auditor::list_detectors(
+            &core,
+            &req.scope_key,
+            req.org_id.as_deref(),
+            req.include_retired,
+        )?)
+    },
+    "detectorFeedback": Full => {
+        let req: DetectorFeedbackParams = parse(params)?;
+        let (rule, transition) = super::auditor::record_detector_feedback(
+            &core,
+            &req.scope_key,
+            req.org_id.as_deref(),
+            &req.detector_id,
+            req.confirmed,
+            sikemux_process::clock::epoch_ms(),
+        )?;
+        answer(json!({ "rule": rule, "transition": transition }))
+    },
+    "detectorSetLifecycle": Owner => {
+        let req: DetectorSetLifecycleParams = parse(params)?;
+        let (rule, transition) = super::auditor::set_detector_lifecycle(
+            &core,
+            &req.scope_key,
+            req.org_id.as_deref(),
+            &req.detector_id,
+            req.lifecycle,
+            true,
+            sikemux_process::clock::epoch_ms(),
+        )?;
+        answer(json!({ "rule": rule, "transition": transition }))
+    },
     "edits": Watch, any_program => answer(edits::read_edits(&core, parse(params)?).await?),
     "changeOwners" = ChangeOwners: Watch, any_program => edits::change_owners(&core, params).await?,
     "commitLines" = CommitLines: Watch, any_program => who_wrote::lines(&core, params).await?,
@@ -722,6 +922,24 @@ calls! { core, client, method, params;
     "renameAccountDevice" = RenameAccountDevice: Owner => super::account::devices::rename_device(&core, params).await?,
     "removeAccountDevice" = RemoveAccountDevice: Owner => super::account::devices::remove_device(&core, params).await?,
     "accountPhones" = AccountPhones: Owner => super::account::devices::phones(&core).await?,
+    "servers.list" = ServersList: Watch => super::servers_calls::list(&core),
+    "servers.discover" = ServersDiscover: Owner => super::servers_calls::discover(&core, params).await?,
+    "servers.add" = ServersAdd: Owner => super::servers_calls::add(&core, params).await?,
+    "servers.sign_in" = ServersSignIn: Owner, signs("Sign this computer in to a Sikemux server.") => {
+        super::servers_calls::sign_in(&core, params, client.peer.clone()).await?
+    },
+    "servers.sign_in_finish" = ServersSignInFinish: Owner, until(signed) => {
+        super::servers_calls::sign_in_finish(&core, params).await?
+    },
+    "servers.sign_in_cancel" = ServersSignInCancel: Owner => {
+        super::servers_calls::sign_in_cancel(&core, params)?
+    },
+    "servers.sign_out" = ServersSignOut: Owner => {
+        super::servers_calls::sign_out(&core, params, &client.peer).await?
+    },
+    "servers.remove" = ServersRemove: Owner => {
+        super::servers_calls::remove(&core, params, &client.peer).await?
+    },
     "showFiles" = ShowFiles: Watch => super::open_files::show(&core, client.id, params)?,
     "plugins" = Plugins: Watch => plugins::listed(&core).await,
     "pluginSetDisabled" = PluginSetDisabled: Owner => plugins::set_disabled(&core, params),
@@ -765,6 +983,152 @@ calls! { core, client, method, params;
     "browserTabs" = BrowserTabs: Owner => super::browser_stream::tabs(&core, params).await?,
     "browserNewTab" = BrowserNewTab: Owner => super::browser_stream::new_tab(&core, params).await?,
     "browserCloseTab" = BrowserCloseTab: Owner => super::browser_stream::close_tab(&core, params).await?,
+    "voiceDictationStart" = VoiceDictationStart: Full => super::voice::dictation_start(&core, params)?,
+    "voiceDictationAudio" = VoiceDictationAudio: Full => super::voice::dictation_audio(&core, params)?,
+    "voiceDictationStop" = VoiceDictationStop: Full => super::voice::dictation_stop(&core, params).await?,
+    "voiceDuetStart" = VoiceDuetStart: Full => super::voice::duet_start(&core, params)?,
+    "voiceDuetUpdate" = VoiceDuetUpdate: Full => super::voice::duet_update(&core, params)?,
+    "voiceDuetStop" = VoiceDuetStop: Full => super::voice::duet_stop(&core, params)?,
+    "voiceConfigGet" = VoiceConfigGet: Watch, any_program => super::voice::config_get(&core),
+    "voiceConfigSet" = VoiceConfigSet: Owner => super::voice::config_set(&core, params)?,
+    "thoughtDump" = ThoughtDump: Full, counted => {
+        super::intake::thought_dump(&core, &client.peer, params).await?
+    },
+    "thoughtReceiptAction" = ThoughtReceiptAction: Full, counted => {
+        super::intake::thought_receipt_action(&core, &client.peer, params).await?
+    },
+    "thoughtList" = ThoughtList: Watch, any_program => {
+        super::intake::thought_list(&core, params.unwrap_or_default())
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DreamRollbackParams {
+    store_key: String,
+    #[serde(default)]
+    org_id: Option<String>,
+    dream_run_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CandidateDismissParams {
+    store_key: String,
+    #[serde(default)]
+    org_id: Option<String>,
+    candidate_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CandidateObserveParams {
+    store_key: String,
+    #[serde(default)]
+    org_id: Option<String>,
+    proposed_text: String,
+    proposed_kind: memory::dream::store::ProposedKind,
+    #[serde(default)]
+    about: Vec<String>,
+    session_id: String,
+    #[serde(default)]
+    work_id: Option<String>,
+    #[serde(default)]
+    author_id: Option<String>,
+    #[serde(default)]
+    source_refs: Vec<String>,
+    #[serde(default)]
+    read_untrusted: bool,
+    #[serde(default)]
+    sensitive: bool,
+    #[serde(default)]
+    person_authored: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DreamEdgesParams {
+    store_key: String,
+    #[serde(default)]
+    org_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AuditorRunsParams {
+    project_key: String,
+    #[serde(default)]
+    org_id: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DetectorListParams {
+    scope_key: String,
+    #[serde(default)]
+    org_id: Option<String>,
+    #[serde(default)]
+    include_retired: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DetectorFeedbackParams {
+    scope_key: String,
+    #[serde(default)]
+    org_id: Option<String>,
+    detector_id: String,
+    confirmed: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DetectorSetLifecycleParams {
+    scope_key: String,
+    #[serde(default)]
+    org_id: Option<String>,
+    detector_id: String,
+    lifecycle: super::auditor::store::DetectorLifecycle,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SourceListParams {
+    store_key: String,
+    #[serde(default)]
+    org_id: Option<String>,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    include_archived: bool,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SourceGetParams {
+    source_id: String,
+    #[serde(default)]
+    org_id: Option<String>,
+    #[serde(default)]
+    anchor: Option<String>,
+    #[serde(default)]
+    char_offset: Option<usize>,
+    #[serde(default)]
+    window_chars: Option<usize>,
+    #[serde(default)]
+    agent_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SourceDeleteParams {
+    source_id: String,
+    #[serde(default)]
+    org_id: Option<String>,
 }
 
 pub(super) fn parse<T: for<'de> Deserialize<'de>>(params: Value) -> CoreResult<T> {
@@ -1016,6 +1380,7 @@ mod tests {
             );
         }
         for method in [
+            "checkSshHost",
             "installHost",
             "hostSetup",
             "dismissHostSetup",

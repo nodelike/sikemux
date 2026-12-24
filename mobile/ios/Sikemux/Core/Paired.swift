@@ -28,8 +28,12 @@ struct PairedDevice: Codable, Hashable, Identifiable {
     /// The host's pane backdrop as last seen, its picture saved on the phone.
     var backdrop: Backdrop?
     var lastSeen: Double?
+    /// Canonical `ServerId` raw value owning this paired host; nil defaults to Sikemux Cloud.
+    var serverId: String?
 
     var id: String { core }
+
+    var owningServerId: ServerId { ServerId(rawValue: serverId ?? ServerId.cloudValue) }
 
     var displayName: String { name ?? String(localized: "Host \(String(core.prefix(8)))") }
 

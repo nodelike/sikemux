@@ -50,10 +50,131 @@ pub struct Activity {
     taken: Option<TurnStep>,
     /// The chat's agent as the pane last drew it, whose face the line wears.
     agent: Option<AgentRow>,
+    /// The running turn's work is headed by its own line in the rows, which says what the
+    /// agent is doing in this line's place.
+    headed: bool,
+    said: Said,
+}
+
+/// What a line says the agent is doing, and since when it has said anything.
+pub(super) struct Said {
     label: Option<Doing>,
     /// The words the label had before, fading out as the new ones fade in, and since when.
     before: Option<(SharedString, Instant)>,
     since: Instant,
+}
+
+impl Said {
+    pub(super) fn new() -> Self {
+        Said {
+            label: None,
+            before: None,
+            since: Instant::now(),
+        }
+    }
+
+    /// Takes what the agent is doing now, and answers whether that changed.
+    pub(super) fn set(&mut self, label: Option<Doing>) -> bool {
+        if label == self.label {
+            return false;
+        }
+        if self.label.is_none() {
+            self.since = Instant::now();
+        }
+        self.before = self
+            .label
+            .take()
+            .map(|before| (before.whole(), Instant::now()));
+        self.label = label;
+        true
+    }
+
+    pub(super) fn whole(&self) -> Option<SharedString> {
+        self.label.as_ref().map(Doing::whole)
+    }
+
+    /// The words: the verb glinting, then what it is on, over the words said before as they
+    /// fade out. Set at `size`, or as the line around them is.
+    pub(super) fn words(
+        &self,
+        key: gpui::EntityId,
+        size: Option<f32>,
+        window: &mut Window,
+        cx: &App,
+    ) -> Option<Div> {
+        let label = self.label.as_ref()?;
+        let t = Tokens::get(cx);
+        let swap = motion::TEXT_SWAP;
+        let through = self
+            .before
+            .as_ref()
+            .map(|(_, at)| (at.elapsed().as_secs_f32() / swap.duration.as_secs_f32()).min(1.))
+            .filter(|through| *through < 1. && !cx.reduce_motion());
+        if through.is_some() {
+            window.request_animation_frame();
+        }
+        let shown = through.map_or(1., |through| swap.at(through));
+        let what = label.what.clone().map(|what| {
+            let what = div()
+                .min_w_0()
+                .truncate()
+                .text_color(t.text_secondary)
+                .child(what);
+            if label.typed {
+                what.font_family(crate::theme::mono_font())
+                    .text_size(crate::theme::ui_text(TEXT_XS))
+            } else {
+                what.text_size(crate::theme::ui_text(TEXT_XS_H))
+            }
+        });
+        let words = div()
+            .relative()
+            .min_w_0()
+            .when_some(size, |words, size| {
+                words.text_size(crate::theme::ui_text(size))
+            })
+            .child(
+                div()
+                    .opacity(shown)
+                    .flex()
+                    .items_center()
+                    .gap(SPACE_2)
+                    .min_w_0()
+                    .when(!label.verb.is_empty(), |line| {
+                        line.child(
+                            div()
+                                .flex_none()
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .child(crate::ui::shimmer::shimmer(
+                                    format!("activity:{key}"),
+                                    label.verb.clone(),
+                                )),
+                        )
+                    })
+                    .children(what)
+                    .children(label.after.clone().map(|after| {
+                        div()
+                            .flex_none()
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .child(crate::ui::shimmer::shimmer(
+                                format!("activity-after:{key}"),
+                                after,
+                            ))
+                    })),
+            )
+            .children(through.and(self.before.as_ref()).map(|(before, _)| {
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .w_full()
+                    .truncate()
+                    .opacity(1. - shown)
+                    .text_color(t.text_disabled)
+                    .child(before.clone())
+            }));
+        Some(words)
+    }
 }
 
 /// What the agent is doing, said as a verb and what it is on: the command it runs, the agent
@@ -120,10 +241,26 @@ impl Activity {
             turn: None,
             taken: None,
             agent: None,
-            label: None,
-            before: None,
-            since: Instant::now(),
+            headed: false,
+            said: Said::new(),
         }
+    }
+
+    pub fn set_headed(&mut self, headed: bool, cx: &mut Context<Self>) {
+        if self.headed != headed {
+            self.headed = headed;
+            cx.notify();
+        }
+    }
+
+    /// Whether the line says what the agent is doing, rather than how its turn stands.
+    fn says_doing(&self) -> bool {
+        self.said.label.is_some() && self.turn.as_ref().is_none_or(|turn| turn.on.is_none())
+    }
+
+    /// Whether the line the rows head the running work with says it all, in place of this one.
+    pub(super) fn heads_rows(&self) -> bool {
+        self.headed && self.says_doing()
     }
 
     pub fn wear(&mut self, agent: &AgentRow, bench: WeakEntity<Workbench>, cx: &mut Context<Self>) {
@@ -276,120 +413,52 @@ impl Activity {
     }
 
     pub fn set(&mut self, label: Option<Doing>, cx: &mut Context<Self>) {
-        if label == self.label {
-            return;
+        if self.said.set(label) {
+            cx.notify();
         }
-        if self.label.is_none() {
-            self.since = Instant::now();
-        }
-        self.before = self
-            .label
-            .take()
-            .map(|before| (before.whole(), Instant::now()));
-        self.label = label;
-        cx.notify();
     }
 }
 
 impl Render for Activity {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let named_step = (self.turn.as_ref()).is_some_and(|turn| turn.on.is_some());
-        let Some(label) = self.label.clone().filter(|_| !named_step) else {
+        if !self.says_doing() {
             return self
                 .state_line(window, cx)
                 .unwrap_or_else(|| div().into_any_element());
-        };
+        }
+        if self.headed {
+            return div().into_any_element();
+        }
         ui::clock::second(window, cx);
         let t = Tokens::get(cx).clone();
-        let seconds = self.since.elapsed().as_secs();
-        let swap = motion::TEXT_SWAP;
-        let through = self
-            .before
-            .as_ref()
-            .map(|(_, at)| (at.elapsed().as_secs_f32() / swap.duration.as_secs_f32()).min(1.))
-            .filter(|through| *through < 1. && !cx.reduce_motion());
-        if through.is_some() {
-            window.request_animation_frame();
-        }
-        let shown = through.map_or(1., |through| swap.at(through));
-        let what = label.what.clone().map(|what| {
-            let what = div()
-                .min_w_0()
-                .truncate()
-                .text_color(t.text_secondary)
-                .child(what);
-            if label.typed {
-                what.font_family(crate::theme::mono_font())
-                    .text_size(crate::theme::ui_text(TEXT_XS))
-            } else {
-                what.text_size(crate::theme::ui_text(TEXT_XS_H))
-            }
-        });
-        let words = div()
-            .relative()
+        let seconds = self.said.since.elapsed().as_secs();
+        let words = self.said.words(cx.entity_id(), Some(TEXT_SM), window, cx);
+        let matrix = div().flex_none().child(crate::ui::state_mark::twinkle(
+            SharedString::from(format!("activity-matrix:{}", cx.entity_id())),
+            t.accent,
+            0.92,
+        ));
+        let bar = div()
             .min_w_0()
-            .text_size(crate::theme::ui_text(TEXT_SM))
-            .child(
-                div()
-                    .opacity(shown)
-                    .flex()
-                    .items_center()
-                    .gap(SPACE_2)
-                    .min_w_0()
-                    .when(!label.verb.is_empty(), |line| {
-                        line.child(
-                            div()
-                                .flex_none()
-                                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                .child(crate::ui::shimmer::shimmer(
-                                    format!("activity:{}", cx.entity_id()),
-                                    label.verb.clone(),
-                                )),
-                        )
-                    })
-                    .children(what)
-                    .children(label.after.clone().map(|after| {
-                        div()
-                            .flex_none()
-                            .font_weight(gpui_kit::FontWeight::MEDIUM)
-                            .child(crate::ui::shimmer::shimmer(
-                                format!("activity-after:{}", cx.entity_id()),
-                                after,
-                            ))
-                    })),
-            )
-            .children(through.and(self.before.as_ref()).map(|(before, _)| {
-                div()
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .w_full()
-                    .truncate()
-                    .opacity(1. - shown)
-                    .text_color(t.text_disabled)
-                    .child(before.clone())
-            }));
-        centred(
-            div()
-                .px(px(22.))
-                .flex()
-                .items_center()
-                .gap(SPACE_2)
-                .child(self.mark(cx))
-                .child(words)
-                .when(seconds > 0, |line| {
-                    line.child(
-                        div()
-                            .flex_none()
-                            .text_size(crate::theme::ui_text(TEXT_XS))
-                            .text_color(t.text_tertiary)
-                            .child(crate::ui::time::elapsed(seconds)),
-                    )
-                }),
-            cx,
-        )
-        .pt(SPACE_3)
-        .into_any_element()
+            .py(px(5.))
+            .flex()
+            .items_center()
+            .gap(SPACE_2)
+            .child(matrix)
+            .children(words)
+            .when(seconds > 0, |line| {
+                line.child(
+                    div()
+                        .flex_none()
+                        .font_family(crate::theme::mono_font())
+                        .text_size(crate::theme::ui_text(TEXT_2XS))
+                        .text_color(t.text_tertiary)
+                        .child(format!("· {}", crate::ui::time::elapsed(seconds))),
+                )
+            });
+        centred(div().px(px(22.)).child(bar), cx)
+            .pt(SPACE_3)
+            .into_any_element()
     }
 }
 

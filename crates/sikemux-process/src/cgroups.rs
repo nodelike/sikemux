@@ -2,6 +2,8 @@
 //! memory runs out, systemd-oomd stops the cgroup using the most, so a runaway build then takes
 //! down only what started it, not the app, the core and every other agent with it.
 
+use std::path::{Path, PathBuf};
+
 use crate::command::Command;
 
 /// Puts the core in a systemd unit it may divide, and itself in that unit's `core` cgroup.
@@ -21,6 +23,222 @@ pub fn move_into_own_cgroup(pid: u32) {
     platform::move_into_own_cgroup(pid);
 }
 
+/// Returns the worker leaf cgroup directory that currently holds `pid`, if it belongs to this
+/// core's `workers` subtree. Resolve before killing `pid` since `/proc/<pid>/cgroup` vanishes
+/// once the process exits.
+pub fn leaf_of(pid: u32) -> Option<PathBuf> {
+    platform::leaf_of(pid)
+}
+
+/// Terminates every process remaining in a worker leaf cgroup via `cgroup.kill` (falling back
+/// to `cgroup.procs` on kernels before 5.14) and removes the emptied leaf directory.
+pub fn kill_leaf(leaf: &Path) {
+    platform::kill_leaf(leaf);
+}
+
+/// Convenience wrapper that resolves `pid`'s worker leaf cgroup and kills every process in it.
+pub fn kill_leaf_of(pid: u32) {
+    if let Some(leaf) = leaf_of(pid) {
+        kill_leaf(&leaf);
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+mod model {
+    use std::path::{Component, Path};
+
+    pub(super) const CGROUPS: &str = "/sys/fs/cgroup";
+    pub(super) const CHILD_LEAF_PREFIX: &str = "child-";
+    pub(super) const MIB: u64 = 1024 * 1024;
+    pub(super) const GIB: u64 = 1024 * MIB;
+    pub(super) const PAGE_SIZE: u64 = 4096;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct Limits {
+        pub(super) core_low: u64,
+        pub(super) workers_max: u64,
+        pub(super) workers_swap_max: Option<u64>,
+        pub(super) leaf_max: u64,
+        pub(super) leaf_swap_max: Option<u64>,
+    }
+
+    pub(super) fn target_worker_oom_score_adj(current: i32) -> i32 {
+        current.saturating_add(300).clamp(500, 1000)
+    }
+
+    pub(super) fn parse_oom_score_adj(text: &str) -> Option<i32> {
+        text.trim().parse::<i32>().ok()
+    }
+
+    pub(super) fn parse_meminfo(text: &str) -> Option<(u64, u64)> {
+        let mut mem_total = None;
+        let mut swap_total = 0u64;
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:") {
+                mem_total = parse_kib_field(rest);
+            } else if let Some(rest) = line.strip_prefix("SwapTotal:") {
+                if let Some(bytes) = parse_kib_field(rest) {
+                    swap_total = bytes;
+                }
+            }
+        }
+        Some((mem_total?, swap_total))
+    }
+
+    fn parse_kib_field(rest: &str) -> Option<u64> {
+        let kib = rest.split_whitespace().next()?.parse::<u64>().ok()?;
+        kib.checked_mul(1024)
+    }
+
+    fn align_page(bytes: u64) -> u64 {
+        bytes & !(PAGE_SIZE - 1)
+    }
+
+    /// Leaves headroom for core, desktop, and kernel allocations, and caps aggregate worker swap
+    /// well below systemd-oomd's 90% SwapUsedLimit so runaway builds die inside their own leaf.
+    /// `memory.high` is intentionally left at `max`: cgroup v2 counts clean file page cache
+    /// toward `memory.high`, so stall throttling on large `target/` trees spikes memory PSI and
+    /// causes `systemd-oomd` to kill healthy agents.
+    pub(super) fn compute_limits(mem_total: u64, swap_total: u64) -> Option<Limits> {
+        if mem_total < 512 * MIB {
+            return None;
+        }
+        let reserve = (mem_total / 5).clamp(256 * MIB, 4 * GIB).min(mem_total / 3);
+        let core_low = align_page(
+            (mem_total / 16)
+                .clamp(128 * MIB, 512 * MIB)
+                .min(reserve / 2),
+        );
+        let workers_max = align_page(mem_total.saturating_sub(reserve));
+        let leaf_max = align_page(workers_max / 100 * 90);
+        let (workers_swap_max, leaf_swap_max) = if swap_total >= 128 * MIB {
+            (
+                Some(align_page(swap_total / 100 * 60)),
+                Some(align_page(swap_total / 100 * 50)),
+            )
+        } else {
+            (None, None)
+        };
+        Some(Limits {
+            core_low,
+            workers_max,
+            workers_swap_max,
+            leaf_max,
+            leaf_swap_max,
+        })
+    }
+
+    /// Parses the unified cgroup v2 relative path (`0::/...`) from `/proc/<pid>/cgroup`.
+    pub(super) fn parse_v2_cgroup_path(content: &str) -> Option<&str> {
+        let raw = content
+            .lines()
+            .find_map(|line| line.strip_prefix("0::"))?
+            .trim();
+        let rel = raw.strip_prefix('/').unwrap_or(raw);
+        (!rel.is_empty()).then_some(rel)
+    }
+
+    /// Returns true only when `leaf` is a direct `child-*` directory under `workers_dir`,
+    /// guaranteeing teardown can never target `core/`, `workers/`, or any parent cgroup.
+    pub(super) fn is_worker_leaf(leaf: &Path, workers_dir: &Path) -> bool {
+        if leaf
+            .components()
+            .any(|component| matches!(component, Component::ParentDir | Component::CurDir))
+        {
+            return false;
+        }
+        if leaf.parent() != Some(workers_dir) {
+            return false;
+        }
+        leaf.file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with(CHILD_LEAF_PREFIX))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn parses_meminfo_totals() {
+            let sample = "\
+MemTotal:        7701584 kB
+MemFree:          412000 kB
+SwapTotal:       7701488 kB
+SwapFree:        7000000 kB
+";
+            let (mem, swap) = parse_meminfo(sample).expect("meminfo parsed");
+            assert_eq!(mem, 7_701_584 * 1024);
+            assert_eq!(swap, 7_701_488 * 1024);
+        }
+
+        #[test]
+        fn limits_protect_small_and_large_hosts_below_swap_oomd_threshold() {
+            let temple = compute_limits(7_886_422_016, 7_886_323_712).expect("temple limits");
+            assert!(temple.core_low >= 128 * MIB && temple.core_low <= 512 * MIB);
+            assert!(temple.workers_max < 7_886_422_016);
+            assert!(temple.leaf_max < temple.workers_max);
+            let workers_swap = temple.workers_swap_max.expect("workers swap cap");
+            let leaf_swap = temple.leaf_swap_max.expect("leaf swap cap");
+            assert!(leaf_swap < workers_swap);
+            assert!(workers_swap < 7_886_323_712 * 70 / 100);
+            assert_eq!(temple.workers_max % PAGE_SIZE, 0);
+            assert_eq!(temple.leaf_max % PAGE_SIZE, 0);
+
+            let large = compute_limits(64 * GIB, 16 * GIB).expect("64G host limits");
+            assert_eq!(large.workers_max, 60 * GIB);
+            assert_eq!(large.core_low, 512 * MIB);
+
+            let no_swap = compute_limits(8 * GIB, 0).expect("no-swap limits");
+            assert_eq!(no_swap.workers_swap_max, None);
+            assert_eq!(no_swap.leaf_swap_max, None);
+
+            assert_eq!(compute_limits(256 * MIB, 0), None);
+        }
+
+        #[test]
+        fn worker_oom_score_adj_always_exceeds_core() {
+            assert_eq!(parse_oom_score_adj("200\n"), Some(200));
+            assert_eq!(parse_oom_score_adj("-100"), Some(-100));
+            assert_eq!(parse_oom_score_adj("invalid"), None);
+            assert_eq!(target_worker_oom_score_adj(0), 500);
+            assert_eq!(target_worker_oom_score_adj(200), 500);
+            assert_eq!(target_worker_oom_score_adj(400), 700);
+            assert_eq!(target_worker_oom_score_adj(900), 1000);
+        }
+
+        #[test]
+        fn parses_v2_cgroup_path_and_validates_worker_leaves() {
+            let content = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/sikemux.service/workers/child-927-4\n";
+            let rel = parse_v2_cgroup_path(content).expect("v2 path parsed");
+            assert_eq!(
+                rel,
+                "user.slice/user-1000.slice/user@1000.service/app.slice/sikemux.service/workers/child-927-4"
+            );
+            assert_eq!(parse_v2_cgroup_path("0::/\n"), None);
+            assert_eq!(parse_v2_cgroup_path("1:name=systemd:/foo\n"), None);
+
+            let workers = Path::new(CGROUPS).join(
+                "user.slice/user-1000.slice/user@1000.service/app.slice/sikemux.service/workers",
+            );
+            assert!(is_worker_leaf(&Path::new(CGROUPS).join(rel), &workers));
+            assert!(!is_worker_leaf(&workers, &workers));
+            assert!(!is_worker_leaf(
+                &Path::new(CGROUPS).join(
+                    "user.slice/user-1000.slice/user@1000.service/app.slice/sikemux.service/core",
+                ),
+                &workers
+            ));
+            assert!(!is_worker_leaf(
+                &workers.join("child-927-4/nested"),
+                &workers
+            ));
+            assert!(!is_worker_leaf(&workers.join("../core"), &workers));
+            assert!(!is_worker_leaf(&workers.join("other-927-4"), &workers));
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod platform {
     use std::collections::HashSet;
@@ -34,32 +252,20 @@ mod platform {
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+    use super::model::{
+        compute_limits, is_worker_leaf, parse_meminfo, parse_oom_score_adj, parse_v2_cgroup_path,
+        target_worker_oom_score_adj, Limits, CGROUPS, CHILD_LEAF_PREFIX,
+    };
     use crate::sync::Locked;
 
-    const CGROUPS: &str = "/sys/fs/cgroup";
     const OWN_SCOPE_PREFIX: &str = "sikemux-core-";
     const CORE_LEAF: &str = "core";
     const WORKERS_DIR: &str = "workers";
-    const CHILD_LEAF_PREFIX: &str = "child-";
     const CONTROLLER: &str = "memory";
     const OOMD_OMIT_XATTR: &CStr = c"user.oomd_omit";
     const OOM_SCORE_ADJ_PATH: &CStr = c"/proc/self/oom_score_adj";
-    const MIB: u64 = 1024 * 1024;
-    const GIB: u64 = 1024 * MIB;
-    const PAGE_SIZE: u64 = 4096;
     /// A child cgroup still empty this long after it was made had its process exit, or was never used.
     const UNUSED_AFTER: Duration = Duration::from_secs(60);
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    struct Limits {
-        core_low: u64,
-        workers_high: u64,
-        workers_max: u64,
-        workers_swap_max: Option<u64>,
-        leaf_high: u64,
-        leaf_max: u64,
-        leaf_swap_max: Option<u64>,
-    }
 
     struct Layout {
         workers: PathBuf,
@@ -180,12 +386,58 @@ mod platform {
         Some(path)
     }
 
+    pub(super) fn leaf_of(pid: u32) -> Option<PathBuf> {
+        let layout = LAYOUT.get()?.as_ref()?;
+        let content = fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
+        let rel = parse_v2_cgroup_path(&content)?;
+        let leaf = Path::new(CGROUPS).join(rel);
+        is_worker_leaf(&leaf, &layout.workers).then_some(leaf)
+    }
+
+    pub(super) fn kill_leaf(leaf: &Path) {
+        let Some(layout) = LAYOUT.get().and_then(|layout| layout.as_ref()) else {
+            return;
+        };
+        if !is_worker_leaf(leaf, &layout.workers) {
+            return;
+        }
+        // `cgroup.kill` (Linux 5.14+) atomically SIGKILLs every descendant in the leaf,
+        // including detached `start_new_session` subtrees reparented to PID 1 / systemd.
+        if fs::write(leaf.join("cgroup.kill"), "1").is_err() {
+            let own = std::process::id();
+            for _ in 0..3 {
+                let Ok(procs) = fs::read_to_string(leaf.join("cgroup.procs")) else {
+                    break;
+                };
+                let mut killed_any = false;
+                for line in procs.lines() {
+                    let Ok(pid) = line.trim().parse::<u32>() else {
+                        continue;
+                    };
+                    if pid == 0 || pid == own {
+                        continue;
+                    }
+                    if let Ok(raw) = i32::try_from(pid) {
+                        // SAFETY: `raw` is a positive non-self PID from this worker leaf's cgroup.procs.
+                        unsafe {
+                            libc::kill(raw, libc::SIGKILL);
+                        }
+                        killed_any = true;
+                    }
+                }
+                if !killed_any {
+                    break;
+                }
+            }
+        }
+        let _ = fs::remove_dir(leaf);
+    }
+
     fn apply_leaf_limits(path: &Path, limits: Option<Limits>) {
         let _ = fs::write(path.join("memory.oom.group"), "1");
         let Some(limits) = limits else {
             return;
         };
-        let _ = fs::write(path.join("memory.high"), limits.leaf_high.to_string());
         let _ = fs::write(path.join("memory.max"), limits.leaf_max.to_string());
         if let Some(swap_max) = limits.leaf_swap_max {
             let _ = fs::write(path.join("memory.swap.max"), swap_max.to_string());
@@ -204,14 +456,6 @@ mod platform {
 
     fn worker_oom_score_adj_bytes() -> Vec<u8> {
         worker_oom_score_adj().to_string().into_bytes()
-    }
-
-    fn target_worker_oom_score_adj(current: i32) -> i32 {
-        current.saturating_add(300).clamp(500, 1000)
-    }
-
-    fn parse_oom_score_adj(text: &str) -> Option<i32> {
-        text.trim().parse::<i32>().ok()
     }
 
     fn raise_oom_score_adj(pid: u32, target: i32) {
@@ -269,65 +513,6 @@ mod platform {
             dir = current.parent();
         }
         min_limit
-    }
-
-    fn parse_meminfo(text: &str) -> Option<(u64, u64)> {
-        let mut mem_total = None;
-        let mut swap_total = 0u64;
-        for line in text.lines() {
-            if let Some(rest) = line.strip_prefix("MemTotal:") {
-                mem_total = parse_kib_field(rest);
-            } else if let Some(rest) = line.strip_prefix("SwapTotal:") {
-                if let Some(bytes) = parse_kib_field(rest) {
-                    swap_total = bytes;
-                }
-            }
-        }
-        Some((mem_total?, swap_total))
-    }
-
-    fn parse_kib_field(rest: &str) -> Option<u64> {
-        let kib = rest.split_whitespace().next()?.parse::<u64>().ok()?;
-        kib.checked_mul(1024)
-    }
-
-    fn align_page(bytes: u64) -> u64 {
-        bytes & !(PAGE_SIZE - 1)
-    }
-
-    /// Leaves headroom for core, desktop, and kernel allocations, and caps aggregate worker swap
-    /// well below systemd-oomd's 90% SwapUsedLimit so runaway builds die inside their own leaf.
-    fn compute_limits(mem_total: u64, swap_total: u64) -> Option<Limits> {
-        if mem_total < 512 * MIB {
-            return None;
-        }
-        let reserve = (mem_total / 5).clamp(256 * MIB, 4 * GIB).min(mem_total / 3);
-        let core_low = align_page(
-            (mem_total / 16)
-                .clamp(128 * MIB, 512 * MIB)
-                .min(reserve / 2),
-        );
-        let workers_max = align_page(mem_total.saturating_sub(reserve));
-        let workers_high = align_page(workers_max / 100 * 85);
-        let leaf_max = align_page(workers_max / 100 * 90);
-        let leaf_high = align_page(workers_max / 100 * 75);
-        let (workers_swap_max, leaf_swap_max) = if swap_total >= 128 * MIB {
-            (
-                Some(align_page(swap_total / 100 * 60)),
-                Some(align_page(swap_total / 100 * 50)),
-            )
-        } else {
-            (None, None)
-        };
-        Some(Limits {
-            core_low,
-            workers_high,
-            workers_max,
-            workers_swap_max,
-            leaf_high,
-            leaf_max,
-            leaf_swap_max,
-        })
     }
 
     /// The cgroup of a unit this core may make cgroups in: its own delegated service, or a scope
@@ -526,8 +711,9 @@ mod platform {
         // Keeping memory.oom.group=0 on the aggregate container ensures neither systemd-oomd nor
         // the kernel kills all workers together; only the offending leaf dies.
         let _ = fs::write(workers.join("memory.oom.group"), "0");
+        // Clear any stale `memory.high` from an older core; see `compute_limits`.
+        let _ = fs::write(workers.join("memory.high"), "max");
         if let Some(limits) = limits {
-            let _ = fs::write(workers.join("memory.high"), limits.workers_high.to_string());
             let _ = fs::write(workers.join("memory.max"), limits.workers_max.to_string());
             if let Some(swap_max) = limits.workers_swap_max {
                 let _ = fs::write(workers.join("memory.swap.max"), swap_max.to_string());
@@ -557,61 +743,12 @@ mod platform {
             }
         }
     }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-
-        #[test]
-        fn parses_meminfo_totals() {
-            let sample = "\
-MemTotal:        7701584 kB
-MemFree:          412000 kB
-SwapTotal:       7701488 kB
-SwapFree:        7000000 kB
-";
-            let (mem, swap) = parse_meminfo(sample).expect("meminfo parsed");
-            assert_eq!(mem, 7_701_584 * 1024);
-            assert_eq!(swap, 7_701_488 * 1024);
-        }
-
-        #[test]
-        fn limits_protect_small_and_large_hosts_below_swap_oomd_threshold() {
-            let temple = compute_limits(7_886_422_016, 7_886_323_712).expect("temple limits");
-            assert!(temple.core_low >= 128 * MIB && temple.core_low <= 512 * MIB);
-            assert!(temple.workers_high < temple.workers_max);
-            assert!(temple.workers_max < 7_886_422_016);
-            assert!(temple.leaf_high < temple.leaf_max);
-            assert!(temple.leaf_max < temple.workers_max);
-            let workers_swap = temple.workers_swap_max.expect("workers swap cap");
-            let leaf_swap = temple.leaf_swap_max.expect("leaf swap cap");
-            assert!(leaf_swap < workers_swap);
-            assert!(workers_swap < 7_886_323_712 * 70 / 100);
-            assert_eq!(temple.workers_max % PAGE_SIZE, 0);
-
-            let large = compute_limits(64 * GIB, 16 * GIB).expect("64G host limits");
-            assert_eq!(large.workers_max, 60 * GIB);
-            assert_eq!(large.core_low, 512 * MIB);
-
-            let no_swap = compute_limits(8 * GIB, 0).expect("no-swap limits");
-            assert_eq!(no_swap.workers_swap_max, None);
-            assert_eq!(no_swap.leaf_swap_max, None);
-
-            assert_eq!(compute_limits(256 * MIB, 0), None);
-        }
-
-        #[test]
-        fn worker_oom_score_adj_always_exceeds_core() {
-            assert_eq!(target_worker_oom_score_adj(0), 500);
-            assert_eq!(target_worker_oom_score_adj(200), 500);
-            assert_eq!(target_worker_oom_score_adj(400), 700);
-            assert_eq!(target_worker_oom_score_adj(900), 1000);
-        }
-    }
 }
 
 #[cfg(not(target_os = "linux"))]
 mod platform {
+    use std::path::{Path, PathBuf};
+
     use crate::command::Command;
 
     pub(super) fn take_own_unit() {}
@@ -619,4 +756,10 @@ mod platform {
     pub(super) fn give_own_cgroup(_command: &mut Command) {}
 
     pub(super) fn move_into_own_cgroup(_pid: u32) {}
+
+    pub(super) fn leaf_of(_pid: u32) -> Option<PathBuf> {
+        None
+    }
+
+    pub(super) fn kill_leaf(_leaf: &Path) {}
 }

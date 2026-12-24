@@ -139,9 +139,19 @@ struct Composer: View {
                 prompt.undo({ id in try await session.unstashPrompt(id) }, report: session.report)
             }
         }
+        let voice = VoiceStore.shared
+        let dictatingHere =
+            voice.dictation.isActive && (voice.dictation.agentId == session.agentId || voice.dictation.agentId == nil)
+        if case .error(let msg, let opens) = voice.dictation.phase, voice.dictation.agentId == session.agentId {
+            ComposerVoiceBanner(message: msg, opensSettings: opens, onDismiss: voice.dismissDictationError)
+        }
         if permissionDock == nil && matches.isEmpty && stashQuery == nil && typed == nil { strip }
-        let edge = session.permissionMode == .bypass ? palette.accent.opacity(YoloToggle.edge) : nil
-        ComposerCard(focused: focused, borderColor: edge) {
+        if dictatingHere, voice.config.polishEnabled {
+            DictationPromise(polishing: voice.dictation.phase == .polishing)
+        }
+        let yolo = session.permissionMode == .bypass ? palette.accent.opacity(YoloToggle.edge) : nil
+        let edge = dictatingHere ? palette.borderStrong : yolo
+        ComposerCard(focused: focused || dictatingHere, borderColor: edge) {
             if !attachments.isEmpty || !chips.isEmpty {
                 ComposerAttachments(
                     attachments: attachments, core: core, onRemove: session.removeAttachment, onRetry: send
@@ -151,12 +161,16 @@ struct Composer: View {
                     }
                 }
             }
-            ComposerInput(
-                text: Binding(get: { session.draftText }, set: { session.setDraft($0) }),
-                tokens: draft.tokens, placeholder: placeholder, editable: !uploading, focus: focus,
-                onFocus: { focused = $0 }, attachments: attachments, core: core
-            )
-            bar(rows: rows, sendable: sendable, uploading: uploading)
+            if dictatingHere {
+                ComposerDictationHost(session: session, onSend: send)
+            } else {
+                ComposerInput(
+                    text: Binding(get: { session.draftText }, set: { session.setDraft($0) }),
+                    tokens: draft.tokens, placeholder: placeholder, editable: !uploading, focus: focus,
+                    onFocus: { focused = $0 }, attachments: attachments, core: core
+                )
+                bar(rows: rows, sendable: sendable, uploading: uploading)
+            }
         }
         .simultaneousGesture(
             DragGesture(minimumDistance: Self.pullUp).onChanged { drag in
@@ -226,23 +240,29 @@ struct Composer: View {
                 }
             }
             Spacer(minLength: 4)
-            sendOrStop(sendable: sendable, uploading: uploading)
-                .fixedSize()
+            DictateButton {
+                VoiceStore.shared.startDictation(core: core, agentId: session.agentId, project: nil)
+            }
+            .disabled(uploading)
+            .opacity(uploading ? 0.4 : 1)
+            .fixedSize()
+            sendOrStop(sendable: sendable, uploading: uploading).fixedSize()
         }
         .padding(.top, 4)
     }
 
     @ViewBuilder
     private func sendOrStop(sendable: Bool, uploading: Bool) -> some View {
+        let live = VoiceStore.shared.isLive(core: core, agentId: session.agentId)
         if sendable || !running {
             Button {
                 if heldSend {
                     heldSend = false
                     return
                 }
-                send()
+                if sendable { send() } else { session.startCall() }
             } label: {
-                SendCircle(busy: uploading, dim: !sendable)
+                SendCircle(busy: uploading, dim: false, calls: !sendable, live: live)
             }
             .buttonStyle(PressFade())
             .disabled(uploading)
@@ -256,25 +276,21 @@ struct Composer: View {
             .accessibilityLabel(
                 uploading
                     ? String(localized: "Sending files")
-                    : offline
-                        ? String(localized: "Send, waiting for \(hostName)")
-                        : running
-                            ? (steers
-                                ? String(localized: "Send to steer this turn")
-                                : String(localized: "Send after this turn"))
-                            : String(localized: "Send")
+                    : !sendable
+                        ? (live
+                            ? String(localized: "Return to live voice call")
+                            : String(localized: "Start live voice call"))
+                        : offline
+                            ? String(localized: "Send, waiting for \(hostName)")
+                            : running
+                                ? (steers
+                                    ? String(localized: "Send to steer this turn")
+                                    : String(localized: "Send after this turn"))
+                                : String(localized: "Send")
             )
             .accessibilityHint(sendable ? "Hold to stash this prompt" : "")
         } else {
-            Button(action: session.cancel) {
-                RoundedRectangle(cornerRadius: 2, style: .continuous)
-                    .fill(palette.ground)
-                    .frame(width: 10, height: 10)
-                    .frame(width: 34, height: 34)
-                    .background(Circle().fill(palette.ink))
-            }
-            .buttonStyle(PressFade())
-            .accessibilityLabel("Stop")
+            StopButton(action: session.cancel)
         }
     }
 
@@ -305,7 +321,7 @@ struct Composer: View {
         .padding(.bottom, 8)
     }
 
-    private func send() {
+    func send() {
         let text = session.draftText.trimmingCharacters(in: .whitespacesAndNewlines)
         let draft = session.draft!
         let sendable = !text.isEmpty || !draft.attachments.isEmpty || !draft.chips.isEmpty
@@ -488,25 +504,5 @@ struct ModelChip: View {
                 .opacity(0.6)
                 .fixedSize()
         }
-    }
-}
-
-/// The composer's send arrow on its round button, a spinner while what it sends is on its way.
-struct SendCircle: View {
-    @Environment(\.palette) private var palette
-    let busy: Bool
-    let dim: Bool
-
-    var body: some View {
-        Group {
-            if busy {
-                ProgressView().tint(palette.ground).controlSize(.small)
-            } else {
-                IconView(icon: Icons.arrowUp, size: 16).foregroundStyle(palette.ground)
-            }
-        }
-        .frame(width: 34, height: 34)
-        .background(Circle().fill(palette.ink))
-        .opacity(dim ? 0.28 : 1)
     }
 }

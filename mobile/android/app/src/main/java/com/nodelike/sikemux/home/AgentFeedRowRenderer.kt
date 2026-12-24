@@ -32,7 +32,7 @@ import com.nodelike.sikemux.haptics.LocalHaptics
 internal fun RenderFeedRow(
     row: AgentFeedRow,
     names: Map<String, String>,
-    teamFolded: Set<String>,
+    teamOpen: Set<String>,
     needingAbove: Set<String>,
     resumingKey: String?,
     hub: Hub,
@@ -56,7 +56,7 @@ internal fun RenderFeedRow(
             TreeAgentFeedRow(
                 row,
                 names,
-                teamFolded,
+                teamOpen,
                 needingAbove,
                 hub,
                 foldedStore,
@@ -114,7 +114,7 @@ private fun ChiefFeedRow(
                 onOpenChat = onOpenChat,
                 foldCount = row.foldCount,
                 foldOpen = row.foldOpen,
-                onToggleFold = row.foldId?.let { id -> { foldedStore.toggle(teamFoldKey(id)) } },
+                onToggleFold = row.foldId?.let { id -> { foldedStore.toggleTeam(id) } },
                 teamNeedsYou = row.teamNeedsYou,
             )
         }
@@ -125,7 +125,7 @@ private fun ChiefFeedRow(
 private fun TreeAgentFeedRow(
     row: AgentFeedRow.TreeAgent,
     names: Map<String, String>,
-    teamFolded: Set<String>,
+    teamOpen: Set<String>,
     needingAbove: Set<String>,
     hub: Hub,
     foldedStore: FoldedGroupsStore,
@@ -140,10 +140,10 @@ private fun TreeAgentFeedRow(
     val placed = row.placed
     val entry = placed.item
     val hasFold = row.folds && placed.below > 0
-    val foldOpen = entry.id !in teamFolded
+    val foldOpen = entry.id in teamOpen
     val teamNeedsYou = hasFold && !foldOpen && entry.id in needingAbove
     val leadName = placed.leadApart?.let(names::get)
-    val toggleFold: (() -> Unit)? = if (hasFold) ({ foldedStore.toggle(teamFoldKey(entry.id)) }) else null
+    val toggleFold: (() -> Unit)? = if (hasFold) ({ foldedStore.toggleTeam(entry.id) }) else null
     val closeTarget = resolveCloseAgentTarget(rowKey = row.key, entry = entry, hub = hub)
 
     val faceMotion = entry.host.view?.faceStyle?.motion ?: true
@@ -168,6 +168,7 @@ private fun TreeAgentFeedRow(
                             foldCount = if (hasFold) placed.below else null,
                             foldOpen = foldOpen,
                             onToggleFold = toggleFold,
+                            teamNeedsYou = teamNeedsYou,
                             faceMotion = faceMotion,
                         )
                     }

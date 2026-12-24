@@ -6,7 +6,6 @@ prefer themeId aura-noir
 project storefront checkout-shop
 chat Wren
 core createAgentWorktree "{\"agentId\":\"$chat\",\"message\":\"Some orders come out a cent off\"}"
-core trustProject "{\"project\":\"$checkout\",\"fingerprint\":\"sha256:448402502474ec85c10620435e2d325cc0586fce998e090076b44e8af11b49e7\"}"
 core taskStart "{\"project\":\"$checkout\",\"taskId\":\"web\"}"
 core taskStart "{\"project\":\"$checkout\",\"taskId\":\"api\"}"
 settle 8

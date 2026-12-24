@@ -1,7 +1,10 @@
 package com.nodelike.sikemux.auth
 
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.JsonArray
@@ -36,6 +39,7 @@ class ClerkClient(
     private val secrets: SecretStore,
     private val http: OkHttpClient,
     private val now: () -> Long = System::currentTimeMillis,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) {
     private class CachedToken(
         val sessionId: String,
@@ -49,46 +53,49 @@ class ClerkClient(
 
     @Volatile private var minted = 0L
 
-    val hasClientToken: Boolean get() = secrets.read(CLIENT_TOKEN) != null
+    private val clientTokenKey: String = config.secretKey(CLIENT_TOKEN)
+
+    val hasClientToken: Boolean get() = secrets.read(clientTokenKey) != null
 
     suspend fun call(
         method: String,
         path: String,
         form: Map<String, String> = emptyMap(),
-    ): ClerkReply {
-        val url =
-            "${config.clerkUrl}/$path"
-                .toHttpUrl()
-                .newBuilder()
-                .addQueryParameter("_is_native", "1")
-                .apply { if (method == "GET") form.forEach { (name, value) -> addQueryParameter(name, value) } }
-                .build()
-        val body =
-            if (method == "GET") {
-                null
-            } else {
-                FormBody.Builder().apply { form.forEach { (name, value) -> add(name, value) } }.build()
-            }
-        val request =
-            Request
-                .Builder()
-                .url(url)
-                .method(method, body)
-                .header("x-mobile", "1")
-                .apply { secrets.read(CLIENT_TOKEN)?.let { header("Authorization", it) } }
-                .build()
-        val (status, text) =
-            try {
-                http.newCall(request).await().use { response ->
-                    val clientToken = response.header("Authorization")
-                    if (!clientToken.isNullOrEmpty()) secrets.write(CLIENT_TOKEN, clientToken)
-                    response.code to response.body?.string().orEmpty()
+    ): ClerkReply =
+        withContext(ioDispatcher) {
+            val url =
+                "${config.clerkUrl}/$path"
+                    .toHttpUrl()
+                    .newBuilder()
+                    .addQueryParameter("_is_native", "1")
+                    .apply { if (method == "GET") form.forEach { (name, value) -> addQueryParameter(name, value) } }
+                    .build()
+            val body =
+                if (method == "GET") {
+                    null
+                } else {
+                    FormBody.Builder().apply { form.forEach { (name, value) -> add(name, value) } }.build()
                 }
-            } catch (error: IOException) {
-                throw AccountProblem.offline(error)
-            }
-        return readClerkReply(status, text)
-    }
+            val request =
+                Request
+                    .Builder()
+                    .url(url)
+                    .method(method, body)
+                    .header("x-mobile", "1")
+                    .apply { secrets.read(clientTokenKey)?.let { header("Authorization", it) } }
+                    .build()
+            val (status, text) =
+                try {
+                    http.await(request, ioDispatcher) { response ->
+                        val clientToken = response.header("Authorization")
+                        if (!clientToken.isNullOrEmpty()) secrets.write(clientTokenKey, clientToken)
+                        response.code to response.body?.string().orEmpty()
+                    }
+                } catch (error: IOException) {
+                    throw AccountProblem.offline(error)
+                }
+            readClerkReply(status, text)
+        }
 
     suspend fun clientState(): ClerkClientState? {
         val reply = call("GET", "v1/client")
@@ -126,7 +133,7 @@ class ClerkClient(
 
     fun forget() {
         cached = null
-        secrets.write(CLIENT_TOKEN, null)
+        secrets.write(clientTokenKey, null)
     }
 
     companion object {

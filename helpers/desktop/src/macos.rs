@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{c_char, c_void};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, OnceLock};
@@ -19,6 +19,11 @@ use objc2_core_graphics::CGImage;
 use objc2_foundation::{NSRect, NSString};
 use serde_json::{json, Value};
 
+use crate::preflight::{
+    evaluate_focus_preflight, evaluate_pointer_preflight, FocusOwnerResult, FocusPreflightInput,
+    HitTestResult, LiveWindowState, OcclusionResult, PointerPreflightInput, PreflightProbe,
+    DEFAULT_BOUNDS_TOLERANCE_PX,
+};
 use crate::protocol::{
     truncate_text, ActRequest, AppInfo, AxNode, Capabilities, Delivery, HelperError, HelperResult,
     IsolatedRequest, Permissions, Rect, ScreenshotOutput, ScreenshotRequest, StateRequest,
@@ -162,6 +167,13 @@ extern "C" {
         attribute: CFStringRef,
         value: *mut CFTypeRef,
     ) -> i32;
+    fn AXUIElementCopyElementAtPosition(
+        application: CFTypeRef,
+        x: f32,
+        y: f32,
+        element: *mut CFTypeRef,
+    ) -> i32;
+    fn AXUIElementGetPid(element: CFTypeRef, pid: *mut i32) -> i32;
     fn AXUIElementCopyMultipleAttributeValues(
         element: CFTypeRef,
         attributes: CFArrayRef,
@@ -216,6 +228,31 @@ extern "C" {
         return_after_source_handled: u8,
     ) -> i32;
     static kCFRunLoopDefaultMode: *const c_void;
+}
+
+#[link(name = "Security", kind = "framework")]
+extern "C" {
+    fn SecCodeCopyGuestWithAttributes(
+        host: *const c_void,
+        attributes: CFDictionaryRef,
+        flags: u32,
+        guest: *mut *const c_void,
+    ) -> i32;
+    fn SecCodeCopyStaticCode(
+        code: *const c_void,
+        flags: u32,
+        static_code: *mut *const c_void,
+    ) -> i32;
+    fn SecCodeCopyDesignatedRequirement(
+        code: *const c_void,
+        flags: u32,
+        requirement: *mut *const c_void,
+    ) -> i32;
+    fn SecRequirementCopyString(
+        requirement: *const c_void,
+        flags: u32,
+        text: *mut CFStringRef,
+    ) -> i32;
 }
 
 type CGEventSetWindowLocationFn = unsafe extern "C" fn(*mut c_void, CGPoint);
@@ -304,18 +341,17 @@ impl Backend {
         let secure_input = unsafe { IsSecureEventInputEnabled() != 0 };
 
         let mut missing_steps = Vec::new();
-        if !accessibility {
-            missing_steps.push(missing_accessibility_step());
-        }
-        if !screen_recording {
-            missing_steps.push(format!(
-                "Grant Screen & System Audio Recording to `Sikemux` in System Settings -> Privacy & Security -> Screen Recording ({MACOS_SCREEN_RECORDING_SETTINGS_URL})."
-            ));
-        }
-        if !input_monitoring {
-            missing_steps.push(format!(
-                "Optional: grant Input Monitoring to `Sikemux` in System Settings -> Privacy & Security -> Input Monitoring ({MACOS_INPUT_MONITORING_SETTINGS_URL}) to enable the physical Escape kill-switch."
-            ));
+        if !accessibility || !screen_recording || !input_monitoring {
+            let sig = parent_signature_kind();
+            if !accessibility {
+                missing_steps.push(missing_accessibility_step_for(sig));
+            }
+            if !screen_recording {
+                missing_steps.push(missing_screen_recording_step_for(sig));
+            }
+            if !input_monitoring {
+                missing_steps.push(missing_input_monitoring_step_for(sig));
+            }
         }
 
         Ok(Capabilities {
@@ -376,7 +412,9 @@ impl Backend {
                     let hidden: bool = msg_send![&*app, isHidden];
                     out.push(AppInfo {
                         pid: pid as u32,
-                        name: name.map(|s| s.to_string()).unwrap_or_default(),
+                        name: name
+                            .map(|s| strip_bidi_controls(&s.to_string()))
+                            .unwrap_or_default(),
                         bundle_id: bundle.map(|s| s.to_string()),
                         executable,
                         frontmost,
@@ -396,17 +434,19 @@ impl Backend {
         let apps = self.list_apps()?;
         let by_pid: HashMap<u32, &AppInfo> = apps.iter().map(|a| (a.pid, a)).collect();
 
+        let on_screen_ids = on_screen_window_ids();
         // SAFETY: CGWindowListCopyWindowInfo returns a retained CFArray or null.
-        let list = unsafe { CGWindowListCopyWindowInfo(ON_SCREEN_ONLY | EXCLUDE_DESKTOP, 0) };
+        let list = unsafe { CGWindowListCopyWindowInfo(EXCLUDE_DESKTOP, 0) };
         if list.is_null() {
             return Ok(Vec::new());
         }
         // SAFETY: list is non-null retained CFArray from CGWindowListCopyWindowInfo.
         let list: CFArray<CFType> = unsafe { CFArray::wrap_under_create_rule(list) };
         let own_pid = std::process::id();
-        let needle = filter_app.map(str::to_lowercase);
+        let needle = filter_app.map(|q| strip_bidi_controls(q).to_lowercase());
 
-        let mut windows = Vec::new();
+        let mut on_space_windows = Vec::new();
+        let mut off_space_windows = Vec::new();
         for item in list.iter() {
             // SAFETY: each element in CGWindowListCopyWindowInfo array is a CFDictionary.
             let info: CFDictionary<CFString, CFType> = unsafe {
@@ -456,13 +496,20 @@ impl Backend {
             else {
                 continue;
             };
-            if w < 24.0 || h < 24.0 {
+            let on_current_space = on_screen_ids.contains(&window_id);
+            let app_info = by_pid.get(&pid).copied();
+            let title = strip_bidi_controls(&text("kCGWindowName"));
+            if on_current_space {
+                if w < 24.0 || h < 24.0 {
+                    continue;
+                }
+            } else if app_info.is_none() || title.is_empty() || w < 64.0 || h < 64.0 {
+                // Skip unnamed off-screen menu-bar and backing windows.
                 continue;
             }
 
-            let app_info = by_pid.get(&pid).copied();
             let app_name = {
-                let owner = text("kCGWindowOwnerName");
+                let owner = strip_bidi_controls(&text("kCGWindowOwnerName"));
                 if owner.is_empty() {
                     app_info.map(|a| a.name.clone()).unwrap_or_default()
                 } else {
@@ -477,30 +524,32 @@ impl Backend {
                 }
             }
             if let Some(ref q) = needle {
-                let name_matches = app_name.to_lowercase().contains(q);
-                let bundle_matches = bundle_id
-                    .as_deref()
-                    .is_some_and(|b| b.to_lowercase().contains(q));
-                if !name_matches && !bundle_matches {
+                if !matches_app_filter(&app_name, bundle_id.as_deref(), q) {
                     continue;
                 }
             }
 
-            windows.push(WindowInfo {
+            let win = WindowInfo {
                 window_id,
                 pid,
                 app: app_name,
                 bundle_id,
-                title: text("kCGWindowName"),
+                title,
                 bounds: Rect { x, y, w, h },
                 scale: backing_scale_for_rect(Rect { x, y, w, h }),
-                frontmost: app_info.is_some_and(|a| a.frontmost),
-                on_current_space: true,
+                frontmost: on_current_space && app_info.is_some_and(|a| a.frontmost),
+                on_current_space,
                 minimized: false,
                 elevated: false,
-            });
+            };
+            if on_current_space {
+                on_space_windows.push(win);
+            } else {
+                off_space_windows.push(win);
+            }
         }
-        Ok(windows)
+        on_space_windows.extend(off_space_windows);
+        Ok(on_space_windows)
     }
 
     pub fn read_state(&self, req: &StateRequest) -> HelperResult<TreeSnapshot> {
@@ -738,8 +787,28 @@ impl Backend {
                 if req.menu_path.is_empty() {
                     return Err(HelperError::invalid("invoke_menu requires menuPath"));
                 }
+                let probe = MacPreflightProbe { backend: self };
+                if delivery == Delivery::Foreground {
+                    activate_pid(window.pid)?;
+                    wait_for_focus_owner(&probe, window.pid, Duration::from_millis(150));
+                }
+                let report = evaluate_focus_preflight(
+                    &probe,
+                    &FocusPreflightInput {
+                        window: &window,
+                        action_kind: "invoke_menu",
+                    },
+                );
+                if !report.ok {
+                    return Err(HelperError::preflight(&report));
+                }
                 invoke_menu_path(window.pid, &req.menu_path)?;
-                Ok(json!({ "ok": true, "delivery": "background", "route": "ax_menu" }))
+                Ok(json!({
+                    "ok": true,
+                    "delivery": delivery,
+                    "route": "ax_menu",
+                    "preflight": report.summary_json(),
+                }))
             }
             "window_frame" => {
                 let frame = req
@@ -752,6 +821,7 @@ impl Backend {
                 // Verify live element identity whenever a token/nodePath was supplied, even for
                 // foreground or double/right clicks, before falling back to coordinates.
                 let mut verified_center: Option<(f64, f64)> = None;
+                let mut live_element_bounds: Option<Rect> = None;
                 if let Some(path) = req.node_path.as_deref() {
                     let el = resolve_element_by_path(&window, path)?;
                     verify_element_identity(&el, req)?;
@@ -771,6 +841,12 @@ impl Backend {
                         ax_copy_attr(&el, "AXSize").and_then(|v| read_ax_size(v.as_CFTypeRef()));
                     if let (Some(p), Some(s)) = (pos, sz) {
                         if s.width > 0.0 && s.height > 0.0 {
+                            live_element_bounds = Some(Rect {
+                                x: p.x,
+                                y: p.y,
+                                w: s.width,
+                                h: s.height,
+                            });
                             verified_center = Some((p.x + s.width * 0.5, p.y + s.height * 0.5));
                         }
                     }
@@ -785,10 +861,26 @@ impl Backend {
                 let (cx, cy) = clamp_to_displays(x, y);
                 let clicks = if req.kind == "double_click" { 2 } else { 1 };
                 let right = req.kind == "right_click";
+                let probe = MacPreflightProbe { backend: self };
                 if delivery == Delivery::Foreground {
                     activate_pid(window.pid)?;
-                    std::thread::sleep(Duration::from_millis(40));
-                    verify_foreground_point(&window, cx, cy)?;
+                    wait_for_focus_owner(&probe, window.pid, Duration::from_millis(150));
+                }
+                let report = evaluate_pointer_preflight(
+                    &probe,
+                    &PointerPreflightInput {
+                        window: &window,
+                        points: vec![(cx, cy)],
+                        expected_window_bounds: req.expected_window_bounds,
+                        expected_element_bounds: req.node_bounds,
+                        live_element_bounds,
+                        bounds_tolerance_px: req
+                            .bounds_tolerance_px
+                            .unwrap_or(DEFAULT_BOUNDS_TOLERANCE_PX),
+                    },
+                );
+                if !report.ok {
+                    return Err(HelperError::preflight(&report));
                 }
                 self.abort.check(agent_id, started_tok)?;
                 send_mouse_click(
@@ -807,7 +899,69 @@ impl Backend {
                     "ok": true,
                     "delivery": delivery,
                     "route": if delivery == Delivery::Background { "cgevent_pid" } else { "cgevent_hid" },
-                    "point": { "x": cx, "y": cy }
+                    "point": { "x": cx, "y": cy },
+                    "preflight": report.summary_json(),
+                }))
+            }
+            "move" => {
+                let mut verified_center: Option<(f64, f64)> = None;
+                let mut live_element_bounds: Option<Rect> = None;
+                if let Some(path) = req.node_path.as_deref() {
+                    let el = resolve_element_by_path(&window, path)?;
+                    verify_element_identity(&el, req)?;
+                    let pos = ax_copy_attr(&el, "AXPosition")
+                        .and_then(|v| read_ax_point(v.as_CFTypeRef()));
+                    let sz =
+                        ax_copy_attr(&el, "AXSize").and_then(|v| read_ax_size(v.as_CFTypeRef()));
+                    if let (Some(p), Some(s)) = (pos, sz) {
+                        if s.width > 0.0 && s.height > 0.0 {
+                            live_element_bounds = Some(Rect {
+                                x: p.x,
+                                y: p.y,
+                                w: s.width,
+                                h: s.height,
+                            });
+                            verified_center = Some((p.x + s.width * 0.5, p.y + s.height * 0.5));
+                        }
+                    }
+                }
+                let (x, y) = match (req.x, req.y) {
+                    (Some(x), Some(y)) => (x, y),
+                    _ => match verified_center {
+                        Some(pt) => pt,
+                        None => resolve_action_point(&window, req)?,
+                    },
+                };
+                let (cx, cy) = clamp_to_displays(x, y);
+                let probe = MacPreflightProbe { backend: self };
+                if delivery == Delivery::Foreground {
+                    activate_pid(window.pid)?;
+                    wait_for_focus_owner(&probe, window.pid, Duration::from_millis(150));
+                }
+                let report = evaluate_pointer_preflight(
+                    &probe,
+                    &PointerPreflightInput {
+                        window: &window,
+                        points: vec![(cx, cy)],
+                        expected_window_bounds: req.expected_window_bounds,
+                        expected_element_bounds: req.node_bounds,
+                        live_element_bounds,
+                        bounds_tolerance_px: req
+                            .bounds_tolerance_px
+                            .unwrap_or(DEFAULT_BOUNDS_TOLERANCE_PX),
+                    },
+                );
+                if !report.ok {
+                    return Err(HelperError::preflight(&report));
+                }
+                self.abort.check(agent_id, started_tok)?;
+                send_mouse_move(&window, delivery, cx, cy);
+                Ok(json!({
+                    "ok": true,
+                    "delivery": delivery,
+                    "route": if delivery == Delivery::Background { "cgevent_pid" } else { "cgevent_hid" },
+                    "point": { "x": cx, "y": cy },
+                    "preflight": report.summary_json(),
                 }))
             }
             "scroll" => {
@@ -815,14 +969,36 @@ impl Backend {
                     resolve_action_point(&window, req).unwrap_or_else(|_| window.bounds.center());
                 let dx = req.delta_x.unwrap_or(0.0).round() as i32;
                 let dy = req.delta_y.unwrap_or(-240.0).round() as i32;
+                let probe = MacPreflightProbe { backend: self };
                 if delivery == Delivery::Foreground {
                     activate_pid(window.pid)?;
-                    std::thread::sleep(Duration::from_millis(30));
-                    verify_foreground_point(&window, x, y)?;
+                    wait_for_focus_owner(&probe, window.pid, Duration::from_millis(150));
+                }
+                let report = evaluate_pointer_preflight(
+                    &probe,
+                    &PointerPreflightInput {
+                        window: &window,
+                        points: vec![(x, y)],
+                        expected_window_bounds: req.expected_window_bounds,
+                        expected_element_bounds: req.node_bounds,
+                        live_element_bounds: None,
+                        bounds_tolerance_px: req
+                            .bounds_tolerance_px
+                            .unwrap_or(DEFAULT_BOUNDS_TOLERANCE_PX),
+                    },
+                );
+                if !report.ok {
+                    return Err(HelperError::preflight(&report));
                 }
                 self.abort.check(agent_id, started_tok)?;
                 send_scroll(&window, delivery, x, y, dx, dy)?;
-                Ok(json!({ "ok": true, "delivery": delivery, "deltaX": dx, "deltaY": dy }))
+                Ok(json!({
+                    "ok": true,
+                    "delivery": delivery,
+                    "deltaX": dx,
+                    "deltaY": dy,
+                    "preflight": report.summary_json(),
+                }))
             }
             "drag" => {
                 if delivery == Delivery::Background && is_electron_like(&window) {
@@ -836,11 +1012,26 @@ impl Backend {
                 };
                 let (sx, sy) = clamp_to_displays(x0, y0);
                 let (ex, ey) = clamp_to_displays(x1, y1);
+                let probe = MacPreflightProbe { backend: self };
                 if delivery == Delivery::Foreground {
                     activate_pid(window.pid)?;
-                    std::thread::sleep(Duration::from_millis(40));
-                    verify_foreground_point(&window, sx, sy)?;
-                    verify_foreground_point(&window, ex, ey)?;
+                    wait_for_focus_owner(&probe, window.pid, Duration::from_millis(150));
+                }
+                let report = evaluate_pointer_preflight(
+                    &probe,
+                    &PointerPreflightInput {
+                        window: &window,
+                        points: vec![(sx, sy), (ex, ey)],
+                        expected_window_bounds: req.expected_window_bounds,
+                        expected_element_bounds: req.node_bounds,
+                        live_element_bounds: None,
+                        bounds_tolerance_px: req
+                            .bounds_tolerance_px
+                            .unwrap_or(DEFAULT_BOUNDS_TOLERANCE_PX),
+                    },
+                );
+                if !report.ok {
+                    return Err(HelperError::preflight(&report));
                 }
                 send_drag(
                     &window,
@@ -854,7 +1045,11 @@ impl Backend {
                     agent_id,
                     started_tok,
                 )?;
-                Ok(json!({ "ok": true, "delivery": delivery }))
+                Ok(json!({
+                    "ok": true,
+                    "delivery": delivery,
+                    "preflight": report.summary_json(),
+                }))
             }
             "type" | "fill" => {
                 // SAFETY: IsSecureEventInputEnabled takes no arguments.
@@ -893,11 +1088,22 @@ impl Backend {
                     let _ = set_ax_focused(&el);
                 }
 
+                let probe = MacPreflightProbe { backend: self };
                 if delivery == Delivery::Foreground {
                     activate_pid(window.pid)?;
-                    std::thread::sleep(Duration::from_millis(40));
+                    wait_for_focus_owner(&probe, window.pid, Duration::from_millis(150));
                 } else {
                     post_slps_focus_without_raise(window.pid as i32, window.window_id);
+                }
+                let report = evaluate_focus_preflight(
+                    &probe,
+                    &FocusPreflightInput {
+                        window: &window,
+                        action_kind: &req.kind,
+                    },
+                );
+                if !report.ok {
+                    return Err(HelperError::preflight(&report));
                 }
 
                 if req.replace {
@@ -919,7 +1125,8 @@ impl Backend {
                 Ok(json!({
                     "ok": true,
                     "delivery": delivery,
-                    "route": if delivery == Delivery::Background { "cgevent_pid_unicode" } else { "cgevent_hid_unicode" }
+                    "route": if delivery == Delivery::Background { "cgevent_pid_unicode" } else { "cgevent_hid_unicode" },
+                    "preflight": report.summary_json(),
                 }))
             }
             "key" => {
@@ -931,15 +1138,31 @@ impl Backend {
                     .key
                     .as_deref()
                     .ok_or_else(|| HelperError::invalid("key action requires key"))?;
+                let probe = MacPreflightProbe { backend: self };
                 if delivery == Delivery::Foreground {
                     activate_pid(window.pid)?;
-                    std::thread::sleep(Duration::from_millis(30));
+                    wait_for_focus_owner(&probe, window.pid, Duration::from_millis(150));
                 } else {
                     post_slps_focus_without_raise(window.pid as i32, window.window_id);
                 }
+                let report = evaluate_focus_preflight(
+                    &probe,
+                    &FocusPreflightInput {
+                        window: &window,
+                        action_kind: "key",
+                    },
+                );
+                if !report.ok {
+                    return Err(HelperError::preflight(&report));
+                }
                 self.abort.check(agent_id, started_tok)?;
                 send_key_combo(&window, delivery, key, &req.modifiers, &held)?;
-                Ok(json!({ "ok": true, "delivery": delivery, "key": key }))
+                Ok(json!({
+                    "ok": true,
+                    "delivery": delivery,
+                    "key": key,
+                    "preflight": report.summary_json(),
+                }))
             }
             other => Err(HelperError::invalid(format!(
                 "unsupported desktop action '{other}'"
@@ -1123,102 +1346,245 @@ fn is_session_locked() -> bool {
     on_console == Some(false)
 }
 
-fn verify_foreground_point(window: &WindowInfo, x: f64, y: f64) -> HelperResult<()> {
-    let b = window.bounds;
-    if x < b.x || x > b.x + b.w || y < b.y || y > b.y + b.h {
-        return Err(HelperError::invalid(format!(
-            "foreground point ({x:.0},{y:.0}) lies outside target window bounds ({:.0},{:.0},{:.0}x{:.0})",
-            b.x, b.y, b.w, b.h
-        )));
+struct MacPreflightProbe<'a> {
+    backend: &'a Backend,
+}
+
+impl PreflightProbe for MacPreflightProbe<'_> {
+    fn live_window(&self, window_id: u64, pid: u32) -> Option<LiveWindowState> {
+        let windows = self.backend.list_windows(Some(pid), None).ok()?;
+        let win = windows.into_iter().find(|w| w.window_id == window_id)?;
+        let apps = self.backend.list_apps().ok().unwrap_or_default();
+        let app_hidden = apps.iter().find(|a| a.pid == pid).is_some_and(|a| a.hidden);
+        let minimized = ax_window_minimized(&win).unwrap_or(win.minimized);
+        Some(LiveWindowState {
+            exists: true,
+            visible: win.on_current_space && !app_hidden,
+            minimized,
+            on_current_space: win.on_current_space,
+            app_hidden,
+            bounds: win.bounds,
+        })
     }
-    // SAFETY: CGWindowListCopyWindowInfo returns windows in front-to-back z-order.
-    let list = unsafe { CGWindowListCopyWindowInfo(ON_SCREEN_ONLY | EXCLUDE_DESKTOP, 0) };
-    if list.is_null() {
-        return Err(HelperError::new(
-            "target_occluded",
-            "could not verify topmost window at foreground coordinate",
-        ));
-    }
-    // SAFETY: list is a retained CFArray returned by CGWindowListCopyWindowInfo.
-    let list: CFArray<CFType> = unsafe { CFArray::wrap_under_create_rule(list) };
-    for item in list.iter() {
-        let raw = item.as_CFTypeRef();
-        if raw.is_null() {
-            continue;
-        }
-        // SAFETY: each entry in CGWindowListCopyWindowInfo is a CFDictionary.
-        let info: CFDictionary<CFString, CFType> =
-            unsafe { CFDictionary::wrap_under_get_rule(raw as CFDictionaryRef) };
-        let number = |key: &'static str| {
-            info.find(CFString::from_static_string(key))
-                .and_then(|v| v.downcast::<CFNumber>())
-                .and_then(|n| n.to_f64())
-        };
-        if number("kCGWindowAlpha").unwrap_or(0.0) <= 0.0 {
-            continue;
-        }
-        let layer = number("kCGWindowLayer").unwrap_or(0.0).round() as i64;
-        let owner = info
-            .find(CFString::from_static_string("kCGWindowOwnerName"))
-            .and_then(|v| v.downcast::<CFString>())
-            .map(|s| s.to_string())
-            .unwrap_or_default();
-        let win_name = info
-            .find(CFString::from_static_string("kCGWindowName"))
-            .and_then(|v| v.downcast::<CFString>())
-            .map(|s| s.to_string())
-            .unwrap_or_default();
-        let security_owner = is_security_or_password_owner(&owner);
-        if !security_owner
-            && (layer < 0 || is_clickthrough_system_overlay(&owner, &win_name, layer))
-        {
-            continue;
-        }
-        let Some(bounds_dict) = info
-            .find(CFString::from_static_string("kCGWindowBounds"))
-            .and_then(|v| v.downcast::<CFDictionary>())
-        else {
-            continue;
-        };
-        // SAFETY: kCGWindowBounds is a CFDictionary of CFString -> CFNumber.
-        let bounds_dict: CFDictionary<CFString, CFType> =
-            unsafe { CFDictionary::wrap_under_get_rule(bounds_dict.as_concrete_TypeRef()) };
-        let side = |key: &'static str| {
-            bounds_dict
-                .find(CFString::from_static_string(key))
-                .and_then(|v| v.downcast::<CFNumber>())
-                .and_then(|n| n.to_f64())
-        };
-        let (Some(wx), Some(wy), Some(ww), Some(wh)) =
-            (side("X"), side("Y"), side("Width"), side("Height"))
-        else {
-            continue;
-        };
-        if x >= wx && x <= wx + ww && y >= wy && y <= wy + wh {
-            let top_wid = number("kCGWindowNumber").map(|v| v as u64).unwrap_or(0);
-            if top_wid == window.window_id {
-                return Ok(());
-            }
-            let label = if owner.is_empty() {
-                "another app"
-            } else {
-                owner.as_str()
+
+    fn hit_test(&self, _window_id: u64, pid: u32, x: f64, y: f64) -> HitTestResult {
+        const K_AX_ERROR_NO_VALUE: i32 = -25212;
+        // SAFETY: AXUIElementCreateSystemWide returns a retained AXUIElementRef.
+        let sys_raw = unsafe { AXUIElementCreateSystemWide() };
+        if !sys_raw.is_null() {
+            // SAFETY: wrapping retained AXUIElementRef.
+            let sys = unsafe { CFType::wrap_under_create_rule(sys_raw) };
+            // SAFETY: sets per-IPC timeout on sys handle.
+            unsafe {
+                AXUIElementSetMessagingTimeout(sys.as_CFTypeRef(), AX_MESSAGING_TIMEOUT_SECS)
             };
-            return Err(HelperError::new(
-                "target_occluded",
-                format!(
-                    "point ({x:.0},{y:.0}) is occluded by '{label}' (window {top_wid}, layer {layer}); refusing global HID input"
-                ),
-            ));
+            let mut hit_raw: CFTypeRef = std::ptr::null();
+            // SAFETY: querying topmost AX element at Quartz screen coordinates (x, y).
+            let status = unsafe {
+                AXUIElementCopyElementAtPosition(
+                    sys.as_CFTypeRef(),
+                    x as f32,
+                    y as f32,
+                    &mut hit_raw,
+                )
+            };
+            if status == 0 && !hit_raw.is_null() {
+                // SAFETY: wrapping retained hit element.
+                let hit = unsafe { CFType::wrap_under_create_rule(hit_raw) };
+                let mut hit_pid: i32 = 0;
+                // SAFETY: reading owner PID of hit AXUIElementRef.
+                let pid_ok = unsafe { AXUIElementGetPid(hit.as_CFTypeRef(), &mut hit_pid) == 0 };
+                let role = ax_copy_attr(&hit, "AXRole")
+                    .and_then(|v| v.downcast::<CFString>())
+                    .map(|s| normalize_macos_role(&s.to_string()));
+                if pid_ok && hit_pid > 0 {
+                    let hit_pid_u32 = hit_pid as u32;
+                    if hit_pid_u32 == pid {
+                        return HitTestResult::Matched {
+                            pid: hit_pid_u32,
+                            role,
+                        };
+                    }
+                    let app = self
+                        .backend
+                        .list_apps()
+                        .ok()
+                        .and_then(|apps| apps.into_iter().find(|a| a.pid == hit_pid_u32))
+                        .map(|a| a.name);
+                    return HitTestResult::WrongOwner {
+                        pid: hit_pid_u32,
+                        app,
+                        role,
+                    };
+                }
+            }
+        }
+
+        // Fallback to application-scoped AX hit-test when system-wide query cannot resolve.
+        // SAFETY: AXUIElementCreateApplication returns a retained handle.
+        let app_raw = unsafe { AXUIElementCreateApplication(pid as i32) };
+        if app_raw.is_null() {
+            return HitTestResult::Unavailable;
+        }
+        // SAFETY: wrapping retained application element.
+        let app_el = unsafe { CFType::wrap_under_create_rule(app_raw) };
+        // SAFETY: setting per-IPC timeout.
+        unsafe { AXUIElementSetMessagingTimeout(app_el.as_CFTypeRef(), AX_MESSAGING_TIMEOUT_SECS) };
+        let mut hit_raw: CFTypeRef = std::ptr::null();
+        // SAFETY: querying app-scoped AX element at Quartz screen coordinates (x, y).
+        let status = unsafe {
+            AXUIElementCopyElementAtPosition(
+                app_el.as_CFTypeRef(),
+                x as f32,
+                y as f32,
+                &mut hit_raw,
+            )
+        };
+        if status == 0 && !hit_raw.is_null() {
+            // SAFETY: wrapping retained hit element.
+            let hit = unsafe { CFType::wrap_under_create_rule(hit_raw) };
+            let role = ax_copy_attr(&hit, "AXRole")
+                .and_then(|v| v.downcast::<CFString>())
+                .map(|s| normalize_macos_role(&s.to_string()));
+            HitTestResult::Matched { pid, role }
+        } else if status == K_AX_ERROR_NO_VALUE {
+            HitTestResult::NoElement
+        } else {
+            HitTestResult::Unavailable
         }
     }
-    Err(HelperError::new(
-        "target_occluded",
-        format!(
-            "target window {} was not found at ({x:.0},{y:.0})",
-            window.window_id
-        ),
-    ))
+
+    fn occlusion_at(&self, window_id: u64, x: f64, y: f64) -> OcclusionResult {
+        // SAFETY: CGWindowListCopyWindowInfo returns windows in front-to-back z-order.
+        let list = unsafe { CGWindowListCopyWindowInfo(ON_SCREEN_ONLY | EXCLUDE_DESKTOP, 0) };
+        if list.is_null() {
+            return OcclusionResult::Unavailable;
+        }
+        // SAFETY: list is a retained CFArray returned by CGWindowListCopyWindowInfo.
+        let list: CFArray<CFType> = unsafe { CFArray::wrap_under_create_rule(list) };
+        for item in list.iter() {
+            let raw = item.as_CFTypeRef();
+            if raw.is_null() {
+                continue;
+            }
+            // SAFETY: each entry in CGWindowListCopyWindowInfo is a CFDictionary.
+            let info: CFDictionary<CFString, CFType> =
+                unsafe { CFDictionary::wrap_under_get_rule(raw as CFDictionaryRef) };
+            let number = |key: &'static str| {
+                info.find(CFString::from_static_string(key))
+                    .and_then(|v| v.downcast::<CFNumber>())
+                    .and_then(|n| n.to_f64())
+            };
+            if number("kCGWindowAlpha").unwrap_or(0.0) <= 0.0 {
+                continue;
+            }
+            let layer = number("kCGWindowLayer").unwrap_or(0.0).round() as i64;
+            let owner = info
+                .find(CFString::from_static_string("kCGWindowOwnerName"))
+                .and_then(|v| v.downcast::<CFString>())
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+            let win_name = info
+                .find(CFString::from_static_string("kCGWindowName"))
+                .and_then(|v| v.downcast::<CFString>())
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+            let security_owner = is_security_or_password_owner(&owner);
+            if !security_owner
+                && (layer < 0 || is_clickthrough_system_overlay(&owner, &win_name, layer))
+            {
+                continue;
+            }
+            let Some(bounds_dict) = info
+                .find(CFString::from_static_string("kCGWindowBounds"))
+                .and_then(|v| v.downcast::<CFDictionary>())
+            else {
+                continue;
+            };
+            // SAFETY: kCGWindowBounds is a CFDictionary of CFString -> CFNumber.
+            let bounds_dict: CFDictionary<CFString, CFType> =
+                unsafe { CFDictionary::wrap_under_get_rule(bounds_dict.as_concrete_TypeRef()) };
+            let side = |key: &'static str| {
+                bounds_dict
+                    .find(CFString::from_static_string(key))
+                    .and_then(|v| v.downcast::<CFNumber>())
+                    .and_then(|n| n.to_f64())
+            };
+            let (Some(wx), Some(wy), Some(ww), Some(wh)) =
+                (side("X"), side("Y"), side("Width"), side("Height"))
+            else {
+                continue;
+            };
+            if x >= wx && x <= wx + ww && y >= wy && y <= wy + wh {
+                let top_wid = number("kCGWindowNumber").map(|v| v as u64).unwrap_or(0);
+                if top_wid == window_id {
+                    return OcclusionResult::Clear;
+                }
+                return OcclusionResult::Occluded {
+                    window_id: top_wid,
+                    owner,
+                    layer,
+                    security_surface: security_owner,
+                };
+            }
+        }
+        OcclusionResult::TargetNotVisibleAtPoint
+    }
+
+    fn focus_owner(&self) -> FocusOwnerResult {
+        let mut out = FocusOwnerResult::Unavailable;
+        autoreleasepool(|_| {
+            let Some(ws_cls) = AnyClass::get(c"NSWorkspace") else {
+                return;
+            };
+            // SAFETY: NSWorkspace.sharedWorkspace.frontmostApplication returns an optional NSRunningApplication.
+            unsafe {
+                let ws: Retained<AnyObject> = msg_send![ws_cls, sharedWorkspace];
+                let app: Option<Retained<AnyObject>> = msg_send![&*ws, frontmostApplication];
+                if let Some(app) = app {
+                    let pid: i32 = msg_send![&*app, processIdentifier];
+                    if pid > 0 {
+                        let name: Option<Retained<NSString>> = msg_send![&*app, localizedName];
+                        out = FocusOwnerResult::Owner {
+                            pid: pid as u32,
+                            app: name.map(|s| strip_bidi_controls(&s.to_string())),
+                            window_id: None,
+                        };
+                    }
+                }
+            }
+        });
+        out
+    }
+}
+
+fn wait_for_focus_owner(probe: &MacPreflightProbe<'_>, target_pid: u32, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if matches!(
+            probe.focus_owner(),
+            FocusOwnerResult::Owner { pid, .. } if pid == target_pid
+        ) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+}
+
+fn ax_window_minimized(window: &WindowInfo) -> Option<bool> {
+    // SAFETY: AXUIElementCreateApplication returns a retained handle.
+    let app_raw = unsafe { AXUIElementCreateApplication(window.pid as i32) };
+    if app_raw.is_null() {
+        return None;
+    }
+    // SAFETY: wrapping retained app element.
+    let app_el = unsafe { CFType::wrap_under_create_rule(app_raw) };
+    // SAFETY: setting per-IPC timeout.
+    unsafe { AXUIElementSetMessagingTimeout(app_el.as_CFTypeRef(), AX_MESSAGING_TIMEOUT_SECS) };
+    let win_el = find_ax_window(&app_el, window)?;
+    ax_copy_attr(&win_el, "AXMinimized")
+        .and_then(|v| v.downcast::<CFBoolean>())
+        .map(bool::from)
 }
 
 fn is_security_or_password_owner(owner: &str) -> bool {
@@ -1287,10 +1653,165 @@ fn register_for_accessibility_once() {
     let _ = already_prompted;
 }
 
-fn missing_accessibility_step() -> String {
+fn on_screen_window_ids() -> HashSet<u64> {
+    let mut ids = HashSet::new();
+    // SAFETY: CGWindowListCopyWindowInfo returns a retained CFArray or null.
+    let list = unsafe { CGWindowListCopyWindowInfo(ON_SCREEN_ONLY | EXCLUDE_DESKTOP, 0) };
+    if list.is_null() {
+        return ids;
+    }
+    // SAFETY: list is non-null retained CFArray from CGWindowListCopyWindowInfo.
+    let list: CFArray<CFType> = unsafe { CFArray::wrap_under_create_rule(list) };
+    for item in list.iter() {
+        // SAFETY: each element in CGWindowListCopyWindowInfo array is a CFDictionary.
+        let info: CFDictionary<CFString, CFType> =
+            unsafe { CFDictionary::wrap_under_get_rule(item.as_CFTypeRef() as CFDictionaryRef) };
+        if let Some(id) = info
+            .find(CFString::from_static_string("kCGWindowNumber"))
+            .and_then(|v| v.downcast::<CFNumber>())
+            .and_then(|n| n.to_i64())
+        {
+            if id > 0 {
+                ids.insert(id as u64);
+            }
+        }
+    }
+    ids
+}
+
+fn strip_bidi_controls(text: &str) -> String {
+    text.chars()
+        .filter(|&c| {
+            !matches!(
+                c,
+                '\u{200e}'
+                    | '\u{200f}'
+                    | '\u{202a}'..='\u{202e}'
+                    | '\u{2066}'..='\u{2069}'
+                    | '\u{feff}'
+            )
+        })
+        .collect()
+}
+
+fn matches_app_filter(app_name: &str, bundle_id: Option<&str>, needle_lower: &str) -> bool {
+    let clean_app = strip_bidi_controls(app_name).to_lowercase();
+    let name_matches = clean_app.contains(needle_lower);
+    let bundle_matches = bundle_id.is_some_and(|b| b.to_lowercase().contains(needle_lower));
+    name_matches || bundle_matches
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SignatureKind {
+    TeamSigned,
+    AdHocCdHash,
+    Unknown,
+}
+
+fn classify_designated_requirement(req: &str) -> SignatureKind {
+    if req.contains("cdhash H\"") {
+        SignatureKind::AdHocCdHash
+    } else if req.contains("certificate leaf[subject.OU]") {
+        SignatureKind::TeamSigned
+    } else {
+        SignatureKind::Unknown
+    }
+}
+
+fn designated_requirement_for_pid(pid: i32) -> Option<String> {
+    if pid <= 0 {
+        return None;
+    }
+    let key = CFString::from_static_string("pid");
+    let val = CFNumber::from(pid);
+    let attrs = CFDictionary::from_CFType_pairs(&[(key.as_CFType(), val.as_CFType())]);
+
+    let mut code: *const c_void = std::ptr::null();
+    // SAFETY: attrs is a live CFDictionary; SecCodeCopyGuestWithAttributes writes a retained SecCodeRef.
+    if unsafe {
+        SecCodeCopyGuestWithAttributes(std::ptr::null(), attrs.as_concrete_TypeRef(), 0, &mut code)
+    } != 0
+        || code.is_null()
+    {
+        return None;
+    }
+    // SAFETY: code is retained by SecCodeCopyGuestWithAttributes.
+    let code = unsafe { CFType::wrap_under_create_rule(code) };
+
+    let mut static_code: *const c_void = std::ptr::null();
+    // SAFETY: code is a live SecCodeRef; SecCodeCopyStaticCode writes a retained SecStaticCodeRef.
+    if unsafe { SecCodeCopyStaticCode(code.as_CFTypeRef(), 0, &mut static_code) } != 0
+        || static_code.is_null()
+    {
+        return None;
+    }
+    // SAFETY: static_code is retained by SecCodeCopyStaticCode.
+    let static_code = unsafe { CFType::wrap_under_create_rule(static_code) };
+
+    let mut req: *const c_void = std::ptr::null();
+    // SAFETY: static_code is a live SecStaticCodeRef; SecCodeCopyDesignatedRequirement writes a retained SecRequirementRef.
+    if unsafe { SecCodeCopyDesignatedRequirement(static_code.as_CFTypeRef(), 0, &mut req) } != 0
+        || req.is_null()
+    {
+        return None;
+    }
+    // SAFETY: req is retained by SecCodeCopyDesignatedRequirement.
+    let req = unsafe { CFType::wrap_under_create_rule(req) };
+
+    let mut text: CFStringRef = std::ptr::null();
+    // SAFETY: req is a live SecRequirementRef; SecRequirementCopyString writes a retained CFStringRef.
+    if unsafe { SecRequirementCopyString(req.as_CFTypeRef(), 0, &mut text) } != 0 || text.is_null()
+    {
+        return None;
+    }
+    // SAFETY: text is a retained CFStringRef from SecRequirementCopyString.
+    let text = unsafe { CFString::wrap_under_create_rule(text) };
+    Some(text.to_string())
+}
+
+fn parent_signature_kind() -> SignatureKind {
+    // SAFETY: libc::getppid() has no preconditions.
+    let ppid = unsafe { libc::getppid() };
+    designated_requirement_for_pid(ppid)
+        .as_deref()
+        .map(classify_designated_requirement)
+        .unwrap_or(SignatureKind::Unknown)
+}
+
+fn missing_tcc_stale_hint(sig: SignatureKind, label: &str, tcc_service: &str) -> String {
+    match sig {
+        SignatureKind::AdHocCdHash => format!(
+            "This build is ad-hoc signed (cdhash-pinned), so macOS invalidates its {label} grant on every rebuild: remove it with `-` and re-add `/Applications/Sikemux.app` with `+` (or run `tccutil reset {tcc_service} com.nodelike.sikemux` and grant it again), then retry."
+        ),
+        SignatureKind::TeamSigned | SignatureKind::Unknown => format!(
+            "If `Sikemux` is already listed or appears enabled after an update, macOS may still hold a stale code-signature entry (cdhash mismatch): remove it with `-` and re-add `/Applications/Sikemux.app` with `+` (or run `tccutil reset {tcc_service} com.nodelike.sikemux` and grant it again), then retry."
+        ),
+    }
+}
+
+fn missing_accessibility_step_for(sig: SignatureKind) -> String {
     format!(
-        "Grant Accessibility to `Sikemux` in System Settings -> Privacy & Security -> Accessibility ({MACOS_ACCESSIBILITY_SETTINGS_URL}). If `Sikemux` is already listed or appears more than once after an update, remove it with `-` and re-add `/Applications/Sikemux.app` with `+`, then retry."
+        "Grant Accessibility to `Sikemux` in System Settings -> Privacy & Security -> Accessibility ({MACOS_ACCESSIBILITY_SETTINGS_URL}). {}",
+        missing_tcc_stale_hint(sig, "Accessibility", "Accessibility")
     )
+}
+
+fn missing_screen_recording_step_for(sig: SignatureKind) -> String {
+    format!(
+        "Grant Screen & System Audio Recording to `Sikemux` in System Settings -> Privacy & Security -> Screen Recording ({MACOS_SCREEN_RECORDING_SETTINGS_URL}). {}",
+        missing_tcc_stale_hint(sig, "Screen Recording", "ScreenCapture")
+    )
+}
+
+fn missing_input_monitoring_step_for(sig: SignatureKind) -> String {
+    format!(
+        "Optional: grant Input Monitoring to `Sikemux` in System Settings -> Privacy & Security -> Input Monitoring ({MACOS_INPUT_MONITORING_SETTINGS_URL}) to enable the physical Escape kill-switch. {}",
+        missing_tcc_stale_hint(sig, "Input Monitoring", "ListenEvent")
+    )
+}
+
+fn missing_accessibility_step() -> String {
+    missing_accessibility_step_for(parent_signature_kind())
 }
 
 fn missing_accessibility_error() -> HelperError {
@@ -1521,7 +2042,7 @@ fn capture_window_sck(window: &WindowInfo) -> HelperResult<(DynamicImage, f64)> 
         msg_send![
             cls,
             getShareableContentExcludingDesktopWindows: true,
-            onScreenWindowsOnly: true,
+            onScreenWindowsOnly: window.on_current_space,
             completionHandler: &*handler
         ]
     };
@@ -2386,6 +2907,14 @@ fn stamp_and_post(
     unsafe { CFRelease(event) };
 }
 
+fn send_mouse_move(window: &WindowInfo, delivery: Delivery, x: f64, y: f64) {
+    let pt = CGPoint { x, y };
+    // SAFETY: creating standard CGEvent mouse moved.
+    let mv =
+        unsafe { CGEventCreateMouseEvent(std::ptr::null_mut(), K_CG_EVENT_MOUSE_MOVED, pt, 0) };
+    stamp_and_post(mv, window, delivery, Some(pt));
+}
+
 #[allow(clippy::too_many_arguments)]
 fn send_mouse_click(
     window: &WindowInfo,
@@ -2806,8 +3335,73 @@ mod tests {
         assert!(err
             .message
             .contains("re-add `/Applications/Sikemux.app` with `+`"));
+        assert!(err
+            .message
+            .contains("tccutil reset Accessibility com.nodelike.sikemux"));
         assert!(!err.message.contains("toggle it off"));
         assert!(!err.message.contains("kind:"));
         assert!(!err.message.contains('\u{2014}'));
+    }
+
+    #[test]
+    fn designated_requirement_classifier_distinguishes_team_and_adhoc_cdhash() {
+        let team_dr = r#"identifier "com.nodelike.sikemux" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and certificate leaf[subject.OU] = D577WD6Z5U"#;
+        let adhoc_dr = r#"cdhash H"05828bab3c6b68faf43361bb3e8b6b2d4a653d53""#;
+        assert_eq!(
+            classify_designated_requirement(team_dr),
+            SignatureKind::TeamSigned
+        );
+        assert_eq!(
+            classify_designated_requirement(adhoc_dr),
+            SignatureKind::AdHocCdHash
+        );
+        assert_eq!(classify_designated_requirement(""), SignatureKind::Unknown);
+
+        let team_step = missing_accessibility_step_for(SignatureKind::TeamSigned);
+        let adhoc_step = missing_accessibility_step_for(SignatureKind::AdHocCdHash);
+        assert!(team_step.contains("cdhash mismatch"));
+        assert!(adhoc_step.contains("ad-hoc signed"));
+        for step in [&team_step, &adhoc_step] {
+            assert!(step.contains("remove it with `-`"));
+            assert!(step.contains("re-add `/Applications/Sikemux.app` with `+`"));
+            assert!(step.contains("tccutil reset Accessibility com.nodelike.sikemux"));
+            assert!(!step.contains('\u{2014}'));
+        }
+
+        let sr_team = missing_screen_recording_step_for(SignatureKind::TeamSigned);
+        let sr_adhoc = missing_screen_recording_step_for(SignatureKind::AdHocCdHash);
+        assert!(sr_team.contains("cdhash mismatch"));
+        assert!(sr_adhoc.contains("ad-hoc signed"));
+        for step in [&sr_team, &sr_adhoc] {
+            assert!(step.contains("Privacy_ScreenCapture"));
+            assert!(step.contains("remove it with `-`"));
+            assert!(step.contains("re-add `/Applications/Sikemux.app` with `+`"));
+            assert!(step.contains("tccutil reset ScreenCapture com.nodelike.sikemux"));
+            assert!(!step.contains('\u{2014}'));
+        }
+
+        let im_team = missing_input_monitoring_step_for(SignatureKind::TeamSigned);
+        let im_adhoc = missing_input_monitoring_step_for(SignatureKind::AdHocCdHash);
+        assert!(im_team.contains("cdhash mismatch"));
+        assert!(im_adhoc.contains("ad-hoc signed"));
+        for step in [&im_team, &im_adhoc] {
+            assert!(step.contains("Privacy_ListenEvent"));
+            assert!(step.contains("remove it with `-`"));
+            assert!(step.contains("re-add `/Applications/Sikemux.app` with `+`"));
+            assert!(step.contains("tccutil reset ListenEvent com.nodelike.sikemux"));
+            assert!(!step.contains('\u{2014}'));
+        }
+    }
+
+    #[test]
+    fn bidi_controls_are_stripped_from_app_names_and_filters() {
+        assert_eq!(strip_bidi_controls("\u{200e}WhatsApp"), "WhatsApp");
+        assert!(matches_app_filter(
+            "\u{200e}WhatsApp",
+            Some("net.whatsapp.WhatsApp"),
+            "whatsapp"
+        ));
+        assert!(matches_app_filter("\u{200e}WhatsApp", None, "whatsapp"));
+        assert!(!matches_app_filter("Calculator", None, "whatsapp"));
     }
 }

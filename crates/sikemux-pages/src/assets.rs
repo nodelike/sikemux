@@ -83,10 +83,11 @@ fn file_etag(metadata: &std::fs::Metadata) -> String {
 /// Reads page `id` for lazy streaming, rewriting blobs to `{id}/blobs/<sha256>` with locked-down CSP.
 pub fn read_lazy_html(dir: &Path, id: &str) -> Result<String, String> {
     if !is_page_id(id) {
-        return Err("that is not a page's id".into());
+        return Err("invalid artifact id".into());
     }
-    let path = page_file(dir, id).ok_or_else(|| "that page is gone".to_owned())?;
-    let raw = read_raw_html_file(&path).map_err(|_| "that page is gone".to_owned())?;
+    let path = page_file(dir, id).ok_or_else(|| "that artifact could not be found".to_owned())?;
+    let raw =
+        read_raw_html_file(&path).map_err(|_| "that artifact could not be found".to_owned())?;
     let blob_root = blobs_dir(dir);
     let rewritten = if raw.contains(BLOB_MARKER) {
         DATA_BLOB
@@ -128,9 +129,10 @@ pub fn read_page_asset(
     use std::io::{Read, Seek, SeekFrom};
 
     if !is_page_id(id) {
-        return Err("that is not a page's id".into());
+        return Err("invalid artifact id".into());
     }
-    let page_path = page_file(dir, id).ok_or_else(|| "that page is gone".to_owned())?;
+    let page_path =
+        page_file(dir, id).ok_or_else(|| "that artifact could not be found".to_owned())?;
     let relative = safe_relative(asset).ok_or_else(|| "invalid asset path".to_owned())?;
 
     let parts: Vec<&std::ffi::OsStr> = relative.iter().collect();

@@ -24,6 +24,12 @@ const READ_AGAIN_MS: u64 = 60 * 60 * 1000;
 #[derive(Default)]
 pub struct Histories(Mutex<HashMap<String, (u64, Option<LandingHistory>)>>);
 
+impl Histories {
+    pub fn forget(&self, project: &str) {
+        self.0.locked().remove(project);
+    }
+}
+
 /// What counts as landed in `project`, reading its history from git when it is not read yet,
 /// so only for a caller that may wait on git.
 pub fn means_now(core: &Core, project: &str) -> LandedMeans {

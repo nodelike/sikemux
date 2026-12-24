@@ -28,6 +28,8 @@ final class NotchStore {
     private(set) var calls: [PersonCall] = []
     /// What the person has done on each waiting call's card.
     private(set) var drafts: [String: CallDraft] = [:]
+    /// Active live voice call mirrored from the core so the notch grows live wings.
+    private(set) var voiceCall: VoiceCallSnapshot?
 
     @ObservationIgnored let options: Options
     @ObservationIgnored private var link: CoreLink?
@@ -215,7 +217,8 @@ final class NotchStore {
         let callsChanged = nextCalls != calls
         let rollupsChanged = nextRollups != rollups
         let draftsChanged = openIds != Set(drafts.keys)
-        if entriesChanged || callsChanged || rollupsChanged || draftsChanged {
+        let voiceCallChanged = view.voiceCall != voiceCall
+        if entriesChanged || callsChanged || rollupsChanged || draftsChanged || voiceCallChanged {
             withAnimation(Motion.open) {
                 if entriesChanged { entries = nextEntries }
                 if callsChanged { calls = nextCalls }
@@ -223,6 +226,7 @@ final class NotchStore {
                 if draftsChanged {
                     drafts = Dictionary(uniqueKeysWithValues: nextCalls.map { ($0.id, drafts[$0.id] ?? CallDraft()) })
                 }
+                if voiceCallChanged { voiceCall = view.voiceCall }
             }
         }
         if faceMotion != view.faceStyle.motion { faceMotion = view.faceStyle.motion }
@@ -231,7 +235,7 @@ final class NotchStore {
         if launchers != view.workspace.launchers { launchers = view.workspace.launchers }
 
         syncSeenCalls(openIds: openIds)
-        if entriesChanged || callsChanged { onView?() }
+        if entriesChanged || callsChanged || voiceCallChanged { onView?() }
         if !Set(view.inbox.items.compactMap(\.questionId)).isSubset(of: questions.map(\.id)) { readQuestions() }
         defer { heard = true }
         guard heard else { return }
@@ -247,6 +251,7 @@ final class NotchStore {
             && lhs.calls == rhs.calls
             && lhs.faceStyle == rhs.faceStyle
             && lhs.load == rhs.load
+            && lhs.voiceCall == rhs.voiceCall
     }
 
     /// What arrived to peek at: a new call, else a new request, else a turn that ended. Only items
@@ -328,11 +333,12 @@ final class NotchStore {
         heard = false
         view = .empty
         questions = []
-        if !entries.isEmpty || !calls.isEmpty || !rollups.isEmpty {
+        if !entries.isEmpty || !calls.isEmpty || !rollups.isEmpty || voiceCall != nil {
             withAnimation(Motion.open) {
                 if !entries.isEmpty { entries = [] }
                 if !calls.isEmpty { calls = [] }
                 if !rollups.isEmpty { rollups = [] }
+                if voiceCall != nil { voiceCall = nil }
             }
         }
         if !drafts.isEmpty { drafts = [:] }
@@ -497,6 +503,51 @@ final class NotchStore {
     func openApp() {
         guard let app = options.app, app.hasSuffix(".app") else { return }
         NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: app), configuration: .init())
+    }
+
+    /// Toggles microphone mute on the active live voice call via the core.
+    func toggleVoiceMute() {
+        guard let call = voiceCall else { return }
+        let nextMuted = !call.muted
+        let nextPhase: VoiceCallPhase = nextMuted ? .muted : .listening
+        voiceCall = VoiceCallSnapshot(
+            sessionId: call.sessionId,
+            agentId: call.agentId,
+            agentName: call.agentName,
+            phase: nextPhase,
+            muted: nextMuted,
+            startedAt: call.startedAt,
+            statusText: call.statusText,
+            captionPrev: call.captionPrev,
+            captionNow: call.captionNow,
+            speakerNow: call.speakerNow
+        )
+        link?.request(
+            VoiceDuetUpdateCall(params: VoiceDuetUpdateParams(sessionId: call.sessionId, phase: nextPhase, muted: nextMuted))
+        ) { [weak self] result in
+            if case .failure(let error) = result { self?.fail(error.message) }
+        }
+    }
+
+    /// Ends the active live voice call via the core.
+    func endVoiceCall() {
+        guard let call = voiceCall else { return }
+        withAnimation(Motion.open) { voiceCall = nil }
+        onView?()
+        link?.request(
+            VoiceDuetStopCall(params: VoiceDuetStopParams(sessionId: call.sessionId, reason: "notch"))
+        ) { [weak self] result in
+            if case .failure(let error) = result { self?.fail(error.message) }
+        }
+    }
+
+    /// Brings Sikemux to the front focused on the agent on the active live voice call.
+    func openVoiceCallChat() {
+        if let agentId = voiceCall?.agentId, !agentId.isEmpty {
+            focus(agentId)
+        } else {
+            openApp()
+        }
     }
 
     struct Launch {

@@ -76,6 +76,8 @@ const URL_KEY_PATH: &str = "URL";
 const TITLE_KEY_PATH: &str = "title";
 /// WebKit's own verdict on whether the page's process still answers input.
 const RESPONSIVE_KEY_PATH: &str = "_webProcessIsResponsive";
+/// WebKit's own flag for a page making sound: media elements and Web Audio alike.
+const AUDIO_KEY_PATH: &str = "_isPlayingAudio";
 
 struct NativeTab {
     owner_agent_id: String,
@@ -84,7 +86,7 @@ struct NativeTab {
     _delegate: Retained<TabUiDelegate>,
     _navigation: Retained<TabNavigationDelegate>,
     address_observer: Retained<AddressObserver>,
-    watches_responsiveness: bool,
+    watched: Vec<&'static str>,
 }
 
 /// How long a recorded OS file drop stays matchable against a follow-up `file://` navigation.
@@ -165,6 +167,24 @@ fn dragged_file_paths(sender: &ProtocolObject<dyn NSDraggingInfo>) -> Vec<PathBu
 struct TabWebViewIvars {
     events: Arc<dyn TabEvents>,
     pending_drop: PendingFileDrop,
+    drop_passthrough: Cell<Option<(f64, f64, f64, f64)>>,
+    forwarding_to_window: Cell<bool>,
+    conclude_with_window: Cell<bool>,
+}
+
+fn point_in_passthrough(x: f64, y: f64, rect: (f64, f64, f64, f64)) -> bool {
+    let (rx, ry, rw, rh) = rect;
+    rw > 0.0 && rh > 0.0 && x >= rx && x <= rx + rw && y >= ry && y <= ry + rh
+}
+
+pub fn set_drop_passthrough(webview: &WKWebView, rect: Option<(f64, f64, f64, f64)>) {
+    if let Some(tab) = webview.downcast_ref::<TabWebView>() {
+        tab.ivars().drop_passthrough.set(rect);
+    }
+}
+
+fn sizes_match(a: NSSize, b: NSSize) -> bool {
+    (a.width - b.width).abs() < 1e-6 && (a.height - b.height).abs() < 1e-6
 }
 
 define_class!(
@@ -178,6 +198,44 @@ define_class!(
     struct TabWebView;
 
     impl TabWebView {
+        // SAFETY: matches NSView's `resizeWithOldSuperviewSize:`: an NSSize in, nothing out.
+        #[unsafe(method(resizeWithOldSuperviewSize:))]
+        fn resize_with_old_superview_size(&self, old_size: NSSize) {
+            // Keep the view pinned to a non-flipped parent's top edge via origin
+            // alone; AppKit's default `ViewMinYMargin` calls `setFrame:` and can
+            // pixel-round fractional frame sizes, triggering a WKWebView resize.
+            if self.autoresizingMask() == NSAutoresizingMaskOptions::ViewMinYMargin {
+                // SAFETY: main thread, and `self` is alive during AppKit layout.
+                if let Some(parent) = unsafe { self.superview() } {
+                    if !parent.isFlipped() {
+                        let delta_y = parent.bounds().size.height - old_size.height;
+                        if delta_y != 0.0 {
+                            let mut origin = self.frame().origin;
+                            origin.y += delta_y;
+                            self.setFrameOrigin(origin);
+                        }
+                        return;
+                    }
+                }
+            }
+            // SAFETY: forwards other masks or flipped parents to WKWebView on the main thread.
+            let _: () = unsafe { msg_send![super(self), resizeWithOldSuperviewSize: old_size] };
+        }
+
+        // SAFETY: matches NSView's `setFrameSize:`: an NSSize in, nothing out.
+        #[unsafe(method(setFrameSize:))]
+        fn set_frame_size(&self, new_size: NSSize) {
+            // AppKit's `ViewMinYMargin` re-applies the frame size on parent height
+            // changes; forwarding that no-op to WKWebView clips a scaled page.
+            if sizes_match(new_size, self.frame().size)
+                && !sizes_match(self.bounds().size, new_size)
+            {
+                return;
+            }
+            // SAFETY: hands the size change on to WKWebView's own handler on the main thread.
+            let _: () = unsafe { msg_send![super(self), setFrameSize: new_size] };
+        }
+
         // SAFETY: matches NSView's `performKeyEquivalent:`: an event in, a BOOL out.
         #[unsafe(method(performKeyEquivalent:))]
         fn perform_key_equivalent(&self, _event: &NSEvent) -> Bool {
@@ -219,6 +277,12 @@ define_class!(
         // SAFETY: matches NSDraggingDestination's `draggingEntered:`: dragging info in, operation out.
         #[unsafe(method(draggingEntered:))]
         fn dragging_entered(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
+            self.ivars().conclude_with_window.set(false);
+            if self.over_drop_passthrough(sender) {
+                self.ivars().forwarding_to_window.set(true);
+                return self.forward_dragging_entered(sender);
+            }
+            self.ivars().forwarding_to_window.set(false);
             // SAFETY: hands the drag to WKWebView's own handler on the main thread.
             let op: NSDragOperation = unsafe { msg_send![super(self), draggingEntered: sender] };
             if op == NSDragOperation::None && has_dragged_files(sender) {
@@ -231,13 +295,52 @@ define_class!(
         // SAFETY: matches NSDraggingDestination's `draggingUpdated:`: dragging info in, operation out.
         #[unsafe(method(draggingUpdated:))]
         fn dragging_updated(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
-            // SAFETY: hands the drag to WKWebView's own handler on the main thread.
-            let op: NSDragOperation = unsafe { msg_send![super(self), draggingUpdated: sender] };
-            if op == NSDragOperation::None && has_dragged_files(sender) {
-                NSDragOperation::Copy
-            } else {
-                op
+            let over = self.over_drop_passthrough(sender);
+            let was_forwarding = self.ivars().forwarding_to_window.get();
+            match (was_forwarding, over) {
+                (true, true) => self.forward_dragging_updated(sender),
+                (false, true) => {
+                    // SAFETY: notifies WKWebView the drag moved over an app overlay on the main thread.
+                    let _: () = unsafe { msg_send![super(self), draggingExited: sender] };
+                    self.ivars().forwarding_to_window.set(true);
+                    self.forward_dragging_entered(sender)
+                }
+                (true, false) => {
+                    self.forward_dragging_exited(sender);
+                    self.ivars().forwarding_to_window.set(false);
+                    // SAFETY: hands the drag back to WKWebView after leaving the overlay.
+                    let op: NSDragOperation =
+                        unsafe { msg_send![super(self), draggingEntered: sender] };
+                    if op == NSDragOperation::None && has_dragged_files(sender) {
+                        NSDragOperation::Copy
+                    } else {
+                        op
+                    }
+                }
+                (false, false) => {
+                    // SAFETY: hands the drag to WKWebView's own handler on the main thread.
+                    let op: NSDragOperation =
+                        unsafe { msg_send![super(self), draggingUpdated: sender] };
+                    if op == NSDragOperation::None && has_dragged_files(sender) {
+                        NSDragOperation::Copy
+                    } else {
+                        op
+                    }
+                }
             }
+        }
+
+        // SAFETY: matches NSDraggingDestination's `draggingExited:`: dragging info in, nothing out.
+        #[unsafe(method(draggingExited:))]
+        fn dragging_exited(&self, sender: Option<&ProtocolObject<dyn NSDraggingInfo>>) {
+            if self.ivars().forwarding_to_window.replace(false) {
+                if let Some(sender) = sender {
+                    self.forward_dragging_exited(sender);
+                }
+                return;
+            }
+            // SAFETY: hands the drag exit to WKWebView's own handler on the main thread.
+            let _: () = unsafe { msg_send![super(self), draggingExited: sender] };
         }
 
         // SAFETY: matches NSDraggingDestination's `prepareForDragOperation:`: dragging info in, BOOL out.
@@ -246,6 +349,9 @@ define_class!(
             &self,
             sender: &ProtocolObject<dyn NSDraggingInfo>,
         ) -> Bool {
+            if self.ivars().forwarding_to_window.get() {
+                return Bool::YES;
+            }
             // SAFETY: hands the drag to WKWebView's own handler on the main thread.
             let ready: Bool = unsafe { msg_send![super(self), prepareForDragOperation: sender] };
             if !ready.as_bool() && has_dragged_files(sender) {
@@ -258,6 +364,11 @@ define_class!(
         // SAFETY: matches NSDraggingDestination's `performDragOperation:`: dragging info in, BOOL out.
         #[unsafe(method(performDragOperation:))]
         fn perform_drag_operation(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> Bool {
+            if self.ivars().forwarding_to_window.replace(false) {
+                self.ivars().conclude_with_window.set(true);
+                return self.forward_perform_drag(sender);
+            }
+            self.ivars().conclude_with_window.set(false);
             let paths = dragged_file_paths(sender);
             if paths.is_empty() {
                 // SAFETY: hands the non-file drag to WKWebView's own handler on the main thread.
@@ -274,8 +385,114 @@ define_class!(
             }
             handled
         }
+
+        // SAFETY: matches NSDraggingDestination's `concludeDragOperation:`: dragging info in, nothing out.
+        #[unsafe(method(concludeDragOperation:))]
+        fn conclude_drag_operation(&self, sender: Option<&ProtocolObject<dyn NSDraggingInfo>>) {
+            if self.ivars().conclude_with_window.replace(false) {
+                if let Some(sender) = sender {
+                    self.forward_conclude_drag(sender);
+                }
+                return;
+            }
+            // SAFETY: hands drag conclusion to WKWebView's own handler on the main thread.
+            let _: () = unsafe { msg_send![super(self), concludeDragOperation: sender] };
+        }
     }
 );
+
+impl TabWebView {
+    /// Whether the drag cursor sits over an app overlay floating above this page (such as the
+    /// artifact composer) that should receive external drops instead of the webview.
+    fn over_drop_passthrough(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
+        let Some(rect) = self.ivars().drop_passthrough.get() else {
+            return false;
+        };
+        // SAFETY: main thread, and `self` is live during AppKit drag dispatch.
+        let Some(parent) = (unsafe { self.superview() }) else {
+            return false;
+        };
+        let local = parent.convertPoint_fromView(sender.draggingLocation(), None);
+        let top_y = if parent.isFlipped() {
+            local.y
+        } else {
+            parent.bounds().size.height - local.y
+        };
+        point_in_passthrough(local.x, top_y, rect)
+    }
+
+    fn forward_dragging_entered(
+        &self,
+        sender: &ProtocolObject<dyn NSDraggingInfo>,
+    ) -> NSDragOperation {
+        let Some(window) = self.window() else {
+            return NSDragOperation::None;
+        };
+        // SAFETY: main thread, live NSWindow, selector checked before sending.
+        unsafe {
+            if window.respondsToSelector(sel!(draggingEntered:)) {
+                msg_send![&*window, draggingEntered: sender]
+            } else {
+                NSDragOperation::None
+            }
+        }
+    }
+
+    fn forward_dragging_updated(
+        &self,
+        sender: &ProtocolObject<dyn NSDraggingInfo>,
+    ) -> NSDragOperation {
+        let Some(window) = self.window() else {
+            return NSDragOperation::None;
+        };
+        // SAFETY: main thread, live NSWindow, selector checked before sending.
+        unsafe {
+            if window.respondsToSelector(sel!(draggingUpdated:)) {
+                msg_send![&*window, draggingUpdated: sender]
+            } else {
+                NSDragOperation::None
+            }
+        }
+    }
+
+    fn forward_dragging_exited(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) {
+        let Some(window) = self.window() else {
+            return;
+        };
+        // SAFETY: main thread, live NSWindow, selector checked before sending.
+        unsafe {
+            if window.respondsToSelector(sel!(draggingExited:)) {
+                let _: () = msg_send![&*window, draggingExited: sender];
+            }
+        }
+    }
+
+    fn forward_perform_drag(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> Bool {
+        let Some(window) = self.window() else {
+            return Bool::NO;
+        };
+        // SAFETY: main thread, live NSWindow, selector checked before sending.
+        unsafe {
+            if window.respondsToSelector(sel!(performDragOperation:)) {
+                msg_send![&*window, performDragOperation: sender]
+            } else {
+                Bool::NO
+            }
+        }
+    }
+
+    fn forward_conclude_drag(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) {
+        let Some(window) = self.window() else {
+            return;
+        };
+        // SAFETY: main thread, live NSWindow, selector checked before sending.
+        unsafe {
+            if window.respondsToSelector(sel!(concludeDragOperation:)) {
+                let _: () = msg_send![&*window, concludeDragOperation: sender];
+            }
+        }
+    }
+}
 
 /// WebKit gives a mouse's back and forward buttons to nobody, so the page hears
 /// them as DOM events, and one it leaves alone goes back or forward on release.
@@ -320,9 +537,7 @@ fn history_button(view: &TabWebView, event: &NSEvent, down: bool) -> bool {
 tab lets go of what it watches before it lets go of either of them. */
 impl Drop for NativeTab {
     fn drop(&mut self) {
-        let watched = [URL_KEY_PATH, TITLE_KEY_PATH, RESPONSIVE_KEY_PATH];
-        let count = if self.watches_responsiveness { 3 } else { 2 };
-        for key_path in watched.iter().take(count) {
+        for key_path in &self.watched {
             // SAFETY: `adopt` registered this observer for this key path, and the tab
             // still retains both the observer and the webview. Tabs live only on the
             // main thread.
@@ -454,6 +669,9 @@ pub fn open(
                 super(TabWebView::alloc(mtm).set_ivars(TabWebViewIvars {
                     events: events.clone(),
                     pending_drop: pending_drop.clone(),
+                    drop_passthrough: Cell::new(None),
+                    forwarding_to_window: Cell::new(false),
+                    conclude_with_window: Cell::new(false),
                 })),
                 initWithFrame: frame,
                 configuration: &*configuration
@@ -476,19 +694,20 @@ pub fn open(
     let navigation =
         TabNavigationDelegate::new(mtm, tab_id.clone(), events.clone(), download, pending_drop);
     let address_observer = AddressObserver::new(mtm, events.clone());
-    let watches_responsiveness = webview.respondsToSelector(sel!(_webProcessIsResponsive));
+    let mut watched = vec![URL_KEY_PATH, TITLE_KEY_PATH];
+    if webview.respondsToSelector(sel!(_webProcessIsResponsive)) {
+        watched.push(RESPONSIVE_KEY_PATH);
+    }
+    if webview.respondsToSelector(sel!(_isPlayingAudio)) {
+        watched.push(AUDIO_KEY_PATH);
+    }
     // SAFETY: main thread. WebKit holds delegates and observers weakly, so the tab keeps
     // them alive in TABS, and `Drop` removes the observers before letting go.
     unsafe {
         webview.setUIDelegate(Some(ProtocolObject::from_ref(&*delegate)));
         webview.setNavigationDelegate(Some(ProtocolObject::from_ref(&*navigation)));
         webview.setAllowsMagnification(true);
-        let watched: &[&str] = if watches_responsiveness {
-            &[URL_KEY_PATH, TITLE_KEY_PATH, RESPONSIVE_KEY_PATH]
-        } else {
-            &[URL_KEY_PATH, TITLE_KEY_PATH]
-        };
-        for key_path in watched {
+        for key_path in &watched {
             webview.addObserver_forKeyPath_options_context(
                 &address_observer,
                 &NSString::from_str(key_path),
@@ -509,7 +728,7 @@ pub fn open(
                 _delegate: delegate,
                 _navigation: navigation,
                 address_observer,
-                watches_responsiveness,
+                watched,
             },
         );
     });
@@ -697,6 +916,13 @@ define_class!(
                 self.ivars().events.health((!responsive).then_some(TabStall::Unresponsive));
                 return;
             }
+            if key_path.is_some_and(|path| path.to_string() == AUDIO_KEY_PATH) {
+                // SAFETY: `adopt` only watches this key path on a webview that answers
+                // `_isPlayingAudio`, which takes nothing and returns a BOOL.
+                let playing: bool = unsafe { msg_send![webview, _isPlayingAudio] };
+                self.ivars().events.audible(playing);
+                return;
+            }
             if key_path.is_some_and(|path| path.to_string() == TITLE_KEY_PATH) {
                 // SAFETY: `webview` is the observed view, alive for this call on the main thread.
                 let title = unsafe { webview.title() }.map(|title| title.to_string());
@@ -827,5 +1053,27 @@ mod tests {
                 .expect("the encoder thread finished"),
             None
         );
+    }
+
+    #[test]
+    fn drop_passthrough_matches_only_points_inside_a_non_empty_rect() {
+        let rect = (100.0, 500.0, 720.0, 110.0);
+        assert!(point_in_passthrough(100.0, 500.0, rect));
+        assert!(point_in_passthrough(460.0, 555.0, rect));
+        assert!(point_in_passthrough(820.0, 610.0, rect));
+        assert!(!point_in_passthrough(99.5, 555.0, rect));
+        assert!(!point_in_passthrough(820.5, 555.0, rect));
+        assert!(!point_in_passthrough(460.0, 499.5, rect));
+        assert!(!point_in_passthrough(460.0, 610.5, rect));
+        assert!(!point_in_passthrough(
+            100.0,
+            500.0,
+            (100.0, 500.0, 0.0, 110.0)
+        ));
+        assert!(!point_in_passthrough(
+            100.0,
+            500.0,
+            (100.0, 500.0, 720.0, 0.0)
+        ));
     }
 }

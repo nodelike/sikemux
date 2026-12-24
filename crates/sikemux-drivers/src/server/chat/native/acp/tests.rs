@@ -1,4 +1,5 @@
 use super::*;
+use crate::server::chat::native::session::RestartReason;
 use std::path::PathBuf;
 
 fn test_launch(provider: &str) -> ChatLaunch {
@@ -35,7 +36,6 @@ fn antigravity_supports_native_instructions_while_other_acp_agents_do_not() {
             Some("TOOLS"),
             &[
                 crate::server::gestures::PERSONALITY,
-                crate::server::gestures::CHAT_VISUALS,
                 antigravity::COLLISIONS,
             ],
             Some("BRIEF"),
@@ -43,9 +43,9 @@ fn antigravity_supports_native_instructions_while_other_acp_agents_do_not() {
         .as_deref()
         .map(|text| (
             text.contains("[gif:"),
-            text.contains("```mermaid"),
-            text.contains("ask_question"),
             text.contains("`trigger` (`action: \"add\""),
+            text.contains("`<artifacts>`/`brain/`"),
+            text.contains("`send_message` or `swarm`"),
         )),
         Some((true, true, true, true))
     );
@@ -58,6 +58,50 @@ fn antigravity_supports_native_instructions_while_other_acp_agents_do_not() {
         Some("TOOLS")
     );
     assert_eq!(Acp::antigravity_system_prompt(None, &[], None), None);
+}
+
+#[tokio::test]
+async fn reaction_gif_prompt_instruction_respects_sink_gifs_enabled() {
+    assert_eq!(
+        crate::server::gestures::prompt_lines(true),
+        &[crate::server::gestures::PERSONALITY]
+    );
+    assert!(crate::server::gestures::prompt_lines(false).is_empty());
+
+    let (driver, sink, _rx) = test_driver();
+    let launch = test_launch("antigravity");
+    let servers = vec![McpServer::Stdio(
+        agent_client_protocol::schema::v1::McpServerStdio::new(
+            crate::launch::tools::TOOLS_SERVER,
+            "/usr/bin/true",
+        ),
+    )];
+
+    sink.gifs.store(true, std::sync::atomic::Ordering::Relaxed);
+    let with_gifs = Acp::session_meta(&driver, &launch, &servers, None)
+        .and_then(|meta| meta.get("antigravity").cloned())
+        .and_then(|ag| {
+            ag.pointer("/systemPrompt/append")?
+                .as_str()
+                .map(str::to_owned)
+        })
+        .expect("system prompt append when gifs enabled");
+    assert!(with_gifs.contains("[gif:"));
+    assert!(with_gifs.contains("`trigger` (`action: \"add\""));
+
+    sink.gifs.store(false, std::sync::atomic::Ordering::Relaxed);
+    let without_gifs = Acp::session_meta(&driver, &launch, &servers, None)
+        .and_then(|meta| meta.get("antigravity").cloned())
+        .and_then(|ag| {
+            ag.pointer("/systemPrompt/append")?
+                .as_str()
+                .map(str::to_owned)
+        })
+        .expect("system prompt append when gifs disabled");
+    assert!(!without_gifs.contains("[gif:"));
+    assert!(!without_gifs.contains(crate::server::gestures::PERSONALITY));
+    assert!(without_gifs.contains("`trigger` (`action: \"add\""));
+    assert!(!without_gifs.contains("ask_question"));
 }
 
 #[test]
@@ -74,15 +118,35 @@ fn antigravity_compact_focus_keeps_rules_and_falls_back_when_empty() {
     let cut = antigravity_compact_focus(&huge);
     assert!(cut.ends_with(" [cut]"));
     assert!(cut.chars().count() <= ANTIGRAVITY_COMPACT_FOCUS_CHARS + 6);
+
+    let rules_and_open = "r".repeat(ANTIGRAVITY_COMPACT_FOCUS_CHARS + 2_000);
+    let latest = "So when are we getting the next nightly?";
+    let with_person = format!(
+        "{rules_and_open}\n\nThe person's messages, oldest first:\n- Earlier question\n- {latest}"
+    );
+    let focused = antigravity_compact_focus(&with_person);
+    assert!(
+        focused.contains(latest),
+        "antigravity_compact_focus must preserve the latest person message: {focused}"
+    );
+    assert!(
+        focused.chars().count() <= ANTIGRAVITY_COMPACT_FOCUS_CHARS,
+        "antigravity_compact_focus exceeded cap: {}",
+        focused.chars().count()
+    );
 }
 
 struct StubSink {
     ended: Mutex<Vec<(u64, TurnEnd)>>,
+    called: Mutex<Vec<u64>>,
     compacted: Mutex<Vec<u64>>,
     updates: Mutex<Vec<Value>>,
     questions: Mutex<Vec<Value>>,
     work_started: Mutex<usize>,
     after_compact: Mutex<Option<String>>,
+    gifs: std::sync::atomic::AtomicBool,
+    account_moved: std::sync::atomic::AtomicBool,
+    keep: Mutex<String>,
     done: tokio::sync::Notify,
 }
 
@@ -90,11 +154,15 @@ impl StubSink {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             ended: Mutex::new(Vec::new()),
+            called: Mutex::new(Vec::new()),
             compacted: Mutex::new(Vec::new()),
             updates: Mutex::new(Vec::new()),
             questions: Mutex::new(Vec::new()),
             work_started: Mutex::new(0),
             after_compact: Mutex::new(None),
+            gifs: std::sync::atomic::AtomicBool::new(true),
+            account_moved: std::sync::atomic::AtomicBool::new(false),
+            keep: Mutex::new(String::new()),
             done: tokio::sync::Notify::new(),
         })
     }
@@ -136,12 +204,14 @@ impl super::super::session::Told for StubSink {
     }
     fn compaction_over(&self) {}
     fn keep_list(&self) -> String {
-        String::new()
+        self.keep.locked().clone()
     }
     fn after_compaction(&self) -> Option<String> {
         self.after_compact.locked().clone()
     }
-    fn called(&self, _context: u64) {}
+    fn called(&self, context: u64) {
+        self.called.locked().push(context);
+    }
     fn compacted(&self, context: u64) {
         self.compacted.locked().push(context);
     }
@@ -158,7 +228,8 @@ impl super::super::session::SinkPort for StubSink {
         false
     }
     fn account_moved(&self) -> bool {
-        false
+        self.account_moved
+            .load(std::sync::atomic::Ordering::Acquire)
     }
     fn running(&self) -> bool {
         true
@@ -199,6 +270,9 @@ impl super::super::session::SinkPort for StubSink {
     fn hold(&self, _request: Value, _kept: Value, _respond: Respond) {}
     fn telling(&self) -> &Telling {
         self
+    }
+    fn gifs_enabled(&self) -> bool {
+        self.gifs.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -404,9 +478,8 @@ async fn antigravity_non_cancel_error_still_refuses_immediately() {
 }
 
 #[tokio::test]
-async fn antigravity_mid_turn_150k_cap_waits_for_tool_completion_then_compacts_and_resumes() {
+async fn antigravity_mid_turn_usage_over_cap_never_cancels_parallel_tools_or_injects_compact() {
     let (mut driver, sink, mut rx) = test_driver();
-    *sink.after_compact.locked() = Some("Rules:\n- #1 Keep tests green.".to_owned());
     {
         let mut turns = driver.turns.locked();
         turns.prompted = 1;
@@ -414,245 +487,42 @@ async fn antigravity_mid_turn_150k_cap_waits_for_tool_completion_then_compacts_a
         turns.native_compact = true;
         turns.session_id = "ses-cap".to_owned();
         turns.context_window = 1_000_000;
-        turns.next_compact_at = turns.compact_threshold();
     }
     driver
-        .send_prompt(1, json!({ "sessionId": "ses-cap", "prompt": ["work"] }))
+        .send_prompt(
+            1,
+            json!({ "sessionId": "ses-cap", "prompt": ["So when are we getting the next nightly?"] }),
+        )
         .expect("initial prompt");
     let initial = rx.recv().await.expect("initial session/prompt");
 
-    // 149K on a 1M model stays below the 150K cap.
-    driver.message(json!({
-        "jsonrpc": "2.0",
-        "method": CLIENT_METHOD_NAMES.session_update,
-        "params": {
-            "sessionId": "ses-cap",
-            "update": {
-                "sessionUpdate": "usage_update",
-                "used": 149_000,
-                "size": 1_000_000
+    // Start a parallel batch of tools (run_command + 2x trigger_add).
+    for (id, name) in [
+        ("tc-cmd", "run_command"),
+        ("tc-trig-1", "trigger_add"),
+        ("tc-trig-2", "trigger_add"),
+    ] {
+        driver.message(json!({
+            "jsonrpc": "2.0",
+            "method": CLIENT_METHOD_NAMES.session_update,
+            "params": {
+                "sessionId": "ses-cap",
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": id,
+                    "status": "in_progress",
+                    "name": name
+                }
             }
-        }
-    }));
-    assert_eq!(driver.turns.locked().mid_turn_compact, MidTurnCompact::Idle);
-
-    // Tool call is in progress when usage crosses the 150K cap: must NOT cancel mid-tool.
-    driver.message(json!({
-        "jsonrpc": "2.0",
-        "method": CLIENT_METHOD_NAMES.session_update,
-        "params": {
-            "sessionId": "ses-cap",
-            "update": {
-                "sessionUpdate": "tool_call",
-                "toolCallId": "tc-1",
-                "status": "in_progress",
-                "name": "run_command"
-            }
-        }
-    }));
-    driver.message(json!({
-        "jsonrpc": "2.0",
-        "method": CLIENT_METHOD_NAMES.session_update,
-        "params": {
-            "sessionId": "ses-cap",
-            "update": {
-                "sessionUpdate": "usage_update",
-                "used": 156_000,
-                "size": 1_000_000
-            }
-        }
-    }));
-    assert!(
-        tokio::time::timeout(Duration::from_millis(80), rx.recv())
-            .await
-            .is_err(),
-        "must not cancel while tool call tc-1 is still running"
-    );
-    assert_eq!(
-        driver.turns.locked().mid_turn_compact,
-        MidTurnCompact::Pending
-    );
-
-    // Once tc-1 completes, the driver hits a clean step boundary and pauses with session/cancel.
-    driver.message(json!({
-        "jsonrpc": "2.0",
-        "method": CLIENT_METHOD_NAMES.session_update,
-        "params": {
-            "sessionId": "ses-cap",
-            "update": {
-                "sessionUpdate": "tool_call_update",
-                "toolCallId": "tc-1",
-                "status": "completed"
-            }
-        }
-    }));
-    let cancel = tokio::time::timeout(Duration::from_secs(1), rx.recv())
-        .await
-        .expect("session/cancel sent")
-        .expect("cancel payload");
-    assert_eq!(cancel["method"], AGENT_METHOD_NAMES.session_cancel);
-    assert!(sink.ended.locked().is_empty());
-
-    // The paused prompt returns cancelled -> driver runs /compact without ending the turn.
-    driver.message(json!({
-        "jsonrpc": "2.0",
-        "id": initial["id"],
-        "result": { "stopReason": "cancelled" }
-    }));
-    let compact_req = tokio::time::timeout(Duration::from_secs(1), rx.recv())
-        .await
-        .expect("/compact sent")
-        .expect("compact payload");
-    assert_eq!(compact_req["method"], AGENT_METHOD_NAMES.session_prompt);
-    let compact_text = compact_req["params"]["prompt"][0]["text"]
-        .as_str()
-        .expect("compact text");
-    assert!(compact_text.starts_with("/compact "), "{compact_text}");
-    assert!(sink.ended.locked().is_empty());
-
-    // Antigravity reports compacted context size and finishes /compact.
-    driver.message(json!({
-        "jsonrpc": "2.0",
-        "method": CLIENT_METHOD_NAMES.session_update,
-        "params": {
-            "sessionId": "ses-cap",
-            "update": {
-                "sessionUpdate": "usage_update",
-                "used": 22_000,
-                "size": 1_000_000
-            }
-        }
-    }));
-    driver.message(json!({
-        "jsonrpc": "2.0",
-        "id": compact_req["id"],
-        "result": { "stopReason": "end_turn" }
-    }));
-
-    // Driver records compaction and seamlessly resumes the same logical turn with rules.
-    let resume_req = tokio::time::timeout(Duration::from_secs(1), rx.recv())
-        .await
-        .expect("continuation prompt sent")
-        .expect("resume payload");
-    assert_eq!(resume_req["method"], AGENT_METHOD_NAMES.session_prompt);
-    let resume_text = resume_req["params"]["prompt"][0]["text"]
-        .as_str()
-        .expect("resume text");
-    assert!(resume_text.contains("Keep tests green"), "{resume_text}");
-    assert!(resume_text.contains(MID_TURN_CONTINUE), "{resume_text}");
-    assert_eq!(*sink.compacted.locked(), vec![22_000]);
-    assert!(sink.ended.locked().is_empty());
-
-    // Resumed turn finishes normally and closes turn 1 once.
-    driver.message(json!({
-        "jsonrpc": "2.0",
-        "id": resume_req["id"],
-        "result": { "stopReason": "end_turn" }
-    }));
-    let (turn, end) = tokio::time::timeout(Duration::from_secs(1), sink.next_end())
-        .await
-        .expect("turn ends");
-    assert_eq!(turn, 1);
-    assert!(matches!(end, TurnEnd::Completed(_)));
-}
-
-#[tokio::test]
-async fn antigravity_mid_turn_compact_does_not_loop_when_post_compact_stays_high() {
-    let mut turns = Turns {
-        prompted: 1,
-        unanswered: 1,
-        native_compact: true,
-        session_id: "ses-high".to_owned(),
-        context_window: 200_000,
-        next_compact_at: crate::server::chat::cap::ANTIGRAVITY_AUTO_COMPACT,
-        ..Turns::default()
-    };
-    assert!(!turns.mid_turn_compact_due(149_999));
-    assert!(turns.mid_turn_compact_due(150_000));
-
-    // Simulate post-compact usage staying at 155K on a 200K model: next trigger bumps by 30K step.
-    turns.next_compact_at = turns
-        .compact_threshold()
-        .max(155_000 + turns.compact_step());
-    assert!(!turns.mid_turn_compact_due(160_000));
-    assert!(!turns.mid_turn_compact_due(184_999));
-    assert!(turns.mid_turn_compact_due(185_000));
-
-    // 1M window caps at 150K with 30K backoff step so long-context sessions stay lean.
-    turns.context_window = 1_000_000;
-    turns.next_compact_at = turns.compact_threshold();
-    assert!(!turns.mid_turn_compact_due(149_999));
-    assert!(turns.mid_turn_compact_due(150_000));
-    turns.next_compact_at = turns
-        .compact_threshold()
-        .max(155_000 + turns.compact_step());
-    assert!(!turns.mid_turn_compact_due(184_999));
-    assert!(turns.mid_turn_compact_due(185_000));
-
-    // Smaller windows scale proportionally.
-    turns.context_window = 128_000;
-    turns.next_compact_at = turns.compact_threshold();
-    assert!(!turns.mid_turn_compact_due(95_999));
-    assert!(turns.mid_turn_compact_due(96_000));
-
-    // Reaching max compactions stops further mid-turn triggers.
-    turns.mid_turn_compactions = crate::server::chat::cap::ANTIGRAVITY_MAX_MID_TURN_COMPACTIONS;
-    assert!(!turns.mid_turn_compact_due(300_000));
-}
-
-#[tokio::test]
-async fn antigravity_mid_turn_compact_preserves_in_compact_continuation_without_extra_prompt() {
-    let (mut driver, sink, mut rx) = test_driver();
-    *sink.after_compact.locked() = Some("Keep tests green".to_owned());
-    {
-        let mut turns = driver.turns.locked();
-        turns.prompted = 1;
-        turns.unanswered = 1;
-        turns.native_compact = true;
-        turns.session_id = "ses-cont".to_owned();
-        turns.context_window = 1_000_000;
-        turns.next_compact_at = turns.compact_threshold();
+        }));
     }
-    driver
-        .send_prompt(1, json!({ "sessionId": "ses-cont", "prompt": ["work"] }))
-        .expect("initial prompt");
-    let initial = rx.recv().await.expect("initial session/prompt");
 
+    // Mid-turn usage crosses the 150K cap while tools are running.
     driver.message(json!({
         "jsonrpc": "2.0",
         "method": CLIENT_METHOD_NAMES.session_update,
         "params": {
-            "sessionId": "ses-cont",
-            "update": {
-                "sessionUpdate": "usage_update",
-                "used": 156_000,
-                "size": 1_000_000
-            }
-        }
-    }));
-    let cancel = tokio::time::timeout(Duration::from_secs(1), rx.recv())
-        .await
-        .expect("session/cancel sent")
-        .expect("cancel payload");
-    assert_eq!(cancel["method"], AGENT_METHOD_NAMES.session_cancel);
-
-    driver.message(json!({
-        "jsonrpc": "2.0",
-        "id": initial["id"],
-        "result": { "stopReason": "cancelled" }
-    }));
-    let compact_req = tokio::time::timeout(Duration::from_secs(1), rx.recv())
-        .await
-        .expect("/compact sent")
-        .expect("compact payload");
-    assert_eq!(compact_req["method"], AGENT_METHOD_NAMES.session_prompt);
-
-    // Antigravity runs the rest of the task and emits its final report inside /compact itself.
-    driver.message(json!({
-        "jsonrpc": "2.0",
-        "method": CLIENT_METHOD_NAMES.session_update,
-        "params": {
-            "sessionId": "ses-cont",
+            "sessionId": "ses-cap",
             "update": {
                 "sessionUpdate": "usage_update",
                 "used": 165_000,
@@ -660,252 +530,182 @@ async fn antigravity_mid_turn_compact_preserves_in_compact_continuation_without_
             }
         }
     }));
-    driver.message(json!({
-        "jsonrpc": "2.0",
-        "method": CLIENT_METHOD_NAMES.session_update,
-        "params": {
-            "sessionId": "ses-cont",
-            "update": {
-                "sessionUpdate": "tool_call",
-                "toolCallId": "tc-post",
-                "status": "in_progress",
-                "name": "read_file"
+
+    // Even as every tool completes and hits a step boundary, Antigravity must NOT receive
+    // session/cancel or /compact mid-turn.
+    for id in ["tc-cmd", "tc-trig-1", "tc-trig-2"] {
+        driver.message(json!({
+            "jsonrpc": "2.0",
+            "method": CLIENT_METHOD_NAMES.session_update,
+            "params": {
+                "sessionId": "ses-cap",
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": id,
+                    "status": "completed"
+                }
             }
-        }
-    }));
+        }));
+    }
+
+    // Another high usage update at a clean boundary with zero tools running still must not
+    // interrupt the active turn.
     driver.message(json!({
         "jsonrpc": "2.0",
         "method": CLIENT_METHOD_NAMES.session_update,
         "params": {
-            "sessionId": "ses-cont",
-            "update": {
-                "sessionUpdate": "agent_message_chunk",
-                "content": { "type": "text", "text": "Both PRs are open and verified." }
-            }
-        }
-    }));
-    driver.message(json!({
-        "jsonrpc": "2.0",
-        "method": CLIENT_METHOD_NAMES.session_update,
-        "params": {
-            "sessionId": "ses-cont",
+            "sessionId": "ses-cap",
             "update": {
                 "sessionUpdate": "usage_update",
-                "used": 28_000,
+                "used": 172_000,
                 "size": 1_000_000
             }
         }
     }));
-    driver.message(json!({
-        "jsonrpc": "2.0",
-        "id": compact_req["id"],
-        "result": { "stopReason": "end_turn" }
-    }));
-
-    // Turn 1 ends directly with the in-/compact report preserved and no redundant resume prompt.
-    let (turn, end) = tokio::time::timeout(Duration::from_secs(1), sink.next_end())
-        .await
-        .expect("turn ends");
-    assert_eq!(turn, 1);
-    assert!(matches!(end, TurnEnd::Completed(_)));
-    assert_eq!(*sink.compacted.locked(), vec![28_000]);
-    assert_eq!(*sink.work_started.locked(), 0);
     assert!(
-        sink.updates
-            .locked()
-            .iter()
-            .any(|u| u.pointer("/content/text").and_then(Value::as_str)
-                == Some("Both PRs are open and verified.")),
-        "final report emitted during /compact must not be dropped"
-    );
-    assert!(
-        tokio::time::timeout(Duration::from_millis(80), rx.recv())
+        tokio::time::timeout(Duration::from_millis(350), rx.recv())
             .await
             .is_err(),
-        "must not send redundant MID_TURN_CONTINUE prompt when /compact already continued"
+        "must never send session/cancel or /compact mid-turn"
     );
-}
+    assert!(!driver.turns.locked().compacting);
+    assert!(sink.ended.locked().is_empty());
 
-#[tokio::test]
-async fn antigravity_mid_turn_compact_survives_core_handover_without_hiding_updates_or_sticking() {
-    let (mut driver, _old_sink, mut old_rx) = test_driver();
-    {
-        let mut turns = driver.turns.locked();
-        turns.prompted = 1;
-        turns.unanswered = 1;
-        turns.native_compact = true;
-        turns.session_id = "ses-handover".to_owned();
-        turns.context_window = 1_000_000;
-        turns.next_compact_at = turns.compact_threshold();
-    }
-    driver
-        .send_prompt(
-            1,
-            json!({ "sessionId": "ses-handover", "prompt": ["work"] }),
-        )
-        .expect("initial prompt");
-    let initial = old_rx.recv().await.expect("initial session/prompt");
-
+    // The assistant emits its visible reply and ends the turn cleanly.
     driver.message(json!({
         "jsonrpc": "2.0",
         "method": CLIENT_METHOD_NAMES.session_update,
         "params": {
-            "sessionId": "ses-handover",
+            "sessionId": "ses-cap",
             "update": {
-                "sessionUpdate": "usage_update",
-                "used": 156_000,
-                "size": 1_000_000
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Next nightly builds at 00:00 UTC." }
             }
         }
     }));
-    let cancel = tokio::time::timeout(Duration::from_secs(1), old_rx.recv())
-        .await
-        .expect("session/cancel sent")
-        .expect("cancel payload");
-    assert_eq!(cancel["method"], AGENT_METHOD_NAMES.session_cancel);
-
     driver.message(json!({
         "jsonrpc": "2.0",
         "id": initial["id"],
-        "result": { "stopReason": "cancelled" }
+        "result": { "stopReason": "end_turn" }
     }));
-    let compact_req = tokio::time::timeout(Duration::from_secs(1), old_rx.recv())
+
+    let (turn, end) = tokio::time::timeout(Duration::from_secs(1), sink.next_end())
         .await
-        .expect("/compact sent")
-        .expect("compact payload");
-    assert_eq!(compact_req["method"], AGENT_METHOD_NAMES.session_prompt);
+        .expect("turn ends cleanly");
+    assert_eq!(turn, 1);
+    assert!(matches!(end, TurnEnd::Completed(_)));
+    assert_eq!(*sink.called.locked(), vec![165_000, 172_000]);
+    assert!(sink
+        .updates
+        .locked()
+        .iter()
+        .any(|u| u.pointer("/content/text").and_then(Value::as_str)
+            == Some("Next nightly builds at 00:00 UTC.")));
+}
 
-    // Simulate core handover while /compact is still in flight.
-    let rpc_state = driver.rpc.state();
-    assert!(
-        rpc_state
-            .waiting
-            .iter()
-            .any(|(_, purpose)| *purpose == Purpose::MidTurnCompact(1)),
-        "in-flight mid-turn /compact must carry Purpose::MidTurnCompact across handover"
-    );
-    let frozen_turns = serde_json::to_value(&*driver.turns.locked()).expect("serialize turns");
-    let frozen_rpc = serde_json::to_value(&rpc_state).expect("serialize rpc");
-    drop(driver);
+#[tokio::test]
+async fn antigravity_idle_compact_suppresses_late_compact_ack_and_never_starts_unprompted_turn() {
+    let (mut driver, sink, mut rx) = test_driver();
+    {
+        let mut turns = driver.turns.locked();
+        turns.native_compact = true;
+        turns.session_id = "ses-idle".to_owned();
+        turns.compacting = true;
+    }
+    driver
+        .rpc
+        .send_for(
+            AGENT_METHOD_NAMES.session_prompt,
+            json!({ "sessionId": "ses-idle", "prompt": [{ "type": "text", "text": "/compact" }] }),
+            Purpose::Compact(0),
+        )
+        .expect("compact request sent");
+    let compact_req = rx.recv().await.expect("compact rpc");
 
-    let mut restored_turns: Turns =
-        serde_json::from_value(frozen_turns).expect("deserialize turns");
-    let restored_rpc: RpcState = serde_json::from_value(frozen_rpc).expect("deserialize rpc");
-    let reconciled = reconcile_adopted_turns(&mut restored_turns, &restored_rpc.waiting, true);
-    assert!(!reconciled.stale_compacting);
-    assert!(reconciled.resume_mid_turn_compact.is_none());
-    assert!(reconciled.orphaned_turn.is_none());
-    assert!(!restored_turns.hides_updates());
-
-    let (writer, _new_rx) = Writer::test_pipe();
-    let new_sink = StubSink::new();
-    let mut adopted = Driver {
-        rpc: Rpc::restored(writer, restored_rpc),
-        sink: Sink::new(new_sink.clone()),
-        turns: Arc::new(Mutex::new(restored_turns)),
-        servers: Arc::from([]),
-        compact: COMPACT,
-        free_models: false,
-        antigravity: true,
-        account_config: None,
-        subagents: Default::default(),
-        gateway_calls: Arc::default(),
-        asked_questions: Arc::default(),
-    };
-
-    // Tool calls and messages arriving after core takeover must remain visible.
-    adopted.message(json!({
+    // In-flight compaction ack is hidden while compacting.
+    driver.message(json!({
         "jsonrpc": "2.0",
         "method": CLIENT_METHOD_NAMES.session_update,
         "params": {
-            "sessionId": "ses-handover",
-            "update": {
-                "sessionUpdate": "tool_call",
-                "toolCallId": "tc-after-takeover",
-                "status": "in_progress",
-                "name": "git_commit"
-            }
-        }
-    }));
-    adopted.message(json!({
-        "jsonrpc": "2.0",
-        "method": CLIENT_METHOD_NAMES.session_update,
-        "params": {
-            "sessionId": "ses-handover",
+            "sessionId": "ses-idle",
             "update": {
                 "sessionUpdate": "agent_message_chunk",
-                "content": { "type": "text", "text": "Committed and pushed." }
+                "content": { "type": "text", "text": "Context compacted. Ready for the next instruction." }
             }
         }
     }));
-    adopted.message(json!({
-        "jsonrpc": "2.0",
-        "method": CLIENT_METHOD_NAMES.session_update,
-        "params": {
-            "sessionId": "ses-handover",
-            "update": {
-                "sessionUpdate": "usage_update",
-                "used": 26_000,
-                "size": 1_000_000
-            }
-        }
-    }));
-    assert!(
-        new_sink
-            .updates
-            .locked()
-            .iter()
-            .any(|u| u["toolCallId"] == "tc-after-takeover"),
-        "tool calls after takeover must not be hidden"
-    );
-    assert!(
-        new_sink
-            .updates
-            .locked()
-            .iter()
-            .any(|u| u.pointer("/content/text").and_then(Value::as_str)
-                == Some("Committed and pushed.")),
-        "messages after takeover must not be hidden"
-    );
-
-    // When agy finishes /compact after takeover, turn 1 must complete instead of sticking.
-    adopted.message(json!({
+    driver.message(json!({
         "jsonrpc": "2.0",
         "id": compact_req["id"],
         "result": { "stopReason": "end_turn" }
     }));
-    let (turn, end) = tokio::time::timeout(Duration::from_secs(1), new_sink.next_end())
-        .await
-        .expect("turn ends after adopted /compact completes");
-    assert_eq!(turn, 1);
-    assert!(matches!(end, TurnEnd::Completed(_)));
-    assert_eq!(*new_sink.compacted.locked(), vec![26_000]);
-    assert!(!adopted.turns.locked().compacting);
+
+    // Late streamed compaction ack arriving right after the JSON-RPC response must also be dropped
+    // and must never start an unprompted turn or emit a spurious parent report.
+    driver.message(json!({
+        "jsonrpc": "2.0",
+        "method": CLIENT_METHOD_NAMES.session_update,
+        "params": {
+            "sessionId": "ses-idle",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Context compacted." }
+            }
+        }
+    }));
+    driver.message(json!({
+        "jsonrpc": "2.0",
+        "method": CLIENT_METHOD_NAMES.session_update,
+        "params": {
+            "sessionId": "ses-idle",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": " Ready for the next instruction." }
+            }
+        }
+    }));
+    driver.message(json!({
+        "jsonrpc": "2.0",
+        "method": CLIENT_METHOD_NAMES.session_update,
+        "params": {
+            "sessionId": "ses-idle",
+            "update": {
+                "sessionUpdate": "usage_update",
+                "used": 18_000,
+                "size": 1_000_000
+            }
+        }
+    }));
+
+    assert_eq!(*sink.work_started.locked(), 0);
+    assert!(
+        !sink.updates.locked().iter().any(|u| {
+            u.pointer("/content/text")
+                .and_then(Value::as_str)
+                .is_some_and(|text| text.contains("Context compacted"))
+        }),
+        "late compaction ack must never enter chat feed"
+    );
 }
 
 #[test]
 fn adopted_stale_compacting_without_waiting_request_clears_and_ends_orphaned_turn() {
     let mut idle_turns = Turns {
         compacting: true,
-        mid_turn_compact: MidTurnCompact::Idle,
         session_id: "ses-old".to_owned(),
         ..Turns::default()
     };
     assert!(idle_turns.hides_updates());
     let adopted = reconcile_adopted_turns(&mut idle_turns, &[], false);
     assert!(adopted.stale_compacting);
-    assert!(adopted.resume_mid_turn_compact.is_none());
     assert!(adopted.orphaned_turn.is_none());
     assert!(!idle_turns.compacting);
     assert!(!idle_turns.hides_updates());
 
-    // Matches a pre-fix mid-turn /compact handover: running=true, compacting=true,
-    // mid_turn_compact=Idle, unanswered=0, waiting=[]. Must not leave working stuck forever.
     let mut wedged = Turns {
         prompted: 1,
         unanswered: 0,
         compacting: true,
-        mid_turn_compact: MidTurnCompact::Idle,
         steered_during_compact: vec![
             BufferedSteer {
                 text: "Done".to_owned(),
@@ -921,7 +721,6 @@ fn adopted_stale_compacting_without_waiting_request_clears_and_ends_orphaned_tur
     };
     let adopted = reconcile_adopted_turns(&mut wedged, &[], true);
     assert!(adopted.stale_compacting);
-    assert!(adopted.resume_mid_turn_compact.is_none());
     assert!(matches!(
         adopted.orphaned_turn,
         Some((1, TurnEnd::Refused(_)))
@@ -929,189 +728,17 @@ fn adopted_stale_compacting_without_waiting_request_clears_and_ends_orphaned_tur
     assert!(!wedged.compacting);
     assert!(wedged.steered_during_compact.is_empty());
 
-    // When a steer prompt is already waiting for the turn, clearing stale Compacting must
-    // keep the turn alive instead of resuming /compact or ending the turn.
-    let mut steered = Turns {
+    let mut active_prompt = Turns {
         prompted: 1,
         unanswered: 1,
         compacting: true,
-        mid_turn_compact: MidTurnCompact::Compacting { turn: 1 },
-        mid_turn_compact_continued: true,
-        session_id: "ses-steered".to_owned(),
+        session_id: "ses-active".to_owned(),
         ..Turns::default()
     };
-    let adopted = reconcile_adopted_turns(&mut steered, &[(7, Purpose::Prompt(1))], true);
+    let adopted = reconcile_adopted_turns(&mut active_prompt, &[(7, Purpose::Prompt(1))], true);
     assert!(adopted.stale_compacting);
-    assert!(adopted.resume_mid_turn_compact.is_none());
     assert!(adopted.orphaned_turn.is_none());
-    assert_eq!(steered.mid_turn_compact, MidTurnCompact::Idle);
-    assert!(!steered.compacting);
-}
-
-#[tokio::test]
-async fn antigravity_steers_live_after_mid_turn_compact_continues() {
-    let (mut driver, sink, mut rx) = test_driver();
-    {
-        let mut turns = driver.turns.locked();
-        turns.prompted = 1;
-        turns.unanswered = 1;
-        turns.native_compact = true;
-        turns.session_id = "ses-steer-compact".to_owned();
-        turns.context_window = 1_000_000;
-        turns.next_compact_at = turns.compact_threshold();
-    }
-    driver
-        .send_prompt(
-            1,
-            json!({ "sessionId": "ses-steer-compact", "prompt": ["work"] }),
-        )
-        .expect("initial prompt");
-    let initial = rx.recv().await.expect("initial session/prompt");
-
-    driver.message(json!({
-        "jsonrpc": "2.0",
-        "method": CLIENT_METHOD_NAMES.session_update,
-        "params": {
-            "sessionId": "ses-steer-compact",
-            "update": { "sessionUpdate": "usage_update", "used": 156_000, "size": 1_000_000 }
-        }
-    }));
-    let _cancel = tokio::time::timeout(Duration::from_secs(1), rx.recv())
-        .await
-        .expect("cancel")
-        .expect("cancel payload");
-    driver.message(json!({
-        "jsonrpc": "2.0",
-        "id": initial["id"],
-        "result": { "stopReason": "cancelled" }
-    }));
-    let compact_req = tokio::time::timeout(Duration::from_secs(1), rx.recv())
-        .await
-        .expect("/compact sent")
-        .expect("compact payload");
-    assert_eq!(compact_req["method"], AGENT_METHOD_NAMES.session_prompt);
-
-    // Steer arriving BEFORE checkpoint finishes is buffered, not sent immediately.
-    let buffered = driver
-        .steer_into_turn(
-            "ses-steer-compact",
-            false,
-            false,
-            Prompt {
-                message_id: None,
-                text: "OTP: 111111".to_owned(),
-                paths: Vec::new(),
-                context: Vec::new(),
-                letter: true,
-                resent: false,
-            },
-        )
-        .expect("buffered steer");
-    assert_eq!(buffered, Steered::Injected);
-    assert!(
-        tokio::time::timeout(Duration::from_millis(50), rx.recv())
-            .await
-            .is_err(),
-        "steer during checkpoint must wait until continuation begins"
-    );
-
-    // Once agy starts continuing inside /compact, the buffered steer is flushed live.
-    driver.message(json!({
-        "jsonrpc": "2.0",
-        "method": CLIENT_METHOD_NAMES.session_update,
-        "params": {
-            "sessionId": "ses-steer-compact",
-            "update": {
-                "sessionUpdate": "agent_thought_chunk",
-                "content": { "type": "text", "text": "Continuing task..." }
-            }
-        }
-    }));
-    let flushed_req = tokio::time::timeout(Duration::from_secs(1), rx.recv())
-        .await
-        .expect("buffered steer flushed on continuation")
-        .expect("flushed payload");
-    assert_eq!(flushed_req["method"], AGENT_METHOD_NAMES.session_prompt);
-    assert_eq!(
-        flushed_req
-            .pointer("/params/prompt/0/text")
-            .and_then(Value::as_str),
-        Some("OTP: 111111")
-    );
-
-    // Post-compaction usage arrives, then a second steer arrives live while /compact is
-    // settling.
-    driver.message(json!({
-        "jsonrpc": "2.0",
-        "method": CLIENT_METHOD_NAMES.session_update,
-        "params": {
-            "sessionId": "ses-steer-compact",
-            "update": { "sessionUpdate": "usage_update", "used": 24_000, "size": 1_000_000 }
-        }
-    }));
-    let live = driver
-        .steer_into_turn(
-            "ses-steer-compact",
-            false,
-            false,
-            Prompt {
-                message_id: None,
-                text: "STOP browsing".to_owned(),
-                paths: Vec::new(),
-                context: Vec::new(),
-                letter: true,
-                resent: false,
-            },
-        )
-        .expect("live steer");
-    assert_eq!(live, Steered::Injected);
-    let live_req = tokio::time::timeout(Duration::from_secs(1), rx.recv())
-        .await
-        .expect("second steer sent immediately")
-        .expect("live steer payload");
-    assert_eq!(
-        live_req
-            .pointer("/params/prompt/0/text")
-            .and_then(Value::as_str),
-        Some("STOP browsing")
-    );
-
-    // Earlier /compact RPC resolves with cancelled because steers superseded it: must NOT end
-    // the turn prematurely, must record compacted(24_000), and must clear compacting.
-    driver.message(json!({
-        "jsonrpc": "2.0",
-        "id": compact_req["id"],
-        "result": { "stopReason": "cancelled" }
-    }));
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert!(
-        sink.ended.locked().is_empty(),
-        "turn must stay open for live steers"
-    );
-    assert_eq!(*sink.compacted.locked(), vec![24_000]);
-    assert!(!driver.turns.locked().compacting);
-    assert_eq!(driver.turns.locked().mid_turn_compact, MidTurnCompact::Idle);
-
-    // First steer prompt superseded by second steer prompt: still does not end turn.
-    driver.message(json!({
-        "jsonrpc": "2.0",
-        "id": flushed_req["id"],
-        "result": { "stopReason": "cancelled" }
-    }));
-    tokio::time::sleep(Duration::from_millis(30)).await;
-    assert!(sink.ended.locked().is_empty());
-
-    // Final steer prompt finishes: turn 1 ends cleanly once.
-    driver.message(json!({
-        "jsonrpc": "2.0",
-        "id": live_req["id"],
-        "result": { "stopReason": "end_turn" }
-    }));
-    let (turn, end) = tokio::time::timeout(Duration::from_secs(1), sink.next_end())
-        .await
-        .expect("turn ends once final steer completes");
-    assert_eq!(turn, 1);
-    assert!(matches!(end, TurnEnd::Completed(_)));
+    assert!(!active_prompt.compacting);
 }
 
 #[tokio::test]
@@ -1133,14 +760,13 @@ async fn antigravity_drops_live_user_message_chunk_echoes_while_keeping_session_
     assert_eq!(sink.updates.locked().len(), 1);
     sink.updates.locked().clear();
 
-    // Once the session is open, live Antigravity user_message_chunk echoes (such as steered
-    // trigger XML and /compact instructions) must never leak into the transcript.
+    // Once the session is open, live Antigravity user_message_chunk echoes must never leak into
+    // the transcript.
     {
         let mut turns = driver.turns.locked();
         turns.session_id = "ses-live".to_owned();
         turns.prompted = 1;
-        turns.compacting = true;
-        turns.mid_turn_compact = MidTurnCompact::Compacting { turn: 1 };
+        turns.unanswered = 1;
     }
     driver.message(json!({
         "jsonrpc": "2.0",
@@ -1162,233 +788,14 @@ async fn antigravity_drops_live_user_message_chunk_echoes_while_keeping_session_
         "params": {
             "sessionId": "ses-live",
             "update": {
-                "sessionUpdate": "user_message_chunk",
-                "content": {
-                    "type": "text",
-                    "text": " Sikemux keeps the record of this chat. In the summary, keep..."
-                }
-            }
-        }
-    }));
-    assert!(
-        sink.updates.locked().is_empty(),
-        "live Antigravity user_message_chunk echoes must be dropped during mid-turn compact"
-    );
-
-    // Assistant output during mid-turn compact still flows through, while post-compact live
-    // user_message_chunk echoes stay dropped.
-    driver.message(json!({
-        "jsonrpc": "2.0",
-        "method": CLIENT_METHOD_NAMES.session_update,
-        "params": {
-            "sessionId": "ses-live",
-            "update": {
                 "sessionUpdate": "agent_message_chunk",
                 "content": { "type": "text", "text": "Continuing work." }
-            }
-        }
-    }));
-    {
-        let mut turns = driver.turns.locked();
-        turns.compacting = false;
-        turns.mid_turn_compact = MidTurnCompact::Idle;
-        turns.unanswered = 1;
-    }
-    driver.message(json!({
-        "jsonrpc": "2.0",
-        "method": CLIENT_METHOD_NAMES.session_update,
-        "params": {
-            "sessionId": "ses-live",
-            "update": {
-                "sessionUpdate": "user_message_chunk",
-                "content": { "type": "text", "text": "steered user echo" }
             }
         }
     }));
     let updates = sink.updates.locked();
     assert_eq!(updates.len(), 1);
     assert_eq!(updates[0]["sessionUpdate"], "agent_message_chunk");
-}
-
-#[tokio::test]
-async fn antigravity_buffers_and_flushes_steered_prompt_with_paths_and_context_during_compact() {
-    let (mut driver, sink, mut rx) = test_driver();
-    {
-        let mut turns = driver.turns.locked();
-        turns.prompted = 1;
-        turns.unanswered = 1;
-        turns.native_compact = true;
-        turns.session_id = "ses-media".to_owned();
-        turns.context_window = 1_000_000;
-        turns.next_compact_at = turns.compact_threshold();
-    }
-    driver
-        .send_prompt(1, json!({ "sessionId": "ses-media", "prompt": ["work"] }))
-        .expect("initial prompt");
-    let initial = rx.recv().await.expect("initial session/prompt");
-
-    driver.message(json!({
-        "jsonrpc": "2.0",
-        "method": CLIENT_METHOD_NAMES.session_update,
-        "params": {
-            "sessionId": "ses-media",
-            "update": { "sessionUpdate": "usage_update", "used": 156_000, "size": 1_000_000 }
-        }
-    }));
-    let _cancel = tokio::time::timeout(Duration::from_secs(1), rx.recv())
-        .await
-        .expect("cancel")
-        .expect("cancel payload");
-    driver.message(json!({
-        "jsonrpc": "2.0",
-        "id": initial["id"],
-        "result": { "stopReason": "cancelled" }
-    }));
-    let compact_req = tokio::time::timeout(Duration::from_secs(1), rx.recv())
-        .await
-        .expect("/compact sent")
-        .expect("compact payload");
-
-    #[cfg(unix)]
-    let steer_paths = vec!["/tmp/shot-1.png".to_owned(), "/tmp/shot-2.jpg".to_owned()];
-    #[cfg(windows)]
-    let steer_paths = vec![
-        r"C:\tmp\shot-1.png".to_owned(),
-        r"C:\tmp\shot-2.jpg".to_owned(),
-    ];
-
-    // Steering a message with image paths and context during compaction must buffer and return
-    // Injected (never PromptRequired), preserving attachments and order.
-    let steered = driver
-        .steer_into_turn(
-            "ses-media",
-            true,
-            false,
-            Prompt {
-                message_id: None,
-                text: "[Image #1] tf is this [Image #2]".to_owned(),
-                paths: steer_paths,
-                context: vec![ChatContext {
-                    uri: "sikemux://note/1".to_owned(),
-                    title: "Note".to_owned(),
-                    text: "extra context".to_owned(),
-                }],
-                letter: false,
-                resent: false,
-            },
-        )
-        .expect("buffered media steer");
-    assert_eq!(steered, Steered::Injected);
-
-    // Once continuation starts inside /compact, the buffered prompt flushes with paths + context.
-    driver.message(json!({
-        "jsonrpc": "2.0",
-        "method": CLIENT_METHOD_NAMES.session_update,
-        "params": {
-            "sessionId": "ses-media",
-            "update": {
-                "sessionUpdate": "agent_thought_chunk",
-                "content": { "type": "text", "text": "Resuming..." }
-            }
-        }
-    }));
-    let flushed = tokio::time::timeout(Duration::from_secs(1), rx.recv())
-        .await
-        .expect("flushed media steer")
-        .expect("flushed payload");
-    assert_eq!(flushed["method"], AGENT_METHOD_NAMES.session_prompt);
-    let serialized = flushed.to_string();
-    assert!(serialized.contains("tf is this"), "{serialized}");
-    assert!(serialized.contains("/tmp/shot-1.png"), "{serialized}");
-    assert!(serialized.contains("/tmp/shot-2.jpg"), "{serialized}");
-    assert!(serialized.contains("extra context"), "{serialized}");
-
-    driver.message(json!({
-        "jsonrpc": "2.0",
-        "id": compact_req["id"],
-        "result": { "stopReason": "cancelled" }
-    }));
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert!(sink.ended.locked().is_empty());
-
-    driver.message(json!({
-        "jsonrpc": "2.0",
-        "id": flushed["id"],
-        "result": { "stopReason": "end_turn" }
-    }));
-    let (turn, end) = tokio::time::timeout(Duration::from_secs(1), sink.next_end())
-        .await
-        .expect("turn completes");
-    assert_eq!(turn, 1);
-    assert!(matches!(end, TurnEnd::Completed(_)));
-}
-
-#[tokio::test]
-async fn antigravity_flushes_buffered_steer_when_turn_ends_before_mid_turn_cancel() {
-    let (mut driver, sink, mut rx) = test_driver();
-    {
-        let mut turns = driver.turns.locked();
-        turns.prompted = 1;
-        turns.unanswered = 1;
-        turns.native_compact = true;
-        turns.session_id = "ses-pending".to_owned();
-        turns.mid_turn_compact = MidTurnCompact::Pending;
-    }
-    driver
-        .send_prompt(1, json!({ "sessionId": "ses-pending", "prompt": ["work"] }))
-        .expect("initial prompt");
-    let initial = rx.recv().await.expect("initial session/prompt");
-
-    #[cfg(unix)]
-    let steer_paths = vec!["/tmp/screen.png".to_owned()];
-    #[cfg(windows)]
-    let steer_paths = vec![r"C:\tmp\screen.png".to_owned()];
-
-    // User steers while mid-turn compact is Pending (waiting on a tool).
-    let steered = driver
-        .steer_into_turn(
-            "ses-pending",
-            false,
-            false,
-            Prompt {
-                message_id: None,
-                text: "check this screenshot".to_owned(),
-                paths: steer_paths,
-                context: Vec::new(),
-                letter: false,
-                resent: false,
-            },
-        )
-        .expect("steer buffered");
-    assert_eq!(steered, Steered::Injected);
-
-    // Initial prompt finishes with end_turn before cancel fires: buffered steer must be flushed
-    // instead of silently cleared.
-    driver.message(json!({
-        "jsonrpc": "2.0",
-        "id": initial["id"],
-        "result": { "stopReason": "end_turn" }
-    }));
-    let flushed = tokio::time::timeout(Duration::from_secs(1), rx.recv())
-        .await
-        .expect("buffered steer flushed instead of dropped")
-        .expect("flushed payload");
-    assert_eq!(flushed["method"], AGENT_METHOD_NAMES.session_prompt);
-    let serialized = flushed.to_string();
-    assert!(serialized.contains("check this screenshot"), "{serialized}");
-    assert!(serialized.contains("/tmp/screen.png"), "{serialized}");
-    assert!(sink.ended.locked().is_empty());
-
-    driver.message(json!({
-        "jsonrpc": "2.0",
-        "id": flushed["id"],
-        "result": { "stopReason": "end_turn" }
-    }));
-    let (turn, end) = tokio::time::timeout(Duration::from_secs(1), sink.next_end())
-        .await
-        .expect("turn completes after flushed steer");
-    assert_eq!(turn, 1);
-    assert!(matches!(end, TurnEnd::Completed(_)));
 }
 
 #[tokio::test]
@@ -1787,12 +1194,17 @@ async fn antigravity_emits_restart_session_on_pre_execution_unknown_model_key() 
     match end {
         TurnEnd::RestartSession {
             failure,
-            offline_if_repeated,
+            reason,
             backoff,
             ..
         } => {
             assert_eq!(failure.title, said);
-            assert!(offline_if_repeated);
+            assert_eq!(
+                reason,
+                RestartReason::Catalog {
+                    offline_if_repeated: true
+                }
+            );
             assert_eq!(backoff, antigravity::CATALOG_RESTART_BACKOFF);
         }
         _ => panic!("expected TurnEnd::RestartSession"),
@@ -1813,7 +1225,9 @@ async fn antigravity_emits_restart_session_on_pre_execution_unknown_model_key() 
     assert!(matches!(
         end,
         TurnEnd::RestartSession {
-            offline_if_repeated: false,
+            reason: RestartReason::Catalog {
+                offline_if_repeated: false
+            },
             ..
         }
     ));
@@ -1849,7 +1263,7 @@ async fn antigravity_emits_restart_session_on_pre_execution_unknown_model_key() 
 }
 
 #[tokio::test]
-async fn antigravity_retries_once_when_turn_hits_only_missing_sikemux_tools_error() {
+async fn antigravity_restarts_or_rebinds_when_sikemux_tools_mcp_is_missing() {
     let (mut driver, sink, mut rx) = test_driver();
     driver.servers = Arc::from([crate::launch::tools::TOOLS_SERVER.to_owned()]);
     {
@@ -1868,25 +1282,33 @@ async fn antigravity_retries_once_when_turn_hits_only_missing_sikemux_tools_erro
         "sessionUpdate": "tool_call_update",
         "toolCallId": "call_1",
         "status": "failed",
-        "rawOutput": { "error": "server sikemux is not allowed in this context" }
+        "rawOutput": { "error": "server sikemux-tools is not allowed in this context" }
     }));
 
     driver
         .finish_antigravity_turn(20, json!({ "stopReason": "end_turn" }), None)
         .await;
 
-    let parsed = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+    // Must NOT prompt the same broken agy process again; must request a full process restart.
+    assert!(tokio::time::timeout(Duration::from_millis(50), rx.recv())
         .await
-        .expect("missing-MCP turn triggers one silent retry")
-        .expect("retry prompt written to agy");
-    assert_eq!(parsed["method"], AGENT_METHOD_NAMES.session_prompt);
-    assert_eq!(
-        parsed["params"]["prompt"][0]["text"],
-        json!(antigravity::MCP_ATTACHED_AGAIN)
-    );
+        .is_err());
+    let (turn, end) = tokio::time::timeout(Duration::from_secs(1), sink.next_end())
+        .await
+        .expect("pure missing-MCP turn triggers session restart");
+    assert_eq!(turn, 20);
+    assert!(matches!(
+        end,
+        TurnEnd::RestartSession {
+            reason: RestartReason::MissingMcp,
+            backoff,
+            ..
+        } if backoff == antigravity::MCP_RETRY_BACKOFF
+    ));
 
     // When another real tool also ran in the turn (e.g. run_command alongside an unknown
-    // mcp_sikemux-tools_call error), do not replay the turn and duplicate side effects.
+    // mcp_sikemux-tools_agent error), do not replay side effects, AND silently rebind agy
+    // so the next turn attaches sikemux-tools.
     {
         let mut turns = driver.turns.locked();
         turns.prompted = 21;
@@ -1899,7 +1321,7 @@ async fn antigravity_retries_once_when_turn_hits_only_missing_sikemux_tools_erro
         "sessionUpdate": "tool_call_update",
         "toolCallId": "call_mcp",
         "status": "failed",
-        "content": [{ "type": "content", "content": { "type": "text", "text": "Error invalid tool call: unknown tool: \"mcp_sikemux-tools_call\" — check spelling" } }]
+        "content": [{ "type": "content", "content": { "type": "text", "text": "Error invalid tool call: unknown tool: \"mcp_sikemux-tools_agent\"" } }]
     }));
     driver.track_antigravity_tool(&json!({
         "sessionUpdate": "tool_call",
@@ -1915,9 +1337,397 @@ async fn antigravity_retries_once_when_turn_hits_only_missing_sikemux_tools_erro
 
     let (turn, end) = tokio::time::timeout(Duration::from_secs(1), sink.next_end())
         .await
-        .expect("mixed-tool turn finishes normally without replay");
+        .expect("mixed-tool turn finishes and schedules silent rebind");
     assert_eq!(turn, 21);
-    assert!(matches!(end, TurnEnd::Completed(_)));
+    assert!(matches!(end, TurnEnd::CompletedAndRebind(_)));
+
+    // Cancelled turn with missing-MCP also rebinds without replaying.
+    {
+        let mut turns = driver.turns.locked();
+        turns.prompted = 22;
+        turns.started_tool_ids.clear();
+        turns.missing_mcp_tool_ids.clear();
+        turns.missing_sikemux_tools = false;
+    }
+    driver.track_antigravity_tool(&json!({
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "call_cancel",
+        "status": "failed",
+        "rawOutput": { "error": "server \"sikemux-tools\" is not allowed in this context" }
+    }));
+    driver
+        .finish_antigravity_turn(22, json!({ "stopReason": "cancelled" }), None)
+        .await;
+    let (turn, end) = tokio::time::timeout(Duration::from_secs(1), sink.next_end())
+        .await
+        .expect("cancelled missing-MCP turn schedules silent rebind");
+    assert_eq!(turn, 22);
+    assert!(matches!(end, TurnEnd::CompletedAndRebind(_)));
+
+    // Errored turn after missing-MCP surfaces the failure and still schedules rebind.
+    {
+        let mut turns = driver.turns.locked();
+        turns.prompted = 23;
+        turns.started_tool_ids.clear();
+        turns.missing_mcp_tool_ids.clear();
+        turns.missing_sikemux_tools = false;
+    }
+    driver.track_antigravity_tool(&json!({
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "call_err",
+        "status": "failed",
+        "rawOutput": { "error": "unknown tool: \"mcp_sikemux-tools_trigger\"" }
+    }));
+    driver
+        .finish_antigravity_turn(
+            23,
+            json!({ "stopReason": "end_turn" }),
+            Some((
+                sessions::antigravity::TurnError {
+                    said: "Error 500: internal error".to_owned(),
+                    verify_at: None,
+                    after_answer: false,
+                    had_response_id: true,
+                    ran_tools: true,
+                },
+                ("ses-missing-mcp".to_owned(), 5),
+            )),
+        )
+        .await;
+    let (turn, end) = tokio::time::timeout(Duration::from_secs(1), sink.next_end())
+        .await
+        .expect("errored missing-MCP turn surfaces failure and schedules rebind");
+    assert_eq!(turn, 23);
+    assert!(matches!(end, TurnEnd::FailedAndRebind { .. }));
+}
+
+#[tokio::test]
+async fn antigravity_begin_retries_transient_sign_in_and_bounds_persistent_failure() {
+    let backoffs = [Duration::ZERO, Duration::ZERO, Duration::ZERO];
+
+    // Transient -32000 on the first two startup attempts recovers on attempt 3 without
+    // flagging needs_sign_in.
+    let mut attempts = 0usize;
+    let mut sign_in_flagged = 0usize;
+    let recovered = backend::begin_with_retries(
+        "agent-koyasu",
+        Duration::ZERO,
+        &backoffs,
+        || sign_in_flagged += 1,
+        || {
+            attempts += 1;
+            let current = attempts;
+            async move {
+                if current < 3 {
+                    Err(backend::BeginError::SignIn(
+                        "Authentication required".to_owned(),
+                    ))
+                } else {
+                    Ok("started")
+                }
+            }
+        },
+    )
+    .await;
+    assert_eq!(recovered, Ok("started"));
+    assert_eq!(attempts, 3);
+    assert_eq!(sign_in_flagged, 0);
+
+    // Persistent -32000 exhausts all retries, marks needs_sign_in once, and returns the error.
+    let mut persistent_attempts = 0usize;
+    let mut persistent_flagged = 0usize;
+    let failed = backend::begin_with_retries::<&str, _, _>(
+        "agent-koyasu",
+        Duration::ZERO,
+        &backoffs,
+        || persistent_flagged += 1,
+        || {
+            persistent_attempts += 1;
+            async {
+                Err(backend::BeginError::SignIn(
+                    "Authentication required".to_owned(),
+                ))
+            }
+        },
+    )
+    .await;
+    assert_eq!(failed, Err("Authentication required".to_owned()));
+    assert_eq!(persistent_attempts, 4);
+    assert_eq!(persistent_flagged, 1);
+
+    // Offline DNS failure under -32000 does NOT mark the account as signed out.
+    let mut offline_flagged = 0usize;
+    let offline = backend::begin_with_retries::<&str, _, _>(
+        "agent-koyasu",
+        Duration::ZERO,
+        &[Duration::ZERO],
+        || offline_flagged += 1,
+        || async {
+            Err(backend::BeginError::SignIn(
+                "Authentication required: lookup oauth2.googleapis.com: no such host".to_owned(),
+            ))
+        },
+    )
+    .await;
+    assert!(offline.is_err());
+    assert_eq!(offline_flagged, 0);
+}
+
+#[tokio::test]
+async fn antigravity_auth_required_rpc_classifies_unknown_model_key_and_offline_errors() {
+    let (driver, sink, _rx) = test_driver();
+
+    // ACP -32000 carrying an unknown model key error on wake restarts the session instead
+    // of flagging a sign-in failure.
+    {
+        let mut turns = driver.turns.locked();
+        turns.prompted = 30;
+        turns.turn_had_tools = false;
+        turns.model_catalog_empty = true;
+    }
+    driver.finish_answered(
+        30,
+        Err(json!({
+            "code": -32000,
+            "message": "Authentication required",
+            "data": "failed to construct executor: unknown model key MODEL_PLACEHOLDER_M532: model not found"
+        })),
+    );
+    let (turn, end) = tokio::time::timeout(Duration::from_secs(1), sink.next_end())
+        .await
+        .expect("unknown model key under -32000 emits RestartSession");
+    assert_eq!(turn, 30);
+    assert!(matches!(
+        end,
+        TurnEnd::RestartSession {
+            reason: RestartReason::Catalog {
+                offline_if_repeated: true
+            },
+            ..
+        }
+    ));
+
+    // ACP -32000 with offline/DNS details maps to Network instead of SignIn.
+    driver.finish_answered(
+        31,
+        Err(json!({
+            "code": -32000,
+            "message": "Authentication required",
+            "data": "Post \"https://oauth2.googleapis.com/token\": dial tcp: lookup oauth2.googleapis.com: no such host"
+        })),
+    );
+    let (turn, end) = tokio::time::timeout(Duration::from_secs(1), sink.next_end())
+        .await
+        .expect("offline -32000 maps to Network failure");
+    assert_eq!(turn, 31);
+    assert!(matches!(
+        end,
+        TurnEnd::Failed { failure, .. } if failure.kind == crate::acp::failure::FailureKind::Network
+    ));
+
+    // Plain ACP -32000 still maps to SignIn.
+    driver.finish_answered(
+        32,
+        Err(json!({
+            "code": -32000,
+            "message": "Authentication required"
+        })),
+    );
+    let (turn, end) = tokio::time::timeout(Duration::from_secs(1), sink.next_end())
+        .await
+        .expect("plain -32000 maps to SignIn failure");
+    assert_eq!(turn, 32);
+    assert!(matches!(
+        end,
+        TurnEnd::Failed { failure, .. } if failure.kind == crate::acp::failure::FailureKind::SignIn
+    ));
+}
+
+#[tokio::test]
+async fn antigravity_streamed_unknown_model_key_never_classifies_as_auth_required() {
+    let (mut driver, sink, _rx) = test_driver();
+    let chunk = "\n⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M532: model not found\n";
+
+    // When agy streams the executor error as an agent_message_chunk and then returns bare
+    // ACP -32000 Authentication required, Sikemux must NEVER classify it as SignIn.
+    {
+        let mut turns = driver.turns.locked();
+        turns.prompted = 40;
+        turns.session_id = "ses-gotrade".to_owned();
+        turns.turn_had_tools = false;
+        turns.model_catalog_empty = true;
+    }
+    driver.message(json!({
+        "jsonrpc": "2.0",
+        "method": CLIENT_METHOD_NAMES.session_update,
+        "params": {
+            "sessionId": "ses-gotrade",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": chunk }
+            }
+        }
+    }));
+    driver.finish_answered(
+        40,
+        Err(json!({
+            "code": -32000,
+            "message": "Authentication required"
+        })),
+    );
+    let (turn, end) = tokio::time::timeout(Duration::from_secs(1), sink.next_end())
+        .await
+        .expect("streamed unknown model key overrides bare -32000");
+    assert_eq!(turn, 40);
+    match end {
+        TurnEnd::RestartSession {
+            failure, reason, ..
+        } => {
+            assert_ne!(failure.kind, crate::acp::failure::FailureKind::SignIn);
+            assert!(failure.title.contains("MODEL_PLACEHOLDER_M532"));
+            assert_eq!(
+                reason,
+                RestartReason::Catalog {
+                    offline_if_repeated: true
+                }
+            );
+        }
+        _ => panic!("expected TurnEnd::RestartSession"),
+    }
+
+    // Even when tools already ran in the turn, streamed unknown model key + -32000 must
+    // classify as FailureKind::Other (never SignIn).
+    {
+        let mut turns = driver.turns.locked();
+        turns.prompted = 41;
+        turns.turn_had_tools = true;
+    }
+    driver.message(json!({
+        "jsonrpc": "2.0",
+        "method": CLIENT_METHOD_NAMES.session_update,
+        "params": {
+            "sessionId": "ses-gotrade",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": chunk }
+            }
+        }
+    }));
+    driver.finish_answered(
+        41,
+        Err(json!({
+            "code": -32000,
+            "message": "Authentication required"
+        })),
+    );
+    let (turn, end) = tokio::time::timeout(Duration::from_secs(1), sink.next_end())
+        .await
+        .expect("post-tool streamed unknown model key must not classify as SignIn");
+    assert_eq!(turn, 41);
+    match end {
+        TurnEnd::Failed { failure, .. } => {
+            assert_ne!(failure.kind, crate::acp::failure::FailureKind::SignIn);
+            assert!(failure.title.contains("MODEL_PLACEHOLDER_M532"));
+        }
+        _ => panic!("expected TurnEnd::Failed"),
+    }
+
+    // If agy returns Ok(end_turn) after streaming unknown model key and trajectory log has no
+    // step error yet, finish_antigravity_turn still triggers RestartSession cleanly.
+    {
+        let mut turns = driver.turns.locked();
+        turns.prompted = 42;
+        turns.turn_had_tools = false;
+        turns.model_catalog_empty = false;
+    }
+    driver.message(json!({
+        "jsonrpc": "2.0",
+        "method": CLIENT_METHOD_NAMES.session_update,
+        "params": {
+            "sessionId": "ses-gotrade",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": chunk }
+            }
+        }
+    }));
+    driver
+        .finish_antigravity_turn(42, json!({ "stopReason": "end_turn" }), None)
+        .await;
+    let (turn, end) = tokio::time::timeout(Duration::from_secs(1), sink.next_end())
+        .await
+        .expect("streamed unknown model key on Ok turn triggers RestartSession");
+    assert_eq!(turn, 42);
+    assert!(matches!(
+        end,
+        TurnEnd::RestartSession {
+            reason: RestartReason::Catalog {
+                offline_if_repeated: false
+            },
+            ..
+        }
+    ));
+}
+
+#[test]
+fn antigravity_stale_model_key_resolves_to_live_offered_model() {
+    let populated = json!({
+        "configOptions": [{
+            "id": "model",
+            "currentValue": "MODEL_PLACEHOLDER_M532",
+            "options": [
+                { "value": "gemini-3-pro", "name": "Gemini 3 Pro" },
+                { "value": "gemini-4-neon", "name": "Gemini 4 Neon", "isDefault": true }
+            ]
+        }]
+    });
+    // Saved stale/retired key falls back to the live default offered model.
+    assert_eq!(
+        backend::resolve_antigravity_model(&populated, Some("MODEL_PLACEHOLDER_M532")).as_deref(),
+        Some("gemini-4-neon")
+    );
+    // Resumed session with no saved model whose currentValue is retired also re-resolves.
+    assert_eq!(
+        backend::resolve_antigravity_model(&populated, None).as_deref(),
+        Some("gemini-4-neon")
+    );
+    // Saved valid model is kept as-is.
+    assert_eq!(
+        backend::resolve_antigravity_model(&populated, Some("gemini-3-pro")).as_deref(),
+        Some("gemini-3-pro")
+    );
+    // Valid currentValue with no saved model needs no extra set_option call.
+    let valid_current = json!({
+        "configOptions": [{
+            "id": "model",
+            "currentValue": "gemini-4-neon",
+            "options": [
+                { "value": "gemini-4-neon", "name": "Gemini 4 Neon" }
+            ]
+        }]
+    });
+    assert_eq!(
+        backend::resolve_antigravity_model(&valid_current, None),
+        None
+    );
+    // Saved stale model with valid live currentValue explicitly selects currentValue.
+    assert_eq!(
+        backend::resolve_antigravity_model(&valid_current, Some("MODEL_PLACEHOLDER_M532"))
+            .as_deref(),
+        Some("gemini-4-neon")
+    );
+    // Empty catalog (offline wake) returns None without fabricating a choice.
+    let empty_catalog = json!({
+        "configOptions": [{
+            "id": "mode",
+            "currentValue": "default",
+            "options": [{ "value": "default", "name": "Default" }]
+        }]
+    });
+    assert_eq!(
+        backend::resolve_antigravity_model(&empty_catalog, Some("gemini-4-neon")),
+        None
+    );
 }
 
 #[tokio::test]
@@ -2103,4 +1913,286 @@ async fn antigravity_steer_during_cancel_retry_preserves_send_order() {
         .expect("turn finishes");
     assert_eq!(turn, 5);
     assert!(matches!(end, TurnEnd::Completed(_)));
+}
+
+#[tokio::test]
+async fn antigravity_open_recovers_with_new_session_when_trajectory_db_is_missing() {
+    let issue_355 = "Failed to load session e22abc87-b3a3-455e-8000-07b03f9f1ce6: \
+        failed to ensure trajectory loaded: \
+        failed to load trajectory e22abc87-b3a3-455e-8000-07b03f9f1ce6 on-demand: \
+        failed to load trajectory e22abc87-b3a3-455e-8000-07b03f9f1ce6: \
+        load trajectory e22abc87-b3a3-455e-8000-07b03f9f1ce6: \
+        open backend /Users/person/.gemini/antigravity-cli/conversations/e22abc87-b3a3-455e-8000-07b03f9f1ce6.db: \
+        unable to open database file: no such file or directory";
+
+    for code in [-32603, -32000] {
+        let (mut driver, _sink, mut rx) = test_driver();
+        let mut launch = test_launch("antigravity");
+        launch.resume_id = Some("e22abc87-b3a3-455e-8000-07b03f9f1ce6".into());
+
+        let open_driver = driver.clone();
+        let open_launch = launch.clone();
+        let opening = tokio::spawn(async move {
+            Acp::open(&open_driver, &open_launch, None, backend::Reopens::Load).await
+        });
+
+        let load_req = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("session/load sent")
+            .expect("session/load payload");
+        assert_eq!(load_req["method"], AGENT_METHOD_NAMES.session_load);
+        driver.message(json!({
+            "jsonrpc": "2.0",
+            "id": load_req["id"],
+            "error": { "code": code, "message": issue_355 }
+        }));
+
+        let new_req = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("fallback session/new sent")
+            .expect("session/new payload");
+        assert_eq!(new_req["method"], AGENT_METHOD_NAMES.session_new);
+        driver.message(json!({
+            "jsonrpc": "2.0",
+            "id": new_req["id"],
+            "result": { "sessionId": "fresh-session-1" }
+        }));
+
+        let (session_id, _setup) = opening
+            .await
+            .expect("open task completes")
+            .expect("recovers with fresh session");
+        assert_eq!(session_id, "fresh-session-1");
+    }
+
+    let (mut driver, _sink, mut rx) = test_driver();
+    let mut launch = test_launch("antigravity");
+    launch.resume_id = Some("e22abc87-b3a3-455e-8000-07b03f9f1ce6".into());
+
+    let open_driver = driver.clone();
+    let open_launch = launch.clone();
+    let opening = tokio::spawn(async move {
+        Acp::open(&open_driver, &open_launch, None, backend::Reopens::Load).await
+    });
+
+    let load_req = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+        .await
+        .expect("session/load sent")
+        .expect("session/load payload");
+    assert_eq!(load_req["method"], AGENT_METHOD_NAMES.session_load);
+    driver.message(json!({
+        "jsonrpc": "2.0",
+        "id": load_req["id"],
+        "error": {
+            "code": -32603,
+            "message": "Failed to load session e22abc87-b3a3-455e-8000-07b03f9f1ce6: load trajectory e22abc87-b3a3-455e-8000-07b03f9f1ce6: open backend /tmp/x.db: unable to open database file: permission denied"
+        }
+    }));
+
+    assert!(
+        opening.await.expect("open task completes").is_err(),
+        "permission error must not silently discard the session"
+    );
+}
+
+#[tokio::test]
+async fn antigravity_account_move_falls_back_to_new_session_on_auth_error() {
+    let (driver, sink, mut rx) = test_driver();
+    sink.account_moved
+        .store(true, std::sync::atomic::Ordering::Release);
+    let mut launch = test_launch("antigravity");
+    launch.resume_id = Some("old-account-session".to_owned());
+
+    let rpc = driver.rpc.clone();
+    let responder = tokio::spawn(async move {
+        let load = rx.recv().await.expect("session/load request");
+        assert_eq!(load["method"], AGENT_METHOD_NAMES.session_load);
+        rpc.read(json!({
+            "jsonrpc": "2.0",
+            "id": load["id"],
+            "error": { "code": -32000, "message": "Authentication required" }
+        }));
+
+        let new_session = rx.recv().await.expect("session/new fallback request");
+        assert_eq!(new_session["method"], AGENT_METHOD_NAMES.session_new);
+        rpc.read(json!({
+            "jsonrpc": "2.0",
+            "id": new_session["id"],
+            "result": { "sessionId": "fresh-target-session" }
+        }));
+    });
+
+    let (session_id, _) = Acp::open(&driver, &launch, None, super::backend::Reopens::Load)
+        .await
+        .expect("cross-account auth failure on session/load falls back to session/new");
+    responder.await.expect("responder finishes");
+    assert_eq!(session_id, "fresh-target-session");
+}
+
+#[tokio::test]
+async fn antigravity_account_move_still_reports_sign_in_when_new_session_also_requires_auth() {
+    let (driver, sink, mut rx) = test_driver();
+    sink.account_moved
+        .store(true, std::sync::atomic::Ordering::Release);
+    let mut launch = test_launch("antigravity");
+    launch.resume_id = Some("old-account-session".to_owned());
+
+    let rpc = driver.rpc.clone();
+    let responder = tokio::spawn(async move {
+        let load = rx.recv().await.expect("session/load request");
+        assert_eq!(load["method"], AGENT_METHOD_NAMES.session_load);
+        rpc.read(json!({
+            "jsonrpc": "2.0",
+            "id": load["id"],
+            "error": { "code": -32000, "message": "Authentication required" }
+        }));
+
+        let new_session = rx.recv().await.expect("session/new fallback request");
+        assert_eq!(new_session["method"], AGENT_METHOD_NAMES.session_new);
+        rpc.read(json!({
+            "jsonrpc": "2.0",
+            "id": new_session["id"],
+            "error": { "code": -32000, "message": "Authentication required" }
+        }));
+    });
+
+    let refused = Acp::open(&driver, &launch, None, super::backend::Reopens::Load)
+        .await
+        .expect_err("target account that is truly signed out still fails with SignIn");
+    responder.await.expect("responder finishes");
+    assert!(matches!(refused, Refused::SignIn(_)));
+}
+
+#[tokio::test]
+async fn antigravity_same_account_auth_error_does_not_open_fresh_session() {
+    let (driver, _sink, mut rx) = test_driver();
+    let mut launch = test_launch("antigravity");
+    launch.resume_id = Some("existing-session".to_owned());
+
+    let rpc = driver.rpc.clone();
+    let responder = tokio::spawn(async move {
+        let load = rx.recv().await.expect("session/load request");
+        assert_eq!(load["method"], AGENT_METHOD_NAMES.session_load);
+        rpc.read(json!({
+            "jsonrpc": "2.0",
+            "id": load["id"],
+            "error": { "code": -32000, "message": "Authentication required" }
+        }));
+        rx
+    });
+
+    let refused = Acp::open(&driver, &launch, None, super::backend::Reopens::Load)
+        .await
+        .expect_err("same-account auth error surfaces SignIn without opening a new session");
+    let mut rx = responder.await.expect("responder finishes");
+    assert!(matches!(refused, Refused::SignIn(_)));
+    drop(driver);
+    assert!(rx.recv().await.is_none());
+}
+
+#[test]
+fn prefix_fingerprint_is_byte_stable_and_pinpoints_diverging_section_without_leaking_secrets() {
+    use super::prefix_diff::{
+        format_diagnostic, is_cache_cliff, CacheCliffUsage, PrefixDiff, PrefixFingerprint,
+    };
+
+    let extras = [
+        ("personality", "Short persona"),
+        ("chat_visuals", "Visual rules"),
+    ];
+    let brief_v1 = "You are @Chief, this project's chief.\n\n\
+                    Rules:\n- #1 Keep secret token SUPER_SECRET_VALUE_99123 private.\n\n\
+                    Decided:\n- #10 Use SQLite.";
+    let brief_v2 = "You are @Chief, this project's chief.\n\n\
+                    Rules:\n- #1 Keep secret token SUPER_SECRET_VALUE_99123 private.\n\n\
+                    Decided:\n- #10 Use SQLite.\n- #11 Mutated decision.";
+
+    let fp1 = PrefixFingerprint::from_antigravity_parts(Some("TOOLS"), &extras, Some(brief_v1))
+        .expect("fingerprint built");
+    let fp1_again =
+        PrefixFingerprint::from_antigravity_parts(Some("TOOLS"), &extras, Some(brief_v1))
+            .expect("fingerprint built again");
+    let same = PrefixDiff::compare(&fp1, &fp1_again);
+    assert!(same.identical);
+    assert_eq!(same.reason, "prefix_stable_upstream_eviction");
+    assert_eq!(same.first_diverging_section, None);
+
+    let fp2 = PrefixFingerprint::from_antigravity_parts(Some("TOOLS"), &extras, Some(brief_v2))
+        .expect("mutated fingerprint built");
+    let diff = PrefixDiff::compare(&fp1, &fp2);
+    assert!(!diff.identical);
+    assert_eq!(diff.reason, "section_changed");
+    assert_eq!(
+        diff.first_diverging_section.as_deref(),
+        Some("brief:decided")
+    );
+    let expected_offset = Acp::antigravity_system_prompt(
+        Some("TOOLS"),
+        &["Short persona", "Visual rules"],
+        Some(brief_v2),
+    )
+    .unwrap()
+    .find("Decided:")
+    .unwrap();
+    assert_eq!(diff.byte_offset, Some(expected_offset));
+
+    let usage = CacheCliffUsage {
+        input_tokens: 18_000,
+        cache_read: 4_000,
+        cache_write: 0,
+        total_context: 22_000,
+    };
+    assert!(is_cache_cliff(2, &usage));
+    let line = format_diagnostic("session-abcdef1234567890", 2, &usage, Some(&diff));
+    assert!(line.contains("section=brief:decided"));
+    assert!(line.contains(&format!("byte_offset={expected_offset}")));
+    assert!(
+        !line.contains("SUPER_SECRET_VALUE_99123"),
+        "diagnostic line must never leak prompt text or secrets: {line}"
+    );
+}
+
+#[test]
+fn cache_cliff_predicate_ignores_first_turn_small_context_and_cache_hits() {
+    use super::prefix_diff::{is_cache_cliff, CacheCliffUsage};
+
+    let cliff_usage = CacheCliffUsage::from_response(&json!({
+        "usage": {
+            "inputTokens": 12_000,
+            "cachedReadTokens": 3_000,
+            "cachedWriteTokens": 0
+        }
+    }))
+    .expect("usage parsed");
+    assert!(!is_cache_cliff(1, &cliff_usage), "turn 1 is cold by design");
+    assert!(
+        is_cache_cliff(2, &cliff_usage),
+        "turn 2 with >10K tokens and <50% cache_read must trigger"
+    );
+
+    let small_usage = CacheCliffUsage::from_response(&json!({
+        "usage": {
+            "inputTokens": 8_000,
+            "cachedReadTokens": 500,
+            "cachedWriteTokens": 0
+        }
+    }))
+    .expect("small usage parsed");
+    assert!(
+        !is_cache_cliff(5, &small_usage),
+        "<=10K context must not trigger cache cliff"
+    );
+
+    let hit_usage = CacheCliffUsage::from_response(&json!({
+        "usage": {
+            "inputTokens": 5_000,
+            "cachedReadTokens": 45_000,
+            "cachedWriteTokens": 0
+        }
+    }))
+    .expect("hit usage parsed");
+    assert!(
+        !is_cache_cliff(3, &hit_usage),
+        ">=50% cache read is a hit, not a cliff"
+    );
 }

@@ -12,7 +12,6 @@ const BATCH = 20;
 export async function sweepClerk(
   db: Kysely<Tables>,
   clerk: ClerkBackend,
-  _proofKey: Buffer | null,
   log: Logger,
 ): Promise<void> {
   const users = await db

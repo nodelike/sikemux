@@ -1,5 +1,4 @@
 mod account;
-mod hosts;
 mod projects;
 mod spaces;
 
@@ -18,8 +17,7 @@ use sikemux_view::prefs::{PreferenceChange, Preferences, ProjectSort, TabRailPag
 
 pub(crate) use account::avatar;
 use account::{account, add_account_bar};
-use hosts::host_list;
-pub(crate) use hosts::{account_host_menu, project_glyph, this_host_menu, with_menu};
+pub(crate) use projects::project_glyph;
 use projects::{actions, masthead, project_sort, project_tree};
 use spaces::space_chief_row;
 pub(crate) use spaces::workspace_menu;
@@ -32,11 +30,6 @@ use crate::ui::{self, Clicks, Group, IconButton};
 use crate::workbench::actions as wb_actions;
 use crate::workbench::Workbench;
 use crate::{keymap, motion, tabs};
-#[cfg(test)]
-use {
-    hosts::host_row_detail,
-    sikemux_calls::hosts::{Found as HostFound, HostRow, Reach as HostReach},
-};
 
 /// The two rails: the side rail of projects, and the tab rail of agents and chats.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -134,8 +127,6 @@ impl Rails {
             frame: Rc::default(),
             slide: crate::track::Slide::default(),
             spaces: crate::track::Slide::default(),
-            host_filter: false,
-            host_list: Default::default(),
             project_menu: Default::default(),
             keyed,
         }
@@ -225,9 +216,6 @@ pub struct Rails {
     pub(crate) keyed: [crate::ui::keyed::KeyedRows; 2],
     /// The side rail's workspaces while they move between one another.
     pub(crate) spaces: crate::track::Slide<Option<String>>,
-    /// The side rail lists only the chosen host's projects, rather than every host's.
-    pub(crate) host_filter: bool,
-    pub(crate) host_list: hosts::HostList,
     /// The project whose right-click menu is open, so its row's tooltip stays off the menu.
     pub(crate) project_menu: Rc<RefCell<Option<String>>>,
 }
@@ -244,7 +232,7 @@ pub fn side_rail(bench: &Workbench, cx: &mut Context<Workbench>) -> impl IntoEle
         .flex_none();
     keyed_rail(rail, Rail::Side, bench, cx)
         .child(masthead(bench, cx))
-        .child(host_list(bench, cx))
+        .child(crate::thoughts::rail_row(bench, cx))
         .child(crate::track::workspaces(bench, projects_page, cx))
         .children(crate::updates::rail_chip(bench, cx))
         .children(add_account_bar(bench, cx))
@@ -252,7 +240,7 @@ pub fn side_rail(bench: &Workbench, cx: &mut Context<Workbench>) -> impl IntoEle
         .child(account(bench, cx))
 }
 
-/// One workspace's page of the side rail: its @Chief, then its projects on the host shown.
+/// One workspace's page of the side rail: its @Chief, then its projects.
 fn projects_page(
     bench: &Workbench,
     space: Option<String>,
@@ -262,12 +250,10 @@ fn projects_page(
     let space = (bench.this_view()).and_then(|view| {
         (view.workspace.spaces.iter()).find(|known| Some(&known.id) == space.as_ref())
     });
-    let host = bench.rails.host_filter.then(|| bench.chosen_host());
     let listed = bench.folded();
     let shown: Vec<_> = (listed.iter())
         .filter(|folded| space.is_none_or(|space| bench.space_of(folded) == Some(&space.id)))
         .filter(|folded| !bench.left_off_rail(folded))
-        .filter(|folded| host.as_ref().is_none_or(|host| on_host(folded, host)))
         .collect();
     let projects: Vec<_> = (shown.iter())
         .map(|folded| {
@@ -409,14 +395,9 @@ impl Workbench {
         self.space().map(|space| space.id.clone())
     }
 
-    /// Shows the projects on `host` alone, or every host's with none, opening one there when
-    /// the project in front has no copy on it.
-    pub(crate) fn show_host(&mut self, host: Option<HostChoice>, cx: &mut Context<Self>) {
-        self.rails.host_filter = host.is_some();
-        let Some(host) = host else {
-            self.parts.redraw(&self.parts.side, cx);
-            return;
-        };
+    /// Puts the person on `host`, in the project in front when it has a copy there, else in the
+    /// first listed one that does.
+    pub(crate) fn go_to_host(&mut self, host: HostChoice, cx: &mut Context<Self>) {
         let space = self.shown_space();
         let shown = |bench: &Self, folded: &crate::copies::Folded| {
             space.is_none() || bench.space_of(folded) == space.as_deref()
@@ -435,7 +416,6 @@ impl Workbench {
             Some((copy, identity)) => self.go_to_copy(&copy, identity.as_deref(), cx),
             None => self.choose_host(host, cx),
         }
-        self.parts.redraw(&self.parts.side, cx);
     }
 }
 
@@ -860,61 +840,5 @@ impl Workbench {
             Edge::Left => zone.left_0(),
             Edge::Right => zone.right_0(),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use sikemux_calls::hosts::Unanswered;
-    use sikemux_view::device::HostKind;
-
-    fn host_row(id: Option<&str>, ssh: Option<&str>, reach: HostReach) -> HostRow {
-        HostRow {
-            id: id.map(str::to_owned),
-            name: "sanctum".to_owned(),
-            platform: Some("macos".to_owned()),
-            kind: HostKind::Laptop,
-            reach,
-            ssh: ssh.map(str::to_owned),
-            setup: None,
-            found: None,
-            unanswered: None,
-            set_up: None,
-        }
-    }
-
-    #[test]
-    fn linked_host_keeps_out_of_reach_when_ssh_probe_cannot_check() {
-        let mut row = host_row(Some("sanctum-key"), Some("sanctum"), HostReach::Away);
-        row.unanswered = Some(Unanswered::Unreachable {
-            detail: "Connection refused".to_owned(),
-        });
-        assert_eq!(
-            host_row_detail(&row, HostReach::Away, 0, false).as_deref(),
-            Some("out of reach")
-        );
-    }
-
-    #[test]
-    fn linked_host_shows_concrete_found_state_over_out_of_reach() {
-        let mut row = host_row(Some("sanctum-key"), Some("sanctum"), HostReach::Away);
-        row.found = Some(HostFound::Stopped);
-        assert_eq!(
-            host_row_detail(&row, HostReach::Away, 0, false).as_deref(),
-            Some("stopped")
-        );
-    }
-
-    #[test]
-    fn unlinked_ssh_host_shows_cant_check_when_probe_fails() {
-        let mut row = host_row(None, Some("devbox"), HostReach::Away);
-        row.unanswered = Some(Unanswered::Unreachable {
-            detail: "Connection refused".to_owned(),
-        });
-        assert_eq!(
-            host_row_detail(&row, HostReach::Away, 0, false).as_deref(),
-            Some("can't check")
-        );
     }
 }

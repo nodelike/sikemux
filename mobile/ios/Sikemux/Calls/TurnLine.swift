@@ -26,7 +26,11 @@ struct TurnLine: View {
             {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 8) {
-                        OwnMark(agentId: agentId, provider: provider, chief: chief, turn: turn, size: 18)
+                        if turn.state == .working {
+                            LivingMatrix().frame(width: 18)
+                        } else {
+                            OwnMark(agentId: agentId, provider: provider, chief: chief, turn: turn, size: 18)
+                        }
                         words(docked ? CallWords.docked(said, waiting: turn.call?.count ?? 1) : said).frame(
                             maxWidth: .infinity, alignment: .leading)
                         if canAct { buttons }
@@ -66,6 +70,8 @@ struct TurnLine: View {
                 if waitedOn.count > Self.shownAgents {
                     MoreAgents(agents: Array(waitedOn.dropFirst(Self.shownAgents))).fixedSize()
                 }
+            } else if said.phase == .working {
+                Shimmer(text: said.word, font: Theme.ui(13, .medium), color: tint(said.phase)).fixedSize()
             } else {
                 // A wait's place, holder and minutes matter more than its long name, which gives way first.
                 Text(said.word).font(Theme.ui(13, .medium)).foregroundStyle(tint(said.phase)).lineLimit(2)

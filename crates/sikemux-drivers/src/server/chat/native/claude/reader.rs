@@ -80,6 +80,9 @@ pub struct Shared {
     pub tool_hook: bool,
     #[serde(default)]
     pub long_picked: bool,
+    /// The model name Claude was started on or switched to, until a turn says what it runs.
+    #[serde(default)]
+    pub picked: Option<String>,
     #[serde(default)]
     pub turns_ended: u64,
     #[serde(default)]
@@ -180,6 +183,12 @@ pub(crate) struct ReaderState {
     pub(super) window: u64,
     #[serde(default)]
     pub(super) account: Option<PathBuf>,
+    /// The auto-compact window the person set for Claude Code, which Claude runs with.
+    #[serde(default)]
+    pub(super) chosen_window: Option<u64>,
+    /// Where Claude last said it compacts, which `/autocompact` can move mid-chat.
+    #[serde(default)]
+    pub(super) compact_threshold: Option<u64>,
     #[serde(default)]
     pub(super) calls: Vec<ModelCall>,
     #[serde(default)]
@@ -227,6 +236,8 @@ impl Reader {
                 model: None,
                 window: cap::CLAUDE_WINDOW,
                 account: None,
+                chosen_window: None,
+                compact_threshold: None,
                 calls: Vec::new(),
                 compactions: Vec::new(),
                 others_called: false,
@@ -264,6 +275,16 @@ impl Reader {
         self.data.account = account;
     }
 
+    pub fn chose_window(&mut self, window: Option<u64>) {
+        self.data.chosen_window = window;
+    }
+
+    pub(super) fn compact_window(&self, model: Option<&str>, size: Option<u64>) -> u64 {
+        self.data
+            .chosen_window
+            .unwrap_or_else(|| cap::claude_compact_window(model, size))
+    }
+
     pub fn launched_with(&mut self, model: Option<&str>) {
         let learned = model.and_then(|model| {
             if claude_model::names_long_window(model) {
@@ -277,9 +298,9 @@ impl Reader {
         });
         if let Some(size) = learned {
             self.data.size = self.data.size.max(size);
-            self.sink.context_window(self.data.size);
         }
-        self.data.window = cap::claude_compact_window(model, learned);
+        self.data.window = self.compact_window(model, learned);
+        self.sink.context_window(self.data.size);
     }
 
     pub fn note_model(&mut self, model: &str) {
@@ -293,7 +314,7 @@ impl Reader {
         {
             self.data.size = self.data.size.max(size);
         }
-        self.data.window = cap::claude_compact_window(Some(model), Some(self.data.size));
+        self.data.window = self.compact_window(Some(model), Some(self.data.size));
         self.sink.context_window(self.data.size);
     }
 

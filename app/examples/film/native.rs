@@ -15,7 +15,7 @@ use objc2_app_kit::{
     NSBitmapImageRep, NSImage, NSView, NSWindow, NSWindowNumberListOptions, NSWindowStyleMask,
 };
 use objc2_foundation::{
-    NSDictionary, NSError, NSIntersectionRect, NSNumber, NSPoint, NSRect, NSSize,
+    NSDictionary, NSError, NSIntersectionRect, NSNumber, NSPoint, NSRect, NSSize, NSString,
 };
 use objc2_web_kit::{WKSnapshotConfiguration, WKWebView};
 
@@ -147,6 +147,18 @@ impl StandIn {
 
     /// What `webview` draws in `rect`, `width` pixels wide, so a page drawn scaled down comes
     /// out at the size it shows.
+    /// Runs `script` in every web page showing, without waiting on what it gives back.
+    pub fn run_script(&self, script: &str) {
+        let mut found = Vec::new();
+        web_views(&self.view, &mut found);
+        for webview in found {
+            // SAFETY: main thread, as `mtm` proves, and `webview` is live.
+            unsafe {
+                webview.evaluateJavaScript_completionHandler(&NSString::from_str(script), None)
+            };
+        }
+    }
+
     fn picture(
         &self,
         webview: &WKWebView,

@@ -3,6 +3,7 @@
 //! person, chosen to fit a budget rather than written up by an agent: the first request, the
 //! latest exchanges word for word, and how the commands run went. Every app shows it before then.
 
+use crate::server::chat_above::RestartChat;
 use crate::server::chat_state::ChatParts;
 use crate::server::workspace_state::WorkspaceParts;
 pub use sikemux_calls::chat::{ChatHandedOff, DropHandoffParams, HandOffParams};
@@ -14,13 +15,13 @@ use serde::{Deserialize, Serialize};
 use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;
 use sikemux_view::chat::{Handoff, HandoffSide};
-use sikemux_wire::protocol::ChatContext;
+use sikemux_wire::protocol::{ChatContext, ChatLaunch};
 
 pub use super::feed::Exchange;
 use super::feed::{Feed, HandedOver};
 use crate::agent_accounts::by_hand;
 use crate::agent_catalog::AgentKind;
-use crate::server::workspace::{AgentPatch, ChatChoice, UpdateAgentParams};
+use crate::server::workspace::{AgentPatch, ChatChoice, LauncherId, UpdateAgentParams};
 use crate::server::{Core, CoreError, CoreResult};
 use crate::sessions::transcript::{self, Said};
 use sikemux_view::workspace::WorkspaceAgent;
@@ -100,6 +101,28 @@ impl RanOn {
             model_provider: agent.model_provider.clone(),
             effort: agent.effort.clone(),
             resume_id: agent.resume_id.clone(),
+        }
+    }
+
+    fn of_launch(launch: &ChatLaunch, launcher: Option<&str>) -> Self {
+        let profile_id = launch
+            .account
+            .as_ref()
+            .map(|account| account.id.clone())
+            .or_else(|| {
+                launcher
+                    .map(LauncherId::parse)
+                    .filter(|parsed| parsed.kind == launch.provider)
+                    .and_then(|parsed| parsed.account)
+                    .map(str::to_owned)
+            });
+        Self {
+            provider: launch.provider.clone(),
+            profile_id,
+            model: launch.model.clone(),
+            model_provider: launch.model_provider.clone(),
+            effort: launch.effort.clone(),
+            resume_id: launch.resume_id.clone(),
         }
     }
 }
@@ -226,6 +249,14 @@ impl Handoffs {
             self.unkeep(agent_id);
         }
         had
+    }
+
+    fn take_raw(&self, agent_id: &str) -> Option<Pending> {
+        let previous = self.pending.locked().remove(agent_id);
+        if previous.is_some() {
+            self.unkeep(agent_id);
+        }
+        previous
     }
 
     fn unkeep(&self, agent_id: &str) {
@@ -648,7 +679,9 @@ pub fn tell(core: &Core, agent_id: &str) {
 /// Hands the chat to another agent, or forks it, and has the chat that carries on wait for the
 /// person with the handoff shown. A chat that has said nothing yet just moves.
 pub async fn hand_off(core: &Arc<Core>, params: HandOffParams) -> CoreResult<ChatHandedOff> {
-    let source = core.workspaces().agent_or_gone(&params.agent_id)?;
+    let Some(source) = core.workspaces().agent(&params.agent_id) else {
+        return hand_off_untracked(core, params).await;
+    };
     if !params.fork && core.chats().at_work(&params.agent_id) {
         return Err("Stop the chat's turn before handing it to another agent".into());
     }
@@ -752,6 +785,128 @@ async fn go_back(
         ..AgentPatch::default()
     };
     restart(core, params.agent_id, patch, None, source.project).await
+}
+
+/// Hands an untracked chat (for example a remote worker in a managed host mirror) to another
+/// agent in place on its worktree, preserving its conversation handoff without persisting a
+/// workspace record.
+async fn hand_off_untracked(core: &Arc<Core>, params: HandOffParams) -> CoreResult<ChatHandedOff> {
+    if params.fork {
+        return Err("that agent is no longer on this host".into());
+    }
+    let (launch, origin, feed) = if let Some(chat) = core.chats().get(&params.agent_id) {
+        let mut launch = chat.current_now();
+        if launch.resume_id.is_none() {
+            let kind = AgentKind::from_name(&launch.provider);
+            launch.resume_id = chat
+                .feed
+                .start()
+                .map(|start| start.session_id)
+                .filter(|id| crate::sessions::is_session_id(kind, id));
+        }
+        (launch, chat.origin.clone(), chat.feed.clone())
+    } else if let Some(rested) = core.chats().resting_snapshot(&params.agent_id) {
+        rested
+    } else {
+        return Err("that agent is no longer on this host".into());
+    };
+    if core.chats().at_work(&params.agent_id) {
+        return Err("Stop the chat's turn before handing it to another agent".into());
+    }
+    let project = core.workspaces().project_of(&launch.cwd);
+    let earlier = core.chats().handoffs.back(&params.agent_id);
+    if let Some((back, _)) = earlier.as_ref().filter(|(back, _)| {
+        back.provider == params.provider
+            && (params.profile_id.is_none() || params.profile_id == back.profile_id)
+    }) {
+        let book = core.workspaces().accounts().unwrap_or_default();
+        let profile_id = back.profile_id.clone().filter(|id| {
+            by_hand(&back.provider)
+                || sikemux_agents::agent_accounts::can_keep(&book, &back.provider, id, &launch.cwd)
+        });
+        let plan = RestartChat {
+            agent_id: params.agent_id.clone(),
+            cwd: launch.cwd,
+            provider: back.provider.clone(),
+            profile_id,
+            launcher: origin.launcher,
+            model: params.model.or_else(|| back.model.clone()),
+            model_provider: params
+                .model_provider
+                .or_else(|| back.model_provider.clone()),
+            effort: back.effort.clone(),
+            resume_id: back.resume_id.clone(),
+            permission_mode: launch.permission_mode,
+            started_by: origin.started_by,
+            waits_for_person: false,
+        };
+        return restart_untracked(core, plan, None, project).await;
+    }
+    let said = feed.handed_over();
+    let workspace = snapshot_for(core, &project, &params.agent_id, &launch.cwd);
+    let ran_on = earlier
+        .as_ref()
+        .map_or(launch.provider.as_str(), |(back, _)| &back.provider);
+    let pending = build(
+        said,
+        &workspace,
+        ran_on,
+        &params.agent_id,
+        false,
+        &params.provider,
+        params.model.as_deref(),
+    );
+    let (back, from) = match earlier {
+        Some((back, from)) => (back, from),
+        None => (
+            RanOn::of_launch(&launch, origin.launcher.as_deref()),
+            Some(side(Some(&feed), &launch.provider, launch.model.as_deref())),
+        ),
+    };
+    let pending = pending.map(|pending| Pending {
+        from,
+        back: Some(back),
+        ..pending
+    });
+    let plan = RestartChat {
+        agent_id: params.agent_id,
+        cwd: launch.cwd,
+        provider: params.provider,
+        profile_id: params.profile_id,
+        launcher: origin.launcher,
+        model: params.model,
+        model_provider: params.model_provider,
+        effort: None,
+        resume_id: None,
+        permission_mode: launch.permission_mode,
+        started_by: origin.started_by,
+        waits_for_person: false,
+    };
+    restart_untracked(core, plan, pending, project).await
+}
+
+async fn restart_untracked(
+    core: &Arc<Core>,
+    plan: RestartChat,
+    pending: Option<Pending>,
+    project: String,
+) -> CoreResult<ChatHandedOff> {
+    let agent_id = plan.agent_id.clone();
+    let previous = core.chats().handoffs.take_raw(&agent_id);
+    if let Some(pending) = pending {
+        core.chats().handoffs.set(&agent_id, pending);
+    }
+    if let Err(error) = (core.chat_above().restart_untracked)(core, plan).await {
+        match previous {
+            Some(previous) => core.chats().handoffs.set(&agent_id, previous),
+            None => {
+                core.chats().handoffs.forget(&agent_id);
+            }
+        }
+        return Err(error);
+    }
+    tell(core, &agent_id);
+    Ok(ChatHandedOff { agent_id, project })
 }
 
 /// Stops the chat, moves it onto what `patch` says with `pending` waiting for its next message,

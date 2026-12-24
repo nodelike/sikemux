@@ -1,0 +1,55 @@
+# An agent's asks, answered from their card on the desk: the answered ask stands once in the chat
+# from the answer through the turn it wakes, in the person's own words with a picture sent along,
+# in their words alone, and as a pick, then opened onto its question.
+stage 1440 900
+window 1440 900
+prefer themeId aura-noir
+prefer starAsked true
+replies ask-answered.json
+project storefront shop
+chat Wren
+title "Cache the product pages"
+say "Cache the product pages before the sale"
+settle 8
+front Wren
+settle 2
+click 700,664
+settle 1
+drop 908,803 film/scenes/tasks/cart.jpg
+settle 2
+click 908,803
+type "Redis, but keep the cart in this picture out of the cache"
+key enter
+key cmd-j
+wait 4
+snap ask-answered-live
+settle 30
+click 700,664
+settle 1
+click 908,803
+type "An hour, and clear it early when a price changes. Sale prices move a lot on the first day, and a stale price is worse than a slow page."
+key enter
+key cmd-j
+settle 30
+click 700,664
+settle 1
+click 955,719
+key cmd-j
+settle 30
+snap ask-answered
+cursor 700,400
+scroll 900
+settle 1
+click 1061,315
+cursor 900,740
+settle 1
+snap ask-answered-question
+core setPreference {"key":"themeId","value":"aura-day"}
+settle 2
+snap ask-answered-question-day
+click "Hide question"
+cursor 700,400
+scroll -900
+cursor 900,740
+settle 1
+snap ask-answered-day

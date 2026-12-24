@@ -347,18 +347,6 @@ function builtIn(tool, args, { state, pages, agents, project, fixture, previewPr
       return { value: { data: picture(390, 844), mimeType: 'image/png', title: 'iPhone 17', url: '' } };
     case 'sim_state':
       return { value: { app: 'com.example.app', elements: elementsText(fixture.sim ?? BLANK_PAGE) } };
-    case 'jira_search':
-      return { value: { issues: [], next: null } };
-    case 'jira_issue':
-      return { value: { key: args.key ?? 'PROJ-1', summary: 'Ticket', status: 'To Do', description: '' } };
-    case 'jira_comment':
-    case 'jira_edit':
-    case 'jira_transition':
-    case 'jira_link':
-    case 'jira_worklog':
-      return { value: { ok: true, key: args.key ?? args.issue ?? null } };
-    case 'jira_create':
-      return { value: { key: 'PROJ-101', url: 'https://example.atlassian.net/browse/PROJ-101' } };
     default:
       return { value: { ok: true } };
   }

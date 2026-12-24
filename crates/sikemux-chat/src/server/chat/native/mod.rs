@@ -22,12 +22,14 @@ use sikemux_wire::protocol::ChatLaunch;
 use super::rebind::Outcome;
 use super::{Chat, ChatCommand};
 
-pub use claude::{saved_window, terminal_cache_env};
+pub use claude::{chosen_compact_window, saved_window, terminal_cache_env};
 pub use process::{kill_and_reap, kill_group, AgentRecord, Released};
 #[cfg(any(test, feature = "testing"))]
 pub use session::complete_turn_for_test;
 #[cfg(unix)]
 pub use session::Adopted;
+#[cfg(test)]
+pub(crate) use session::NetworkRetryPolicy;
 pub use session::{Begin, Handed, SessionState, Steered};
 
 /// Why a session ended, so the chat can tell a stop it asked for from an agent

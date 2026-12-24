@@ -9,9 +9,9 @@ import type {
 import { sql, type Kysely, type Transaction } from "kysely";
 
 import { audit } from "../audit.ts";
-import { planOf } from "../billing/allowance.ts";
 import type { Tables } from "../db.ts";
 import { appendEvent } from "../events/log.ts";
+import type { ServerExtension } from "../extension.ts";
 import { ApiFailure, badRequest, notFound } from "../http.ts";
 import type { Logger } from "../log.ts";
 import { removeStashFiles, type StashFiles } from "../stash/files.ts";
@@ -82,8 +82,15 @@ function toDoc(row: {
   };
 }
 
-async function quotaOf(db: Kysely<Tables>, userId: string): Promise<number> {
-  return (await planOf(db, userId)) === "free" ? FREE_QUOTA : PRO_QUOTA;
+async function quotaOf(
+  db: Kysely<Tables>,
+  userId: string,
+  extension?: ServerExtension,
+): Promise<number> {
+  const plan = extension?.accountPlan
+    ? await extension.accountPlan(db, userId)
+    : "free";
+  return plan === "free" ? FREE_QUOTA : PRO_QUOTA;
 }
 
 /** Bytes the account's items and documents take, leaving out the item or document being replaced. */
@@ -171,6 +178,7 @@ async function removeBlob(store: StashFiles | null, name: string, log: Logger) {
 export async function personalState(
   db: Kysely<Tables>,
   asker: Asker,
+  extension?: ServerExtension,
 ): Promise<VaultPersonal> {
   await heldGeneration(db, asker);
   const { userId } = asker;
@@ -194,7 +202,7 @@ export async function personalState(
       .orderBy("host_key")
       .execute(),
     usage(db, userId),
-    quotaOf(db, userId),
+    quotaOf(db, userId, extension),
   ]);
   return {
     entries: entries.map(toEntry),
@@ -210,6 +218,7 @@ export async function putPersonalEntry(
   asker: Asker,
   id: string,
   { generation, sealed, revision }: VaultPersonalEntryPut,
+  extension?: ServerExtension,
 ): Promise<VaultPersonalEntry> {
   const { userId, hostKey } = asker;
   return db.transaction().execute(async (trx) => {
@@ -237,7 +246,10 @@ export async function putPersonalEntry(
       throw full(
         `A vault's items take at most ${MAX_PERSONAL_ENTRY_BYTES} bytes; keep large values in documents.`,
       );
-    if (used.entries + used.docs + sealed.length > (await quotaOf(trx, userId)))
+    if (
+      used.entries + used.docs + sealed.length >
+      (await quotaOf(trx, userId, extension))
+    )
       throw full("The account's vault is full.");
     const row = await trx
       .insertInto("vault_personal_entries")
@@ -327,6 +339,7 @@ export async function putPersonalDoc(
     checkBody: (sha256: string) => void;
     log: Logger;
   },
+  extension?: ServerExtension,
 ): Promise<VaultPersonalDoc> {
   const { userId, hostKey } = asker;
   const tooLarge = `A document is at most ${MAX_PERSONAL_DOC_BYTES} bytes.`;
@@ -366,7 +379,7 @@ export async function putPersonalDoc(
       const used = await usage(trx, userId, { doc: id });
       if (
         used.entries + used.docs + written.size >
-        (await quotaOf(trx, userId))
+        (await quotaOf(trx, userId, extension))
       )
         throw full("The account's vault is full.");
       const row = await trx
@@ -411,7 +424,8 @@ export async function readPersonalDoc(
   asker: Asker,
   id: string,
   log: Logger,
-): Promise<ReadableStream> {
+  signal?: AbortSignal,
+): Promise<ReadableStream | null> {
   await heldGeneration(db, asker);
   const row = await db
     .selectFrom("vault_personal_docs")
@@ -419,7 +433,12 @@ export async function readPersonalDoc(
     .where("user_id", "=", asker.userId)
     .where("id", "=", id)
     .executeTakeFirst();
-  const stream = row ? await store.read(row.stored_as, log) : null;
+  if (!row) throw notFound("No document with that id is in the vault.");
+  const stream = await store.read(row.stored_as, log, signal);
+  if (signal?.aborted) {
+    await stream?.cancel().catch(() => {});
+    return null;
+  }
   if (!stream) throw notFound("No document with that id is in the vault.");
   return stream;
 }

@@ -100,9 +100,11 @@ commands! {
     /// work or lose unsaved files.
     ClosePlace = "session.close" (ClosesSettings) acts |bench, _, cx| bench.close_place(cx);
     /// Goes back to the project or host in front before this one.
-    LastPlace = "session.lastUsed" acts |bench, _, cx| bench.go_to_last_place(cx);
+    LastPlace = "session.lastUsed" acts |bench, _, _| bench.go_to_last_place();
     /// Jumps from the projects to the hosts, or back.
-    NextGroup = "session.nextGroup" acts |bench, _, cx| bench.next_group(cx);
+    NextGroup = "session.nextGroup" acts |bench, _, _| bench.next_group();
+    /// Starts or ends a live voice call with the active agent or @Chief.
+    ToggleLiveCall = "voice.liveCall" acts |bench, window, cx| bench.toggle_live_call(window, cx);
     /// Lets the agent in front run without asking, or has it ask again.
     ToggleYolo = "agent.permissions" acts |bench, _, _| bench.toggle_yolo_in_front();
     /// The tab rail's terminals.
@@ -114,6 +116,8 @@ commands! {
     FocusHosts = "window.hosts" opens |bench, _, cx| bench.open_hosts(None, cx);
     /// Every agent on every host, as a wall or a map.
     FocusSwarm = "window.swarm" opens |bench, _, cx| bench.open_swarm(cx);
+    /// Where a thought is dropped and the core sends it to the right chief.
+    FocusThoughts = "window.thoughts" opens |bench, _, cx| bench.open_thoughts(cx);
     /// Stops every agent on every host, or lets them work again.
     ToggleFreeze = "swarm.freeze" acts |bench, _, cx| bench.toggle_freeze(cx);
     FocusPlaybook = "window.playbook" opens |bench, _, _| bench.open_playbook();
@@ -131,10 +135,7 @@ commands! {
     OpenCommands = "palette.commands" (OverModals) acts |bench, window, cx| {
         bench.toggle_commands(window, cx)
     };
-    ChooseAgent = "agent.choose" acts |bench, window, cx| match bench.chosen_host() {
-        crate::hosts::HostChoice::Ssh(alias) => bench.open_install_pane(&alias),
-        _ => bench.toggle_agent_palette(window, cx),
-    };
+    ChooseAgent = "agent.choose" acts |bench, window, cx| bench.toggle_agent_palette(window, cx);
     OpenProject = "project.open" acts |bench, window, cx| {
         bench.toggle_picker(crate::pickers::picker::Picking::Projects, window, cx)
     };
@@ -297,7 +298,9 @@ pub(super) fn install(asks: mpsc::UnboundedSender<Ask>, cx: &mut App) {
     crate::settings::install(cx);
     crate::hosts::page::install(cx);
     crate::pages::library::install(cx);
+    crate::work::install(cx);
     crate::swarm::install(cx);
+    crate::thoughts::install(cx);
     crate::pickers::project_switcher::install(cx);
     crate::pickers::host_picker::install(cx);
     crate::chat::model_picker::install(cx);

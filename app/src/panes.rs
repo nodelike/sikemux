@@ -455,12 +455,9 @@ fn stack(
         .unwrap_or(0);
     let pills = panes.iter().enumerate().filter_map(|(at, child)| {
         let first = views(child).next()?;
-        let (lead, kind) = (first.id.clone(), first.kind);
-        let mark = ui::picture(
-            crate::pane_kind::of(kind).icon,
-            13.,
-            crate::pane_kind::tint(kind, &t),
-        );
+        let lead = first.id.clone();
+        let (icon, tint) = crate::tabs::view_mark(bench, first.kind, first.target, &t);
+        let mark = ui::picture(icon, 13., tint);
         Some(
             ui::Tab::new(
                 SharedString::from(format!("stack-{lead}")),
@@ -790,6 +787,12 @@ impl Workbench {
             .clone()
             .filter(|id| view_in(&tab.pane, id).is_some())
             .or_else(|| views(&tab.pane).next().map(|view| view.id.clone()))
+    }
+
+    /// The view that fills the tab in front for now, hiding its others.
+    pub(crate) fn filling_view(&self) -> Option<String> {
+        let tab = self.tab()?;
+        (self.panes.zoomed.clone()).filter(|id| view_in(&tab.pane, id).is_some())
     }
 
     /// What the view in focus in the tab in front shows, else its first.

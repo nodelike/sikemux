@@ -1,29 +1,42 @@
-//! The account this host belongs to: signing in and out, and the live connection that tells it of devices, hosts and phones the account adds or revokes.
+//! The account this host belongs to on each `ServerContext`: signing in and out, and the isolated
+//! `/v1/live` WebSocket connection that tells each server plane of devices, hosts, phones, orgs,
+//! and presence events.
 
 use super::*;
+use crate::server::changed::{ChangedCore, What};
+use crate::server::registry::ServerContext;
 use crate::server::remote_state::RemoteParts;
 use crate::server::serving::ServeCore;
 use crate::server::serving::ServeParts;
+use sikemux_view::device::ServerReach;
 
-/// Signing in starts the live connection to the account and turns remote
-/// access on, forgetting every device that joined through another account.
-/// Signing out turns remote access off and sends `leave` on the live
-/// connection, now or on the next one, so the account drops this host;
-/// paired devices stay.
+/// Signing in on the primary server starts its live connection and turns remote access on.
 pub async fn set_owner(
     core: &Arc<Core>,
     owner: Option<String>,
     peer: &Peer,
 ) -> CoreResult<RemoteStatus> {
+    let primary = core.servers().primary();
+    set_owner_on(core, &primary, owner, peer).await
+}
+
+/// Signing in or out on a specific `ServerContext`, keeping its Ed25519 host key, `remote.json`,
+/// `iroh::Endpoint`, and `/v1/live` WebSocket completely isolated from other servers.
+pub async fn set_owner_on(
+    core: &Arc<Core>,
+    server: &Arc<ServerContext>,
+    owner: Option<String>,
+    peer: &Peer,
+) -> CoreResult<RemoteStatus> {
     if let Some(owner) = &owner {
         sikemux_client::accounts::check_user_id(owner).map_err(CoreError::from)?;
-        core.remote().may_join(owner, peer)?;
-        core.remote().bind(Some(owner.clone()))?;
+        server.remote.may_join(owner, peer)?;
+        server.remote.bind(Some(owner.clone()))?;
     }
-    let live = core.remote().inner.locked().accounts_api.is_some();
-    let joining = owner.is_some() && core.remote().owner() != owner;
+    let live = server.remote.inner.locked().accounts_api.is_some();
+    let joining = owner.is_some() && server.remote.owner() != owner;
     let mut dropped = Vec::new();
-    let leaving = core.remote().change(|stored| {
+    let leaving = server.remote.change(|stored| {
         match owner {
             Some(owner) => {
                 if stored.owner.as_ref() != Some(&owner) {
@@ -46,33 +59,41 @@ pub async fn set_owner(
         }
         Ok(stored.pending_leave.is_some())
     })?;
-    for device in &dropped {
-        core.close_device_clients(Some(device));
+    if server.is_primary() {
+        for device in &dropped {
+            core.close_device_clients(Some(device));
+        }
     }
-    if core.remote().owner().is_none() {
-        unlink_all(core);
+    if server.remote.owner().is_none() {
+        unlink_all_on(core, server);
+        server.set_reach(ServerReach::SignedOut, None);
+    } else {
+        server.set_reach(ServerReach::Connecting, None);
     }
     if joining && live {
-        crate::server::account::devices::note_listed(core).await;
+        crate::server::account::devices::note_listed_on(core, server).await;
     }
-    if core.remote().is_enabled() {
-        if let Err(error) = listen(core).await {
-            eprintln!("sikemux core: remote access did not start: {error}");
+    if server.remote.is_enabled() {
+        if let Err(error) = listen_on(core, server).await {
+            eprintln!(
+                "sikemux core: remote access for {} did not start: {error}",
+                server.server_id
+            );
         }
     } else {
-        stop(core).await;
+        stop_on(core, server).await;
     }
-    core.remote().refresh.notify_one();
-    ensure_live(core);
+    server.remote.refresh.notify_one();
+    ensure_live_on(core, server);
     core.vault().wake();
-    if core.remote().owner().is_some() {
+    if server.remote.owner().is_some() && server.is_primary() {
         (core.remote_above().page_shares_signed_in)(core);
     }
     if leaving {
         let confirmed = async {
             loop {
-                let left = core.remote().left.notified();
-                if core.remote().inner.locked().stored.pending_leave.is_none() {
+                let left = server.remote.left.notified();
+                if server.remote.inner.locked().stored.pending_leave.is_none() {
                     return;
                 }
                 left.await;
@@ -80,13 +101,22 @@ pub async fn set_owner(
         };
         let _ = tokio::time::timeout(LEAVE_WAIT, confirmed).await;
     }
-    Ok(announce(core))
+    if server.is_primary() {
+        Ok(announce(core))
+    } else {
+        core.changed(What::Read(Topic::Account));
+        Ok(server.remote.status())
+    }
 }
 
-/// Starts the live connection if the host wants one and has none, or wakes
-/// the one it has to look again.
+/// Starts the live connection on the primary server if it wants one and has none, or wakes it.
 pub fn ensure_live(core: &Arc<Core>) {
-    let mut inner = core.remote().inner.locked();
+    ensure_live_on(core, &core.servers().primary());
+}
+
+/// Starts the live `/v1/live` WebSocket on `server` using that server's isolated TLS config.
+pub fn ensure_live_on(core: &Arc<Core>, server: &Arc<ServerContext>) {
+    let mut inner = server.remote.inner.locked();
     if let Some(live) = &inner.live {
         let _ = live.changed.send(());
         return;
@@ -102,16 +132,31 @@ pub fn ensure_live(core: &Arc<Core>) {
         platform: crate::server::host::PLATFORM,
         version: core.build().version.clone(),
     };
-    let account = Arc::new(HostAccount(Arc::downgrade(core)));
+    let tls = server.tls_config().ok();
+    let account = Arc::new(HostAccount {
+        core: Arc::downgrade(core),
+        server: server.clone(),
+    });
     let outbox = inner.outbox.clone();
-    let task = tokio::spawn(live::run(account, live::url(&base), app, outbox, watching));
+    let task = tokio::spawn(live::run_with_tls(
+        account,
+        live::url(&base),
+        tls,
+        app,
+        outbox,
+        watching,
+    ));
     inner.live = Some(LiveTask { task, changed });
 }
 
-/// Takes the host that held the retired key off its account, trying again
-/// until the account answers.
+/// Takes the host that held the retired key off its account on the primary server.
 pub fn leave_with_retired_key(core: &Arc<Core>) {
-    let inner = core.remote().inner.locked();
+    leave_with_retired_key_on(core, &core.servers().primary());
+}
+
+/// Takes the host that held the retired key off `server`'s account.
+pub fn leave_with_retired_key_on(core: &Arc<Core>, server: &Arc<ServerContext>) {
+    let inner = server.remote.inner.locked();
     let (Some(key), Some(base)) = (inner.retired.clone(), inner.accounts_api.clone()) else {
         return;
     };
@@ -119,38 +164,56 @@ pub fn leave_with_retired_key(core: &Arc<Core>) {
         platform: crate::server::host::PLATFORM,
         version: core.build().version.clone(),
     };
+    let tls = server.tls_config().ok();
     let account = Arc::new(RetiredHost {
-        core: Arc::downgrade(core),
+        server: server.clone(),
         key,
     });
     tokio::spawn(async move {
         let (_changed, watching) = watch::channel(());
-        live::run(account, live::url(&base), app, Arc::default(), watching).await;
+        live::run_with_tls(
+            account,
+            live::url(&base),
+            tls,
+            app,
+            Arc::default(),
+            watching,
+        )
+        .await;
     });
 }
 
 pub fn stop_live(core: &Core) {
-    let mut inner = core.remote().inner.locked();
+    for server in core.servers().list() {
+        stop_live_on(&server);
+    }
+}
+
+pub fn stop_live_on(server: &ServerContext) {
+    let mut inner = server.remote.inner.locked();
     inner.link = None;
     if let Some(live) = inner.live.take() {
         live.task.abort();
     }
 }
 
-/// The host as its live connection sees it.
-pub struct HostAccount(Weak<Core>);
+/// One server plane as its `/v1/live` WebSocket sees it.
+pub struct HostAccount {
+    core: Weak<Core>,
+    server: Arc<ServerContext>,
+}
 
 impl live::Account for HostAccount {
     fn sign_live(&self, nonce: &str) -> Option<(String, String)> {
-        self.0.upgrade()?.remote().sign_live(nonce)
+        self.server.remote.sign_live(nonce)
     }
 
     fn want(&self) -> Want {
-        let Some(core) = self.0.upgrade() else {
+        let Some(core) = self.core.upgrade() else {
             return Want::Stop;
         };
         let want = {
-            let mut inner = core.remote().inner.locked();
+            let mut inner = self.server.remote.inner.locked();
             let want = inner.stored.want();
             if want == Want::Stop {
                 inner.live = None;
@@ -159,32 +222,33 @@ impl live::Account for HostAccount {
             want
         };
         if want == Want::Stop {
-            announce(&core);
+            if self.server.is_primary() {
+                announce(&core);
+            } else {
+                core.changed(What::Read(Topic::Account));
+            }
         }
         want
     }
 
     fn cursor(&self) -> i64 {
-        self.0.upgrade().map_or(0, |core| {
-            core.remote().inner.locked().stored.account_event_id
-        })
+        self.server.remote.inner.locked().stored.account_event_id
     }
 
     fn apply(&self, events: &[AccountEvent]) {
-        if let Some(core) = self.0.upgrade() {
-            apply_events(&core, events);
-            (core.remote_above().account_heard)(&core, events);
+        if let Some(core) = self.core.upgrade() {
+            apply_events_on(&core, &self.server, events);
+            if self.server.is_primary() {
+                (core.remote_above().account_heard)(&core, events);
+            }
         }
     }
 
     fn rewind(&self, latest: i64) {
-        let Some(core) = self.0.upgrade() else {
-            return;
-        };
-        if core.remote().inner.locked().stored.account_event_id <= latest {
+        if self.server.remote.inner.locked().stored.account_event_id <= latest {
             return;
         }
-        let rewound = core.remote().change(|stored| {
+        let rewound = self.server.remote.change(|stored| {
             stored.account_event_id = 0;
             Ok(())
         });
@@ -194,53 +258,74 @@ impl live::Account for HostAccount {
     }
 
     fn link(&self, link: Link) {
-        let Some(core) = self.0.upgrade() else {
+        let Some(core) = self.core.upgrade() else {
             return;
         };
+        let reach = match link {
+            Link::Live => ServerReach::Connected,
+            Link::Connecting => ServerReach::Connecting,
+            Link::Offline => ServerReach::Unreachable,
+        };
+        let reach_changed = self.server.set_reach(reach, None);
         let changed = {
-            let mut inner = core.remote().inner.locked();
+            let mut inner = self.server.remote.inner.locked();
             let changed = inner.link.map(|(current, _)| current) != Some(link);
             if changed {
                 inner.link = Some((link, epoch_ms()));
             }
             changed
         };
-        if changed {
-            announce(&core);
+        if changed || reach_changed {
+            if self.server.is_primary() {
+                announce(&core);
+            }
+            core.changed(What::Read(Topic::Account));
         }
         if link == Link::Live {
             let reconciling = core.clone();
+            let server = self.server.clone();
             tokio::spawn(async move {
-                let forgotten =
-                    crate::server::account::devices::forget_phones_off_account(&reconciling).await;
+                let forgotten = crate::server::account::devices::forget_phones_off_account_on(
+                    &reconciling,
+                    &server,
+                )
+                .await;
                 if let Err(error) = forgotten {
                     eprintln!("sikemux core: could not check the account's phones: {error}");
                 }
-                crate::server::account::devices::keep_name_current(&reconciling).await;
-                crate::server::account::refresh_allowance(&reconciling).await;
-                crate::server::account::refresh_orgs(&reconciling).await;
-                let registry = crate::server::account::shares::refresh(&reconciling).await;
+                crate::server::account::devices::keep_name_current_on(&reconciling, &server).await;
+                crate::server::account::refresh_allowance_on(&reconciling, &server).await;
+                crate::server::account::refresh_orgs_on(&reconciling, &server).await;
+                let _ = crate::server::account::shares::refresh_on(&reconciling, &server).await;
+                let registry = crate::server::account::shares::read_all(&reconciling).await;
                 (reconciling.remote_above().shares_heard)(&reconciling, registry);
             });
-            (core.remote_above().hosts_relink)(&core);
+            if self.server.is_primary() {
+                (core.remote_above().hosts_relink)(&core);
+                (core.remote_above().account_catch_up)(&core);
+            }
             core.vault().wake();
-            (core.remote_above().account_catch_up)(&core);
             (core.remote_above().hooks_connect)(&core);
         }
     }
 
     fn removed(&self, reason: Option<RevokeReason>) {
-        if let Some(core) = self.0.upgrade() {
-            let_go(&core, reason);
-            announce(&core);
+        if let Some(core) = self.core.upgrade() {
+            self.server
+                .set_reach(ServerReach::Removed, Some(revoke_reason(reason).to_owned()));
+            let_go_on(&core, &self.server, reason);
+            if self.server.is_primary() {
+                announce(&core);
+            }
+            core.changed(What::Read(Topic::Account));
         }
     }
 
     fn pushed(&self, push: Push, result: PushResult) {
-        if let Some(core) = self.0.upgrade() {
+        if let Some(core) = self.core.upgrade() {
             if let Some(token) = &push.activity_token {
                 if result == PushResult::NoToken {
-                    core.remote().activity_gone(&push.to, token);
+                    self.server.remote.activity_gone(&push.to, token);
                 }
                 return;
             }
@@ -252,22 +337,23 @@ impl live::Account for HostAccount {
             {
                 return;
             }
-            if core.remote().note_pushed(&push, result) {
+            if self.server.remote.note_pushed(&push, result) && self.server.is_primary() {
                 announce(&core);
             }
         }
     }
 
     fn presence(&self, org: String, member: String, online: bool) {
-        if let Some(core) = self.0.upgrade() {
-            (core.remote_above().presence_heard)(&core, org, member, online);
+        if let Some(core) = self.core.upgrade() {
+            let scoped_org = self.server.canonical_org_id(&org);
+            (core.remote_above().presence_heard)(&core, scoped_org, member, online);
         }
     }
 }
 
-/// The host as it was under its retired key, connecting only to leave.
+/// The host as it was under its retired key on one server, connecting only to leave.
 pub struct RetiredHost {
-    core: Weak<Core>,
+    server: Arc<ServerContext>,
     key: SecretKey,
 }
 
@@ -277,9 +363,10 @@ impl live::Account for RetiredHost {
     }
 
     fn want(&self) -> Want {
-        match self.core.upgrade() {
-            Some(core) if core.remote().inner.locked().retired.is_some() => Want::Leave,
-            _ => Want::Stop,
+        if self.server.remote.inner.locked().retired.is_some() {
+            Want::Leave
+        } else {
+            Want::Stop
         }
     }
 
@@ -294,9 +381,7 @@ impl live::Account for RetiredHost {
     fn link(&self, _: Link) {}
 
     fn removed(&self, _: Option<RevokeReason>) {
-        if let Some(core) = self.core.upgrade() {
-            core.remote().forget_retired();
-        }
+        self.server.remote.forget_retired();
     }
 
     fn pushed(&self, _: Push, _: PushResult) {}
@@ -311,9 +396,14 @@ pub fn revoke_reason(reason: Option<RevokeReason>) -> &'static str {
 }
 
 /// Forgets each phone the account revoked and lets go of the account if it
-/// let go of this host, then moves the cursor past `events`.
+/// let go of this host on the primary server.
 pub fn apply_events(core: &Core, events: &[AccountEvent]) {
-    let own = core.remote().core_id();
+    apply_events_on(core, &core.servers().primary(), events);
+}
+
+/// Applies live account events strictly within `server`.
+pub fn apply_events_on(core: &Core, server: &Arc<ServerContext>, events: &[AccountEvent]) {
+    let own = server.remote.core_id();
     let mut revoked = Vec::new();
     let mut released = None;
     let mut plan_changed = false;
@@ -343,12 +433,16 @@ pub fn apply_events(core: &Core, events: &[AccountEvent]) {
                 released = Some(Some(RevokeReason::AccountDeleted));
             }
             AccountEventType::DeviceChanged if event.role == Some(DeviceRole::Host) => {
-                (core.remote_above().hosts_relink)(core);
+                if server.is_primary() {
+                    (core.remote_above().hosts_relink)(core);
+                }
             }
             AccountEventType::VaultChanged => core.vault().wake(),
             AccountEventType::DeviceAdded => {
                 if event.role == Some(DeviceRole::Host) {
-                    (core.remote_above().hosts_relink)(core);
+                    if server.is_primary() {
+                        (core.remote_above().hosts_relink)(core);
+                    }
                     core.vault().wake();
                 }
                 // Events a host missed while offline come all at once; only a
@@ -356,7 +450,7 @@ pub fn apply_events(core: &Core, events: &[AccountEvent]) {
                 let lately = live::parse_rfc3339(&event.at)
                     .is_some_and(|at| epoch_ms().saturating_sub(at) < NEW_DEVICE_NEWS_MS);
                 if let (true, Some(key), Some(core)) = (lately, &event.key, core.arc()) {
-                    if Some(key) != own.as_ref() {
+                    if Some(key) != own.as_ref() && server.is_primary() {
                         crate::server::account::devices::tell_joined(&core, key.clone());
                     }
                 }
@@ -365,23 +459,28 @@ pub fn apply_events(core: &Core, events: &[AccountEvent]) {
         }
     }
     if let (true, Some(core)) = (plan_changed, core.arc()) {
-        tokio::spawn(async move { crate::server::account::refresh_allowance(&core).await });
+        let target = server.clone();
+        tokio::spawn(async move {
+            crate::server::account::refresh_allowance_on(&core, &target).await;
+        });
     }
     if let (true, Some(core)) = (orgs_changed || shares_changed, core.arc()) {
+        let target = server.clone();
         tokio::spawn(async move {
             if orgs_changed {
-                crate::server::account::refresh_orgs(&core).await;
+                crate::server::account::refresh_orgs_on(&core, &target).await;
             }
             if let Some(fold_id) = completed_fold {
-                crate::server::account::note_fold_done(&core, fold_id).await;
+                crate::server::account::note_fold_done_on(&core, &target, fold_id).await;
             }
-            let registry = crate::server::account::shares::refresh(&core).await;
+            let _ = crate::server::account::shares::refresh_on(&core, &target).await;
+            let registry = crate::server::account::shares::read_all(&core).await;
             (core.remote_above().shares_heard)(&core, registry);
         });
     }
     let last = events.iter().map(|event| event.id).max().unwrap_or(0);
     let mut unlinked = Vec::new();
-    let forgotten = core.remote().change(|stored| {
+    let forgotten = server.remote.change(|stored| {
         let mut forgotten = Vec::new();
         for (key, reason, at) in &revoked {
             if stored.links.iter().any(|link| link.id == *key) {
@@ -404,7 +503,7 @@ pub fn apply_events(core: &Core, events: &[AccountEvent]) {
         Vec::new()
     });
     {
-        let mut inner = core.remote().inner.locked();
+        let mut inner = server.remote.inner.locked();
         inner.pending.retain(|pending| {
             !revoked
                 .iter()
@@ -412,7 +511,9 @@ pub fn apply_events(core: &Core, events: &[AccountEvent]) {
         });
     }
     for (device, reason) in &forgotten {
-        core.close_device_clients(Some(&device.id));
+        if server.is_primary() {
+            core.close_device_clients(Some(&device.id));
+        }
         eprintln!(
             "sikemux core: forgot {} ({}): {}",
             if device.name.is_empty() {
@@ -424,35 +525,50 @@ pub fn apply_events(core: &Core, events: &[AccountEvent]) {
             revoke_reason(*reason)
         );
     }
-    for host in unlinked {
-        (core.remote_above().hosts_unlinked)(core, &host, "it was removed from your account");
+    if server.is_primary() {
+        for host in unlinked {
+            (core.remote_above().hosts_unlinked)(core, &host, "it was removed from your account");
+        }
     }
     if let Some(reason) = released {
-        let_go(core, reason);
+        let_go_on(core, server, reason);
     }
-    announce(core);
+    if server.is_primary() {
+        announce(core);
+    } else {
+        core.changed(What::Read(Topic::Account));
+    }
 }
 
-/// The account no longer has this host: forget it, keep why until the person
-/// signs in again, and turn remote access off. Paired devices stay.
-/// A host off its account is linked with none of the account's hosts; it
-/// links with them again by itself once it signs in.
+/// The account no longer has this host on the primary server.
 pub fn unlink_all(core: &Core) {
-    let links = core.remote().change(|stored| {
+    unlink_all_on(core, &core.servers().primary());
+}
+
+pub fn unlink_all_on(core: &Core, server: &ServerContext) {
+    let links = server.remote.change(|stored| {
         stored.approved_hosts.clear();
         Ok(std::mem::take(&mut stored.links))
     });
-    core.remote().inner.locked().asked_about.clear();
-    for link in links.unwrap_or_default() {
-        (core.remote_above().hosts_unlinked)(core, &link.id, "this host left your account");
+    server.remote.inner.locked().asked_about.clear();
+    if server.is_primary() {
+        for link in links.unwrap_or_default() {
+            (core.remote_above().hosts_unlinked)(core, &link.id, "this host left your account");
+        }
     }
 }
 
 pub fn let_go(core: &Core, reason: Option<RevokeReason>) {
-    if let Some(account) = core.remote().owner() {
-        crate::server::vault::personal::left(core, &account);
+    let_go_on(core, &core.servers().primary(), reason);
+}
+
+pub fn let_go_on(core: &Core, server: &ServerContext, reason: Option<RevokeReason>) {
+    if server.is_primary() {
+        if let Some(account) = server.remote.owner() {
+            crate::server::vault::personal::left(core, &account);
+        }
     }
-    let released = core.remote().change(|stored| {
+    let released = server.remote.change(|stored| {
         let asked = stored.pending_leave.is_some();
         stored.enabled = false;
         if stored.owner.take().is_some() {
@@ -461,7 +577,8 @@ pub fn let_go(core: &Core, reason: Option<RevokeReason>) {
                 at: epoch_ms(),
             });
             eprintln!(
-                "sikemux core: signed out of the account: {}",
+                "sikemux core: signed out of {} account: {}",
+                server.server_id,
                 match reason {
                     Some(RevokeReason::AccountDeleted) => "it was deleted",
                     Some(RevokeReason::SignedOut) => "this host signed out elsewhere",
@@ -476,29 +593,25 @@ pub fn let_go(core: &Core, reason: Option<RevokeReason>) {
         if asked {
             Ok(())
         } else {
-            core.remote().bind(None)
+            server.remote.bind(None)
         }
     });
-    unlink_all(core);
+    unlink_all_on(core, server);
     if let Err(error) = released {
         eprintln!("sikemux core: could not save leaving the account: {error}");
     }
-    if let Some(endpoint) = halt(core) {
+    if let Some(endpoint) = halt_on(core, server) {
         tokio::spawn(async move { endpoint.close().await });
     }
-    core.remote().left.notify_waiters();
+    server.remote.left.notify_waiters();
 }
 
-/// Takes a device or linked host off this host only, as the person chose. A
-/// device removed here waits for the person the next time it asks to join,
-/// and comes back with no more than it had; a host removed here waits for the
-/// person on either side before it links again.
+/// Takes a device or linked host off this host only, as the person chose.
 pub fn revoke(core: &Core, id: &str) -> CoreResult<RemoteStatus> {
     take_off(core, id, true)
 }
 
-/// Forgets a device that left this host by itself, as on signing out, which
-/// may join again as any device on the account does.
+/// Forgets a device that left this host by itself, as on signing out.
 pub fn forget_leaving(core: &Core, id: &str) -> CoreResult<RemoteStatus> {
     take_off(core, id, false)
 }

@@ -250,7 +250,6 @@ pub(crate) fn ask_row(
         .child(age)
         .child(snooze);
 
-    let proof = call.proof.as_ref().map(|badge| ui::proof_badge(badge, cx));
     let work = super::page::work_tag(call, false, t);
     div()
         .id(SharedString::from(format!("{id_prefix}-row-{}", call.id)))
@@ -287,7 +286,6 @@ pub(crate) fn ask_row(
                 .flex()
                 .items_center()
                 .gap(px(8.))
-                .children(proof)
                 .children(work)
                 .children(tab_profile)
                 .children(tab_btn.map(|btn| div().flex_none().child(btn)))

@@ -20,9 +20,26 @@ made for other apps.
 - The project tree stays a tree: spine, tick, bare icons, and the current page
   in the accent, not filled pills.
 - Picker rows stay one line.
-- A selection on a Markdown artifact hugs the picked glyphs (an accent tint, never the
-  full-width block fill) and floats a small "Add to chat" pill beside it that quotes the words
-  into the artifact's own composer.
+- The left rail is Thoughts, then PROJECTS. Hosts live only in the top bar's Devices gauge: a dot
+  under strain, no count, faded with one healthy device. Its popover is a glance card,
+  one-line device rows and Open Devices, never load tables.
+- A phone signed in to more than one org groups the rail's projects under quiet org headings:
+  the org's logo and name, no hairline, and rows keep their plain folder. A server that can't
+  be reached stays in the list with a hollow ring, one line on what brings it back and its last
+  sync dimmed, never an alarm colour. One org shows no headings.
+- Terminals live on the right rail's Terminals page, its icon dotted red when something
+  failed: New terminal, Connect…, then PROCESSES (failed first) and SHELLS as one-line rows.
+  A machine reached over SSH is a terminal with its address, never a host.
+- A terminal pane is the terminal alone. Two quiet things may float on it: Ask on a failed
+  line, and `reading ×` while an agent may read it.
+- A command an agent suggests for a terminal is a card with one button: Run here, Paste over
+  SSH, where only the person presses Return.
+- A selection on any artifact floats a small "Add to chat" pill above it (below near the top,
+  never under the composer) that quotes the words inline at the caret of the artifact's own
+  composer, as the same reply chip a chat reply writes. The pill wears the window's popover
+  theme (fill, hairline, ink, accent, font), never the page's, so it reads as app chrome over
+  any page. On Markdown the selection hugs the picked glyphs (an accent tint, never the
+  full-width block fill); an agent's HTML keeps its own selection.
 - The Library's search is a bare line: a hairline under it at rest, the accent
   when focused, no box or fill.
 - A Library card's picture shows the artifact's whole width from its top, in the
@@ -32,7 +49,97 @@ made for other apps.
   fills while it is held.
 - Settings pages are one sheet, not stacked cards: each section is a spaced-capital
   label over a hairline, then hairline rows.
+- Several Sikemux servers draw as one. The rail and pickers never name a server; an org whose
+  server can't be reached wears the muted ring and says why on hover, and what is already
+  on this host stays usable.
+- Adding a server is one centred card that asks one thing at a time, starting with the work
+  email. A Microsoft sign-in wears its own mark: a white button on dark, an outlined one on light.
+- Work's list is one unbroken feed: what needs the person first, then the rest newest first.
+  No headers, dividers or Show more: the filter chips and each row's state say the rest.
+  Snoozed calls show only under the Needs you chip.
+- Work's search sits at the right of the header row, above its hairline, opposite the page's
+  name. It gives way before the name does, and in the tightest pane rests as its glyph. The
+  filter strip under it holds chips alone, which wrap in a split pane so none is ever cut off.
+  A search works inside the picked chip and starts the list from its top, every chip stays put
+  and counts matches, and snoozed or dropped Work that matches shows as a row, so a search
+  never denies Work that is there.
+- Work's STATE column is one plain label. Standing work that is watching or paused stays
+  quiet (secondary and tertiary ink, no accent); its Triggers, Playbook and Runs show only
+  when they hold something, so finite work wears none of that chrome.
+- Thoughts is a capture transcript, never an inbox: under each thought sits one quiet receipt
+  line (`→`, the agent's mark, `@Chief · Project`, or `Saved`) that opens where it went. No
+  standing buttons, filter chips or counts; what else can be done shows on hover. Every menu
+  there opens under a spaced-capital heading that says what picking does (`ROUTE TO`,
+  `SEND NOTE TO`), never a bare list of projects. The page stands in the chat's column under
+  the chat's own composer, takes files dropped anywhere on it, and shows sent ones as a chat does.
 - Chat transcript text is reading text at full ink; don't mute it.
+- An agent's work in a chat has three levels and never a fourth: one line, the flat trace it
+  opens onto in place, and one opened output under a call. Nothing opens itself, and once a
+  turn settles the reader's own press decides. Chat detail (`Quiet` default, `Compact`,
+  `Full`) sets how much stays in view: `Quiet` tucks thinking and routine tool calls behind
+  the line and always shows replies, questions, artifacts, failures, running subagents,
+  changed files, account/compaction dividers and answered asks; `Compact` and `Full` drop
+  the line and draw the same flat rows in place, a thought held to two lines in `Compact`
+  and whole in `Full`.
+- An answered ask is one quiet surface in the chat: the asker's mark and the question on one
+  line, then the person's answer beside a green check, with pictures sent along at their own
+  shape. It opens in place onto the whole question as plain text. Nothing hangs outside the
+  surface, nothing is boxed inside it, and the answer is said once.
+- The fold line is one line live and settled, so nothing moves when a turn settles: a 17
+  slot (the bare 3x3 living matrix while the turn works, the agent's mark once settled),
+  then 12.5 medium words in quiet ink and a chevron right after them, over a 1px hairline
+  the width of the column. Live, it says what the agent is doing and how long the turn has
+  run (`Running pnpm test · 41s`, else `Working for 41s`), with one line of the latest
+  thought under the hairline until the reply starts, and `Waiting for you · 41s of work`
+  beside the mark when a question holds it. Settled, it says what the core counted in
+  `fold.did`: the first two kinds as phrases, then the rest as a count (`Worked for 54s ·
+  edited 2 files, ran 1 command, 3 more`), or `7 tool calls` when no kind has a name;
+  `Thought for` when it only thought, `Stopped after` when the person stopped it, and no
+  time under a second (`Worked · read 1 file`). The line
+  heads the turn's work in the transcript and live work folds as settled work does: shut
+  until pressed, and work that a reply, a steer or a mid-turn message cuts off keeps a line
+  of its own. The matrix honors reduced motion and sleeps at 0 Hz when settled.
+- The trace is one flat list wherever work opens (a turn, live work, each wake of a quiet
+  stretch), hung off one neutral hairline rail under the slot (never a colour on the row's
+  left edge): no branches, no cards, no fold inside the fold. A 5 dot in quiet ink stands on
+  the rail beside each thought, the rail left open around it, and a 9 tick reaches from the
+  rail towards each call and fades to nothing, lit while its row is pointed at. The rail
+  runs from the fold's line, or from the first dot or tick where there is none, and fades
+  out over its last 44 where the work ends. While the turn runs, the newest row's dot or
+  tick is the accent. A call is one row: its icon at 13 and its word in mono, both in the
+  colour of what it did, what it was about, then `×N` and how long it took in mono 10.5 in
+  one right-hand column (nothing under a second, a clock while it runs). No word names the
+  kind of tool; the icon carries it, with a tooltip on Mac and the spoken label on phones. A
+  thought is plain prose in muted ink, 12 on an 18 line from the icons' column to the right
+  edge, 10 clear of what came before it, with no label, rule or button, held to two lines
+  with `more`. Only an opened output has a fill.
+- A subagent is one row (its mark, its name, its task, how it stands) that opens the
+  subagent's own chat over the pane, with a way back. It never unfolds in place.
+- A quiet stretch is a run of background wakes (triggers, letters between agents, Sikemux's
+  own notes) that the core folds as one, read from `fold.stretch`; clients never guess which
+  rows fold. Its fold line also counts the wakes, and the messages among what woke the
+  agent (`Worked for 2m 04s · 6 background wakes · 3 browser steps, 4 more · 3 messages`),
+  leaves out a count of none, and says less on a phone too narrow for the whole line, down
+  to `6 wakes`. Each wake heads its rows in the trace with a 12.5 medium line at full ink:
+  the trigger's timer or the sender's mark in quiet ink, `@Name`, what it said, `replied`
+  when it did, then its clock time in the time column. What woke the agent never sits above
+  the fold line. `Compact` drops the fold line and shows one line per wake until pressed;
+  `Full` shows the trace open.
+- A file path in a reply is one chip that wraps whole: its icon, the folder dimmed where the
+  column has room (Mac), then the file name, in mono 12 on the raised surface with a strong
+  border. A tap opens the file or shows the full path.
+- Voice lives in the surfaces already there, never in a box of its own inside one. Dictation
+  writes into the composer's text area (heard words in tertiary ink until kept) and the
+  composer's one row becomes discard, the level strip, the timer, keep and send, the strip in
+  `--text-secondary` and as wide as the room between; its hints sit outside the box. A live
+  call is one small floating card around an orb of fine luminous grains on Chladni lines, with
+  no disc or hard edge behind it; minimized, it is a one-line bar under the pane's header. The
+  orb and the level bars are one shader each on Mac and one canvas each on phones, and stop when
+  out of sight.
+- The composer's primary control (Send, Stop, Speak) is `--text-primary` with dark ink, never
+  the accent; `--live` marks only a call that is on.
+- On a phone's sign-in screens, Continue on an address the person types is filled with the
+  accent; a provider's own button (Microsoft, Okta) is `--text-primary` with dark ink.
 - Sizes under 11px in the rails and lists are deliberate; don't round them up.
 - Colours come from the tokens, so every theme looks right.
 - UI icons are Lucide's, copied into `shared/ui/Icons.tsx` on its 24 grid at

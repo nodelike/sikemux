@@ -14,7 +14,8 @@ use sikemux_calls::call;
 use sikemux_calls::chat::PromptChatParams;
 use sikemux_view::calls::{AnswerCallParams, PersonCall};
 use sikemux_view::chat::{ARTIFACT_URI, CALL_URI};
-use sikemux_wire::protocol::ChatContext;
+use sikemux_view::task_list::TaskOf;
+use sikemux_wire::protocol::{ChatContext, FOR_AGENT_URI};
 
 use super::short_option_label;
 use crate::chat::composer::Act;
@@ -26,6 +27,7 @@ use crate::workbench::Workbench;
 
 const CALL: &str = "call:";
 const PAGE: &str = "page:";
+const WORK: &str = "work:";
 
 /// What a composer outside a chat writes about.
 pub(crate) enum About<'a> {
@@ -35,13 +37,27 @@ pub(crate) enum About<'a> {
         id: &'a str,
         agent: &'a str,
     },
+    /// Task `task` on the Work page, held by `agent`.
+    Work {
+        task: &'a str,
+        agent: &'a str,
+    },
+    /// The Thoughts page's composer, which writes to no agent: the core picks who gets it.
+    Thoughts,
 }
 
 impl<'a> About<'a> {
     /// What the composer named `owner` writes about, when it is none of a chat's.
     pub(crate) fn of(owner: &'a str) -> Option<Self> {
+        if owner == crate::thoughts::OWNER {
+            return Some(Self::Thoughts);
+        }
         if let Some(call) = owner.strip_prefix(CALL) {
             return Some(Self::Call(call));
+        }
+        if let Some(work) = owner.strip_prefix(WORK) {
+            let (task, agent) = work.split_once(':')?;
+            return Some(Self::Work { task, agent });
         }
         let (id, agent) = owner.strip_prefix(PAGE)?.split_once(':')?;
         Some(Self::Page { id, agent })
@@ -58,6 +74,11 @@ pub(crate) fn page_owner(id: &str, agent: &str) -> String {
     format!("{PAGE}{id}:{agent}")
 }
 
+/// What names the composer that steers task `task` through `agent`, the agent holding it.
+pub(crate) fn work_owner(task: u64, agent: &str) -> String {
+    format!("{WORK}{task}:{agent}")
+}
+
 /// The composer named `owner`, with the draft, the files, the binding chip, and the menus.
 pub(crate) fn composer(
     bench: &Workbench,
@@ -70,6 +91,8 @@ pub(crate) fn composer(
         Rc::new(move |window: &mut Window, cx: &mut App| {
             this.update(cx, |bench, cx| match About::of(&owner) {
                 Some(About::Call(id)) => bench.reply(id, window, cx),
+                Some(About::Work { .. }) => bench.write_about_work(&owner, false, window, cx),
+                Some(About::Thoughts) => bench.dump_thought(window, cx),
                 _ => bench.write_about_page(&owner, false, window, cx),
             })
             .ok();
@@ -78,6 +101,10 @@ pub(crate) fn composer(
     let on_stop: Act = Rc::new(|_: &mut Window, _: &mut App| {});
     let (composer, offering) =
         crate::chat::drafting(bench, owner, "", String::new(), (on_send, on_stop), cx)?;
+    if matches!(about, About::Thoughts) {
+        let composer = crate::thoughts::composer(bench, composer, cx);
+        return Some(crate::chat::mounted(owner, composer, offering, cx).into_any_element());
+    }
     let full_width = matches!(about, About::Call(_));
     let (header, summary, can_send_empty) = composer_binding(bench, owner, about, cx);
     let mut composer = composer.slim().can_send_empty(can_send_empty);
@@ -238,6 +265,11 @@ fn composer_binding(
         None => (false, 0),
     };
     match about {
+        About::Thoughts => (None, None, false),
+        About::Work { .. } => {
+            let chip = chip_row(context_chip(Icon::ListTodo, t!("On this work"), t));
+            (Some(chip), Some(t!("Steers this work").into()), false)
+        }
         About::Page { id, agent } => {
             let older = (bench.pages.standing(id)).filter(|standing| standing.older);
             let chip = chip_row(match older {
@@ -393,8 +425,8 @@ impl Workbench {
             Some(About::Call(id)) => self
                 .call_at(id)
                 .map_or(owner, |(_, call)| call.asker.agent_id.as_str()),
-            Some(About::Page { agent, .. }) => agent,
-            None => owner,
+            Some(About::Page { agent, .. } | About::Work { agent, .. }) => agent,
+            Some(About::Thoughts) | None => owner,
         }
     }
 
@@ -627,6 +659,48 @@ impl Workbench {
             context,
             steer: self.sends_as_steer(primary),
             ..PromptChatParams::new(to, words)
+        };
+        let at = self.chat_target(owner);
+        self.send_aside(owner, params, at, name, window, cx);
+    }
+
+    /// Sends what the composer named `owner` holds to the agent holding its task, the task
+    /// named as context.
+    pub(crate) fn write_about_work(
+        &mut self,
+        owner: &str,
+        primary: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(About::Work { task, agent }), Some(composing)) =
+            (About::of(owner), self.chats.replies.get(owner))
+        else {
+            return;
+        };
+        let words = composing.content(cx).text().trim().to_owned();
+        let (paths, mut context) = composing.outgoing(cx);
+        if words.is_empty() && paths.is_empty() {
+            return;
+        }
+        let title = (crate::task_list::of_desk(self, agent))
+            .and_then(|list| {
+                (list.rows.iter())
+                    .find(|row| matches!(row.of, TaskOf::Task { id } if id.to_string() == task))
+            })
+            .map(|row| row.title.clone())
+            .unwrap_or_default();
+        context.push(ChatContext {
+            uri: format!("{FOR_AGENT_URI}work/{task}"),
+            text: format!("Written about task {task} \"{title}\" on the person's Work page."),
+            title,
+        });
+        let name = (self.agent_by_id(agent).and_then(|row| row.name)).unwrap_or_default();
+        let params = PromptChatParams {
+            paths,
+            context,
+            steer: self.sends_as_steer(primary),
+            ..PromptChatParams::new(agent.to_owned(), words)
         };
         let at = self.chat_target(owner);
         self.send_aside(owner, params, at, name, window, cx);

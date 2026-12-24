@@ -12,6 +12,7 @@ use sikemux_calls::names::NameThemeParams;
 use sikemux_calls::params::NoParams;
 use sikemux_view::prefs::MidTurnSend;
 use sikemux_view::prefs::PreferenceChange;
+use sikemux_view::prefs::ReactionGifs;
 use sikemux_wire::protocol::PermissionMode;
 
 use crate::settings::rows::{self, Choice};
@@ -41,6 +42,12 @@ pub(in crate::settings) const ENTRIES: &[crate::settings::index::Entry] = &[
         "Chats",
         "Agent names",
         "name theme anime nature naruto one piece characters words",
+    ),
+    crate::settings::index::row(
+        crate::settings::index::Page::Agents,
+        "Chats",
+        "Reaction GIFs",
+        "gif gifs reaction personality org projects klipy",
     ),
     crate::settings::index::row(
         crate::settings::index::Page::Agents,
@@ -267,6 +274,32 @@ pub fn render(
             }
         })
     };
+    const GIFS: [ReactionGifs; 3] = [
+        ReactionGifs::PersonalOnly,
+        ReactionGifs::Always,
+        ReactionGifs::Off,
+    ];
+    let reaction_gifs = {
+        let this = this.clone();
+        let current = bench.preferences().reaction_gifs;
+        let chosen = GIFS.iter().position(|mode| *mode == current).unwrap_or(0);
+        ui::Segmented::words(
+            "reaction-gifs",
+            vec![
+                (SharedString::from(t!("Personal")), None),
+                (SharedString::from(t!("Always")), None),
+                (SharedString::from(t!("Off")), None),
+            ],
+            chosen,
+        )
+        .on_select(move |at, _, cx| {
+            if let Some(&mode) = GIFS.get(*at) {
+                this.update(cx, |bench, _| {
+                    crate::settings::set(bench, PreferenceChange::ReactionGifs(mode))
+                })
+            }
+        })
+    };
     let body = div()
         .child(rows::row_with(
             None,
@@ -285,6 +318,14 @@ pub fn render(
                 cx,
             )
         }))
+        .child(rows::row(
+            t!("Reaction GIFs"),
+            Some(t!(
+                "Inline GIFs in agent replies. Off by default in org projects."
+            )),
+            reaction_gifs,
+            cx,
+        ))
         .child(super::accounts::switching(bench, this, cx))
         .child(rows::row(
             t!("Reopen chats at startup"),

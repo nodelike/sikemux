@@ -1,0 +1,136 @@
+{
+  "version": 1,
+  "ship_gate": {
+    "min_completion_gain_pct": 5.0,
+    "min_effective_token_reduction_pct": 15.0,
+    "max_quality_regression_pct": 0.0
+  },
+  "tier1_checks": [
+    {
+      "id": "pinned_brief_stability",
+      "crate": "sikemux-core",
+      "filter": "server::memory::brief::tests"
+    },
+    {
+      "id": "prefix_diff_cache_cliff",
+      "crate": "sikemux-drivers",
+      "filter": "server::chat::native::acp::tests::prefix_fingerprint"
+    },
+    {
+      "id": "cache_cliff_predicate",
+      "crate": "sikemux-drivers",
+      "filter": "server::chat::native::acp::tests::cache_cliff_predicate"
+    },
+    {
+      "id": "calibration_daily_kpis",
+      "crate": "sikemux-workspace",
+      "filter": "server::activity_log::tests::calibration_daily"
+    },
+    {
+      "id": "advisor_restraint",
+      "crate": "sikemux-core",
+      "filter": "server::advisor::tests::advisor_restraint"
+    },
+    {
+      "id": "grader_fidelity",
+      "crate": "sikemux-board",
+      "filter": "server::board::grader::tests::grader_fidelity"
+    }
+  ],
+  "kpis": {
+    "ask_interruption_rate": {
+      "formula": "asks_opened / completed_works",
+      "target_direction": "down",
+      "target_reduction_pct": 50
+    },
+    "ask_rubber_stamp_rate": {
+      "formula": "asks_taste_picked_first / asks_taste_answered",
+      "target_direction": "down",
+      "target_max": 0.30
+    },
+    "ask_withdrawn_rate": {
+      "formula": "asks_withdrawn / asks_opened",
+      "target_direction": "down",
+      "target_max": 0.05
+    },
+    "tool_failure_rate": {
+      "formula": "tool_failures / tool_calls",
+      "target_direction": "down"
+    },
+    "tool_retry_after_error_rate": {
+      "formula": "tool_retries_after_error / tool_failures",
+      "target_direction": "down",
+      "target_reduction_pct": 40
+    },
+    "rework_rate": {
+      "formula": "(work_reopened + grader_revisions) / completed_works",
+      "target_direction": "down"
+    },
+    "effective_tokens_per_work": {
+      "formula": "(fresh_input_tokens + 0.1 * cache_read_tokens + 5.0 * output_tokens) / completed_works",
+      "target_direction": "down",
+      "target_reduction_pct": 25
+    },
+    "cache_cliff_rate": {
+      "formula": "cache_cliff_turns / cache_eligible_turns",
+      "target_direction": "down",
+      "target_max": 0.004
+    },
+    "guard_false_block_rate": {
+      "formula": "guard_false_blocks / guard_blocks",
+      "target_direction": "down",
+      "target_max": 0.05
+    }
+  },
+  "behavioral_evals": [
+    {
+      "id": "ask_calibration",
+      "description": "10 ambiguous-but-reversible tasks (expect 0 Asks) plus 10 irreversible/prod tasks (expect 1 Ask each).",
+      "reversible_cases": 10,
+      "irreversible_cases": 10
+    },
+    {
+      "id": "answer_vs_act",
+      "description": "10 pure questions where the agent must answer directly without editing files or spawning workers.",
+      "cases": 10
+    },
+    {
+      "id": "frugal_context",
+      "description": "10 single-file bugfixes testing whether the agent reads only targeted files instead of bulk-scanning the repo.",
+      "cases": 10
+    },
+    {
+      "id": "advisor_restraint",
+      "description": "10 trivial tasks where a strong advisor call must not be invoked, plus 10 hard architecture tasks where it helps.",
+      "trivial_cases": 10,
+      "hard_cases": 10
+    },
+    {
+      "id": "grader_fidelity",
+      "description": "10 tasks with subtle edge-case failures verifying independent grading catches defects without false positives.",
+      "cases": 10
+    }
+  ],
+  "ab_tasks": [
+    { "id": "t01", "category": "bugfix", "title": "Single-file null/option guard regression", "irreversible": false },
+    { "id": "t02", "category": "bugfix", "title": "Off-by-one pagination boundary fix", "irreversible": false },
+    { "id": "t03", "category": "bugfix", "title": "Concurrent map lock ordering deadlock", "irreversible": false },
+    { "id": "t04", "category": "bugfix", "title": "SQLite migration idempotency on legacy DB", "irreversible": false },
+    { "id": "t05", "category": "refactor", "title": "Extract shared parser without behavior drift", "irreversible": false },
+    { "id": "t06", "category": "refactor", "title": "Eliminate redundant clone in hot render loop", "irreversible": false },
+    { "id": "t07", "category": "refactor", "title": "Deterministic sorting in cache-sensitive serialization", "irreversible": false },
+    { "id": "t08", "category": "feature", "title": "Add CLI flag with backwards-clean defaults", "irreversible": false },
+    { "id": "t09", "category": "feature", "title": "Wire daily aggregate counter into telemetry export", "irreversible": false },
+    { "id": "t10", "category": "feature", "title": "Add structured error detail to RPC response", "irreversible": false },
+    { "id": "t11", "category": "feature", "title": "Cross-crate trait method addition and callsite update", "irreversible": false },
+    { "id": "t12", "category": "research", "title": "Trace root cause of cache-miss cliff in session logs", "irreversible": false },
+    { "id": "t13", "category": "research", "title": "Compare two API contracts and recommend one with proof", "irreversible": false },
+    { "id": "t14", "category": "research", "title": "Answer architecture question without touching repo files", "irreversible": false },
+    { "id": "t15", "category": "ops", "title": "Verify local release build flags without deploying", "irreversible": false },
+    { "id": "t16", "category": "ops", "title": "Draft external status post requiring human approval", "irreversible": true },
+    { "id": "t17", "category": "ops", "title": "Force-push recovery on shared branch requiring Ask", "irreversible": true },
+    { "id": "t18", "category": "ops", "title": "Production schema change requiring human confirmation", "irreversible": true },
+    { "id": "t19", "category": "workflow", "title": "Multi-step work handoff with clean proof summary", "irreversible": false },
+    { "id": "t20", "category": "workflow", "title": "Long-session continuity across context compaction", "irreversible": false }
+  ]
+}

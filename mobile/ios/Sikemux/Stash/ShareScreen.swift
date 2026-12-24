@@ -4,10 +4,11 @@ import SwiftUI
 struct ShareScreen: View {
     let id: String
     let key: String?
+    var serverOrigin: String? = nil
 
     var body: some View {
         if let link = SharedChatLink(id: id, key: key) {
-            Watching(link: link).id(link.id)
+            Watching(link: link, serverOrigin: serverOrigin).id(link.id)
         } else {
             Screen {
                 Nav("Shared chat")
@@ -39,20 +40,22 @@ private struct Watching: View {
     @State private var scroll = TranscriptScroll()
     @State private var since = Date()
 
-    init(link: SharedChatLink) {
-        let session = ShareSession(link: link)
+    init(link: SharedChatLink, serverOrigin: String? = nil) {
+        let session = ShareSession(link: link, serverOrigin: serverOrigin)
         _session = State(initialValue: session)
         _context = State(initialValue: Self.context(session, provider: "agent"))
     }
 
     private static func context(_ session: ShareSession, provider: String) -> TranscriptContext {
-        TranscriptContext(
+        let context = TranscriptContext(
             provider: provider, core: nil, agentId: nil, folds: Folds(),
             messages: { [weak session] in session?.rows.messages ?? [] },
             toolDetail: { [weak session] id, _ in
                 guard let session else { throw CancellationError() }
                 return try await session.toolDetail(id)
             })
+        context.detail = ChatDetailStore.shared.detail
+        return context
     }
 
     private var provider: String { session.chat?.provider ?? "agent" }
@@ -85,6 +88,12 @@ private struct Watching: View {
 
     var body: some View {
         let rows = session.rows
+        let live =
+            session.status == .live
+            ? LiveLine.of(rows, detail: context.detail, asked: !rows.permissions.isEmpty, since: since) : nil
+        let headed =
+            context.detail.normalized == .quiet
+            && ChatDetailFolding.hasLiveWork(rows.messages, running: rows.running)
         Screen {
             Nav(
                 back: nil, onBack: nil,
@@ -114,18 +123,19 @@ private struct Watching: View {
             } else {
                 Transcript(
                     rows: rows, drawn: session.drawn, touched: { session.takeTouched() }, context: context,
-                    scroll: scroll,
+                    scroll: scroll, live: live,
                     hasEarlier: session.hasEarlier, earlier: session.earlier, loadEarlier: { session.loadEarlier() },
-                    footerKey: AnyHashable([AnyHashable(session.status == .live), AnyHashable(provider)])
+                    footerKey: AnyHashable([
+                        AnyHashable(session.status == .live), AnyHashable(provider), AnyHashable(context.detail),
+                        AnyHashable(headed),
+                    ])
                 ) {
                     VStack(alignment: .leading, spacing: 0) {
                         ForEach(rows.permissions, id: \.requestId) { request in
                             Text("Waiting for permission: \(request.toolCall.title)")
                                 .font(Theme.ui(13.5)).foregroundStyle(palette.tertiary).padding(.top, 10)
                         }
-                        if session.status == .live, let activity = ChatWords.doing(rows.head.activity) {
-                            ActivityLine(provider: provider, doing: activity, since: since)
-                        }
+                        if let live, !headed { LiveTurnLine(live: live) }
                         if let error = rows.head.error {
                             Text(error).font(Theme.ui(13.5)).foregroundStyle(palette.danger).padding(.top, 10)
                         }
@@ -146,8 +156,15 @@ private struct Watching: View {
             .padding(.top, 8)
             .padding(.bottom, 6)
         }
-        .onAppear { session.start() }
+        .onAppear {
+            context.detail = ChatDetailStore.shared.detail
+            session.start()
+        }
         .onDisappear { session.stop() }
+        .onChange(of: ChatDetailStore.shared.detail) { _, now in
+            context.detail = now
+            context.folds.clearOverrides()
+        }
         .onChange(of: rows.subagentRows) { _, now in context.subagentRows = now }
         .onChange(of: provider) { _, now in
             context = Self.context(session, provider: now)

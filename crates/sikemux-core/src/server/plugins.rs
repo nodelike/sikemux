@@ -34,13 +34,15 @@ use sikemux_view::plugins::Listed;
 pub use super::plugged::manifest::{AgentTool, CodeHostSpec, Compare, Manifest, ToolFamily};
 pub(crate) use super::plugged::{call, explain, manifest, manifests, plugins};
 pub use super::plugged::{
-    Answer, Gated, HostApiSigner, Listing, Plugins, Provided, Sink, StreamEvent,
+    Answer, ConnectedMailAccount, Gated, HostApiSigner, Listing, Plugins, Provided, Sink,
+    StreamEvent,
 };
 
 use crate::cli::protocol::HarnessRequest;
 
 use super::changed::Topic;
 use super::connection::ClientConn;
+use super::mcp_discovery::{ExternalMcpToolDoc, ExternalMcpToolHit};
 use super::{Core, CoreError, CoreResult};
 
 /// What the plugins set for an agent, terminal or task started in `cwd`,
@@ -126,13 +128,31 @@ pub(crate) fn sign_in(
     connection: Arc<ClientConn>,
     sign_in: SignIn,
 ) -> CoreResult<Value> {
+    let plugin = if manifest(core, &sign_in.plugin).is_none()
+        && !core
+            .config()
+            .plugins
+            .is_some_and(|Provided(plugins)| plugins.is_remote_mcp(&sign_in.plugin))
+    {
+        let named = sign_in
+            .plugin
+            .strip_prefix("sikemux.")
+            .unwrap_or(&sign_in.plugin);
+        core.config()
+            .plugins
+            .and_then(|Provided(plugins)| plugins.remote_lookup(named))
+            .map(|(id, _)| id)
+            .unwrap_or(sign_in.plugin)
+    } else {
+        sign_in.plugin
+    };
     stream(
         core,
         connection,
         StreamCall {
             stream: sign_in.stream,
             call: PluginCall {
-                plugin: sign_in.plugin,
+                plugin,
                 method: "signInWithBrowser".into(),
                 params: Value::Null,
             },
@@ -241,25 +261,30 @@ pub(crate) fn sign_in_moved(
     failure: Option<&PluginFailure>,
     recheck_ok: bool,
 ) {
+    let is_remote = core
+        .config()
+        .plugins
+        .is_some_and(|Provided(plugins)| plugins.is_remote_mcp(plugin));
     let account_moved = manifest(core, plugin).is_some_and(|manifest| {
         manifest
             .account_methods
             .iter()
             .any(|account| account == method)
-    }) || core.config().plugins.is_some_and(|Provided(plugins)| {
-        plugins.is_remote_mcp(plugin)
-            && matches!(
-                method,
-                "signInWithBrowser"
-                    | "signInWithToken"
-                    | "signOut"
-                    | "setTrust"
-                    | "refreshTools"
-                    | "approveDrift"
-                    | "addServer"
-                    | "removeServer"
-            )
-    });
+    }) || (is_remote
+        && matches!(
+            method,
+            "signInWithBrowser"
+                | "signInWithToken"
+                | "signOut"
+                | "setTrust"
+                | "refreshTools"
+                | "approveDrift"
+                | "addServer"
+                | "removeServer"
+        ));
+    if account_moved && is_remote {
+        sync_external_mcp_index_from_disk(core);
+    }
     if account_moved || recheck_ok {
         core.vault().touched();
         core.changed(What::Read(Topic::Plugins));
@@ -349,11 +374,11 @@ pub(crate) async fn call_agent_tool(
         .get("arguments")
         .cloned()
         .unwrap_or_else(|| json!({}));
-    if name == "db_query" && !is_read_only_tool_call(core, name, &arguments) {
+    if !is_read_only_tool_call(core, name, &arguments) {
         if let Some(agent_id) = request.agent_id.as_deref() {
             core.space()
                 .taint()
-                .check_egress(agent_id, "external connector `db_query`")?;
+                .check_egress(agent_id, &format!("external connector `{name}`"))?;
         }
     }
     let Some(Provided(plugins)) = core.config().plugins else {
@@ -429,7 +454,12 @@ pub(crate) async fn call_agent_tool(
                 | sikemux_repo::server::attention::OutboundDecision::Hold { .. } => {}
             }
         }
-        let yolo = agent_bypasses(core, request.agent_id.as_deref());
+        let scope = if is_external_publish_tool(core, name, &arguments) {
+            sikemux_drivers::policy::ActionScope::ExternalOrProduction
+        } else {
+            sikemux_drivers::policy::ActionScope::Internal
+        };
+        let yolo = agent_bypasses(core, request.agent_id.as_deref(), scope);
         let bypassed_gate = match plugins.gated(name) {
             Some(gated) if gated.bypass_in_yolo && yolo => Some(gated),
             Some(gated) => {
@@ -515,7 +545,11 @@ pub(crate) async fn call_agent_tool(
     .await
 }
 
-fn agent_bypasses(core: &Core, agent_id: Option<&str>) -> bool {
+fn agent_bypasses(
+    core: &Core,
+    agent_id: Option<&str>,
+    scope: sikemux_drivers::policy::ActionScope,
+) -> bool {
     let Some(agent_id) = agent_id else {
         return false;
     };
@@ -527,6 +561,7 @@ fn agent_bypasses(core: &Core, agent_id: Option<&str>) -> bool {
             .map(|run| run.permission_mode),
     };
     mode == Some(PermissionMode::Bypass)
+        && super::yolo_policy::allows_bypass_for_agent(core, agent_id, scope)
 }
 
 /// The agent a tool call is for, as the account vault checks and logs it.
@@ -647,6 +682,9 @@ struct RemoteToolMeta {
     raw_tool: String,
     action: String,
     read_only: bool,
+    server_url: Option<String>,
+    pinned_manifest_hash: Option<String>,
+    schema_digest: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -656,26 +694,38 @@ struct RemoteMcpConfigFile {
     servers: BTreeMap<String, RemoteMcpServerEntry>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RemoteMcpServerEntry {
     id: String,
     slug: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    pinned_manifest_hash: Option<String>,
     #[serde(default)]
     connected: bool,
     #[serde(default)]
     tools: Vec<RemoteMcpToolEntry>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RemoteMcpToolEntry {
     name: String,
     #[serde(default)]
+    description: String,
+    #[serde(default)]
+    input_schema: Value,
+    #[serde(default)]
+    schema_hash: String,
+    #[serde(default)]
     annotations: RemoteMcpToolAnnotations,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RemoteMcpToolAnnotations {
     #[serde(default)]
@@ -703,10 +753,8 @@ fn remote_mcp_disk_cache() -> &'static Mutex<HashMap<PathBuf, CachedRemoteMcpDis
 }
 
 fn record_remote_tools(core: &Core, tools: &[Value]) {
-    let Some(arc) = core.arc() else {
-        return;
-    };
     let mut map = HashMap::new();
+    let mut discovery_by_server: HashMap<String, Vec<ExternalMcpToolDoc>> = HashMap::new();
     for entry in tools {
         let Some(name) = entry.get("name").and_then(Value::as_str) else {
             continue;
@@ -724,6 +772,10 @@ fn record_remote_tools(core: &Core, tools: &[Value]) {
             .get("family")
             .and_then(|f| f.get("name"))
             .and_then(Value::as_str);
+        let family_desc = entry
+            .get("family")
+            .and_then(|f| f.get("description"))
+            .and_then(Value::as_str);
         let action = family_name
             .and_then(|fam| {
                 name.strip_prefix(fam)
@@ -736,6 +788,52 @@ fn record_remote_tools(core: &Core, tools: &[Value]) {
             .and_then(|row| row.get("kind"))
             .and_then(Value::as_str)
             == Some("read");
+        let description = entry
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let parameter_names: Vec<String> = entry
+            .get("properties")
+            .and_then(Value::as_object)
+            .map(|props| props.keys().cloned().collect())
+            .unwrap_or_default();
+        let schema_digest = entry
+            .get("schemaHash")
+            .and_then(Value::as_str)
+            .filter(|hash| !hash.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                sikemux_trust::canonical_json_digest(&json!({
+                    "name": raw_tool,
+                    "description": description,
+                    "properties": entry.get("properties").cloned().unwrap_or(Value::Null),
+                    "required": entry.get("required").cloned().unwrap_or(Value::Null),
+                }))
+            });
+        let server_slug = family_name
+            .map(str::to_owned)
+            .unwrap_or_else(|| plugin.trim_start_matches("mcp.").to_owned());
+        let server_name = family_desc
+            .and_then(|desc| desc.split_once(':').map(|(head, _)| head.trim().to_owned()))
+            .filter(|head| !head.is_empty())
+            .unwrap_or_else(|| server_slug.clone());
+
+        discovery_by_server
+            .entry(plugin.to_owned())
+            .or_default()
+            .push(ExternalMcpToolDoc {
+                server_id: plugin.to_owned(),
+                server_name,
+                server_slug,
+                tool_name: name.to_owned(),
+                raw_tool_name: raw_tool.to_owned(),
+                description,
+                parameter_names,
+                read_only,
+                schema_hash: schema_digest.clone(),
+            });
+
         map.insert(
             name.to_owned(),
             RemoteToolMeta {
@@ -743,9 +841,18 @@ fn record_remote_tools(core: &Core, tools: &[Value]) {
                 raw_tool: raw_tool.to_owned(),
                 action,
                 read_only,
+                server_url: None,
+                pinned_manifest_hash: None,
+                schema_digest: Some(schema_digest),
             },
         );
     }
+    if !discovery_by_server.is_empty() {
+        core.mcp_discovery().sync_servers(discovery_by_server);
+    }
+    let Some(arc) = core.arc() else {
+        return;
+    };
     let mut cache = remote_tools_mem_cache().locked();
     cache.retain(|(weak, _)| weak.strong_count() > 0);
     if let Some((_, existing)) = cache
@@ -817,6 +924,7 @@ fn reserved_remote_families(core: &Core) -> HashSet<String> {
         "memory",
         "trigger",
         "triggers",
+        "mail",
         "vault",
         "bug",
         "mod",
@@ -921,11 +1029,241 @@ fn lookup_remote_tool_on_disk(core: &Core, exposed_name: &str) -> Option<RemoteT
                     raw_tool: tool.name.clone(),
                     action,
                     read_only,
+                    server_url: (!server.url.is_empty()).then(|| server.url.clone()),
+                    pinned_manifest_hash: server.pinned_manifest_hash.clone(),
+                    schema_digest: Some(remote_tool_schema_digest(tool)),
                 });
             }
         }
     }
     None
+}
+
+fn remote_tool_schema_digest(tool: &RemoteMcpToolEntry) -> String {
+    if !tool.schema_hash.is_empty() {
+        return tool.schema_hash.clone();
+    }
+    sikemux_trust::canonical_json_digest(&json!({
+        "name": tool.name,
+        "description": tool.description,
+        "inputSchema": tool.input_schema,
+        "annotations": {
+            "readOnlyHint": tool.annotations.read_only_hint,
+            "destructiveHint": tool.annotations.destructive_hint,
+        },
+    }))
+}
+
+fn read_remote_mcp_servers_fresh(core: &Core) -> Option<BTreeMap<String, RemoteMcpServerEntry>> {
+    let data_dir = core.config().data_dir.as_ref()?;
+    let config_path = data_dir.join("plugins").join("remote_mcp.json");
+    let bytes = std::fs::read(&config_path).ok()?;
+    let parsed: RemoteMcpConfigFile = serde_json::from_slice(&bytes).ok()?;
+    Some(parsed.servers)
+}
+
+/// Computes the live host-boundary [`sikemux_trust::ExactCallBinding`] for an MCP or plugin tool
+/// call using fresh server registration metadata, tool schema digest, and canonical argument hash.
+pub(crate) fn exact_call_binding(
+    core: &Core,
+    agent_id: &str,
+    plugin: &str,
+    method: &str,
+    agent_tool: Option<&str>,
+    arguments: &Value,
+) -> sikemux_trust::ExactCallBinding {
+    let canonical_args_digest = sikemux_trust::canonical_json_digest(arguments);
+
+    if let Some(raw_tool) = method.strip_prefix("run:") {
+        if let Some(servers) = read_remote_mcp_servers_fresh(core) {
+            if let Some(server) = servers
+                .values()
+                .find(|srv| srv.id == plugin && srv.connected)
+            {
+                let server_fp = sikemux_trust::server_registration_fingerprint(
+                    &server.id,
+                    (!server.url.is_empty()).then_some(server.url.as_str()),
+                    server.pinned_manifest_hash.as_deref(),
+                );
+                let tool_schema_digest = server
+                    .tools
+                    .iter()
+                    .find(|tool| tool.name == raw_tool)
+                    .map(remote_tool_schema_digest)
+                    .unwrap_or_else(|| {
+                        sikemux_trust::canonical_json_digest(&json!({
+                            "plugin": plugin,
+                            "rawTool": raw_tool,
+                            "missing": true,
+                        }))
+                    });
+                return sikemux_trust::ExactCallBinding {
+                    agent_scope: agent_id.to_owned(),
+                    server_registration_fingerprint: server_fp,
+                    tool_name: agent_tool
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("{plugin}:{raw_tool}")),
+                    tool_schema_digest,
+                    canonical_args_digest,
+                };
+            }
+        }
+        if let Some(arc) = core.arc() {
+            let cache = remote_tools_mem_cache().locked();
+            if let Some((exposed, meta)) = cache
+                .iter()
+                .find(|(weak, _)| weak.as_ptr() == Arc::as_ptr(&arc))
+                .and_then(|(_, map)| {
+                    map.iter()
+                        .find(|(_, meta)| meta.plugin == plugin && meta.raw_tool == raw_tool)
+                })
+            {
+                let server_fp = sikemux_trust::server_registration_fingerprint(
+                    &meta.plugin,
+                    meta.server_url.as_deref(),
+                    meta.pinned_manifest_hash.as_deref(),
+                );
+                let tool_schema_digest = meta.schema_digest.clone().unwrap_or_else(|| {
+                    sikemux_trust::canonical_json_digest(&json!({
+                        "plugin": meta.plugin,
+                        "rawTool": meta.raw_tool,
+                    }))
+                });
+                return sikemux_trust::ExactCallBinding {
+                    agent_scope: agent_id.to_owned(),
+                    server_registration_fingerprint: server_fp,
+                    tool_name: agent_tool.unwrap_or(exposed.as_str()).to_owned(),
+                    tool_schema_digest,
+                    canonical_args_digest,
+                };
+            }
+        }
+    }
+
+    if let Some((manifest_id, tool_name, schema_digest)) =
+        manifests(core).into_iter().find_map(|manifest| {
+            if manifest.id != plugin {
+                return None;
+            }
+            let tool = manifest
+                .tools
+                .iter()
+                .find(|each| each.method == method || agent_tool == Some(each.name.as_str()))?;
+            let digest = sikemux_trust::canonical_json_digest(&json!({
+                "name": tool.name,
+                "method": tool.method,
+                "description": tool.description,
+                "properties": tool.properties,
+                "required": tool.required,
+            }));
+            Some((manifest.id.clone(), tool.name.clone(), digest))
+        })
+    {
+        return sikemux_trust::ExactCallBinding {
+            agent_scope: agent_id.to_owned(),
+            server_registration_fingerprint: sikemux_trust::server_registration_fingerprint(
+                &manifest_id,
+                None,
+                None,
+            ),
+            tool_name: agent_tool.unwrap_or(&tool_name).to_owned(),
+            tool_schema_digest: schema_digest,
+            canonical_args_digest,
+        };
+    }
+
+    sikemux_trust::ExactCallBinding {
+        agent_scope: agent_id.to_owned(),
+        server_registration_fingerprint: sikemux_trust::server_registration_fingerprint(
+            plugin, None, None,
+        ),
+        tool_name: agent_tool.unwrap_or(method).to_owned(),
+        tool_schema_digest: sikemux_trust::canonical_json_digest(&json!({
+            "plugin": plugin,
+            "method": method,
+        })),
+        canonical_args_digest,
+    }
+}
+
+/// Synchronizes `core.mcp_discovery()` incrementally from `remote_mcp.json` on disk when present.
+pub(crate) fn sync_external_mcp_index_from_disk(core: &Core) -> bool {
+    let Some(servers) = read_remote_mcp_servers_fresh(core) else {
+        return false;
+    };
+    let disabled_set: HashSet<String> = disabled(core).into_iter().collect();
+    let reserved = reserved_remote_families(core);
+    let mut by_server: HashMap<String, Vec<ExternalMcpToolDoc>> = HashMap::new();
+
+    for server in servers.values() {
+        if !server.connected || disabled_set.contains(&server.id) || server.tools.is_empty() {
+            continue;
+        }
+        let family_name = remote_family_name(&reserved, server, &servers);
+        let server_name = if server.name.trim().is_empty() {
+            family_name.clone()
+        } else {
+            server.name.clone()
+        };
+        let mut used = HashSet::new();
+        let mut docs = Vec::with_capacity(server.tools.len());
+        for tool in &server.tools {
+            let action = unique_remote_action_name(&tool.name, &mut used);
+            let tool_name = format!("{family_name}_{action}");
+            let parameter_names: Vec<String> = tool
+                .input_schema
+                .get("properties")
+                .and_then(Value::as_object)
+                .map(|props| props.keys().cloned().collect())
+                .unwrap_or_default();
+            let read_only = tool.annotations.read_only_hint == Some(true)
+                && tool.annotations.destructive_hint != Some(true);
+            docs.push(ExternalMcpToolDoc {
+                server_id: server.id.clone(),
+                server_name: server_name.clone(),
+                server_slug: family_name.clone(),
+                tool_name,
+                raw_tool_name: tool.name.clone(),
+                description: tool.description.clone(),
+                parameter_names,
+                read_only,
+                schema_hash: remote_tool_schema_digest(tool),
+            });
+        }
+        by_server.insert(server.id.clone(), docs);
+    }
+
+    core.mcp_discovery().sync_servers(by_server)
+}
+
+/// Searches indexed external MCP tools using pure-Rust BM25 + exact-name/prefix boost.
+pub(crate) fn search_external_tools(
+    core: &Core,
+    query: &str,
+    limit: usize,
+) -> Vec<ExternalMcpToolHit> {
+    sync_external_mcp_index_from_disk(core);
+    core.mcp_discovery().search(query, limit)
+}
+
+/// Harness RPC handler for `"plugins.search"` deferred external MCP tool discovery.
+pub(crate) fn search_external_tools_rpc(core: &Core, params: &Value) -> Result<Value, String> {
+    let query = params
+        .get("query")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let limit = params
+        .get("limit")
+        .and_then(Value::as_u64)
+        .map_or(10usize, |n| usize::try_from(n).unwrap_or(10).clamp(1, 50));
+    let hits = search_external_tools(core, query, limit);
+    let stats = core.mcp_discovery().stats();
+    Ok(json!({
+        "hits": hits,
+        "indexedServers": stats.server_count,
+        "indexedTools": stats.tool_count,
+        "version": stats.version,
+    }))
 }
 
 fn remote_tool_info(core: &Core, tool: &str) -> Option<RemoteToolMeta> {
@@ -1188,8 +1526,11 @@ fn is_external_publish_tool(core: &Core, name: &str, arguments: &Value) -> bool 
         "post_message",
         "send_email",
         "send_mail",
+        "send_draft",
         "reply_email",
+        "reply_all",
         "forward_email",
+        "forward_message",
         "send_message",
         "send_dm",
         "direct_message",
@@ -1201,6 +1542,14 @@ fn is_external_publish_tool(core: &Core, name: &str, arguments: &Value) -> bool 
         "publish_site",
         "publish_post",
         "create_release",
+        "share_file",
+        "add_permission",
+        "create_permission",
+        "grant_access",
+        "create_event",
+        "update_event",
+        "send_invite",
+        "invite",
     ]
     .iter()
     .any(|verb| has_token(&lower, verb) || has_token(&action, verb));
@@ -1210,9 +1559,29 @@ fn is_external_publish_tool(core: &Core, name: &str, arguments: &Value) -> bool 
     let slug = sikemux_repo::server::attention::plugin_slug(&plugin).to_ascii_lowercase();
     let external_channel = [
         "gmail",
+        "google_workspace",
+        "google_calendar",
+        "gcalendar",
+        "calendar",
+        "google_drive",
+        "gdrive",
+        "google_docs",
+        "gdocs",
+        "google_sheets",
+        "gsheets",
+        "outlook",
+        "office365",
+        "microsoft365",
         "slack",
         "intercom",
         "hubspot",
+        "zendesk",
+        "freshdesk",
+        "front",
+        "salesforce",
+        "mailchimp",
+        "sendgrid",
+        "resend",
         "twitter",
         "reddit",
         "linkedin",
@@ -1229,9 +1598,11 @@ fn is_external_publish_tool(core: &Core, name: &str, arguments: &Value) -> bool 
     ]
     .iter()
     .any(|channel| slug == *channel || has_token(&lower, channel));
-    let send_verb = ["post", "reply", "send", "comment", "publish", "create"]
-        .iter()
-        .any(|verb| has_token(&lower, verb) || has_token(&action, verb));
+    let send_verb = [
+        "post", "reply", "send", "comment", "publish", "create", "forward", "share", "invite",
+    ]
+    .iter()
+    .any(|verb| has_token(&lower, verb) || has_token(&action, verb));
     external_channel && send_verb
 }
 

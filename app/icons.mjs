@@ -86,6 +86,8 @@ const DRAWN = {
   "shield-bolt": [ICONS, "IconShieldBolt"],
   "arrow-up": [ICONS, "IconArrowUp"],
   mic: [ICONS, "IconMic"],
+  "mic-off": [ICONS, "IconMicOff"],
+  captions: [ICONS, "IconCaptions"],
   "file-plus": [ICONS, "IconFilePlus"],
   "folder-plus": [ICONS, "IconFolderPlus"],
   "collapse-all": [ICONS, "IconCollapseAll"],
@@ -122,6 +124,7 @@ const DRAWN = {
   snowflake: [ICONS, "IconSnowflake"],
   bell: [ICONS, "IconBell"],
   gauge: [ICONS, "IconGauge"],
+  volume: [ICONS, "IconVolume"],
   issue: [ICONS, "IconIssue"],
   keyboard: [ICONS, "IconKeyboard"],
   link: [ICONS, "IconLink"],
@@ -172,6 +175,8 @@ const DRAWN = {
   actions: [ICONS, "IconActions"],
   "arrow-left": [ICONS, "IconArrowLeft"],
   "arrow-right": [ICONS, "IconArrowRight"],
+  lightbulb: [ICONS, "IconLightbulb"],
+  forward: [ICONS, "IconForward"],
   "bolt-fill": [ICONS, "IconBoltFill"],
   checkout: [ICONS, "IconCheckout"],
   commit: [ICONS, "IconCommit"],
@@ -208,6 +213,7 @@ const PICTURES = {
   omp: "shared/assets/agent-logos/omp.svg",
   muse: "shared/assets/agent-logos/muse.svg",
   antigravity: "shared/assets/agent-logos/antigravity.svg",
+  empryo: "shared/assets/agent-logos/empryo.svg",
 };
 /** Marks with colours of their own beside a part in the text's colour, which a
  * picture cannot follow, so that part takes the rail's body ink. */

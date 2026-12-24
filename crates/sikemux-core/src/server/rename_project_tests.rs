@@ -99,6 +99,7 @@ fn board_add_params(project: &str, title: &str) -> BoardAddParams {
         depends_on: Vec::new(),
         ticket: None,
         owner: None,
+        lifecycle: None,
     }
 }
 

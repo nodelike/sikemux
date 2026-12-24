@@ -198,6 +198,7 @@ fn put_in_line(
         });
     };
     let key = (repo, base.clone());
+    let head_sha = head.clone();
     let waiting = Waiting {
         agent: agent_id.to_owned(),
         checkout,
@@ -209,7 +210,7 @@ fn put_in_line(
         ran_out_of_time: false,
     };
     let short = waiting.short().to_owned();
-    let (ahead, replaced) = {
+    let (ahead, replaced, will_push) = {
         let mut lines = core.land_queue().0.locked();
         let line = lines.entry(key.clone()).or_default();
         let earlier = (line.waiting.iter()).position(|w| w.agent == agent_id && !w.checking);
@@ -217,16 +218,19 @@ fn put_in_line(
             Some(at)
                 if (line.waiting.get(at)).is_some_and(|earlier| earlier.head == waiting.head) =>
             {
+                let mut will_push = waiting.push;
                 if let Some(earlier) = line.waiting.get_mut(at) {
                     earlier.push |= waiting.push;
+                    will_push = earlier.push;
                 }
-                (at, None)
+                (at, None, will_push)
             }
             Some(at) => {
+                let will_push = waiting.push;
                 let replaced = (line.waiting.get_mut(at)).map(|earlier| {
                     Replaced::Took(std::mem::replace(earlier, waiting).short().to_owned())
                 });
-                (at, replaced)
+                (at, replaced, will_push)
             }
             None if (line.waiting.iter()).any(|w| w.is(&waiting)) => {
                 return Err(format!(
@@ -234,19 +238,23 @@ fn put_in_line(
                 ));
             }
             None => {
+                let will_push = waiting.push;
                 let behind = (line.waiting.iter())
                     .find(|w| w.agent == agent_id)
                     .map(|w| Replaced::Behind(w.short().to_owned()));
                 line.waiting.push(waiting);
-                (line.waiting.len() - 1, behind)
+                (line.waiting.len() - 1, behind, will_push)
             }
         };
         save(core, &lines);
         placed
     };
-    let (pushed, stays) = match push {
+    let (pushed, stays) = match will_push {
         true => (" and pushed", String::new()),
-        false => ("", local_only(&key.0, &base)),
+        false => (
+            "",
+            local_only(&key.0, &base, std::slice::from_ref(&head_sha)),
+        ),
     };
     let stays = match stays.is_empty() {
         true => stays,
@@ -273,9 +281,10 @@ fn put_in_line(
     })
 }
 
-/// Says a land without a push stays in `repo`'s checkout, when `branch` has a remote copy it won't reach.
-fn local_only(repo: &Path, branch: &str) -> String {
-    match on_remote(repo, branch) {
+/// Says a land without a push stays in `repo`'s checkout, when `branch` has a remote copy
+/// that does not already hold `commits`.
+fn local_only(repo: &Path, branch: &str, commits: &[String]) -> String {
+    match on_remote(repo, branch) && !commits_on_remote(repo, branch, commits) {
         true => format!(
             " in this computer's checkout only, not on origin/{branch}; land with push: true to push it too"
         ),
@@ -288,11 +297,35 @@ fn on_remote(repo: &Path, branch: &str) -> bool {
     git(repo, &["rev-parse", "--verify", "-q", &remote]).is_ok()
 }
 
+fn commits_on_remote(repo: &Path, branch: &str, commits: &[String]) -> bool {
+    if commits.is_empty() {
+        return false;
+    }
+    let remote = format!("refs/remotes/origin/{branch}");
+    if git(repo, &["rev-parse", "--verify", "-q", &remote]).is_err() {
+        return false;
+    }
+    commits.iter().all(|sha| {
+        git(repo, &["merge-base", "--is-ancestor", sha, &remote]).is_ok()
+            || git(
+                repo,
+                &[
+                    "log",
+                    "--cherry-pick",
+                    "--right-only",
+                    "--no-merges",
+                    "-n",
+                    "1",
+                    "--format=%H",
+                    &format!("{remote}...{sha}"),
+                ],
+            )
+            .is_ok_and(|left| left.trim().is_empty())
+    })
+}
+
 pub fn ahead_of_origin(repo: &Path, branch: &str) -> bool {
-    let current = git(repo, &["symbolic-ref", "--short", "-q", "HEAD"])
-        .ok()
-        .map(line);
-    if current.as_deref() != Some(branch) {
+    if land::checked_out_at(repo, branch).is_none() {
         return false;
     }
     let local = format!("refs/heads/{branch}");
@@ -1097,8 +1130,8 @@ async fn put_on(core: &Arc<Core>, key: &Key, stacked: Stack) {
         core.notify().send(Signal::Landed {
             agent_id: waiting.agent.clone(),
         });
-        if !waiting.push {
-            let local = local_only(&key.0, &key.1);
+        if !waiting.push && !commits_on_remote(&key.0, &key.1, commits) {
+            let local = local_only(&key.0, &key.1, commits);
             let on = format!(
                 "{} is on {} as {}{local}",
                 waiting.short(),
@@ -1223,7 +1256,7 @@ fn put_stack(core: &Core, key: &Key, stacked: Stack) -> Put {
                     .collect::<Vec<_>>()
                     .join(", ")
             );
-            let mut clashing = clashing(repo, &stacked, &paths);
+            let mut clashing = clashing(repo, base, &stacked, &paths);
             if clashing.is_empty() {
                 clashing = stacked.laid.into_iter().map(|laid| laid.waiting).collect();
             }
@@ -1240,16 +1273,17 @@ fn put_stack(core: &Core, key: &Key, stacked: Stack) -> Put {
 }
 
 /// The lands of `stacked` that change any of `paths`.
-fn clashing(repo: &Path, stacked: &Stack, paths: &[PathBuf]) -> Vec<Waiting> {
+fn clashing(repo: &Path, base: &str, stacked: &Stack, paths: &[PathBuf]) -> Vec<Waiting> {
+    let checkout = land::checked_out_at(repo, base).unwrap_or_else(|| repo.to_path_buf());
     let mut before = stacked.tip.clone();
     let mut found = Vec::new();
     for laid in &stacked.laid {
         let changed =
             git(repo, &["diff", "-z", "--name-only", &before, &laid.tip]).unwrap_or_default();
-        if changed
-            .split('\0')
-            .any(|path| !path.is_empty() && paths.contains(&repo.join(path)))
-        {
+        if changed.split('\0').any(|path| {
+            !path.is_empty()
+                && (paths.contains(&checkout.join(path)) || paths.contains(&repo.join(path)))
+        }) {
             found.push(laid.waiting.clone());
         }
         before = laid.tip.clone();
@@ -1584,36 +1618,64 @@ async fn land_checks_at(
     .flatten()
 }
 
-fn high_risk_paths_at(repo: &Path, rev: &str) -> Option<crate::tasks::config::PathGlobs> {
-    if let Ok(source) = git(
+fn workspace_checks_at(repo: &Path, rev: &str) -> crate::tasks::config::WorkspaceChecks {
+    let mut rules = git(
         repo,
         &[
             "show",
             &format!("{rev}:{}", crate::tasks::config::CONFIG_FILE),
         ],
-    ) {
-        if let Ok(value) = serde_json::from_str(&source) {
-            if let Ok((config, _)) = crate::tasks::config::validate(&value) {
-                return config.high_risk_paths;
-            }
+    )
+    .ok()
+    .and_then(|source| serde_json::from_str(&source).ok())
+    .and_then(|value| crate::tasks::config::validate(&value).ok())
+    .map(|(config, _)| crate::tasks::config::WorkspaceChecks {
+        high_risk_paths: config.high_risk_paths,
+        low_risk_paths: config.low_risk_paths,
+        compute_profile: config.compute_profile,
+    })
+    .unwrap_or_else(|| crate::tasks::config::load_workspace_checks(repo));
+    if let Some(checks) = git(
+        repo,
+        &[
+            "show",
+            &format!("{rev}:{}", crate::tasks::config::CHECKS_CONFIG_FILE),
+        ],
+    )
+    .ok()
+    .and_then(|source| serde_json::from_str(&source).ok())
+    .and_then(|value| crate::tasks::config::parse_workspace_checks_value(&value))
+    {
+        if checks.high_risk_paths.is_some() {
+            rules.high_risk_paths = checks.high_risk_paths;
+        }
+        if checks.low_risk_paths.is_some() {
+            rules.low_risk_paths = checks.low_risk_paths;
         }
     }
-    match crate::tasks::config::load(repo) {
-        crate::tasks::config::ConfigLoad::Valid { config, .. } => config.high_risk_paths,
-        _ => None,
-    }
+    rules
 }
 
 fn changed_risk(repo: &Path, from: &str, to: &str) -> RiskTier {
     let Ok(changed) = git(repo, &["diff", "-z", "--name-only", from, to]) else {
         return RiskTier::Standard;
     };
-    let configured = high_risk_paths_at(repo, to);
-    RiskTier::classify_paths_with(changed.split('\0'), |path| {
-        configured
-            .as_ref()
-            .is_some_and(|globs| globs.set.is_match(path))
-    })
+    let configured = workspace_checks_at(repo, to);
+    RiskTier::classify_paths_with_rules(
+        changed.split('\0'),
+        |path| {
+            configured
+                .high_risk_paths
+                .as_ref()
+                .is_some_and(|globs| globs.set.is_match(path))
+        },
+        |path| {
+            configured
+                .low_risk_paths
+                .as_ref()
+                .is_some_and(|globs| globs.set.is_match(path))
+        },
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2153,5 +2215,72 @@ mod tests {
         git(repo, &["commit", "-am", "payments change"]).unwrap();
         let pay_rev = line(git(repo, &["rev-parse", "HEAD"]).unwrap());
         assert_eq!(changed_risk(repo, &wire_rev, &pay_rev), RiskTier::High);
+    }
+
+    #[test]
+    fn local_only_clears_once_commits_are_pushed_to_origin_branch() {
+        let root = tempfile::tempdir().unwrap();
+        let origin = root.path().join("origin.git");
+        std::fs::create_dir_all(&origin).unwrap();
+        git(&origin, &["init", "--bare"]).unwrap();
+
+        let repo = root.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-b", "main"]).unwrap();
+        git(&repo, &["config", "user.email", "test@example.com"]).unwrap();
+        git(&repo, &["config", "user.name", "Test"]).unwrap();
+        std::fs::write(repo.join("a.txt"), "base\n").unwrap();
+        git(&repo, &["add", "."]).unwrap();
+        git(&repo, &["commit", "-m", "init"]).unwrap();
+        git(
+            &repo,
+            &["remote", "add", "origin", origin.to_str().unwrap()],
+        )
+        .unwrap();
+        git(&repo, &["push", "-u", "origin", "main"]).unwrap();
+
+        // Lead checks out PR branch in a linked worktree and pushes it to origin.
+        let lead = root.path().join("lead-pr");
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feat/pr-457",
+                lead.to_str().unwrap(),
+                "main",
+            ],
+        )
+        .unwrap();
+        git(&lead, &["push", "-u", "origin", "feat/pr-457"]).unwrap();
+
+        // A new local commit on feat/pr-457 is local-only and ahead_of_origin on the linked worktree.
+        std::fs::write(lead.join("a.txt"), "updated\n").unwrap();
+        git(&lead, &["commit", "-am", "local land"]).unwrap();
+        let sha = line(git(&lead, &["rev-parse", "HEAD"]).unwrap());
+        assert!(ahead_of_origin(&repo, "feat/pr-457"));
+        assert!(!commits_on_remote(
+            &repo,
+            "feat/pr-457",
+            std::slice::from_ref(&sha)
+        ));
+        assert!(
+            local_only(&repo, "feat/pr-457", std::slice::from_ref(&sha)).contains("checkout only"),
+            "unpushed commit on tracked branch should still warn"
+        );
+
+        // Once pushed to origin/feat/pr-457, local_only must be empty and ahead_of_origin false.
+        git(&lead, &["push", "origin", "feat/pr-457"]).unwrap();
+        assert!(!ahead_of_origin(&repo, "feat/pr-457"));
+        assert!(commits_on_remote(
+            &repo,
+            "feat/pr-457",
+            std::slice::from_ref(&sha)
+        ));
+        assert_eq!(
+            local_only(&repo, "feat/pr-457", std::slice::from_ref(&sha)),
+            ""
+        );
     }
 }

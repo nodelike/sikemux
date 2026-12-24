@@ -66,11 +66,16 @@ class RelayDirectory(
     private val isPlayStoreInstall: () -> Boolean = { false },
     private val clockMs: () -> Long = System::currentTimeMillis,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    val serverId: ServerId = ServerId.CLOUD,
+    private val allowCloudFallback: Boolean = serverId.isCloud,
+    initialSeedRelays: List<Relay> = emptyList(),
 ) {
     private val mutex = Mutex()
     private val _updateRequired = MutableStateFlow<MinimumVersionRequirement?>(null)
     val updateRequired: StateFlow<MinimumVersionRequirement?> = _updateRequired.asStateFlow()
 
+    @Volatile
+    private var seededRelays: List<Relay> = usableRelays(initialSeedRelays)
     private var askedAtMs: Long? = null
     private var lastFresh: Boolean = false
     private var reading: Deferred<List<Relay>>? = null
@@ -89,7 +94,7 @@ class RelayDirectory(
                     reading
                 }
             }
-        return deferred?.await() ?: DEFAULT_RELAYS
+        return deferred?.await() ?: fallbackRelays()
     }
 
     suspend fun relaySettings(): List<RelaySetting> =
@@ -98,11 +103,33 @@ class RelayDirectory(
             RelaySetting(url = relay.url, quicPort = port)
         }
 
+    fun seedFromAuthConfig(network: WireNetwork?) {
+        val usable = usableRelays(network?.relays.orEmpty())
+        if (usable.isEmpty()) return
+        seededRelays = usable
+        network?.let(::writeSavedNetwork)
+    }
+
+    fun clearCache() {
+        seededRelays = emptyList()
+        askedAtMs = null
+        lastFresh = false
+        reading = null
+        runCatching { storageFile.delete() }
+    }
+
     fun askAgain() {
         if (!lastFresh) {
             askedAtMs = null
         }
     }
+
+    private fun fallbackRelays(): List<Relay> =
+        when {
+            seededRelays.isNotEmpty() -> seededRelays
+            allowCloudFallback -> DEFAULT_RELAYS
+            else -> emptyList()
+        }
 
     private fun needsAskingLocked(): Boolean {
         val asked = askedAtMs ?: return true
@@ -129,7 +156,7 @@ class RelayDirectory(
             }
         }
         lastFresh = false
-        return readSavedRelays().ifEmpty { DEFAULT_RELAYS }
+        return readSavedRelays().ifEmpty { fallbackRelays() }
     }
 
     private fun fetchNetworkPayload(): WireNetwork? {

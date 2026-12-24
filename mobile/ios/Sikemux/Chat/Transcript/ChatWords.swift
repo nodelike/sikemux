@@ -24,11 +24,64 @@ enum ChatWords {
         count == 1 ? String(localized: "1 call") : String(localized: "\(count) calls")
     }
 
-    /// A folded turn's line: whether it worked or only thought, and for how long.
-    static func worked(_ took: Int?, thought: Bool) -> String {
-        guard let took else { return thought ? String(localized: "Thought") : String(localized: "Worked") }
+    /// How a settled turn's line begins: whether it worked, only thought or was stopped, and after how long once
+    /// that is a second or more.
+    static func settled(_ took: Int?, thought: Bool = false, stopped: Bool = false) -> String {
+        guard let took, took >= 1000 else {
+            return stopped
+                ? String(localized: "Stopped") : thought ? String(localized: "Thought") : String(localized: "Worked")
+        }
         let spent = duration(ms: Double(took))
+        if stopped { return String(localized: "Stopped after \(spent)") }
         return thought ? String(localized: "Thought for \(spent)") : String(localized: "Worked for \(spent)")
+    }
+
+    /// What folded work did, at most `phrases` kinds of it by name and the rest as a count, or only how many calls it
+    /// made where none has a name.
+    static func did(_ did: [WorkDid], calls count: Int, phrases: Int, rest: Bool) -> String? {
+        let named = did.filter { $0.kind != .other && $0.count > 0 }
+        guard !named.isEmpty else { return count > 0 ? calls(count) : nil }
+        var said = named.prefix(phrases).map { phrase($0) }
+        let more = did.reduce(0) { $0 + $1.count } - named.prefix(phrases).reduce(0) { $0 + $1.count }
+        if rest, more > 0 { said.append(String(localized: "\(more) more")) }
+        return said.joined(separator: ", ")
+    }
+
+    private static func phrase(_ did: WorkDid) -> String {
+        let one = did.count == 1
+        let count = did.count
+        return switch did.kind {
+        case .edited: one ? String(localized: "edited 1 file") : String(localized: "edited \(count) files")
+        case .ran: one ? String(localized: "ran 1 command") : String(localized: "ran \(count) commands")
+        case .read: one ? String(localized: "read 1 file") : String(localized: "read \(count) files")
+        case .searched: one ? String(localized: "1 search") : String(localized: "\(count) searches")
+        case .browsed: one ? String(localized: "1 browser step") : String(localized: "\(count) browser steps")
+        case .fetched: one ? String(localized: "fetched 1 page") : String(localized: "fetched \(count) pages")
+        case .messaged: one ? String(localized: "sent 1 message") : String(localized: "sent \(count) messages")
+        case .other: calls(count)
+        }
+    }
+
+    /// How many times a quiet stretch woke; `short` is for a line with no room to say they were in the background.
+    static func wakes(_ count: Int, short: Bool = false) -> String {
+        if short { return count == 1 ? String(localized: "1 wake") : String(localized: "\(count) wakes") }
+        return count == 1 ? String(localized: "1 background wake") : String(localized: "\(count) background wakes")
+    }
+
+    static func messages(_ count: Int) -> String {
+        count == 1 ? String(localized: "1 message") : String(localized: "\(count) messages")
+    }
+
+    /// How a subagent stands, in a word.
+    static func subagent(_ state: SubagentState) -> String {
+        switch state {
+        case .running: String(localized: "working")
+        case .completed: String(localized: "done")
+        case .failed: String(localized: "failed")
+        case .cancelled: String(localized: "stopped")
+        case .disconnected: String(localized: "lost")
+        default: ""
+        }
     }
 
     static func rate(_ rate: Double) -> String {
@@ -64,6 +117,9 @@ enum ChatWords {
         sent(at, now: now, today: { $0 })
     }
 
+    /// The time of day alone, as a wake's line says when it began.
+    static func timeOfDay(_ at: Int) -> String { time.string(from: Format.date(millis: at)) }
+
     private static func sent(_ at: Int, now: Date, today: (String) -> String) -> String {
         let date = Format.date(millis: at)
         let calendar = Calendar.current
@@ -79,7 +135,7 @@ enum ChatWords {
 
     static let earlierLost = String(localized: "Earlier messages are no longer kept.")
 
-    /// What the line under the last row says the chat is doing, from what the core says it is doing.
+    /// What the running turn's line says the chat is doing, from what the core says it is doing.
     static func doing(_ activity: ChatActivity?) -> Doing? {
         switch activity {
         case .retrying(let retrying):

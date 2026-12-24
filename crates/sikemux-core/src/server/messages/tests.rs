@@ -256,6 +256,7 @@ fn persons_work_mark_survives_follow_up_restart_and_resume() {
                 }),
                 mark: None,
                 paths: Vec::new(),
+                after_turn: false,
             },
         );
     }
@@ -397,6 +398,7 @@ async fn persons_work_mark_clears_when_task_closes_or_reaches_running_build() {
             fired_on: None,
             about: None,
             ci: None,
+            ..Adding::default()
         },
         None,
     )
@@ -439,6 +441,7 @@ async fn persons_work_mark_clears_when_task_closes_or_reaches_running_build() {
             fired_on: None,
             about: None,
             ci: None,
+            ..Adding::default()
         },
         None,
     )
@@ -614,6 +617,7 @@ async fn a_report_still_waiting_is_kept_when_the_workers_next_turn_ends() {
         }),
         mark: None,
         paths: Vec::new(),
+        after_turn: false,
     };
 
     let first = "The payment webhook is built and tested, and a preview deploy is up.";
@@ -900,6 +904,7 @@ async fn sleeping_timer_and_done_workers_do_not_block_calm_report_wake() {
             }),
             mark: None,
             paths: Vec::new(),
+            after_turn: false,
         },
     );
     assert!(mailbox.has_calm_waiting_on_worker("chief"));
@@ -952,6 +957,7 @@ async fn sleeping_timer_and_done_workers_do_not_block_calm_report_wake() {
             }),
             mark: None,
             paths: Vec::new(),
+            after_turn: false,
         },
     );
     recheck_calm_for_child(&core, "dongsoo");
@@ -975,6 +981,7 @@ async fn sleeping_timer_and_done_workers_do_not_block_calm_report_wake() {
             }),
             mark: None,
             paths: Vec::new(),
+            after_turn: false,
         },
     );
     settle(&core);
@@ -995,6 +1002,7 @@ fn pasted_for(core: &Core, agent_id: &str, texts: &[&str]) {
             }),
             mark: None,
             paths: Vec::new(),
+            after_turn: false,
         })
         .collect();
     let mut state = core.harness().mailbox.state.locked();
@@ -1068,6 +1076,7 @@ async fn stopping_an_agent_between_turns_drops_what_waits_for_it() {
             }),
             mark: None,
             paths: Vec::new(),
+            after_turn: false,
         },
     );
 
@@ -1218,6 +1227,7 @@ async fn mid_turn_land_waits_until_worker_finishes_before_waking_lead() {
             }),
             mark: None,
             paths: Vec::new(),
+            after_turn: false,
         },
     );
     let waiting = mailbox.calm_waiting_senders("chief");
@@ -1301,6 +1311,7 @@ fn worker_reports_person_work_and_lead_messages_wake_in_settle_ms_not_30s() {
         }),
         mark: None,
         paths: Vec::new(),
+        after_turn: false,
     };
 
     // 1. Remote worker (@Charanko on nexus) non-calm completion report wakes in SETTLE_MS (1.5 s).
@@ -1426,6 +1437,7 @@ async fn agent_stop_allows_stopping_worker_after_person_answers_its_ask() {
             }),
             mark: None,
             paths: Vec::new(),
+            after_turn: false,
         },
     );
 
@@ -1974,4 +1986,754 @@ async fn wake_failure_on_missing_session_clears_resume_id_and_notifies_lead() {
             .any(|text| text.contains("Could not wake") && text.contains("No conversation found")),
         "lead must be notified instead of worker hanging silently asleep: {waiting:?}"
     );
+}
+
+/// Reproduces the live v0.6.8-nightly.38 bug where @Haiba (with a scheduled trigger) stopped with
+/// `Authentication required` while sibling @Yuuma was working and @Chief was idle: @Chief must be
+/// woken immediately with a new turn containing actionable metadata, with zero user messages.
+#[tokio::test(flavor = "multi_thread")]
+async fn child_auth_required_failure_wakes_idle_parent_immediately_despite_trigger_and_working_sibling(
+) {
+    use crate::server::names::{Starting, Worker};
+    use crate::server::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
+    use sikemux_chat::server::chat::{ChatCommand, Origin as ChatOrigin};
+    use sikemux_chat::server::chat_state::ChatParts;
+    use sikemux_wire::protocol::{ChatAccount, ChatLaunch, ChatStart};
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("sikemux");
+    std::fs::create_dir_all(&repo).unwrap();
+    let core = Core::new(Default::default(), Some(dir.path())).unwrap();
+    let project = add_project(&core, AddProjectParams::at(repo))
+        .await
+        .unwrap();
+    let folder = project.path.to_string_lossy().into_owned();
+
+    let open =
+        |ids: &[&str]| -> HashSet<String> { ids.iter().map(|id| (*id).to_owned()).collect() };
+    let all_ids = ["chief", "haiba", "yuuma"];
+    for (id, lead) in [
+        ("chief", None),
+        ("haiba", Some("chief")),
+        ("yuuma", Some("chief")),
+    ] {
+        let mut draft = json!({
+            "id": id,
+            "provider": "antigravity",
+            "project": project.id,
+            "cwd": project.path,
+            "title": id,
+            "permissionMode": "auto",
+            "asleep": false,
+            "model": "claude-opus-5-5",
+        });
+        if let Some(lead) = lead {
+            draft
+                .as_object_mut()
+                .unwrap()
+                .insert("lead".into(), lead.into());
+        }
+        core.workspaces()
+            .put_agent_draft(draft.as_object().cloned().unwrap())
+            .unwrap();
+    }
+
+    core.names().give(
+        Starting {
+            agent_id: "chief",
+            project: folder.clone(),
+            provider: Some("antigravity"),
+            resume_id: None,
+        },
+        open(&["chief"]),
+    );
+    for worker in ["haiba", "yuuma"] {
+        core.names()
+            .hire(
+                Worker {
+                    agent_id: worker,
+                    lead: "chief",
+                    project: None,
+                    provider: "antigravity",
+                    session: Some(&format!("ses-{worker}")),
+                    reports: true,
+                    task: None,
+                },
+                open(&all_ids),
+            )
+            .unwrap();
+    }
+    core.names().settle(open(&all_ids));
+
+    // Seat idle @Chief as a ready chat that immediately handles ChatCommand::Letter.
+    let chief_launch = ChatLaunch {
+        agent_id: "chief".into(),
+        provider: "antigravity".into(),
+        cwd: project.path.clone(),
+        program: "/bin/false".into(),
+        args: Vec::new(),
+        env: Default::default(),
+        mcp_servers: Vec::new(),
+        resume_id: None,
+        permission_mode: PermissionMode::Auto,
+        model: Some("gemini-4-neon".into()),
+        model_provider: None,
+        effort: None,
+        account: None,
+        fallbacks: Vec::new(),
+    };
+    let mut chief_running = core
+        .chats()
+        .insert(&core, chief_launch, ChatOrigin::default(), None)
+        .unwrap();
+    chief_running.chat.mark_ready(ChatStart {
+        session_id: "ses-chief".into(),
+        capabilities: json!({ "steering": true }),
+        setup: json!({}),
+    });
+
+    // Seat @Haiba with account/model metadata and an active scheduled trigger ("1 scheduled"),
+    // and seat sibling @Yuuma actively running a turn.
+    let haiba_launch = ChatLaunch {
+        agent_id: "haiba".into(),
+        provider: "antigravity".into(),
+        cwd: project.path.clone(),
+        program: "/bin/false".into(),
+        args: Vec::new(),
+        env: Default::default(),
+        mcp_servers: Vec::new(),
+        resume_id: None,
+        permission_mode: PermissionMode::Auto,
+        model: Some("claude-opus-5-5".into()),
+        model_provider: None,
+        effort: None,
+        account: Some(ChatAccount {
+            id: "acct-opus".into(),
+            label: "pro-account".into(),
+            env: Default::default(),
+        }),
+        fallbacks: Vec::new(),
+    };
+    let _haiba_running = core
+        .chats()
+        .insert(&core, haiba_launch, ChatOrigin::default(), None)
+        .unwrap();
+
+    let yuuma_launch = ChatLaunch {
+        agent_id: "yuuma".into(),
+        provider: "antigravity".into(),
+        cwd: project.path.clone(),
+        program: "/bin/false".into(),
+        args: Vec::new(),
+        env: Default::default(),
+        mcp_servers: Vec::new(),
+        resume_id: None,
+        permission_mode: PermissionMode::Auto,
+        model: Some("claude-opus-5-5".into()),
+        model_provider: None,
+        effort: None,
+        account: None,
+        fallbacks: Vec::new(),
+    };
+    let yuuma_running = core
+        .chats()
+        .insert(&core, yuuma_launch, ChatOrigin::default(), None)
+        .unwrap();
+    yuuma_running.chat.start_prompted();
+
+    let trigger_req = HarnessRequest {
+        id: "t1".into(),
+        project: folder,
+        agent_id: Some("haiba".into()),
+        method: "trigger_add".into(),
+        params: json!({
+            "title": "Recheck PR",
+            "prompt": "Check PR status",
+            "in": 3600,
+        }),
+    };
+    super::super::triggers::add(&core, &trigger_req)
+        .await
+        .expect("trigger added");
+
+    // Fire @Haiba's `Authentication required` stop through the real lead-reporting pipeline.
+    crate::server::spawn::report_to_lead(
+        &core,
+        "haiba",
+        crate::server::spawn::Ending::Gone {
+            reason: Some("Authentication required".into()),
+            mid_turn: false,
+            asked: false,
+        },
+    );
+
+    let delivered = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while let Some(cmd) = chief_running.queue.recv().await {
+            if let ChatCommand::Letter { text, reply, .. } = cmd {
+                let _ = reply.send(sikemux_chat::server::chat::Delivery::NewTurn);
+                return text;
+            }
+        }
+        panic!("chief command queue closed before failure wakeup arrived");
+    })
+    .await
+    .expect("idle parent must be woken immediately without a user message");
+
+    assert!(
+        delivered.contains("Stopped running: Authentication required"),
+        "parent wakeup missing failure reason: {delivered}"
+    );
+    assert!(
+        delivered.contains("cli=antigravity")
+            && delivered.contains("account=pro-account")
+            && delivered.contains("model=claude-opus-5-5")
+            && delivered.contains("auto-failover=unavailable (sign-in required)")
+            && delivered.contains("do not raise an ask for account switching")
+            && !delivered.contains("Move account with agent_account"),
+        "parent wakeup missing actionable failure metadata: {delivered}"
+    );
+}
+
+/// Verifies that urgent child failure reports trigger a wake even when the lead is `Reach::Stopped`
+/// (not in `core.chats()`, `asleep == false`) or asleep while no desktop window is open, rather
+/// than sitting undelivered until the person writes.
+#[tokio::test(flavor = "multi_thread")]
+async fn urgent_failure_report_wakes_stopped_or_closed_window_lead() {
+    use crate::server::names::{Starting, Worker};
+    use crate::server::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
+    use sikemux_remote::server::serving::ServeParts;
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("shop");
+    std::fs::create_dir_all(&repo).unwrap();
+    let core = Core::new(Default::default(), Some(dir.path())).unwrap();
+    let project = add_project(&core, AddProjectParams::at(repo))
+        .await
+        .unwrap();
+    let folder = project.path.to_string_lossy().into_owned();
+
+    let open =
+        |ids: &[&str]| -> HashSet<String> { ids.iter().map(|id| (*id).to_owned()).collect() };
+    let missing_cwd = project.path.join("missing-cwd-for-wake-probe");
+    core.workspaces()
+        .put_agent_draft(
+            json!({
+                "id": "chief",
+                "provider": "antigravity",
+                "project": project.id,
+                "cwd": missing_cwd,
+                "title": "chief",
+                "permissionMode": "auto",
+                "asleep": false,
+            })
+            .as_object()
+            .cloned()
+            .unwrap(),
+        )
+        .unwrap();
+    core.workspaces()
+        .put_agent_draft(
+            json!({
+                "id": "yuuma",
+                "provider": "antigravity",
+                "project": project.id,
+                "cwd": project.path,
+                "title": "yuuma",
+                "lead": "chief",
+                "permissionMode": "auto",
+                "asleep": false,
+            })
+            .as_object()
+            .cloned()
+            .unwrap(),
+        )
+        .unwrap();
+
+    core.names().give(
+        Starting {
+            agent_id: "chief",
+            project: folder,
+            provider: Some("antigravity"),
+            resume_id: None,
+        },
+        open(&["chief"]),
+    );
+    core.names()
+        .hire(
+            Worker {
+                agent_id: "yuuma",
+                lead: "chief",
+                project: None,
+                provider: "antigravity",
+                session: None,
+                reports: true,
+                task: None,
+            },
+            open(&["chief", "yuuma"]),
+        )
+        .unwrap();
+    // Settle with only chief open so yuuma's live parent link is cleared (chief-fallback path).
+    core.names().settle(open(&["chief"]));
+
+    // 1. With no desktop window open and @Chief in Reach::Stopped (not in core.chats(),
+    //    asleep == false), delivering an urgent failure report must attempt launching::wake
+    //    (recording a wake attempt in wake_failed for our probe provider) instead of passively
+    //    holding it as "has stopped".
+    assert!(!core.window().is_open());
+    assert!(core.chats().get("chief").is_none());
+    assert!(!core.workspaces().agent("chief").unwrap().asleep);
+
+    report(
+        &core,
+        "yuuma".into(),
+        "chief".into(),
+        "Stopped running: Authentication required".into(),
+    )
+    .await;
+
+    let mailbox = &core.harness().mailbox;
+    assert!(
+        mailbox.has_urgent_report("chief"),
+        "failed wake keeps urgent report queued for retry"
+    );
+    assert!(
+        mailbox.state.locked().wake_failed.contains_key("chief"),
+        "Reach::Stopped lead must trigger launching::wake immediately on urgent failure report"
+    );
+
+    // 2. Same when @Chief is Reach::Asleep while no desktop window is open: urgent failure
+    //    report must attempt launching::wake rather than holding as "is asleep while Sikemux is closed".
+    mailbox.state.locked().wake_failed.clear();
+    let _ = mailbox.take("chief");
+    core.workspaces().set_asleep("chief", true);
+    assert!(core.workspaces().agent("chief").unwrap().asleep);
+    assert!(!core.window().is_open());
+
+    report(
+        &core,
+        "yuuma".into(),
+        "chief".into(),
+        "Its turn failed: 5-hour third-party usage limit reached".into(),
+    )
+    .await;
+
+    assert!(
+        mailbox.has_urgent_report("chief"),
+        "failed asleep wake keeps urgent report queued for retry"
+    );
+    assert!(
+        mailbox.state.locked().wake_failed.contains_key("chief"),
+        "Reach::Asleep lead must trigger launching::wake on urgent failure even while window is closed"
+    );
+}
+
+#[tokio::test]
+async fn more_than_20_automatic_turns_keep_running_while_loop_and_pair_guards_hold() {
+    use super::mailbox::{settle_ms, Admitted};
+    use crate::server::names::Starting;
+    use crate::server::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
+    use sikemux_chat::server::chat::{ChatCommand, Origin as ChatOrigin};
+    use sikemux_chat::server::chat_state::ChatParts;
+    use sikemux_wire::protocol::{ChatLaunch, ChatStart};
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("proj");
+    std::fs::create_dir_all(&repo).unwrap();
+
+    // Legacy agent-mailbox.json files with removed `capped` / `autoTurns` fields load cleanly.
+    std::fs::write(
+        dir.path().join(FILE),
+        serde_json::to_vec(&json!({
+            "waiting": {
+                "chief": [{
+                    "text": "Queued before restart",
+                    "origin": { "from": "trigger", "kind": "message" }
+                }]
+            },
+            "capped": {
+                "chief": [{ "text": "old capped item" }]
+            },
+            "autoTurns": {
+                "chief": { "taken": 20, "stoppedAt": 12345 }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let core = Core::new(Default::default(), Some(dir.path())).unwrap();
+    let project = add_project(&core, AddProjectParams::at(repo.clone()))
+        .await
+        .unwrap();
+    let folder = project.path.to_string_lossy().into_owned();
+    let open =
+        |ids: &[&str]| -> HashSet<String> { ids.iter().map(|id| (*id).to_owned()).collect() };
+    core.names().give(
+        Starting {
+            agent_id: "chief",
+            project: folder,
+            provider: Some("antigravity"),
+            resume_id: None,
+        },
+        open(&["chief"]),
+    );
+    core.names().settle(open(&["chief"]));
+
+    // Drain any preloaded waiting item so the chat starts clean.
+    let _ = core.harness().mailbox.take("chief");
+
+    let launch = ChatLaunch {
+        agent_id: "chief".into(),
+        provider: "antigravity".into(),
+        cwd: repo,
+        program: "/bin/false".into(),
+        args: Vec::new(),
+        env: Default::default(),
+        mcp_servers: Vec::new(),
+        resume_id: None,
+        permission_mode: PermissionMode::Auto,
+        model: None,
+        model_provider: None,
+        effort: None,
+        account: None,
+        fallbacks: Vec::new(),
+    };
+    let mut running = core
+        .chats()
+        .insert(&core, launch, ChatOrigin::default(), None)
+        .unwrap();
+    running.chat.mark_ready(ChatStart {
+        session_id: "ses-chief".into(),
+        capabilities: json!({ "steering": true }),
+        setup: json!({}),
+    });
+
+    let chat = running.chat.clone();
+    let driver = tokio::spawn(async move {
+        let mut turns = 0usize;
+        while let Some(cmd) = running.queue.recv().await {
+            if let ChatCommand::Letter { reply, .. } = cmd {
+                turns += 1;
+                let _ = reply.send(Delivery::NewTurn);
+                if turns == 25 {
+                    chat.start_prompted();
+                    chat.emit(ChatEventKind::TurnStarted, json!({}));
+                    chat.finish_turn(json!({ "stopReason": "end_turn" }));
+                    break;
+                }
+            }
+        }
+        turns
+    });
+
+    // 25 consecutive automatic trigger turns (>20) all start turns without hitting any turn cap.
+    for i in 1..=25 {
+        let delivered = from_trigger(
+            &core,
+            "chief".to_owned(),
+            format!("CI run #{i} finished."),
+            format!("Sent by trigger {i}. It will not fire again."),
+        )
+        .await
+        .unwrap_or_else(|err| panic!("trigger #{i} failed: {err}"));
+        assert_eq!(
+            delivered["delivery"],
+            json!("newTurn"),
+            "trigger #{i} must start a new turn without freezing: {delivered}"
+        );
+    }
+    assert_eq!(driver.await.unwrap(), 25);
+
+    // Right after turn #25 ends, AUTO_SETTLE_MS (30 s) coalescing holds trigger #26 in waiting.
+    let coalesced = from_trigger(
+        &core,
+        "chief".to_owned(),
+        "CI run #26 finished.".to_owned(),
+        "Sent by trigger 26. It will not fire again.".to_owned(),
+    )
+    .await
+    .expect("trigger #26 queues while resting");
+    assert_eq!(coalesced["delivery"], json!("waiting"));
+    let _ = core.harness().mailbox.take("chief");
+
+    // AUTO_SETTLE_MS coalescing still applies to ordinary triggers.
+    let trigger_queued = Queued {
+        text: "Hourly poll".into(),
+        origin: Some(Origin {
+            from: Sender::Trigger.id().into(),
+            kind: MessageKind::Message,
+            awaited: false,
+            calm: None,
+        }),
+        mark: None,
+        paths: Vec::new(),
+        after_turn: false,
+    };
+    assert_eq!(settle_ms(&core, "chief", [&trigger_queued]), AUTO_SETTLE_MS);
+
+    // Real back-and-forth agent loops (LOOP_MESSAGES without other work) are still held.
+    let mailbox = &core.harness().mailbox;
+    let now = epoch_ms();
+    let msg = |from: &str, text: &str, at: u64| Letter {
+        kind: MessageKind::Message,
+        from_id: from.into(),
+        from_name: from.into(),
+        cli: "antigravity".into(),
+        text: text.into(),
+        at,
+        note: None,
+        answers: None,
+        puts: None,
+        paths: Vec::new(),
+        waits: false,
+        awaited: false,
+        calm: None,
+        consult_hop: None,
+    };
+    for i in 0..LOOP_MESSAGES {
+        let (from, to) = if i % 2 == 0 {
+            ("alpha", "beta")
+        } else {
+            ("beta", "alpha")
+        };
+        let letter = msg(from, &format!("ping {i}"), now + i as u64);
+        assert!(matches!(mailbox.admit(&letter, to, to), Ok(Admitted::Yes)));
+        mailbox.note_sent(&letter, to);
+    }
+    let loop_letter = msg("alpha", "one more ping", now + LOOP_MESSAGES as u64);
+    assert!(
+        matches!(
+            mailbox.admit(&loop_letter, "beta", "beta"),
+            Ok(Admitted::Held)
+        ),
+        "back-and-forth agent loops without other work must still be held"
+    );
+
+    // One-way runaway bursts still hit PAIR_LIMIT.
+    for i in 0..PAIR_LIMIT {
+        let letter = msg("gamma", &format!("burst {i}"), now + i as u64);
+        assert!(matches!(
+            mailbox.admit(&letter, "delta", "delta"),
+            Ok(Admitted::Yes)
+        ));
+        mailbox.note_sent(&letter, "delta");
+    }
+    let over_limit = msg("gamma", "burst over limit", now + PAIR_LIMIT as u64);
+    let err = mailbox
+        .admit(&over_limit, "delta", "delta")
+        .err()
+        .expect("PAIR_LIMIT must reject runaway bursts");
+    assert!(
+        err.contains(&PAIR_LIMIT.to_string()),
+        "unexpected err: {err}"
+    );
+}
+
+/// Waiting background triggers/messages must not race ahead of or steer mid-turn into a person's
+/// prompt turn; they stay visible in the mail tray and deliver cleanly once the person's turn ends.
+#[tokio::test]
+async fn waiting_background_triggers_do_not_hijack_or_steer_into_person_prompt() {
+    use super::super::access::Peer;
+    use super::super::connection::ClientConn;
+    use sikemux_chat::server::chat::feed::Standing;
+    use sikemux_chat::server::chat::Origin as ChatOrigin;
+    use sikemux_chat::server::chat_state::ChatParts;
+    use sikemux_fold::trigger as fired;
+    use sikemux_view::chat::{ChatView, FiredRequest, TriggerFired};
+    use sikemux_wire::protocol::{ChatAttachment, ChatLaunch, Response, ServerMessage};
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("sikemux");
+    std::fs::create_dir_all(&repo).unwrap();
+    let core = Core::new(Default::default(), Some(dir.path())).unwrap();
+    let launch = ChatLaunch {
+        agent_id: "chief".into(),
+        provider: "antigravity".into(),
+        cwd: repo,
+        program: "/bin/false".into(),
+        args: Vec::new(),
+        env: Default::default(),
+        mcp_servers: Vec::new(),
+        resume_id: None,
+        permission_mode: PermissionMode::Auto,
+        model: None,
+        model_provider: None,
+        effort: None,
+        account: None,
+        fallbacks: Vec::new(),
+    };
+    let running = core
+        .chats()
+        .insert(&core, launch, ChatOrigin::default(), None)
+        .unwrap();
+
+    let mailbox = &core.harness().mailbox;
+    let plain_trigger = trigger_letter(
+        fired::text(&TriggerFired {
+            title: "Overnight wrap-up & Morning Briefing (09:45 IST)".into(),
+            prompt: "Send morning briefing.".into(),
+            request: None,
+        }),
+        "Sent by trigger 8861 that this chat set with trigger_add.".into(),
+    );
+    let webhook_trigger = trigger_letter(
+        fired::text(&TriggerFired {
+            title: "Sentry prod alert".into(),
+            prompt: "Inspect alert.".into(),
+            request: Some(FiredRequest {
+                method: "POST".into(),
+                received: "2026-12-23T08:43:00Z".into(),
+                query: String::new(),
+                headers: Vec::new(),
+                body: "{\"ok\":true}".into(),
+                body_tree: None,
+                sender: Some("Sentry".into()),
+                summary: Some("crash".into()),
+            }),
+        }),
+        "Sent by trigger 8900 that this chat set with trigger_add.".into(),
+    );
+
+    mailbox.wait(
+        "chief",
+        Queued {
+            text: plain_trigger,
+            origin: Some(Origin {
+                from: Sender::Trigger.id().into(),
+                kind: MessageKind::Message,
+                awaited: false,
+                calm: None,
+            }),
+            mark: None,
+            paths: Vec::new(),
+            after_turn: false,
+        },
+    );
+    mailbox.wait(
+        "chief",
+        Queued {
+            text: webhook_trigger,
+            origin: Some(Origin {
+                from: Sender::Trigger.id().into(),
+                kind: MessageKind::Message,
+                awaited: false,
+                calm: None,
+            }),
+            mark: None,
+            paths: Vec::new(),
+            after_turn: false,
+        },
+    );
+
+    // 1. Waiting triggers surface in the chat's queued mail feed.
+    delivery::show(&core);
+    let visible = waiting_texts(&core, "chief");
+    assert_eq!(visible.len(), 2);
+    let (client, mut frames) = ClientConn::inside(&core, Peer::Local);
+    running.chat.feed.attach(
+        &client,
+        1,
+        Standing {
+            turned: true,
+            draft: None,
+        },
+        None,
+    );
+    let mut feed_mail = Vec::new();
+    while let Ok(frame) = frames.try_recv() {
+        let frame = sikemux_wire::protocol::read_frame_sync(&mut &frame[..])
+            .unwrap()
+            .unwrap();
+        if let Ok(ServerMessage::Response {
+            response:
+                Response::ChatAttached {
+                    attachment: ChatAttachment::Live { view, .. },
+                },
+            ..
+        }) = serde_json::from_slice(&frame.payload)
+        {
+            let view: ChatView = serde_json::from_value(view).unwrap();
+            feed_mail = view.head.mail;
+        }
+    }
+    assert_eq!(
+        feed_mail.len(),
+        2,
+        "attached chat view must show waiting triggers in its queued mail tray"
+    );
+
+    // 2. Person sends a fresh prompt (`person_wrote`): waiting triggers defer until after the turn.
+    person_wrote(&core, "chief");
+    assert!(
+        mailbox.prompt_until("chief").is_some(),
+        "waiting background items must yield briefly so the person's prompt starts first"
+    );
+    assert!(
+        !mailbox.has_urgent_waiting("chief"),
+        "deferred background items must not count as urgent for mid-turn steering"
+    );
+    assert!(
+        mailbox.take_for_turn("chief").is_empty(),
+        "deferred background items must never steer into the person's running turn"
+    );
+
+    // 3. A fresh urgent message arriving mid-turn steers alone; deferred triggers stay put.
+    mailbox.hold_report("bisky", "chief", "Live report mid-turn");
+    assert!(mailbox.has_urgent_waiting("chief"));
+    let steered = mailbox.take_for_turn("chief");
+    assert_eq!(steered.len(), 1);
+    assert_eq!(steered[0].text, "Live report mid-turn");
+    assert!(!mailbox.has_urgent_waiting("chief"));
+
+    // 4. After the person's turn ends, deferred triggers deliver cleanly in order and fold intact.
+    let remaining = mailbox.take("chief");
+    assert_eq!(remaining.len(), 2);
+    let joined_text = format::joined(&remaining);
+    let mut fold = Fold::new(PermissionMode::Auto);
+    fold.apply(
+        0,
+        ChatEventKind::Prompt,
+        &json!({ "text": joined_text }),
+        1_000,
+    );
+    fold.flush();
+    let rows = fold.view(false).rows;
+    let letters = &rows.first().expect("folded prompt row").letters;
+    assert_eq!(letters.len(), 2);
+    assert_eq!(letters[0].kind, LetterKind::Trigger);
+    assert_eq!(
+        letters[0].trigger.as_ref().unwrap().title,
+        "Overnight wrap-up & Morning Briefing (09:45 IST)"
+    );
+    assert_eq!(letters[1].kind, LetterKind::Trigger);
+    assert_eq!(
+        letters[1].trigger.as_ref().unwrap().title,
+        "Sentry prod alert"
+    );
+    assert!(
+        letters[1].trigger.as_ref().unwrap().request.is_some(),
+        "webhook request payload must remain intact"
+    );
+
+    // 5. Already-awaited answers are NOT deferred by person_wrote.
+    mailbox.wait(
+        "chief",
+        Queued {
+            text: "Awaited answer".into(),
+            origin: Some(Origin {
+                from: "bisky".into(),
+                kind: MessageKind::Answer,
+                awaited: true,
+                calm: None,
+            }),
+            mark: None,
+            paths: Vec::new(),
+            after_turn: false,
+        },
+    );
+    person_wrote(&core, "chief");
+    assert!(mailbox.has_urgent_waiting("chief"));
+    let awaited_batch = mailbox.take_for_turn("chief");
+    assert_eq!(awaited_batch.len(), 1);
+    assert_eq!(awaited_batch[0].text, "Awaited answer");
 }

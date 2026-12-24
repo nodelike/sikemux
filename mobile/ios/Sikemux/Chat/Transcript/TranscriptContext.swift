@@ -8,6 +8,10 @@ final class TranscriptContext {
     var provider: String
     /// The chat is its project's chief, whose rows wear Sikemux's S.
     var chief = false
+    /// Active transcript detail level (`Quiet` | `Compact` | `Full`).
+    var detail: ChatDetail = .quiet
+    /// Whether the user unfolded the trailing live turn's tucked work in `Quiet` mode.
+    var liveOpen = false
     /// The host the chat is on, which keeps the files it names; nil where none can be read.
     let core: String?
     let agentId: String?
@@ -18,6 +22,12 @@ final class TranscriptContext {
     @ObservationIgnored let messages: () -> [ChatMessage]
     /// Each subagent's own rows, by its session.
     var subagentRows: [String: [ChatMessage]] = [:]
+    /// The subagent whose own chat is shown over the transcript, by its session.
+    var subagentShown: String?
+    var showsSubagent: Bool {
+        get { subagentShown != nil }
+        set { if !newValue { subagentShown = nil } }
+    }
     /// The picture shown over the transcript.
     var picture: ShownPicture?
     /// What the find bar found, while it is open.
@@ -40,6 +50,22 @@ final class TranscriptContext {
         self.agentId = agentId
         self.folds = folds
         self.toolDetail = toolDetail
+    }
+
+    /// Opens or shuts a turn's folded work under its line, which stays where it is.
+    func toggleWork(_ id: String) {
+        fold(Folds.work(id), !folds.isOpen(Folds.work(id), false))
+    }
+
+    func toggleLive() {
+        actions.stay()
+        liveOpen.toggle()
+    }
+
+    /// Opens or shuts one row where it is, without the rows above it moving.
+    func fold(_ key: String, _ open: Bool) {
+        actions.stay()
+        folds.set(key, open)
     }
 
     func showImage(_ image: UIImage, _ name: String) {

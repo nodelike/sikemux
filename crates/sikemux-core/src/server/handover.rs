@@ -42,6 +42,7 @@ use sikemux_wire::protocol::{BuildIdentity, SessionExit, SessionId, SessionKind}
 use super::agent::{self, AgentActivity, AgentRecord};
 use super::chat::{self, ChatRecord, HandOver, LiveChat};
 use super::data_format;
+use super::egress_proxy::{EgressGrant, KeptEgressGrant};
 use super::harness::HarnessRecord;
 use super::model_proxy::{Grant, KeptGrant};
 use super::prepare::Owner;
@@ -124,6 +125,8 @@ struct SessionRecord {
     /// The terminal was setting a host up, which the next core keeps locked.
     setup: bool,
     model_grant: Option<KeptGrant>,
+    #[serde(default)]
+    egress_grant: Option<KeptEgressGrant>,
 }
 
 fn blob_path(directory: &Path, id: SessionId, kind: &str) -> PathBuf {
@@ -193,6 +196,9 @@ fn capture(session: &Session, directory: &Path) -> CoreResult<SessionRecord> {
         model_grant: (session.model_grant.locked().as_ref())
             .and_then(|grant| grant.downcast_ref::<Grant>())
             .map(Grant::kept),
+        egress_grant: (session.egress_grant.locked().as_ref())
+            .and_then(|grant| grant.downcast_ref::<EgressGrant>())
+            .map(EgressGrant::kept),
         setup: session.in_setup(),
     })
 }
@@ -335,6 +341,10 @@ pub(crate) fn replace_process(core: &Core, binary: &Path, handed: &mut [HandOver
         command.arg("--model-proxy-fd").arg(fd.to_string());
         keep.push(fd);
     }
+    if let Some(fd) = core.egress_proxy().listener_fd() {
+        command.arg("--egress-proxy-fd").arg(fd.to_string());
+        keep.push(fd);
+    }
     for session in &sessions {
         let pid = session
             .pid()
@@ -377,6 +387,7 @@ pub(crate) struct Recovery {
     pub lock_fd: Option<RawFd>,
     pub tools_fd: Option<RawFd>,
     pub model_proxy_fd: Option<RawFd>,
+    pub egress_proxy_fd: Option<RawFd>,
     pub cli_endpoint: Option<PathBuf>,
     pub data_dir: Option<PathBuf>,
     pub idle_exit: Duration,
@@ -415,6 +426,7 @@ impl Recovery {
             .chain(self.lock_fd)
             .chain(self.tools_fd)
             .chain(self.model_proxy_fd)
+            .chain(self.egress_proxy_fd)
             .chain(self.sessions.iter().map(|(_, fd, _)| *fd))
             .chain(self.chat_fds.iter().copied())
             .collect()
@@ -784,6 +796,9 @@ fn adopt_session(
             model_grant: record
                 .model_grant
                 .map(|kept| Box::new(core.model_proxy().restore(kept)) as session::ModelGrant),
+            egress_grant: record
+                .egress_grant
+                .map(|kept| Box::new(core.egress_proxy().restore(kept)) as session::ModelGrant),
         },
         io,
         Box::new(child),
@@ -828,6 +843,7 @@ fn adopt_bare(
             // Nothing says whether it was setting a host up, so it stays locked to the app.
             setup: true,
             model_grant: None,
+            egress_grant: None,
         },
         io,
         Box::new(AdoptedChild::new(pid, None)),
@@ -976,6 +992,15 @@ pub(crate) async fn resume(recovery: Recovery, build: BuildIdentity) -> Result<(
             // proxy is its only owner.
             if let Err(error) = unsafe { core.model_proxy().adopt(&core, fd) } {
                 eprintln!("sikemux core: the model proxy was not kept in the update: {error}");
+            }
+        }
+    }
+    if let Some(fd) = recovery.egress_proxy_fd {
+        if inherited.claim(fd, libc::S_IFSOCK) {
+            // SAFETY: the descriptor was handed over open and claimed once, so the
+            // egress proxy is its only owner.
+            if let Err(error) = unsafe { core.egress_proxy().adopt(&core, fd) } {
+                eprintln!("sikemux core: the egress proxy was not kept in the update: {error}");
             }
         }
     }

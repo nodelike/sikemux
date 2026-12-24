@@ -27,7 +27,14 @@ use super::super::teammate_asks::{self, Asker};
 use super::read::frames;
 use super::{has_left, now, LINGER, MAX_ACTIVE_AGENTS, MAX_INTENT_PATHS, OPENING};
 
-pub(crate) async fn serve(core: Arc<Core>, connection: Connection) {
+pub(crate) async fn serve(
+    core: Arc<Core>,
+    server_id: sikemux_accounts::ServerId,
+    connection: Connection,
+) {
+    let Some(server) = core.servers().get(&server_id) else {
+        return;
+    };
     let from = connection.remote_id().to_string();
     let Ok(Ok((mut writer, mut reader))) =
         tokio::time::timeout(OPENING, connection.accept_bi()).await
@@ -35,10 +42,11 @@ pub(crate) async fn serve(core: Arc<Core>, connection: Connection) {
         return;
     };
     let last = match join::receive::<PeerSay>(&mut reader, OPENING).await {
-        Ok(PeerSay::Ticket { ticket }) => match core.remote().check_peer(&ticket, &from) {
+        Ok(PeerSay::Ticket { mut ticket }) => match server.remote.check_peer(&ticket, &from) {
             Ok(()) => {
+                ticket.org = server.canonical_org_id(&ticket.org);
                 let mut said = frames::<PeerSay>(reader);
-                answer(&core, &from, ticket, &mut said, &mut writer).await
+                answer(&core, &server, &from, ticket, &mut said, &mut writer).await
             }
             Err(refusal) => Some(refused(refusal.reason())),
         },
@@ -53,6 +61,7 @@ pub(crate) async fn serve(core: Arc<Core>, connection: Connection) {
 
 async fn answer(
     core: &Arc<Core>,
+    server: &Arc<crate::server::registry::ServerContext>,
     from: &str,
     ticket: PeerTicket,
     said: &mut mpsc::Receiver<PeerSay>,
@@ -93,8 +102,9 @@ async fn answer(
         tokio::select! {
             next = said.recv() => match next? {
                 PeerSay::Ticket { ticket: next } => {
-                    let same = next.org == ticket.org && next.member == ticket.member;
-                    match core.remote().check_peer(&next, from) {
+                    let same = server.canonical_org_id(&next.org) == ticket.org
+                        && next.member == ticket.member;
+                    match server.remote.check_peer(&next, from) {
                         Ok(()) if same => until = sikemux_accounts::peer::good_until(&next),
                         Ok(()) => return Some(refused("a session keeps one org and one person")),
                         Err(refusal) => return Some(refused(refusal.reason())),
@@ -208,6 +218,19 @@ enum SharedBoardState {
     Ready(SharedBoard),
     Paused,
     Gone,
+}
+
+#[cfg(test)]
+pub(super) fn shared_board_for_test(
+    core: &Core,
+    org: &str,
+    member: &str,
+    project: &str,
+) -> Option<SharedBoard> {
+    match shared_board_state(core, org, member, project) {
+        SharedBoardState::Ready(board) => Some(board),
+        SharedBoardState::Paused | SharedBoardState::Gone => None,
+    }
 }
 
 fn shared_board_state(core: &Core, org: &str, member: &str, project: &str) -> SharedBoardState {
@@ -416,7 +439,12 @@ fn crossing(core: &Core, mut row: TaskRow) -> Option<TaskRow> {
         return None;
     }
     if let Some(holder) = row.holder.as_mut() {
-        holder.cli = core.agent_now(&holder.agent_id).cli();
+        let now = core.agent_now(&holder.agent_id);
+        if now.open() {
+            holder.cli = now.cli();
+        } else {
+            row.holder = None;
+        }
     }
     if let Some(dropped) = row.dropped.as_mut() {
         if may_hold_secret(&dropped.why) {
@@ -427,5 +455,40 @@ fn crossing(core: &Core, mut row: TaskRow) -> Option<TaskRow> {
             .take()
             .filter(|title| !may_hold_secret(title));
     }
+    if let Some(proof) = row.proof.as_mut() {
+        if may_hold_secret(&proof.label) {
+            proof.label.clear();
+        }
+    }
+    if let Some(standing) = row.standing.as_mut() {
+        standing.last_run_summary = standing
+            .last_run_summary
+            .take()
+            .filter(|text| !text.trim().is_empty() && !may_hold_secret(text));
+    }
+    if let Some(sikemux_view::task_list::TaskFact::LastRun { summary, .. }) = row.fact.as_mut() {
+        *summary = summary
+            .take()
+            .filter(|text| !text.trim().is_empty() && !may_hold_secret(text));
+    }
+    row.summary = row
+        .summary
+        .take()
+        .filter(|text| !text.trim().is_empty() && !may_hold_secret(text));
+    row.result = row
+        .result
+        .take()
+        .filter(|text| !text.trim().is_empty() && !may_hold_secret(text));
+    row.group = row
+        .group
+        .take()
+        .filter(|text| !text.trim().is_empty() && !may_hold_secret(text));
+    row.stage = row
+        .stage
+        .take()
+        .filter(|text| !text.trim().is_empty() && !may_hold_secret(text));
+    row.external_url = row.external_url.take().filter(|url| {
+        (url.starts_with("https://") || url.starts_with("http://")) && !may_hold_secret(url)
+    });
     Some(row)
 }

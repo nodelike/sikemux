@@ -12,9 +12,7 @@ use crate::server::workspace_state::WorkspaceParts;
 const WORK: &str = "Work";
 
 pub(crate) fn link(core: &Core) {
-    let orgs: Vec<AccountOrg> = sikemux_accounts::shown_orgs(core.account().shown().as_ref())
-        .cloned()
-        .collect();
+    let orgs: Vec<AccountOrg> = core.servers().shown_orgs();
     if orgs.is_empty() {
         return;
     }
@@ -113,10 +111,12 @@ mod tests {
             flags: Vec::new(),
             features: None,
             last_fold_id: None,
+            pending_approval: false,
+            pending_approval_reason: None,
             orgs: vec![AccountOrg {
                 id: "org-acme".into(),
                 name: "Acme".into(),
-                role: OrgRole::User,
+                role: OrgRole::Member,
                 active: true,
                 preview: false,
                 hidden: false,

@@ -16,6 +16,7 @@ import { removeDevice } from "../devices/removal.ts";
 import { liveMessage, signedBy } from "../devices/signature.ts";
 import { backlog } from "../events/backlog.ts";
 import { latestEventId } from "../events/log.ts";
+import type { ServerExtension } from "../extension.ts";
 import type { Logger } from "../log.ts";
 import type { Pusher } from "../push/send.ts";
 import {
@@ -92,6 +93,7 @@ interface LiveContext extends SocketContext {
   options: LiveOptions;
   pusher: Pusher;
   lastSeen: LastSeenBatcher;
+  extension?: ServerExtension | undefined;
 }
 
 export const LIVE_SOCKET: SocketKind = {
@@ -336,6 +338,21 @@ export class LiveSocket extends ChallengedSocket<
       if (owner !== undefined && device.user_id !== owner)
         throw new HelloRefused("the key belongs to another account");
       if (identity) await checkStanding(db, identity);
+      if (this.context.extension?.isDeviceStanding) {
+        const standing = await this.context.extension.isDeviceStanding(db, {
+          userId: device.user_id,
+          key: hello.key,
+          role: hello.role,
+        });
+        if (!standing.standing) {
+          throw new HelloRefused(
+            standing.message ??
+              (standing.reason === "pending_approval"
+                ? "device pending approval"
+                : "device not permitted"),
+          );
+        }
+      }
       return {
         role: hello.role,
         userId: device.user_id,
@@ -380,7 +397,17 @@ export class LiveSocket extends ChallengedSocket<
       .select("user_id")
       .where("key", "=", who.key)
       .executeTakeFirst();
-    if (device?.user_id === who.userId) return null;
+    if (device?.user_id === who.userId) {
+      if (this.context.extension?.isDeviceStanding) {
+        const standing = await this.context.extension.isDeviceStanding(db, {
+          userId: who.userId,
+          key: who.key,
+          role: who.role,
+        });
+        if (!standing.standing) return "removed";
+      }
+      return null;
+    }
     const gone = await db
       .selectFrom("removed_devices")
       .select("reason")
@@ -481,12 +508,16 @@ export class LiveSocket extends ChallengedSocket<
   private async leave(device: Device) {
     await this.writeCursor(device);
     await this.context.db.transaction().execute((trx) =>
-      removeDevice(trx, {
-        userId: device.userId,
-        key: device.key,
-        reason: "signed_out",
-        actor: `device:${device.key}`,
-      }),
+      removeDevice(
+        trx,
+        {
+          userId: device.userId,
+          key: device.key,
+          reason: "signed_out",
+          actor: `device:${device.key}`,
+        },
+        this.context.extension,
+      ),
     );
     this.log.info(
       { key: device.key.slice(0, 8), role: device.role },

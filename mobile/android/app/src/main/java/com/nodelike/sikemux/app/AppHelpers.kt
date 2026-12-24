@@ -32,6 +32,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import com.nodelike.sikemux.auth.WireDevice
+import com.nodelike.sikemux.core.DeviceView
 import com.nodelike.sikemux.core.MinimumVersionRequirement
 import com.nodelike.sikemux.design.ActionButton
 import com.nodelike.sikemux.design.BrandMark
@@ -42,7 +43,23 @@ import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.design.SikemuxTheme
 import com.nodelike.sikemux.updates.UpdateChannelSource
 import com.nodelike.sikemux.updates.UpdateState
+import com.nodelike.sikemux.voice.HostTheme
 import java.io.File
+
+internal fun agentNameIn(
+    views: Collection<DeviceView>,
+    agentId: String,
+): String {
+    views.forEach { view ->
+        view.inbox.agents.firstOrNull { it.agentId == agentId }?.let { agent ->
+            return agent.name?.let { "@$it" } ?: agent.title.ifBlank { agentId }
+        }
+        view.chats.firstOrNull { it.agentId == agentId }?.let { chat ->
+            return chat.name?.let { "@$it" } ?: chat.title?.ifBlank { agentId } ?: agentId
+        }
+    }
+    return agentId
+}
 
 internal fun openExternalUrl(
     context: Context,
@@ -237,3 +254,6 @@ internal fun HostScopedTheme(
     val palette = remember(published) { SikemuxPalette.fromPublished(published) }
     SikemuxTheme(palette = palette, content = content)
 }
+
+internal fun hostThemes(container: AppContainer): HostTheme =
+    { core, content -> HostScopedTheme(container, core, content) }

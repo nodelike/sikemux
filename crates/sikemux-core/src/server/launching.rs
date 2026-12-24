@@ -36,6 +36,7 @@ use sikemux_wire::protocol::{
 
 use super::chat;
 use super::connection::{blocking, ClientConn};
+use super::egress_proxy::EgressGrant;
 use super::model_proxy::Grant as ModelGrant;
 use super::prepare::{prepare_task, prepare_terminal};
 use super::session::PendingStart;
@@ -63,12 +64,8 @@ fn own_temp(core: &Core, agent_id: &str) -> Vec<(String, String)> {
     if !sikemux_process::machine::tmp_in_memory() {
         return Vec::new();
     }
-    let Some(folder) = (core.config().data_dir.as_ref())
-        .map(|data| {
-            data.join(sikemux_process::files::AGENT_TEMP_DIR)
-                .join(agent_id)
-        })
-        .filter(|folder| std::fs::create_dir_all(folder).is_ok())
+    let Some(folder) =
+        sikemux_process::files::create_agent_temp_dir(core.config().data_dir.as_deref(), agent_id)
     else {
         return Vec::new();
     };
@@ -81,12 +78,7 @@ fn own_temp(core: &Core, agent_id: &str) -> Vec<(String, String)> {
 
 /// Deletes the temporary files a closed agent left.
 pub(crate) fn clear_temp(core: &Core, agent_id: &str) {
-    if let Some(data) = core.config().data_dir.as_ref() {
-        let _ = std::fs::remove_dir_all(
-            data.join(sikemux_process::files::AGENT_TEMP_DIR)
-                .join(agent_id),
-        );
-    }
+    sikemux_process::files::remove_agent_temp_dir(core.config().data_dir.as_deref(), agent_id);
 }
 
 const TERMINAL_FIRST_ONLY: &str =
@@ -158,9 +150,20 @@ pub(crate) async fn terminal_agent(
     };
     spawn.env.extend(launch.env);
     let cwd = PathBuf::from(spawn.cwd.clone().unwrap_or_default());
+    super::yolo_policy::enforce_terminal_args(core, &cwd, &mut command.args);
     let grant = core
         .model_proxy()
-        .grant(core, &mut listed, &mut [], None, &cwd)
+        .grant(
+            core,
+            &mut listed,
+            &mut [],
+            None,
+            &cwd,
+            super::model_proxy::GrantMetadata {
+                agent_id: context.agent_id.clone(),
+                session_id: context.agent_id.clone(),
+            },
+        )
         .inspect_err(|error| eprintln!("sikemux core: {error}"))
         .ok()
         .flatten();
@@ -241,9 +244,16 @@ async fn launch_terminal(
     if by_hand(&agent.provider) && !first {
         return Err(TERMINAL_FIRST_ONLY.into());
     }
+    if let Some(reason) =
+        super::yolo_policy::check_cli_provider(core, &agent.cwd, &agent.provider).denied_reason()
+    {
+        return Err(CoreError::from(reason));
+    }
+    let (permission_mode, _) =
+        super::yolo_policy::enforce_launch(core, &agent.cwd, agent.permission_mode);
     let run = TerminalRun {
         resume_id: agent.resume_id.as_deref(),
-        permission_mode: agent.permission_mode,
+        permission_mode,
         model: agent.model.as_deref(),
         effort: agent.effort.as_deref(),
     };
@@ -264,6 +274,8 @@ async fn launch_terminal(
     )
     .await;
     let replace_stale = continues.is_none();
+    let mut args = terminal::args(&agent.provider, &run);
+    super::yolo_policy::enforce_terminal_args(core, &agent.cwd, &mut args);
     let spawn = TerminalSpawn {
         cols,
         rows,
@@ -271,7 +283,7 @@ async fn launch_terminal(
         startup: None,
         direct_command: Some(PtyDirectCommand {
             program,
-            args: terminal::args(&agent.provider, &run),
+            args,
             profile: profile.map(|profile| PtyAgentProfile {
                 config_path: profile.config_path.clone(),
                 environment_keys: profile.environment_keys.clone(),
@@ -438,6 +450,12 @@ pub(crate) async fn start(
     by: Option<&Arc<ClientConn>>,
     mut chosen: Launch,
 ) -> CoreResult<Arc<chat::Chat>> {
+    let provider_kind = LauncherId::parse(&chosen.launcher).kind;
+    if let Some(reason) =
+        super::yolo_policy::check_cli_provider(core, &chosen.cwd, provider_kind).denied_reason()
+    {
+        return Err(CoreError::from(reason));
+    }
     let notice = place(core, &mut chosen).await;
     let off_org = super::org_routes::refused(
         core,
@@ -476,6 +494,19 @@ pub(crate) async fn start(
     if let Some(mode) = chosen.permission_mode {
         launch.permission_mode = mode;
     }
+    let (clamped_mode, yolo_denied) =
+        super::yolo_policy::enforce_launch(core, &launch.cwd, launch.permission_mode);
+    launch.permission_mode = clamped_mode;
+    let notice = yolo_denied
+        .as_deref()
+        .map(|reason| {
+            let subtitle = match clamped_mode {
+                PermissionMode::Auto => "Running in Auto approval mode.",
+                _ => "Running in standard approval mode.",
+            };
+            sikemux_fold::update::notice("warning", reason, Some(subtitle))
+        })
+        .or(notice);
     launch.effort = chosen.effort;
     launch.fallbacks = chosen.fallbacks;
     // The launcher set the folder the agent runs in; the account chosen for it moves it there.
@@ -630,10 +661,26 @@ pub(crate) async fn start_agent(
 ) -> CoreResult<Arc<chat::Chat>> {
     let _waking = super::worktree::agent::waking(core, agent_id).await?;
     super::worktree::agent::restore(core, agent_id).await?;
-    let kept = core
-        .workspaces()
-        .kept_launch(agent_id)
-        .ok_or_else(|| CoreError::from("that agent is no longer on this host"))?;
+    let Some(kept) = core.workspaces().kept_launch(agent_id) else {
+        // Untracked remote `host-projects` workers rest with their saved launch and session id;
+        // resume them in place without inserting a workspace record.
+        let (launch, origin, _) = core
+            .chats()
+            .resting_snapshot(agent_id)
+            .ok_or_else(|| CoreError::from("that agent is no longer on this host"))?;
+        let starting = chat::Starting {
+            waits_for_person,
+            briefed: true,
+            notice: None,
+        };
+        let started = chat::start(core, launch, origin, None, starting)?;
+        core.changed(What::Event(&Event::ChatBegun {
+            chat: started.info(),
+        }));
+        core.changed(What::View);
+        super::hosts::route::rows_moved(core);
+        return Ok(started);
+    };
     let agent = kept.agent;
     let chosen = Launch {
         agent_id: agent.id.clone(),
@@ -666,6 +713,85 @@ pub(crate) async fn start_saved(
         return Ok(());
     }
     chat::until_started(core, started).await.map(drop)
+}
+
+/// Restarts an untracked chat (for example a remote worker in a managed host mirror) in place
+/// on its worktree without creating a workspace record. Validates policy and launcher before
+/// stopping any live chat so a rejected target leaves the worker intact.
+pub(crate) async fn restart_untracked(
+    core: &Arc<Core>,
+    plan: crate::server::chat_above::RestartChat,
+) -> CoreResult<()> {
+    if let Some(reason) =
+        super::yolo_policy::check_cli_provider(core, &plan.cwd, &plan.provider).denied_reason()
+    {
+        return Err(CoreError::from(reason));
+    }
+    let same_kind_launcher = plan
+        .launcher
+        .as_deref()
+        .filter(|id| LauncherId::parse(id).kind == plan.provider)
+        .map(str::to_owned);
+    let launcher_hint = plan
+        .profile_id
+        .as_deref()
+        .map(|profile| LauncherId::on(&plan.provider, profile).to_string())
+        .or(same_kind_launcher);
+    let lead = super::workspace::Lead {
+        provider: String::new(),
+        launch: None,
+        launcher: launcher_hint,
+        permission_mode: Some(plan.permission_mode),
+    };
+    let owner = core.clone();
+    let provider = plan.provider.clone();
+    let cwd = plan.cwd.clone();
+    let model = plan.model.clone();
+    let model_provider = plan.model_provider.clone();
+    let (mut launch, launcher) = blocking(move || {
+        owner
+            .workspaces()
+            .worker_launch(
+                &lead,
+                &provider,
+                &cwd,
+                model,
+                super::workspace::Paid::By(model_provider),
+            )
+            .map_err(CoreError::from)
+    })
+    .await?;
+    launch.agent_id = plan.agent_id.clone();
+    launch.effort = plan.effort;
+    let kind = crate::agent_catalog::AgentKind::from_name(&launch.provider);
+    launch.resume_id = plan
+        .resume_id
+        .filter(|id| crate::sessions::is_session_id(kind, id));
+    let (clamped_mode, _) =
+        super::yolo_policy::enforce_launch(core, &launch.cwd, plan.permission_mode);
+    launch.permission_mode = clamped_mode;
+    core.chats().resets.cancel(&plan.agent_id);
+    core.chats().stop(&plan.agent_id);
+    let origin = chat::Origin {
+        started_by: plan.started_by,
+        launcher,
+    };
+    let starting = chat::Starting {
+        waits_for_person: plan.waits_for_person,
+        briefed: true,
+        notice: None,
+    };
+    let started = chat::start(core, launch, origin, None, starting)?;
+    core.changed(What::Event(&Event::ChatBegun {
+        chat: started.info(),
+    }));
+    core.changed(What::View);
+    super::hosts::route::rows_moved(core);
+    if !started.unstarted() {
+        chat::until_started(core, started).await?;
+    }
+    super::hosts::route::rows_moved(core);
+    Ok(())
 }
 
 /// Answers [`StartParams`]: starts the agent as its record says, anew when it asks to be.
@@ -905,12 +1031,21 @@ pub(crate) async fn start_new(
     let (cwd, worktree) = resumed.as_ref().map_or((project, None), |resumed| {
         (resumed.cwd.clone(), resumed.worktree.clone())
     });
+    if let Some(reason) = super::yolo_policy::check_cli_provider(core, &cwd, &kind).denied_reason()
+    {
+        return Err(CoreError::from(reason));
+    }
     let terminal = (core.workspaces().terminal_launcher(&choice.launcher)).or_else(|| {
         (choice.terminal)
             .then(|| core.workspaces().launcher(&choice.launcher).ok())
             .flatten()
     });
     if let Some(launcher) = terminal {
+        let (terminal_mode, _) = super::yolo_policy::enforce_launch(
+            core,
+            &cwd,
+            choice.permission_mode.unwrap_or(launcher.permission_mode),
+        );
         core.workspaces().put_agent(WorkspaceAgent {
             profile_id: LauncherId::parse(&launcher.id).account.map(str::to_owned),
             resume_id: choice.resume_id,
@@ -921,7 +1056,7 @@ pub(crate) async fn start_new(
                 kind.clone(),
                 choice.project,
                 cwd,
-                choice.permission_mode.unwrap_or(launcher.permission_mode),
+                terminal_mode,
             )
         })?;
         super::workspace::retitle(core, &agent_id, choice.title, false);
@@ -1071,6 +1206,12 @@ pub(crate) async fn spawn(
         }
         model_grant = terminal_agent(&core, spawn).await;
     }
+
+    // Resolve Layer 3 containment (OS sandbox + taint-coupled loopback EgressProxy).
+    // Zero overhead when containment is inactive (standard untainted workflow).
+    let (egress_grant, sandbox_policy) =
+        prepare_containment(&core, target.as_mut(), model_grant.is_some()).await?;
+
     blocking(move || {
         let mut prepared = match *target {
             SpawnTarget::Terminal(mut spawn) => {
@@ -1107,12 +1248,179 @@ pub(crate) async fn spawn(
                 prepare_task(&launch, request)?
             }
         };
+        if let Some(policy) = sandbox_policy.as_ref() {
+            apply_sandbox_to_command(&mut prepared.command, policy)?;
+        }
         prepared.owner.started_by = started_by;
         prepared.model_grant =
             model_grant.map(|grant| Box::new(grant) as super::session::ModelGrant);
+        prepared.egress_grant =
+            egress_grant.map(|grant| Box::new(grant) as super::session::ModelGrant);
         super::session::spawn_session(&core, prepared)
     })
     .await
+}
+
+async fn prepare_containment(
+    core: &Arc<Core>,
+    target: &mut SpawnTarget,
+    has_model_proxy: bool,
+) -> CoreResult<(Option<EgressGrant>, Option<sikemux_sandbox::SandboxPolicy>)> {
+    let (agent_id, cwd) = match target {
+        SpawnTarget::Task { request } => (request.agent_id.clone(), PathBuf::from(&request.cwd)),
+        SpawnTarget::Terminal(spawn) => {
+            let agent = spawn
+                .context
+                .as_ref()
+                .and_then(|c| c.agent_id.clone())
+                .filter(|id| !id.is_empty());
+            let dir = spawn
+                .cwd
+                .as_deref()
+                .or_else(|| spawn.context.as_ref().and_then(|c| c.project.as_deref()))
+                .filter(|p| !p.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_default();
+            (agent, dir)
+        }
+    };
+    let Some(agent_id) = agent_id else {
+        return Ok((None, None));
+    };
+
+    let org_policy = super::yolo_policy::resolve_for_cwd(core, &cwd)
+        .or_else(|| super::yolo_policy::resolve_for_agent(core, &agent_id))
+        .unwrap_or_default();
+    let taint = core.space().taint().state(&agent_id);
+    let env_override = std::env::var("SIKEMUX_SANDBOX").ok();
+    let Some(mode) = desired_sandbox_mode(&org_policy, &taint, env_override.as_deref()) else {
+        return Ok((None, None));
+    };
+
+    let (grant, network) = if org_policy.egress_mode == sikemux_drivers::policy::EgressMode::Offline
+    {
+        (None, sikemux_sandbox::NetworkPolicy::DenyAll)
+    } else {
+        let grant = core
+            .egress_proxy()
+            .issue_grant(core, &agent_id, cwd.clone())
+            .await
+            .map_err(|err| CoreError::from(format!("failed to start EgressProxy: {err}")))?;
+        let env_vars = grant.env_vars(has_model_proxy);
+        match target {
+            SpawnTarget::Task { request } => {
+                for (k, v) in env_vars {
+                    request.env.insert(k, v);
+                }
+            }
+            SpawnTarget::Terminal(spawn) => {
+                for (k, v) in env_vars {
+                    spawn.env.insert(k, v);
+                }
+            }
+        }
+        let mut allowed_ports = vec![grant.port()];
+        if has_model_proxy {
+            if let Some(model_port) = core.model_proxy().port() {
+                allowed_ports.push(model_port);
+            }
+        }
+        (
+            Some(grant),
+            sikemux_sandbox::NetworkPolicy::LoopbackProxyOnly { allowed_ports },
+        )
+    };
+
+    let workspace_root = if cwd.as_os_str().is_empty() {
+        std::env::temp_dir()
+    } else {
+        cwd
+    };
+    let mut policy = match mode {
+        sikemux_sandbox::SandboxMode::ReadOnly => {
+            sikemux_sandbox::SandboxPolicy::read_only(workspace_root)
+        }
+        sikemux_sandbox::SandboxMode::WorkspaceWrite => {
+            sikemux_sandbox::SandboxPolicy::workspace_write(workspace_root)
+        }
+        sikemux_sandbox::SandboxMode::Off => sikemux_sandbox::SandboxPolicy::off(workspace_root),
+    };
+    policy = policy
+        .with_network(network)
+        .with_require_enforced(org_policy.enforce_fail_closed);
+    if let Some(account_dir) = core.config().data_dir.as_deref() {
+        policy = policy.with_sikemux_account_dir(account_dir);
+    }
+
+    Ok((grant, Some(policy)))
+}
+
+pub(crate) fn desired_sandbox_mode(
+    org_policy: &sikemux_drivers::policy::OrgAutonomyPolicy,
+    taint: &super::space::taint::TaintState,
+    env_override: Option<&str>,
+) -> Option<sikemux_sandbox::SandboxMode> {
+    if let Some(raw) = env_override.map(str::trim).filter(|s| !s.is_empty()) {
+        match raw.to_ascii_lowercase().as_str() {
+            "0" | "off" | "false" => {
+                if !org_policy.enforce_fail_closed {
+                    return None;
+                }
+            }
+            "read_only" | "readonly" | "ro" => return Some(sikemux_sandbox::SandboxMode::ReadOnly),
+            "1" | "true" | "on" | "workspace_write" | "workspace" => {
+                return Some(sikemux_sandbox::SandboxMode::WorkspaceWrite);
+            }
+            _ => {}
+        }
+    }
+
+    let strict_org = org_policy.egress_mode != sikemux_drivers::policy::EgressMode::Standard
+        || org_policy.max_autonomous_shell_risk.is_some()
+        || org_policy.enforce_fail_closed;
+    let is_tainted = taint.read_private || taint.read_untrusted;
+    if !strict_org && !is_tainted {
+        return None;
+    }
+
+    if org_policy.effective_shell_risk_cap() == sikemux_drivers::policy::ShellRiskCap::ReadOnly {
+        Some(sikemux_sandbox::SandboxMode::ReadOnly)
+    } else {
+        Some(sikemux_sandbox::SandboxMode::WorkspaceWrite)
+    }
+}
+
+fn apply_sandbox_to_command(
+    command: &mut portable_pty::CommandBuilder,
+    policy: &sikemux_sandbox::SandboxPolicy,
+) -> CoreResult<()> {
+    let argv = command.get_argv();
+    let Some((program, args)) = argv.split_first() else {
+        return Ok(());
+    };
+    let mut spec = sikemux_sandbox::CommandSpec::new(program.clone());
+    spec.args = args.to_vec();
+    spec.cwd = command.get_cwd().map(PathBuf::from);
+    let wrapped = sikemux_sandbox::wrap_command(policy, spec)
+        .map_err(|err| CoreError::from(err.to_string()))?;
+    if !wrapped.enforced {
+        return Ok(());
+    }
+    let mut rebuilt = portable_pty::CommandBuilder::new(&wrapped.program);
+    rebuilt.args(&wrapped.args);
+    if let Some(dir) = &wrapped.cwd {
+        rebuilt.cwd(dir);
+    }
+    for (key, _) in std::env::vars_os() {
+        if command.get_env(&key).is_none() {
+            rebuilt.env_remove(key);
+        }
+    }
+    for (key, value) in command.iter_extra_env_as_str() {
+        rebuilt.env(key, value);
+    }
+    *command = rebuilt;
+    Ok(())
 }
 
 fn give_agent_environment(

@@ -72,10 +72,11 @@ pub fn account_in(book: &Book, provider: &str, folder: Option<&str>) -> Option<P
 }
 
 /// Whether `profile` is signed in as `provider`: respects a remembered sign-out, otherwise
-/// reads its account file and falls back to the last status check if the file cannot be read.
+/// reads its account file and falls back to the last status check (or cached usage reading when
+/// status is still unknown) if the file cannot be read.
 pub fn profile_signed_in(provider: &str, profile: &Profile) -> bool {
     let cached = status::cached(provider, profile.config_path.as_deref());
-    if matches!(cached, Some(status::AgentStatus::SignedOut)) {
+    if matches!(cached, Some(status::AgentStatus::SignedOut { .. })) {
         return false;
     }
     let env = account_environment(provider, profile.config_path.as_deref())
@@ -84,7 +85,17 @@ pub fn profile_signed_in(provider: &str, profile: &Profile) -> bool {
     match sign_in::signed_in(provider, &env) {
         Some(sign_in::SignIn::Account(_)) => true,
         Some(sign_in::SignIn::SignedOut) => false,
-        None => matches!(cached, Some(status::AgentStatus::Ready { .. })),
+        None => match cached {
+            Some(status::AgentStatus::Ready { .. }) => true,
+            None | Some(status::AgentStatus::Unknown) => {
+                usage::last_reading(provider, profile.config_path.as_deref()).is_some()
+            }
+            Some(
+                status::AgentStatus::Missing
+                | status::AgentStatus::Broken { .. }
+                | status::AgentStatus::SignedOut { .. },
+            ) => false,
+        },
     }
 }
 
@@ -103,7 +114,7 @@ pub fn can_keep(book: &Book, provider: &str, id: &str, cwd: &Path) -> bool {
         return false;
     }
     let cached = status::cached(provider, profile.config_path.as_deref());
-    if matches!(cached, Some(status::AgentStatus::SignedOut)) {
+    if matches!(cached, Some(status::AgentStatus::SignedOut { .. })) {
         return false;
     }
     if matches!(cached, Some(status::AgentStatus::Ready { .. })) {
@@ -378,7 +389,7 @@ mod tests {
         .unwrap();
         let a_path = a.to_string_lossy().into_owned();
         let b_path = b.to_string_lossy().into_owned();
-        status::remember("claude", Some(&b_path), status::AgentStatus::SignedOut);
+        status::remember("claude", Some(&b_path), status::AgentStatus::signed_out());
         let book = Book {
             profiles: vec![
                 Profile {
@@ -407,5 +418,49 @@ mod tests {
             !takers.others.iter().any(|other| other.id == "ankit"),
             "an account remembered as SignedOut must not be offered as a taker"
         );
+    }
+
+    #[test]
+    fn profile_signed_in_keeps_builtin_antigravity_with_usage_reading_while_status_unknown() {
+        let builtin = Profile {
+            id: "builtin-antigravity".into(),
+            name: "Antigravity".into(),
+            provider: "antigravity".into(),
+            accent: "#4285f4".into(),
+            executable_path: None,
+            config_path: None,
+            environment_keys: Vec::new(),
+        };
+        status::forget(Some("antigravity"), None);
+        usage::forget("antigravity", None);
+        assert!(!profile_signed_in("antigravity", &builtin));
+
+        usage::note_live(
+            "antigravity",
+            None,
+            vec![usage::UsageWindow {
+                label: "Claude and GPT · 5h".into(),
+                scope: Some("Claude and GPT".into()),
+                used_percent: 11.0,
+                resets_at: None,
+                window_minutes: Some(300),
+            }],
+        );
+        assert!(
+            profile_signed_in("antigravity", &builtin),
+            "built-in Antigravity with a cached usage reading must count as signed in before status resolves"
+        );
+
+        status::remember("antigravity", None, status::AgentStatus::Unknown);
+        assert!(
+            profile_signed_in("antigravity", &builtin),
+            "built-in Antigravity with Unknown status and a cached usage reading must remain signed in"
+        );
+
+        status::remember("antigravity", None, status::AgentStatus::signed_out());
+        assert!(!profile_signed_in("antigravity", &builtin));
+
+        status::forget(Some("antigravity"), None);
+        usage::forget("antigravity", None);
     }
 }

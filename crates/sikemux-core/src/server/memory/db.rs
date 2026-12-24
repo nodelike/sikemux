@@ -17,7 +17,7 @@ use super::Held;
 use crate::server::kept;
 
 const DATABASE: &str = "memory.sqlite3";
-const SCHEMA_VERSION: i64 = 1;
+pub(super) const SCHEMA_VERSION: i64 = 3;
 const WAL_SIZE_LIMIT: i64 = 8 * 1024 * 1024;
 const RECEIPT: &str = "receipt";
 
@@ -55,12 +55,269 @@ struct Fresh {
     live: bool,
 }
 
-pub(super) struct Db {
+pub(crate) struct Db {
     connection: Connection,
     written: HashMap<String, Written>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct EntrySignalMeta {
+    pub(crate) entry_subtype: Option<String>,
+    pub(crate) source_refs: Vec<String>,
+    pub(crate) topics: Vec<String>,
+    pub(crate) review_after: Option<u64>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct EntrySignalRow {
+    pub(crate) store_key: String,
+    pub(crate) kind: EntryKind,
+    pub(crate) id: u64,
+    pub(crate) body: String,
+    pub(crate) meta: EntrySignalMeta,
+}
+
 impl Db {
+    pub(crate) fn connection(&self) -> &Connection {
+        &self.connection
+    }
+
+    pub(crate) fn connection_mut(&mut self) -> &mut Connection {
+        &mut self.connection
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn set_entry_signal_meta(
+        &self,
+        store_key: &str,
+        kind: EntryKind,
+        id: u64,
+        meta: &EntrySignalMeta,
+    ) -> Result<(), String> {
+        let source_refs_json = if meta.source_refs.is_empty() {
+            None
+        } else {
+            Some(
+                serde_json::to_string(&meta.source_refs)
+                    .map_err(|error| format!("failed to serialize source_refs: {error}"))?,
+            )
+        };
+        let topics_json = if meta.topics.is_empty() {
+            None
+        } else {
+            Some(
+                serde_json::to_string(&meta.topics)
+                    .map_err(|error| format!("failed to serialize topics: {error}"))?,
+            )
+        };
+        let review_after_i64 = meta.review_after.map(|ts| ts as i64);
+        self.connection
+            .execute(
+                "UPDATE entries
+                 SET entry_subtype = ?4,
+                     source_refs_json = ?5,
+                     topics_json = ?6,
+                     review_after = ?7
+                 WHERE key = ?1 AND kind = ?2 AND id = ?3",
+                params![
+                    store_key,
+                    kind.tag(),
+                    id as i64,
+                    meta.entry_subtype.as_deref(),
+                    source_refs_json,
+                    topics_json,
+                    review_after_i64,
+                ],
+            )
+            .map_err(|error| format!("failed to update entry metadata: {error}"))?;
+        Ok(())
+    }
+
+    pub(crate) fn entry_signal_meta_map(
+        &self,
+        store_keys: &[String],
+        ids: &[u64],
+    ) -> HashMap<(String, u64), EntrySignalMeta> {
+        if store_keys.is_empty() || ids.is_empty() {
+            return HashMap::new();
+        }
+        let key_places = vec!["?"; store_keys.len()].join(", ");
+        let id_places = vec!["?"; ids.len()].join(", ");
+        let sql = format!(
+            "SELECT key, id, entry_subtype, source_refs_json, topics_json, review_after
+             FROM entries
+             WHERE key IN ({key_places})
+               AND id IN ({id_places})
+               AND (entry_subtype IS NOT NULL
+                    OR source_refs_json IS NOT NULL
+                    OR topics_json IS NOT NULL
+                    OR review_after IS NOT NULL)"
+        );
+        let mut values: Vec<rusqlite::types::Value> =
+            Vec::with_capacity(store_keys.len() + ids.len());
+        values.extend(store_keys.iter().map(|k| k.clone().into()));
+        values.extend(ids.iter().map(|&id| (id as i64).into()));
+        let Ok(mut stmt) = self.connection.prepare(&sql) else {
+            return HashMap::new();
+        };
+        let Ok(rows) = stmt.query_map(params_from_iter(values), |row| {
+            let key: String = row.get(0)?;
+            let id: i64 = row.get(1)?;
+            let entry_subtype: Option<String> = row.get(2)?;
+            let source_refs_json: Option<String> = row.get(3)?;
+            let topics_json: Option<String> = row.get(4)?;
+            let review_after: Option<i64> = row.get(5)?;
+            Ok((
+                (key, id.max(0) as u64),
+                EntrySignalMeta {
+                    entry_subtype,
+                    source_refs: source_refs_json
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str(s).ok())
+                        .unwrap_or_default(),
+                    topics: topics_json
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str(s).ok())
+                        .unwrap_or_default(),
+                    review_after: review_after.and_then(|v| u64::try_from(v).ok()),
+                },
+            ))
+        }) else {
+            return HashMap::new();
+        };
+        rows.flatten().collect()
+    }
+
+    pub(crate) fn list_entries_by_subtype(
+        &self,
+        store_keys: &[String],
+        subtypes: &[&str],
+    ) -> Vec<EntrySignalRow> {
+        if store_keys.is_empty() || subtypes.is_empty() {
+            return Vec::new();
+        }
+        let key_places = vec!["?"; store_keys.len()].join(", ");
+        let sub_places = vec!["?"; subtypes.len()].join(", ");
+        let sql = format!(
+            "SELECT key, kind, id, body, entry_subtype, source_refs_json, topics_json, review_after
+             FROM entries
+             WHERE key IN ({key_places})
+               AND entry_subtype IN ({sub_places})
+             ORDER BY rowid DESC"
+        );
+        let mut values: Vec<rusqlite::types::Value> =
+            Vec::with_capacity(store_keys.len() + subtypes.len());
+        values.extend(store_keys.iter().map(|k| k.clone().into()));
+        values.extend(subtypes.iter().map(|s| (*s).to_owned().into()));
+        let Ok(mut stmt) = self.connection.prepare(&sql) else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map(params_from_iter(values), |row| {
+            let store_key: String = row.get(0)?;
+            let kind_tag: String = row.get(1)?;
+            let id: i64 = row.get(2)?;
+            let body: String = row.get(3)?;
+            let entry_subtype: Option<String> = row.get(4)?;
+            let source_refs_json: Option<String> = row.get(5)?;
+            let topics_json: Option<String> = row.get(6)?;
+            let review_after: Option<i64> = row.get(7)?;
+            Ok((
+                store_key,
+                kind_tag,
+                id,
+                body,
+                EntrySignalMeta {
+                    entry_subtype,
+                    source_refs: source_refs_json
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str(s).ok())
+                        .unwrap_or_default(),
+                    topics: topics_json
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str(s).ok())
+                        .unwrap_or_default(),
+                    review_after: review_after.and_then(|v| u64::try_from(v).ok()),
+                },
+            ))
+        }) else {
+            return Vec::new();
+        };
+        rows.flatten()
+            .filter_map(|(store_key, kind_tag, id, body, meta)| {
+                let kind = EntryKind::from_tag(&kind_tag)?;
+                Some(EntrySignalRow {
+                    store_key,
+                    kind,
+                    id: id.max(0) as u64,
+                    body,
+                    meta,
+                })
+            })
+            .collect()
+    }
+
+    pub(crate) fn list_entries_with_topics(&self, store_keys: &[String]) -> Vec<EntrySignalRow> {
+        if store_keys.is_empty() {
+            return Vec::new();
+        }
+        let key_places = vec!["?"; store_keys.len()].join(", ");
+        let sql = format!(
+            "SELECT key, kind, id, body, entry_subtype, source_refs_json, topics_json, review_after
+             FROM entries
+             WHERE key IN ({key_places})
+               AND topics_json IS NOT NULL
+               AND topics_json != '[]'
+             ORDER BY rowid DESC"
+        );
+        let values: Vec<rusqlite::types::Value> =
+            store_keys.iter().map(|k| k.clone().into()).collect();
+        let Ok(mut stmt) = self.connection.prepare(&sql) else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map(params_from_iter(values), |row| {
+            let store_key: String = row.get(0)?;
+            let kind_tag: String = row.get(1)?;
+            let id: i64 = row.get(2)?;
+            let body: String = row.get(3)?;
+            let entry_subtype: Option<String> = row.get(4)?;
+            let source_refs_json: Option<String> = row.get(5)?;
+            let topics_json: Option<String> = row.get(6)?;
+            let review_after: Option<i64> = row.get(7)?;
+            Ok((
+                store_key,
+                kind_tag,
+                id,
+                body,
+                EntrySignalMeta {
+                    entry_subtype,
+                    source_refs: source_refs_json
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str(s).ok())
+                        .unwrap_or_default(),
+                    topics: topics_json
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str(s).ok())
+                        .unwrap_or_default(),
+                    review_after: review_after.and_then(|v| u64::try_from(v).ok()),
+                },
+            ))
+        }) else {
+            return Vec::new();
+        };
+        rows.flatten()
+            .filter_map(|(store_key, kind_tag, id, body, meta)| {
+                let kind = EntryKind::from_tag(&kind_tag)?;
+                Some(EntrySignalRow {
+                    store_key,
+                    kind,
+                    id: id.max(0) as u64,
+                    body,
+                    meta,
+                })
+            })
+            .collect()
+    }
+
     /// Opens the store, kept in memory alone when the core keeps no data folder, and carries
     /// over the stores an earlier core kept as one JSON file each in `json_folder`.
     pub(super) fn open(data_dir: Option<&Path>, json_folder: &str) -> (Self, Vec<Held>) {
@@ -136,7 +393,9 @@ impl Db {
             })?;
             for row in rows {
                 let (key, meta) = row?;
-                match serde_json::from_str::<Held>(&meta) {
+                match serde_json::from_str::<serde_json::Value>(&meta)
+                    .and_then(serde_json::from_value::<Held>)
+                {
                     Ok(held) => {
                         self.written.insert(
                             key.clone(),
@@ -607,7 +866,7 @@ fn fresh(
     Ok(Fresh {
         kind,
         id,
-        body: serde_json::to_string(value)?,
+        body: serde_json::to_value(value).and_then(|v| serde_json::to_string(&v))?,
         text: text.to_owned(),
         about: about.to_owned(),
         why: why.to_owned(),
@@ -615,12 +874,18 @@ fn fresh(
     })
 }
 
+fn parse_entry<T: serde::de::DeserializeOwned>(body: &str) -> Option<T> {
+    serde_json::from_str::<serde_json::Value>(body)
+        .and_then(serde_json::from_value)
+        .ok()
+}
+
 fn put_back(held: &mut Held, kind: &str, body: &str) -> Option<&'static str> {
     match kind {
-        "rule" => held.rules.push(serde_json::from_str(body).ok()?),
-        "knowledge" => held.knowledge.push(serde_json::from_str(body).ok()?),
-        "decision" => held.decisions.push(serde_json::from_str(body).ok()?),
-        RECEIPT => held.spec.receipts.push(serde_json::from_str(body).ok()?),
+        "rule" => held.rules.push(parse_entry(body)?),
+        "knowledge" => held.knowledge.push(parse_entry(body)?),
+        "decision" => held.decisions.push(parse_entry(body)?),
+        RECEIPT => held.spec.receipts.push(parse_entry(body)?),
         _ => return None,
     }
     Some(match kind {
@@ -672,35 +937,250 @@ fn open_file(path: &Path) -> Result<Connection, String> {
     Ok(connection)
 }
 
-fn create_schema(connection: &Connection) -> rusqlite::Result<()> {
+pub(super) fn create_schema(connection: &Connection) -> rusqlite::Result<()> {
     let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     if version >= SCHEMA_VERSION {
         return Ok(());
     }
-    connection.execute_batch(&format!(
-        "BEGIN;
-         CREATE TABLE IF NOT EXISTS stores (
-            key TEXT PRIMARY KEY,
-            meta TEXT NOT NULL
-         );
-         CREATE TABLE IF NOT EXISTS entries (
-            rowid INTEGER PRIMARY KEY,
-            key TEXT NOT NULL,
-            kind TEXT NOT NULL,
-            id INTEGER NOT NULL,
-            nth INTEGER NOT NULL,
-            pos INTEGER NOT NULL,
-            body TEXT NOT NULL,
-            UNIQUE (key, kind, id, nth)
-         );
-         CREATE VIRTUAL TABLE IF NOT EXISTS entries_fts USING fts5(
-            text, about, why,
-            content = '', contentless_delete = 1,
-            tokenize = 'porter unicode61'
-         );
-         PRAGMA user_version = {SCHEMA_VERSION};
-         COMMIT;"
-    ))
+    if version < 1 {
+        connection.execute_batch(
+            "BEGIN;
+             CREATE TABLE IF NOT EXISTS stores (
+                key TEXT PRIMARY KEY,
+                meta TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS entries (
+                rowid INTEGER PRIMARY KEY,
+                key TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                id INTEGER NOT NULL,
+                nth INTEGER NOT NULL,
+                pos INTEGER NOT NULL,
+                body TEXT NOT NULL,
+                UNIQUE (key, kind, id, nth)
+             );
+             CREATE VIRTUAL TABLE IF NOT EXISTS entries_fts USING fts5(
+                text, about, why,
+                content = '', contentless_delete = 1,
+                tokenize = 'porter unicode61'
+             );
+             PRAGMA user_version = 1;
+             COMMIT;",
+        )?;
+    }
+    if version < 2 {
+        connection.execute_batch(
+            "BEGIN;
+             CREATE TABLE IF NOT EXISTS rule_candidates (
+                candidate_id TEXT PRIMARY KEY,
+                store_key TEXT NOT NULL,
+                org_id TEXT,
+                fingerprint TEXT NOT NULL,
+                proposed_text TEXT NOT NULL,
+                proposed_kind TEXT NOT NULL CHECK (proposed_kind IN ('rule','knowledge','lesson','signal')),
+                about_json TEXT NOT NULL DEFAULT '[]',
+                tier INTEGER NOT NULL CHECK (tier BETWEEN 0 AND 3),
+                linguistic_score REAL NOT NULL DEFAULT 0.0,
+                confidence REAL NOT NULL DEFAULT 0.0,
+                distinct_sessions INTEGER NOT NULL DEFAULT 1,
+                distinct_works INTEGER NOT NULL DEFAULT 1,
+                distinct_authors INTEGER NOT NULL DEFAULT 1,
+                evidence_json TEXT NOT NULL DEFAULT '[]',
+                provenance_clean INTEGER NOT NULL DEFAULT 1,
+                source_refs_json TEXT NOT NULL DEFAULT '[]',
+                dismissed_until INTEGER,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL,
+                UNIQUE (store_key, fingerprint)
+             );
+             CREATE INDEX IF NOT EXISTS idx_rule_candidates_store_tier
+                ON rule_candidates(store_key, tier);
+             CREATE INDEX IF NOT EXISTS idx_rule_candidates_org
+                ON rule_candidates(org_id);
+
+             CREATE TABLE IF NOT EXISTS memory_edges (
+                edge_id TEXT PRIMARY KEY,
+                store_key TEXT NOT NULL,
+                org_id TEXT,
+                from_kind TEXT NOT NULL,
+                from_id INTEGER NOT NULL,
+                to_kind TEXT NOT NULL,
+                to_id INTEGER NOT NULL,
+                relation TEXT NOT NULL CHECK (relation IN ('supersedes','contradicts','refines','derived_from','supports')),
+                valid_at INTEGER NOT NULL,
+                invalid_at INTEGER,
+                reason TEXT,
+                created_by TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_memory_edges_store_from
+                ON memory_edges(store_key, from_kind, from_id);
+             CREATE INDEX IF NOT EXISTS idx_memory_edges_store_to
+                ON memory_edges(store_key, to_kind, to_id);
+
+             CREATE TABLE IF NOT EXISTS dream_preimages (
+                dream_run_id TEXT PRIMARY KEY,
+                store_key TEXT NOT NULL,
+                org_id TEXT,
+                created_at INTEGER NOT NULL,
+                entries_before BLOB NOT NULL,
+                ops_applied_json TEXT NOT NULL,
+                rolled_back_at INTEGER
+             );
+             CREATE INDEX IF NOT EXISTS idx_dream_preimages_store
+                ON dream_preimages(store_key, created_at DESC);
+
+             CREATE TABLE IF NOT EXISTS dream_runs (
+                dream_run_id TEXT PRIMARY KEY,
+                store_key TEXT NOT NULL,
+                org_id TEXT,
+                trigger_reason TEXT NOT NULL,
+                started_at INTEGER NOT NULL,
+                finished_at INTEGER,
+                status TEXT NOT NULL,
+                last_run_cursor TEXT,
+                sessions_scanned INTEGER NOT NULL DEFAULT 0,
+                input_tokens INTEGER NOT NULL DEFAULT 0,
+                cached_tokens INTEGER NOT NULL DEFAULT 0,
+                output_tokens INTEGER NOT NULL DEFAULT 0,
+                cost_usd REAL NOT NULL DEFAULT 0.0,
+                summary_md TEXT
+             );
+             CREATE INDEX IF NOT EXISTS idx_dream_runs_store_started
+                ON dream_runs(store_key, started_at DESC);
+
+             CREATE TABLE IF NOT EXISTS audit_runs (
+                audit_id TEXT PRIMARY KEY,
+                project_key TEXT NOT NULL,
+                org_id TEXT,
+                work_id TEXT NOT NULL,
+                run_id TEXT NOT NULL,
+                agent_id TEXT NOT NULL,
+                stage0_flags_json TEXT NOT NULL,
+                stage1_verdict TEXT NOT NULL,
+                findings_json TEXT NOT NULL DEFAULT '[]',
+                input_tokens INTEGER NOT NULL DEFAULT 0,
+                output_tokens INTEGER NOT NULL DEFAULT 0,
+                cost_usd REAL NOT NULL DEFAULT 0.0,
+                audited_at INTEGER NOT NULL,
+                UNIQUE (project_key, work_id, run_id)
+             );
+             CREATE INDEX IF NOT EXISTS idx_audit_runs_org_audited
+                ON audit_runs(org_id, audited_at DESC);
+             CREATE INDEX IF NOT EXISTS idx_audit_runs_project_audited
+                ON audit_runs(project_key, audited_at DESC);
+
+             CREATE TABLE IF NOT EXISTS detector_rules (
+                detector_id TEXT PRIMARY KEY,
+                scope_key TEXT NOT NULL,
+                org_id TEXT,
+                title TEXT NOT NULL,
+                domain_tags_json TEXT NOT NULL DEFAULT '[]',
+                tier TEXT NOT NULL CHECK (tier IN ('tier_a_deterministic','tier_b_classifier','tier_c_grader')),
+                lifecycle TEXT NOT NULL CHECK (lifecycle IN ('shadow','warn','enforce','retired')),
+                spec_json TEXT NOT NULL,
+                source_incident TEXT,
+                fires_total INTEGER NOT NULL DEFAULT 0,
+                confirmed_count INTEGER NOT NULL DEFAULT 0,
+                dismissed_count INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_detector_rules_scope_lifecycle
+                ON detector_rules(scope_key, lifecycle);
+             CREATE INDEX IF NOT EXISTS idx_detector_rules_org
+                ON detector_rules(org_id);
+
+             PRAGMA user_version = 2;
+             COMMIT;",
+        )?;
+    }
+    if version < 3 {
+        let mut existing_cols = std::collections::HashSet::new();
+        {
+            let mut stmt = connection.prepare("PRAGMA table_info(entries)")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+            for name in rows.flatten() {
+                existing_cols.insert(name);
+            }
+        }
+        let mut alter_sql = String::new();
+        for (col, ty) in [
+            ("entry_subtype", "TEXT"),
+            ("source_refs_json", "TEXT"),
+            ("topics_json", "TEXT"),
+            ("review_after", "INTEGER"),
+        ] {
+            if !existing_cols.contains(col) {
+                alter_sql.push_str(&format!("ALTER TABLE entries ADD COLUMN {col} {ty};\n"));
+            }
+        }
+        connection.execute_batch(&format!(
+            "BEGIN;
+             {alter_sql}
+             CREATE TABLE IF NOT EXISTS sources (
+                source_id TEXT PRIMARY KEY,
+                store_key TEXT NOT NULL,
+                org_id TEXT,
+                kind TEXT NOT NULL,
+                title TEXT NOT NULL,
+                author TEXT,
+                canonical_url TEXT,
+                published_at INTEGER,
+                ingested_at INTEGER NOT NULL,
+                content_sha256 TEXT NOT NULL,
+                trust_class TEXT NOT NULL DEFAULT 'external_untrusted'
+                  CHECK (trust_class IN ('external_untrusted','internal_authored','human_curated')),
+                raw_text_zstd BLOB NOT NULL,
+                raw_chars INTEGER NOT NULL,
+                raw_bytes INTEGER NOT NULL,
+                metadata_json TEXT NOT NULL DEFAULT '{{}}',
+                topics_json TEXT NOT NULL DEFAULT '[]',
+                distill_status TEXT NOT NULL DEFAULT 'pending'
+                  CHECK (distill_status IN ('pending','distilled','re_mine_queued')),
+                last_mined_at INTEGER,
+                archived_at INTEGER,
+                UNIQUE (store_key, content_sha256)
+             );
+             CREATE INDEX IF NOT EXISTS idx_sources_store_ingested
+                ON sources(store_key, ingested_at DESC);
+             CREATE INDEX IF NOT EXISTS idx_sources_org_ingested
+                ON sources(org_id, ingested_at DESC);
+             CREATE INDEX IF NOT EXISTS idx_sources_distill
+                ON sources(store_key, distill_status);
+
+             CREATE TABLE IF NOT EXISTS source_chunks (
+                rowid INTEGER PRIMARY KEY,
+                chunk_id TEXT NOT NULL UNIQUE,
+                source_id TEXT NOT NULL REFERENCES sources(source_id) ON DELETE CASCADE,
+                store_key TEXT NOT NULL,
+                org_id TEXT,
+                chunk_index INTEGER NOT NULL,
+                char_start INTEGER NOT NULL,
+                char_end INTEGER NOT NULL,
+                anchor_label TEXT,
+                context_header TEXT NOT NULL,
+                body TEXT NOT NULL,
+                UNIQUE (source_id, chunk_index)
+             );
+             CREATE INDEX IF NOT EXISTS idx_source_chunks_source
+                ON source_chunks(source_id, chunk_index);
+             CREATE INDEX IF NOT EXISTS idx_source_chunks_store
+                ON source_chunks(store_key);
+             CREATE INDEX IF NOT EXISTS idx_source_chunks_org
+                ON source_chunks(org_id);
+
+             CREATE VIRTUAL TABLE IF NOT EXISTS source_chunks_fts USING fts5(
+                context_header, body,
+                content = '', contentless_delete = 1,
+                tokenize = 'porter unicode61'
+             );
+
+             PRAGMA user_version = {SCHEMA_VERSION};
+             COMMIT;"
+        ))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

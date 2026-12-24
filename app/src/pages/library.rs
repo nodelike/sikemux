@@ -145,6 +145,10 @@ impl Library {
         }
     }
 
+    pub(super) fn is_reading(&self) -> bool {
+        self.reading.is_some()
+    }
+
     /// Lets go of the artifact being read, and its view.
     pub(crate) fn put_down(&mut self) {
         self.reading = None;
@@ -168,7 +172,7 @@ fn chief_of(project: &ProjectInfo) -> Option<String> {
 impl Workbench {
     /// Opens the project's Library in the stage's place.
     pub(crate) fn show_library(&mut self, cx: &mut Context<Self>) {
-        self.library.cards.borrow_mut().clear();
+        self.library.cards.borrow_mut().retry_missing();
         self.library.put_down();
         self.show_screen(Screen::Library, cx);
     }
@@ -610,6 +614,16 @@ fn grid(bench: &Workbench, found: usize, cx: &mut Context<Workbench>) -> AnyElem
                                 .children((0..spare).map(|_| div().flex_1().min_w_0()))
                         })
                         .collect();
+                    let dark = Tokens::get(cx).dark;
+                    let place = bench.place();
+                    {
+                        let mut cards = bench.library.cards.borrow_mut();
+                        for chunk in found.chunks(columns).skip(shown.end).take(2) {
+                            for page in chunk {
+                                cards.prefetch(page, &place, dark);
+                            }
+                        }
+                    }
                     bench.take_card_pictures(cx);
                     rows
                 },

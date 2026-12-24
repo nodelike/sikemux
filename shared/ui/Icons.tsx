@@ -5,6 +5,7 @@ const codexLogo = new URL("../assets/agent-logos/codex.svg", import.meta.url).hr
 const ompLogo = new URL("../assets/agent-logos/omp.svg", import.meta.url).href;
 const museLogo = new URL("../assets/agent-logos/muse.svg", import.meta.url).href;
 const antigravityLogo = new URL("../assets/agent-logos/antigravity.svg", import.meta.url).href;
+const empryoLogo = new URL("../assets/agent-logos/empryo.svg", import.meta.url).href;
 
 interface IconProps {
     size?: number;
@@ -510,6 +511,22 @@ export const IconMic = makeSvgIcon(
         <rect x="9" y="2" width="6" height="13" rx="3" />
     </>,
 );
+export const IconMicOff = makeSvgIcon(
+    <>
+        <path d="M12 19v3" />
+        <path d="M15 9.34V5a3 3 0 0 0-5.68-1.33" />
+        <path d="M16.95 16.95A7 7 0 0 1 5 12v-2" />
+        <path d="M18.89 13.23A7 7 0 0 0 19 12v-2" />
+        <path d="m2 2 20 20" />
+        <path d="M9 9v3a3 3 0 0 0 5.12 2.12" />
+    </>,
+);
+export const IconCaptions = makeSvgIcon(
+    <>
+        <rect width="18" height="14" x="3" y="5" rx="2" ry="2" />
+        <path d="M7 15h4M15 15h2M7 11h2M13 11h4" />
+    </>,
+);
 export const IconFile = makeSvgIcon(
     <>
         <path d="M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2z" />
@@ -773,6 +790,22 @@ export const IconCube = makeSvgIcon(
         <path d="M12 22V12" />
     </>,
 );
+export const IconQr = makeSvgIcon(
+    <>
+        <rect width="5" height="5" x="3" y="3" rx="1" />
+        <rect width="5" height="5" x="16" y="3" rx="1" />
+        <rect width="5" height="5" x="3" y="16" rx="1" />
+        <path d="M21 16h-3a2 2 0 0 0-2 2v3" />
+        <path d="M21 21v.01" />
+        <path d="M12 7v3a2 2 0 0 1-2 2H7" />
+        <path d="M3 12h.01" />
+        <path d="M12 3h.01" />
+        <path d="M12 16v.01" />
+        <path d="M16 12h1" />
+        <path d="M21 12v.01" />
+        <path d="M12 21v-1" />
+    </>,
+);
 export const IconServer = makeSvgIcon(
     <>
         <rect x="2" y="2" width="20" height="8" rx="2" />
@@ -902,6 +935,10 @@ export function IconAntigravity({ size, className }: IconProps) {
     return <img src={antigravityLogo} width={size ?? 16} height={size ?? 16} className={className} alt="" aria-hidden="true" />;
 }
 
+export function IconEmpryo({ size, className }: IconProps) {
+    return <img src={empryoLogo} width={size ?? 16} height={size ?? 16} className={className} alt="" aria-hidden="true" />;
+}
+
 export function IconHermes({ size, className }: IconProps) {
     return (
         <Svg size={size} className={className} viewBox="-4 -4 32 32" fill="currentColor">
@@ -927,6 +964,7 @@ const AGENT_ICONS: Partial<Record<AgentType, (props: IconProps) => ReactNode>> =
     grok: IconGrok,
     muse: IconMuse,
     antigravity: IconAntigravity,
+    empryo: IconEmpryo,
 };
 
 export function AgentIcon({ type, size, className }: { type: AgentType; size?: number; className?: string }) {
@@ -1179,6 +1217,13 @@ export const IconBell = makeSvgIcon(
         <path d="M3.262 15.326A1 1 0 0 0 4 17h16a1 1 0 0 0 .74-1.673C19.41 13.956 18 12.499 18 8A6 6 0 0 0 6 8c0 4.499-1.411 5.956-2.738 7.326" />
     </>,
 );
+export const IconVolume = makeSvgIcon(
+    <>
+        <path d="M11 4.702a.705.705 0 0 0-1.203-.498L6.413 7.587A1.4 1.4 0 0 1 5.416 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.416a1.4 1.4 0 0 1 .997.413l3.383 3.384A.705.705 0 0 0 11 19.298z" />
+        <path d="M16 9a5 5 0 0 1 0 6" />
+        <path d="M19.364 18.364a9 9 0 0 0 0-12.728" />
+    </>,
+);
 export const IconGauge = makeSvgIcon(
     <>
         <path d="m12 14 4-4" />
@@ -1330,6 +1375,19 @@ export const IconArrowRight = makeSvgIcon(
     <>
         <path d="M5 12h14" />
         <path d="m12 5 7 7-7 7" />
+    </>,
+);
+export const IconLightbulb = makeSvgIcon(
+    <>
+        <path d="M15 14c.2-1 .7-1.7 1.5-2.5 1-.9 1.5-2.2 1.5-3.5A6 6 0 0 0 6 8c0 1 .2 2.2 1.5 3.5.7.7 1.3 1.5 1.5 2.5" />
+        <path d="M9 18h6" />
+        <path d="M10 22h4" />
+    </>,
+);
+export const IconForward = makeSvgIcon(
+    <>
+        <path d="m15 17 5-5-5-5" />
+        <path d="M4 18v-2a4 4 0 0 1 4-4h12" />
     </>,
 );
 export const IconMinus = makeSvgIcon(<path d="M5 12h14" />);

@@ -47,17 +47,15 @@ final class Account {
         #endif
         let saved: Saved?
         do {
-            saved =
+            saved = try await Keychain.onceUnlocked {
                 try Clerk.hasClient()
-                ? Keychain.app.read(Self.savedItem).flatMap {
-                    try? JSONDecoder().decode(Saved.self, from: Data($0.utf8))
-                }
-                : nil
-        } catch let refused as KeychainError where refused.status == errSecInteractionNotAllowed && !Self.inFront {
-            log.info("the phone is locked, so the sign-in is read once it is unlocked")
-            await Self.unlocked()
-            guard !Task.isCancelled else { return }
-            return await load()
+                    ? Keychain.app.read(Self.savedItem).flatMap {
+                        try? JSONDecoder().decode(Saved.self, from: Data($0.utf8))
+                    }
+                    : nil
+            }
+        } catch is CancellationError {
+            return
         } catch {
             log.error("the Keychain refused the sign-in, so the phone starts signed out: \(error, privacy: .public)")
             state = .signedOut
@@ -69,20 +67,6 @@ final class Account {
         }
         apply(session: saved.session, user: saved.user, signedInWith: saved.signedInWith)
         Task { await refresh() }
-    }
-
-    /// In front with the phone unlocked, where a Keychain that refuses is not waiting for an unlock.
-    private static var inFront: Bool {
-        UIApplication.shared.applicationState == .active && UIApplication.shared.isProtectedDataAvailable
-    }
-
-    /// The Keychain refuses while the phone is locked, as when iOS starts the app early after an update, and can
-    /// refuse for a moment after protected data returns.
-    private static func unlocked() async {
-        let name =
-            UIApplication.shared.isProtectedDataAvailable
-            ? UIApplication.didBecomeActiveNotification : UIApplication.protectedDataDidBecomeAvailableNotification
-        for await _ in NotificationCenter.default.notifications(named: name) { return }
     }
 
     /// Reads the sign-in from Clerk again, for a new name or picture, or to find it ended elsewhere.
@@ -139,6 +123,10 @@ final class Account {
 
     #if DEBUG
         func signInShowcase() {
+            if let servers = ShowcaseServers.current, servers.cloud == nil {
+                state = .signedOut
+                return
+            }
             user = Showcase.user
             state = .signedIn(userId: Showcase.user.id)
         }

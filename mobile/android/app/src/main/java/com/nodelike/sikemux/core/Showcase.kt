@@ -6,6 +6,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
@@ -17,6 +18,7 @@ import uniffi.sikemux_mobile.CoreEvent
 import uniffi.sikemux_mobile.CoreListener
 import uniffi.sikemux_mobile.MobileException
 import java.io.File
+import java.util.Base64
 import java.util.concurrent.atomic.AtomicBoolean
 
 @Immutable
@@ -27,10 +29,22 @@ data class ShowcaseWorld(
     val calls: Map<String, String> = emptyMap(),
     val chats: Map<String, String> = emptyMap(),
     val toolDetails: Map<String, Map<String, String>> = emptyMap(),
+    val files: Map<String, String> = emptyMap(),
+    /** Hosts that can't be reached and only have the view they last sent. */
+    val offline: Set<String> = emptySet(),
 ) {
     fun viewFor(core: String): String = viewsByCore[core] ?: viewsByCore.values.firstOrNull() ?: EMPTY_VIEW_JSON
 
     fun hostFor(core: String): String = hostJsonByCore[core] ?: hostJsonByCore.values.firstOrNull() ?: DEFAULT_HOST_JSON
+
+    /** What an offline host is still drawn from, as a real one is from its kept view. */
+    suspend fun lastViewOf(
+        core: String,
+        decodeOn: CoroutineDispatcher,
+    ): DeviceView? {
+        if (core !in offline) return null
+        return withContext(decodeOn) { WireJson.decodeFromString<DeviceView>(viewFor(core)) }
+    }
 
     companion object {
         const val SHOWCASE_EXTRA_PATH = "sikemux_showcase_path"
@@ -64,6 +78,7 @@ data class ShowcaseWorld(
                 calls = calls,
                 chats = chats,
                 toolDetails = details,
+                files = filesIn(root),
             )
         }
 
@@ -100,6 +115,10 @@ data class ShowcaseWorld(
                 calls = mapOf("agentCatalog" to "[]", "pages" to "[]"),
             )
         }
+
+        /** The pictures a showcase chat's messages carry, in base64 by their path on the pretend host. */
+        fun filesIn(showcase: JsonObject): Map<String, String> =
+            (showcase["files"] as? JsonObject)?.mapValues { (_, data) -> data.jsonPrimitive.content }.orEmpty()
 
         private val PairedListSerializer =
             kotlinx.serialization.builtins.ListSerializer(PairedDevice.serializer())
@@ -192,7 +211,12 @@ class ShowcaseConnection(
         paramsJson: String,
         field: String,
         path: String,
-    ): String = throw unknown(method)
+    ): String {
+        val params = runCatching { WireJson.parseToJsonElement(paramsJson).jsonObject }.getOrNull()
+        val data = world.files[params?.get("path")?.jsonPrimitive?.contentOrNull] ?: throw unknown(method)
+        File(path).writeBytes(Base64.getDecoder().decode(data))
+        return "{}"
+    }
 
     override suspend fun cancel(agentId: String) = Unit
 

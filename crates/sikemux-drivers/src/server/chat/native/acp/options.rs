@@ -76,7 +76,11 @@ async fn read(launch: &ChatLaunch) -> Result<Value, String> {
     if !confirmed {
         return Err(accounts::WRONG_STORE.to_owned());
     }
-    Ok(native::with_model_config(setup?)
+    let options = native::with_model_config(setup?)
         .get_mut("configOptions")
-        .map_or_else(|| json!([]), Value::take))
+        .map_or_else(|| json!([]), Value::take);
+    if !crate::acp::pickers::options_offer_any(&options, "model") {
+        return Err("The agent returned no models".to_owned());
+    }
+    Ok(options)
 }

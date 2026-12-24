@@ -140,6 +140,8 @@ run("codesign", [
   "--force",
   "--options",
   "runtime",
+  "--pagesize",
+  "16384",
   ...(identity === "-" ? [] : ["--timestamp"]),
   "--sign",
   identity,

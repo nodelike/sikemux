@@ -8,6 +8,7 @@ class FoldGate(
     private val api: AccountApi,
     private val secrets: SecretStore,
     private val now: () -> Long = System::currentTimeMillis,
+    private val keyScope: (String) -> String = { it },
 ) {
     sealed interface Decision {
         data object Open : Decision
@@ -24,9 +25,12 @@ class FoldGate(
     private var failures = 0
     private var firstFailureAt = 0L
 
+    private val waitingKey = keyScope(WAITING)
+    private val signedInHereKey = keyScope(SIGNED_IN_HERE)
+
     val waiting: FoldWaiting?
         get() {
-            val raw = secrets.read(WAITING) ?: return null
+            val raw = secrets.read(waitingKey) ?: return null
             val waiting =
                 try {
                     accountJson.decodeFromString(FoldWaiting.serializer(), raw)
@@ -63,23 +67,23 @@ class FoldGate(
 
     fun settle(userId: String) {
         secrets.write(settledName(userId), "1")
-        secrets.write(SIGNED_IN_HERE, "1")
+        secrets.write(signedInHereKey, "1")
     }
 
     fun unsettle(userId: String) = secrets.write(settledName(userId), null)
 
     fun hold(intent: FoldIntent) =
         secrets.write(
-            WAITING,
+            waitingKey,
             accountJson.encodeToString(
                 FoldWaiting.serializer(),
                 FoldWaiting(intent.id, intent.secret, intent.expiresAt, intent.waitingWords),
             ),
         )
 
-    fun drop() = secrets.write(WAITING, null)
+    fun drop() = secrets.write(waitingKey, null)
 
-    private fun hint(): String? = if (secrets.read(SIGNED_IN_HERE) != null) "browser" else null
+    private fun hint(): String? = if (secrets.read(signedInHereKey) != null) "browser" else null
 
     private fun decide(caught: FoldCatch): Decision = if (caught.ask) Decision.Ask(caught) else Decision.Open
 
@@ -90,7 +94,7 @@ class FoldGate(
             false
         }
 
-    private fun settledName(userId: String) = "sikemux.one-account.$userId"
+    private fun settledName(userId: String) = keyScope("sikemux.one-account.$userId")
 
     private companion object {
         const val WAITING = "sikemux.fold-waiting"

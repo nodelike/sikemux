@@ -107,8 +107,31 @@ fn every_served_tool_comes_from_the_manifest() {
     let manifest = Manifest::load();
     let served = manifest.declarations(&[], false);
     let names: Vec<&str> = served.iter().map(|tool| field(tool, "name")).collect();
-    for expected in ["browser", "workspace_inspect", "space", "guide"] {
+    for expected in [
+        "browser",
+        "page",
+        "events_wait",
+        "agent",
+        "ask",
+        "task",
+        "decide",
+        "trigger",
+        "git_commit",
+        GATEWAY_CALL,
+        "guide",
+    ] {
         assert!(names.contains(&expected), "{expected} is not served");
+    }
+    let all_names: Vec<String> = manifest
+        .all_declarations(&[], false)
+        .iter()
+        .map(|tool| field(tool, "name").to_owned())
+        .collect();
+    for gateway_only in ["workspace_inspect", "space"] {
+        assert!(
+            all_names.iter().any(|name| name == gateway_only),
+            "{gateway_only} is missing from full manifest declarations"
+        );
     }
     let mut unique = names.clone();
     unique.sort_unstable();
@@ -163,17 +186,29 @@ fn server_instructions_fit_before_agents_cut_them_off() {
 /// `_meta` tells the agent's program how to list a tool and never reaches the model.
 #[test]
 fn the_tool_list_every_agent_gets_stays_within_its_byte_budget() {
-    let offered = Manifest::load().offering(false);
-    let mut declarations = offered.declarations(&[], false);
-    for declaration in &mut declarations {
-        if let Some(fields) = declaration.as_object_mut() {
-            fields.remove("_meta");
+    let measure = |manifest: Manifest| -> usize {
+        let mut declarations = manifest.declarations(&[], false);
+        for declaration in &mut declarations {
+            if let Some(fields) = declaration.as_object_mut() {
+                fields.remove("_meta");
+            }
         }
-    }
-    let bytes = Value::Array(declarations).to_string().len() + offered.instructions().len();
+        Value::Array(declarations).to_string().len() + manifest.instructions().len()
+    };
+    let with_git = measure(Manifest::load().offering(false).with_git(true));
+    let without_git = measure(Manifest::load().offering(false).with_git(false));
+    let with_sim = measure(Manifest::load().offering(true).with_git(true));
     assert!(
-        bytes <= 34_500,
-        "every agent is sent {bytes} bytes of tools and instructions on each request; cut before adding"
+        with_git <= 17_500,
+        "every agent is sent {with_git} bytes of tools and instructions on each request; cut before adding"
+    );
+    assert!(
+        without_git <= 16_800 && without_git < with_git,
+        "non-git workspace should drop git tool schema ({without_git} vs {with_git})"
+    );
+    assert!(
+        with_sim <= 19_500,
+        "simulator-enabled workspace sent {with_sim} bytes of tools and instructions; cut before adding"
     );
 }
 
@@ -220,7 +255,7 @@ fn the_simulator_tools_are_listed_only_where_they_work_and_stay_within_budget() 
     }
     let bytes = Value::Array(simulator).to_string().len();
     assert!(
-        bytes <= 5600,
+        bytes <= 2200,
         "the simulator tools send {bytes} bytes of schema on every request"
     );
 }
@@ -461,7 +496,7 @@ fn a_guide_topic_is_served_alone_and_an_unknown_one_lists_the_rest() {
 #[test]
 fn length_limits_are_checked_and_only_hard_rejected_prose_caps_are_sent() {
     let manifest = Manifest::load();
-    let declarations = manifest.declarations(&[], false);
+    let declarations = manifest.all_declarations(&[], false);
     let served = serde_json::to_string(&declarations).expect("declarations");
     assert!(!served.contains("minLength"));
 
@@ -1268,14 +1303,11 @@ fn every_manifest_tool_is_reached_through_gateway_call_and_folds_under_its_own_n
 
     assert_eq!(list(&offer, &unreachable_app).len(), 2);
 
-    let initial_decls = Manifest::load().declarations(&[], false);
-    let initial_names: Vec<&str> = initial_decls
-        .iter()
-        .map(|tool| field(tool, "name"))
-        .collect();
+    let all_decls = Manifest::load().all_declarations(&[], false);
+    let all_names: Vec<&str> = all_decls.iter().map(|tool| field(tool, "name")).collect();
     assert!(
-        initial_names.contains(&"setup_check"),
-        "setup_check must be in the initial tools/list to avoid mid-session cache busting"
+        all_names.contains(&"setup_check"),
+        "setup_check must remain reachable through the gateway without mutating tools/list"
     );
 
     let unlocked = call(
@@ -1307,7 +1339,7 @@ fn every_manifest_tool_is_reached_through_gateway_call_and_folds_under_its_own_n
     }
 
     let manifest = Manifest::load().with_resources(true).offering(true);
-    let declarations = manifest.declarations(&[], true);
+    let declarations = manifest.all_declarations(&[], true);
     let servers = vec!["sikemux-tools".to_owned()];
     let mut checked = 0usize;
 
@@ -2183,7 +2215,7 @@ fn gateway_declarations_mark_antigravity_always_load_and_parse_json_string_argum
 
 #[test]
 fn gateway_list_does_not_block_on_core_ipc_and_resolves_simulator_lazily() {
-    let offer = Offer::new(None, false, true, true);
+    let offer = Offer::new(None, None, false, true, true, true);
     let fail_on_ipc = |method: &str, _params: &Value| -> Result<Value, String> {
         panic!("gateway tools/list must not block on core IPC ({method})");
     };
@@ -2438,34 +2470,798 @@ fn antigravity_top8_native_families_marked_always_load_and_plugins_stay_lazy() {
         .collect();
     assert_eq!(claude_eager, vec!["git_commit".to_owned()]);
 
-    // Plugins and long-tail core tools stay lazy (no antigravity/alwaysLoad).
-    for lazy in [
-        "bitbucket",
-        "memory",
-        "space",
-        "process",
-        "vault",
-        "who_wrote",
-    ] {
-        let decl = decls
-            .iter()
-            .find(|decl| decl.get("name").and_then(Value::as_str) == Some(lazy))
-            .unwrap_or_else(|| panic!("expected lazy tool {lazy} in declarations"));
-        assert_eq!(
-            decl.pointer("/_meta/antigravity~1alwaysLoad"),
-            None,
-            "{lazy} must remain lazy on Antigravity: {decl}"
+    // Plugins stay lazy (no antigravity/alwaysLoad); long-tail core tools stay on-demand via call.
+    let bb_decl = decls
+        .iter()
+        .find(|decl| decl.get("name").and_then(Value::as_str) == Some("bitbucket"))
+        .expect("expected lazy plugin tool bitbucket in declarations");
+    assert_eq!(
+        bb_decl.pointer("/_meta/antigravity~1alwaysLoad"),
+        None,
+        "bitbucket must remain lazy on Antigravity: {bb_decl}"
+    );
+    for gateway_only in ["memory", "space", "process", "vault", "who_wrote"] {
+        assert!(
+            decls
+                .iter()
+                .all(|decl| decl.get("name").and_then(Value::as_str) != Some(gateway_only)),
+            "{gateway_only} should be served on-demand via call instead of upfront tools/list"
         );
     }
 
-    // Eager Top-8 + guide byte budget stays lean (currently ~19.0 KB; plugins stay lazy).
+    // Eager Hybrid Gateway byte budget stays lean (plugins stay lazy).
     let eager_bytes: usize = decls
         .iter()
         .filter(|decl| decl.pointer("/_meta/antigravity~1alwaysLoad") == Some(&json!(true)))
         .map(|decl| serde_json::to_string(decl).expect("json").len())
         .sum();
     assert!(
-        eager_bytes <= 20_000,
-        "Antigravity Top-8 eager schemas grew past budget: {eager_bytes} bytes"
+        eager_bytes <= 16_500,
+        "Antigravity eager schemas grew past budget: {eager_bytes} bytes"
+    );
+}
+
+#[test]
+fn git_tools_are_gated_by_repository_presence() {
+    let with_git = Manifest::load().offering(false).with_git(true);
+    let without_git = Manifest::load().offering(false).with_git(false);
+
+    let names = |decls: Vec<Value>| -> Vec<String> {
+        decls
+            .into_iter()
+            .filter_map(|d| d.get("name").and_then(Value::as_str).map(str::to_owned))
+            .collect()
+    };
+
+    assert!(names(with_git.declarations(&[], false)).contains(&"git_commit".to_owned()));
+    assert!(!names(without_git.declarations(&[], false)).contains(&"git_commit".to_owned()));
+    for git_tool in ["git_commit", "who_wrote", "why"] {
+        assert!(
+            names(with_git.all_declarations(&[], false)).contains(&git_tool.to_owned()),
+            "{git_tool} should be available when git=true"
+        );
+        assert!(
+            !names(without_git.all_declarations(&[], false)).contains(&git_tool.to_owned()),
+            "{git_tool} must be omitted when git=false"
+        );
+    }
+}
+
+#[test]
+fn hybrid_gateway_dispatches_on_demand_tools_and_aliases() {
+    let manifest = Manifest::load().offering(false);
+    let offer = Offer::with(Manifest::load().offering(false), Some(Vec::new()));
+    let dispatched: Mutex<Vec<(String, Value)>> = Mutex::new(Vec::new());
+    let record = |method: &str, params: &Value| -> Result<Value, String> {
+        dispatched
+            .locked()
+            .push((method.to_owned(), params.clone()));
+        Ok(json!({ "ok": true }))
+    };
+
+    // On-demand gateway-only tool works through call in default Hybrid Gateway mode.
+    let res = call(
+        &offer,
+        &unreachable_app,
+        &record,
+        GATEWAY_CALL,
+        &json!({ "name": "memory_list", "arguments": { "query": "billing" } }),
+    );
+    assert_eq!(res["isError"], json!(false), "{res}");
+    assert_eq!(dispatched.locked().last().unwrap().0, "memory.list");
+
+    // Guide lookup for a gateway-only tool works in default Hybrid Gateway mode without IPC.
+    let help = call(
+        &offer,
+        &unreachable_app,
+        &unreachable_app,
+        "guide",
+        &json!({ "tool": "vault_fill" }),
+    );
+    assert_eq!(help["isError"], json!(false), "{help}");
+    let help_text = field(&help["content"][0], "text");
+    assert!(
+        help_text.contains("vault") && help_text.contains("fill"),
+        "expected vault fill schema, got: {help_text}"
+    );
+
+    // Merged agent topic aliases still resolve cleanly.
+    for alias in ["agents", "agents-spawn", "agents-team"] {
+        let topic = manifest.guide_text(Some(alias)).expect(alias);
+        assert!(topic.starts_with("## agents: "), "{alias}: {topic}");
+    }
+
+    // agent_spawn capability/focus aliases map onto role.
+    let spawn = call(
+        &offer,
+        &unreachable_app,
+        &record,
+        "agent",
+        &json!({
+            "action": "spawn",
+            "title": "Audit Q3",
+            "capability": "finance",
+            "prompt": "Audit Q3 invoices"
+        }),
+    );
+    assert_eq!(spawn["isError"], json!(false), "{spawn}");
+    assert_eq!(
+        dispatched.locked().last().unwrap().1["role"],
+        json!("finance")
+    );
+
+    // browser dialog accepts dismiss:true and defaults accept:true when text is given.
+    let dismissed = call(
+        &offer,
+        &unreachable_app,
+        &record,
+        "browser",
+        &json!({ "action": "dialog", "dismiss": true }),
+    );
+    assert_eq!(dismissed["isError"], json!(false), "{dismissed}");
+    assert_eq!(
+        dispatched.locked().last().unwrap().1["accept"],
+        json!(false)
+    );
+
+    let prompted = call(
+        &offer,
+        &unreachable_app,
+        &record,
+        "browser",
+        &json!({ "action": "dialog", "text": "confirmed" }),
+    );
+    assert_eq!(prompted["isError"], json!(false), "{prompted}");
+    assert_eq!(dispatched.locked().last().unwrap().1["accept"], json!(true));
+}
+
+#[test]
+fn agent_family_accepts_large_agent_batches_and_widens_bounds_across_actions() {
+    let manifest = Manifest::load();
+    let listed = manifest.declarations(&[], false);
+    let agent = listed
+        .iter()
+        .find(|tool| tool["name"] == "agent")
+        .expect("agent family declared");
+    let max_items = agent["inputSchema"]["properties"]["agents"]["maxItems"]
+        .as_u64()
+        .expect("agents maxItems");
+    assert!(
+        max_items >= 100,
+        "agent family should allow closing/waiting on large batches, got {max_items}"
+    );
+
+    let fourteen: Vec<Value> = (1..=14).map(|i| json!(format!("agent-{i}"))).collect();
+    for action in ["close", "stop", "wait"] {
+        let called = manifest
+            .chosen(
+                &[],
+                "agent",
+                &json!({ "action": action, "agents": fourteen }),
+            )
+            .expect("agent family")
+            .unwrap_or_else(|err| panic!("agent {action} with 14 agents failed: {err}"));
+        assert_eq!(called.tool.name, format!("agent_{action}"));
+    }
+
+    let families = vec![family::Family {
+        name: "batch".into(),
+        description: "Batch ops.".into(),
+    }];
+    let narrow: Tool = serde_json::from_value(json!({
+        "name": "batch_narrow",
+        "method": "batch.narrow",
+        "description": "Narrow batch.",
+        "properties": {
+            "items": {
+                "type": "array",
+                "minItems": 2,
+                "maxItems": 8,
+                "items": { "type": "integer", "minimum": 5, "maximum": 10 }
+            }
+        },
+        "required": []
+    }))
+    .unwrap();
+    let wide: Tool = serde_json::from_value(json!({
+        "name": "batch_wide",
+        "method": "batch.wide",
+        "description": "Wide batch.",
+        "properties": {
+            "items": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 100,
+                "items": { "type": "integer", "minimum": 1, "maximum": 500 }
+            }
+        },
+        "required": []
+    }))
+    .unwrap();
+    let declared = family::declarations(&families, &[&narrow, &wide]);
+    let prop = &declared[0]["inputSchema"]["properties"]["items"];
+    assert_eq!(prop["minItems"], json!(1));
+    assert_eq!(prop["maxItems"], json!(100));
+    assert_eq!(prop["items"]["minimum"], json!(1));
+    assert_eq!(prop["items"]["maximum"], json!(500));
+}
+
+fn merge_plugin_family_declaration(manifest: Value) -> Value {
+    let tools: Vec<Tool> = manifest
+        .get("tools")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|tool| {
+            let mut tool = tool.clone();
+            tool["required"] = tool.get("required").cloned().unwrap_or(json!([]));
+            tool["properties"] = tool.get("properties").cloned().unwrap_or(json!({}));
+            serde_json::from_value(tool).expect("a plugin tool")
+        })
+        .collect();
+    let family: family::Family = serde_json::from_value(
+        manifest
+            .get("family")
+            .cloned()
+            .expect("plugin declares a family"),
+    )
+    .expect("a plugin family");
+    let served = family::declarations(&[family], &tools.iter().collect::<Vec<_>>());
+    served.into_iter().next().expect("merged plugin family")
+}
+
+#[test]
+fn merged_family_schemas_do_not_leak_enums_bounds_types_or_nested_item_fields() {
+    let manifest = Manifest::load().with_resources(true).offering(true);
+    let served = manifest.all_declarations(&[], true);
+    let prop = |tool_name: &str, prop_name: &str| -> Value {
+        served
+            .iter()
+            .find(|decl| field(decl, "name") == tool_name)
+            .unwrap_or_else(|| panic!("missing declared family {tool_name}"))
+            .pointer(&format!("/inputSchema/properties/{prop_name}"))
+            .unwrap_or_else(|| panic!("missing property {tool_name}.{prop_name}"))
+            .clone()
+    };
+
+    // browser.to: scroll has enum ["top", "bottom"], handoff is free-text string.
+    let browser_to = prop("browser", "to");
+    assert!(
+        browser_to.get("enum").is_none(),
+        "browser.to must not inherit scroll's enum: {browser_to}"
+    );
+    assert_eq!(browser_to["type"], json!("string"));
+    assert!(
+        field(&browser_to, "description").contains("top|bottom"),
+        "dropped enum values should stay visible in description: {browser_to}"
+    );
+
+    // browser(action: "handoff", to: "@Chief") validates and dispatches cleanly,
+    // while browser(action: "scroll", to: "@Chief") is still refused by scroll's own schema.
+    let offer = Offer::with(Manifest::load(), Some(Vec::new()));
+    let dispatched = Mutex::new(None::<(String, Value)>);
+    let record = |method: &str, params: &Value| -> Result<Value, String> {
+        *dispatched.locked() = Some((method.to_owned(), params.clone()));
+        Ok(json!({ "ok": true }))
+    };
+    let handoff = call(
+        &offer,
+        &unreachable_app,
+        &record,
+        "browser",
+        &json!({ "action": "handoff", "to": "@Chief", "tabId": "tab-1" }),
+    );
+    assert_eq!(handoff["isError"], json!(false), "{handoff}");
+    assert_eq!(
+        dispatched.locked().as_ref().map(|(m, _)| m.as_str()),
+        Some("browser.handoff")
+    );
+    let bad_scroll = call(
+        &offer,
+        &unreachable_app,
+        &unreachable_app,
+        "browser",
+        &json!({ "action": "scroll", "to": "@Chief" }),
+    );
+    assert_eq!(bad_scroll["isError"], json!(true), "{bad_scroll}");
+
+    // Numeric bounds widen to [min(minimums), max(maximums)].
+    let browser_timeout = prop("browser", "timeoutMs");
+    assert_eq!(browser_timeout["minimum"], json!(0));
+    assert_eq!(browser_timeout["maximum"], json!(180000));
+    let browser_limit = prop("browser", "limit");
+    assert_eq!(browser_limit["minimum"], json!(1));
+    assert_eq!(browser_limit["maximum"], json!(200));
+    let task_parent = prop("task", "parent");
+    assert_eq!(task_parent["minimum"], json!(0));
+
+    // Array length bounds widen; optional minItems is dropped when any action omits it.
+    let agent_agents = prop("agent", "agents");
+    assert_eq!(agent_agents["minItems"], json!(1));
+    assert!(
+        agent_agents["maxItems"].as_u64().is_some_and(|n| n >= 100),
+        "agent.agents maxItems should take the widest sibling bound: {agent_agents}"
+    );
+    let page_paths = prop("page", "paths");
+    assert!(
+        page_paths.get("minItems").is_none(),
+        "page.paths must drop minItems because share omits it: {page_paths}"
+    );
+    assert_eq!(page_paths["maxItems"], json!(64));
+
+    // Type collisions union types; all-enum properties retain union enum.
+    let memory_about = prop("memory", "about");
+    assert_eq!(memory_about["type"], json!(["array", "string"]));
+    let memory_kind = prop("memory", "kind");
+    assert_eq!(
+        memory_kind["enum"],
+        json!(["rule", "knowledge", "rules", "decisions", "goal"])
+    );
+    let memory_scope = prop("memory", "scope");
+    assert_eq!(
+        memory_scope["enum"],
+        json!(["project", "space", "personal", "org", "all"])
+    );
+
+    // Nested object items merge properties and intersect required.
+    let sim_points_items = prop("sim", "points")["items"].clone();
+    assert!(sim_points_items.get("required").is_none());
+    for key in ["x", "y", "x1", "y1", "x2", "y2"] {
+        assert!(
+            sim_points_items
+                .pointer(&format!("/properties/{key}"))
+                .is_some(),
+            "sim.points.items missing merged key {key}: {sim_points_items}"
+        );
+    }
+
+    // Plugin family collisions: enum+free-text drops the enum (preserving choices in description),
+    // and boolean+integer unions both types.
+    let dns_family = merge_plugin_family_declaration(json!({
+        "family": { "name": "dns_plug", "description": "DNS plugin" },
+        "tools": [
+            {
+                "name": "dns_plug_zone_create",
+                "method": "zoneCreate",
+                "description": "Create a zone",
+                "properties": {
+                    "type": { "type": "string", "enum": ["full", "partial", "secondary"], "description": "Zone type" }
+                }
+            },
+            {
+                "name": "dns_plug_record_create",
+                "method": "recordCreate",
+                "description": "Create a record",
+                "properties": {
+                    "type": { "type": "string", "description": "DNS record type" }
+                }
+            }
+        ]
+    }));
+    let dns_type = dns_family
+        .pointer("/inputSchema/properties/type")
+        .expect("dns_plug.type");
+    assert!(
+        dns_type.get("enum").is_none(),
+        "dns_plug.type must not inherit zone_create's enum: {dns_type}"
+    );
+    assert_eq!(dns_type["type"], json!("string"));
+    assert!(
+        field(dns_type, "description").contains("full|partial|secondary"),
+        "dns_plug.type should preserve zone_create enum choices in description: {dns_type}"
+    );
+
+    let tracker_family = merge_plugin_family_declaration(json!({
+        "family": { "name": "tracker_plug", "description": "Issue tracker plugin" },
+        "tools": [
+            {
+                "name": "tracker_plug_get",
+                "method": "get",
+                "description": "Get an issue",
+                "properties": {
+                    "comments": { "type": "boolean", "description": "Include comments" }
+                }
+            },
+            {
+                "name": "tracker_plug_search",
+                "method": "search",
+                "description": "Search issues",
+                "properties": {
+                    "comments": { "type": "integer", "description": "Max comments" }
+                }
+            }
+        ]
+    }));
+    let tracker_comments = tracker_family
+        .pointer("/inputSchema/properties/comments")
+        .expect("tracker_plug.comments");
+    assert_eq!(tracker_comments["type"], json!(["boolean", "integer"]));
+}
+
+#[test]
+fn every_merged_family_property_is_a_superset_of_its_member_actions() {
+    fn check_family_superset(merged_decl: &Value, members: &[(&str, &Tool)]) {
+        let merged_props = merged_decl
+            .pointer("/inputSchema/properties")
+            .and_then(Value::as_object)
+            .expect("merged properties");
+        let family_name = field(merged_decl, "name");
+        for (prop_name, merged_prop) in merged_props {
+            if prop_name == family::ACTION {
+                continue;
+            }
+            let member_props: Vec<(&str, Value)> = members
+                .iter()
+                .filter_map(|(action, tool)| {
+                    let decl = tool.declaration();
+                    Some((
+                        *action,
+                        decl.pointer(&format!("/inputSchema/properties/{prop_name}"))?
+                            .clone(),
+                    ))
+                })
+                .collect();
+            assert!(
+                !member_props.is_empty(),
+                "{family_name}.{prop_name} has no member action"
+            );
+
+            // If any member has no enum/const, merged property must not have enum.
+            let any_free_form = member_props
+                .iter()
+                .any(|(_, s)| s.get("enum").is_none() && s.get("const").is_none());
+            if any_free_form {
+                assert!(
+                    merged_prop.get("enum").is_none(),
+                    "{family_name}.{prop_name} leaked enum onto a free-form action: {merged_prop}"
+                );
+            }
+
+            // Bounds on merged property must be at least as permissive as every member
+            // whose type those bounds apply to.
+            let member_types = |schema: &Value| -> Option<Vec<&'static str>> {
+                match schema.get("type") {
+                    Some(Value::String(kind)) => Some(vec![match kind.as_str() {
+                        "string" => "string",
+                        "integer" => "integer",
+                        "number" => "number",
+                        "boolean" => "boolean",
+                        "array" => "array",
+                        "object" => "object",
+                        "null" => "null",
+                        _ => return None,
+                    }]),
+                    Some(Value::Array(kinds)) => {
+                        let mut out = Vec::new();
+                        for kind in kinds.iter().filter_map(Value::as_str) {
+                            let k = match kind {
+                                "string" => "string",
+                                "integer" => "integer",
+                                "number" => "number",
+                                "boolean" => "boolean",
+                                "array" => "array",
+                                "object" => "object",
+                                "null" => "null",
+                                _ => return None,
+                            };
+                            out.push(k);
+                        }
+                        Some(out)
+                    }
+                    None => schema.get("enum").and_then(Value::as_array).map(|choices| {
+                        choices
+                            .iter()
+                            .map(|v| match v {
+                                Value::String(_) => "string",
+                                Value::Bool(_) => "boolean",
+                                Value::Null => "null",
+                                Value::Number(n) if n.is_i64() || n.is_u64() => "integer",
+                                Value::Number(_) => "number",
+                                Value::Array(_) => "array",
+                                Value::Object(_) => "object",
+                            })
+                            .collect()
+                    }),
+                    _ => None,
+                }
+            };
+            let merged_types = member_types(merged_prop);
+            for (action, member_prop) in &member_props {
+                let a_types = member_types(member_prop);
+                if let Some(m_types) = &merged_types {
+                    let a_types = a_types.as_deref().unwrap_or_else(|| {
+                        panic!(
+                            "{family_name}.{prop_name} narrowed unconstrained {action} to {m_types:?}"
+                        )
+                    });
+                    for kind in a_types {
+                        let ok = m_types.contains(kind)
+                            || (*kind == "integer" && m_types.contains(&"number"));
+                        assert!(
+                            ok,
+                            "{family_name}.{prop_name} type {m_types:?} excludes {action}'s '{kind}'"
+                        );
+                    }
+                }
+                let accepts_numeric = a_types
+                    .as_ref()
+                    .is_none_or(|ts| ts.contains(&"number") || ts.contains(&"integer"));
+                if accepts_numeric {
+                    if let Some(m_min) = merged_prop.get("minimum").and_then(Value::as_f64) {
+                        let a_min = member_prop.get("minimum").and_then(Value::as_f64);
+                        assert!(
+                            a_min.is_some_and(|v| m_min <= v),
+                            "{family_name}.{prop_name} minimum {m_min} tighter than {action} ({a_min:?})"
+                        );
+                    }
+                    if let Some(m_max) = merged_prop.get("maximum").and_then(Value::as_f64) {
+                        let a_max = member_prop.get("maximum").and_then(Value::as_f64);
+                        assert!(
+                            a_max.is_some_and(|v| m_max >= v),
+                            "{family_name}.{prop_name} maximum {m_max} tighter than {action} ({a_max:?})"
+                        );
+                    }
+                }
+                let accepts_array = a_types.as_ref().is_none_or(|ts| ts.contains(&"array"));
+                if accepts_array {
+                    if let Some(m_min) = merged_prop.get("minItems").and_then(Value::as_u64) {
+                        let a_min = member_prop.get("minItems").and_then(Value::as_u64);
+                        assert!(
+                            a_min.is_some_and(|v| m_min <= v),
+                            "{family_name}.{prop_name} minItems {m_min} tighter than {action} ({a_min:?})"
+                        );
+                    }
+                    if let Some(m_max) = merged_prop.get("maxItems").and_then(Value::as_u64) {
+                        let a_max = member_prop.get("maxItems").and_then(Value::as_u64);
+                        assert!(
+                            a_max.is_some_and(|v| m_max >= v),
+                            "{family_name}.{prop_name} maxItems {m_max} tighter than {action} ({a_max:?})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // Check every built-in family.
+    let manifest = Manifest::load().with_resources(true).offering(true);
+    for decl in manifest.all_declarations(&[], true) {
+        let name = field(&decl, "name");
+        if name == manifest.guide_name() || manifest.tool(name).is_some() {
+            continue;
+        }
+        let actions: Vec<String> = decl
+            .pointer("/inputSchema/properties/action/enum")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
+        let members: Vec<(&str, &Tool)> = actions
+            .iter()
+            .map(|action| {
+                let full = format!("{name}_{action}");
+                (
+                    action.as_str(),
+                    manifest
+                        .tool(&full)
+                        .unwrap_or_else(|| panic!("missing tool {full}")),
+                )
+            })
+            .collect();
+        check_family_superset(&decl, &members);
+    }
+
+    // Check every plugin family.
+    let plugins_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins");
+    for entry in std::fs::read_dir(plugins_dir).expect("plugins directory") {
+        let dir = entry.expect("plugin entry").path();
+        let path = dir.join("manifest.json");
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let manifest: Value = serde_json::from_str(&text).expect("plugin manifest JSON");
+        let Some(family_val) = manifest.get("family").cloned() else {
+            continue;
+        };
+        let family: family::Family = serde_json::from_value(family_val).expect("plugin family");
+        let tools: Vec<Tool> = manifest
+            .get("tools")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .map(|tool| {
+                let mut tool = tool.clone();
+                tool["required"] = tool.get("required").cloned().unwrap_or(json!([]));
+                tool["properties"] = tool.get("properties").cloned().unwrap_or(json!({}));
+                serde_json::from_value(tool).expect("a plugin tool")
+            })
+            .collect();
+        let tool_refs: Vec<&Tool> = tools.iter().collect();
+        let decl = family::declarations(std::slice::from_ref(&family), &tool_refs)
+            .into_iter()
+            .next()
+            .expect("merged plugin family");
+        let members = family.members(&tool_refs);
+        check_family_superset(&decl, &members);
+    }
+}
+
+#[test]
+fn external_mcp_servers_stay_deferred_from_tools_list_and_discoverable_via_guide_and_call(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let manifest = Manifest::load().with_git(true).offering(false);
+    let baseline = Offer::with(
+        Manifest::load().with_git(true).offering(false),
+        Some(Vec::new()),
+    );
+    let noop = |_method: &str, _params: &Value| -> Result<Value, String> { Ok(json!([])) };
+    let baseline_list = list(&baseline, &noop);
+
+    // Connect 12 external MCP servers (120 tools total), mimicking an org with many third-party MCPs.
+    let mut external_tools = Vec::new();
+    for server_idx in 0..12usize {
+        let (slug, label) = if server_idx == 7 {
+            ("billing", "Stripe Billing")
+        } else {
+            ("connector", "External Connector")
+        };
+        let family_name = if server_idx == 7 {
+            slug.to_owned()
+        } else {
+            format!("{slug}{server_idx}")
+        };
+        let family_desc = format!("{label} {server_idx}: external MCP server");
+        for tool_idx in 0..10usize {
+            let (raw_name, desc, prop) = if server_idx == 7 && tool_idx == 4 {
+                (
+                    "refund_invoice",
+                    "Refund a customer payment invoice in Stripe billing",
+                    "invoiceId",
+                )
+            } else {
+                ("list_records", "List generic external records", "cursor")
+            };
+            let action = if server_idx == 7 && tool_idx == 4 {
+                raw_name.to_owned()
+            } else {
+                format!("{raw_name}_{tool_idx}")
+            };
+            let tool: Tool = serde_json::from_value(json!({
+                "name": format!("{family_name}_{action}"),
+                "method": format!("run:{raw_name}"),
+                "description": desc,
+                "properties": { prop: { "type": "string" } },
+                "required": [prop],
+                "gatewayOnly": true,
+                "family": { "name": family_name, "description": family_desc }
+            }))?;
+            external_tools.push(tool);
+        }
+    }
+    assert_eq!(external_tools.len(), 120);
+
+    let offer = Offer::with(manifest, Some(external_tools));
+    let with_externals_list = list(&offer, &noop);
+
+    // Upfront tools/list overhead stays completely flat even with 12 external MCP servers.
+    assert_eq!(with_externals_list.len(), baseline_list.len());
+    assert_eq!(
+        serde_json::to_vec(&with_externals_list)?.len(),
+        serde_json::to_vec(&baseline_list)?.len()
+    );
+
+    // Deferred tools remain discoverable via guide query (both exact-name boost and description BM25).
+    let exact_reply = call(
+        &offer,
+        &noop,
+        &noop,
+        "guide",
+        &json!({ "query": "billing_refund_invoice" }),
+    );
+    let exact_text = exact_reply
+        .pointer("/content/0/text")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    assert!(
+        exact_text.contains("billing (action: \"refund_invoice\")"),
+        "expected exact match in guide search, got: {exact_text}"
+    );
+
+    let semantic_reply = call(
+        &offer,
+        &noop,
+        &noop,
+        "guide",
+        &json!({ "query": "refund customer payment invoice" }),
+    );
+    let semantic_text = semantic_reply
+        .pointer("/content/0/text")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    assert!(
+        semantic_text.contains("billing (action: \"refund_invoice\")"),
+        "expected BM25 match in guide search, got: {semantic_text}"
+    );
+
+    // Schema inspection works on the deferred tool.
+    let schema_reply = call(
+        &offer,
+        &noop,
+        &noop,
+        "guide",
+        &json!({ "tool": "billing_refund_invoice" }),
+    );
+    let schema_text = schema_reply
+        .pointer("/content/0/text")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    assert!(
+        schema_text.contains("invoiceId"),
+        "expected invoiceId parameter in tool schema, got: {schema_text}"
+    );
+
+    // Invoking the deferred tool through `call` routes cleanly to `plugins.call`.
+    let invoked = Mutex::new(Vec::<(String, Value)>::new());
+    let patient = |method: &str, params: &Value| -> Result<Value, String> {
+        invoked.locked().push((method.to_owned(), params.clone()));
+        Ok(json!({ "refunded": true }))
+    };
+    let run_reply = call(
+        &offer,
+        &noop,
+        &patient,
+        GATEWAY_CALL,
+        &json!({
+            "name": "billing",
+            "arguments": { "action": "refund_invoice", "invoiceId": "inv_42" }
+        }),
+    );
+    assert_eq!(run_reply.get("isError"), Some(&Value::Bool(false)));
+    let calls = invoked.locked();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls.first().map(|(m, _)| m.as_str()), Some("plugins.call"));
+    assert_eq!(
+        calls
+            .first()
+            .and_then(|(_, p)| p.get("tool"))
+            .and_then(Value::as_str),
+        Some("billing_refund_invoice")
+    );
+    Ok(())
+}
+
+#[test]
+fn the_advisor_tool_is_listed_only_when_offered_and_stays_compact() {
+    let default_decl = Manifest::load()
+        .with_git(true)
+        .with_advisor(false)
+        .offering(false)
+        .declarations(&[], false);
+    assert!(
+        !default_decl.iter().any(|t| field(t, "name") == "consult"),
+        "consult must be omitted by default for frontier executors"
+    );
+
+    let offered_decl = Manifest::load()
+        .with_git(true)
+        .with_advisor(true)
+        .offering(false)
+        .declarations(&[], false);
+    let consult = offered_decl
+        .iter()
+        .find(|t| field(t, "name") == "consult")
+        .expect("consult should be declared when advisor is offered");
+    let desc = field(consult, "description");
+    assert!(
+        desc.len() <= 160,
+        "consult description should stay compact (<=160 chars), got {}",
+        desc.len()
+    );
+    let schema_bytes = serde_json::to_vec(consult).unwrap_or_default().len();
+    assert!(
+        schema_bytes <= 700,
+        "consult schema should stay compact (<=700 bytes), got {schema_bytes}"
     );
 }

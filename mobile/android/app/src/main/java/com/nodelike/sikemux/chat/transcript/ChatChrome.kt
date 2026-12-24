@@ -25,8 +25,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.nodelike.sikemux.core.AgentFace
 import com.nodelike.sikemux.core.ChatAccounts
+import com.nodelike.sikemux.core.ChatDetail
 import com.nodelike.sikemux.core.TurnPhase
 import com.nodelike.sikemux.core.TurnState
+import com.nodelike.sikemux.core.normalized
 import com.nodelike.sikemux.design.ActionButton
 import com.nodelike.sikemux.design.AgentInlinePill
 import com.nodelike.sikemux.design.BrandMark
@@ -143,7 +145,6 @@ private fun BrowserHeaderButton(
 internal fun TranscriptFooterBody(
     state: ChatSessionState,
     provider: String,
-    chief: Boolean,
     hostName: String,
     canAct: Boolean,
     loadAccounts: suspend () -> ChatAccounts?,
@@ -153,41 +154,24 @@ internal fun TranscriptFooterBody(
     onHandOff: (String) -> Unit,
     crew: TranscriptCrew = TranscriptCrew.Empty,
     onOpenAgent: (String) -> Unit = {},
-    face: AgentFace? = null,
-    faceMotion: Boolean = false,
+    detail: ChatDetail = ChatDetail.QUIET,
 ) {
     val rows = state.rows
-    val activity =
-        when {
-            state.stoppingTurn -> DoingLine.of("Stopping")
-            state.permissions.isEmpty() -> ChatWords.doing(rows.head.activity)
-            else -> null
-        }
+    val doing = state.doing()
     val waiting = rows.head.turn?.takeIf { it.state == TurnPhase.WAITING }?.wait
+    // Work that folds says all this on the line at its own head.
+    val saidAbove = detail.normalized() == ChatDetail.QUIET && ChatDetailFolding.hasLiveWork(rows)
+    val working = doing != null || (rows.running && state.permissions.isEmpty() && waiting == null)
     Column(modifier = Modifier.fillMaxWidth().padding(bottom = 28.dp)) {
         if (rows.head.queued.isNotEmpty()) QueuedMessagesFooter(rows.head.queued)
-        if (activity != null) {
-            ActivityStatusLine(
-                provider = provider,
-                chief = chief,
-                doing = activity,
-                sinceMs = state.turnSinceMs,
-                face = face,
-                moves = faceMotion,
-            )
+        if (working) {
+            if (!saidAbove) ActivityStatusLine(doing = doing, sinceMs = state.turnSinceMs)
         } else if (waiting != null) {
             WaitingTurnLine(wait = waiting, crew = crew, onOpenAgent = onOpenAgent)
         }
         TroubleSection(
-            rows = rows,
-            provider = provider,
-            hostName = hostName,
-            canAct = canAct,
-            loadAccounts = loadAccounts,
-            onRetryAttach = onRetryAttach,
-            onFailedTurn = onFailedTurn,
-            onMoveAccount = onMoveAccount,
-            onHandOff = onHandOff,
+            rows, provider, hostName, canAct, loadAccounts,
+            onRetryAttach, onFailedTurn, onMoveAccount, onHandOff,
         )
     }
 }

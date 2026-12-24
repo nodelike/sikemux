@@ -347,6 +347,9 @@ impl Workbench {
             if page == TabRailPage::Pages {
                 self.refresh_front_pages(cx);
             }
+            if page == TabRailPage::Terminals {
+                self.read_ssh_hosts();
+            }
             self.keep_rails(cx);
         }
         if let Some(moved) = self.rails.slide.turn(was, page, &crate::pane_kind::PAGES) {

@@ -980,10 +980,12 @@ pub fn classify<S: Service>(
 
 /// A JSON answer, an empty one read as null.
 pub fn parse<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, serde_json::Error> {
-    if bytes.iter().all(u8::is_ascii_whitespace) {
-        return serde_json::from_slice(b"null");
-    }
-    serde_json::from_slice(bytes)
+    let value = if bytes.iter().all(u8::is_ascii_whitespace) {
+        serde_json::Value::Null
+    } else {
+        serde_json::from_slice(bytes)?
+    };
+    serde_json::from_value(value)
 }
 
 #[cfg(test)]

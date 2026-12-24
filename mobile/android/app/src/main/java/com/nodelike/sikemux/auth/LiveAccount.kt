@@ -33,6 +33,9 @@ class LiveAccount(
 
         fun ready()
 
+        /** A connection that had been ready dropped. */
+        fun lost()
+
         fun gone(reason: RevokeReason)
     }
 
@@ -41,6 +44,7 @@ class LiveAccount(
     private var job: Job? = null
     private val wake = Channel<Unit>(Channel.CONFLATED)
     private var attempt = 0
+    private var joined = false
     private var heartbeatMs = DEFAULT_LIVE_HEARTBEAT_MS
     private var byeAfterMs: Long? = null
     private var lastClose = 0
@@ -61,7 +65,12 @@ class LiveAccount(
         wake.trySend(Unit)
     }
 
-    fun forgetCursor() = secrets.write(CURSOR, null)
+    private val cursorKey: String = config.secretKey(CURSOR)
+
+    fun forget() {
+        stop()
+        secrets.write(cursorKey, null)
+    }
 
     private suspend fun loop() {
         while (!ended) {
@@ -75,6 +84,8 @@ class LiveAccount(
                     Outcome.Reconnect
                 }
             if (outcome == Outcome.Stop) return
+            if (joined) listener.lost()
+            joined = false
             val wait =
                 byeAfterMs?.let { it + Random.nextLong(0, BYE_JITTER_MS) }
                     ?: retryDelayMillis(attempt, Random.nextDouble()).let {
@@ -95,7 +106,7 @@ class LiveAccount(
         try {
             return listen(socket, signals)
         } finally {
-            socket.cancel()
+            http.runOffCallingThread { socket.cancel() }
         }
     }
 
@@ -134,6 +145,7 @@ class LiveAccount(
             is LiveServerMessage.Ready -> {
                 attempt = 0
                 heartbeatMs = message.value.heartbeatMs
+                joined = true
                 listener.ready()
             }
             is LiveServerMessage.Events -> return read(socket, message.value.events)
@@ -156,9 +168,9 @@ class LiveAccount(
         socket: WebSocket,
         events: List<AccountEvent>,
     ): Boolean {
-        val mark = secrets.read(CURSOR)?.toLongOrNull() ?: 0L
+        val mark = secrets.read(cursorKey)?.toLongOrNull() ?: 0L
         val news = readLiveEvents(events, mark, signer.key, now())
-        if (news.mark > mark) secrets.write(CURSOR, news.mark.toString())
+        if (news.mark > mark) secrets.write(cursorKey, news.mark.toString())
         events.maxOfOrNull { it.id }?.takeIf { it > 0 }?.let { socket.send(liveAck(it)) }
         if (news.hostsChanged) listener.hostsChanged()
         if (news.stashChanged) listener.stashChanged()

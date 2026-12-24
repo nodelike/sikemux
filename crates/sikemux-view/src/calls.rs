@@ -249,7 +249,7 @@ pub enum WorkStage {
     tag = "kind"
 )]
 pub enum CallWork {
-    /// A teammate asks for work: the person takes it as research or a build, or discards it.
+    /// A teammate asks for work: the person takes it on, investigates it, or discards it.
     Request {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         files: Vec<String>,
@@ -344,6 +344,12 @@ pub struct PersonCall {
     pub outbound_hold: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work: Option<CallWork>,
+    /// Board task number this ask is linked to (Plane 2 -> Plane 1 linkage).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<u64>,
+    /// Optional work identifier this ask is linked to (e.g. `"#7"` or external work ref).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_id: Option<String>,
 }
 
 impl PersonCall {
@@ -373,7 +379,7 @@ impl PersonCall {
         self.from_person.is_some()
     }
 
-    /// Whether a teammate asks for work here, to be taken as research or a build, or discarded.
+    /// Whether a teammate asks for work here, to be taken on, investigated, or discarded.
     pub fn is_work_request(&self) -> bool {
         matches!(self.work, Some(CallWork::Request { .. }))
     }

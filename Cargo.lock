@@ -10355,6 +10355,7 @@ dependencies = [
  "tokio-websockets",
  "url",
  "uuid",
+ "webpki-roots",
  "workspace-hack",
 ]
 
@@ -10398,7 +10399,7 @@ dependencies = [
 
 [[package]]
 name = "sikemux-app"
-version = "0.6.7"
+version = "0.6.2"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
@@ -10525,7 +10526,7 @@ dependencies = [
 
 [[package]]
 name = "sikemux-buildinfo"
-version = "0.6.7"
+version = "0.6.2"
 dependencies = [
  "hex",
  "sha2 0.11.0",
@@ -10589,16 +10590,17 @@ dependencies = [
  "iroh",
  "libc",
  "rustls",
+ "rustls-platform-verifier",
  "semver",
  "serde",
  "serde_json",
+ "sha2 0.11.0",
  "sikemux-wire",
  "socket2",
  "thiserror 1.0.69",
  "tokio",
  "tokio-rustls",
  "url",
- "webpki-roots",
  "windows-sys 0.61.2",
 ]
 
@@ -10639,6 +10641,7 @@ dependencies = [
  "sikemux-chat",
  "sikemux-client",
  "sikemux-corekit",
+ "sikemux-drivers",
  "sikemux-fold",
  "sikemux-git",
  "sikemux-grid",
@@ -10653,6 +10656,7 @@ dependencies = [
  "sikemux-release",
  "sikemux-remote",
  "sikemux-repo",
+ "sikemux-sandbox",
  "sikemux-serve",
  "sikemux-tasks",
  "sikemux-trust",
@@ -10711,7 +10715,7 @@ dependencies = [
 
 [[package]]
 name = "sikemux-desktop"
-version = "0.6.7"
+version = "0.6.2"
 dependencies = [
  "base64 0.22.1",
  "hex",
@@ -10728,7 +10732,7 @@ dependencies = [
 
 [[package]]
 name = "sikemux-desktop-helper"
-version = "0.6.7"
+version = "0.6.2"
 dependencies = [
  "base64 0.22.1",
  "block2 0.6.2",
@@ -10822,7 +10826,7 @@ dependencies = [
 
 [[package]]
 name = "sikemux-gpui"
-version = "0.6.7"
+version = "0.6.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -10912,7 +10916,7 @@ dependencies = [
 
 [[package]]
 name = "sikemux-host"
-version = "0.6.7"
+version = "0.6.2"
 dependencies = [
  "base64 0.22.1",
  "futures-util",
@@ -10939,18 +10943,14 @@ dependencies = [
  "sikemux-plugin-api",
  "sikemux-plugin-aws",
  "sikemux-plugin-bitbucket",
- "sikemux-plugin-cloudflare",
  "sikemux-plugin-database",
  "sikemux-plugin-forgejo",
  "sikemux-plugin-github",
  "sikemux-plugin-gitlab",
  "sikemux-plugin-googleplay",
- "sikemux-plugin-jira",
- "sikemux-plugin-linear",
  "sikemux-plugin-rundeck",
  "sikemux-plugin-signoz",
  "sikemux-plugin-slack",
- "sikemux-plugin-vercel",
  "sikemux-process",
  "sikemux-pty",
  "sikemux-release",
@@ -10967,7 +10967,7 @@ dependencies = [
 
 [[package]]
 name = "sikemux-hostkit"
-version = "0.6.7"
+version = "0.6.2"
 dependencies = [
  "backtrace",
  "crash-context",
@@ -11165,20 +11165,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "sikemux-plugin-cloudflare"
-version = "0.1.0"
-dependencies = [
- "futures",
- "reqwest",
- "serde",
- "serde_json",
- "sikemux-plugin-api",
- "tokio",
- "url",
- "workspace-hack",
-]
-
-[[package]]
 name = "sikemux-plugin-database"
 version = "0.1.0"
 dependencies = [
@@ -11264,35 +11250,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "sikemux-plugin-jira"
-version = "0.1.0"
-dependencies = [
- "reqwest",
- "serde",
- "serde_json",
- "sikemux-plugin-api",
- "sikemux-process",
- "time",
- "tokio",
- "url",
- "workspace-hack",
-]
-
-[[package]]
-name = "sikemux-plugin-linear"
-version = "0.1.0"
-dependencies = [
- "reqwest",
- "rustls",
- "serde",
- "serde_json",
- "sikemux-plugin-api",
- "tokio",
- "url",
- "workspace-hack",
-]
-
-[[package]]
 name = "sikemux-plugin-rundeck"
 version = "0.1.0"
 dependencies = [
@@ -11342,19 +11299,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "sikemux-plugin-vercel"
-version = "0.1.0"
-dependencies = [
- "futures",
- "reqwest",
- "serde",
- "serde_json",
- "sikemux-plugin-api",
- "tokio",
- "workspace-hack",
-]
-
-[[package]]
 name = "sikemux-process"
 version = "0.1.0"
 dependencies = [
@@ -11394,7 +11338,7 @@ dependencies = [
 
 [[package]]
 name = "sikemux-release"
-version = "0.6.7"
+version = "0.6.2"
 dependencies = [
  "base64 0.22.1",
  "minisign-verify",
@@ -11404,7 +11348,7 @@ dependencies = [
 
 [[package]]
 name = "sikemux-remote"
-version = "0.6.7"
+version = "0.6.2"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
@@ -11479,6 +11423,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "sikemux-sandbox"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "thiserror 1.0.69",
+ "workspace-hack",
+]
+
+[[package]]
 name = "sikemux-serve"
 version = "0.1.0"
 dependencies = [
@@ -11510,7 +11464,7 @@ dependencies = [
 
 [[package]]
 name = "sikemux-simulator"
-version = "0.6.7"
+version = "0.6.2"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -11552,15 +11506,20 @@ dependencies = [
 
 [[package]]
 name = "sikemux-trust"
-version = "0.6.7"
+version = "0.6.2"
 dependencies = [
+ "getrandom 0.3.4",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
  "windows-sys 0.61.2",
  "workspace-hack",
 ]
 
 [[package]]
 name = "sikemux-trust-service"
-version = "0.6.7"
+version = "0.6.2"
 dependencies = [
  "minisign-verify",
  "semver",
@@ -11574,7 +11533,7 @@ dependencies = [
 
 [[package]]
 name = "sikemux-tui"
-version = "0.6.7"
+version = "0.6.2"
 dependencies = [
  "base64 0.22.1",
  "crossterm",
@@ -11613,7 +11572,7 @@ dependencies = [
 
 [[package]]
 name = "sikemux-voice"
-version = "0.6.7"
+version = "0.6.2"
 dependencies = [
  "hex",
  "objc2-foundation 0.3.2",

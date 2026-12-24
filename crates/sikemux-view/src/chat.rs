@@ -540,6 +540,7 @@ pub enum TriggerWhen {
     Webhook { url: String },
     Ci { on: String },
     Mod { on: String },
+    Mail { account: String, summary: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -700,6 +701,153 @@ pub struct WorkFold {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub took: Option<u64>,
     pub thought: bool,
+    /// What the folded calls did, the most telling kind first, for the line to say in a phrase
+    /// each. A stretch counts its own in `stretch.did`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub did: Vec<WorkDid>,
+    /// The person stopped the turn before it ended by itself.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stopped: bool,
+    /// Present only on the stretch's summary row (`row.id == fold.id`) for Quiet-mode
+    /// background wake stretches. Older store builds ignore this field safely.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stretch: Option<Box<WorkStretch>>,
+}
+
+/// One kind of thing folded work did, and how many times.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkDid {
+    pub kind: WorkKind,
+    pub count: u64,
+}
+
+/// The kinds a fold line counts apart, in the order it says them. `Edited` and `Read` count
+/// files, the rest count calls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WorkKind {
+    Edited,
+    Ran,
+    Read,
+    Searched,
+    Browsed,
+    Fetched,
+    Messaged,
+    #[serde(other)]
+    Other,
+}
+
+/// Consecutive background/silent wakes grouped into one Quiet-mode stretch.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkStretch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub took: Option<u64>,
+    pub calls: u64,
+    /// What the wakes' calls did, as `WorkFold::did` says it for one turn.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub did: Vec<WorkDid>,
+    /// How many of the wakes' causes were written by an agent or by Sikemux, not set off by a timer.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub messages: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replied: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wakes: Vec<WorkWake>,
+}
+
+/// One background wake inside a [`WorkStretch`], with its cause(s) and flat timeline entries.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkWake {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub causes: Vec<WakeCause>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub took: Option<u64>,
+    pub calls: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replied: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entries: Vec<WakeEntry>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WakeCauseKind {
+    Trigger,
+    Mail,
+    Sikemux,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WakeCause {
+    pub kind: WakeCauseKind,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli: Option<String>,
+    pub row_id: String,
+}
+
+/// A flat inline timeline item inside an expanded [`WorkWake`] (zero nested tool folds).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum WakeEntry {
+    Thought {
+        row_id: String,
+        part_id: String,
+        text: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        truncated: bool,
+    },
+    Tool {
+        row_id: String,
+        part_id: String,
+        tool_call_id: String,
+        category: String,
+        #[serde(default, skip_serializing_if = "is_default")]
+        family: ToolFamily,
+        verb: String,
+        target: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        took: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        times: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<ToolStatus>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        has_detail: bool,
+    },
+    Subagent {
+        row_id: String,
+        part_id: String,
+        session_id: String,
+        name: String,
+        task: String,
+        state: SubagentState,
+    },
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -755,6 +903,9 @@ pub const REPLY_URI: &str = "sikemux://reply/";
 pub const MEDIA_REPLY_FRAGMENT: &str = "media:";
 pub const SIDE_URI: &str = "sikemux://side/";
 pub const SKILL_URI: &str = "sikemux://skill/";
+pub const TERMINAL_URI: &str = "sikemux://terminal/";
+/// The language of a code block that belongs to a terminal, as in `terminal:42`.
+pub const TERMINAL_FENCE: &str = "terminal";
 pub const QUOTE_MAX: usize = 1_200;
 
 pub fn quote_cut(quote: &str) -> String {
@@ -1016,7 +1167,7 @@ impl SentContext {
     }
 
     pub fn with_text(mut self, text: &str) -> Self {
-        if self.uri.starts_with(REPLY_URI) {
+        if self.uri.starts_with(REPLY_URI) || self.uri.starts_with(QUOTE_URI) {
             let text = text.trim();
             self.quote = (!text.is_empty()).then(|| text.to_owned());
         }

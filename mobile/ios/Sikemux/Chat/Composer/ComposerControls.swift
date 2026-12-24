@@ -286,3 +286,53 @@ struct FlowRight: Layout {
         return rows
     }
 }
+
+/// The composer's send arrow on its round button, a spinner while what it sends is on its way. With nothing to send
+/// it can offer a voice call instead, and the arrow turns into its bars.
+struct SendCircle: View {
+    @Environment(\.palette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let busy: Bool
+    let dim: Bool
+    var calls = false
+    /// A call with this chat is on.
+    var live = false
+
+    var body: some View {
+        ZStack {
+            if busy {
+                ProgressView().tint(palette.ground).controlSize(.small)
+            } else {
+                turning(VoiceGlyph(ink: palette.ground), shown: calls, from: -90)
+                turning(
+                    IconView(icon: Icons.arrowUp, size: 16).foregroundStyle(palette.ground), shown: !calls, from: 90)
+            }
+        }
+        .frame(width: 34, height: 34)
+        .background(Circle().fill(calls && live ? palette.live : palette.ink))
+        .opacity(dim ? 0.28 : 1)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: calls)
+    }
+
+    private func turning(_ mark: some View, shown: Bool, from angle: Double) -> some View {
+        mark.scaleEffect(shown ? 1 : 0.4).rotationEffect(.degrees(shown ? 0 : angle)).opacity(shown ? 1 : 0)
+    }
+}
+
+/// Ends the turn, in the send arrow's place while there is nothing to send.
+struct StopButton: View {
+    @Environment(\.palette) private var palette
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            RoundedRectangle(cornerRadius: 2, style: .continuous)
+                .fill(palette.ground)
+                .frame(width: 10, height: 10)
+                .frame(width: 34, height: 34)
+                .background(Circle().fill(palette.ink))
+        }
+        .buttonStyle(PressFade())
+        .accessibilityLabel("Stop")
+    }
+}

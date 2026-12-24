@@ -78,7 +78,9 @@ ln -s "$CORE_LINK_TARGET" "$APP_PATH/Contents/MacOS/sikemux-host"
   -c "Add :NSHighResolutionCapable bool true" \
   -c "Merge $ROOT/packaging/Info.plist" \
   "$PLIST" >/dev/null
-/usr/bin/codesign --force --options runtime --entitlements "$ROOT/packaging/Entitlements.plist" --sign - "$APP_PATH"
+CODESIGN_ARGS=(--force --options runtime --entitlements "$ROOT/packaging/Entitlements.plist" --sign -)
+[[ "$(uname -m)" == arm64 ]] && CODESIGN_ARGS+=(--pagesize 16384)
+/usr/bin/codesign "${CODESIGN_ARGS[@]}" "$APP_PATH"
 
 
 # Release builds pack the ULMO DMG once in scripts/sign-mac.sh after signing; local builds pack it here.
@@ -207,3 +209,6 @@ echo "  app: $APP_PATH"
 echo "  version: $APP_VERSION"
 echo "  architectures: $ARCHS"
 echo "  core: $CLI_EXECUTABLE ($CLI_ARCHS)"
+if [[ "${FROM_RELEASE:-0}" != "1" ]]; then
+  echo "  ! note: local ad-hoc build uses $APP_IDENTIFIER (cdhash-pinned); do not grant it macOS TCC permissions (Accessibility/Input Monitoring/Screen Recording) or it will poison /Applications/$APP_NAME.app until reset. Use \`pnpm dev\` (Sikemux Dev) for local runs." >&2
+fi

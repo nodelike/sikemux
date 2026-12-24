@@ -57,6 +57,7 @@ internal fun ChatHostScreen(
     val live = remember(container.hub, core) { container.hub.live(core) }
     val hostSnap by live.state.collectAsState()
     val stash by container.stashStore.stash.collectAsState()
+    val chatDetail by container.chatDetailStore.detail.collectAsState()
     val focus = remember(core, agentId) { ComposerFocus() }
 
     val keptStore =
@@ -197,6 +198,7 @@ internal fun ChatHostScreen(
         initialFindQuery = initialFindQuery,
         scrollToLatestTick = scrollToLatestTick,
         openRecentTick = openRecentTick,
+        detail = chatDetail,
         composerSlot = { _, _, liveStrip ->
             val hasRecent = chatSession.recentPrompts().isNotEmpty()
             ChatComposerArea(

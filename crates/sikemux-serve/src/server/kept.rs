@@ -227,7 +227,12 @@ impl Kept {
     /// overwrite what it held.
     pub fn load<T: DeserializeOwned + Default>(&self) -> T {
         (self.path.as_deref())
-            .and_then(|path| files::read_or_set_aside(path, |bytes| serde_json::from_slice(bytes)))
+            .and_then(|path| {
+                files::read_or_set_aside(path, |bytes| {
+                    serde_json::from_slice::<serde_json::Value>(bytes)
+                        .and_then(serde_json::from_value)
+                })
+            })
             .unwrap_or_default()
     }
 
@@ -253,8 +258,13 @@ impl Kept {
 
     /// Serializes `value` under the caller's lock and returns a write to run after dropping it.
     pub fn prepare<T: Serialize>(&self, value: &T) -> Option<PreparedSave> {
+        self.path.as_ref()?;
+        self.prepare_encoded(serde_json::to_value(value).and_then(|v| serde_json::to_vec(&v)))
+    }
+
+    fn prepare_encoded(&self, encoded: serde_json::Result<Vec<u8>>) -> Option<PreparedSave> {
         let path = self.path.clone()?;
-        match serde_json::to_vec(value) {
+        match encoded {
             Ok(bytes) => {
                 let seq = self.sync.next_seq.fetch_add(1, Ordering::AcqRel) + 1;
                 Some(PreparedSave {
@@ -282,10 +292,17 @@ impl Kept {
     /// after it, only the latest of them. Answers false when `value` is what
     /// was last saved, which is then not written again.
     pub fn save_soon<T: Serialize>(&self, value: &T) -> bool {
+        if self.path.is_none() {
+            return true;
+        }
+        self.save_soon_encoded(serde_json::to_value(value).and_then(|v| serde_json::to_vec(&v)))
+    }
+
+    fn save_soon_encoded(&self, encoded: serde_json::Result<Vec<u8>>) -> bool {
         let Some(path) = &self.path else {
             return true;
         };
-        let bytes = match serde_json::to_vec(value) {
+        let bytes = match encoded {
             Ok(bytes) => bytes,
             Err(error) => {
                 eprintln!("sikemux core: {} was not saved: {error}", path.display());
@@ -330,6 +347,36 @@ impl Kept {
                 .wait_while(pending, |pending| pending.writing)
                 .unwrap_or_else(PoisonError::into_inner),
         );
+    }
+
+    /// Waits until every [`Kept::save_soon`] so far is on disk, or until `deadline`.
+    /// Returns `false` if the write is still in progress past `deadline`; any active atomic write
+    /// finishes safely on the saver thread.
+    pub fn flush_until(&self, deadline: Instant) -> bool {
+        {
+            let mut pending = self.queue.state.locked();
+            if !pending.writing {
+                return true;
+            }
+            pending.hurry = true;
+        }
+        saver().hurry(&self.queue);
+        let mut pending = self.queue.state.locked();
+        while pending.writing {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            let (guard, wait) = self
+                .queue
+                .changed
+                .wait_timeout(pending, remaining)
+                .unwrap_or_else(PoisonError::into_inner);
+            pending = guard;
+            if wait.timed_out() && pending.writing {
+                return false;
+            }
+        }
+        true
     }
 
     /// Why the latest change handed to [`Kept::save_soon`] is not on disk,
@@ -381,4 +428,47 @@ fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
         eprintln!("sikemux core: {error}");
         error
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flush_until_persists_promptly_and_bounds_wait_when_busy() {
+        let dir = std::env::temp_dir().join(format!(
+            "sikemux-kept-flush-until-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let kept = Kept::new(Some(&dir), "state.json");
+        assert!(kept.save_soon(&serde_json::json!({ "ok": true })));
+        assert!(kept.flush_until(Instant::now() + Duration::from_secs(2)));
+        assert_eq!(
+            kept.load::<serde_json::Value>(),
+            serde_json::json!({ "ok": true })
+        );
+
+        {
+            let mut pending = kept.queue.state.locked();
+            pending.writing = true;
+        }
+        let started = Instant::now();
+        let finished = kept.flush_until(Instant::now() + Duration::from_millis(60));
+        let elapsed = started.elapsed();
+        {
+            let mut pending = kept.queue.state.locked();
+            pending.writing = false;
+            kept.queue.changed.notify_all();
+        }
+        assert!(!finished);
+        assert!(elapsed >= Duration::from_millis(45));
+        assert!(elapsed < Duration::from_millis(500));
+        assert_eq!(
+            kept.load::<serde_json::Value>(),
+            serde_json::json!({ "ok": true })
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

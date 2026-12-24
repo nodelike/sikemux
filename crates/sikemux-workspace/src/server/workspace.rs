@@ -327,6 +327,8 @@ pub struct Workspaces {
     providers: Option<Providers>,
     /// Whether models on each provider call tools the way agents need.
     pub model_checks: Checks,
+    /// Discovers local inference runners via `local-models.d` manifests and loopback probing.
+    pub local_models: super::local_models::LocalModelWatcher,
     /// How far the person's project folders carry a space.
     pub reaches: Reaches,
     /// The data folder, which holds the skills library.
@@ -415,6 +417,7 @@ impl Workspaces {
             file,
             providers: data_dir.map(Providers::new),
             model_checks: Checks::new(data_dir),
+            local_models: super::local_models::LocalModelWatcher::new(),
             reaches: Reaches::default(),
             data_dir: data_dir.map(Path::to_path_buf),
             asked: AtomicU64::new(0),
@@ -556,6 +559,7 @@ impl super::part::Part for Workspaces {
         vec![
             super::part::on_wake(core, |core| &core.workspaces().wake, settle),
             tokio::spawn(recents(core.clone())),
+            tokio::spawn(super::local_models::LocalModelWatcher::run(core.clone())),
         ]
     }
 

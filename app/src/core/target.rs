@@ -356,11 +356,84 @@ impl Target {
         self.request_typed::<call::DeliverableShares>(params)
     }
 
-    pub fn send_work_request(
+    pub fn thought_dump(
         &self,
-        params: sikemux_calls::send_teammate::SendWorkRequestParams,
-    ) -> impl Future<Output = Result<sikemux_calls::send_teammate::SendDeliveryResult, String>> + use<>
+        params: sikemux_view::intake::ThoughtDumpRequest,
+    ) -> impl Future<Output = Result<sikemux_view::intake::ThoughtReceiptView, String>> + use<>
     {
-        self.request_typed::<call::SendWorkRequest>(params)
+        self.request_typed::<call::ThoughtDump>(params)
+    }
+
+    pub fn thought_receipt_action(
+        &self,
+        params: sikemux_view::intake::ThoughtReceiptActionRequest,
+    ) -> impl Future<Output = Result<sikemux_view::intake::ThoughtReceiptView, String>> + use<>
+    {
+        self.request_typed::<call::ThoughtReceiptAction>(params)
+    }
+
+    pub fn thought_list(
+        &self,
+        params: sikemux_view::intake::ThoughtListRequest,
+    ) -> impl Future<Output = Result<sikemux_view::intake::ThoughtListView, String>> + use<> {
+        self.request_typed::<call::ThoughtList>(Some(params))
+    }
+
+    pub fn servers_list(
+        &self,
+    ) -> impl Future<Output = Result<Vec<sikemux_view::device::ServerAccountView>, String>> + use<>
+    {
+        self.request_typed::<call::ServersList>(sikemux_calls::params::NoParams {})
+    }
+
+    pub fn servers_discover(
+        &self,
+        params: sikemux_calls::servers::ServersDiscoverParams,
+    ) -> impl Future<Output = Result<sikemux_calls::servers::ServerDiscoveryPreview, String>> + use<>
+    {
+        self.request_typed::<call::ServersDiscover>(params)
+    }
+
+    pub fn servers_add(
+        &self,
+        params: sikemux_calls::servers::ServersAddParams,
+    ) -> impl Future<Output = Result<sikemux_view::device::ServerAccountView, String>> + use<> {
+        self.request_typed::<call::ServersAdd>(params)
+    }
+
+    pub fn servers_sign_in(
+        &self,
+        params: sikemux_calls::servers::ServersSignInParams,
+    ) -> impl Future<Output = Result<sikemux_calls::servers::ServerSignInPage, String>> + use<>
+    {
+        self.request_typed::<call::ServersSignIn>(params)
+    }
+
+    pub fn servers_sign_in_finish(
+        &self,
+        params: sikemux_calls::servers::ServerIdParams,
+    ) -> impl Future<Output = Result<sikemux_view::device::ServerAccountView, String>> + use<> {
+        self.request_typed::<call::ServersSignInFinish>(params)
+    }
+
+    pub fn servers_sign_in_cancel(
+        &self,
+        params: sikemux_calls::servers::ServerIdParams,
+    ) -> impl Future<Output = Result<(), String>> + use<> {
+        self.request_typed::<call::ServersSignInCancel>(params)
+    }
+
+    pub fn servers_sign_out(
+        &self,
+        params: sikemux_calls::servers::ServerIdParams,
+    ) -> impl Future<Output = Result<(), String>> + use<> {
+        self.request_typed::<call::ServersSignOut>(params)
+    }
+
+    pub fn servers_remove(
+        &self,
+        params: sikemux_calls::servers::ServerIdParams,
+    ) -> impl Future<Output = Result<(), String>> + use<> {
+        self.request_typed::<call::ServersRemove>(params)
     }
 }

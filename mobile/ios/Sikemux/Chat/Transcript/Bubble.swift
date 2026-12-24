@@ -12,8 +12,6 @@ enum Bubble {
 
     static let mine = UnevenRoundedRectangle(
         topLeadingRadius: radius, bottomLeadingRadius: radius, bottomTrailingRadius: tail, topTrailingRadius: radius)
-    static let theirs = UnevenRoundedRectangle(
-        topLeadingRadius: radius, bottomLeadingRadius: tail, bottomTrailingRadius: radius, topTrailingRadius: radius)
 }
 
 extension View {
@@ -29,16 +27,9 @@ extension View {
             .overlay { if failed { Bubble.mine.strokeBorder(palette.danger, lineWidth: 1) } }
     }
 
-    /// What someone else said to the person: a bordered bubble with its tail at the bottom left.
-    func theirBubble(_ palette: Palette) -> some View {
-        padding(.vertical, 10).padding(.horizontal, 14)
-            .background(Bubble.theirs.fill(palette.composer))
-            .overlay(Bubble.theirs.strokeBorder(palette.border.opacity(0.8), lineWidth: 1))
-    }
-
     /// At most `share` of the transcript's width, at the right like the person's own messages.
-    func sentWidth(_ share: CGFloat = 0.84, alignment: Alignment = .trailing) -> some View {
-        containerRelativeFrame(.horizontal, alignment: alignment) { width, _ in width * share }
+    func sentWidth(_ share: CGFloat = 0.84) -> some View {
+        containerRelativeFrame(.horizontal, alignment: .trailing) { width, _ in width * share }
     }
 }
 

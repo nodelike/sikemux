@@ -21,7 +21,15 @@ import { removeDevice } from "./removal.ts";
 export function deviceRoutes(
   services: Pick<
     Services,
-    "database" | "verifier" | "limiter" | "clerk" | "push" | "join"
+    | "database"
+    | "verifier"
+    | "limiter"
+    | "clerk"
+    | "authProvider"
+    | "sessionRevoker"
+    | "push"
+    | "join"
+    | "extension"
   >,
 ) {
   const {
@@ -29,7 +37,11 @@ export function deviceRoutes(
     verifier,
     limiter,
     clerk,
+    authProvider,
+    sessionRevoker,
+    extension,
   } = services;
+  const sessions = sessionRevoker ?? authProvider?.sessions ?? clerk;
 
   return (
     new Hono<AuthEnv>()
@@ -56,6 +68,7 @@ export function deviceRoutes(
             db,
             c.get("identity"),
             registration,
+            extension,
           );
           c.get("log").info(
             { key: row.key, role: row.role, added },
@@ -86,16 +99,20 @@ export function deviceRoutes(
                 sessionId !== undefined && device.clerk_session_id === sessionId
                   ? ("signed_out" as const)
                   : ("removed" as const);
-              await removeDevice(trx, {
-                userId,
-                key,
-                reason,
-                actor: `user:${userId}`,
-                detail: { via },
-                endsSession: clerk !== null,
-              });
+              await removeDevice(
+                trx,
+                {
+                  userId,
+                  key,
+                  reason,
+                  actor: `user:${userId}`,
+                  detail: { via },
+                  endsSession: sessions !== null,
+                },
+                extension,
+              );
               const signOut =
-                clerk && device.role === "host" && reason === "removed"
+                sessions && device.role === "host" && reason === "removed"
                   ? await signOutAfterHostRemoval(
                       trx,
                       userId,
@@ -109,14 +126,14 @@ export function deviceRoutes(
             "removed a device",
           );
           if (reason === "removed" && device.clerk_session_id)
-            await revokeRemovedSession(db, clerk, c.get("log"), key).catch(
+            await revokeRemovedSession(db, sessions, c.get("log"), key).catch(
               (error: unknown) =>
                 c
                   .get("log")
                   .warn({ err: error }, "could not revoke the session"),
             );
-          if (clerk && signOut)
-            await endSignOut(db, clerk, c.get("log"), signOut).catch(
+          if (sessions && signOut)
+            await endSignOut(db, sessions, c.get("log"), signOut).catch(
               (error: unknown) =>
                 c
                   .get("log")

@@ -1,6 +1,5 @@
-//! Calling the accounts API as this host, signed with its key.
+//! Calling the accounts API as this host, signed with its per-server Ed25519 key.
 
-use crate::server::remote_state::RemoteParts;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
@@ -13,6 +12,8 @@ use sikemux_process::clock::epoch_secs;
 use sikemux_process::sync::Locked;
 
 use crate::accounts::HostRequest;
+use crate::server::registry::ServerContext;
+use crate::server::remote_state::RemoteParts;
 
 use super::super::{Core, CoreError, CoreResult};
 
@@ -23,13 +24,14 @@ const SLOWEST: u64 = 64 * 1024;
 /// How long the accounts server remembers a signature, refusing it if it comes again.
 const SIGNATURE_MEMORY_SECS: u64 = 60;
 
-pub async fn as_host<T: DeserializeOwned>(
+async fn as_host_value_on(
     core: &Core,
+    server: &ServerContext,
     method: Method,
     path: &str,
     body: Option<Value>,
-) -> CoreResult<T> {
-    let answer = host_request(core, method, path, body).await?;
+) -> CoreResult<Value> {
+    let answer = host_request_on(core, server, method, path, body).await?;
     let body = answer.bytes().await.map_err(|error| {
         CoreError::unreachable(
             &format!("the accounts server's answer to {path} broke off"),
@@ -37,6 +39,31 @@ pub async fn as_host<T: DeserializeOwned>(
         )
     })?;
     serde_json::from_slice(&body).map_err(|error| {
+        CoreError::from(format!(
+            "the accounts server's answer to {path} is not what this build reads: {error}"
+        ))
+    })
+}
+
+pub async fn as_host<T: DeserializeOwned>(
+    core: &Core,
+    method: Method,
+    path: &str,
+    body: Option<Value>,
+) -> CoreResult<T> {
+    let primary = core.servers().primary();
+    as_host_on(core, &primary, method, path, body).await
+}
+
+pub async fn as_host_on<T: DeserializeOwned>(
+    core: &Core,
+    server: &ServerContext,
+    method: Method,
+    path: &str,
+    body: Option<Value>,
+) -> CoreResult<T> {
+    let value = as_host_value_on(core, server, method, path, body).await?;
+    serde_json::from_value(value).map_err(|error| {
         CoreError::from(format!(
             "the accounts server's answer to {path} is not what this build reads: {error}"
         ))
@@ -62,10 +89,21 @@ fn unused_second(request: String) -> u64 {
     second
 }
 
-/// Calls the accounts API as this host, signed with its key, for an answer
-/// with nothing to read.
+/// Calls the accounts API on the primary server as this host, signed with its key.
 pub async fn host_request(
     core: &Core,
+    method: Method,
+    path: &str,
+    body: Option<Value>,
+) -> CoreResult<reqwest::Response> {
+    let primary = core.servers().primary();
+    host_request_on(core, &primary, method, path, body).await
+}
+
+/// Calls `server`'s accounts API as this host, signed with `server`'s isolated Ed25519 key.
+pub async fn host_request_on(
+    core: &Core,
+    server: &ServerContext,
     method: Method,
     path: &str,
     body: Option<Value>,
@@ -78,7 +116,7 @@ pub async fn host_request(
             content_type: "application/json".into(),
             headers: Vec::new(),
         });
-    host_send(core, method, path, body).await
+    host_send_on(core, server, method, path, body).await
 }
 
 /// A body sent as it is, such as a file's bytes, with what the server reads about it.
@@ -88,19 +126,41 @@ pub struct Upload {
     pub headers: Vec<(&'static str, String)>,
 }
 
-/// Calls the accounts API as this host, signed with its key over `body`, whose hash goes along
-/// so the server can check it before reading the body.
+/// Calls the primary accounts API as this host, signed with its key over `body`.
 pub async fn host_send(
     core: &Core,
     method: Method,
     path: &str,
     body: Option<Upload>,
 ) -> CoreResult<reqwest::Response> {
-    let response = host_send_any(core, method, path, body).await?;
+    let primary = core.servers().primary();
+    host_send_on(core, &primary, method, path, body).await
+}
+
+/// Calls `server`'s accounts API as this host, signed with `server`'s key over `body`.
+pub async fn host_send_on(
+    core: &Core,
+    server: &ServerContext,
+    method: Method,
+    path: &str,
+    body: Option<Upload>,
+) -> CoreResult<reqwest::Response> {
+    let response = host_send_any_on(server, method, path, body).await?;
     if !response.status().is_success() {
         let status = response.status();
         let said = response.text().await.unwrap_or_default();
+        if let Some(reason) =
+            crate::accounts::auth_config::device_pending_approval_reason(status.as_u16(), &said)
+        {
+            server.account.set_pending_approval(Some(reason.clone()));
+            super::show_on(core, server).await;
+            return Err(CoreError::from(reason));
+        }
         return Err(error_message(status, &said).into());
+    }
+    if server.account.pending_approval_reason().is_some() {
+        server.account.clear_pending_approval();
+        super::show_on(core, server).await;
     }
     Ok(response)
 }
@@ -120,7 +180,7 @@ fn error_message(status: reqwest::StatusCode, body: &str) -> String {
     }
 }
 
-/// Signs a request to the accounts API as this host, returning
+/// Signs a request to the primary accounts API as this host, returning
 /// `(api_origin, authorization_header, body_sha256_hex)`.
 pub fn sign_host_request(
     core: &Core,
@@ -128,19 +188,33 @@ pub fn sign_host_request(
     path: &str,
     body: &[u8],
 ) -> CoreResult<(String, String, String)> {
-    let base = core
-        .remote()
+    let primary = core.servers().primary();
+    sign_host_request_on(&primary, method, path, body)
+}
+
+/// Signs a request to `server`'s accounts API using `server`'s isolated Ed25519 host key.
+pub fn sign_host_request_on(
+    server: &ServerContext,
+    method: &str,
+    path: &str,
+    body: &[u8],
+) -> CoreResult<(String, String, String)> {
+    let base = server
+        .remote
         .signed_in_api()
         .ok_or_else(|| CoreError::from("this host is not signed in"))?;
     let body_sha256 = hex::encode(Sha256::digest(body));
-    let time = unused_second(format!("{method} {path} {body_sha256}"));
+    let time = unused_second(format!(
+        "{} {method} {path} {body_sha256}",
+        server.server_id
+    ));
     let request = HostRequest {
         method: method.to_owned(),
         path: path.to_owned(),
         time,
         body_sha256: body_sha256.clone(),
     };
-    let (key, signature) = core.remote().sign_host_request(&request)?;
+    let (key, signature) = server.remote.sign_host_request(&request)?;
     Ok((
         base.trim_end_matches('/').to_owned(),
         format!("SikemuxHost {key}.{}.{signature}", request.time),
@@ -148,9 +222,21 @@ pub fn sign_host_request(
     ))
 }
 
-/// Like [`host_send`], answering with whatever the server answered.
+/// Like [`host_send`], answering with whatever the primary server answered.
 pub async fn host_send_any(
     core: &Core,
+    method: Method,
+    path: &str,
+    body: Option<Upload>,
+) -> CoreResult<reqwest::Response> {
+    let primary = core.servers().primary();
+    host_send_any_on(&primary, method, path, body).await
+}
+
+/// Like [`host_send_on`], answering with whatever `server` answered, using `server`'s isolated
+/// HTTP client (with its own optional enterprise CA bundle).
+pub async fn host_send_any_on(
+    server: &ServerContext,
     method: Method,
     path: &str,
     body: Option<Upload>,
@@ -160,9 +246,9 @@ pub async fn host_send_any(
         .map(|body| body.bytes.as_slice())
         .unwrap_or_default();
     let (base, authorization, body_sha256) =
-        sign_host_request(core, method.as_str(), path, body_bytes)?;
-    let mut sent = crate::accounts::client()
-        .map_err(CoreError::from)?
+        sign_host_request_on(server, method.as_str(), path, body_bytes)?;
+    let mut sent = server
+        .http_client()?
         .request(method, format!("{base}{path}"))
         .header("authorization", authorization);
     if let Some(body) = body {

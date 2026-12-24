@@ -5,8 +5,9 @@ import { sql } from "kysely";
 import { requireIdentity, type AuthEnv } from "../auth.ts";
 import { forbidden, readBody } from "../http.ts";
 import { perUser } from "../limits.ts";
-import { followingHolds } from "../billing/team.ts";
 import { appendEvents } from "../events/log.ts";
+
+const followingHolds = sql<boolean>`coalesce(followed_at > now() - interval '30 days', false)`;
 
 /** PUT /v1/account/followed-releases: a host says which releases it follows, in a request it signs. */
 export function followedRoutes({

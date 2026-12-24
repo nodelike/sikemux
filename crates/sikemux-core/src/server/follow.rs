@@ -28,7 +28,7 @@ use crate::sessions::transcript::{self, Said};
 use std::collections::BTreeMap;
 
 const MAX_WAIT_MS: u64 = 30_000;
-const MAX_AGENTS: usize = 8;
+const MAX_AGENTS: usize = 100;
 /// Turns read when no cursor says where to start.
 const RECENT_TURNS: usize = 3;
 /// Serialized turns budget per read, keeping the full JSON under MCP's 10 KB cap.
@@ -363,9 +363,7 @@ impl Turn {
 
     fn view(mut self, answer_offset: Option<usize>, room: usize) -> Option<Viewed> {
         let finished = self.ended.as_ref().and_then(Value::as_str) == Some("finished");
-        let answer = (finished && self.last == Last::Message)
-            .then(|| self.said.pop())
-            .flatten();
+        let answer = finished.then(|| self.said.pop()).flatten();
         if let Some(offset) = answer_offset.filter(|offset| *offset > 0) {
             let answer = answer?;
             let answer = answer.trim();
@@ -531,6 +529,46 @@ fn build(said: Vec<(u64, bool, Said)>) -> Vec<Turn> {
         }
     }
     turns
+        .into_iter()
+        .filter_map(|mut turn| {
+            if is_compaction_turn(&turn) {
+                return None;
+            }
+            while turn
+                .said
+                .last()
+                .is_some_and(|text| sikemux_fold::update::is_compact_ack(text))
+            {
+                turn.said.pop();
+            }
+            Some(turn)
+        })
+        .collect()
+}
+
+fn is_compaction_turn(turn: &Turn) -> bool {
+    if !turn.tools.is_empty() {
+        return false;
+    }
+    if !turn
+        .said
+        .iter()
+        .all(|text| text.trim().is_empty() || sikemux_fold::update::is_compact_ack(text))
+    {
+        return false;
+    }
+    let has_compact_ack = turn
+        .said
+        .iter()
+        .any(|text| sikemux_fold::update::is_compact_ack(text));
+    let asked_compact = !turn.asked.is_empty()
+        && turn.asked.iter().all(|prompt| {
+            prompt
+                .get("text")
+                .and_then(Value::as_str)
+                .is_some_and(sikemux_fold::update::is_compact_command)
+        });
+    asked_compact || (turn.asked.is_empty() && has_compact_ack)
 }
 
 /// What was said, as turns, as many as fit, and where reading on resumes (either
@@ -853,7 +891,7 @@ pub(crate) fn terminal_answer(core: &Core, agent_id: &str) -> TerminalTurn {
             answer: screen_tail(core, agent_id, REPORT_SCREEN_LINES).map(TerminalAnswer::Screen),
         };
     };
-    let turn = transcript::read(cli, &path, None, 1)
+    let turn = transcript::read(cli, &path, None, RECENT_TURNS)
         .ok()
         .and_then(|excerpt| build(excerpt.said).pop());
     TerminalTurn {
@@ -931,7 +969,7 @@ pub(crate) fn last_answer(core: &Core, agent_id: &str) -> Option<String> {
             (cli, path)
         }
     };
-    let excerpt = transcript::read(cli, &path, None, 1).ok()?;
+    let excerpt = transcript::read(cli, &path, None, RECENT_TURNS).ok()?;
     let mut turn = build(ended(excerpt.said, excerpt.next)).pop()?;
     (turn.last == Last::Message)
         .then(|| turn.said.pop())
@@ -1154,6 +1192,26 @@ pub(crate) fn read_target(
         }
         if let Some(effort) = effort {
             fields.insert("effort".into(), effort.into());
+        }
+        let artifacts = super::harness::pages::agent_artifacts(core, &target.agent_id);
+        if !artifacts.is_empty() {
+            let list: Vec<Value> = artifacts
+                .into_iter()
+                .map(|artifact| {
+                    let link = format!(
+                        "[{title}]({uri}{id})",
+                        title = super::harness::pages::clean_link_title(&artifact.title),
+                        uri = sikemux_view::chat::ARTIFACT_URI,
+                        id = artifact.id,
+                    );
+                    json!({
+                        "id": artifact.id,
+                        "title": artifact.title,
+                        "link": link,
+                    })
+                })
+                .collect();
+            fields.insert("artifacts".into(), Value::Array(list));
         }
     }
     Ok(answer)

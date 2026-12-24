@@ -11,7 +11,8 @@ use crate::SimResult;
 use super::logcat::Logcat;
 use super::parse::{
     install_args, insufficient_storage_error, is_insufficient_storage, is_transient_adb_error,
-    launch_command, low_storage_warning_for, parse_df_k, parse_package_sizes, quoted, DataSpace,
+    launch_command, low_storage_warning_for, parse_df_k, parse_package_sizes, quoted,
+    reinstall_refused_storage_error, DataSpace, ReinstallSpaceCheck,
 };
 use super::{
     is_phone, Android, AVD_READY_WAIT, LOW_DATA_KB, LOW_WARNING_PACKAGES_TIMEOUT,
@@ -216,21 +217,49 @@ impl Android {
             }
             Err(error) if is_insufficient_storage(&error) => {
                 let _ = self.shell(&serial, "pm trim-caches 1G").await;
-                if let Ok(answer) = self
+                let retry_error = match self
                     .run_install_with_retry(udid, &mut serial, &["-r", "-t", "-g"], path)
                     .await
                 {
-                    let package = apk_package(self.sdk().as_deref(), path).await;
-                    return self
-                        .finish_install(&serial, path, answer, package, true)
-                        .await;
-                }
+                    Ok(answer) => {
+                        let package = apk_package(self.sdk().as_deref(), path).await;
+                        return self
+                            .finish_install(&serial, path, answer, package, true)
+                            .await;
+                    }
+                    Err(retry_err) if !is_insufficient_storage(&retry_err) => {
+                        return Err(retry_err);
+                    }
+                    Err(retry_err) => retry_err,
+                };
                 let package = apk_package(self.sdk().as_deref(), path).await;
                 let installed = match package.as_deref() {
                     Some(package) => self.package_installed(&serial, package).await,
                     None => false,
                 };
                 if let Some(package) = package.filter(|_| installed) {
+                    let (space, packages) = tokio::join!(
+                        self.data_space(&serial),
+                        self.third_party_package_sizes(&serial)
+                    );
+                    let apk_kb = apk_size_kb(path);
+                    let existing_pkg_kb = packages
+                        .iter()
+                        .find(|(pkg, _)| pkg == &package)
+                        .map(|(_, kb)| *kb)
+                        .unwrap_or(0);
+                    let check = space.zip(apk_kb).map(|(space, apk_kb)| {
+                        ReinstallSpaceCheck::evaluate(space, apk_kb, existing_pkg_kb)
+                    });
+                    if !check.is_some_and(ReinstallSpaceCheck::fits) {
+                        return Err(reinstall_refused_storage_error(
+                            &retry_error,
+                            &package,
+                            space,
+                            check,
+                            &packages,
+                        ));
+                    }
                     self.adb(
                         &["-s", &serial, "uninstall", &package],
                         Duration::from_secs(60),
@@ -261,7 +290,7 @@ impl Android {
                         ),
                     }));
                 }
-                Err(self.storage_error(&serial, &error).await)
+                Err(self.storage_error(&serial, &retry_error).await)
             }
             Err(error) => Err(error),
         }
@@ -419,6 +448,11 @@ impl Android {
         self.runtime_warnings.locked().remove(serial);
         self.logs.locked().remove(serial);
     }
+}
+
+fn apk_size_kb(path: &str) -> Option<u64> {
+    let bytes = std::fs::metadata(path).ok()?.len();
+    (bytes > 0).then(|| bytes.div_ceil(1024))
 }
 
 /// The package an .apk installs, read with the SDK's aapt or aapt2 when present.

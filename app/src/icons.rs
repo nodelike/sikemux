@@ -47,6 +47,8 @@ icons!(
     ArrowDown => "arrow-down",
     ArrowLeft => "arrow-left",
     ArrowRight => "arrow-right",
+    Lightbulb => "lightbulb",
+    Forward => "forward",
     ArrowUp => "arrow-up",
     Aws => "aws",
     BatteryBolt => "battery-bolt",
@@ -60,6 +62,7 @@ icons!(
     Briefcase => "briefcase",
     Building => "building",
     Camera => "camera",
+    Captions => "captions",
     Video => "video",
     Check => "check",
     Grip => "grip",
@@ -126,6 +129,7 @@ icons!(
     Snowflake => "snowflake",
     Bell => "bell",
     Gauge => "gauge",
+    Volume => "volume",
     Image => "image",
     LayoutGrid => "layout-grid",
     Library => "library",
@@ -152,6 +156,7 @@ icons!(
     Gavel => "gavel",
     Message => "message",
     Mic => "mic",
+    MicOff => "mic-off",
     Minus => "minus",
     Moon => "moon",
     More => "more",
@@ -255,6 +260,7 @@ icons!(
     Hermes => "hermes",
     Muse => "muse",
     Antigravity => "antigravity",
+    Empryo => "empryo",
     Omp => "omp",
     OpenCode => "opencode",
     Pi => "pi",
@@ -415,11 +421,11 @@ impl AssetSource for Icons {
 enum SharpPicture {}
 
 impl Asset for SharpPicture {
-    type Source = (Icon, i32);
+    type Source = (Icon, i32, bool);
     type Output = Result<Arc<RenderImage>, ImageCacheError>;
 
     fn load(
-        (icon, side): Self::Source,
+        (icon, side, dark): Self::Source,
         cx: &mut App,
     ) -> impl Future<Output = Self::Output> + Send + 'static {
         let renderer = cx.svg_renderer();
@@ -428,6 +434,17 @@ impl Asset for SharpPicture {
                 .iter()
                 .find(|(name, _)| *name == icon.path())
                 .map_or(&[][..], |(_, bytes)| *bytes);
+            let recolored;
+            let bytes = if icon == Icon::Empryo && !dark {
+                // Empryo ships separate dark and light Mote palettes for contrast on each ground.
+                recolored = String::from_utf8_lossy(bytes)
+                    .replace("#a6dcf0", "#31697e")
+                    .replace("#eca3c4", "#a34170")
+                    .into_bytes();
+                recolored.as_slice()
+            } else {
+                bytes
+            };
             let svg = renderer.parse_svg(bytes)?;
             let side = DevicePixels(side);
             Ok(renderer.render_parsed(&svg, SvgSize::ExactSize(size(side, side)))?)
@@ -440,8 +457,9 @@ impl Asset for SharpPicture {
 pub fn sharp_picture(icon: Icon, points: f32) -> ImageSource {
     ImageSource::Custom(Arc::new(move |window, cx| {
         let side = (points * window.scale_factor()).ceil() as i32;
+        let dark = icon != Icon::Empryo || crate::theme::Tokens::get(cx).dark;
         window
-            .use_asset::<SharpPicture>(&(icon, side), cx)
+            .use_asset::<SharpPicture>(&(icon, side, dark), cx)
             .or_else(|| {
                 let while_it_renders = Resource::Embedded(icon.path().into());
                 window.use_asset::<ImgResourceLoader>(&while_it_renders, cx)
@@ -461,24 +479,26 @@ impl Asset for DynamicConnectorIcon {
     ) -> impl Future<Output = Self::Output> + Send + 'static {
         let renderer = cx.svg_renderer();
         async move {
-            let bytes = std::fs::read(&path).unwrap_or_default();
-            let svg = renderer.parse_svg(&bytes)?;
-            let side = DevicePixels(side);
-            Ok(renderer.render_parsed(&svg, SvgSize::ExactSize(size(side, side)))?)
+            let bytes = std::fs::read(&path)
+                .map_err(|error| ImageCacheError::Asset(error.to_string().into()))?;
+            if path.to_ascii_lowercase().ends_with(".svg") {
+                let svg = renderer.parse_svg(&bytes)?;
+                let side = DevicePixels(side);
+                Ok(renderer.render_parsed(&svg, SvgSize::ExactSize(size(side, side)))?)
+            } else {
+                crate::picture::render_raster_at(&bytes, None, side.max(1) as u32, false)
+                    .map_err(|error| ImageCacheError::Asset(error.into()))
+            }
         }
     }
 }
 
-/// Renders a sanitized disk-cached Remote MCP connector icon (SVG or PNG) at crisp HiDPI pixels.
+/// Renders a sanitized disk-cached Remote MCP connector icon (SVG or raster) at crisp device pixels.
 pub fn dynamic_connector_picture(path: String, points: f32) -> ImageSource {
-    if path.to_ascii_lowercase().ends_with(".svg") {
-        ImageSource::Custom(Arc::new(move |window, cx| {
-            let side = (points * window.scale_factor()).ceil() as i32;
-            window.use_asset::<DynamicConnectorIcon>(&(path.clone(), side), cx)
-        }))
-    } else {
-        ImageSource::Resource(Resource::Path(Arc::from(std::path::Path::new(&path))))
-    }
+    ImageSource::Custom(Arc::new(move |window, cx| {
+        let side = (points * window.scale_factor()).ceil().max(1.) as i32;
+        window.use_asset::<DynamicConnectorIcon>(&(path.clone(), side), cx)
+    }))
 }
 
 pub fn agent(provider: &str) -> Icon {
@@ -489,6 +509,7 @@ pub fn agent(provider: &str) -> Icon {
         "hermes" => Icon::Hermes,
         "muse" => Icon::Muse,
         "antigravity" => Icon::Antigravity,
+        "empryo" => Icon::Empryo,
         "omp" => Icon::Omp,
         "opencode" => Icon::OpenCode,
         "pi" => Icon::Pi,

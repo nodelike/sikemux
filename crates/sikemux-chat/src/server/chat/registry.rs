@@ -40,6 +40,8 @@ pub struct Resting {
     /// The chat's meter as it fell asleep, taken up again as it wakes.
     pub meter: super::cap::KeptMeter,
     pub provider: String,
+    pub launch: Option<Box<ChatLaunch>>,
+    pub origin: Origin,
 }
 
 pub struct Inserted {
@@ -49,7 +51,7 @@ pub struct Inserted {
 }
 
 enum TakenRest {
-    Same(Resting),
+    Same(Box<Resting>),
     Other(Arc<Feed>),
     None,
 }
@@ -120,6 +122,21 @@ impl Chats {
         self.chats.locked().keys().cloned().collect()
     }
 
+    /// Every agent with a live chat or one resting in memory with a launch to wake on, read under
+    /// one lock order (`chats` -> `resting`) so live/resting transitions never leave a gap.
+    pub fn open_ids(&self) -> Vec<String> {
+        let chats = self.chats.locked();
+        let resting = self.resting.locked();
+        let mut ids: Vec<String> = chats.keys().cloned().collect();
+        ids.extend(
+            resting
+                .iter()
+                .filter(|resting| resting.launch.is_some())
+                .map(|resting| resting.agent_id.clone()),
+        );
+        ids
+    }
+
     pub fn all(&self) -> Vec<Arc<Chat>> {
         self.chats.locked().values().cloned().collect()
     }
@@ -157,6 +174,19 @@ impl Chats {
     /// Keeps the feed of `chat`, which went to sleep, with only its history on disk.
     pub fn rest(&self, chat: &Chat) {
         self.shelve(chat);
+        self.push_resting(chat);
+    }
+
+    fn push_resting(&self, chat: &Chat) {
+        let mut launch = chat.current_now();
+        if launch.resume_id.is_none() {
+            let kind = crate::agent_catalog::AgentKind::from_name(&launch.provider);
+            launch.resume_id = chat
+                .feed
+                .start()
+                .map(|start| start.session_id)
+                .filter(|id| crate::sessions::is_session_id(kind, id));
+        }
         let mut resting = self.resting.locked();
         resting.retain(|resting| resting.agent_id != chat.agent_id());
         resting.push(Resting {
@@ -164,7 +194,24 @@ impl Chats {
             feed: chat.feed.clone(),
             meter: chat.meter.kept(),
             provider: chat.provider().to_owned(),
+            launch: Some(Box::new(launch)),
+            origin: chat.origin.clone(),
         });
+    }
+
+    /// The launch, origin, and feed kept when a chat stopped and rested in memory.
+    pub fn resting_snapshot(&self, agent_id: &str) -> Option<(ChatLaunch, Origin, Arc<Feed>)> {
+        let resting = self.resting.locked();
+        resting
+            .iter()
+            .find(|resting| resting.agent_id == agent_id)
+            .and_then(|resting| {
+                Some((
+                    resting.launch.as_deref()?.clone(),
+                    resting.origin.clone(),
+                    resting.feed.clone(),
+                ))
+            })
     }
 
     /// Keeps the history of `chat`, which stopped, on disk to show when it is opened again on
@@ -274,6 +321,8 @@ impl Chats {
             provider: shelved.provider,
             feed: feed.clone(),
             meter: Default::default(),
+            launch: None,
+            origin: Origin::default(),
         });
         Some(feed)
     }
@@ -297,7 +346,7 @@ impl Chats {
     /// stays on disk.
     pub fn take_rest(&self, agent_id: &str, session: Option<&str>) -> Option<Resting> {
         match self.take_rest_for(agent_id, session) {
-            TakenRest::Same(rested) => Some(rested),
+            TakenRest::Same(rested) => Some(*rested),
             TakenRest::Other(_) | TakenRest::None => None,
         }
     }
@@ -318,7 +367,7 @@ impl Chats {
         }
         self.shelf.woke(agent_id);
         rested.feed.woke();
-        TakenRest::Same(rested)
+        TakenRest::Same(Box::new(rested))
     }
 
     /// The sleeping chats' feeds, each with its meter and provider.
@@ -494,6 +543,26 @@ impl Chats {
         }
     }
 
+    /// Whether `chat` was the agent's current one, which this moves straight into `resting`
+    /// without leaving a window where the agent appears closed, then shelves its history.
+    pub fn rest_if_current(&self, chat: &Chat) -> bool {
+        let current = {
+            let mut chats = self.chats.locked();
+            let current = chats
+                .get(chat.agent_id())
+                .is_some_and(|current| current.generation == chat.generation);
+            if current {
+                chats.remove(chat.agent_id());
+                self.push_resting(chat);
+            }
+            current
+        };
+        if current {
+            self.shelve(chat);
+        }
+        current
+    }
+
     /// Whether `chat` was the agent's current one, which this removes.
     pub fn remove_if_current(&self, chat: &Chat) -> bool {
         let mut chats = self.chats.locked();
@@ -531,9 +600,16 @@ impl Chats {
     pub fn close(&self, agent_id: &str) {
         if let Some(chat) = self.take(agent_id) {
             let processes = chat.processes();
+            let leaves: Vec<_> = processes
+                .iter()
+                .filter_map(|&pid| sikemux_process::cgroups::leaf_of(pid))
+                .collect();
             Self::halt(&chat);
             for pid in processes {
                 sikemux_process::terminate_tree(pid, true);
+            }
+            for leaf in leaves {
+                sikemux_process::cgroups::kill_leaf(&leaf);
             }
             self.shelve(&chat);
             // The workspace saves the close soon after, so the history must be findable first.
@@ -547,11 +623,16 @@ impl Chats {
     /// Whether the agent had a chat to stop. Its feed rests, so the clients reading it hear the
     /// chat when it starts again on its session.
     pub fn stop(&self, agent_id: &str) -> bool {
-        let Some(chat) = self.take(agent_id) else {
-            return false;
+        let chat = {
+            let mut chats = self.chats.locked();
+            let Some(chat) = chats.remove(agent_id) else {
+                return false;
+            };
+            self.push_resting(&chat);
+            chat
         };
         Self::halt(&chat);
-        self.rest(&chat);
+        self.shelve(&chat);
         true
     }
 
@@ -688,10 +769,13 @@ impl Chats {
             given_task: Mutex::new(None),
             meter: Default::default(),
             chief: AtomicBool::new(capped),
+            persistent: AtomicBool::new(false),
             rotation: Default::default(),
             streamed_at: AtomicU64::new(0),
             seen_mem_rev: AtomicU64::new(0),
             open_tools: Mutex::default(),
+            #[cfg(test)]
+            network_retry_policy: Mutex::new(None),
             wanted: tokio::sync::Notify::new(),
             person_came: tokio::sync::Notify::new(),
             answering: Mutex::new(None),

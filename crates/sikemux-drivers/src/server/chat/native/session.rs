@@ -14,7 +14,7 @@ use sikemux_wire::protocol::{ChatContext, ChatLaunch};
 use super::super::feed::{Earlier, Reach};
 use super::super::{permission, Respond};
 use super::process::{Lines, Process, Released, Writer};
-use crate::acp::failure::{sounds_offline, Failure, FailureKind};
+use crate::acp::failure::{sounds_non_network, sounds_offline, Failure, FailureKind};
 use crate::launch::PermissionMode;
 use crate::server::activity_log::{Compaction, ModelCall};
 
@@ -66,11 +66,29 @@ pub fn slim(value: &mut Value) {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RestartReason {
+    /// Model catalog was unhydrated (e.g. Antigravity starting during wake before DNS settled).
+    Catalog { offline_if_repeated: bool },
+    /// Required `sikemux-tools` MCP server failed to attach to this session; restart and reattach.
+    MissingMcp,
+}
+
 pub enum TurnEnd {
     /// The `turn_completed` payload, such as `{"stopReason": "end_turn"}`.
     Completed(Value),
+    /// The turn completed with side effects (or was cancelled), so do not replay it,
+    /// but the underlying agent process is missing required MCP tools and must be
+    /// silently rebound on the same session before the next turn.
+    CompletedAndRebind(Value),
     /// The agent could not finish it, and said why.
     Failed {
+        failure: Failure,
+        response: Option<Value>,
+    },
+    /// Same as [`Self::Failed`], and the agent process also needs a silent rebind
+    /// (e.g. missing `sikemux-tools` MCP attachment) before taking another turn.
+    FailedAndRebind {
         failure: Failure,
         response: Option<Value>,
     },
@@ -81,15 +99,14 @@ pub enum TurnEnd {
         failure: Failure,
         response: Option<Value>,
     },
-    /// The agent failed before running any tools because its model catalog was unhydrated
-    /// (e.g. Antigravity starting during a host wake before DNS settled). The chat loop waits
-    /// `backoff`, restarts the agent on the same session once, and if `offline_if_repeated` is
-    /// set treats a repeated failure as a lost network connection so it retries when online.
+    /// The agent failed before running any real tools (unhydrated model catalog or missing
+    /// `sikemux-tools` MCP server). The chat loop waits `backoff`, restarts the agent on the
+    /// same session once, and replays the prompt.
     RestartSession {
         failure: Failure,
         response: Option<Value>,
         backoff: std::time::Duration,
-        offline_if_repeated: bool,
+        reason: RestartReason,
     },
     /// The agent turned the prompt down with this error.
     Refused(String),
@@ -104,17 +121,45 @@ impl TurnEnd {
     pub fn read_offline(self) -> Self {
         match self {
             Self::Failed { failure, response }
-                if failure.kind == FailureKind::Other && sounds_offline(&failure.title) =>
+                if failure.kind == FailureKind::Other
+                    && failure.verify_at.is_none()
+                    && !sounds_non_network(&failure.title)
+                    && failure
+                        .details
+                        .as_deref()
+                        .is_none_or(|details| !sounds_non_network(details))
+                    && (sounds_offline(&failure.title)
+                        || failure.details.as_deref().is_some_and(sounds_offline)) =>
             {
+                let raw = failure.details.unwrap_or(failure.title);
                 Self::Failed {
-                    failure: Failure::lost_connection(failure.title),
+                    failure: Failure::lost_connection(raw),
                     response,
                 }
             }
-            Self::Refused(message) if sounds_offline(&message) => Self::Failed {
-                failure: Failure::lost_connection(message),
-                response: None,
-            },
+            Self::FailedAndRebind { failure, response }
+                if failure.kind == FailureKind::Other
+                    && failure.verify_at.is_none()
+                    && !sounds_non_network(&failure.title)
+                    && failure
+                        .details
+                        .as_deref()
+                        .is_none_or(|details| !sounds_non_network(details))
+                    && (sounds_offline(&failure.title)
+                        || failure.details.as_deref().is_some_and(sounds_offline)) =>
+            {
+                let raw = failure.details.unwrap_or(failure.title);
+                Self::FailedAndRebind {
+                    failure: Failure::lost_connection(raw),
+                    response,
+                }
+            }
+            Self::Refused(message) if !sounds_non_network(&message) && sounds_offline(&message) => {
+                Self::Failed {
+                    failure: Failure::lost_connection(message),
+                    response: None,
+                }
+            }
             end => end,
         }
     }
@@ -449,6 +494,18 @@ pub trait SinkPort: Send + Sync {
     /// Whether the chat answers what it may for the person, as under YOLO.
     fn approves(&self) -> bool;
 
+    /// Whether the chat runs under Universal Auto Mode and should route tool permission
+    /// requests through Sikemux's harness-agnostic Auto Mode classifier.
+    fn auto_mode(&self) -> bool {
+        false
+    }
+
+    /// Evaluates a permission request via Universal Auto Mode, falling back to holding for
+    /// the person when no classifier callback is wired.
+    fn evaluate_auto(&self, request: Value, kept: Value, respond: Respond) {
+        self.hold(request, kept, respond);
+    }
+
     /// Puts `request` to the person. `kept` is the reply as plain data, for a core that takes
     /// the chat over, and `respond` is told the chosen option's id, or none when cancelled.
     fn hold(&self, request: Value, kept: Value, respond: Respond);
@@ -459,6 +516,11 @@ pub trait SinkPort: Send + Sync {
     /// Sikemux's tool instructions when the agent drops MCP `initialize.instructions`.
     fn tool_instructions(&self) -> Option<&str> {
         None
+    }
+
+    /// Whether inline reaction GIFs (`[gif: ...]`) are enabled for this chat's project.
+    fn gifs_enabled(&self) -> bool {
+        true
     }
 }
 
@@ -506,6 +568,11 @@ impl Sink {
                 return;
             }
         }
+        if self.auto_mode() {
+            let kept = serde_json::to_value(&reply).unwrap_or(Value::Null);
+            self.evaluate_auto(request, kept, responder(reply));
+            return;
+        }
         self.ask_person(request, reply, responder);
     }
 
@@ -543,5 +610,144 @@ mod tests {
             Some(MAX_TEXT * 2)
         );
         assert!(update["huge"][0]["source"].get("data").is_none());
+    }
+
+    #[test]
+    fn sink_ask_routes_auto_mode_to_evaluate_auto_instead_of_hold() {
+        use super::super::super::super::activity_log::{Compaction, ModelCall};
+        use crate::agent_accounts::usage::UsageWindow;
+        use crate::server::chat::feed::{Earlier, Reach};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct DummyTold;
+        impl Told for DummyTold {
+            fn update(&self, _: &str, _: Value) {}
+            fn keep_app(&self, _: &str, _: &crate::server::mcp_apps::Record) -> Result<(), String> {
+                Ok(())
+            }
+            fn reloading(&self) -> bool {
+                false
+            }
+            fn hush(&self) {}
+            fn loaded(&self) {}
+            fn reach(&self, _: &str) -> Option<Reach> {
+                None
+            }
+            fn leave_room(&self) {}
+            fn tell_earlier(&self, _: Earlier) {}
+            fn reached(&self, _: &str, _: Reach) {}
+            fn rotates(&self) -> bool {
+                false
+            }
+            fn spawned_worker(&self) -> bool {
+                false
+            }
+            fn compaction_over(&self) {}
+            fn keep_list(&self) -> String {
+                String::new()
+            }
+            fn after_compaction(&self) -> Option<String> {
+                None
+            }
+            fn called(&self, _: u64) {}
+            fn context_window(&self, _: u64) {}
+            fn compacted(&self, _: u64) {}
+            fn session_used(&self, _: Vec<ModelCall>, _: Vec<Compaction>) {}
+        }
+
+        struct AutoPort {
+            telling: DummyTold,
+            auto_enabled: bool,
+            auto_called: AtomicBool,
+            hold_called: AtomicBool,
+        }
+
+        impl SinkPort for AutoPort {
+            fn has_answered(&self) -> bool {
+                false
+            }
+            fn running(&self) -> bool {
+                true
+            }
+            fn account_moved(&self) -> bool {
+                false
+            }
+            fn cli_version(&self, _: &str) {}
+            fn plan_limits(&self, _: Vec<UsageWindow>) {}
+            fn work_started(&self) {}
+            fn work_ended(&self, _: StopReason) {}
+            fn end_turn(&self, _: u64, _: TurnEnd) {}
+            fn letter_unread(&self, _: String) {}
+            fn question(&self, _: &Value) -> String {
+                String::new()
+            }
+            fn ask_dialog(
+                &self,
+                _: String,
+                _: &str,
+                _: &str,
+                _: Vec<QuestionChoice>,
+            ) -> Result<(), String> {
+                Ok(())
+            }
+            fn withdraw_dialogs(&self, _: Option<&str>) {}
+            fn withdraw_permission(&self, _: &str) {}
+            fn prompted(&self, _: &str, _: &[String], _: bool) {}
+            fn error_text(&self, _: String) {}
+            fn needs_sign_in(&self) {}
+            fn broke(&self, _: String) {}
+            fn approves(&self) -> bool {
+                false
+            }
+            fn auto_mode(&self) -> bool {
+                self.auto_enabled
+            }
+            fn evaluate_auto(&self, request: Value, _kept: Value, respond: Respond) {
+                self.auto_called.store(true, Ordering::Release);
+                respond(permission::approval(&request));
+            }
+            fn hold(&self, _request: Value, _kept: Value, respond: Respond) {
+                self.hold_called.store(true, Ordering::Release);
+                respond(None);
+            }
+            fn telling(&self) -> &Telling {
+                &self.telling
+            }
+        }
+
+        let req = json!({
+            "toolCall": { "title": "Run tests", "kind": "execute", "rawInput": { "command": "cargo test" } },
+            "options": [{ "optionId": "allow_once", "kind": "allow_once" }]
+        });
+
+        let auto_port = Arc::new(AutoPort {
+            telling: DummyTold,
+            auto_enabled: true,
+            auto_called: AtomicBool::new(false),
+            hold_called: AtomicBool::new(false),
+        });
+        let sink = Sink::new(auto_port.clone());
+        let answered = Arc::new(std::sync::Mutex::new(None));
+        let answered_clone = answered.clone();
+        sink.ask(req.clone(), "reply-token", move |_| {
+            Box::new(move |opt| {
+                *answered_clone.lock().unwrap() = opt;
+            })
+        });
+        assert!(auto_port.auto_called.load(Ordering::Acquire));
+        assert!(!auto_port.hold_called.load(Ordering::Acquire));
+        assert_eq!(answered.lock().unwrap().as_deref(), Some("allow_once"));
+
+        // When auto_mode is false (WorkspaceWrite), Sink::ask falls back to hold.
+        let manual_port = Arc::new(AutoPort {
+            telling: DummyTold,
+            auto_enabled: false,
+            auto_called: AtomicBool::new(false),
+            hold_called: AtomicBool::new(false),
+        });
+        let manual_sink = Sink::new(manual_port.clone());
+        manual_sink.ask(req, "reply-token", |_| Box::new(|_| {}));
+        assert!(!manual_port.auto_called.load(Ordering::Acquire));
+        assert!(manual_port.hold_called.load(Ordering::Acquire));
     }
 }

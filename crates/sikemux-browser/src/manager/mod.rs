@@ -96,12 +96,15 @@ pub(crate) struct AgentBrowser {
     pub(crate) all_widths: HashSet<String>,
     /// What each tab's view was last given, so a swipe moving one page every
     /// frame does not also re-place every tab parked behind it.
-    pub(crate) applied: HashMap<String, (viewport::Layout, bool, bool)>,
+    pub(crate) applied: HashMap<String, layout::AppliedLayout>,
     pub(crate) downloads: downloads::DownloadLog,
     /// Tabs whose pages were told they have focus.
     pub(crate) focus_lent: HashSet<String>,
     /// How far up from the bottom of the page area the app draws over an artifact.
     pub(crate) foot: f64,
+    /// Window-space rect `(x, y, width, height)` of the floating artifact composer, so external
+    /// file drops over it pass through to the app window instead of the webview.
+    pub(crate) foot_bounds: Option<(f64, f64, f64, f64)>,
     /// The tab whose page last made room at its end, and how much.
     pub(crate) cleared: Option<(String, f64)>,
     /// Last scroll offset captured before an idle artifact view was unloaded.
@@ -277,6 +280,8 @@ pub struct BrowserManager {
     pub(crate) picturer: tokio::sync::Mutex<Option<crate::preview::Preview>>,
     /// The view the core's own pictures are taken in, which shares nothing with the desk.
     pub(crate) private_picturer: tokio::sync::Mutex<Option<crate::preview::Preview>>,
+    /// Bounded pool of private off-screen views for concurrent Library card captures.
+    pub(crate) card_pool: crate::preview::CardPool,
 }
 
 impl BrowserManager {
@@ -308,6 +313,7 @@ impl BrowserManager {
             me: me.clone(),
             picturer: tokio::sync::Mutex::new(None),
             private_picturer: tokio::sync::Mutex::new(None),
+            card_pool: crate::preview::CardPool::new(),
         });
         crate::discard::watch_pressure(Arc::downgrade(&manager));
         crate::discard::watch_idle_artifacts(Arc::downgrade(&manager));
@@ -394,6 +400,11 @@ impl BrowserManager {
         page::install_shortcuts(move |shortcut| host.shortcut(shortcut));
     }
 
+    /// Whether Markdown write-ups with no theme of their own are currently served dark.
+    pub fn dark_pages(&self) -> bool {
+        local_files::dark_pages()
+    }
+
     /// Serves Markdown write-ups with no theme of their own in the app's theme, and switches
     /// the ones already open.
     pub fn set_dark_pages(&self, dark: bool) {
@@ -407,7 +418,25 @@ impl BrowserManager {
         }
     }
 
+    /// Dresses artifacts' Add to chat pill in the app's theme, and restyles the ones open.
+    pub fn set_quote_look(&self, look: crate::QuoteLook) {
+        let script = format!(
+            "window.__sikemuxQuote&&window.__sikemuxQuote.restyle({})",
+            look.variables()
+        );
+        if !crate::quote::set_look(look) {
+            return;
+        }
+        let views: Vec<Tab> = (self.agents.locked().values())
+            .flat_map(|agent| agent.views.values().cloned())
+            .collect();
+        for view in views {
+            crate::native::run_unanswered(&view, &script);
+        }
+    }
+
     pub fn drain(&self, why: &str) {
+        self.card_pool.clear();
         self.tab_display_desk
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())

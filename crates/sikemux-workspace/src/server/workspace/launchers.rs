@@ -195,7 +195,7 @@ fn offered<'a>(kept: &'a BTreeMap<String, Value>, launcher: &str) -> Option<&'a 
 }
 
 fn says_nothing(options: &Value) -> bool {
-    options.as_array().is_none_or(Vec::is_empty)
+    !pickers::options_offer_any(options, "model")
 }
 
 /// How many models a kind of agent's recent list keeps.
@@ -204,9 +204,15 @@ const MOST_RECENT_MODELS: usize = 5;
 /// The efforts `provider`'s CLI takes, for a launcher no session has said them for yet.
 fn catalog_efforts(provider: &str) -> Option<ConfigPicker> {
     let agent = crate::agent_catalog::agent(provider)?;
-    let offered = agent.chat.as_ref().is_some_and(|chat| chat.offers_effort());
+    let offered =
+        agent.chat.as_ref().is_some_and(|chat| chat.offers_effort()) || provider == "antigravity";
+    let id = if provider == "antigravity" {
+        "thought_level"
+    } else {
+        "effort"
+    };
     (offered && !agent.efforts.is_empty()).then(|| ConfigPicker {
-        id: "effort".to_owned(),
+        id: id.to_owned(),
         current: String::new(),
         choices: agent
             .efforts
@@ -525,7 +531,7 @@ impl Workspaces {
     /// effort the session was `told` to run is not what one told nothing runs, so it is not
     /// kept as the current choice.
     pub fn note_config_options(&self, launcher: &str, options: &Value, told: &ModelPick) {
-        if !options.is_array() {
+        if says_nothing(options) {
             return;
         }
         let mut options = options.clone();
@@ -701,7 +707,10 @@ impl Workspaces {
         args: &mut Vec<String>,
     ) -> Result<(), String> {
         match &self.providers {
-            Some(providers) => providers.list_connected(agent, env, args),
+            Some(providers) => {
+                self.local_models.trigger_if_stale();
+                providers.list_connected(agent, env, args)
+            }
             None => Ok(()),
         }
     }

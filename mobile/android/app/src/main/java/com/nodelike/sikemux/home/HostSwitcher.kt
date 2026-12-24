@@ -45,6 +45,7 @@ import com.nodelike.sikemux.design.PhoneIcons
 import com.nodelike.sikemux.design.SikemuxMotion
 import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.design.SikemuxTheme
+import com.nodelike.sikemux.design.StatusDot
 import com.nodelike.sikemux.haptics.LocalHaptics
 
 private val HOST_PILL_SHAPE = RoundedCornerShape(10.dp)

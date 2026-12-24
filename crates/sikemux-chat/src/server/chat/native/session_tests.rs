@@ -1,6 +1,7 @@
 use super::*;
 use sikemux_drivers::server::chat::native::process::{Lines, Process, Writer};
 use sikemux_drivers::server::chat::native::session::Opened;
+use std::sync::atomic::AtomicBool;
 
 struct PoisonBackend {
     sink: Sink,
@@ -232,7 +233,9 @@ impl<const OFFLINE: bool> Backend for UnknownModelKeyBackend<OFFLINE> {
                 ),
                 response: Some(json!({ "stopReason": "end_turn" })),
                 backoff: std::time::Duration::ZERO,
-                offline_if_repeated: OFFLINE,
+                reason: RestartReason::Catalog {
+                    offline_if_repeated: OFFLINE,
+                },
             },
         );
         Ok(())
@@ -700,6 +703,1614 @@ async fn steered_second_message_with_shown_stays_visible_in_order_without_duplic
         prompt_texts(&chat),
         vec!["first message", "second message", "third after turn end"]
     );
+
+    handle.abort();
+}
+
+struct MissingMcpBackend<const MIXED: bool> {
+    sink: Sink,
+}
+
+impl<const MIXED: bool> Backend for MissingMcpBackend<MIXED> {
+    type Reply = Value;
+
+    async fn start(
+        launch: &ChatLaunch,
+        _brief: Option<&str>,
+        sink: Sink,
+    ) -> Result<(Self, Opened), String> {
+        let session_id = launch
+            .resume_id
+            .clone()
+            .unwrap_or_else(|| "ses-mcp".to_owned());
+        Ok((
+            Self { sink },
+            Opened {
+                session_id,
+                capabilities: json!({}),
+                setup: json!({}),
+            },
+        ))
+    }
+
+    async fn prompt(&mut self, turn: u64, _prompt: Prompt) -> Result<(), String> {
+        let end = if MIXED {
+            TurnEnd::CompletedAndRebind(json!({ "stopReason": "end_turn" }))
+        } else {
+            TurnEnd::RestartSession {
+                failure: Failure::other(
+                    "Antigravity could not attach Sikemux's tools (sikemux-tools MCP preload failed). Try starting the chat again.",
+                ),
+                response: Some(json!({ "stopReason": "end_turn" })),
+                backoff: std::time::Duration::ZERO,
+                reason: RestartReason::MissingMcp,
+            }
+        };
+        self.sink.end_turn(turn, end);
+        Ok(())
+    }
+
+    fn steer(
+        &mut self,
+        _prompt: Prompt,
+    ) -> impl std::future::Future<Output = Result<Steered, String>> + Send + 'static {
+        std::future::ready(Ok(Steered::PromptRequired))
+    }
+
+    async fn cancel(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn set_permission_mode(&mut self, _mode: PermissionMode) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn set_config(&mut self, _config_id: &str, _value: &str) -> Result<Value, String> {
+        Ok(Value::Null)
+    }
+
+    async fn stop_task(&mut self, _task_id: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn rewind(&mut self, _message_id: &str) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    async fn closed(&self) -> String {
+        std::future::pending().await
+    }
+
+    fn pid(&self) -> u32 {
+        1
+    }
+
+    async fn release(self) -> Result<(Value, Released), String> {
+        Err("unused".into())
+    }
+
+    fn adopt(
+        _launch: &ChatLaunch,
+        _sink: Sink,
+        _state: Value,
+        _agent: (Process, Writer, Lines),
+    ) -> Result<Self, String> {
+        Err("unused".into())
+    }
+
+    fn responder(&self, _reply: Self::Reply) -> Respond {
+        Box::new(|_| {})
+    }
+}
+
+#[tokio::test]
+async fn missing_sikemux_tools_restarts_session_once_and_mixed_tool_turn_rebinds_silently() {
+    let launch = antigravity_launch();
+    let (chat, mut rx) = Chat::for_test(launch.clone(), true);
+
+    let tx = chat.clone();
+    tokio::spawn(async move {
+        let _ = tx.send(ChatCommand::Prompt {
+            message_id: Some("m-mcp".to_owned()),
+            text: "check agent status".to_owned(),
+            paths: Vec::new(),
+            context: Vec::new(),
+            shown: false,
+            whose: Whose::of(true),
+        });
+    });
+
+    // Pure missing-MCP turn restarts agy on the same session and replays the prompt once.
+    let first = run::<MissingMcpBackend<false>>(
+        chat.clone(),
+        launch.clone(),
+        &mut rx,
+        Begin::Start {
+            rebind: None,
+            notice: None,
+        },
+    )
+    .await
+    .expect("pure missing-MCP triggers rebind");
+    let rebind = match first {
+        Outcome::Rebind(rebind) => rebind,
+        _ => panic!("expected Outcome::Rebind on pure missing-MCP turn"),
+    };
+    assert_eq!(rebind.launch.resume_id, launch.resume_id);
+    assert!(rebind.mcp_restarted);
+    assert!(!rebind.catalog_restarted);
+    assert_eq!(
+        rebind.replay.as_ref().map(|r| r.text.as_str()),
+        Some("check agent status")
+    );
+
+    // Repeating missing-MCP after restart must NOT loop; it surfaces the failure cleanly.
+    let retry_launch = rebind.launch.clone();
+    let (done_tx, mut done_rx) = tokio::sync::oneshot::channel();
+    let chat_second = chat.clone();
+    let handle = tokio::spawn(async move {
+        let res = run::<MissingMcpBackend<false>>(
+            chat_second,
+            retry_launch,
+            &mut rx,
+            Begin::Start {
+                rebind: Some(rebind),
+                notice: None,
+            },
+        )
+        .await;
+        let _ = done_tx.send(res);
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if chat.retry_waits.load(Ordering::Acquire) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("second consecutive missing-MCP surfaces failure without looping");
+    handle.abort();
+    assert!(done_rx.try_recv().is_err());
+
+    // Mixed-tool turn completes cleanly without replaying AND silently rebinds agy for next turn.
+    let (mixed_chat, mut mixed_rx) = Chat::for_test(launch.clone(), true);
+    let tx_mixed = mixed_chat.clone();
+    tokio::spawn(async move {
+        let _ = tx_mixed.send(ChatCommand::Prompt {
+            message_id: Some("m-mixed".to_owned()),
+            text: "inspect files and message agent".to_owned(),
+            paths: Vec::new(),
+            context: Vec::new(),
+            shown: false,
+            whose: Whose::of(true),
+        });
+    });
+    let mixed = run::<MissingMcpBackend<true>>(
+        mixed_chat.clone(),
+        launch.clone(),
+        &mut mixed_rx,
+        Begin::Start {
+            rebind: None,
+            notice: None,
+        },
+    )
+    .await
+    .expect("mixed-tool missing-MCP turn returns silent rebind");
+    let mixed_rebind = match mixed {
+        Outcome::Rebind(rebind) => rebind,
+        _ => panic!("expected silent Outcome::Rebind after mixed-tool missing-MCP turn"),
+    };
+    assert_eq!(mixed_rebind.launch.resume_id, launch.resume_id);
+    assert!(
+        mixed_rebind.replay.is_none(),
+        "must not replay a turn that already ran built-in tools"
+    );
+    assert!(mixed_rebind.notice.is_none());
+    assert!(!mixed_chat.prompted());
+    assert!(!mixed_chat.retry_waits.load(Ordering::Acquire));
+}
+
+struct SignInThenOkBackend<const ALWAYS_FAIL: bool> {
+    sink: Sink,
+}
+
+impl<const ALWAYS_FAIL: bool> Backend for SignInThenOkBackend<ALWAYS_FAIL> {
+    type Reply = Value;
+
+    async fn start(
+        launch: &ChatLaunch,
+        _brief: Option<&str>,
+        sink: Sink,
+    ) -> Result<(Self, Opened), String> {
+        let session_id = launch
+            .resume_id
+            .clone()
+            .unwrap_or_else(|| "ses-auth".to_owned());
+        Ok((
+            Self { sink },
+            Opened {
+                session_id,
+                capabilities: json!({}),
+                setup: json!({}),
+            },
+        ))
+    }
+
+    async fn prompt(&mut self, turn: u64, _prompt: Prompt) -> Result<(), String> {
+        let end = if ALWAYS_FAIL {
+            TurnEnd::Failed {
+                failure: Failure::sign_in("Authentication required"),
+                response: None,
+            }
+        } else {
+            TurnEnd::Completed(json!({ "stopReason": "end_turn" }))
+        };
+        self.sink.end_turn(turn, end);
+        Ok(())
+    }
+
+    fn steer(
+        &mut self,
+        _prompt: Prompt,
+    ) -> impl std::future::Future<Output = Result<Steered, String>> + Send + 'static {
+        std::future::ready(Ok(Steered::PromptRequired))
+    }
+
+    async fn cancel(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn set_permission_mode(&mut self, _mode: PermissionMode) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn set_config(&mut self, _config_id: &str, _value: &str) -> Result<Value, String> {
+        Ok(Value::Null)
+    }
+
+    async fn stop_task(&mut self, _task_id: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn rewind(&mut self, _message_id: &str) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    async fn closed(&self) -> String {
+        std::future::pending().await
+    }
+
+    fn pid(&self) -> u32 {
+        1
+    }
+
+    async fn release(self) -> Result<(Value, Released), String> {
+        Err("unused".into())
+    }
+
+    fn adopt(
+        _launch: &ChatLaunch,
+        _sink: Sink,
+        _state: Value,
+        _agent: (Process, Writer, Lines),
+    ) -> Result<Self, String> {
+        Err("unused".into())
+    }
+
+    fn responder(&self, _reply: Self::Reply) -> Respond {
+        Box::new(|_| {})
+    }
+}
+
+#[tokio::test]
+async fn unknown_model_key_followed_by_transient_sign_in_recovers_without_killing_chat() {
+    let launch = antigravity_launch();
+    let (chat, mut rx) = Chat::for_test(launch.clone(), true);
+
+    let tx = chat.clone();
+    tokio::spawn(async move {
+        let _ = tx.send(ChatCommand::Prompt {
+            message_id: Some("m-wake".to_owned()),
+            text: "scheduled wake trigger".to_owned(),
+            paths: Vec::new(),
+            context: Vec::new(),
+            shown: false,
+            whose: Whose::of(false),
+        });
+    });
+
+    // Step 1: unknown model key triggers a catalog restart preserving the session.
+    let first = run::<UnknownModelKeyBackend<true>>(
+        chat.clone(),
+        launch.clone(),
+        &mut rx,
+        Begin::Start {
+            rebind: None,
+            notice: None,
+        },
+    )
+    .await
+    .expect("catalog restart rebinds");
+    let rebind1 = match first {
+        Outcome::Rebind(rebind) => rebind,
+        _ => panic!("expected Outcome::Rebind after unknown model key"),
+    };
+    assert!(rebind1.catalog_restarted);
+    assert!(!rebind1.signed_in_again);
+
+    // Step 2: replayed prompt hits transient ACP -32000 Authentication required -> rebinds once.
+    let second = run::<SignInThenOkBackend<true>>(
+        chat.clone(),
+        rebind1.launch.clone(),
+        &mut rx,
+        Begin::Start {
+            rebind: Some(rebind1),
+            notice: None,
+        },
+    )
+    .await
+    .expect("transient sign-in triggers one rebind");
+    let rebind2 = match second {
+        Outcome::Rebind(rebind) => rebind,
+        _ => panic!("expected Outcome::Rebind on transient -32000"),
+    };
+    assert!(rebind2.signed_in_again);
+    assert!(rebind2.catalog_restarted);
+    assert_eq!(rebind2.launch.resume_id, launch.resume_id);
+    assert_eq!(
+        rebind2.replay.as_ref().map(|r| r.text.as_str()),
+        Some("scheduled wake trigger")
+    );
+
+    // Step 3: replayed prompt succeeds on the refreshed process without losing the chat.
+    let third_launch = rebind2.launch.clone();
+    let chat_third = chat.clone();
+    let handle = tokio::spawn(async move {
+        let _ = run::<SignInThenOkBackend<false>>(
+            chat_third,
+            third_launch,
+            &mut rx,
+            Begin::Start {
+                rebind: Some(rebind2),
+                notice: None,
+            },
+        )
+        .await;
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if chat.has_answered() && !chat.prompted() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("replayed trigger completes cleanly after recovery");
+    assert!(!chat.retry_waits.load(Ordering::Acquire));
+    handle.abort();
+}
+
+struct EmptyCatalogBackend;
+
+impl Backend for EmptyCatalogBackend {
+    type Reply = Value;
+
+    async fn start(
+        launch: &ChatLaunch,
+        _brief: Option<&str>,
+        _sink: Sink,
+    ) -> Result<(Self, Opened), String> {
+        let session_id = launch
+            .resume_id
+            .clone()
+            .unwrap_or_else(|| "ses-empty".to_owned());
+        Ok((
+            Self,
+            Opened {
+                session_id,
+                capabilities: json!({}),
+                setup: json!({
+                    "configOptions": [{
+                        "id": "mode",
+                        "currentValue": "default",
+                        "options": [{ "value": "default", "name": "Default" }]
+                    }]
+                }),
+            },
+        ))
+    }
+
+    async fn prompt(&mut self, _turn: u64, _prompt: Prompt) -> Result<(), String> {
+        panic!(
+            "prompt must not be sent into an empty-catalog Antigravity process before rebinding"
+        );
+    }
+
+    fn steer(
+        &mut self,
+        _prompt: Prompt,
+    ) -> impl std::future::Future<Output = Result<Steered, String>> + Send + 'static {
+        std::future::ready(Ok(Steered::PromptRequired))
+    }
+
+    async fn cancel(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn set_permission_mode(&mut self, _mode: PermissionMode) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn set_config(&mut self, _config_id: &str, _value: &str) -> Result<Value, String> {
+        Ok(Value::Null)
+    }
+
+    async fn stop_task(&mut self, _task_id: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn rewind(&mut self, _message_id: &str) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    async fn closed(&self) -> String {
+        std::future::pending().await
+    }
+
+    fn pid(&self) -> u32 {
+        1
+    }
+
+    async fn release(self) -> Result<(Value, Released), String> {
+        Err("unused".into())
+    }
+
+    fn adopt(
+        _launch: &ChatLaunch,
+        _sink: Sink,
+        _state: Value,
+        _agent: (Process, Writer, Lines),
+    ) -> Result<Self, String> {
+        Err("unused".into())
+    }
+
+    fn responder(&self, _reply: Self::Reply) -> Respond {
+        Box::new(|_| {})
+    }
+}
+
+#[tokio::test]
+async fn antigravity_prompt_rebinds_empty_catalog_process_before_sending() {
+    let launch = antigravity_launch();
+    let (chat, mut rx) = Chat::for_test(launch.clone(), true);
+
+    let tx = chat.clone();
+    tokio::spawn(async move {
+        let _ = tx.send(ChatCommand::Prompt {
+            message_id: Some("m-fresh".to_owned()),
+            text: "check status after wake".to_owned(),
+            paths: Vec::new(),
+            context: Vec::new(),
+            shown: false,
+            whose: Whose::of(true),
+        });
+    });
+
+    let outcome = run::<EmptyCatalogBackend>(
+        chat.clone(),
+        launch.clone(),
+        &mut rx,
+        Begin::Start {
+            rebind: None,
+            notice: None,
+        },
+    )
+    .await
+    .expect("empty-catalog prompt rebinds cleanly");
+
+    let rebind = match outcome {
+        Outcome::Rebind(rebind) => rebind,
+        _ => panic!("expected Outcome::Rebind when Antigravity started with empty model catalog"),
+    };
+    assert_eq!(rebind.launch.resume_id, launch.resume_id);
+    assert!(rebind.catalog_restarted);
+    assert_eq!(
+        rebind.replay.as_ref().map(|r| r.text.as_str()),
+        Some("check status after wake")
+    );
+}
+
+const RAW_NO_ROUTE_ERROR: &str = r#"agent executor error: generating and executing: request failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse": dial tcp [2001:4860:4844:400::]:443: connect: no route to host"#;
+
+#[derive(Clone)]
+enum ScriptedStep {
+    FailOther(&'static str),
+    FailNetwork(&'static str),
+    FailSignIn(&'static str),
+    ToolThenFailNetwork(&'static str),
+    Succeed(&'static str),
+}
+
+struct ScriptedState {
+    steps: std::sync::Mutex<std::collections::VecDeque<ScriptedStep>>,
+    prompts: std::sync::Mutex<Vec<Prompt>>,
+    cancels: std::sync::atomic::AtomicUsize,
+    reloadable: bool,
+}
+
+static SCRIPTED: std::sync::Mutex<Option<Arc<ScriptedState>>> = std::sync::Mutex::new(None);
+static SCRIPTED_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+struct ScriptedBackend {
+    sink: Sink,
+    state: Arc<ScriptedState>,
+}
+
+impl Backend for ScriptedBackend {
+    type Reply = Value;
+
+    async fn start(
+        _launch: &ChatLaunch,
+        _brief: Option<&str>,
+        sink: Sink,
+    ) -> Result<(Self, Opened), String> {
+        let state = SCRIPTED
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("SCRIPTED state installed");
+        Ok((
+            Self { sink, state },
+            Opened {
+                session_id: "ses-scripted".to_owned(),
+                capabilities: json!({}),
+                setup: json!({
+                    "configOptions": [
+                        {
+                            "id": "model",
+                            "category": "model",
+                            "currentValue": "gemini-4-neon",
+                            "options": [{ "value": "gemini-4-neon", "name": "Gemini 4 Neon" }]
+                        }
+                    ]
+                }),
+            },
+        ))
+    }
+
+    async fn prompt(&mut self, turn: u64, prompt: Prompt) -> Result<(), String> {
+        self.state.prompts.lock().unwrap().push(prompt);
+        let step = self
+            .state
+            .steps
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(ScriptedStep::Succeed("ok"));
+        let sink = self.sink.clone();
+        tokio::spawn(async move {
+            match step {
+                ScriptedStep::FailOther(msg) => {
+                    sink.end_turn(
+                        turn,
+                        TurnEnd::Failed {
+                            failure: Failure::other(msg),
+                            response: None,
+                        },
+                    );
+                }
+                ScriptedStep::FailNetwork(msg) => {
+                    sink.end_turn(
+                        turn,
+                        TurnEnd::Failed {
+                            failure: Failure::lost_connection(msg),
+                            response: None,
+                        },
+                    );
+                }
+                ScriptedStep::FailSignIn(msg) => {
+                    sink.end_turn(
+                        turn,
+                        TurnEnd::Failed {
+                            failure: Failure::sign_in(msg),
+                            response: None,
+                        },
+                    );
+                }
+                ScriptedStep::ToolThenFailNetwork(msg) => {
+                    sink.update(
+                        "ses-scripted",
+                        json!({
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": "tool-1",
+                            "name": "read_file",
+                            "title": "Read file",
+                            "status": "completed",
+                        }),
+                    );
+                    sink.end_turn(
+                        turn,
+                        TurnEnd::Failed {
+                            failure: Failure::lost_connection(msg),
+                            response: None,
+                        },
+                    );
+                }
+                ScriptedStep::Succeed(answer) => {
+                    sink.update(
+                        "ses-scripted",
+                        json!({
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": { "type": "text", "text": answer }
+                        }),
+                    );
+                    sink.end_turn(turn, TurnEnd::Completed(turn_answer(StopReason::EndTurn)));
+                }
+            }
+        });
+        Ok(())
+    }
+
+    fn steer(
+        &mut self,
+        _prompt: Prompt,
+    ) -> impl std::future::Future<Output = Result<Steered, String>> + Send + 'static {
+        std::future::ready(Ok(Steered::PromptRequired))
+    }
+
+    async fn cancel(&mut self) -> Result<(), String> {
+        self.state
+            .cancels
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Ok(())
+    }
+
+    async fn set_permission_mode(&mut self, _mode: PermissionMode) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn set_config(&mut self, _config_id: &str, _value: &str) -> Result<Value, String> {
+        Ok(Value::Null)
+    }
+
+    async fn stop_task(&mut self, _task_id: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn rewind(&mut self, _message_id: &str) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    fn reloadable(&self) -> bool {
+        self.state.reloadable
+    }
+
+    async fn closed(&self) -> String {
+        std::future::pending().await
+    }
+
+    fn pid(&self) -> u32 {
+        1
+    }
+
+    async fn release(self) -> Result<(Value, Released), String> {
+        Err("unused".into())
+    }
+
+    fn adopt(
+        _launch: &ChatLaunch,
+        _sink: Sink,
+        _state: Value,
+        _agent: (Process, Writer, Lines),
+    ) -> Result<Self, String> {
+        Err("unused".into())
+    }
+
+    fn responder(&self, _reply: Self::Reply) -> Respond {
+        Box::new(|_| {})
+    }
+}
+
+fn install_scripted(steps: Vec<ScriptedStep>, reloadable: bool) -> Arc<ScriptedState> {
+    let state = Arc::new(ScriptedState {
+        steps: std::sync::Mutex::new(steps.into()),
+        prompts: std::sync::Mutex::new(Vec::new()),
+        cancels: std::sync::atomic::AtomicUsize::new(0),
+        reloadable,
+    });
+    *SCRIPTED.lock().unwrap() = Some(state.clone());
+    state
+}
+
+#[tokio::test]
+async fn transient_network_failure_auto_retries_and_recovers() {
+    let _guard = SCRIPTED_LOCK.lock().await;
+    let state = install_scripted(
+        vec![
+            ScriptedStep::FailOther(RAW_NO_ROUTE_ERROR),
+            ScriptedStep::FailOther(RAW_NO_ROUTE_ERROR),
+            ScriptedStep::Succeed("recovered after route flap"),
+        ],
+        true,
+    );
+    let launch = antigravity_launch();
+    let (chat, mut rx) = Chat::for_test(launch.clone(), false);
+    chat.set_network_retry_policy(NetworkRetryPolicy {
+        delays: vec![std::time::Duration::from_millis(10)],
+        max_window: std::time::Duration::from_secs(10),
+        max_attempts: None,
+    });
+    let chat_run = chat.clone();
+    let handle = tokio::spawn(async move {
+        run::<ScriptedBackend>(
+            chat_run,
+            launch,
+            &mut rx,
+            Begin::Start {
+                rebind: None,
+                notice: None,
+            },
+        )
+        .await
+    });
+
+    let _ = chat.send(ChatCommand::Prompt {
+        message_id: Some("m1".to_owned()),
+        text: "fix the bug".to_owned(),
+        paths: Vec::new(),
+        context: Vec::new(),
+        shown: false,
+        whose: Whose::PERSON,
+    });
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if chat.feed.last_answer().as_deref() == Some("recovered after route flap")
+                && !chat.prompted()
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("turn must automatically retry and recover");
+
+    assert!(!chat.offline_failed.load(Ordering::Acquire));
+    assert!(!chat.retry_waits.load(Ordering::Acquire));
+    assert_eq!(chat.feed.reconnecting(), None);
+
+    let prompts = state.prompts.lock().unwrap().clone();
+    assert_eq!(prompts.len(), 3);
+    assert_eq!(prompts[0].text, "fix the bug");
+    assert!(!prompts[0].resent);
+    assert_eq!(prompts[1].text, "fix the bug");
+    assert!(prompts[1].resent);
+    assert_eq!(prompts[2].text, "fix the bug");
+    assert!(prompts[2].resent);
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn mid_turn_network_drop_after_tool_call_retries_with_carry_on_prompt() {
+    let _guard = SCRIPTED_LOCK.lock().await;
+    let state = install_scripted(
+        vec![
+            ScriptedStep::ToolThenFailNetwork(RAW_NO_ROUTE_ERROR),
+            ScriptedStep::Succeed("continued cleanly"),
+        ],
+        true,
+    );
+    let launch = antigravity_launch();
+    let (chat, mut rx) = Chat::for_test(launch.clone(), false);
+    chat.set_network_retry_policy(NetworkRetryPolicy {
+        delays: vec![std::time::Duration::from_millis(10)],
+        max_window: std::time::Duration::from_secs(10),
+        max_attempts: None,
+    });
+    let chat_run = chat.clone();
+    let handle = tokio::spawn(async move {
+        run::<ScriptedBackend>(
+            chat_run,
+            launch,
+            &mut rx,
+            Begin::Start {
+                rebind: None,
+                notice: None,
+            },
+        )
+        .await
+    });
+
+    let _ = chat.send(ChatCommand::Prompt {
+        message_id: Some("m1".to_owned()),
+        text: "run tool then finish".to_owned(),
+        paths: Vec::new(),
+        context: Vec::new(),
+        shown: false,
+        whose: Whose::PERSON,
+    });
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if chat.feed.last_answer().as_deref() == Some("continued cleanly") && !chat.prompted() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("mid-turn drop must auto-retry with carry-on prompt");
+
+    let prompts = state.prompts.lock().unwrap().clone();
+    assert_eq!(prompts.len(), 2);
+    assert_eq!(prompts[0].text, "run tool then finish");
+    assert!(prompts[1].resent);
+    assert!(
+        prompts[1]
+            .text
+            .contains("The connection to the model provider dropped"),
+        "expected carry-on prompt after tool call, got: {}",
+        prompts[1].text
+    );
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn user_cancel_aborts_scheduled_network_retry_immediately() {
+    let _guard = SCRIPTED_LOCK.lock().await;
+    let state = install_scripted(
+        vec![
+            ScriptedStep::FailNetwork(RAW_NO_ROUTE_ERROR),
+            ScriptedStep::Succeed("must never run"),
+        ],
+        true,
+    );
+    let launch = antigravity_launch();
+    let (chat, mut rx) = Chat::for_test(launch.clone(), false);
+    chat.set_network_retry_policy(NetworkRetryPolicy {
+        delays: vec![std::time::Duration::from_secs(30)],
+        max_window: std::time::Duration::from_secs(600),
+        max_attempts: None,
+    });
+    let chat_run = chat.clone();
+    let handle = tokio::spawn(async move {
+        run::<ScriptedBackend>(
+            chat_run,
+            launch,
+            &mut rx,
+            Begin::Start {
+                rebind: None,
+                notice: None,
+            },
+        )
+        .await
+    });
+
+    let _ = chat.send(ChatCommand::Prompt {
+        message_id: Some("m1".to_owned()),
+        text: "will be cancelled".to_owned(),
+        paths: Vec::new(),
+        context: Vec::new(),
+        shown: false,
+        whose: Whose::PERSON,
+    });
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if chat.feed.reconnecting() == Some(1) && chat.offline_failed.load(Ordering::Acquire) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("scheduled network retry must report reconnecting attempt 1");
+
+    let _ = chat.send(ChatCommand::Cancel);
+    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        loop {
+            if !chat.prompted() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("Cancel must stop a scheduled network retry immediately");
+
+    assert!(!chat.offline_failed.load(Ordering::Acquire));
+    assert_eq!(chat.feed.reconnecting(), None);
+    assert_eq!(state.prompts.lock().unwrap().len(), 1);
+    assert_eq!(state.cancels.load(Ordering::Acquire), 0);
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn retry_failed_wakes_sleeping_network_retry_early() {
+    let _guard = SCRIPTED_LOCK.lock().await;
+    let state = install_scripted(
+        vec![
+            ScriptedStep::FailNetwork(RAW_NO_ROUTE_ERROR),
+            ScriptedStep::Succeed("woke on online"),
+        ],
+        true,
+    );
+    let launch = antigravity_launch();
+    let (chat, mut rx) = Chat::for_test(launch.clone(), false);
+    chat.set_network_retry_policy(NetworkRetryPolicy {
+        delays: vec![std::time::Duration::from_secs(30)],
+        max_window: std::time::Duration::from_secs(600),
+        max_attempts: None,
+    });
+    let chat_run = chat.clone();
+    let handle = tokio::spawn(async move {
+        run::<ScriptedBackend>(
+            chat_run,
+            launch,
+            &mut rx,
+            Begin::Start {
+                rebind: None,
+                notice: None,
+            },
+        )
+        .await
+    });
+
+    let _ = chat.send(ChatCommand::Prompt {
+        message_id: Some("m1".to_owned()),
+        text: "wake me when online".to_owned(),
+        paths: Vec::new(),
+        context: Vec::new(),
+        shown: false,
+        whose: Whose::PERSON,
+    });
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if chat.offline_failed.load(Ordering::Acquire) && chat.feed.reconnecting() == Some(1) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("chat must enter network retry wait");
+
+    let _ = chat.send(ChatCommand::RetryFailed);
+    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        loop {
+            if chat.feed.last_answer().as_deref() == Some("woke on online") && !chat.prompted() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("RetryFailed must wake sleeping network retry immediately");
+
+    assert_eq!(state.prompts.lock().unwrap().len(), 2);
+    assert!(!chat.offline_failed.load(Ordering::Acquire));
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn non_network_failures_do_not_auto_retry() {
+    let _guard = SCRIPTED_LOCK.lock().await;
+    for step in [
+        ScriptedStep::FailOther(
+            "INVALID_ARGUMENT (code 400): Request contains an invalid argument",
+        ),
+        ScriptedStep::FailSignIn("401 Unauthorized: sign in again"),
+    ] {
+        let state = install_scripted(vec![step, ScriptedStep::Succeed("must not run")], false);
+        let launch = antigravity_launch();
+        let (chat, mut rx) = Chat::for_test(launch.clone(), false);
+        chat.set_network_retry_policy(NetworkRetryPolicy {
+            delays: vec![std::time::Duration::from_millis(5)],
+            max_window: std::time::Duration::from_secs(10),
+            max_attempts: None,
+        });
+        let chat_run = chat.clone();
+        let handle = tokio::spawn(async move {
+            run::<ScriptedBackend>(
+                chat_run,
+                launch,
+                &mut rx,
+                Begin::Start {
+                    rebind: None,
+                    notice: None,
+                },
+            )
+            .await
+        });
+
+        let _ = chat.send(ChatCommand::Prompt {
+            message_id: Some("m1".to_owned()),
+            text: "do not retry".to_owned(),
+            paths: Vec::new(),
+            context: Vec::new(),
+            shown: false,
+            whose: Whose::PERSON,
+        });
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if !chat.prompted()
+                    && chat.feed.settled()
+                    && !state.prompts.lock().unwrap().is_empty()
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("non-network failure must end turn without auto-retry");
+
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        assert_eq!(state.prompts.lock().unwrap().len(), 1);
+        assert!(!chat.offline_failed.load(Ordering::Acquire));
+        assert_eq!(chat.feed.reconnecting(), None);
+
+        handle.abort();
+    }
+}
+
+#[tokio::test]
+async fn exhausted_network_retries_surface_failure_and_keep_manual_retry() {
+    let _guard = SCRIPTED_LOCK.lock().await;
+    let state = install_scripted(
+        vec![
+            ScriptedStep::FailOther(RAW_NO_ROUTE_ERROR),
+            ScriptedStep::FailOther(RAW_NO_ROUTE_ERROR),
+            ScriptedStep::FailOther(RAW_NO_ROUTE_ERROR),
+        ],
+        true,
+    );
+    let launch = antigravity_launch();
+    let (chat, mut rx) = Chat::for_test(launch.clone(), false);
+    chat.set_network_retry_policy(NetworkRetryPolicy {
+        delays: vec![std::time::Duration::from_millis(5)],
+        max_window: std::time::Duration::from_secs(10),
+        max_attempts: Some(2),
+    });
+    let chat_run = chat.clone();
+    let handle = tokio::spawn(async move {
+        run::<ScriptedBackend>(
+            chat_run,
+            launch,
+            &mut rx,
+            Begin::Start {
+                rebind: None,
+                notice: None,
+            },
+        )
+        .await
+    });
+
+    let _ = chat.send(ChatCommand::Prompt {
+        message_id: Some("m1".to_owned()),
+        text: "still offline".to_owned(),
+        paths: Vec::new(),
+        context: Vec::new(),
+        shown: false,
+        whose: Whose::PERSON,
+    });
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if !chat.prompted() && chat.retry_waits.load(Ordering::Acquire) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("exhausted network retries must surface failure with retry_waits");
+
+    assert_eq!(state.prompts.lock().unwrap().len(), 3);
+    assert!(chat.offline_failed.load(Ordering::Acquire));
+    assert!(chat.retry_waits.load(Ordering::Acquire));
+    assert_eq!(chat.feed.reconnecting(), None);
+
+    handle.abort();
+}
+
+struct CompactGuardedBackend {
+    sink: Sink,
+    turn_active: Arc<AtomicBool>,
+    finish_gate: Arc<tokio::sync::Notify>,
+}
+
+impl Backend for CompactGuardedBackend {
+    type Reply = Value;
+
+    async fn start(
+        launch: &ChatLaunch,
+        _brief: Option<&str>,
+        sink: Sink,
+    ) -> Result<(Self, Opened), String> {
+        Ok((
+            Self {
+                sink,
+                turn_active: Arc::new(AtomicBool::new(false)),
+                finish_gate: Arc::new(tokio::sync::Notify::new()),
+            },
+            Opened {
+                session_id: launch
+                    .resume_id
+                    .clone()
+                    .unwrap_or_else(|| "ses-compact".to_owned()),
+                capabilities: json!({}),
+                setup: json!({}),
+            },
+        ))
+    }
+
+    async fn prompt(&mut self, turn: u64, _prompt: Prompt) -> Result<(), String> {
+        self.turn_active.store(true, Ordering::Release);
+        // Simulate mid-turn token usage crossing the 150K Antigravity cap while tools run.
+        self.sink.context_window(1_000_000);
+        self.sink.called(160_000);
+        let sink = self.sink.clone();
+        let active = self.turn_active.clone();
+        let gate = self.finish_gate.clone();
+        tokio::spawn(async move {
+            gate.notified().await;
+            active.store(false, Ordering::Release);
+            sink.end_turn(
+                turn,
+                TurnEnd::Completed(json!({ "stopReason": "end_turn" })),
+            );
+        });
+        Ok(())
+    }
+
+    async fn compact(&mut self) -> Result<(), String> {
+        assert!(
+            !self.turn_active.load(Ordering::Acquire),
+            "backend.compact() must never be called while a turn is active"
+        );
+        self.sink.compacted(25_000);
+        self.sink.compaction_over();
+        Ok(())
+    }
+
+    fn steer(
+        &mut self,
+        _prompt: Prompt,
+    ) -> impl std::future::Future<Output = Result<Steered, String>> + Send + 'static {
+        std::future::ready(Ok(Steered::PromptRequired))
+    }
+
+    async fn cancel(&mut self) -> Result<(), String> {
+        self.finish_gate.notify_one();
+        Ok(())
+    }
+
+    async fn set_permission_mode(&mut self, _mode: PermissionMode) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn set_config(&mut self, _config_id: &str, _value: &str) -> Result<Value, String> {
+        Ok(Value::Null)
+    }
+
+    async fn stop_task(&mut self, _task_id: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn rewind(&mut self, _message_id: &str) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    async fn closed(&self) -> String {
+        std::future::pending().await
+    }
+
+    fn pid(&self) -> u32 {
+        1
+    }
+
+    async fn release(self) -> Result<(Value, Released), String> {
+        Err("unused".into())
+    }
+
+    fn adopt(
+        _launch: &ChatLaunch,
+        _sink: Sink,
+        _state: Value,
+        _agent: (Process, Writer, Lines),
+    ) -> Result<Self, String> {
+        Err("unused".into())
+    }
+
+    fn responder(&self, _reply: Self::Reply) -> Respond {
+        Box::new(|_| {})
+    }
+}
+
+#[tokio::test]
+async fn compact_command_never_runs_mid_turn_and_runs_cleanly_once_idle() {
+    let launch = antigravity_launch();
+    let (chat, mut rx) = Chat::for_test(launch.clone(), true);
+    let chat_run = chat.clone();
+    let handle = tokio::spawn(async move {
+        run::<CompactGuardedBackend>(
+            chat_run,
+            launch,
+            &mut rx,
+            Begin::Start {
+                rebind: None,
+                notice: None,
+            },
+        )
+        .await
+    });
+
+    let question = "So when are we getting the next nightly?";
+    let _ = chat.send(ChatCommand::Prompt {
+        message_id: Some("m-nightly".to_owned()),
+        text: question.to_owned(),
+        paths: Vec::new(),
+        context: Vec::new(),
+        shown: false,
+        whose: Whose::PERSON,
+    });
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if chat.prompted() && chat.meter.context() == 160_000 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("turn started and reported 160K usage");
+
+    // Even if a Compact command arrives mid-turn, session loop must reject it and leave the turn intact.
+    let _ = chat.send(ChatCommand::Compact);
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(chat.working(), "turn must still be active");
+    assert!(
+        !chat.meter.is_compacted(),
+        "mid-turn compact command must not have compacted the active turn"
+    );
+    assert!(
+        !chat.meter.compacting(),
+        "mid-turn compact command must clear compacting wake lock"
+    );
+
+    // Finish the active turn cleanly, then compact once idle.
+    let _ = chat.send(ChatCommand::Cancel);
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if !chat.working() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("turn finished idle");
+
+    assert_eq!(
+        chat.feed.persons_words(4_000, 1_500),
+        vec![question.to_owned()],
+        "latest person question must be preserved for post-turn compaction"
+    );
+
+    let _ = chat.send(ChatCommand::Compact);
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if chat.meter.is_compacted() && chat.meter.context() == 25_000 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("idle compact command ran once the turn finished");
+
+    handle.abort();
+}
+
+struct AsyncCompactBackend {
+    sink: Sink,
+    events: Arc<std::sync::Mutex<Vec<String>>>,
+    compact_started: Arc<tokio::sync::Notify>,
+    compact_release: Arc<tokio::sync::Notify>,
+    compacting: Arc<AtomicBool>,
+}
+
+type AsyncCompactHarness = (
+    Arc<std::sync::Mutex<Vec<String>>>,
+    Arc<tokio::sync::Notify>,
+    Arc<tokio::sync::Notify>,
+);
+
+static ASYNC_COMPACT_HARNESS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, AsyncCompactHarness>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+impl Backend for AsyncCompactBackend {
+    type Reply = ();
+
+    async fn start(
+        launch: &ChatLaunch,
+        _instructions: Option<&str>,
+        sink: Sink,
+    ) -> Result<(Self, Opened), String> {
+        let (events, compact_started, compact_release) = ASYNC_COMPACT_HARNESS
+            .lock()
+            .unwrap()
+            .get(&launch.agent_id)
+            .cloned()
+            .expect("test harness installed");
+        Ok((
+            Self {
+                sink,
+                events,
+                compact_started,
+                compact_release,
+                compacting: Arc::new(AtomicBool::new(false)),
+            },
+            Opened {
+                session_id: launch
+                    .resume_id
+                    .clone()
+                    .unwrap_or_else(|| "ses-async-compact".to_owned()),
+                capabilities: json!({}),
+                setup: json!({}),
+            },
+        ))
+    }
+
+    async fn prompt(&mut self, turn: u64, prompt: Prompt) -> Result<(), String> {
+        assert!(
+            !self.compacting.load(Ordering::Acquire),
+            "backend.prompt() must wait until in-flight compaction completes"
+        );
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("prompt:{}", prompt.text));
+        self.sink.end_turn(
+            turn,
+            TurnEnd::Completed(json!({ "stopReason": "end_turn" })),
+        );
+        Ok(())
+    }
+
+    async fn compact(&mut self) -> Result<(), String> {
+        self.compacting.store(true, Ordering::Release);
+        self.events.lock().unwrap().push("compact:start".to_owned());
+        self.compact_started.notify_waiters();
+        let sink = self.sink.clone();
+        let events = self.events.clone();
+        let release = self.compact_release.clone();
+        let compacting = self.compacting.clone();
+        tokio::spawn(async move {
+            release.notified().await;
+            compacting.store(false, Ordering::Release);
+            events.lock().unwrap().push("compact:done".to_owned());
+            sink.compacted(25_000);
+            sink.compaction_over();
+        });
+        Ok(())
+    }
+
+    fn steer(
+        &mut self,
+        _prompt: Prompt,
+    ) -> impl std::future::Future<Output = Result<Steered, String>> + Send + 'static {
+        std::future::ready(Ok(Steered::PromptRequired))
+    }
+
+    async fn cancel(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn set_permission_mode(&mut self, _mode: PermissionMode) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn set_config(&mut self, _config_id: &str, _value: &str) -> Result<Value, String> {
+        Ok(Value::Null)
+    }
+
+    async fn stop_task(&mut self, _task_id: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn rewind(&mut self, _message_id: &str) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    async fn closed(&self) -> String {
+        std::future::pending().await
+    }
+
+    fn pid(&self) -> u32 {
+        1
+    }
+
+    async fn release(self) -> Result<(Value, Released), String> {
+        Err("unused".into())
+    }
+
+    fn adopt(
+        _launch: &ChatLaunch,
+        _sink: Sink,
+        _state: Value,
+        _agent: (Process, Writer, Lines),
+    ) -> Result<Self, String> {
+        Err("unused".into())
+    }
+
+    fn responder(&self, _reply: Self::Reply) -> Respond {
+        Box::new(|_| {})
+    }
+}
+
+#[tokio::test]
+async fn prompt_during_background_compaction_waits_for_compaction_and_delivers_message() {
+    let events = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let compact_started = Arc::new(tokio::sync::Notify::new());
+    let compact_release = Arc::new(tokio::sync::Notify::new());
+    let mut launch = antigravity_launch();
+    launch.agent_id = "agent-async-compact-wait".to_owned();
+    ASYNC_COMPACT_HARNESS.lock().unwrap().insert(
+        launch.agent_id.clone(),
+        (
+            events.clone(),
+            compact_started.clone(),
+            compact_release.clone(),
+        ),
+    );
+
+    let (chat, mut rx) = Chat::for_test(launch.clone(), true);
+    let chat_run = chat.clone();
+    let handle = tokio::spawn(async move {
+        run::<AsyncCompactBackend>(
+            chat_run,
+            launch,
+            &mut rx,
+            Begin::Start {
+                rebind: None,
+                notice: None,
+            },
+        )
+        .await
+    });
+
+    // Simulate background idle/over-cap compaction starting while idle.
+    let started = compact_started.notified();
+    tokio::pin!(started);
+    started.as_mut().enable();
+    cap::summarising(&chat);
+    let _ = chat.send(ChatCommand::Compact);
+    tokio::time::timeout(std::time::Duration::from_secs(2), started)
+        .await
+        .expect("background compaction started");
+
+    // User sends a message while compaction is still running.
+    let question = "Status on the passkey work";
+    let _ = chat.send(ChatCommand::Prompt {
+        message_id: Some("m-passkey".to_owned()),
+        text: question.to_owned(),
+        paths: Vec::new(),
+        context: Vec::new(),
+        shown: false,
+        whose: Whose::PERSON,
+    });
+
+    // Prompt must wait until compaction finishes rather than racing with it.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec!["compact:start".to_owned()],
+        "prompt must not be dispatched while compaction is still running"
+    );
+
+    // Finish compaction; the waiting user message must now be delivered cleanly.
+    compact_release.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if events.lock().unwrap().len() == 3 && !chat.working() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("prompt delivered after compaction finished");
+
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![
+            "compact:start".to_owned(),
+            "compact:done".to_owned(),
+            format!("prompt:{question}"),
+        ]
+    );
+    assert!(!chat.meter.compacting());
+    assert!(chat.meter.is_compacted());
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn queued_compact_ahead_of_user_prompt_skips_compaction_and_delivers_prompt() {
+    let events = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let compact_started = Arc::new(tokio::sync::Notify::new());
+    let compact_release = Arc::new(tokio::sync::Notify::new());
+    let mut launch = antigravity_launch();
+    launch.agent_id = "agent-async-compact-skip".to_owned();
+    ASYNC_COMPACT_HARNESS.lock().unwrap().insert(
+        launch.agent_id.clone(),
+        (
+            events.clone(),
+            compact_started.clone(),
+            compact_release.clone(),
+        ),
+    );
+
+    let (chat, mut rx) = Chat::for_test(launch.clone(), true);
+
+    // Queue Compact right ahead of a user Prompt before the loop drains commands.
+    cap::summarising(&chat);
+    let _ = chat.send(ChatCommand::Compact);
+    let question = "Status on the passkey work";
+    let _ = chat.send(ChatCommand::Prompt {
+        message_id: Some("m-passkey-2".to_owned()),
+        text: question.to_owned(),
+        paths: Vec::new(),
+        context: Vec::new(),
+        shown: false,
+        whose: Whose::PERSON,
+    });
+
+    let chat_run = chat.clone();
+    let handle = tokio::spawn(async move {
+        run::<AsyncCompactBackend>(
+            chat_run,
+            launch,
+            &mut rx,
+            Begin::Start {
+                rebind: None,
+                notice: None,
+            },
+        )
+        .await
+    });
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if !events.lock().unwrap().is_empty() && !chat.working() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("user prompt delivered without waiting on skipped compaction");
+
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![format!("prompt:{question}")],
+        "queued Compact ahead of a user Prompt must be skipped"
+    );
+    assert!(!chat.meter.compacting());
 
     handle.abort();
 }

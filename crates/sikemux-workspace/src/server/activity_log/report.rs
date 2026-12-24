@@ -8,6 +8,7 @@ use rusqlite::{params, Connection};
 
 use crate::launch::model_feed::Feed;
 
+use super::calibration::{self, ReportedCalibration};
 use super::context::{self, ReportedModelUse};
 use super::pricing::Prices;
 use super::{ActivityLog, DAY_MS};
@@ -39,6 +40,7 @@ pub struct ReportedDay {
     pub model_use: ReportedModelUse,
     pub ask_outcomes: BTreeMap<String, ReportedAskOutcomes>,
     pub attention: ReportedAttention,
+    pub calibration: BTreeMap<String, ReportedCalibration>,
 }
 
 #[derive(Default, Debug, PartialEq)]
@@ -221,6 +223,10 @@ fn days_between(
 
     for (day, model_use) in context::reported(db, first, end)? {
         day_at(&mut days, day * DAY_MS).model_use = model_use;
+    }
+
+    for (day, calibration) in calibration::reported(db, first, end)? {
+        day_at(&mut days, day * DAY_MS).calibration = calibration;
     }
 
     let mut statement = db.prepare(

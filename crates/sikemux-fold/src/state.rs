@@ -102,6 +102,8 @@ pub(crate) struct Row {
     pub(crate) stream: Option<Stream>,
     /// The agent's turn ended with it, rather than being stopped or failing.
     pub(crate) finished: bool,
+    /// The person stopped the agent's turn at it.
+    pub(crate) stopped: bool,
     pub(crate) sides: Vec<Side>,
     /// Opened since the last flush, so it goes out whole.
     pub(crate) fresh: bool,
@@ -151,6 +153,7 @@ impl Row {
             sent_context: Vec::new(),
             stream: None,
             finished: false,
+            stopped: false,
             sides: Vec::new(),
             fresh: true,
             parts: Vec::new(),

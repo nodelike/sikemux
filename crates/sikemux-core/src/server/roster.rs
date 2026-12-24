@@ -813,7 +813,7 @@ pub(crate) async fn move_account(
                 let kind = crate::agent_catalog::agent(&target.cli);
                 if let Some(kind) = kind.filter(|kind| kind.accounts_by_hand) {
                     return Err(format!(
-                        "only the person moves {}'s chats to another account",
+                        "only the person moves {}'s running chats to another account (provider policy). Sikemux already shows the person its own one-tap move card when another account has headroom, so do not raise a duplicate ask to the person — decide internally instead (switch model/cli, spawn fresh if another account has headroom for that model, or wait)",
                         kind.label
                     ));
                 }
@@ -913,6 +913,28 @@ fn closable(
     if orphan {
         return Ok(target);
     }
+    if super::chief::is_project_chief_of(core, caller, &target.agent_id, &target.project)
+        && !super::chief::is_chief(core, &target.agent_id)
+        && target.agent_id != caller
+    {
+        if let Some(card) =
+            super::board::agent_card(core, &target.agent_id).filter(|card| card.trigger.is_some())
+        {
+            return match kept_from_chief(core, &target.agent_id, &card) {
+                None => Ok(target),
+                Some(why) => {
+                    let name = target
+                        .name
+                        .as_deref()
+                        .map(super::names::at_name)
+                        .unwrap_or_else(|| target.agent_id.clone());
+                    Err(format!(
+                        "{name} {why}, so closing it is not yours to do yet"
+                    ))
+                }
+            };
+        }
+    }
     let name = target
         .name
         .as_deref()
@@ -921,6 +943,95 @@ fn closable(
     Err(format!(
         "{name} is not one you started, so Sikemux closes it once it is finished"
     ))
+}
+
+fn kept_from_chief(
+    core: &Core,
+    agent_id: &str,
+    card: &super::board::Summary,
+) -> Option<&'static str> {
+    let agent = core.workspaces().agent(agent_id)?;
+    if agent.terminal {
+        return Some("is a terminal agent");
+    }
+    if core.seen().viewed(agent_id) {
+        return Some("is on screen right now");
+    }
+    if super::goals::has_live_page(core, agent_id) {
+        return Some("has a live browser tab on its desk");
+    }
+    if core.harness().questions.has_open(agent_id)
+        || core.harness().questions.has_open_about(agent_id)
+        || core.agent_vault().has_open_for(agent_id)
+        || core.bug_reports().has_open_for(agent_id)
+    {
+        return Some("has an open request waiting on the person");
+    }
+    let now = core.agent_now(agent_id);
+    if now.working_or_starting() || now.at_work() || now.waits_on_something() {
+        return Some("is still working or waiting");
+    }
+    let worktree_reason = || match agent
+        .worktree
+        .as_ref()
+        .and_then(super::finished::worktree_issue)
+    {
+        Some(super::finished::WorktreeIssue::Uncommitted) => Some("has uncommitted changes"),
+        Some(super::finished::WorktreeIssue::Unlanded) => Some("has unlanded changes"),
+        None => None,
+    };
+    if let Some(turn) = super::turn_state::now(core, agent_id) {
+        if !matches!(
+            turn.state,
+            sikemux_view::turn::TurnPhase::Done
+                | sikemux_view::turn::TurnPhase::Stopped
+                | sikemux_view::turn::TurnPhase::Failed
+        ) || turn.call.is_some()
+        {
+            return Some("is not finished");
+        }
+        match turn.done.as_ref().map(|done| done.changes) {
+            Some(sikemux_view::turn::WorkAt::Uncommitted) => {
+                return Some("has uncommitted changes");
+            }
+            Some(sikemux_view::turn::WorkAt::Committed)
+                if super::finished::work_left(core, &agent, &turn).is_none() =>
+            {
+                return Some("has unlanded changes");
+            }
+            Some(sikemux_view::turn::WorkAt::Committed | sikemux_view::turn::WorkAt::Landed) => {
+                if agent
+                    .worktree
+                    .as_ref()
+                    .and_then(super::finished::worktree_issue)
+                    == Some(super::finished::WorktreeIssue::Uncommitted)
+                {
+                    return Some("has uncommitted changes");
+                }
+            }
+            _ => {
+                if let Some(reason) = worktree_reason() {
+                    return Some(reason);
+                }
+            }
+        }
+    } else if !card.done && !card.dropped {
+        return Some("is not finished");
+    } else if let Some(reason) = worktree_reason() {
+        return Some(reason);
+    }
+    if super::spawn::held_work(core, agent_id).is_some() {
+        return Some("has work queued to land or push");
+    }
+    if core.triggers().count(agent_id) > 0 || super::finished::runs(core, agent_id) {
+        return Some("still has an active trigger or process");
+    }
+    if core.seen().person_at(agent_id).is_some_and(|wrote| {
+        sikemux_process::clock::epoch_ms().saturating_sub(wrote) < super::finished::PERSON_KEEPS_MS
+    }) {
+        return Some("was written to by the person recently");
+    }
+    None
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

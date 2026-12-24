@@ -27,8 +27,8 @@ use sikemux_process::sync::Locked;
 use manifest::{Manifest, Tool};
 use sikemux_core::cli::manifest::GATEWAY_CALL;
 use sikemux_core::cli::protocol::{
-    DESKTOP_CANCEL_METHOD, PLUGINS_CHANGED_METHOD, SETUP_OFFER, SIM_CANCEL_METHOD,
-    SIM_OFFERED_METHOD, TOOLS_MANIFEST_METHOD,
+    ADVISOR_OFFERED_METHOD, DESKTOP_CANCEL_METHOD, PLUGINS_CHANGED_METHOD, SETUP_OFFER,
+    SIM_CANCEL_METHOD, SIM_OFFERED_METHOD, TOOLS_MANIFEST_METHOD,
 };
 
 const LATEST_PROTOCOL_VERSION: &str = "2025-11-25";
@@ -59,13 +59,28 @@ pub fn run(gateway: bool, omit_instructions: bool) -> i32 {
     };
     watch_parent();
     let simulator = (!omit_instructions).then(|| simulator_offered(&agent_id));
-    let resources = std::env::current_dir()
-        .is_ok_and(|cwd| sikemux_core::tasks::config::names_resources_near(&cwd));
+    let advisor = (!omit_instructions).then(|| advisor_offered(&agent_id));
+    let cwd = std::env::current_dir().ok();
+    let resources = cwd
+        .as_deref()
+        .is_some_and(sikemux_core::tasks::config::names_resources_near);
+    let git = cwd.as_deref().is_some_and(has_git_near);
     serve(
-        Arc::new(Offer::new(simulator, resources, gateway, omit_instructions)),
+        Arc::new(Offer::new(
+            simulator,
+            advisor,
+            resources,
+            git,
+            gateway,
+            omit_instructions,
+        )),
         agent_id,
     );
     0
+}
+
+fn has_git_near(cwd: &std::path::Path) -> bool {
+    cwd.ancestors().any(|dir| dir.join(".git").exists())
 }
 
 /// The app decides whether this agent gets the simulator tools, for chats it
@@ -78,6 +93,21 @@ fn simulator_offered_within(agent_id: &str, timeout: Duration) -> bool {
     harness::call_within(
         agent_id,
         SIM_OFFERED_METHOD,
+        &json!({}),
+        timeout,
+        Duration::ZERO,
+    )
+    .is_ok_and(|answer| answer.get("offered") == Some(&Value::Bool(true)))
+}
+
+fn advisor_offered(agent_id: &str) -> bool {
+    advisor_offered_within(agent_id, OFFER_TIMEOUT)
+}
+
+fn advisor_offered_within(agent_id: &str, timeout: Duration) -> bool {
+    harness::call_within(
+        agent_id,
+        ADVISOR_OFFERED_METHOD,
         &json!({}),
         timeout,
         Duration::ZERO,
@@ -126,8 +156,11 @@ fn watch_parent() {}
 /// out a restart and asks again.
 struct Offer {
     simulator: Mutex<Option<bool>>,
+    advisor: Mutex<Option<bool>>,
     /// The agent's project names things only one agent uses at a time.
     resources: bool,
+    /// The agent's workspace is inside a Git repository.
+    git: bool,
     gateway: bool,
     omit_instructions: bool,
     built: Mutex<Arc<Manifest>>,
@@ -147,16 +180,22 @@ struct Offer {
 impl Offer {
     fn new(
         simulator: Option<bool>,
+        advisor: Option<bool>,
         resources: bool,
+        git: bool,
         gateway: bool,
         omit_instructions: bool,
     ) -> Self {
         let built = Manifest::load()
             .with_resources(resources)
+            .with_git(git)
+            .with_advisor(advisor.unwrap_or(false))
             .offering(simulator.unwrap_or(false));
         Self {
             simulator: Mutex::new(simulator),
+            advisor: Mutex::new(advisor),
             resources,
+            git,
             gateway,
             omit_instructions,
             told_guide: Mutex::default(),
@@ -167,6 +206,18 @@ impl Offer {
             setup: AtomicBool::new(false),
             guide_news: Mutex::default(),
         }
+    }
+
+    fn rebuild_built(&self) {
+        let simulator = self.simulator.locked().unwrap_or(false);
+        let advisor = self.advisor.locked().unwrap_or(false);
+        let built = Manifest::load()
+            .with_resources(self.resources)
+            .with_git(self.git)
+            .with_advisor(advisor)
+            .offering(simulator);
+        *self.built.locked() = Arc::new(built);
+        *self.served.locked() = None;
     }
 
     fn resolve_simulator(&self, check: &dyn Fn() -> bool) -> bool {
@@ -181,11 +232,24 @@ impl Offer {
         *slot = Some(offered);
         drop(slot);
         if offered {
-            let built = Manifest::load()
-                .with_resources(self.resources)
-                .offering(true);
-            *self.built.locked() = Arc::new(built);
-            *self.served.locked() = None;
+            self.rebuild_built();
+        }
+        offered
+    }
+
+    fn resolve_advisor(&self, check: &dyn Fn() -> bool) -> bool {
+        if let Some(offered) = *self.advisor.locked() {
+            return offered;
+        }
+        let offered = check();
+        let mut slot = self.advisor.locked();
+        if let Some(existing) = *slot {
+            return existing;
+        }
+        *slot = Some(offered);
+        drop(slot);
+        if offered {
+            self.rebuild_built();
         }
         offered
     }
@@ -204,7 +268,9 @@ impl Offer {
     fn with_mode(manifest: Manifest, plugins: Option<Vec<Tool>>, gateway: bool) -> Self {
         Self {
             simulator: Mutex::new(Some(true)),
+            advisor: Mutex::new(Some(false)),
             resources: false,
+            git: true,
             gateway,
             omit_instructions: false,
             built: Mutex::new(Arc::new(Manifest::load())),
@@ -232,7 +298,11 @@ impl Offer {
     fn ask_manifest(&self, relay: &Relay<'_>) -> Option<Manifest> {
         let answer = relay(TOOLS_MANIFEST_METHOD, &json!({})).ok()?;
         let simulator = self.simulator.locked().unwrap_or(false);
-        let served = Manifest::served(&answer)?.with_resources(self.resources);
+        let advisor = self.advisor.locked().unwrap_or(false);
+        let served = Manifest::served(&answer)?
+            .with_resources(self.resources)
+            .with_git(self.git)
+            .with_advisor(advisor);
         Some(served.offering(simulator))
     }
 
@@ -359,6 +429,8 @@ struct Relays {
     list_quick: Box<Relay<'static>>,
     simulator: Box<dyn Fn() -> bool + Send + Sync>,
     simulator_fast: Box<dyn Fn() -> bool + Send + Sync>,
+    advisor: Box<dyn Fn() -> bool + Send + Sync>,
+    advisor_fast: Box<dyn Fn() -> bool + Send + Sync>,
 }
 
 impl Relays {
@@ -367,6 +439,8 @@ impl Relays {
         let list_id = agent_id.clone();
         let sim_id = agent_id.clone();
         let sim_fast_id = agent_id.clone();
+        let advisor_id = agent_id.clone();
+        let advisor_fast_id = agent_id.clone();
         Self {
             patient: Box::new(move |method: &str, params: &Value| {
                 harness::call(&agent_id, method, params)
@@ -386,6 +460,10 @@ impl Relays {
             simulator: Box::new(move || simulator_offered(&sim_id)),
             simulator_fast: Box::new(move || {
                 simulator_offered_within(&sim_fast_id, FAST_LIST_TIMEOUT)
+            }),
+            advisor: Box::new(move || advisor_offered(&advisor_id)),
+            advisor_fast: Box::new(move || {
+                advisor_offered_within(&advisor_fast_id, FAST_LIST_TIMEOUT)
             }),
         }
     }
@@ -418,6 +496,7 @@ fn serve(offer: Arc<Offer>, agent_id: String) {
                         let (offer, relays) = (Arc::clone(&offer), Arc::clone(&relays));
                         std::thread::spawn(move || {
                             offer.resolve_simulator(&*relays.simulator);
+                            offer.resolve_advisor(&*relays.advisor);
                             watch(&offer, &*relays.patient, &*relays.quick);
                         });
                     }
@@ -456,6 +535,7 @@ fn serve(offer: Arc<Offer>, agent_id: String) {
                 std::thread::spawn(move || {
                     let tools = if offer.omit_instructions && !offer.gateway {
                         offer.resolve_simulator(&*relays.simulator_fast);
+                        offer.resolve_advisor(&*relays.advisor_fast);
                         list(&offer, &*relays.list_quick)
                     } else {
                         list(&offer, &*relays.quick)
@@ -471,7 +551,7 @@ fn serve(offer: Arc<Offer>, agent_id: String) {
                 let (offer, relays, calls) =
                     (Arc::clone(&offer), Arc::clone(&relays), Arc::clone(&calls));
                 let manifest = offer.manifest();
-                let (track_name, track_args) = if offer.gateway && name == GATEWAY_CALL {
+                let (track_name, track_args) = if name == GATEWAY_CALL {
                     gateway_target(&arguments)
                         .map(|(inner, args)| (inner, std::borrow::Cow::Owned(args)))
                         .unwrap_or((name.as_str(), std::borrow::Cow::Borrowed(&arguments)))
@@ -814,7 +894,7 @@ fn call_by_deadline(
     name: String,
     arguments: Value,
 ) -> Value {
-    let label = if offer.gateway && name == GATEWAY_CALL {
+    let label = if name == GATEWAY_CALL {
         gateway_target(&arguments)
             .map(|(inner, _)| inner.to_owned())
             .unwrap_or_else(|| name.clone())
@@ -850,26 +930,26 @@ fn call(
     name: &str,
     arguments: &Value,
 ) -> Value {
-    if offer.gateway {
+    if offer.gateway || name == GATEWAY_CALL {
         return call_gateway(offer, quick, patient, name, arguments);
     }
     if name == offer.manifest().guide_name() {
-        if let Some(tool_name) = arguments
-            .get("tool")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-        {
-            let manifest = offer.built_in(quick);
-            let plugins = offer.plugin_tools(quick);
-            let setup = offer.setup.load(Ordering::Relaxed);
-            return match manifest.tool_schema_text(&plugins, setup, tool_name) {
-                Ok(schema) => content(vec![text(&bound::bounded_text(&schema))], false),
-                Err(message) => content(vec![text(&bound::bounded_text(&message))], true),
-            };
+        let has_lookup = arguments.as_object().is_some_and(|obj| {
+            ["tool", "connector", "query"].iter().any(|key| {
+                obj.get(*key)
+                    .and_then(Value::as_str)
+                    .is_some_and(|val| !val.trim().is_empty())
+            })
+        });
+        if has_lookup {
+            return call_gateway(offer, quick, patient, name, arguments);
         }
         let topic = arguments.get("topic").and_then(Value::as_str);
         return match offer.manifest().guide_text(topic) {
+            Ok(guide) if topic == Some(SETUP_OFFER) => {
+                offer.setup.swap(true, Ordering::Relaxed);
+                content(vec![text(&bound::bounded_text(guide))], false)
+            }
             Ok(guide) => content(vec![text(&bound::bounded_text(guide))], false),
             Err(message) => invalid(&message),
         };

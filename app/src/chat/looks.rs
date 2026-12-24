@@ -55,8 +55,6 @@ pub(super) struct Looks {
     pub(super) scale: Rc<Cell<f32>>,
     pub(super) line: Hsla,
     pub(super) bubble: Hsla,
-    /// The bubble an agent's question to the person sits in.
-    pub(super) asked: Hsla,
     pub(super) quiet: Hsla,
     pub(super) faint: Hsla,
     pub(super) ink: Hsla,
@@ -121,8 +119,6 @@ pub(super) struct Tints {
     pub(super) deleted_ground: Hsla,
     pub(super) added_mark: Hsla,
     pub(super) deleted_mark: Hsla,
-    pub(super) spine: Hsla,
-    pub(super) tick: Hsla,
     /// The ground and border under a diff or what a command printed, and the printed text.
     pub(super) sunken: Hsla,
     pub(super) well_border: Hsla,
@@ -166,8 +162,6 @@ impl Tints {
                 a: 0.26,
                 ..t.git_deleted
             },
-            spine: t.tree_spine,
-            tick: t.tree_tick,
             sunken: t.surface_sunken,
             well_border: t.border,
             printed: t.text_secondary,
@@ -275,6 +269,17 @@ impl Looks {
                     })
                 },
             )),
+            file_chip: Some(Rc::new({
+                let (bench, agent, files) = (bench.clone(), agent.clone(), files.clone());
+                move |name: &str, kind, size, cx: &mut App| {
+                    let (bench, agent, files) = (bench.clone(), agent.clone(), files.clone());
+                    let pressed: gpui_transcript::OnFile =
+                        Rc::new(move |name, kind, press, window, cx| {
+                            files::pressed(&agent, &files, &bench, (name, kind, press), window, cx)
+                        });
+                    Some(super::path_chip::chip(name, kind, size, pressed, cx))
+                }
+            })),
             link_title: Some(Rc::new(|title, window, cx| {
                 crate::ui::tooltip(title)(window, cx)
             })),
@@ -314,6 +319,7 @@ impl Looks {
         };
         let user = Style {
             text_size: px(crate::theme::TEXT_MD),
+            fences: text.fences.clone().map(terminal_card::quoted),
             ..text.clone()
         };
         let text = Style {
@@ -343,7 +349,6 @@ impl Looks {
                     t.surface,
                 )
             },
-            asked: t.surface_composer,
             quiet: t.text_tertiary,
             faint: t.text_disabled,
             ink: t.text_primary,

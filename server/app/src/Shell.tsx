@@ -1,5 +1,5 @@
 import logo from "../../../brand/mark/mark-purple.svg";
-import { useUser } from "@clerk/react";
+import { useAppUser } from "./auth/context.tsx";
 import type { Org, OrgRole, TeamAccess } from "@sikemux/protocol";
 import {
   IconCreditCard,
@@ -47,6 +47,9 @@ const ORG_ICONS: Record<OrgPage, ReactNode> = {
 const YOU_ARE: Record<OrgRole, string> = {
   owner: "You're an owner",
   admin: "You're an admin",
+  project_manager: "You're a project manager",
+  member: "You're a member",
+  guest: "You're a guest",
   user: "You're a member",
 };
 
@@ -78,7 +81,7 @@ export function Shell({
   offered: boolean;
   children: ReactNode;
 }) {
-  const { user } = useUser();
+  const { user } = useAppUser();
   const starting = path === START;
   const items = starting
     ? []

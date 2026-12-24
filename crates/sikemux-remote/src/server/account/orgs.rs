@@ -2,21 +2,430 @@
 //! orgs.changed when they change, and the host reads them again then and each time its live
 //! connection comes back.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use reqwest::Method;
+use aws_lc_rs::signature::{UnparsedPublicKey, ED25519};
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
+use base64::Engine;
+use reqwest::{Method, StatusCode};
+use serde::{Deserialize, Serialize};
+use sikemux_corekit::join::{TrustedKeys, CLOCK_SKEW_SECS};
 use sikemux_view::device::{AccountOrg, OrgRole};
 
-use super::api::host_send_any;
-use super::{folder, kept, profile};
+use super::api::host_send_any_on;
+use super::{folder_for, kept, profile, server_config};
 use crate::accounts::protocol::{self, OrgMembership, OrgMemberships, OrgPlan, OrgRuleAdding};
+use crate::server::registry::ServerContext;
 use crate::server::remote_state::RemoteParts;
 use crate::server::Core;
 
 const FILE: &str = "orgs.json";
+const POLICY_FILE: &str = "orgs-policy.json";
 const PATH: &str = "/v1/account/orgs";
 const LOGO_PREFIX: &str = "org-logo-";
+const POLICY_SIGNING_DOMAIN: &str = "sikemux-org-policy|v1|";
+const ENV_POLICY_PUBLIC_KEY: &str = "SIKEMUX_ORG_POLICY_PUBLIC_KEY";
+const ENV_POLICY_PUBLIC_KEYS: &str = "SIKEMUX_ORG_POLICY_PUBLIC_KEYS";
+/// Default offline grace TTL for cached org policies when the server is unreachable (24 hours).
+pub const DEFAULT_OFFLINE_GRACE_SECS: i64 = 24 * 60 * 60;
+
+/// Org-supplied autonomy policy fields cached alongside `orgs.json` so policy enforcement stays
+/// O(1), verifies Ed25519 signatures on load, and can fail closed when tampered or stale offline.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgAutonomyPolicyRecord {
+    pub org_id: String,
+    pub org_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub yolo_mode: Option<String>,
+    #[serde(default)]
+    pub enforce_fail_closed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_autonomous_shell_risk: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_cli_providers: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_mode_policy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_egress_domains: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_version: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issued_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offline_grace_secs: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_key_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_signature: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub synced_at: Option<i64>,
+}
+
+/// Configured Ed25519 public keys used to verify signed org policy envelopes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PolicySigningKeys {
+    pub by_org_id: HashMap<String, [u8; 32]>,
+    pub by_key_id: HashMap<String, [u8; 32]>,
+    pub default_key: Option<[u8; 32]>,
+    /// When true, unsigned policies are rejected as tampered even when `policy_signature` is absent.
+    pub require_signed: bool,
+}
+
+impl PolicySigningKeys {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_default_key(mut self, key: [u8; 32]) -> Self {
+        self.default_key = Some(key);
+        self
+    }
+
+    pub fn with_key_id(mut self, key_id: impl Into<String>, key: [u8; 32]) -> Self {
+        self.by_key_id.insert(key_id.into(), key);
+        self
+    }
+
+    pub fn with_org_key(mut self, org_id: impl Into<String>, key: [u8; 32]) -> Self {
+        self.by_org_id.insert(org_id.into(), key);
+        self
+    }
+
+    pub fn require_signed(mut self, required: bool) -> Self {
+        self.require_signed = required;
+        self
+    }
+
+    pub fn has_explicit_key_for_org(&self, org_id: &str) -> bool {
+        self.require_signed
+            || self.default_key.is_some()
+            || self.by_org_id.contains_key(org_id)
+            || !self.by_key_id.is_empty()
+    }
+
+    fn resolve(&self, org_id: &str, key_id: Option<&str>) -> Option<[u8; 32]> {
+        if let Some(key) = self.by_org_id.get(org_id) {
+            return Some(*key);
+        }
+        if let Some(id) = key_id.map(str::trim).filter(|id| !id.is_empty()) {
+            if let Some(key) = self.by_key_id.get(id) {
+                return Some(*key);
+            }
+        }
+        self.default_key
+    }
+}
+
+/// Outcome of verifying an `OrgAutonomyPolicyRecord`'s Ed25519 signature and offline freshness.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PolicyVerification {
+    /// Policy signature verified and policy is within validity and offline grace bounds.
+    Valid,
+    /// Policy is unsigned and no signing key is required for this org/host.
+    UnsignedAllowed,
+    /// Signature failed verification, required signature was missing, version rolled back, or
+    /// cached policy file was corrupt. Always forces fail-closed clamping.
+    Tampered { reason: String },
+    /// Signed policy expired or exceeded the offline grace TTL while unreachable.
+    /// Forces fail-closed clamping when `enforce_fail_closed` is true.
+    Stale { reason: String },
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CanonicalPolicyPayload<'a> {
+    allowed_cli_providers: Option<&'a [String]>,
+    allowed_egress_domains: &'a [String],
+    auto_mode_policy: Option<&'a str>,
+    egress_mode: Option<&'a str>,
+    enforce_fail_closed: bool,
+    expires_at: Option<i64>,
+    issued_at: Option<i64>,
+    key_id: Option<&'a str>,
+    max_autonomous_shell_risk: Option<&'a str>,
+    offline_grace_secs: Option<i64>,
+    org_id: &'a str,
+    policy_version: Option<u64>,
+    updated_at: Option<&'a str>,
+    yolo_mode: Option<&'a str>,
+}
+
+/// Builds the exact domain-separated canonical bytes signed with Ed25519 for an org policy.
+///
+/// Format: `"sikemux-org-policy|v1|"` followed by compact UTF-8 JSON with keys strictly sorted
+/// alphabetically: `allowedCliProviders`, `allowedEgressDomains`, `autoModePolicy`, `egressMode`,
+/// `enforceFailClosed`, `expiresAt`, `issuedAt`, `keyId`, `maxAutonomousShellRisk`,
+/// `offlineGraceSecs`, `orgId`, `policyVersion`, `updatedAt`, `yoloMode`.
+pub fn canonical_policy_payload(record: &OrgAutonomyPolicyRecord) -> Vec<u8> {
+    let payload = CanonicalPolicyPayload {
+        allowed_cli_providers: record.allowed_cli_providers.as_deref(),
+        allowed_egress_domains: &record.allowed_egress_domains,
+        auto_mode_policy: record.auto_mode_policy.as_deref(),
+        egress_mode: record.egress_mode.as_deref(),
+        enforce_fail_closed: record.enforce_fail_closed,
+        expires_at: record.expires_at,
+        issued_at: record.issued_at,
+        key_id: record.policy_key_id.as_deref(),
+        max_autonomous_shell_risk: record.max_autonomous_shell_risk.as_deref(),
+        offline_grace_secs: record.offline_grace_secs,
+        org_id: &record.org_id,
+        policy_version: record.policy_version,
+        updated_at: record.updated_at.as_deref(),
+        yolo_mode: record.yolo_mode.as_deref(),
+    };
+    let mut bytes = POLICY_SIGNING_DOMAIN.as_bytes().to_vec();
+    if let Ok(json) = serde_json::to_vec(&payload) {
+        bytes.extend_from_slice(&json);
+    }
+    bytes
+}
+
+fn decode_fixed_bytes<const N: usize>(raw: &str) -> Option<[u8; N]> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.len() == N * 2 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if let Ok(decoded) = hex::decode(trimmed) {
+            if let Ok(arr) = decoded.try_into() {
+                return Some(arr);
+            }
+        }
+    }
+    for engine in [&STANDARD, &STANDARD_NO_PAD, &URL_SAFE, &URL_SAFE_NO_PAD] {
+        if let Ok(decoded) = engine.decode(trimmed) {
+            if let Ok(arr) = decoded.try_into() {
+                return Some(arr);
+            }
+        }
+    }
+    None
+}
+
+fn now_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|dur| i64::try_from(dur.as_secs()).ok())
+        .unwrap_or(0)
+}
+
+/// Verifies `record`'s Ed25519 signature (when present or required) and checks expiry and offline
+/// grace staleness at `now_secs`.
+pub fn verify_policy_record(
+    record: &OrgAutonomyPolicyRecord,
+    keys: Option<&PolicySigningKeys>,
+    reachable: bool,
+    now_secs: i64,
+) -> PolicyVerification {
+    let sig_text = record
+        .policy_signature
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let key_id = record
+        .policy_key_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+
+    let requires_sig =
+        keys.is_some_and(|configured| configured.has_explicit_key_for_org(&record.org_id));
+
+    let signed = match sig_text {
+        Some(raw_sig) => {
+            let Some(signature) = decode_fixed_bytes::<64>(raw_sig) else {
+                return PolicyVerification::Tampered {
+                    reason: "policy signature is malformed".into(),
+                };
+            };
+            let public_key = keys
+                .and_then(|configured| configured.resolve(&record.org_id, key_id))
+                .or_else(|| {
+                    let id = key_id?;
+                    TrustedKeys::for_this_build().get(id).copied()
+                });
+            let Some(public_key) = public_key else {
+                return PolicyVerification::Tampered {
+                    reason: match key_id {
+                        Some(id) => format!("unknown policy signing key \"{id}\""),
+                        None => "no trusted public key configured to verify signed policy".into(),
+                    },
+                };
+            };
+            let message = canonical_policy_payload(record);
+            if UnparsedPublicKey::new(&ED25519, &public_key)
+                .verify(&message, &signature)
+                .is_err()
+            {
+                return PolicyVerification::Tampered {
+                    reason: "Ed25519 policy signature verification failed".into(),
+                };
+            }
+            true
+        }
+        None => {
+            if requires_sig {
+                return PolicyVerification::Tampered {
+                    reason: "org policy is missing required Ed25519 signature".into(),
+                };
+            }
+            false
+        }
+    };
+
+    if let Some(issued_at) = record.issued_at {
+        if issued_at > now_secs.saturating_add(CLOCK_SKEW_SECS) {
+            return PolicyVerification::Stale {
+                reason: "policy issuedAt is in the future".into(),
+            };
+        }
+    }
+    if let Some(expires_at) = record.expires_at {
+        if now_secs > expires_at.saturating_add(CLOCK_SKEW_SECS) {
+            return PolicyVerification::Stale {
+                reason: "signed policy has expired".into(),
+            };
+        }
+    }
+
+    if !reachable {
+        let grace = record
+            .offline_grace_secs
+            .filter(|secs| *secs >= 0)
+            .unwrap_or(DEFAULT_OFFLINE_GRACE_SECS);
+        if signed {
+            if let Some(anchor) = record.synced_at.or(record.issued_at) {
+                if now_secs > anchor.saturating_add(grace) {
+                    return PolicyVerification::Stale {
+                        reason: format!(
+                            "offline past the {grace}s policy grace window without server refresh"
+                        ),
+                    };
+                }
+            }
+        } else if let Some(synced_at) = record.synced_at {
+            if now_secs > synced_at.saturating_add(grace) {
+                return PolicyVerification::Stale {
+                    reason: format!(
+                        "offline past the {grace}s policy grace window without server refresh"
+                    ),
+                };
+            }
+        }
+    }
+
+    if signed {
+        PolicyVerification::Valid
+    } else {
+        PolicyVerification::UnsignedAllowed
+    }
+}
+
+fn load_env_signing_keys() -> Option<PolicySigningKeys> {
+    let mut keys = PolicySigningKeys::new();
+    let mut configured = false;
+    if let Ok(raw) = std::env::var(ENV_POLICY_PUBLIC_KEY) {
+        if let Some(bytes) = decode_fixed_bytes::<32>(&raw) {
+            keys.default_key = Some(bytes);
+            configured = true;
+        }
+    }
+    if let Ok(raw) = std::env::var(ENV_POLICY_PUBLIC_KEYS) {
+        for entry in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let Some((label, value)) = entry.split_once('=') else {
+                continue;
+            };
+            let label = label.trim();
+            let Some(bytes) = decode_fixed_bytes::<32>(value) else {
+                continue;
+            };
+            if let Some(org_id) = label.strip_prefix("org:") {
+                if !org_id.is_empty() {
+                    keys.by_org_id.insert(org_id.to_owned(), bytes);
+                    configured = true;
+                }
+            } else if !label.is_empty() {
+                keys.by_key_id.insert(label.to_owned(), bytes);
+                configured = true;
+            }
+        }
+    }
+    configured.then_some(keys)
+}
+
+fn resolve_signing_keys_on(core: &Core, server: &ServerContext) -> Option<PolicySigningKeys> {
+    let mut keys = server.account.policy_signing_keys().unwrap_or_default();
+    let mut has_any = server.account.policy_signing_keys().is_some();
+
+    if let Some(env_keys) = load_env_signing_keys() {
+        if keys.default_key.is_none() {
+            keys.default_key = env_keys.default_key;
+        }
+        for (id, key) in env_keys.by_key_id {
+            keys.by_key_id.entry(id).or_insert(key);
+        }
+        for (org_id, key) in env_keys.by_org_id {
+            keys.by_org_id.entry(org_id).or_insert(key);
+        }
+        has_any = true;
+    }
+
+    if let Some((key_id, raw_key)) = server.policy_signing_key() {
+        if let Some(bytes) = decode_fixed_bytes::<32>(&raw_key) {
+            if let Some(id) = key_id.as_deref().map(str::trim).filter(|id| !id.is_empty()) {
+                keys.by_key_id.entry(id.to_owned()).or_insert(bytes);
+            }
+            if keys.default_key.is_none() {
+                keys.default_key = Some(bytes);
+            }
+            has_any = true;
+        }
+    }
+
+    if let Some(dir) = folder_for(core, server) {
+        let stored = server_config::read_sync(&dir);
+        if let Some(raw_key) = stored.policy_public_key.as_deref() {
+            if let Some(bytes) = decode_fixed_bytes::<32>(raw_key) {
+                if let Some(key_id) = stored
+                    .policy_key_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                {
+                    keys.by_key_id.entry(key_id.to_owned()).or_insert(bytes);
+                }
+                if keys.default_key.is_none() {
+                    keys.default_key = Some(bytes);
+                }
+                has_any = true;
+            }
+        }
+    }
+
+    has_any.then_some(keys)
+}
+
+#[derive(Serialize, Deserialize)]
+struct KeptPolicyFile {
+    user_id: String,
+    policies: Vec<OrgAutonomyPolicyRecord>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct KeptOrgsFile {
+    user_id: String,
+    answer: OrgMemberships,
+}
 
 fn is_logo_id(id: &str) -> bool {
     !id.is_empty()
@@ -38,17 +447,24 @@ pub async fn logo(dir: &Path, id: &str) -> Option<(&'static str, Vec<u8>)> {
     Some((profile::image_type(&bytes)?, bytes))
 }
 
-/// `user_id`'s orgs as clients are sent them; None while the account has not said.
-pub async fn read(dir: &Path, user_id: &str) -> Option<Vec<AccountOrg>> {
+/// `user_id`'s orgs on `server` as clients are sent them (with canonical `OrgRef` IDs);
+/// None while the account has not said.
+pub async fn read_for(
+    server: &ServerContext,
+    dir: &Path,
+    user_id: &str,
+) -> Option<Vec<AccountOrg>> {
     let kept = kept::read::<OrgMemberships>(dir, FILE, user_id).await?;
     let orgs = (kept.orgs.into_iter())
         .map(|org| AccountOrg {
-            id: org.id,
+            id: server.canonical_org_id(&org.id),
             name: org.name,
             role: match org.role {
                 protocol::OrgRole::Owner => OrgRole::Owner,
                 protocol::OrgRole::Admin => OrgRole::Admin,
-                protocol::OrgRole::User | protocol::OrgRole::Unknown => OrgRole::User,
+                protocol::OrgRole::ProjectManager => OrgRole::ProjectManager,
+                protocol::OrgRole::Member | protocol::OrgRole::User => OrgRole::Member,
+                protocol::OrgRole::Guest | protocol::OrgRole::Unknown => OrgRole::Guest,
             },
             active: org.plan == OrgPlan::Active && org.hidden != Some(true),
             preview: org.preview == Some(true),
@@ -83,8 +499,12 @@ impl Default for OrgPolicy {
 }
 
 /// `org_id`'s policy, or the default while this host has not heard it from the account.
+/// Routes strictly to the owning server via `ServerRegistry::for_org_str`.
 pub async fn policy(core: &Core, org_id: &str) -> OrgPolicy {
-    let (Some(owner), Some(dir)) = (core.remote().owner(), folder(core)) else {
+    let Some((server, raw_org_id)) = core.servers().for_org_str(org_id) else {
+        return OrgPolicy::default();
+    };
+    let (Some(owner), Some(dir)) = (server.remote.owner(), folder_for(core, &server)) else {
         return OrgPolicy::default();
     };
     let Some(kept) = kept::read::<OrgMemberships>(&dir, FILE, &owner).await else {
@@ -92,7 +512,7 @@ pub async fn policy(core: &Core, org_id: &str) -> OrgPolicy {
     };
     kept.orgs
         .into_iter()
-        .find(|org| org.id == org_id)
+        .find(|org| org.id == raw_org_id)
         .map_or_else(OrgPolicy::default, |org| OrgPolicy {
             admins_approve_rules: org.policy.rule_adding != OrgRuleAdding::EveryMember,
             asking: org.policy.asking,
@@ -100,7 +520,7 @@ pub async fn policy(core: &Core, org_id: &str) -> OrgPolicy {
         })
 }
 
-async fn sync_logos(core: &Core, dir: &Path, orgs: &[OrgMembership]) -> bool {
+async fn sync_logos_on(server: &ServerContext, dir: &Path, orgs: &[OrgMembership]) -> bool {
     let mut keep = HashSet::new();
     let mut changed = false;
     for org in orgs {
@@ -112,8 +532,8 @@ async fn sync_logos(core: &Core, dir: &Path, orgs: &[OrgMembership]) -> bool {
         if tokio::fs::metadata(&path).await.is_ok() {
             continue;
         }
-        let Ok(response) = host_send_any(
-            core,
+        let Ok(response) = host_send_any_on(
+            server,
             Method::GET,
             &format!("/v1/orgs/{}/logo", org.id),
             None,
@@ -158,13 +578,589 @@ async fn sync_logos(core: &Core, dir: &Path, orgs: &[OrgMembership]) -> bool {
     changed
 }
 
-/// Reads them again, then the vaults of the orgs they name.
+fn policy_field<'a>(
+    policy: Option<&'a serde_json::Value>,
+    org: &'a serde_json::Value,
+    camel: &str,
+    snake: &str,
+) -> Option<&'a serde_json::Value> {
+    policy
+        .and_then(|p| p.get(camel).or_else(|| p.get(snake)))
+        .or_else(|| org.get(camel).or_else(|| org.get(snake)))
+}
+
+fn extract_str(
+    policy: Option<&serde_json::Value>,
+    org: &serde_json::Value,
+    camel: &str,
+    snake: &str,
+) -> Option<String> {
+    policy_field(policy, org, camel, snake)
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+fn extract_i64(
+    policy: Option<&serde_json::Value>,
+    org: &serde_json::Value,
+    camel: &str,
+    snake: &str,
+) -> Option<i64> {
+    policy_field(policy, org, camel, snake).and_then(serde_json::Value::as_i64)
+}
+
+fn extract_u64(
+    policy: Option<&serde_json::Value>,
+    org: &serde_json::Value,
+    camel: &str,
+    snake: &str,
+) -> Option<u64> {
+    policy_field(policy, org, camel, snake).and_then(serde_json::Value::as_u64)
+}
+
+fn extract_string_list(
+    policy: Option<&serde_json::Value>,
+    org: &serde_json::Value,
+    camel: &str,
+    snake: &str,
+    lowercase: bool,
+) -> Option<Vec<String>> {
+    let value = policy_field(policy, org, camel, snake)?;
+    if value.is_null() {
+        return None;
+    }
+    let array = value.as_array()?;
+    let items = array
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(|item| {
+            if lowercase {
+                item.to_ascii_lowercase()
+            } else {
+                item.to_owned()
+            }
+        })
+        .collect();
+    Some(items)
+}
+
+fn extract_autonomy_policies(
+    raw: &serde_json::Value,
+    synced_at: Option<i64>,
+) -> Vec<OrgAutonomyPolicyRecord> {
+    let Some(orgs) = raw.get("orgs").and_then(serde_json::Value::as_array) else {
+        return Vec::new();
+    };
+    let mut records = Vec::new();
+    for org in orgs {
+        let Some(org_id) = org.get("id").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let org_name = org
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(org_id)
+            .to_owned();
+        let policy = org.get("policy");
+        let yolo_mode = extract_str(policy, org, "yoloMode", "yolo_mode");
+        let enforce_fail_closed =
+            policy_field(policy, org, "enforceFailClosed", "enforce_fail_closed")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+        let max_autonomous_shell_risk = extract_str(
+            policy,
+            org,
+            "maxAutonomousShellRisk",
+            "max_autonomous_shell_risk",
+        );
+        let allowed_cli_providers = extract_string_list(
+            policy,
+            org,
+            "allowedCliProviders",
+            "allowed_cli_providers",
+            true,
+        );
+        let auto_mode_policy = extract_str(policy, org, "autoModePolicy", "auto_mode_policy");
+        let egress_mode = extract_str(policy, org, "egressMode", "egress_mode");
+        let allowed_egress_domains = extract_string_list(
+            policy,
+            org,
+            "allowedEgressDomains",
+            "allowed_egress_domains",
+            true,
+        )
+        .unwrap_or_default();
+        let policy_version = extract_u64(policy, org, "policyVersion", "policy_version");
+        let updated_at = extract_str(policy, org, "updatedAt", "updated_at");
+        let issued_at = extract_i64(policy, org, "issuedAt", "issued_at");
+        let expires_at = extract_i64(policy, org, "expiresAt", "expires_at");
+        let offline_grace_secs = extract_i64(policy, org, "offlineGraceSecs", "offline_grace_secs");
+        let policy_key_id = extract_str(policy, org, "policyKeyId", "policy_key_id")
+            .or_else(|| extract_str(policy, org, "keyId", "key_id"));
+        let policy_signature = extract_str(policy, org, "policySignature", "policy_signature")
+            .or_else(|| extract_str(policy, org, "signature", "signature"));
+
+        let has_policy_fields = yolo_mode.is_some()
+            || enforce_fail_closed
+            || max_autonomous_shell_risk.is_some()
+            || allowed_cli_providers.is_some()
+            || auto_mode_policy.is_some()
+            || egress_mode.is_some()
+            || !allowed_egress_domains.is_empty()
+            || policy_version.is_some()
+            || policy_signature.is_some();
+
+        if has_policy_fields {
+            records.push(OrgAutonomyPolicyRecord {
+                org_id: org_id.to_owned(),
+                org_name,
+                yolo_mode,
+                enforce_fail_closed,
+                max_autonomous_shell_risk,
+                allowed_cli_providers,
+                auto_mode_policy,
+                egress_mode,
+                allowed_egress_domains,
+                policy_version,
+                updated_at,
+                issued_at,
+                expires_at,
+                offline_grace_secs,
+                policy_key_id,
+                policy_signature,
+                synced_at,
+            });
+        }
+    }
+    records
+}
+
+enum PolicyReadOutcome {
+    Missing,
+    Loaded(HashMap<String, OrgAutonomyPolicyRecord>),
+    Corrupt,
+}
+
+fn read_autonomy_policies_sync(dir: &Path, user_id: &str) -> PolicyReadOutcome {
+    let path = dir.join(POLICY_FILE);
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return PolicyReadOutcome::Missing;
+        }
+        Err(_) => return PolicyReadOutcome::Corrupt,
+    };
+    let Ok(kept) = serde_json::from_slice::<serde_json::Value>(&bytes)
+        .and_then(serde_json::from_value::<KeptPolicyFile>)
+    else {
+        return PolicyReadOutcome::Corrupt;
+    };
+    if kept.user_id != user_id {
+        return PolicyReadOutcome::Missing;
+    }
+    let map = kept
+        .policies
+        .into_iter()
+        .map(|record| (record.org_id.clone(), record))
+        .collect();
+    PolicyReadOutcome::Loaded(map)
+}
+
+fn autonomy_policy_on(
+    core: &Core,
+    server: &ServerContext,
+    raw_org_id: &str,
+) -> (Option<OrgAutonomyPolicyRecord>, bool) {
+    let reachable = server.account.orgs_policy_reachable();
+    if let Some(record) = server.account.cached_autonomy_policy(raw_org_id) {
+        return (record, reachable);
+    }
+    if let (Some(owner), Some(dir)) = (server.remote.owner(), folder_for(core, server)) {
+        match read_autonomy_policies_sync(&dir, &owner) {
+            PolicyReadOutcome::Loaded(map) => {
+                let found = map.get(raw_org_id).cloned();
+                server.account.set_orgs_policy_corrupt(false);
+                server.account.set_autonomy_policies(map);
+                return (found, reachable);
+            }
+            PolicyReadOutcome::Missing => {
+                server.account.set_orgs_policy_corrupt(false);
+                server.account.set_autonomy_policies(HashMap::new());
+                return (None, reachable);
+            }
+            PolicyReadOutcome::Corrupt => {
+                server.account.set_orgs_policy_corrupt(true);
+                server.account.set_autonomy_policies(HashMap::new());
+                return (None, reachable);
+            }
+        }
+    }
+    (None, reachable)
+}
+
+/// Returns the cached autonomy policy record for `org_id` and whether the last org policy fetch
+/// reached the owning server. Loads from `orgs-policy.json` synchronously on first access.
+pub fn autonomy_policy(core: &Core, org_id: &str) -> (Option<OrgAutonomyPolicyRecord>, bool) {
+    let Some((server, raw_org_id)) = core.servers().for_org_str(org_id) else {
+        return (None, true);
+    };
+    autonomy_policy_on(core, &server, &raw_org_id)
+}
+
+/// Returns the cached autonomy policy record for `org_id`, whether the owning policy server was
+/// reachable, and the Ed25519 signature + offline staleness verification result.
+pub fn autonomy_policy_verified(
+    core: &Core,
+    org_id: &str,
+) -> (Option<OrgAutonomyPolicyRecord>, bool, PolicyVerification) {
+    let Some((server, raw_org_id)) = core.servers().for_org_str(org_id) else {
+        return (None, true, PolicyVerification::UnsignedAllowed);
+    };
+    let (record, reachable) = autonomy_policy_on(core, &server, &raw_org_id);
+    if server.account.orgs_policy_corrupt() {
+        return (
+            record,
+            reachable,
+            PolicyVerification::Tampered {
+                reason: "cached orgs-policy.json is unreadable or corrupt".into(),
+            },
+        );
+    }
+    let Some(record) = record else {
+        return (None, reachable, PolicyVerification::UnsignedAllowed);
+    };
+    let keys = resolve_signing_keys_on(core, &server);
+    let verification = verify_policy_record(&record, keys.as_ref(), reachable, now_unix_secs());
+    if matches!(
+        verification,
+        PolicyVerification::Valid | PolicyVerification::UnsignedAllowed
+    ) {
+        if let Some(version) = record.policy_version {
+            if let Err(previous) = server
+                .account
+                .check_and_record_policy_version(&raw_org_id, version)
+            {
+                return (
+                    Some(record),
+                    reachable,
+                    PolicyVerification::Tampered {
+                        reason: format!(
+                            "policy version rollback detected (got v{version}, previously verified v{previous})"
+                        ),
+                    },
+                );
+            }
+        }
+    }
+    (Some(record), reachable, verification)
+}
+
+/// Reads the primary server's orgs again, then the vaults of the orgs they name.
 pub async fn refresh(core: &Core) {
-    let fresh = kept::refresh::<OrgMemberships>(core, PATH, FILE).await;
-    if let (Some(fresh), Some(dir)) = (fresh, folder(core)) {
-        if sync_logos(core, &dir, &fresh.orgs).await {
-            super::show(core).await;
+    refresh_on(core, &core.servers().primary()).await;
+}
+
+/// Reads `server`'s orgs again, then wakes the org vaults sync.
+pub async fn refresh_on(core: &Core, server: &ServerContext) {
+    let (Some(user_id), Some(dir)) = (server.remote.owner(), folder_for(core, server)) else {
+        core.vault().orgs().wake();
+        return;
+    };
+    let Ok(answer) = host_send_any_on(server, Method::GET, PATH, None).await else {
+        server.account.set_orgs_policy_reachable(false);
+        core.vault().orgs().wake();
+        return;
+    };
+    let status = answer.status();
+    let kept_at = dir.join(FILE);
+    let policy_at = dir.join(POLICY_FILE);
+    let fresh = match status {
+        StatusCode::NOT_FOUND => {
+            let _ = tokio::fs::remove_file(&kept_at).await;
+            let _ = tokio::fs::remove_file(&policy_at).await;
+            server.account.set_autonomy_policies(HashMap::new());
+            server.account.set_orgs_policy_reachable(true);
+            server.account.set_orgs_policy_corrupt(false);
+            None
+        }
+        status if status.is_success() => {
+            let Ok(bytes) = answer.bytes().await else {
+                server.account.set_orgs_policy_reachable(false);
+                core.vault().orgs().wake();
+                return;
+            };
+            let Ok(raw) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+                server.account.set_orgs_policy_reachable(false);
+                core.vault().orgs().wake();
+                return;
+            };
+            let Ok(parsed) = serde_json::from_value::<OrgMemberships>(raw.clone()) else {
+                server.account.set_orgs_policy_reachable(false);
+                core.vault().orgs().wake();
+                return;
+            };
+            let policies = extract_autonomy_policies(&raw, Some(now_unix_secs()));
+            let policy_map: HashMap<String, OrgAutonomyPolicyRecord> = policies
+                .iter()
+                .map(|record| (record.org_id.clone(), record.clone()))
+                .collect();
+            server.account.set_autonomy_policies(policy_map);
+            server.account.set_orgs_policy_reachable(true);
+            server.account.set_orgs_policy_corrupt(false);
+
+            let orgs_bytes = serde_json::to_vec(&KeptOrgsFile {
+                user_id: user_id.clone(),
+                answer: parsed.clone(),
+            })
+            .ok();
+            let policy_bytes = serde_json::to_vec(&KeptPolicyFile { user_id, policies }).ok();
+            let write_result = tokio::task::spawn_blocking(move || {
+                std::fs::create_dir_all(kept_at.parent().unwrap_or(&kept_at))?;
+                if let Some(bytes) = orgs_bytes {
+                    sikemux_process::files::write_atomic(&kept_at, &bytes, true)?;
+                }
+                if let Some(bytes) = policy_bytes {
+                    sikemux_process::files::write_atomic(&policy_at, &bytes, true)?;
+                }
+                Ok::<(), std::io::Error>(())
+            })
+            .await
+            .unwrap_or_else(|error| Err(std::io::Error::other(error)));
+            if let Err(error) = write_result {
+                eprintln!("sikemux core: could not keep the account's answer to {PATH}: {error}");
+            }
+            if server.account.pending_approval_reason().is_some() {
+                server.account.clear_pending_approval();
+            }
+            Some(parsed)
+        }
+        _ => {
+            let text = answer.text().await.unwrap_or_default();
+            if let Some(reason) =
+                crate::accounts::auth_config::device_pending_approval_reason(status.as_u16(), &text)
+            {
+                server.account.set_pending_approval(Some(reason));
+                super::show_on(core, server).await;
+            }
+            server.account.set_orgs_policy_reachable(false);
+            core.vault().orgs().wake();
+            return;
+        }
+    };
+    super::show_on(core, server).await;
+    if let Some(fresh) = fresh {
+        if sync_logos_on(server, &dir, &fresh.orgs).await {
+            super::show_on(core, server).await;
         }
     }
     core.vault().orgs().wake();
+}
+
+#[cfg(test)]
+mod tests {
+    use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
+
+    use super::*;
+
+    fn test_keypair() -> (Ed25519KeyPair, [u8; 32]) {
+        let seed = [0x42u8; 32];
+        let kp = Ed25519KeyPair::from_seed_unchecked(&seed).expect("ed25519 keypair");
+        let pk: [u8; 32] = kp
+            .public_key()
+            .as_ref()
+            .try_into()
+            .expect("32-byte public key");
+        (kp, pk)
+    }
+
+    fn sign_record(record: &mut OrgAutonomyPolicyRecord, kp: &Ed25519KeyPair) {
+        let payload = canonical_policy_payload(record);
+        let sig = kp.sign(&payload);
+        record.policy_signature = Some(hex::encode(sig.as_ref()));
+    }
+
+    #[test]
+    fn extracts_full_autonomy_policy_fields_from_orgs_payload() {
+        let raw = serde_json::json!({
+            "orgs": [
+                {
+                    "id": "org_1",
+                    "name": "Acme",
+                    "policy": {
+                        "yoloMode": "internal_only",
+                        "enforceFailClosed": true,
+                        "maxAutonomousShellRisk": "workspace_write",
+                        "allowedCliProviders": ["Claude", "codex"],
+                        "autoModePolicy": "required",
+                        "egressMode": "allowlist_only",
+                        "allowedEgressDomains": ["api.acme.internal"],
+                        "policyVersion": 7,
+                        "updatedAt": "2026-12-23T00:00:00Z",
+                        "issuedAt": 1_700_000_000,
+                        "expiresAt": 1_700_086_400,
+                        "offlineGraceSecs": 43_200,
+                        "policyKeyId": "org-key-1",
+                        "policySignature": "abcd"
+                    }
+                },
+                {
+                    "id": "org_2",
+                    "name": "DenyAll",
+                    "policy": {
+                        "allowedCliProviders": []
+                    }
+                },
+                {
+                    "id": "org_3",
+                    "name": "Solo",
+                    "policy": {
+                        "asking": true
+                    }
+                }
+            ]
+        });
+        let policies = extract_autonomy_policies(&raw, Some(1_700_000_010));
+        assert_eq!(policies.len(), 2);
+        let acme = policies.first().expect("acme");
+        assert_eq!(acme.org_id, "org_1");
+        assert_eq!(acme.org_name, "Acme");
+        assert_eq!(acme.yolo_mode.as_deref(), Some("internal_only"));
+        assert!(acme.enforce_fail_closed);
+        assert_eq!(
+            acme.max_autonomous_shell_risk.as_deref(),
+            Some("workspace_write")
+        );
+        assert_eq!(
+            acme.allowed_cli_providers.as_deref(),
+            Some(&["claude".to_owned(), "codex".to_owned()][..])
+        );
+        assert_eq!(acme.auto_mode_policy.as_deref(), Some("required"));
+        assert_eq!(acme.egress_mode.as_deref(), Some("allowlist_only"));
+        assert_eq!(acme.allowed_egress_domains, vec!["api.acme.internal"]);
+        assert_eq!(acme.policy_version, Some(7));
+        assert_eq!(acme.policy_key_id.as_deref(), Some("org-key-1"));
+        assert_eq!(acme.synced_at, Some(1_700_000_010));
+
+        let deny_all = policies.get(1).expect("deny_all");
+        assert_eq!(deny_all.allowed_cli_providers, Some(Vec::new()));
+    }
+
+    #[test]
+    fn verifies_valid_ed25519_policy_and_rejects_tampered_fields() {
+        let (kp, pk) = test_keypair();
+        let keys = PolicySigningKeys::new().with_key_id("acme-1", pk);
+        let now = 1_700_000_500;
+        let mut record = OrgAutonomyPolicyRecord {
+            org_id: "org_acme".into(),
+            org_name: "Acme".into(),
+            yolo_mode: Some("disabled".into()),
+            enforce_fail_closed: true,
+            max_autonomous_shell_risk: Some("read_only".into()),
+            allowed_cli_providers: Some(vec!["claude".into()]),
+            policy_version: Some(3),
+            issued_at: Some(now - 60),
+            expires_at: Some(now + 3600),
+            policy_key_id: Some("acme-1".into()),
+            synced_at: Some(now - 30),
+            ..Default::default()
+        };
+        sign_record(&mut record, &kp);
+
+        assert_eq!(
+            verify_policy_record(&record, Some(&keys), true, now),
+            PolicyVerification::Valid
+        );
+        // Also valid while offline inside the grace & expiry window.
+        assert_eq!(
+            verify_policy_record(&record, Some(&keys), false, now + 1800),
+            PolicyVerification::Valid
+        );
+
+        // Tampering with any signed field (e.g. flipping enforceFailClosed or yoloMode) fails closed.
+        let mut tampered = record.clone();
+        tampered.enforce_fail_closed = false;
+        assert!(matches!(
+            verify_policy_record(&tampered, Some(&keys), true, now),
+            PolicyVerification::Tampered { .. }
+        ));
+
+        // Corrupting signature bytes fails closed.
+        let mut bad_sig = record;
+        bad_sig.policy_signature = Some(hex::encode([0x11u8; 64]));
+        assert!(matches!(
+            verify_policy_record(&bad_sig, Some(&keys), true, now),
+            PolicyVerification::Tampered { .. }
+        ));
+    }
+
+    #[test]
+    fn detects_expired_and_offline_stale_signed_policies() {
+        let (kp, pk) = test_keypair();
+        let keys = PolicySigningKeys::new().with_org_key("org_acme", pk);
+        let now = 1_700_000_000;
+        let mut record = OrgAutonomyPolicyRecord {
+            org_id: "org_acme".into(),
+            org_name: "Acme".into(),
+            yolo_mode: Some("allowed".into()),
+            enforce_fail_closed: true,
+            issued_at: Some(now - 100),
+            expires_at: Some(now + 3600),
+            offline_grace_secs: Some(600),
+            policy_key_id: Some("acme-1".into()),
+            synced_at: Some(now - 100),
+            ..Default::default()
+        };
+        sign_record(&mut record, &kp);
+
+        // Expired past expires_at + CLOCK_SKEW_SECS -> Stale even when reachable.
+        assert!(matches!(
+            verify_policy_record(&record, Some(&keys), true, now + 3600 + CLOCK_SKEW_SECS + 1),
+            PolicyVerification::Stale { .. }
+        ));
+
+        // Offline past offline_grace_secs -> Stale even before expires_at.
+        assert!(matches!(
+            verify_policy_record(&record, Some(&keys), false, now + 700),
+            PolicyVerification::Stale { .. }
+        ));
+    }
+
+    #[test]
+    fn unsigned_policies_remain_allowed_when_no_signing_key_is_configured() {
+        let record = OrgAutonomyPolicyRecord {
+            org_id: "org_personal".into(),
+            org_name: "Personal".into(),
+            yolo_mode: Some("allowed".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            verify_policy_record(&record, None, true, 1_700_000_000),
+            PolicyVerification::UnsignedAllowed
+        );
+
+        let (_, pk) = test_keypair();
+        let keys = PolicySigningKeys::new().with_default_key(pk);
+        assert!(matches!(
+            verify_policy_record(&record, Some(&keys), true, 1_700_000_000),
+            PolicyVerification::Tampered { .. }
+        ));
+    }
+
+    #[test]
+    fn detects_corrupt_policy_cache_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert!(matches!(
+            read_autonomy_policies_sync(dir.path(), "user_1"),
+            PolicyReadOutcome::Missing
+        ));
+        std::fs::write(dir.path().join(POLICY_FILE), b"{not-json").expect("write");
+        assert!(matches!(
+            read_autonomy_policies_sync(dir.path(), "user_1"),
+            PolicyReadOutcome::Corrupt
+        ));
+    }
 }

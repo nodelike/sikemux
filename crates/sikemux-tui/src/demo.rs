@@ -223,6 +223,8 @@ fn sample_device_view() -> DeviceView {
             shared: None,
             browser_profile: None,
             space_home: false,
+            execution_lease: None,
+            work_badge: None,
         },
         ProjectInfo {
             id: "proj-front".into(),
@@ -260,6 +262,8 @@ fn sample_device_view() -> DeviceView {
             shared: None,
             browser_profile: None,
             space_home: false,
+            execution_lease: None,
+            work_badge: None,
         },
         ProjectInfo {
             id: "proj-bench".into(),
@@ -297,6 +301,8 @@ fn sample_device_view() -> DeviceView {
             shared: None,
             browser_profile: None,
             space_home: false,
+            execution_lease: None,
+            work_badge: None,
         },
     ];
 
@@ -503,6 +509,8 @@ fn sample_device_view() -> DeviceView {
         deck_release_at: None,
         outbound_hold: false,
         work: None,
+        task_id: None,
+        work_id: None,
     };
 
     DeviceView {
@@ -703,6 +711,8 @@ fn sample_device_view() -> DeviceView {
             features: None,
             orgs: Vec::new(),
             last_fold_id: None,
+            pending_approval: false,
+            pending_approval_reason: None,
         })),
         face_style: Box::new(FaceStyle::default()),
         load: Some(HostLoad {
@@ -718,8 +728,11 @@ fn sample_device_view() -> DeviceView {
         updates: None,
         chief_targets: Vec::new(),
         host_kind: HostKind::Laptop,
+        shed: None,
         attention: None,
         swarm_safety: None,
+        voice_call: None,
+        thoughts_need_you: 0,
     }
 }
 
@@ -891,6 +904,9 @@ fn sample_chat_store() -> ChatStore {
                 calls: 2,
                 took: Some(39_000),
                 thought: false,
+                did: Vec::new(),
+                stopped: false,
+                stretch: None,
             }),
             team: None,
             chips: Vec::new(),
