@@ -305,12 +305,13 @@ impl WorkTrustTier {
     }
 }
 
-/// Returns true when `state` is `Done` and `updated_at` falls on the same UTC day as `now_ms`.
+/// Returns true when `state` is `Done` and `updated_at` falls within the rolling last 24 hours
+/// of `now_ms`, avoiding a UTC-midnight cliff for non-UTC timezones.
 pub const fn is_done_today(state: WorkState, updated_at: u64, now_ms: u64) -> bool {
     matches!(state, WorkState::Done)
         && updated_at > 0
         && now_ms > 0
-        && (updated_at / MS_PER_DAY) == (now_ms / MS_PER_DAY)
+        && now_ms.saturating_sub(updated_at) < MS_PER_DAY
 }
 
 /// One-line Quiet Radar summary counts across all five universal work states.

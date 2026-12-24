@@ -2144,3 +2144,318 @@ async fn noop_standing_and_trigger_runs_fold_quietly_without_polluting_work_done
     assert!(done_since.iter().all(|c| c.id != noop_trigger_id));
     assert!(done_since.iter().any(|c| c.id == real_trigger_id));
 }
+
+#[test]
+fn done_today_survives_utc_midnight_and_orphaned_or_dep_blocked_cards_are_blocked() {
+    use crate::server::board::asked::Asked;
+    use sikemux_board::server::board_state::BoardParts;
+
+    // Bug B1: At 00:25 UTC (05:55 IST), work completed 2 hours earlier (22:25 UTC previous day)
+    // must still count as Done today (rolling 24h window), while >= 24h ago must not.
+    let utc_00_25 = 100 * MS_PER_DAY + 25 * 60 * 1000;
+    let two_hours_earlier = utc_00_25 - 2 * 60 * 60 * 1000;
+    let eleven_hours_earlier = utc_00_25 - 11 * 60 * 60 * 1000;
+    let twenty_four_hours_earlier = utc_00_25 - MS_PER_DAY;
+    assert!(is_done_today(WorkState::Done, two_hours_earlier, utc_00_25));
+    assert!(is_done_today(
+        WorkState::Done,
+        eleven_hours_earlier,
+        utc_00_25
+    ));
+    assert!(!is_done_today(
+        WorkState::Done,
+        twenty_four_hours_earlier,
+        utc_00_25
+    ));
+
+    // Bug B3: Orphaned Asked card (nobody_since set, no owners) and dependency-blocked card
+    // (depends_on unfinished card) must classify as BlockedExternal, never Running.
+    let core = Core::new(Default::default(), None).unwrap();
+    let folder = "/tmp/work-blocked-and-done-test";
+
+    let (prereq_id, _) = add_card(
+        &core,
+        folder,
+        &By::Person,
+        Adding::from_params(&json!({ "title": "Finish prerequisite setup" })).unwrap(),
+        None,
+    )
+    .unwrap();
+    let (dep_blocked_id, _) = add_card(
+        &core,
+        folder,
+        &By::Person,
+        Adding::from_params(&json!({
+            "title": "Run downstream rollout",
+            "dependsOn": [prereq_id]
+        }))
+        .unwrap(),
+        None,
+    )
+    .unwrap();
+    let orphaned_ask_id = {
+        let mut state = core.boards().state.locked();
+        let board = state.made(folder);
+        board.ask(
+            "Orphaned ask after worker closed".into(),
+            two_hours_earlier,
+            Asked {
+                to: "chief".into(),
+                name: Some("Orphaned ask after worker closed".into()),
+                nobody_since: Some(two_hours_earlier),
+                last_owners: vec!["closed-worker".into()],
+                ..Asked::default()
+            },
+        )
+    };
+    let (done_id, _) = add_card(
+        &core,
+        folder,
+        &By::Person,
+        Adding::from_params(&json!({ "title": "Completed before UTC midnight" })).unwrap(),
+        None,
+    )
+    .unwrap();
+    change_card(
+        &core,
+        folder,
+        &By::Person,
+        done_id,
+        Changes {
+            status: Some(CardStatus::Done),
+            result: Some("Shipped".into()),
+            ..Changes::default()
+        },
+    )
+    .unwrap();
+
+    // Align done_id updated_at to 2h before UTC midnight for deterministic rolling-window check.
+    let done_updated_at = core
+        .boards()
+        .state
+        .locked()
+        .of(folder)
+        .unwrap()
+        .card(done_id)
+        .unwrap()
+        .updated_at();
+    let view = work_stream(
+        &core,
+        folder,
+        WorkFoldContext {
+            now_ms: done_updated_at + 2 * 60 * 60 * 1000,
+            ..WorkFoldContext::default()
+        },
+    );
+
+    assert_eq!(
+        view.find(&format!("task:{prereq_id}")).unwrap().state,
+        WorkState::Running
+    );
+    let dep_item = view.find(&format!("task:{dep_blocked_id}")).unwrap();
+    assert_eq!(dep_item.state, WorkState::BlockedExternal);
+    assert!(dep_item
+        .external_blocker
+        .as_ref()
+        .unwrap()
+        .label
+        .contains(&format!("#{prereq_id}")));
+
+    let orphan_item = view.find(&format!("task:{orphaned_ask_id}")).unwrap();
+    assert_eq!(orphan_item.state, WorkState::BlockedExternal);
+    assert_eq!(
+        orphan_item.external_blocker.as_ref().unwrap().since,
+        two_hours_earlier
+    );
+
+    let done_item = view.find(&format!("task:{done_id}")).unwrap();
+    assert_eq!(done_item.state, WorkState::Done);
+    assert!(done_item.is_done_today());
+
+    assert_eq!(view.counts.running, 1);
+    assert_eq!(view.counts.blocked_external, 2);
+    assert_eq!(view.counts.done_today, 1);
+}
+
+#[test]
+fn migrate_v9_to_v10_dedups_persisted_asked_duplicates_without_losing_commits() {
+    use sikemux_board::server::board_state::BoardParts;
+    let dir = tempfile::tempdir().unwrap();
+    let boards_dir = dir.path().join("boards");
+    std::fs::create_dir_all(&boards_dir).unwrap();
+    let project = "/tmp/dedup-migration-test";
+    let v9_board = json!({
+        "version": 9,
+        "project": project,
+        "next": 3500,
+        "cards": [
+            {
+                "id": 3473,
+                "title": "Start Work OS v2 Phase 1",
+                "status": "done",
+                "at": 1000,
+                "updatedAt": 3000,
+                "actedAt": 1000,
+                "asked": {
+                    "to": "chief",
+                    "name": "Work OS v2 Phase 1: Devices & Terminals",
+                    "said": [{ "at": 1000, "text": "start phase 1" }],
+                    "inTurn": false,
+                    "owners": [],
+                    "commit": "056ee169e",
+                    "landedBy": "agent-bc5e",
+                    "landedAt": 3000
+                }
+            },
+            {
+                "id": 3485,
+                "title": "Follow-up on Devices & Terminals",
+                "status": "progress",
+                "at": 2000,
+                "updatedAt": 2500,
+                "actedAt": 2000,
+                "asked": {
+                    "to": "chief",
+                    "name": "Work OS v2 Phase 1: Devices & Terminals",
+                    "said": [{ "at": 2000, "text": "steer phase 1" }],
+                    "inTurn": false,
+                    "owners": [{ "agent": "agent-bc5e" }]
+                }
+            },
+            {
+                "id": 3478,
+                "title": "Track 5 msg 1",
+                "status": "progress",
+                "at": 4000,
+                "updatedAt": 4100,
+                "actedAt": 4000,
+                "asked": {
+                    "to": "chief",
+                    "name": "Track 5 Phase 3: consult Advisor & WorkGrader",
+                    "said": [{ "at": 4000, "text": "msg 1" }],
+                    "inTurn": false,
+                    "owners": [{ "agent": "agent-6aa5" }]
+                }
+            },
+            {
+                "id": 3480,
+                "title": "Track 5 msg 2",
+                "status": "progress",
+                "at": 4055,
+                "updatedAt": 4200,
+                "actedAt": 4055,
+                "asked": {
+                    "to": "chief",
+                    "name": "Track 5 Phase 3: consult Advisor & WorkGrader",
+                    "said": [{ "at": 4055, "text": "msg 2" }],
+                    "inTurn": false,
+                    "owners": [{ "agent": "agent-6aa5" }]
+                }
+            },
+            {
+                "id": 3430,
+                "title": "Fix voice box",
+                "status": "done",
+                "at": 5000,
+                "updatedAt": 5100,
+                "actedAt": 5000,
+                "asked": {
+                    "to": "chief",
+                    "name": "Fix mac voice dictation",
+                    "said": [{ "at": 5000, "text": "fix voice" }],
+                    "inTurn": false,
+                    "owners": [],
+                    "commit": "30a92c6e364b95e3ae2f8d8ff24948c78e0783bd"
+                }
+            },
+            {
+                "id": 3431,
+                "title": "Fix voice box dup",
+                "status": "done",
+                "at": 5010,
+                "updatedAt": 5110,
+                "actedAt": 5010,
+                "asked": {
+                    "to": "chief",
+                    "name": "Fix mac voice dictation",
+                    "said": [{ "at": 5010, "text": "fix voice 2" }],
+                    "inTurn": false,
+                    "owners": [],
+                    "commit": "30a92c6e3",
+                    "landedBy": "agent-fc69"
+                }
+            },
+            {
+                "id": 3490,
+                "title": "Distinct commit 1",
+                "status": "done",
+                "at": 6000,
+                "updatedAt": 6100,
+                "actedAt": 6000,
+                "asked": {
+                    "to": "chief",
+                    "name": "Separate delivery",
+                    "said": [{ "at": 6000, "text": "part 1" }],
+                    "inTurn": false,
+                    "owners": [],
+                    "commit": "aaaaaaa1111111",
+                    "landedBy": "agent-same"
+                }
+            },
+            {
+                "id": 3491,
+                "title": "Distinct commit 2",
+                "status": "done",
+                "at": 6200,
+                "updatedAt": 6300,
+                "actedAt": 6200,
+                "asked": {
+                    "to": "chief",
+                    "name": "Separate delivery",
+                    "said": [{ "at": 6200, "text": "part 2" }],
+                    "inTurn": false,
+                    "owners": [],
+                    "commit": "bbbbbbb2222222",
+                    "landedBy": "agent-same"
+                }
+            }
+        ]
+    });
+    std::fs::write(
+        boards_dir.join("test-board.json"),
+        serde_json::to_vec_pretty(&v9_board).unwrap(),
+    )
+    .unwrap();
+
+    let core = Core::new(Default::default(), Some(dir.path())).unwrap();
+    let state = core.boards().state.locked();
+    let board = state.of(project).expect("migrated board loaded");
+
+    // #3473 + #3485 -> single Done #3473 with both messages and no leaked active owner.
+    assert!(board.card(3485).is_err());
+    let c3473 = board.card(3473).unwrap();
+    assert_eq!(c3473.status, CardStatus::Done);
+    let a3473 = c3473.asked().unwrap();
+    assert_eq!(a3473.commit.as_deref(), Some("056ee169e"));
+    assert!(a3473.owners.is_empty());
+    assert_eq!(a3473.said.len(), 2);
+
+    // #3478 + #3480 -> single Progress #3478 with both messages.
+    assert!(board.card(3480).is_err());
+    let c3478 = board.card(3478).unwrap();
+    assert_eq!(c3478.status, CardStatus::Progress);
+    assert_eq!(c3478.asked().unwrap().said.len(), 2);
+
+    // #3430 + #3431 (full SHA + short SHA prefix) -> single Done #3430 keeping full SHA.
+    assert!(board.card(3431).is_err());
+    let c3430 = board.card(3430).unwrap();
+    assert_eq!(
+        c3430.asked().unwrap().commit.as_deref(),
+        Some("30a92c6e364b95e3ae2f8d8ff24948c78e0783bd")
+    );
+    assert_eq!(c3430.asked().unwrap().said.len(), 2);
+
+    // #3490 & #3491 have distinct commits -> both preserved.
+    assert!(board.card(3490).is_ok());
+    assert!(board.card(3491).is_ok());
+}

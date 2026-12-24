@@ -426,12 +426,28 @@ pub(crate) fn desks_moved(
     });
 }
 
+fn normalize_work_name(name: &str) -> Option<String> {
+    let norm = clipped_line(name, TITLE_CHARS)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    (!norm.is_empty()).then_some(norm)
+}
+
+fn is_live_agent(core: &Core, agent: &str) -> bool {
+    core.agent_now(agent).open() || core.hosts().team.get(agent).is_some()
+}
+
 /// `from` started or messaged `to`:
 /// - When `named` specifies explicit task id(s), binds ONLY those exact card(s) (never broadcasts
 ///   to sibling `in_turn` cards).
 /// - When `work` is true without `named`, binds ONLY the single latest unbound `in_turn` card for
 ///   `from` (falling back to the single latest active `in_turn` card if none is unbound), never
-///   broadcast-stamping unrelated `in_turn` cards.
+///   broadcast-stamping unrelated `in_turn` cards. If that unbound `in_turn` card is a follow-up
+///   for an already-active Work item (matching normalized `task` name, or steering an already-bound
+///   worker without introducing a different title), it folds into that existing Work item instead
+///   of creating a duplicate row.
 /// - When `spawn` is true (without `named` or matching `in_turn` work), propagates non-completed
 ///   asks currently owned by `from` transitively to spawned children.
 pub(crate) fn handed(
@@ -448,10 +464,11 @@ pub(crate) fn handed(
     }
     let holders: Vec<Holder> = to.iter().map(|agent| holder(core, agent)).collect();
     let home = folder_of_agent(core, from);
+    let norm_task = task.and_then(normalize_work_name);
 
     // Pick at most ONE target `in_turn` ask when `work` is true and no explicit `named` task was
     // passed so sibling `in_turn` cards are never broadcast-stamped with the same title/owner.
-    let single_in_turn: Option<(String, u64)> = if named.is_empty() && work {
+    let single_in_turn: Option<(String, u64, bool)> = if named.is_empty() && work {
         let state = core.boards().state.locked();
         let candidates: Vec<(String, u64, u64, bool)> = state
             .boards
@@ -460,7 +477,12 @@ pub(crate) fn handed(
             .flat_map(|board| {
                 let folder = board.folder().to_owned();
                 asks(board)
-                    .filter(|(_, asked)| asked.to == from && asked.in_turn && !asked.is_completed())
+                    .filter(|(card, asked)| {
+                        !card.is_dropped()
+                            && asked.to == from
+                            && asked.in_turn
+                            && !asked.is_completed()
+                    })
                     .map(move |(card, asked)| {
                         (folder.clone(), card.id, card.at(), asked.owners.is_empty())
                     })
@@ -471,9 +493,48 @@ pub(crate) fn handed(
             .filter(|(_, _, _, unbound)| *unbound)
             .max_by_key(|(_, id, at, _)| (*at, *id))
             .or_else(|| candidates.iter().max_by_key(|(_, id, at, _)| (*at, *id)))
-            .map(|(folder, id, _, _)| (folder.clone(), *id))
+            .map(|(folder, id, _, unbound)| (folder.clone(), *id, *unbound))
     } else {
         None
+    };
+
+    // If the selected `in_turn` card is unbound (`owners.is_empty()`), check whether it is a
+    // cross-turn or multi-message follow-up for an already-active Work item on the same board.
+    let fold_target: Option<(String, u64, u64)> = match &single_in_turn {
+        Some((target_folder, target_id, true)) => {
+            let state = core.boards().state.locked();
+            state.of(target_folder).and_then(|board| {
+                asks(board)
+                    .filter(|(card, asked)| {
+                        if card.id == *target_id
+                            || card.is_dropped()
+                            || asked.is_completed()
+                            || !card.listed()
+                        {
+                            return false;
+                        }
+                        let existing_name = asked.name.as_deref().and_then(normalize_work_name);
+                        let name_matches = norm_task.is_some() && existing_name == norm_task;
+                        let same_workers = !asked.owners.is_empty()
+                            && to
+                                .iter()
+                                .all(|agent| asked.owners.iter().any(|h| h.agent == *agent));
+                        let title_compatible = norm_task.is_none()
+                            || existing_name.is_none()
+                            || existing_name == norm_task;
+                        name_matches
+                            || ((!spawn || norm_task.is_none()) && same_workers && title_compatible)
+                    })
+                    .max_by_key(|(card, asked)| {
+                        let shares_worker = to
+                            .iter()
+                            .any(|agent| asked.owners.iter().any(|h| h.agent == *agent));
+                        (shares_worker, card.updated_at(), card.id)
+                    })
+                    .map(|(card, _)| (target_folder.clone(), *target_id, card.id))
+            })
+        }
+        _ => None,
     };
 
     let propagate_owned = named.is_empty() && spawn && single_in_turn.is_none();
@@ -495,10 +556,23 @@ pub(crate) fn handed(
     change(core, |board, at| {
         let names_here = home.as_deref() == Some(board.folder());
         let folder = board.folder().to_owned();
-        each_ask(board, at, |id, asked| {
+        let mut folded = false;
+        let effective_in_turn = if let Some((ref target_folder, from_id, into_id)) = fold_target {
+            if folder == *target_folder {
+                folded = board.fold_asked_into(from_id, into_id, at, MOST_SAID, MOST_OPENED);
+                Some((target_folder.clone(), into_id))
+            } else {
+                None
+            }
+        } else {
+            single_in_turn
+                .as_ref()
+                .map(|(target_folder, target_id, _)| (target_folder.clone(), *target_id))
+        };
+        let updated = each_ask(board, at, |id, asked| {
             let selected = if !named.is_empty() {
                 names_here && named.contains(&id)
-            } else if let Some((ref target_folder, target_id)) = single_in_turn {
+            } else if let Some((ref target_folder, target_id)) = effective_in_turn {
                 folder == *target_folder && id == target_id
             } else if propagate_owned {
                 !asked.is_completed() && asked.owners.iter().any(|owner| owner.agent == from)
@@ -529,7 +603,8 @@ pub(crate) fn handed(
                 }
             }
             changed
-        })
+        });
+        folded || updated
     });
     for agent in marked {
         core.names().mark_for_person(&agent, true);
@@ -686,6 +761,13 @@ pub(crate) fn closing(core: &Core, agent: &str) {
                 return true;
             }
             if !moved && !mid_turn {
+                if asked.name.is_some() {
+                    asked.completed_at = Some(at);
+                    asked.completed_by = Some(agent.to_owned());
+                    asked.nobody_since = None;
+                    done = true;
+                    return true;
+                }
                 answered.push(id);
                 done = true;
                 return true;
@@ -697,6 +779,114 @@ pub(crate) fn closing(core: &Core, agent: &str) {
     });
     if done {
         finish_person_work(core, agent, false);
+    }
+}
+
+/// Reconciles persisted non-mirrored `Asked` cards whose recorded owners have all closed (such as
+/// remote workers closed before remote-close hooks existed), preserving each card's `updated_at`
+/// so recent completions surface in Done while stale historical cards retire out of Running.
+pub(crate) fn reconcile_closed_owners(core: &Core) {
+    struct DeadOwners {
+        card_id: u64,
+        agents: Vec<String>,
+    }
+    let mut dead_by_board: Vec<(String, Vec<DeadOwners>)> = Vec::new();
+    {
+        let state = core.boards().state.locked();
+        for board in state.boards.values() {
+            if board.is_mirrored() {
+                continue;
+            }
+            let mut entries = Vec::new();
+            for (card, asked) in asks(board) {
+                if card.is_dropped()
+                    || asked.is_completed()
+                    || asked.in_turn
+                    || asked.owners.is_empty()
+                {
+                    continue;
+                }
+                let dead: Vec<String> = asked
+                    .owners
+                    .iter()
+                    .map(|holder| holder.agent.clone())
+                    .filter(|agent| !is_live_agent(core, agent))
+                    .collect();
+                if !dead.is_empty() {
+                    entries.push(DeadOwners {
+                        card_id: card.id,
+                        agents: dead,
+                    });
+                }
+            }
+            if !entries.is_empty() {
+                dead_by_board.push((board.folder().to_owned(), entries));
+            }
+        }
+    }
+    if dead_by_board.is_empty() {
+        return;
+    }
+    let boards = core.boards();
+    let mut state = boards.state.locked();
+    let mut changed_folders = Vec::new();
+    for (folder, entries) in dead_by_board {
+        let Some(board) = state.of_mut(&folder) else {
+            continue;
+        };
+        let mut answered = Vec::new();
+        let mut changed = false;
+        for DeadOwners {
+            card_id,
+            agents: dead_agents,
+        } in entries
+        {
+            let Ok(card) = board.card_mut(card_id) else {
+                continue;
+            };
+            let prev_updated = card.updated_at();
+            let touched = card
+                .change_asked(prev_updated, |asked| {
+                    if asked.is_completed() || asked.in_turn {
+                        return false;
+                    }
+                    let before = asked.owners.len();
+                    asked
+                        .owners
+                        .retain(|holder| !dead_agents.iter().any(|dead| dead == &holder.agent));
+                    if asked.owners.len() == before {
+                        return false;
+                    }
+                    for dead in &dead_agents {
+                        if !asked.last_owners.iter().any(|prev| prev == dead) {
+                            asked.last_owners.push(dead.clone());
+                        }
+                    }
+                    if asked.owners.is_empty() {
+                        if asked.name.is_some() {
+                            asked.completed_at = Some(prev_updated);
+                            asked.completed_by = dead_agents.last().cloned();
+                            asked.nobody_since = None;
+                        } else {
+                            answered.push(card_id);
+                        }
+                    }
+                    true
+                })
+                .unwrap_or(false);
+            changed |= touched;
+        }
+        changed |= board.forget_answered(|card| answered.contains(&card.id));
+        if changed {
+            changed_folders.push(folder);
+        }
+    }
+    for folder in &changed_folders {
+        boards.save(&mut state, folder);
+    }
+    drop(state);
+    if !changed_folders.is_empty() {
+        core.changed(What::View);
     }
 }
 
