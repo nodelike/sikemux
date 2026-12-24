@@ -1471,14 +1471,7 @@ fn goal_marker(notice: &AgentNotice, looks: &Drawn, cx: &App) -> AnyElement {
         true => notice.title.clone(),
         false => goal.name.clone(),
     };
-    div()
-        .h(px(36.))
-        .my(SPACE_1H)
-        .flex()
-        .items_center()
-        .gap(px(9.))
-        .min_w_0()
-        .text_size(crate::theme::ui_text(TEXT_XS_H))
+    notice_box(looks)
         .child(crate::ui::slice_state::state_mark(state, cx))
         .child(
             div()
