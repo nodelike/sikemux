@@ -297,6 +297,34 @@ pub enum Work {
 /// first, and one with an ignored file only it has stays, so what goes can be made again.
 pub async fn remove_left(core: &Arc<Core>, repo: &Path, tree: &Path, work: Work) {
     let removal = core.build_outputs().removal.lock().await;
+    if work == Work::Landed && super::snapshot::is_snapshot(tree) {
+        let path = tree.to_owned();
+        let clean = blocking(move || Ok(super::snapshot::changed_count(&path) == 0))
+            .await
+            .unwrap_or(false);
+        if !clean {
+            return;
+        }
+        if let Some(holder) = held_now(core, tree) {
+            eprintln!(
+                "sikemux core: kept the snapshot {}, as {holder} works in it again",
+                tree.display()
+            );
+            return;
+        }
+        ports::checkout::removing(core, tree).await;
+        let path = tree.to_owned();
+        let removed =
+            blocking(move || std::fs::remove_dir_all(&path).map_err(CoreError::from)).await;
+        drop(removal);
+        if let Err(error) = removed {
+            eprintln!(
+                "sikemux core: the snapshot {} is left: {error}",
+                tree.display()
+            );
+        }
+        return;
+    }
     let (main, path) = (repo.to_owned(), tree.to_owned());
     let kept_for = blocking(move || {
         if !own::made_here(&path) {

@@ -749,3 +749,224 @@ async fn project_chief_can_close_finished_board_trigger_agent_with_guards() {
     .expect("agent currently on screen must block @Chief close");
     assert!(err.contains("on screen"), "unexpected reason: {err}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn webhook_board_prompts_do_not_trip_person_recent_guard_for_chief() {
+    use crate::server::board::{
+        add_card, change_card, claim_card, Adding, By, CardStatus, Changes,
+    };
+    use crate::server::chat::{ChatCommand, Origin as ChatOrigin, Steered, Whose};
+    use crate::server::chat_state::ChatParts;
+    use crate::server::names::Adopted;
+    use crate::server::turn_state::Work;
+    use crate::server::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
+    use sikemux_view::turn::WorkAt;
+    use sikemux_wire::protocol::{ChatLaunch, ChatStart, PermissionMode};
+    use std::collections::HashSet;
+
+    let data = tempfile::tempdir().unwrap();
+    let repo_dir = tempfile::tempdir().unwrap();
+    let core = Core::new(Default::default(), Some(data.path())).unwrap();
+    let project = add_project(&core, AddProjectParams::at(repo_dir.path().to_owned()))
+        .await
+        .unwrap();
+    let project_path = project.path.to_string_lossy().into_owned();
+
+    let put_agent = |id: &str, name: &str| {
+        let draft: serde_json::Map<String, serde_json::Value> = serde_json::from_value(json!({
+            "id": id,
+            "provider": "claude",
+            "project": project.id,
+            "cwd": project.path,
+            "title": name,
+            "permissionMode": "bypass",
+        }))
+        .unwrap();
+        core.workspaces().put_agent_draft(draft).unwrap();
+        core.names().adopt(
+            Adopted {
+                agent_id: id,
+                name,
+                project: project_path.clone(),
+                parent: None,
+                provider: "claude",
+                reports: false,
+                task: None,
+            },
+            HashSet::new(),
+        );
+    };
+
+    put_agent("agent-chief", "Chief");
+    core.workspaces()
+        .set_chief(&project.id, "agent-chief", 1)
+        .unwrap();
+    put_agent("agent-erza", "Erza");
+
+    let launch = ChatLaunch {
+        agent_id: "agent-erza".into(),
+        provider: "claude".into(),
+        cwd: project.path.clone(),
+        program: "/bin/false".into(),
+        args: Vec::new(),
+        env: Default::default(),
+        mcp_servers: Vec::new(),
+        resume_id: None,
+        permission_mode: PermissionMode::Bypass,
+        model: None,
+        model_provider: None,
+        effort: None,
+        account: None,
+        fallbacks: Vec::new(),
+    };
+    let mut inserted = core
+        .chats()
+        .insert(&core, launch, ChatOrigin::default(), None)
+        .unwrap();
+    inserted.chat.mark_ready(ChatStart {
+        session_id: "ses-erza".into(),
+        capabilities: serde_json::Value::Null,
+        setup: serde_json::Value::Null,
+    });
+    tokio::spawn(async move {
+        while let Some(cmd) = inserted.queue.recv().await {
+            if let ChatCommand::Steer { reply, .. } = cmd {
+                let _ = reply.send(Ok(Steered::Injected));
+            }
+        }
+    });
+
+    // Exercise the exact prompt + steer paths used by board/webhook handoff (`Whose::NOT_PERSON`).
+    crate::server::chat::prompt(
+        &core,
+        "agent-erza",
+        None,
+        "pr-fan: GitHub pull request event".into(),
+        Vec::new(),
+        Vec::new(),
+        Whose::NOT_PERSON,
+    )
+    .unwrap();
+    crate::server::chat::steer(
+        &core,
+        "agent-erza",
+        "Webhook update".into(),
+        Vec::new(),
+        Vec::new(),
+        Whose::NOT_PERSON,
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(
+        core.seen().person_at("agent-erza").is_none(),
+        "non-person webhook/board prompt and steer must never stamp seen().person_at"
+    );
+
+    let (card_id, _) = add_card(
+        &core,
+        &project_path,
+        &By::Person,
+        Adding {
+            title: "pr-fan: GitHub pull request event".to_owned(),
+            trigger: Some(8820),
+            ..Adding::default()
+        },
+        None,
+    )
+    .unwrap();
+    claim_card(&core, &project_path, "agent-erza", card_id).unwrap();
+    change_card(
+        &core,
+        &project_path,
+        &By::Agent("agent-erza".to_owned()),
+        card_id,
+        Changes {
+            status: Some(CardStatus::Done),
+            ..Changes::default()
+        },
+    )
+    .unwrap();
+    core.inbox().ended("agent-erza", None, None);
+    core.inbox().keep_work(
+        "agent-erza",
+        Work {
+            changes: WorkAt::None,
+            head: None,
+            head_at: None,
+            project: project_path.clone(),
+            can_try: false,
+            own: Vec::new(),
+            shared: 0,
+        },
+    );
+
+    let agents = listed(&core);
+    let waited = HashMap::new();
+    let ok = closable(
+        &core,
+        &agents,
+        &waited,
+        "@Erza",
+        &project_path,
+        "agent-chief",
+    )
+    .expect("@Chief must be allowed to close idle webhook agent never written to by the person");
+    assert_eq!(ok.agent_id, "agent-erza");
+
+    // An open ask filed by @Erza must block @Chief close.
+    core.harness().questions.hold(json!({
+        "id": "q-erza",
+        "agentId": "agent-erza",
+        "name": "Erza",
+        "cli": "claude",
+        "project": project_path,
+        "asked": "Should I merge this?",
+        "text": "Should I merge this?",
+        "choices": [],
+        "blocked": false,
+        "secret": false,
+        "kind": "choice",
+        "at": 100,
+        "stage": { "stage": "person", "lead": null }
+    }));
+    let err = closable(
+        &core,
+        &agents,
+        &waited,
+        "@Erza",
+        &project_path,
+        "agent-chief",
+    )
+    .err()
+    .expect("open ask must block @Chief close");
+    assert!(err.contains("open request"), "unexpected reason: {err}");
+    core.harness().questions.clear_for("agent-erza");
+
+    // Once the person genuinely writes to @Erza, the recent-person guard MUST trip.
+    crate::server::chat::prompt(
+        &core,
+        "agent-erza",
+        None,
+        "Actually check one more file".into(),
+        Vec::new(),
+        Vec::new(),
+        Whose::PERSON,
+    )
+    .unwrap();
+    assert!(core.seen().person_at("agent-erza").is_some());
+    let err = closable(
+        &core,
+        &agents,
+        &waited,
+        "@Erza",
+        &project_path,
+        "agent-chief",
+    )
+    .err()
+    .expect("genuine person prompt must trip recent-person guard");
+    assert!(
+        err.contains("written to by the person recently"),
+        "unexpected reason: {err}"
+    );
+}

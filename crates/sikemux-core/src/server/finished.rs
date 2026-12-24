@@ -18,7 +18,7 @@ use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;
 use sikemux_view::now::{ClosedWhy, FixAt, NowClosed};
 use sikemux_view::turn::{TurnPhase, TurnState, WorkAt};
-use sikemux_view::workspace::WorkspaceAgent;
+use sikemux_view::workspace::{AgentWorktree, WorkspaceAgent};
 
 use super::wake::Wake;
 use super::Core;
@@ -155,6 +155,14 @@ fn is_unwritten_done_trigger_agent(core: &Core, agent: &WorkspaceAgent) -> bool 
     agent.lead.is_none()
         && core.seen().person_at(&agent.id).is_none()
         && !core.workspaces().person_wrote_to(&agent.id)
+        && !core
+            .chats()
+            .heard(&agent.id)
+            .is_some_and(|feed| feed.has_person_prompt())
+        && !core
+            .chats()
+            .get(&agent.id)
+            .is_some_and(|chat| chat.is_persistent())
         && super::board::agent_card(core, &agent.id)
             .is_some_and(|card| card.trigger.is_some() && (card.done || card.dropped))
 }
@@ -195,6 +203,7 @@ fn at_rest(
         || waited.contains(&agent.id)
         || core.seen().viewed(&agent.id)
         || super::goals::has_live_page(core, &agent.id)
+        || core.harness().questions.has_open(&agent.id)
         || core.harness().questions.has_open_tab_ask(&agent.id)
         || core.harness().questions.has_open_about(&agent.id)
         || core.agent_vault().has_open_for(&agent.id)
@@ -238,6 +247,53 @@ pub(super) fn runs(core: &Core, agent_id: &str) -> bool {
         .any(|run| run.status.is_active() && run.agent_id.as_deref() == Some(agent_id))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WorktreeIssue {
+    Uncommitted,
+    Unlanded,
+}
+
+/// Verifies an isolated worktree or snapshot on disk so shell-made edits or commits that never
+/// passed through tracked edit hooks still block auto-close and `@Chief` close.
+pub(super) fn worktree_issue(tree: &AgentWorktree) -> Option<WorktreeIssue> {
+    if !tree.path.exists() {
+        return None;
+    }
+    if super::worktree::snapshot::is_snapshot(&tree.path) || tree.branch.starts_with("snapshot/") {
+        return (super::worktree::snapshot::changed_count(&tree.path) > 0)
+            .then_some(WorktreeIssue::Uncommitted);
+    }
+    if !tree.path.join(".git").exists() {
+        return None;
+    }
+    let clean = Git::quick(&tree.path)
+        .trimmed(&["status", "--porcelain"])
+        .is_ok_and(|status| status.is_empty());
+    if !clean {
+        return Some(WorktreeIssue::Uncommitted);
+    }
+    let base = tree
+        .base
+        .as_deref()
+        .filter(|base| !base.is_empty())
+        .unwrap_or(&tree.start_sha);
+    if !base.is_empty() && commits_ahead(&tree.path, base) {
+        return Some(WorktreeIssue::Unlanded);
+    }
+    if !tree.start_sha.is_empty() && commits_ahead(&tree.path, &tree.start_sha) {
+        return Some(WorktreeIssue::Unlanded);
+    }
+    None
+}
+
+fn commits_ahead(cwd: &Path, base: &str) -> bool {
+    Git::quick(cwd)
+        .trimmed(&["rev-list", "--count", &format!("{base}..HEAD")])
+        .ok()
+        .and_then(|count| count.parse::<usize>().ok())
+        .is_none_or(|count| count > 0)
+}
+
 /// How the agent left its work, when nothing of it is off the project's branch on its remote.
 pub(super) fn work_left(core: &Core, agent: &WorkspaceAgent, turn: &TurnState) -> Option<Left> {
     if super::spawn::held_work(core, &agent.id).is_some() {
@@ -245,7 +301,13 @@ pub(super) fn work_left(core: &Core, agent: &WorkspaceAgent, turn: &TurnState) -
     }
     let changed = turn.done.as_ref()?.changes != WorkAt::None;
     if !changed {
+        if agent.worktree.as_ref().and_then(worktree_issue).is_some() {
+            return None;
+        }
         return Some(Left::NothingChanged);
+    }
+    if agent.worktree.as_ref().and_then(worktree_issue) == Some(WorktreeIssue::Uncommitted) {
+        return None;
     }
     let repo = match &agent.worktree {
         Some(tree) => tree.repo.clone(),

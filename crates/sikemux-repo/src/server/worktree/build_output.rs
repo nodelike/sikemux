@@ -732,6 +732,9 @@ fn in_background(core: &Core, work: impl FnOnce(&Core) + Send + 'static) -> bool
 
 /// Whether the worktree has no changes left uncommitted and its base branch holds every commit.
 fn all_landed(tree: &AgentWorktree) -> bool {
+    if super::snapshot::is_snapshot(&tree.path) || tree.branch.starts_with("snapshot/") {
+        return tree.path.exists() && super::snapshot::changed_count(&tree.path) == 0;
+    }
     tree.base
         .as_deref()
         .is_some_and(|base| on_base(&tree.path, base))

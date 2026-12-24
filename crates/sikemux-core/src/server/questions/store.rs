@@ -757,6 +757,14 @@ impl Questions {
         self.state.locked().open.push(question);
     }
 
+    #[cfg(test)]
+    pub(crate) fn clear_for(&self, agent_id: &str) {
+        self.state
+            .locked()
+            .open
+            .retain(|question| question.agent_id != agent_id);
+    }
+
     /// What `lead` is told with a report from `worker` while calls of the lead's about it are open.
     pub(crate) fn calls_about_note(&self, lead: &str, worker: &str) -> Option<String> {
         let calls = self.calls_of(lead, |call| call.is_about(worker));

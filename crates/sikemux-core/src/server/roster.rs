@@ -960,7 +960,8 @@ fn kept_from_chief(
     if super::goals::has_live_page(core, agent_id) {
         return Some("has a live browser tab on its desk");
     }
-    if core.harness().questions.has_open_about(agent_id)
+    if core.harness().questions.has_open(agent_id)
+        || core.harness().questions.has_open_about(agent_id)
         || core.agent_vault().has_open_for(agent_id)
         || core.bug_reports().has_open_for(agent_id)
     {
@@ -970,6 +971,15 @@ fn kept_from_chief(
     if now.working_or_starting() || now.at_work() || now.waits_on_something() {
         return Some("is still working or waiting");
     }
+    let worktree_reason = || match agent
+        .worktree
+        .as_ref()
+        .and_then(super::finished::worktree_issue)
+    {
+        Some(super::finished::WorktreeIssue::Uncommitted) => Some("has uncommitted changes"),
+        Some(super::finished::WorktreeIssue::Unlanded) => Some("has unlanded changes"),
+        None => None,
+    };
     if let Some(turn) = super::turn_state::now(core, agent_id) {
         if !matches!(
             turn.state,
@@ -989,10 +999,26 @@ fn kept_from_chief(
             {
                 return Some("has unlanded changes");
             }
-            _ => {}
+            Some(sikemux_view::turn::WorkAt::Committed | sikemux_view::turn::WorkAt::Landed) => {
+                if agent
+                    .worktree
+                    .as_ref()
+                    .and_then(super::finished::worktree_issue)
+                    == Some(super::finished::WorktreeIssue::Uncommitted)
+                {
+                    return Some("has uncommitted changes");
+                }
+            }
+            _ => {
+                if let Some(reason) = worktree_reason() {
+                    return Some(reason);
+                }
+            }
         }
     } else if !card.done && !card.dropped {
         return Some("is not finished");
+    } else if let Some(reason) = worktree_reason() {
+        return Some(reason);
     }
     if super::spawn::held_work(core, agent_id).is_some() {
         return Some("has work queued to land or push");
