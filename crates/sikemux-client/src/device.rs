@@ -1052,7 +1052,7 @@ mod tests {
 
     #[test]
     fn self_hosted_server_never_falls_back_to_cloud_relay() {
-        let ee = ServerId::from_origin("https://sikemux.swishx.internal").unwrap();
+        let ee = ServerId::from_origin("https://sikemux.fernhill.example").unwrap();
         assert!(usable_for_server(&ee, Vec::new()).is_empty());
         assert!(usable_for_server(&ee, vec![relay("not a url")]).is_empty());
 
@@ -1061,16 +1061,16 @@ mod tests {
         assert_eq!(cloud_relays.len(), 1);
         assert_eq!(cloud_relays[0].url, network::DEFAULT_RELAY);
 
-        let private = usable_for_server(&ee, vec![relay("https://relay.swishx.internal/")]);
+        let private = usable_for_server(&ee, vec![relay("https://relay.fernhill.example/")]);
         assert_eq!(private.len(), 1);
-        assert_eq!(private[0].url, "https://relay.swishx.internal/");
+        assert_eq!(private[0].url, "https://relay.fernhill.example/");
     }
 
     #[test]
     fn direct_cache_is_strictly_partitioned_by_server_id() {
         let host = SecretKey::generate().public();
-        let server_a = ServerId::from_origin("https://a.swishx.internal").unwrap();
-        let server_b = ServerId::from_origin("https://b.swishx.internal").unwrap();
+        let server_a = ServerId::from_origin("https://a.fernhill.example").unwrap();
+        let server_b = ServerId::from_origin("https://b.oakline.example").unwrap();
         let ip_a: SocketAddr = "10.0.1.10:4001".parse().unwrap();
         let ip_b: SocketAddr = "10.0.2.20:4002".parse().unwrap();
 

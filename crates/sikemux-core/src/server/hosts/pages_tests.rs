@@ -557,11 +557,11 @@ async fn remote_page_show_id_overwrite_syncs_html_mermaid_metadata_and_clears_st
         );
     }
 
-    // 1. Worker @Okkotsu on temple publishes Kishore's exact SwishX Markdown flowchart.
-    let md_v1 = temple_proj_dir.path().join("swishx.md");
+    // 1. Worker @Okkotsu on temple publishes a Markdown flowchart.
+    let md_v1 = temple_proj_dir.path().join("fernhill.md");
     fs::write(
         &md_v1,
-        r#"# SwishX Workflow & Group Approvals
+        r#"# Fernhill Workflow & Group Approvals
 
 ```mermaid
 flowchart LR
@@ -585,7 +585,7 @@ flowchart LR
             method: "page.show".into(),
             params: json!({
                 "path": md_v1.to_string_lossy(),
-                "title": "SwishX Workflow & Group Approvals",
+                "title": "Fernhill Workflow & Group Approvals",
             }),
         },
     )
@@ -622,10 +622,10 @@ flowchart LR
     tokio::time::sleep(Duration::from_millis(5)).await;
 
     // 2. A second worker @Vash on temple overwrites the existing page id using a new HTML path.
-    let fixed_html = temple_proj_dir.path().join("swishx-fixed.html");
+    let fixed_html = temple_proj_dir.path().join("fernhill-fixed.html");
     fs::write(
         &fixed_html,
-        "<!doctype html><html><body><h1>SwishX Fixed</h1><svg id=\"custom-flow\"><text>Requester Ping</text></svg></body></html>",
+        "<!doctype html><html><body><h1>Fernhill Fixed</h1><svg id=\"custom-flow\"><text>Requester Ping</text></svg></body></html>",
     )
     .unwrap();
     let updated = call_harness(
@@ -638,7 +638,7 @@ flowchart LR
             params: json!({
                 "id": page_id,
                 "path": fixed_html.to_string_lossy(),
-                "title": "SwishX Workflow Updated",
+                "title": "Fernhill Workflow Updated",
             }),
         },
     )
@@ -647,14 +647,14 @@ flowchart LR
     assert_eq!(updated["page"]["id"].as_str(), Some(page_id.as_str()));
     assert_eq!(
         updated["page"]["title"].as_str(),
-        Some("SwishX Workflow Updated")
+        Some("Fernhill Workflow Updated")
     );
 
     let throne_v2 = read_page(&throne, PageParams::new(&page_id))
         .await
         .expect("throne reads overwritten page");
     assert!(
-        throne_v2.html.contains("SwishX Fixed") && throne_v2.html.contains("id=\"custom-flow\""),
+        throne_v2.html.contains("Fernhill Fixed") && throne_v2.html.contains("id=\"custom-flow\""),
         "throne stayed stale after remote page_show(id:, path:): {}",
         throne_v2.html
     );
@@ -667,7 +667,7 @@ flowchart LR
         "stale media folder must be cleared on overwrite"
     );
     let meta_v2 = throne_v2.page.expect("updated metadata on throne");
-    assert_eq!(meta_v2.title, "SwishX Workflow Updated");
+    assert_eq!(meta_v2.title, "Fernhill Workflow Updated");
     assert_eq!(meta_v2.agent_id, "agent-okkotsu");
     assert!(meta_v2.shown_at >= initial_shown_at);
 
@@ -702,7 +702,7 @@ flowchart LR
     // 3. Editing the stored .source in place and calling page_show(id:) without path also syncs.
     fs::write(
         &fixed_html,
-        "<!doctype html><html><body><h1>SwishX Refreshed In Place</h1></body></html>",
+        "<!doctype html><html><body><h1>Fernhill Refreshed In Place</h1></body></html>",
     )
     .unwrap();
     call_harness(
@@ -720,7 +720,7 @@ flowchart LR
     let throne_v3 = read_page(&throne, PageParams::new(&page_id))
         .await
         .expect("throne reads refreshed page");
-    assert!(throne_v3.html.contains("SwishX Refreshed In Place"));
+    assert!(throne_v3.html.contains("Fernhill Refreshed In Place"));
 
     // 4. Lead @Chief on throne overwriting a worker-owned page syncs back to temple.
     let chief_fix = throne_proj_dir.path().join("chief-fix.html");

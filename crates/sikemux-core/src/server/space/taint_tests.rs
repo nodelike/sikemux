@@ -296,7 +296,7 @@ fn home_work_boundary_blocks_org_to_personal_and_personal_vault_to_org() {
 #[test]
 fn cross_server_org_taint_blocks_identical_raw_org_ids_across_servers() {
     let taint = TaintRegistry::default();
-    let ee_server = sikemux_accounts::ServerId::from_origin("https://sikemux.swishx.example")
+    let ee_server = sikemux_accounts::ServerId::from_origin("https://sikemux.fernhill.example")
         .expect("valid ee server id");
     let ee_org = format!("{ee_server}/org_eng");
     let cloud_org = "org_eng";

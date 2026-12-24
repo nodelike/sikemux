@@ -89,24 +89,24 @@ class ServerRegistryMultiServerTest {
                 val secrets = MemorySecrets()
                 val cloudClerkKey =
                     "pk_test_" + Base64.getEncoder().encodeToString("clerk.example.test$".toByteArray())
-                val swishxConfig =
+                val fernhillConfig =
                     """
                     {
-                      "serverName": "SwishX",
+                      "serverName": "Fernhill",
                       "provider": "oidc",
                       "authMode": "oidc",
-                      "apiOrigin": "https://sikemux.swishx.com",
-                      "appOrigin": "https://sikemux.swishx.com",
+                      "apiOrigin": "https://sikemux.fernhill.example",
+                      "appOrigin": "https://sikemux.fernhill.example",
                       "oidc": {
                         "providerKind": "microsoft",
                         "label": "Microsoft Entra ID",
-                        "authorizeUrl": "https://sikemux.swishx.com/v1/auth/oidc/start",
-                        "mobileExchangeUrl": "https://sikemux.swishx.com/v1/auth/oidc/mobile/exchange",
-                        "refreshUrl": "https://sikemux.swishx.com/v1/auth/oidc/refresh",
-                        "logoutUrl": "https://sikemux.swishx.com/v1/auth/oidc/logout"
+                        "authorizeUrl": "https://sikemux.fernhill.example/v1/auth/oidc/start",
+                        "mobileExchangeUrl": "https://sikemux.fernhill.example/v1/auth/oidc/mobile/exchange",
+                        "refreshUrl": "https://sikemux.fernhill.example/v1/auth/oidc/refresh",
+                        "logoutUrl": "https://sikemux.fernhill.example/v1/auth/oidc/logout"
                       },
                       "network": {
-                        "relays": [{"url": "https://relay.swishx.internal", "region": "blr"}]
+                        "relays": [{"url": "https://relay.fernhill.example", "region": "blr"}]
                       },
                       "push": {"mode": "none", "relayAllowed": false}
                     }
@@ -118,8 +118,8 @@ class ServerRegistryMultiServerTest {
                             val req = chain.request()
                             val (code, body) =
                                 when {
-                                    req.url.host == "sikemux.swishx.com" && req.url.encodedPath == "/v1/auth/config" ->
-                                        200 to swishxConfig
+                                    req.url.host == "sikemux.fernhill.example" && req.url.encodedPath == "/v1/auth/config" ->
+                                        200 to fernhillConfig
                                     else -> 200 to """{"devices":[]}"""
                                 }
                             Response
@@ -151,28 +151,28 @@ class ServerRegistryMultiServerTest {
                 assertEquals(listOf(ServerId.CLOUD), registry.servers.value.map { it.id })
                 assertEquals(ServerId.CLOUD, registry.activeServerId.value)
 
-                val swishx = registry.addServer("https://sikemux.swishx.com")
-                assertFalse(swishx.serverId.isCloud)
+                val fernhill = registry.addServer("https://sikemux.fernhill.example")
+                assertFalse(fernhill.serverId.isCloud)
                 assertEquals(2, registry.servers.value.size)
-                assertEquals(swishx.serverId, registry.activeServerId.value)
-                assertFalse(swishx.pushEnabled)
-                assertEquals(listOf("https://relay.swishx.internal"), swishx.relayDirectory.relays().map { it.url })
-                assertFalse(swishx.relayDirectory.relays().any { it.url.contains("relay.sikemux.com") })
+                assertEquals(fernhill.serverId, registry.activeServerId.value)
+                assertFalse(fernhill.pushEnabled)
+                assertEquals(listOf("https://relay.fernhill.example"), fernhill.relayDirectory.relays().map { it.url })
+                assertFalse(fernhill.relayDirectory.relays().any { it.url.contains("relay.sikemux.com") })
 
-                // Seed distinct secrets on Cloud vs SwishX and verify removing SwishX leaves Cloud intact
+                // Seed distinct secrets on Cloud vs Fernhill and verify removing Fernhill leaves Cloud intact
                 secrets.write("sikemux.clerk-client", "cloud-session")
                 secrets.write(
-                    "sikemux.oidc-session.${swishx.serverId.value}",
+                    "sikemux.oidc-session.${fernhill.serverId.value}",
                     """{"accessToken":"tok","user":{"id":"u1"}}""",
                 )
 
                 assertFalse(registry.removeServer(ServerId.CLOUD))
-                assertTrue(registry.removeServer(swishx.serverId))
-                assertNull(registry.plane(swishx.serverId))
+                assertTrue(registry.removeServer(fernhill.serverId))
+                assertNull(registry.plane(fernhill.serverId))
                 assertEquals(ServerId.CLOUD, registry.activeServerId.value)
                 assertEquals("cloud-session", secrets.read("sikemux.clerk-client"))
-                assertNull(secrets.read("sikemux.oidc-session.${swishx.serverId.value}"))
-                assertTrue(swishx.relayDirectory.relays().isEmpty())
+                assertNull(secrets.read("sikemux.oidc-session.${fernhill.serverId.value}"))
+                assertTrue(fernhill.relayDirectory.relays().isEmpty())
             } finally {
                 scope.cancel()
                 tempDir.deleteRecursively()
@@ -203,7 +203,7 @@ class ServerRegistryMultiServerTest {
                                               "accessToken": "oidc-jwt-1",
                                               "expiresAt": 4102444800,
                                               "refreshToken": "ref-1",
-                                              "user": {"id": "usr_swishx", "name": "Kishore", "email": "k@swishx.com"}
+                                              "user": {"id": "usr_fernhill", "name": "Alex", "email": "alex@fernhill.example"}
                                             }
                                             """.trimIndent()
                                     req.url.encodedPath == "/v1/devices/challenge" ->
@@ -222,24 +222,24 @@ class ServerRegistryMultiServerTest {
                                 .build()
                         }.build()
 
-                val swishxRelay = Relay(url = "https://relay.swishx.internal", region = "blr")
+                val fernhillRelay = Relay(url = "https://relay.fernhill.example", region = "blr")
                 val config =
                     AccountConfig.forServer(
-                        origin = "https://sikemux.swishx.com",
+                        origin = "https://sikemux.fernhill.example",
                         authConfig =
                             AuthConfig(
-                                serverName = "SwishX",
+                                serverName = "Fernhill",
                                 provider = AuthMode.Oidc,
                                 authMode = AuthMode.Oidc,
-                                apiOrigin = "https://sikemux.swishx.com",
+                                apiOrigin = "https://sikemux.fernhill.example",
                                 oidc =
                                     OidcAuthConfig(
                                         providerKind = OidcProviderKind.Microsoft,
                                         label = "Microsoft Entra ID",
-                                        authorizeUrl = "https://sikemux.swishx.com/v1/auth/oidc/start",
-                                        mobileExchangeUrl = "https://sikemux.swishx.com/v1/auth/oidc/mobile/exchange",
+                                        authorizeUrl = "https://sikemux.fernhill.example/v1/auth/oidc/start",
+                                        mobileExchangeUrl = "https://sikemux.fernhill.example/v1/auth/oidc/mobile/exchange",
                                     ),
-                                network = WireNetwork(relays = listOf(swishxRelay)),
+                                network = WireNetwork(relays = listOf(fernhillRelay)),
                                 push = PushConfig(mode = PushMode.None, relayAllowed = false),
                             ),
                         scheme = "sikemux",

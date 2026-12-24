@@ -21,19 +21,19 @@ import java.nio.file.Files
 class ServerIdAndInviteTest {
     @Test
     fun canonicalOriginNormalizesValidOriginsAndRejectsUnsafeInputs() {
-        assertEquals("https://sikemux.swishx.com", ServerId.canonicalOrigin("HTTPS://SIKEMUX.SWISHX.COM:443/"))
-        assertEquals("https://sikemux.swishx.com:8443", ServerId.canonicalOrigin("https://sikemux.swishx.com:8443/"))
+        assertEquals("https://sikemux.fernhill.example", ServerId.canonicalOrigin("HTTPS://SIKEMUX.FERNHILL.EXAMPLE:443/"))
+        assertEquals("https://sikemux.fernhill.example:8443", ServerId.canonicalOrigin("https://sikemux.fernhill.example:8443/"))
         assertEquals("http://localhost:8787", ServerId.canonicalOrigin("http://localhost:8787/"))
         assertEquals("http://127.0.0.1", ServerId.canonicalOrigin("http://127.0.0.1:80"))
 
         assertNull(ServerId.canonicalOrigin(""))
-        assertNull(ServerId.canonicalOrigin("http://sikemux.swishx.com"))
+        assertNull(ServerId.canonicalOrigin("http://sikemux.fernhill.example"))
         assertNull(ServerId.canonicalOrigin("javascript:alert(1)"))
         assertNull(ServerId.canonicalOrigin("file:///etc/passwd"))
-        assertNull(ServerId.canonicalOrigin("https://user:pass@sikemux.swishx.com"))
-        assertNull(ServerId.canonicalOrigin("https://sikemux.swishx.com/v1/auth"))
-        assertNull(ServerId.canonicalOrigin("https://sikemux.swishx.com?foo=bar"))
-        assertNull(ServerId.canonicalOrigin("https://sikemux.swishx.com#frag"))
+        assertNull(ServerId.canonicalOrigin("https://user:pass@sikemux.fernhill.example"))
+        assertNull(ServerId.canonicalOrigin("https://sikemux.fernhill.example/v1/auth"))
+        assertNull(ServerId.canonicalOrigin("https://sikemux.fernhill.example?foo=bar"))
+        assertNull(ServerId.canonicalOrigin("https://sikemux.fernhill.example#frag"))
     }
 
     @Test
@@ -45,11 +45,11 @@ class ServerIdAndInviteTest {
             ServerId.fromOrigin("https://api-dev.sikemux.com", defaultCloudOrigin = "https://api-dev.sikemux.com"),
         )
 
-        val swishx = requireNotNull(ServerId.fromOrigin("https://sikemux.swishx.com"))
-        assertFalse(swishx.isCloud)
-        assertTrue(Regex("^srv_[0-9a-f]{16}$").matches(swishx.value))
-        assertEquals(swishx, ServerId.fromOrigin("HTTPS://SIKEMUX.SWISHX.COM/"))
-        assertNotEquals(swishx, ServerId.fromOrigin("https://other.example.com"))
+        val fernhill = requireNotNull(ServerId.fromOrigin("https://sikemux.fernhill.example"))
+        assertFalse(fernhill.isCloud)
+        assertTrue(Regex("^srv_[0-9a-f]{16}$").matches(fernhill.value))
+        assertEquals(fernhill, ServerId.fromOrigin("HTTPS://SIKEMUX.FERNHILL.EXAMPLE/"))
+        assertNotEquals(fernhill, ServerId.fromOrigin("https://oakline.example"))
     }
 
     @Test
@@ -57,11 +57,11 @@ class ServerIdAndInviteTest {
         val invite =
             requireNotNull(
                 ServerInviteUri.parse(
-                    "sikemux://server?url=https%3A%2F%2Fsikemux.swishx.com%2F&name=SwishX%20Workspace",
+                    "sikemux://server?url=https%3A%2F%2Fsikemux.fernhill.example%2F&name=Fernhill%20Workspace",
                 ),
             )
-        assertEquals("https://sikemux.swishx.com", invite.origin)
-        assertEquals("SwishX Workspace", invite.suggestedName)
+        assertEquals("https://sikemux.fernhill.example", invite.origin)
+        assertEquals("Fernhill Workspace", invite.suggestedName)
         assertFalse(invite.serverId.isCloud)
 
         val devInvite =
@@ -70,19 +70,19 @@ class ServerIdAndInviteTest {
 
         assertNull(ServerInviteUri.parse("sikemux://server?url=javascript%3Aalert(1)"))
         assertNull(ServerInviteUri.parse("sikemux://server?url=file%3A%2F%2F%2Ftmp%2Fx"))
-        assertNull(ServerInviteUri.parse("sikemux://server?url=http%3A%2F%2Fsikemux.swishx.com"))
-        assertNull(ServerInviteUri.parse("https://sikemux.swishx.com"))
+        assertNull(ServerInviteUri.parse("sikemux://server?url=http%3A%2F%2Fsikemux.fernhill.example"))
+        assertNull(ServerInviteUri.parse("https://sikemux.fernhill.example"))
         assertNull(ServerInviteUri.parse("sikemux://server"))
 
-        val parsedLink = PairingLink.parse("sikemux://server?url=https%3A%2F%2Fsikemux.swishx.com")
+        val parsedLink = PairingLink.parse("sikemux://server?url=https%3A%2F%2Fsikemux.fernhill.example")
         assertTrue(parsedLink is PairingLink.Server)
-        assertEquals("https://sikemux.swishx.com", (parsedLink as PairingLink.Server).invite.origin)
+        assertEquals("https://sikemux.fernhill.example", (parsedLink as PairingLink.Server).invite.origin)
 
         assertEquals(
-            "https://sikemux.swishx.com",
-            ServerInviteUri.extractServerOrigin("server=https%3A%2F%2Fsikemux.swishx.com%2F"),
+            "https://sikemux.fernhill.example",
+            ServerInviteUri.extractServerOrigin("server=https%3A%2F%2Fsikemux.fernhill.example%2F"),
         )
-        assertNull(ServerInviteUri.extractServerOrigin("server=http%3A%2F%2Fsikemux.swishx.com"))
+        assertNull(ServerInviteUri.extractServerOrigin("server=http%3A%2F%2Fsikemux.fernhill.example"))
     }
 
     @Test
@@ -91,7 +91,7 @@ class ServerIdAndInviteTest {
             val scope = CoroutineScope(SupervisorJob())
             val tempDir = Files.createTempDirectory("sikemux-relay-test").toFile()
             try {
-                val customId = requireNotNull(ServerId.fromOrigin("https://sikemux.swishx.com"))
+                val customId = requireNotNull(ServerId.fromOrigin("https://sikemux.fernhill.example"))
                 val failingHttp =
                     OkHttpClient
                         .Builder()
@@ -111,7 +111,7 @@ class ServerIdAndInviteTest {
                         storageFile = File(tempDir, "relays-custom.json"),
                         scope = scope,
                         httpClient = failingHttp,
-                        apiBaseUrl = { "https://sikemux.swishx.com" },
+                        apiBaseUrl = { "https://sikemux.fernhill.example" },
                         serverId = customId,
                         allowCloudFallback = false,
                     )
@@ -120,10 +120,10 @@ class ServerIdAndInviteTest {
 
                 customRelay.seedFromAuthConfig(
                     WireNetwork(
-                        relays = listOf(Relay(url = "https://relay.swishx.internal", region = "blr")),
+                        relays = listOf(Relay(url = "https://relay.fernhill.example", region = "blr")),
                     ),
                 )
-                assertEquals(listOf("https://relay.swishx.internal"), customRelay.relays().map { it.url })
+                assertEquals(listOf("https://relay.fernhill.example"), customRelay.relays().map { it.url })
 
                 customRelay.clearCache()
                 assertTrue(customRelay.relays().isEmpty())

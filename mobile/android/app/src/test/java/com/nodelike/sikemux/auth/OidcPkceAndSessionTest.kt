@@ -58,14 +58,14 @@ class OidcPkceAndSessionTest {
         val url =
             OidcPkce.buildAuthorizeUrl(
                 oidc = oidc,
-                apiOrigin = "https://sikemux.swishx.com",
+                apiOrigin = "https://sikemux.fernhill.example",
                 redirectUri = "sikemux://auth/oidc/callback",
                 pkce = pkce,
                 prompt = "select_account",
             ).toHttpUrl()
 
         assertEquals("https", url.scheme)
-        assertEquals("sikemux.swishx.com", url.host)
+        assertEquals("sikemux.fernhill.example", url.host)
         assertEquals("/v1/auth/oidc/start", url.encodedPath)
         assertEquals("mobile", url.queryParameter("flow"))
         assertEquals("sikemux://auth/oidc/callback", url.queryParameter("redirect_uri"))
@@ -100,7 +100,7 @@ class OidcPkceAndSessionTest {
         )
         assertNull(
             OidcPkce.parseCallback(
-                "https://sikemux.swishx.com/auth/oidc/callback?code=abc&state=state-xyz",
+                "https://sikemux.fernhill.example/auth/oidc/callback?code=abc&state=state-xyz",
                 expectedScheme = "sikemux",
                 expectedState = "state-xyz",
             ),
@@ -133,10 +133,10 @@ class OidcPkceAndSessionTest {
                                       "sessionId": "sess_1",
                                       "sessionCreatedAt": "2026-12-24T00:00:00Z",
                                       "user": {
-                                        "id": "usr_swishx",
-                                        "name": "Kishore",
-                                        "email": "k@swishx.com",
-                                        "avatarUrl": "https://sikemux.swishx.com/a.png"
+                                        "id": "usr_fernhill",
+                                        "name": "Alex",
+                                        "email": "alex@fernhill.example",
+                                        "avatarUrl": "https://sikemux.fernhill.example/a.png"
                                       }
                                     }
                                     """.trimIndent()
@@ -160,11 +160,11 @@ class OidcPkceAndSessionTest {
                             .build()
                     }.build()
 
-            val serverId = requireNotNull(ServerId.fromOrigin("https://sikemux.swishx.com"))
+            val serverId = requireNotNull(ServerId.fromOrigin("https://sikemux.fernhill.example"))
             val config =
                 AccountConfig(
                     clerkPublishableKey = "",
-                    apiUrl = "https://sikemux.swishx.com",
+                    apiUrl = "https://sikemux.fernhill.example",
                     scheme = "sikemux",
                     googleClientId = "",
                     appVersion = "0.2.5",
@@ -179,7 +179,7 @@ class OidcPkceAndSessionTest {
                             refreshUrl = "/v1/auth/oidc/refresh",
                             logoutUrl = "/v1/auth/oidc/logout",
                         ),
-                    serverName = "SwishX",
+                    serverName = "Fernhill",
                 )
             val client = OidcSessionClient(config, secrets, http, now = { nowMs })
 
@@ -190,7 +190,7 @@ class OidcPkceAndSessionTest {
                     redirectUri = "sikemux://auth/oidc/callback",
                 )
             assertEquals("tok-initial", session.accessToken)
-            assertEquals("usr_swishx", session.user.id)
+            assertEquals("usr_fernhill", session.user.id)
             assertEquals("tok-initial", client.token())
             assertTrue(secrets.values.keys.single().contains(serverId.value))
             assertTrue(seenBodies.first().contains("verifier-xyz"))

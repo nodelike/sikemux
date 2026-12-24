@@ -548,21 +548,21 @@ mod tests {
         assert!(is_consumer_email_domain("GMAIL.COM."));
         assert!(is_consumer_email_domain("icloud.com"));
         assert!(is_consumer_email_domain("proton.me"));
-        assert!(!is_consumer_email_domain("swishx.com"));
+        assert!(!is_consumer_email_domain("fernhill.example"));
         assert!(!is_consumer_email_domain("acme.example"));
     }
 
     #[test]
     fn extracts_domains_and_rejects_malformed_inputs() {
         assert_eq!(
-            extract_email_domain("alice@SwishX.com").unwrap(),
-            "swishx.com"
+            extract_email_domain("alice@Fernhill.example").unwrap(),
+            "fernhill.example"
         );
         assert_eq!(
             extract_email_domain("acme.example").unwrap(),
             "acme.example"
         );
-        assert!(extract_email_domain("@swishx.com").is_err());
+        assert!(extract_email_domain("@fernhill.example").is_err());
         assert!(extract_email_domain("127.0.0.1").is_err());
         assert!(extract_email_domain("notadomain").is_err());
     }
@@ -570,25 +570,25 @@ mod tests {
     #[test]
     fn validates_discovered_origins_and_blocks_ssrf_targets() {
         assert_eq!(
-            validate_discovered_origin("https://sikemux.swishx.com/").unwrap(),
-            "https://sikemux.swishx.com"
+            validate_discovered_origin("https://sikemux.fernhill.example/").unwrap(),
+            "https://sikemux.fernhill.example"
         );
         assert!(validate_discovered_origin("http://127.0.0.1:4000").is_err());
         assert!(validate_discovered_origin("https://169.254.169.254").is_err());
         assert!(validate_discovered_origin("https://10.0.0.1").is_err());
         assert!(validate_discovered_origin("https://localhost").is_err());
         assert!(validate_discovered_origin("https://metadata.google.internal").is_err());
-        assert!(validate_discovered_origin("https://sikemux.swishx.com/v1").is_err());
+        assert!(validate_discovered_origin("https://sikemux.fernhill.example/v1").is_err());
     }
 
     #[test]
     fn parses_server_deep_links_strictly() {
         assert_eq!(
-            parse_server_deep_link("sikemux://server?url=https%3A%2F%2Fsikemux.swishx.com")
+            parse_server_deep_link("sikemux://server?url=https%3A%2F%2Fsikemux.fernhill.example")
                 .unwrap(),
-            "https://sikemux.swishx.com"
+            "https://sikemux.fernhill.example"
         );
-        assert!(parse_server_deep_link("https://sikemux.swishx.com").is_err());
+        assert!(parse_server_deep_link("https://sikemux.fernhill.example").is_err());
         assert!(parse_server_deep_link("sikemux://other?url=https%3A%2F%2Fa.example").is_err());
         assert!(parse_server_deep_link("sikemux://server?url=http%3A%2F%2Fevil.example").is_err());
     }
@@ -596,11 +596,11 @@ mod tests {
     #[test]
     fn parses_sikemux_dns_txt_records() {
         assert_eq!(
-            parse_sikemux_txt_record("v=sikemux1 url=https://sikemux.swishx.com"),
-            Some("https://sikemux.swishx.com".to_owned())
+            parse_sikemux_txt_record("v=sikemux1 url=https://sikemux.fernhill.example"),
+            Some("https://sikemux.fernhill.example".to_owned())
         );
         assert_eq!(
-            parse_sikemux_txt_record("v=sikemux2 url=https://sikemux.swishx.com"),
+            parse_sikemux_txt_record("v=sikemux2 url=https://sikemux.fernhill.example"),
             None
         );
         assert_eq!(
@@ -617,7 +617,7 @@ mod tests {
             let mut req = [0u8; 512];
             let (n, peer) = server.recv_from(&mut req).await.unwrap();
             let req = &req[..n];
-            let txt = b"v=sikemux1 url=https://sikemux.swishx.com";
+            let txt = b"v=sikemux1 url=https://sikemux.fernhill.example";
             let mut resp = Vec::new();
             resp.extend_from_slice(&req[0..2]); // tx_id
             resp.extend_from_slice(&0x8180u16.to_be_bytes()); // standard response, NOERROR
@@ -636,17 +636,17 @@ mod tests {
             server.send_to(&resp, peer).await.unwrap();
         });
 
-        let records = lookup_dns_txt_at("_sikemux.swishx.com", addr)
+        let records = lookup_dns_txt_at("_sikemux.fernhill.example", addr)
             .await
             .expect("dns txt response");
         responder.await.unwrap();
         assert_eq!(
             records,
-            vec!["v=sikemux1 url=https://sikemux.swishx.com".to_owned()]
+            vec!["v=sikemux1 url=https://sikemux.fernhill.example".to_owned()]
         );
         assert_eq!(
             parse_sikemux_txt_record(&records[0]),
-            Some("https://sikemux.swishx.com".to_owned())
+            Some("https://sikemux.fernhill.example".to_owned())
         );
     }
 }

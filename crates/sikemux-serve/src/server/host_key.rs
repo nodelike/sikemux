@@ -171,7 +171,7 @@ mod tests {
         let socket = dir.join("core.sock");
 
         let cloud = ServerId::cloud();
-        let ee = ServerId::from_origin("https://sikemux.swishx.internal").unwrap();
+        let ee = ServerId::from_origin("https://sikemux.fernhill.example").unwrap();
 
         let cloud_keeper = Keeper::for_server(&socket, &cloud, false).unwrap();
         let ee_keeper = Keeper::for_server(&socket, &ee, false).unwrap();

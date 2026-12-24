@@ -488,7 +488,7 @@ mod tests {
         assert_eq!(OrgRef::parse("org_123"), Some(cloud_org.clone()));
         assert_eq!(OrgRef::parse("cloud/org_123"), Some(cloud_org.clone()));
 
-        let ee_server = ServerId::from_origin("https://sikemux.swishx.internal")?;
+        let ee_server = ServerId::from_origin("https://sikemux.fernhill.example")?;
         let ee_org = OrgRef::new(ee_server.clone(), "org_123");
         assert_ne!(cloud_org, ee_org);
         assert_eq!(ee_org.to_canonical(), format!("{ee_server}/org_123"));
