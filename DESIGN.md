@@ -41,6 +41,11 @@ made for other apps.
 - Work's STATE column is one plain label. Standing work that is watching or paused stays
   quiet (secondary and tertiary ink, no accent); its Triggers, Playbook and Runs show only
   when they hold something, so finite work wears none of that chrome.
+- Thoughts is a capture transcript, never an inbox: under each thought sits one quiet receipt
+  line (`→`, the agent's mark, `@Chief · Project`, or `Saved`) that opens where it went. No
+  standing buttons, filter chips or counts; what else can be done shows on hover. Every menu
+  there opens under a spaced-capital heading that says what picking does (`ROUTE TO`,
+  `SEND NOTE TO`), never a bare list of projects.
 - Chat transcript text is reading text at full ink; don't mute it.
 - Chat detail (`Quiet` default, `Compact`, `Full`) controls how much intermediate agent work stays visible in the transcript: `Quiet` tucks thinking, routine tool runs, and routine system/team deliveries behind a single `Worked for Ns` fold while keeping replies, artifacts, failures, account/compaction dividers, and answered asks always visible; `Compact` folds each thinking block, tool run, and system message to one line; `Full` opens them inline. While an agent is live, the activity bar renders a bare 3x3 living matrix (no border, fill or halo behind it) beside a shimmering active-phase label and fading one-line thought peek, honoring reduced motion and sleeping at 0 Hz when settled. In `Quiet`, pressing that bar opens the turn's work beneath it: the bar becomes the head of the work, and thoughts and tool runs run on under it with the newest kept in view, thoughts as plain quiet prose with no label and no rule beside them. The work folds again by itself once a reply, a steer, or a message arriving mid-turn takes over, and work cut off that way keeps a `Worked` line of its own, so nothing is ever left open without a line to fold it behind.
 - An answered ask is one quiet surface in the chat: the asker's mark and the question on one

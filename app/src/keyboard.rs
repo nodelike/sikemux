@@ -145,8 +145,8 @@ impl Workbench {
             }
             return;
         }
-        if let Some(screen) = self.screen_focus() {
-            return screen.clone().focus(window, cx);
+        if let Some(screen) = self.screen_focus(cx) {
+            return screen.focus(window, cx);
         }
         if let Some(view) = self.focused_view() {
             self.focus_view(&view, window, cx);

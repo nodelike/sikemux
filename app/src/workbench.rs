@@ -84,6 +84,7 @@ pub struct Workbench {
     pub(crate) watched: feed::Watched,
     pub hosts_page: crate::hosts::page::Page,
     pub swarm: crate::swarm::Page,
+    pub thoughts: crate::thoughts::Page,
     /// Swarm or Devices while one covers the stage in place of the tab in front.
     pub(crate) screen: Option<crate::stage_screen::Shown>,
     pub battery: Option<Battery>,
@@ -461,6 +462,7 @@ impl Workbench {
             watched: feed::Watched::default(),
             hosts_page: crate::hosts::page::Page::new(window, cx),
             swarm: crate::swarm::Page::new(cx),
+            thoughts: crate::thoughts::Page::new(cx),
             screen: None,
             battery: crate::battery::read(),
             agent_setup: Default::default(),

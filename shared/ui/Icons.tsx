@@ -1355,6 +1355,19 @@ export const IconArrowRight = makeSvgIcon(
         <path d="m12 5 7 7-7 7" />
     </>,
 );
+export const IconLightbulb = makeSvgIcon(
+    <>
+        <path d="M15 14c.2-1 .7-1.7 1.5-2.5 1-.9 1.5-2.2 1.5-3.5A6 6 0 0 0 6 8c0 1 .2 2.2 1.5 3.5.7.7 1.3 1.5 1.5 2.5" />
+        <path d="M9 18h6" />
+        <path d="M10 22h4" />
+    </>,
+);
+export const IconForward = makeSvgIcon(
+    <>
+        <path d="m15 17 5-5-5-5" />
+        <path d="M4 18v-2a4 4 0 0 1 4-4h12" />
+    </>,
+);
 export const IconMinus = makeSvgIcon(<path d="M5 12h14" />);
 export const IconTablet = makeSvgIcon(
     <>

@@ -34,6 +34,7 @@ const COMMANDS: &[&str] = &[
     "window.agents",
     "window.hosts",
     "window.swarm",
+    "window.thoughts",
     "window.playbook",
     "window.pages",
     "chat.openWorker",

@@ -42,11 +42,16 @@ pub(crate) enum About<'a> {
         task: &'a str,
         agent: &'a str,
     },
+    /// The Thoughts page's composer, which writes to no agent: the core picks who gets it.
+    Thoughts,
 }
 
 impl<'a> About<'a> {
     /// What the composer named `owner` writes about, when it is none of a chat's.
     pub(crate) fn of(owner: &'a str) -> Option<Self> {
+        if owner == crate::thoughts::OWNER {
+            return Some(Self::Thoughts);
+        }
         if let Some(call) = owner.strip_prefix(CALL) {
             return Some(Self::Call(call));
         }
@@ -87,6 +92,7 @@ pub(crate) fn composer(
             this.update(cx, |bench, cx| match About::of(&owner) {
                 Some(About::Call(id)) => bench.reply(id, window, cx),
                 Some(About::Work { .. }) => bench.write_about_work(&owner, false, window, cx),
+                Some(About::Thoughts) => bench.dump_thought(window, cx),
                 _ => bench.write_about_page(&owner, false, window, cx),
             })
             .ok();
@@ -95,6 +101,10 @@ pub(crate) fn composer(
     let on_stop: Act = Rc::new(|_: &mut Window, _: &mut App| {});
     let (composer, offering) =
         crate::chat::drafting(bench, owner, "", String::new(), (on_send, on_stop), cx)?;
+    if matches!(about, About::Thoughts) {
+        let composer = crate::thoughts::composer(bench, composer, cx);
+        return Some(crate::chat::mounted(owner, composer, offering, cx).into_any_element());
+    }
     let full_width = matches!(about, About::Call(_));
     let (header, summary, can_send_empty) = composer_binding(bench, owner, about, cx);
     let mut composer = composer.slim().can_send_empty(can_send_empty);
@@ -255,6 +265,7 @@ fn composer_binding(
         None => (false, 0),
     };
     match about {
+        About::Thoughts => (None, None, false),
         About::Work { .. } => {
             let chip = chip_row(context_chip(Icon::ListTodo, t!("On this work"), t));
             (Some(chip), Some(t!("Steers this work").into()), false)
@@ -415,7 +426,7 @@ impl Workbench {
                 .call_at(id)
                 .map_or(owner, |(_, call)| call.asker.agent_id.as_str()),
             Some(About::Page { agent, .. } | About::Work { agent, .. }) => agent,
-            None => owner,
+            Some(About::Thoughts) | None => owner,
         }
     }
 

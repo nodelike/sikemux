@@ -104,6 +104,8 @@ pub enum Read {
     /// Every agent on every host with the limits that hold them, for the Swarm page while it
     /// is in front.
     SwarmSafety,
+    /// Every thought dumped and where each went, for the Thoughts page while it is in front.
+    Thoughts,
 }
 
 impl Read {
@@ -165,6 +167,7 @@ impl Read {
             Read::Plugins => (call::Plugins::METHOD, &[Topic::Plugins]),
             Read::Hosts => (call::Hosts::METHOD, &[Topic::Hosts]),
             Read::SwarmSafety => (call::SwarmSafety::METHOD, &[Topic::SwarmSafety]),
+            Read::Thoughts => (call::ThoughtList::METHOD, &[Topic::Thoughts]),
             Read::Admissions => (call::Admissions::METHOD, &[Topic::Hosts]),
             Read::Update => (call::UpdateStatus::METHOD, &[Topic::Update]),
             Read::Trust => (call::TrustAsks::METHOD, &[Topic::Trust]),
@@ -1005,6 +1008,11 @@ impl Workbench {
             Read::SwarmSafety => {
                 if let Some(view) = decoded(value, "swarm") {
                     self.swarm_read(view, cx);
+                }
+            }
+            Read::Thoughts => {
+                if let Some(view) = decoded(value, "thoughts") {
+                    self.thoughts_read(view, cx);
                 }
             }
         }

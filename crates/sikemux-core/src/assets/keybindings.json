@@ -612,6 +612,14 @@
         "other": "Ctrl+Shift+KeyM"
     },
     {
+        "id": "window.thoughts",
+        "label": "Thoughts",
+        "detail": "Open Thoughts: drop a thought and it goes to the right @Chief, with a line saying where it went",
+        "category": "Navigation",
+        "mac": null,
+        "other": null
+    },
+    {
         "id": "swarm.freeze",
         "label": "Freeze or resume all agents",
         "detail": "Stop every agent on every host and hold new spawns, or lift the freeze",

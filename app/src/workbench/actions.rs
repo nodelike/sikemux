@@ -116,6 +116,8 @@ commands! {
     FocusHosts = "window.hosts" opens |bench, _, cx| bench.open_hosts(None, cx);
     /// Every agent on every host, as a wall or a map.
     FocusSwarm = "window.swarm" opens |bench, _, cx| bench.open_swarm(cx);
+    /// Where a thought is dropped and the core sends it to the right chief.
+    FocusThoughts = "window.thoughts" opens |bench, _, cx| bench.open_thoughts(cx);
     /// Stops every agent on every host, or lets them work again.
     ToggleFreeze = "swarm.freeze" acts |bench, _, cx| bench.toggle_freeze(cx);
     FocusPlaybook = "window.playbook" opens |bench, _, _| bench.open_playbook();
@@ -300,6 +302,7 @@ pub(super) fn install(asks: mpsc::UnboundedSender<Ask>, cx: &mut App) {
     crate::hosts::page::install(cx);
     crate::pages::library::install(cx);
     crate::swarm::install(cx);
+    crate::thoughts::install(cx);
     crate::pickers::project_switcher::install(cx);
     crate::pickers::host_picker::install(cx);
     crate::chat::model_picker::install(cx);

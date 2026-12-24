@@ -244,6 +244,7 @@ pub fn side_rail(bench: &Workbench, cx: &mut Context<Workbench>) -> impl IntoEle
         .flex_none();
     keyed_rail(rail, Rail::Side, bench, cx)
         .child(masthead(bench, cx))
+        .child(crate::thoughts::rail_row(bench, cx))
         .child(host_list(bench, cx))
         .child(crate::track::workspaces(bench, projects_page, cx))
         .children(crate::updates::rail_chip(bench, cx))
