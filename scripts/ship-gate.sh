@@ -32,16 +32,30 @@ echo "release_run=$(jq -r .databaseId <<<"$run")" >>"$OUTPUT"
 # Counts events in Sentry: the version's own crashes, and the report each update to it sends when
 # it ends, from whichever build saw it end.
 count() {
-  curl -fsS -G -H "Authorization: Bearer $SENTRY_READ_TOKEN" \
+  local query="$1" resp status body
+  if ! resp="$(curl -sS -G -w '\n%{http_code}' -H "Authorization: Bearer $SENTRY_READ_TOKEN" \
     "https://de.sentry.io/api/0/organizations/nodelike/events/" \
-    --data-urlencode "field=count()" --data-urlencode "query=$1" \
-    --data-urlencode "project=-1" --data-urlencode "statsPeriod=14d" |
-    jq -r '.data[0]["count()"] // 0'
+    --data-urlencode "dataset=errors" \
+    --data-urlencode "field=count()" --data-urlencode "query=$query" \
+    --data-urlencode "project=-1" --data-urlencode "statsPeriod=14d")"; then
+    echo "Sentry request failed for query ($query)" >&2
+    return 1
+  fi
+  status="${resp##*$'\n'}"
+  body="${resp%$'\n'*}"
+  if [[ "$status" != 2* ]]; then
+    echo "Sentry API returned HTTP $status for query ($query): ${body:0:500}" >&2
+    if [[ "$status" == 401 || "$status" == 403 ]]; then
+      echo "Check SENTRY_READ_TOKEN (requires event:read and org:read scopes)" >&2
+    fi
+    return 1
+  fi
+  jq -er 'if (.data | type) == "array" then (.data[0]["count()"] // 0) else error("missing data array") end' <<<"$body" || {
+    echo "Sentry API returned unexpected body for query ($query): ${body:0:500}" >&2
+    return 1
+  }
 }
-if ! crashes="$(count "release:sikemux@$VERSION !logger:update")"; then
-  echo "Sentry did not answer; SENTRY_READ_TOKEN needs the event:read and org:read scopes" >&2
-  exit 1
-fi
+crashes="$(count "release:sikemux@$VERSION !logger:update")"
 failed="$(count "logger:update tags[update.to]:$VERSION tags[update.result]:failed")"
 rolled_back="$(count "logger:update tags[update.to]:$VERSION tags[update.result]:\"rolled back\"")"
 updated="$(count "logger:update tags[update.to]:$VERSION tags[update.result]:done")"
