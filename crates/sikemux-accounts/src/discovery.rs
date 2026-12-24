@@ -332,7 +332,8 @@ pub async fn lookup_dns_txt(domain: &str) -> Option<String> {
 async fn lookup_dns_txt_macos_dig(query_name: &str) -> Option<String> {
     let output = tokio::time::timeout(
         DNS_TIMEOUT,
-        tokio::process::Command::new("/usr/bin/dig")
+        sikemux_process::user_environment::command("/usr/bin/dig")
+            .into_async()
             .args(["+short", "+time=2", "+tries=1", "TXT", query_name])
             .output(),
     )
