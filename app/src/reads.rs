@@ -544,7 +544,6 @@ impl Workbench {
                     return;
                 }
                 self.feeds.keep_linked(&self.reads.hosts);
-                self.follow_folded(cx);
                 self.watch_hosts_page();
                 let mut dirty = PartSet::BAR | PartSet::SIDE | PartSet::STAGE;
                 if self.overlays.in_layer(crate::overlays::Layer::Finder) {
@@ -898,7 +897,8 @@ impl Workbench {
                 if changed {
                     self.show_started_runs();
                 }
-                self.parts.redraw_set(PartSet::BAR | PartSet::STAGE, cx);
+                self.parts
+                    .redraw_set(PartSet::BAR | PartSet::STAGE | PartSet::AGENTS, cx);
             }
             Read::Activity => {
                 let Some(summary) = decoded(value, "activity") else {
@@ -923,7 +923,9 @@ impl Workbench {
                 crate::settings::week_read(self, summary, cx);
             }
             Read::Ports => {
-                keep_decoded(&mut self.feeds.at_mut(&place).ports, value, "ports");
+                if keep_decoded(&mut self.feeds.at_mut(&place).ports, value, "ports") {
+                    self.parts.redraw(&self.parts.agents, cx);
+                }
             }
             Read::WhatsNew => {
                 let news = decoded::<WhatsNew>(value, "release notes");
@@ -943,6 +945,7 @@ impl Workbench {
             Read::SshHosts => {
                 if keep_decoded(&mut self.reads.ssh_hosts, value, "SSH hosts") {
                     self.picker_answered(cx);
+                    self.parts.redraw(&self.parts.agents, cx);
                 }
             }
             Read::WorktreePulls => {

@@ -1501,11 +1501,7 @@ fn shown(bench: &Workbench, cx: &App) -> Vec<FileKey> {
                 Some((Place::Account(host.clone()), feed.view.as_ref()?))
             }));
     for (place, view) in views {
-        let strips = view
-            .layout
-            .projects
-            .values()
-            .chain(view.layout.hosts.values());
+        let strips = view.layout.projects.values();
         for tab in strips.flat_map(|strip| &strip.tabs) {
             files_in(&place, &tab.pane, &mut shown);
         }

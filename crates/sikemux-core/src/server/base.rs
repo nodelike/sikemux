@@ -61,7 +61,6 @@ pub(super) fn above() -> Above {
         terminal_colors: |core| core.look().terminal_colors(),
         ports_changed: |core| core.ports().changed(),
         ssh_moved: ssh::moved,
-        ssh_connected: |core, alias| hosts::probe::ask(core, alias, hosts::probe::Why::Connected),
         task_ended,
         agent_exited,
         agent_moved,

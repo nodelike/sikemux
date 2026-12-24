@@ -1,0 +1,25 @@
+# The Terminals page and a failed process in a light theme.
+stage 1440 900
+window 1440 900
+prefer starAsked true
+prefer keptRunningNoticeShown true
+prefer themeId aura-day
+replies terminals.json
+project storefront terminals-shop
+chat Wren
+title "API boot check"
+say "Check the dev servers boot cleanly."
+settle 4
+core taskStart "{\"project\":\"$project\",\"taskId\":\"web\"}"
+core taskStart "{\"project\":\"$project\",\"taskId\":\"worker\"}"
+core taskStart "{\"project\":\"$project\",\"taskId\":\"api\"}"
+settle 4
+front Wren
+settle 2
+click "Terminals"
+settle 2
+click "api"
+settle 3
+move 700,860 0.2
+settle 1
+snap terminals-day

@@ -519,13 +519,18 @@ fn head(
                 );
                 (crate::files::file_glyph(&name, cx), name)
             }
-            DeskItem::Terminal { title, .. } => (
-                ui::icon(Icon::Terminal, 13.)
-                    .text_color(Tokens::get(cx).live)
-                    .flex_none()
-                    .into_any_element(),
-                title.clone(),
-            ),
+            DeskItem::Terminal { session, title } => {
+                let id = session.to_string();
+                let (icon, tint) =
+                    crate::tabs::view_mark(bench, PaneKind::Terminal, &id, Tokens::get(cx));
+                let shell = (bench.desks.read(cx).shells.contains(session))
+                    .then(|| bench.session(&id))
+                    .flatten();
+                (
+                    ui::picture(icon, 13., tint),
+                    shell.map_or_else(|| title.clone(), crate::terminal::name_of),
+                )
+            }
             DeskItem::Mod(id) => {
                 let info = bench.mod_info(id);
                 let icon = crate::mods::icon_named(info.and_then(|info| info.icon.as_deref()));

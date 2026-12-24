@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use sikemux_view::device::HostKind;
+use sikemux_view::layout::At;
 use std::path::PathBuf;
 
 #[derive(Deserialize, Serialize)]
@@ -50,6 +51,9 @@ pub enum SetUpWork {
 pub struct InstallParams {
     pub alias: String,
     pub work: SetUpWork,
+    /// The strip the installer's terminal opens in; with the terminals of no project when left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<At>,
 }
 
 #[derive(Deserialize, Serialize)]

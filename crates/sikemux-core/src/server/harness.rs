@@ -1446,6 +1446,10 @@ fn record_taint_with_tool(
         "mail.search" | "mail.thread" | "mail.message" => {
             core.space().taint().mark_untrusted(agent_id, method);
         }
+        // Another computer wrote what a terminal over SSH shows.
+        "process.read" if outcome.is_some_and(|read| read.get("ssh").is_some()) => {
+            core.space().taint().mark_untrusted(agent_id, method);
+        }
         _ => {}
     }
 }
@@ -1518,16 +1522,67 @@ async fn read_output(core: &Core, id: SessionId, query: OutputQuery) -> Result<O
 
 async fn process_read(core: &Core, request: &HarnessRequest) -> Result<Value, String> {
     let params = &request.params;
+    if params.get("terminalId").is_some() {
+        return terminal_read(core, request).await;
+    }
     let run = core.harness().read(|state| {
         let execution_id = state.execution_for(&request.project, params)?;
         state.run(&request.project, &execution_id)
     })?;
+    let query = output_query(params)?;
+    let Some(pty_id) = run.pty_id else {
+        return Ok(with_fields(
+            &run,
+            json!({ "output": "", "cursor": 0, "end": 0, "hasMore": false, "truncated": false }),
+        ));
+    };
+    Ok(with_fields(
+        &run,
+        page_fields(read_output(core, pty_id, query).await?),
+    ))
+}
+
+/// Reads a terminal the person let this agent read, its last lines unless asked for others.
+async fn terminal_read(core: &Core, request: &HarnessRequest) -> Result<Value, String> {
+    let params = &request.params;
+    let id = integer(params, "terminalId", 0, MAX_SAFE_INTEGER, 0)?;
+    let session = request
+        .agent_id
+        .as_deref()
+        .and_then(|agent| core.session(id).filter(|session| session.read_by(agent)))
+        .ok_or(
+            "You can't read that terminal: only the person lets you, by mentioning it with @ in \
+             a message, and they can end it at any time",
+        )?;
+    let mut query = output_query(params)?;
+    if params.get("cursor").is_none() && query.search.is_none() {
+        query.tail.get_or_insert(TERMINAL_TAIL);
+    }
+    let running = session.is_running();
+    let ssh = session.owner().ssh_host.clone();
+    let page = blocking(move || session::screen_output(&session, &query))
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut fields = page_fields(page);
+    if let Some(object) = fields.as_object_mut() {
+        object.insert("terminalId".into(), id.into());
+        object.insert("running".into(), running.into());
+        if let Some(host) = ssh {
+            object.insert("ssh".into(), host.into());
+        }
+    }
+    Ok(fields)
+}
+
+const TERMINAL_TAIL: usize = 200;
+
+fn output_query(params: &Value) -> Result<OutputQuery, String> {
     let plain = match params.get("plain") {
         None => true,
         Some(Value::Bool(plain)) => *plain,
         Some(_) => return Err("plain must be a boolean".into()),
     };
-    let query = OutputQuery {
+    Ok(OutputQuery {
         cursor: integer(params, "cursor", 0, MAX_SAFE_INTEGER, 0)?,
         limit: integer(params, "limit", 8192, 8192, 4)? as usize,
         tail: match params.get("tail") {
@@ -1537,14 +1592,10 @@ async fn process_read(core: &Core, request: &HarnessRequest) -> Result<Value, St
         search: text(params, "search")?.map(str::to_owned),
         context: integer(params, "context", 3, 20, 0)? as usize,
         plain,
-    };
-    let Some(pty_id) = run.pty_id else {
-        return Ok(with_fields(
-            &run,
-            json!({ "output": "", "cursor": 0, "end": 0, "hasMore": false, "truncated": false }),
-        ));
-    };
-    let page = read_output(core, pty_id, query).await?;
+    })
+}
+
+fn page_fields(page: OutputPage) -> Value {
     let mut fields = json!({
         "output": String::from_utf8_lossy(&page.bytes),
         "cursor": page.cursor,
@@ -1555,7 +1606,7 @@ async fn process_read(core: &Core, request: &HarnessRequest) -> Result<Value, St
     if let (Some(matches), Some(object)) = (page.matches, fields.as_object_mut()) {
         object.insert("matches".into(), matches.into());
     }
-    Ok(with_fields(&run, fields))
+    fields
 }
 
 impl super::part::Part for Harness {

@@ -32,11 +32,12 @@ use sikemux_wire::protocol::{ChatContext, PermissionMode};
 
 use super::Composing;
 use crate::agents::rows::AgentRow;
+use crate::agents::terminal_pages::{self, Readable};
 use crate::drag::DraggedChat;
 use crate::icons::Icon;
 use crate::ui::{self, DockMenu, DockRow, DockScope};
 use crate::workbench::Workbench;
-use sikemux_view::chat::{SentSpan, AGENT_URI, EARLIER_URI, SKILL_URI};
+use sikemux_view::chat::{SentSpan, AGENT_URI, EARLIER_URI, SKILL_URI, TERMINAL_URI};
 use sikemux_view::sent::SentNames;
 
 const SHOWN: usize = 8;
@@ -50,6 +51,7 @@ pub(crate) const EARLIER: &str = "earlier:";
 pub(crate) const TRACKED: &str = "tracked:";
 pub(crate) const COMMAND: &str = "command:";
 pub(crate) const SKILL: &str = "skill:";
+pub(crate) const TERMINAL: &str = "terminal:";
 /// Earlier chats the core is asked for, and how long it may read transcripts for them.
 const EARLIER_SHOWN: usize = 4;
 const EARLIER_BUDGET_MS: u64 = 600;
@@ -137,7 +139,7 @@ pub(crate) fn matches_mention_query(name: &str, needle: &str) -> bool {
             .any(|word| word.starts_with(&query))
 }
 
-/// Canonical context URI carried by a draft agent, earlier chat, or skill token.
+/// Canonical context URI carried by a draft agent, earlier chat, skill or terminal token.
 fn context_uri(id: &str) -> Option<String> {
     if let Some(agent) = id.strip_prefix(AGENT) {
         return Some(format!("{AGENT_URI}{agent}"));
@@ -147,6 +149,9 @@ fn context_uri(id: &str) -> Option<String> {
     }
     if let Some(skill) = id.strip_prefix(SKILL) {
         return Some(format!("{SKILL_URI}{skill}"));
+    }
+    if let Some(terminal) = id.strip_prefix(TERMINAL) {
+        return Some(format!("{TERMINAL_URI}{terminal}"));
     }
     None
 }
@@ -194,6 +199,8 @@ enum Choice {
         description: String,
     },
     Own(Own, String),
+    /// A terminal the message lets the agent read.
+    Terminal(Arc<Readable>),
     /// A saved chat no agent holds, which the core opens again for the message: one
     /// the person named and closed, or one found by what was said in it.
     Earlier {
@@ -468,7 +475,9 @@ impl Workbench {
         let needle = typed.needle.to_lowercase();
         let (choices, total): (Rc<[Choice]>, usize) = match typed.trigger {
             '@' => {
-                let c: Rc<[Choice]> = self.mates(agent, &needle).into();
+                let c: Rc<[Choice]> = (self.mates(agent, &needle).into_iter())
+                    .chain(self.terminal_choices(agent, &needle))
+                    .collect();
                 let n = c.len();
                 (c, n)
             }
@@ -777,6 +786,16 @@ impl Workbench {
     fn mates(&self, agent: &str, needle: &str) -> Vec<Choice> {
         let agent = self.written_to(agent);
         ranked_mates(agent, needle, self.nameable_by(agent))
+    }
+
+    /// The terminals `needle` names; `@terminal` lists them all.
+    fn terminal_choices(&self, agent: &str, needle: &str) -> Vec<Choice> {
+        let all = "terminal".starts_with(needle);
+        (terminal_pages::readable(self, self.written_to(agent)).into_iter())
+            .filter(|terminal| all || matches_mention_query(&terminal.name, needle))
+            .take(SHOWN)
+            .map(|terminal| Choice::Terminal(Arc::new(terminal)))
+            .collect()
     }
 
     /// Asks the core for the closed agents the person named and the earlier chats that
@@ -1170,6 +1189,10 @@ impl Workbench {
                     format!("{SKILL}{name}"),
                     format!("${name}"),
                 )),
+                Choice::Terminal(terminal) => Some(InlineToken::new(
+                    format!("{TERMINAL}{}", terminal.id),
+                    format!("@{}", clipped(&terminal.name)),
+                )),
                 Choice::Earlier {
                     cli,
                     session,
@@ -1393,6 +1416,7 @@ pub fn dock(
     cx: &mut Context<Workbench>,
 ) -> Option<DockMenu> {
     let files = &bench.project_files;
+    let t = crate::theme::Tokens::get(cx).clone();
     let trigger = menu.typed.trigger;
     if trigger == '&' {
         return None;
@@ -1432,7 +1456,9 @@ pub fn dock(
         let blank = menu.typed.needle.is_empty();
         let empty = match trigger {
             '@' if blank => Some(DockMenu::empty(t!("No other agent yet"))),
-            '@' => Some(DockMenu::empty(t!("No agent or earlier chat matches"))),
+            '@' => Some(DockMenu::empty(t!(
+                "No agent, terminal or earlier chat matches"
+            ))),
             '$' if blank => Some(DockMenu::empty(t!("No skills in Sikemux yet"))),
             '$' => Some(DockMenu::empty(t!("No skill matches"))),
             '+' if files.project.is_none() => {
@@ -1535,6 +1561,19 @@ pub fn dock(
                 match trigger == '/' {
                     true => row.aside(Some(t!("skill").into())),
                     false => row,
+                }
+            }
+            Choice::Terminal(terminal) => {
+                let (icon, ink) = match terminal.ssh {
+                    true => (Icon::Server, t.ssh),
+                    false => (Icon::Terminal, t.live),
+                };
+                let row = DockRow::new(format!("@{}", clipped(&terminal.name)), choose)
+                    .mark(ui::icon(icon, 13.).text_color(ink).into_any_element())
+                    .aside(Some(t!("terminal").into()));
+                match &terminal.command {
+                    Some(command) => row.detail(command.clone()),
+                    None => row,
                 }
             }
             Choice::Own(own, description) => {

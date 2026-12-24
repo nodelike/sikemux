@@ -1100,11 +1100,9 @@ impl Workbench {
 }
 
 impl Workbench {
-    /// Starts a chat in the project in front, or in the one picked when no project is in front,
-    /// or on an SSH host's strip opens its Install Sikemux pane.
+    /// Starts a chat in the project in front, or in the one picked when no project is in front.
     pub fn new_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.strip() {
-            Some(Strip::Host(alias)) => self.open_install_pane(&alias),
             Some(Strip::Project(project)) => self.start_chat_in(&project, window, cx),
             _ => self.pick_project(crate::pickers::picker::ThenPicked::StartChat, window, cx),
         }

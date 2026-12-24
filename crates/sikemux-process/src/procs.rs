@@ -122,7 +122,7 @@ mod system {
         Some(std::ffi::OsStr::from_bytes(buffer.get(..length)?).into())
     }
 
-    fn folder(pid: u32) -> Option<std::path::PathBuf> {
+    pub(super) fn folder(pid: u32) -> Option<std::path::PathBuf> {
         use std::os::unix::ffi::OsStrExt;
         let mut info = MaybeUninit::<libc::proc_vnodepathinfo>::zeroed();
         let size = size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
@@ -774,6 +774,19 @@ pub fn parent(pid: u32) -> Option<(u32, u64)> {
 
 pub fn name(pid: u32) -> Option<String> {
     system::name(pid)
+}
+
+/// The folder `pid` works in now, where the system says.
+pub fn folder(pid: u32) -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "macos")]
+    return system::folder(pid);
+    #[cfg(target_os = "linux")]
+    return std::fs::read_link(format!("/proc/{pid}/cwd")).ok();
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = pid;
+        None
+    }
 }
 
 /// The program `pid` runs, by its path.

@@ -10,10 +10,6 @@ pub struct Layout {
     #[serde(default)]
     pub projects: BTreeMap<String, ProjectLayout>,
     #[serde(default)]
-    pub active_host: Option<String>,
-    #[serde(default)]
-    pub hosts: BTreeMap<String, ProjectLayout>,
-    #[serde(default)]
     pub terminals: ProjectLayout,
     #[serde(default)]
     pub terminals_in_front: bool,
@@ -92,8 +88,6 @@ pub enum SplitDir {
 pub struct At {
     #[serde(default)]
     pub project: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub host: Option<String>,
     #[serde(default)]
     pub terminals: bool,
 }
@@ -102,13 +96,6 @@ impl At {
     pub fn project(project: &str) -> Self {
         Self {
             project: project.to_owned(),
-            ..Self::default()
-        }
-    }
-
-    pub fn host(alias: &str) -> Self {
-        Self {
-            host: Some(alias.to_owned()),
             ..Self::default()
         }
     }
@@ -126,8 +113,6 @@ impl At {
 pub struct OpenTab {
     #[serde(default)]
     pub project: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub host: Option<String>,
     #[serde(default)]
     pub terminals: bool,
     pub kind: PaneKind,
@@ -144,7 +129,6 @@ impl OpenTab {
     pub fn new(at: At, kind: PaneKind, target: impl Into<String>) -> Self {
         Self {
             project: at.project,
-            host: at.host,
             terminals: at.terminals,
             kind,
             target: target.into(),
@@ -157,7 +141,6 @@ impl OpenTab {
     pub fn at(&self) -> At {
         At {
             project: self.project.clone(),
-            host: self.host.clone(),
             terminals: self.terminals,
         }
     }

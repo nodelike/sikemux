@@ -111,6 +111,7 @@ pub(crate) use shown::{turn_picture, turn_picture_held};
 pub(crate) mod bug_cards;
 pub(crate) mod status;
 mod team;
+pub(crate) mod terminal_card;
 mod tools;
 pub(crate) mod vault_cards;
 mod working;

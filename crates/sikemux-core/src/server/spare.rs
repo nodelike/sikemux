@@ -7,7 +7,7 @@ use crate::server::device_view::DeviceViewCore;
 use crate::server::parts::Parts;
 use crate::server::serving::ServeCore;
 use crate::server::ServerCore;
-pub use sikemux_calls::spare::{NewTerminal, SshParams};
+pub use sikemux_calls::spare::{NewTerminal, RunCommandParams, SshParams};
 use std::sync::{Arc, Mutex};
 
 use sikemux_process::clock::epoch_ms;
@@ -16,9 +16,10 @@ use sikemux_process::sync::Locked;
 use sikemux_wire::protocol::{SessionId, SpawnTarget, TerminalSpawn};
 use sikemux_wire::pty::launch::{LaunchKind, PtyContext};
 
+use super::connection::blocking;
 use super::wake::Wake;
 use super::{session, Core, CoreError, CoreResult};
-use sikemux_view::layout::At;
+use sikemux_view::layout::{At, OpenTab, PaneKind};
 
 /// How long the front project and the terminal size stay put before a shell
 /// starts, so a burst of changes starts one.
@@ -201,19 +202,28 @@ async fn shell(
     (window_id, pane_id): (&str, &str),
     startup: Option<String>,
 ) -> CoreResult<SessionId> {
-    let context = PtyContext {
+    let context = in_project(project, path.clone(), name, (window_id, pane_id));
+    terminal(core, size, Some(path), context, startup).await
+}
+
+fn in_project(
+    project: &str,
+    path: String,
+    name: String,
+    (window_id, pane_id): (&str, &str),
+) -> PtyContext {
+    PtyContext {
         session_id: project.to_owned(),
         session_name: name,
         session_kind: LaunchKind::Project,
-        project: Some(path.clone()),
+        project: Some(path),
         window_id: Some(window_id.to_owned()),
         pane_id: Some(pane_id.to_owned()),
         agent_id: None,
         agent_type: None,
         initial_prompt_submitted: false,
         shell_integration: true,
-    };
-    terminal(core, size, Some(path), context, startup).await
+    }
 }
 
 /// Starts a terminal at `size` in `cwd`, as `context` describes it, typing
@@ -278,7 +288,14 @@ async fn shell_at_home(
     session_name: String,
     startup: Option<String>,
 ) -> CoreResult<SessionId> {
-    let context = PtyContext {
+    let context = at_home(session_id, session_name);
+    let home = sikemux_process::user_environment::var_os("HOME")
+        .map(|home| home.to_string_lossy().into_owned());
+    terminal(core, opening_size(core), home, context, startup).await
+}
+
+fn at_home(session_id: String, session_name: String) -> PtyContext {
+    PtyContext {
         session_id,
         session_name,
         session_kind: LaunchKind::Command,
@@ -289,10 +306,7 @@ async fn shell_at_home(
         agent_type: None,
         initial_prompt_submitted: false,
         shell_integration: true,
-    };
-    let home = sikemux_process::user_environment::var_os("HOME")
-        .map(|home| home.to_string_lossy().into_owned());
-    terminal(core, opening_size(core), home, context, startup).await
+    }
 }
 
 /// A shell in `project`'s folder for a new terminal: the one started ahead
@@ -352,59 +366,107 @@ pub(crate) async fn command_shell(
     .await
 }
 
-/// Opens a terminal tab connected to `host`, by its alias in the person's
-/// SSH config, and brings the host to the front. Answers the tab's id.
+/// Runs a command in the terminal it was suggested for while that waits at its prompt, else in a
+/// new terminal in the same folder. Answers the terminal it runs in. Nothing is ever run over ssh.
+pub(crate) async fn run_command(
+    core: &Arc<Core>,
+    params: RunCommandParams,
+) -> CoreResult<SessionId> {
+    let RunCommandParams { id, command } = params;
+    if command.trim().is_empty() || command.chars().any(char::is_control) {
+        return Err("only a command on one line can be run".into());
+    }
+    let session = core.session(id).ok_or(session::NOT_HERE)?;
+    let owner = session.owner();
+    if owner.ssh_host.is_some() || owner.agent_id.is_some() || session.in_setup() {
+        return Err("commands are not run in this terminal".into());
+    }
+    let waiting = {
+        let session = session.clone();
+        blocking(move || Ok(!session.is_task() && session.shell_at_prompt())).await?
+    };
+    if waiting {
+        // Ctrl+U first, so a line the person left half typed does not run with it.
+        let bytes = format!("\x15{command}\r").into_bytes();
+        super::requests::send_terminal_bytes(core, &session, session::Typist::Other, bytes).await?;
+        return Ok(id);
+    }
+    let project = (owner.project.as_deref()).and_then(|path| {
+        (core.workspace_view().projects.into_iter())
+            .find(|project| project.path.to_string_lossy() == path)
+    });
+    let cwd = (session.cwd()).map(|cwd| cwd.to_string_lossy().into_owned());
+    let (at, context) = match project {
+        Some(project) => {
+            let path = project.path.to_string_lossy().into_owned();
+            let ids = (super::layout::window_id(), super::layout::view_id());
+            let context = in_project(&project.id, path, project.name, (&ids.0, &ids.1));
+            (At::project(&project.id), context)
+        }
+        None => (
+            At::terminals(),
+            at_home("terminals".into(), "Terminals".into()),
+        ),
+    };
+    let started = terminal(core, opening_size(core), cwd, context, Some(command)).await?;
+    let tab = OpenTab::new(at, PaneKind::Terminal, started.to_string()).behind(true);
+    super::layout::open_tab(core, tab)?;
+    Ok(started)
+}
+
+/// Opens a terminal tab connected to `host`, an address or its alias in the person's SSH
+/// config, in the strip `at` names, else with the terminals of no project. Answers the tab's id.
 pub(crate) async fn open_ssh_terminal(core: &Arc<Core>, params: SshParams) -> CoreResult<String> {
-    let id = ssh_shell(core, &params.host).await?;
-    super::layout::show_ssh_terminal(core, params.host, id)
+    let at = params.at.unwrap_or_else(At::terminals);
+    let host = checked_address(&params.host)?;
+    let context = to_host(host, &at, LaunchKind::Ssh);
+    let id = terminal(core, opening_size(core), None, context, None).await?;
+    super::layout::show_terminal(core, at, id, None)
 }
 
 /// A new shell running `startup` for a view in the strip `at` names: in the project's folder,
-/// else in the home folder of this host, an SSH host's strip included.
+/// else in the home folder of this host.
 pub(crate) async fn strip_command_shell(
     core: &Arc<Core>,
     at: &At,
     startup: String,
 ) -> CoreResult<SessionId> {
-    match (&at.host, at.terminals) {
-        (_, true) => {
-            shell_at_home(core, "terminals".into(), "Terminals".into(), Some(startup)).await
-        }
-        (Some(host), false) => {
-            shell_at_home(core, format!("ssh:{host}"), host.clone(), Some(startup)).await
-        }
-        (None, false) => command_shell(core, &at.project, startup).await,
+    if at.terminals {
+        shell_at_home(core, "terminals".into(), "Terminals".into(), Some(startup)).await
+    } else {
+        command_shell(core, &at.project, startup).await
     }
 }
 
 /// A new shell for a view beside the others of the strip `at` names: in the project's
-/// folder, on the SSH host, or in the home folder for the terminals of no project.
+/// folder, or in the home folder for the terminals of no project.
 pub(crate) async fn strip_shell(core: &Arc<Core>, at: At) -> CoreResult<SessionId> {
-    match (at.host, at.terminals) {
-        (_, true) => home_shell(core).await,
-        (Some(host), false) => ssh_shell(core, &host).await,
-        (None, false) => project_shell(core, &at.project).await,
+    if at.terminals {
+        home_shell(core).await
+    } else {
+        project_shell(core, &at.project).await
     }
 }
 
-/// A shell in the home folder for the SSH host `host`'s strip, running `startup`, which sets
-/// that host up over ssh. It is not one of the host's ssh terminals, so nothing reconnects it.
+/// A shell in the home folder for the strip `at` names, running `startup`, which sets `host` up
+/// over ssh. It is not one of the host's ssh terminals, so nothing reconnects it.
 pub(crate) async fn setup_shell(
     core: &Arc<Core>,
     host: &str,
+    at: &At,
     startup: String,
 ) -> CoreResult<SessionId> {
-    let context = to_host(host, LaunchKind::Setup);
+    let context = to_host(host, at, LaunchKind::Setup);
     terminal(core, opening_size(core), None, context, Some(startup)).await
 }
 
 /// A terminal on `host` over ssh, in a window and pane of its own.
-fn to_host(host: &str, session_kind: LaunchKind) -> PtyContext {
+fn to_host(host: &str, at: &At, session_kind: LaunchKind) -> PtyContext {
     PtyContext {
         session_id: format!("ssh:{host}"),
         session_name: host.to_owned(),
         session_kind,
-        project: None,
+        project: (!at.terminals).then(|| at.project.clone()),
         window_id: Some(super::layout::window_id()),
         pane_id: Some(super::layout::view_id()),
         agent_id: None,
@@ -414,9 +476,16 @@ fn to_host(host: &str, session_kind: LaunchKind) -> PtyContext {
     }
 }
 
-async fn ssh_shell(core: &Arc<Core>, host: &str) -> CoreResult<SessionId> {
-    let context = to_host(host, LaunchKind::Ssh);
-    terminal(core, opening_size(core), None, context, None).await
+/// A host in the SSH config or an address, never something ssh would read as an option.
+pub(crate) fn checked_address(host: &str) -> CoreResult<&str> {
+    let plain = !host.is_empty()
+        && !host.starts_with('-')
+        && !host.chars().any(|c| c.is_whitespace() || c.is_control());
+    if plain {
+        Ok(host)
+    } else {
+        Err("that is not an SSH address".into())
+    }
 }
 
 /// Stops the shell started ahead, as before the core hands itself over.

@@ -25,8 +25,6 @@ pub struct Above {
     pub ports_changed: fn(&Core),
     /// An SSH terminal started, connected, dropped or ended.
     pub ssh_moved: fn(&Core),
-    /// An SSH terminal reached the host `alias`.
-    pub ssh_connected: fn(&Arc<Core>, &str),
     /// A task's terminal ended with this exit code or signal.
     pub task_ended: fn(&Core, SessionId, Option<u32>, Option<String>),
     /// An agent's terminal ended with this exit code or signal, in the middle of a turn or not.

@@ -199,6 +199,9 @@ impl Workbench {
             Update::Refused(place, read, error) => self.read_refused(place, read, error, cx),
             Update::Terminal(place, session, screenful) => {
                 let key = self.terminals.key(&place, session);
+                if let crate::core::Screenful::ShellChanged(event) = &screenful {
+                    self.suggestion_moved(key, event, cx);
+                }
                 self.terminals.apply(key, screenful, cx);
                 self.terminals.redraw(key, cx);
             }
@@ -429,6 +432,7 @@ impl Workbench {
         if agents_dirty {
             self.view_rev = self.view_rev.wrapping_add(1);
         }
+        let terminals = self.terminals_moved(&place, &view);
         let moved = self.view_at(&place).map_or_else(Vec::new, |shown| {
             crate::rename_folder::moved_folders(&shown.workspace, &view.workspace)
         });
@@ -453,6 +457,9 @@ impl Workbench {
         }
         if !moved.is_empty() {
             self.follow_folders(&place, &moved, cx);
+        }
+        for terminal in terminals {
+            self.terminals.redraw(terminal, cx);
         }
         let agents: Vec<_> = (self.shown().into_iter())
             .flat_map(|view| &view.inbox.agents)
@@ -701,6 +708,9 @@ impl Workbench {
             },
         );
         target.watch_plain(Read::Mods);
+        if self.rails.page == sikemux_view::prefs::TabRailPage::Terminals {
+            self.read_ssh_hosts();
+        }
         let feed = self.feeds.at_mut(&place);
         feed.git_project_repo = None;
         self.git.listing = false;

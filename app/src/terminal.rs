@@ -31,21 +31,25 @@ use sikemux_calls::session::SessionParams;
 
 use sikemux_grid::{Color, Row, Screen};
 use sikemux_wire::protocol::{SessionId, SessionInfo};
-use sikemux_wire::pty::shell_protocol::{ShellBoundary, ShellMetadataSnapshot, ShellPhase};
+use sikemux_wire::pty::shell_protocol::{ShellBoundary, ShellMetadataSnapshot};
 use sikemux_wire::terminal::{
     FindOptions, FindResult, GridPoint, Mods, MouseAction, MouseButton, TerminalInput,
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 
 use crate::core::{Ask, Screenful, Target, TerminalAsk};
 use crate::hosts::Place;
 use crate::icons::Icon;
 use crate::keyboard::TakesKeys;
-use crate::send_to::{self, Recipient};
-use crate::theme::{self, Tokens, SPACE_0, SPACE_1H, SPACE_2};
+use crate::send_to;
+use crate::theme::{self, Tokens, SPACE_2};
 use crate::ui;
 use crate::workbench::actions::{TextSizeDecrease, TextSizeIncrease, TextSizeReset};
 use crate::workbench::Workbench;
+
+mod agents;
+
+pub(crate) use agents::{name_of, process_failed, Suggested, Suggestion, Used};
 
 const PAGE: u64 = 256;
 const LINES_RETRY_COOLDOWN: Duration = Duration::from_millis(500);
@@ -130,6 +134,8 @@ pub struct Terminals {
     held: HashMap<TermKey, String>,
     /// Sessions whose PTY is gone on their host, so redraws stop trying to re-attach them.
     missing: HashSet<TermKey>,
+    /// The commands agents suggested that the person used.
+    used: HashMap<Suggested, Used>,
 }
 
 /// One terminal as a view of its own, which the stage keeps as last drawn until it changes.
@@ -174,6 +180,8 @@ struct Terminal {
     find: Option<Find>,
     /// Where the shell says it is and how its last command went, when it says.
     shell: Option<ShellMetadataSnapshot>,
+    /// The last line of the failure an agent was asked about.
+    asked: Option<u64>,
     /// When the cursor last came back into view: typing and focus restart its blink.
     blink_from: Instant,
     _focus_changes: [Subscription; 2],
@@ -225,6 +233,7 @@ impl Terminal {
             marked: None,
             find: None,
             shell: None,
+            asked: None,
             blink_from: Instant::now(),
             _focus_changes: focus_changes,
             focus,
@@ -645,6 +654,7 @@ impl Terminals {
                     cwd: event.cwd,
                     phase: event.phase,
                     last_exit_code,
+                    failed: event.failed,
                 });
             }
             Screenful::Found(found) => {
@@ -834,7 +844,6 @@ fn draw(
     let this = this.clone();
     let mut pane = div()
         .id(("terminal", id.session))
-        .group(CHIP_GROUP)
         .key_context(CONTEXT)
         .size_full()
         .p(SPACE_2)
@@ -962,13 +971,10 @@ fn draw(
         if let Some(find) = &terminal.find {
             pane = pane.child(find_bar(&this, id, find));
         }
-        let over_ssh =
-            || session_info(bench, id).is_some_and(|session| session.ssh_alias.is_some());
-        if let Some(shell) = terminal.shell.as_ref().filter(|_| !over_ssh()) {
-            pane = pane.child(shell_chip(shell, cx));
-        }
     }
     let menu = terminal_menu(this.downgrade(), id);
+    let floats = (bench.terminals.open.get(&id))
+        .map(|terminal| agents::floats(bench, &this, id, terminal, window, cx));
     pane.relative()
         .child(
             div().size_full().overflow_hidden().child(
@@ -997,6 +1003,7 @@ fn draw(
                 .size_full(),
             ),
         )
+        .children(floats.into_iter().flatten())
         .context_menu(ui::menu(menu))
         .into_any_element()
 }
@@ -1011,66 +1018,6 @@ fn session_info(bench: &Workbench, id: TermKey) -> Option<&SessionInfo> {
         .iter()
         .find(|session| session.id == id.session)
 }
-
-/// The shell's folder and how its last command went, faint in the corner until the pointer
-/// is over the terminal.
-fn shell_chip(shell: &ShellMetadataSnapshot, cx: &App) -> impl IntoElement {
-    let t = Tokens::get(cx);
-    let folder = shell.cwd.as_deref().map(|cwd| {
-        std::path::Path::new(cwd).file_name().map_or_else(
-            || cwd.to_owned(),
-            |name| name.to_string_lossy().into_owned(),
-        )
-    });
-    let phase = match (shell.phase, shell.last_exit_code) {
-        (ShellPhase::Finished, Some(0)) => Some(t!("done").to_owned()),
-        (ShellPhase::Finished, Some(code)) => Some(t!("exit {code}", code = code)),
-        (ShellPhase::Unknown, _) => None,
-        (ShellPhase::Prompt, _) => Some(t!("prompt").to_owned()),
-        (ShellPhase::Input, _) => Some(t!("input").to_owned()),
-        (ShellPhase::Running, _) => Some(t!("running").to_owned()),
-        (ShellPhase::Finished, None) => Some(t!("finished").to_owned()),
-    };
-    let dot = match shell.phase {
-        ShellPhase::Running | ShellPhase::Input => t.live,
-        ShellPhase::Finished => t.warn,
-        ShellPhase::Prompt | ShellPhase::Unknown => t.ink_faint,
-    };
-    div()
-        .absolute()
-        .right(px(13.))
-        .bottom(px(6.))
-        .max_w(px(360.))
-        .flex()
-        .items_center()
-        .gap(px(5.))
-        .px(SPACE_1H)
-        .py(SPACE_0)
-        .rounded_full()
-        .border(crate::theme::border())
-        .border_color(t.line)
-        .bg(t.surface)
-        .font_family(theme::mono_font())
-        .text_size(px(9.))
-        .text_color(t.text_secondary)
-        .opacity(0.58)
-        .group_hover(CHIP_GROUP, |chip| chip.opacity(0.9))
-        .child(div().flex_none().size(px(5.)).rounded_full().bg(dot))
-        .when_some(folder, |chip, folder| {
-            chip.child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_color(t.text_secondary)
-                    .child(folder),
-            )
-        })
-        .when_some(phase, |chip, phase| {
-            chip.child(div().flex_none().text_color(t.text_tertiary).child(phase))
-        })
-}
-
-const CHIP_GROUP: &str = "terminal";
 
 /// The cell every terminal is drawn in, at the font and scale of now.
 fn metrics(bench: &mut Workbench, window: &Window) -> Metrics {
@@ -2129,58 +2076,6 @@ fn find_bar(bench: &Entity<Workbench>, id: TermKey, find: &Find) -> ui::FindBar 
         }))
 }
 
-/// Puts the selected text in an agent's composer, under a line saying which
-/// terminal it came from, and brings the agent forward.
-fn send_selection(
-    bench: &mut Workbench,
-    id: TermKey,
-    to: Recipient,
-    window: &mut Window,
-    cx: &mut Context<Workbench>,
-) {
-    let Some(range) = bench
-        .terminals
-        .open
-        .get(&id)
-        .and_then(|terminal| terminal.selection)
-    else {
-        return;
-    };
-    let folder = bench
-        .terminals
-        .open
-        .get(&id)
-        .and_then(|terminal| terminal.shell.as_ref()?.cwd.clone());
-    let heading = session_info(bench, id).map_or_else(
-        || "From a terminal:".to_owned(),
-        |session| {
-            let name = session
-                .rail_name
-                .clone()
-                .or_else(|| session.window_title.clone())
-                .unwrap_or_else(|| "Terminal".to_owned());
-            match folder.as_ref().or(session.project.as_ref()) {
-                Some(folder) => format!("From the terminal \"{name}\" in {folder}:"),
-                None => format!("From the terminal \"{name}\":"),
-            }
-        },
-    );
-    let (reply, text) = oneshot::channel();
-    let _ = bench.asks.send(routed(
-        &bench.terminals.places,
-        id,
-        TerminalAsk::Text {
-            range: Some(range),
-            reply,
-        },
-    ));
-    let text = async move {
-        let text = text.await.ok()?;
-        Some(format!("{heading}\n\n{}\n", send_to::code_fence(&text)))
-    };
-    send_to::send(bench, to, text, window, cx);
-}
-
 /// What right-clicking a terminal offers. Its edit and find items are the terminal's own
 /// actions, so they show and do what the terminal's keys do.
 fn terminal_menu(
@@ -2191,18 +2086,9 @@ fn terminal_menu(
         let Some(this) = bench.upgrade() else {
             return popup;
         };
-        let (focus, selected, in_project) = {
-            let bench = this.read(cx);
-            let terminal = bench.terminals.open.get(&id);
-            let in_project = bench
-                .session(&id.session.to_string())
-                .is_some_and(|session| session.project.is_some());
-            (
-                terminal.map(|terminal| terminal.focus.clone()),
-                terminal.is_some_and(|terminal| terminal.selection.is_some()),
-                in_project,
-            )
-        };
+        let terminal = this.read(cx).terminals.open.get(&id);
+        let focus = terminal.map(|terminal| terminal.focus.clone());
+        let selected = terminal.is_some_and(|terminal| terminal.selection.is_some());
         let ask = |ask: fn() -> TerminalAsk| {
             let this = this.clone();
             move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
@@ -2229,12 +2115,16 @@ fn terminal_menu(
                     .icon(Icon::TextSelect)
                     .action(Box::new(SelectAll)),
             );
-        if selected && in_project {
+        if selected {
             let chosen = move |bench: &mut Workbench,
                                to,
                                window: &mut Window,
                                cx: &mut Context<Workbench>| {
-                send_selection(bench, id, to, window, cx)
+                let selection =
+                    (bench.terminals.open.get(&id)).and_then(|terminal| terminal.selection);
+                if let Some(range) = selection {
+                    agents::quote(bench, id, range, None, to, window, cx);
+                }
             };
             popup = send_to::submenu(
                 popup,
@@ -2361,7 +2251,6 @@ impl Workbench {
     pub fn new_terminal(&self, cx: &mut App) {
         match (self.strip(), self.project()) {
             (Some(Strip::Terminals), _) => self.new_loose_terminal(cx),
-            (Some(Strip::Host(alias)), _) => self.open_ssh_terminal(&alias, cx),
             (_, Some(project)) => self.new_terminal_in(self.place(), project.id.clone(), cx),
             _ => {}
         }
@@ -2401,12 +2290,22 @@ impl Workbench {
             .call_typed::<call::NewTerminal>(NewTerminal::loose());
     }
 
-    /// SSH hosts are this host's, read from its own ~/.ssh/config, whichever host is chosen.
+    /// Opens a terminal on `alias` where the person is, among the terminals of no project while
+    /// another host is chosen: SSH hosts are this host's, read from its own ~/.ssh/config.
     pub fn open_ssh_terminal(&self, alias: &str, cx: &mut App) {
         self.take_keys_when_shown(TakesKeys::Terminal, cx);
         crate::core::Target::here(&self.asks).call_typed::<call::OpenSshTerminal>(SshParams {
             host: alias.to_owned(),
+            at: self.strip_here(),
         });
+    }
+
+    /// The strip in front as this host's core names it, unless another host is chosen.
+    pub(crate) fn strip_here(&self) -> Option<sikemux_view::layout::At> {
+        (self.place() == Place::This)
+            .then(|| self.strip())
+            .flatten()
+            .map(|strip| strip.at())
     }
 
     pub fn session(&self, id: &str) -> Option<&SessionInfo> {

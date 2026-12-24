@@ -39,6 +39,8 @@ use {
 pub struct Fence {
     pub id: ElementId,
     pub lang: SharedString,
+    /// What follows the language after a colon, as a file's name.
+    pub name: Option<SharedString>,
     pub icon: Option<AnyElement>,
     pub code: SharedString,
     /// The block's text as the transcript draws it, coloured, selectable and scrolling, for
@@ -56,6 +58,8 @@ pub struct Fence {
 pub struct Fences {
     /// The languages it draws, in lower case.
     pub langs: Rc<[&'static str]>,
+    /// The one of them whose lines wrap instead of scrolling sideways.
+    pub wraps: Option<&'static str>,
     pub draw: DrawFence,
 }
 

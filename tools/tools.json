@@ -784,12 +784,13 @@
         "verb": "tail",
         "kind": "read",
         "icon": "log-lines",
-        "target": ["{processId}", "{executionId}"],
+        "target": ["{processId}", "{executionId}", "terminal {terminalId}"],
         "detail": ["“{search}”", "last {tail} lines"]
       },
       "method": "process.read",
       "description": "Read output by cursor, tail, or search.",
       "properties": {
+        "terminalId": {"description": "A terminal the person mentioned", "type": "integer", "minimum": 0},
         "executionId": {"description": "A run; else processId's latest", "type": "string"},
         "processId": {"type": "string"},
         "cursor": {"description": "Byte cursor: 0, then the one returned", "type": "integer", "minimum": 0},

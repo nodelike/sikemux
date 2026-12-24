@@ -1519,16 +1519,10 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let project = self.this_view().and_then(|view| {
-            let saved = view
-                .workspace
-                .agents
-                .iter()
-                .find(|saved| saved.id == agent)?;
-            Some(saved.project.clone())
-        });
-        if let Some(project) = project {
-            self.open_here(OpenTab::new(At::project(&project), PaneKind::Agent, agent));
+        let target = self.chat_target(agent);
+        if let Some(kept) = self.kept_agent_at(target.place(), agent) {
+            let at = At::project(&kept.project);
+            target.call_typed::<call::OpenTab>(OpenTab::new(at, PaneKind::Agent, agent));
         }
         if let Some((place, session)) = self.agent_terminal(agent) {
             let key = self.terminals.key(&place, session);

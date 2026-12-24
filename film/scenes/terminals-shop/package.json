@@ -1,0 +1,9 @@
+{
+  "name": "storefront",
+  "private": true,
+  "scripts": {
+    "dev:web": "sh scripts/web.sh",
+    "dev:api": "sh scripts/api.sh",
+    "worker": "sh scripts/worker.sh"
+  }
+}

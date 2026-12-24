@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use sikemux_view::layout::At;
 
 #[derive(Deserialize, Serialize)]
 pub struct NewTerminal {
@@ -17,15 +18,17 @@ impl NewTerminal {
     }
 }
 
+/// A command an agent suggested for a terminal, which the person chose to run.
+#[derive(Deserialize, Serialize)]
+pub struct RunCommandParams {
+    pub id: sikemux_wire::protocol::SessionId,
+    pub command: String,
+}
+
 #[derive(Deserialize, Serialize)]
 pub struct SshParams {
     pub host: String,
-}
-
-impl SshParams {
-    pub fn new(host: &str) -> Self {
-        Self {
-            host: host.to_owned(),
-        }
-    }
+    /// The strip its tab opens in; with the terminals of no project when left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<At>,
 }

@@ -54,6 +54,15 @@ pub struct SessionInfo {
     pub ssh_alias: Option<String>,
     #[serde(default)]
     pub rail_name: Option<String>,
+    /// The program a plain terminal runs, such as `zsh`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell: Option<String>,
+    /// The folder a plain terminal is in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+    /// The agents the person let read this terminal.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub readers: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

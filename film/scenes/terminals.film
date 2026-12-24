@@ -1,0 +1,42 @@
+# The Terminals page with a process that failed, its output beside the chat, then asking about it
+# and running the command the agent suggests.
+stage 1440 900
+window 1440 900
+prefer starAsked true
+prefer keptRunningNoticeShown true
+prefer themeId aura-noir
+replies terminals.json
+project storefront terminals-shop
+chat Wren
+title "API boot check"
+say "Check the dev servers boot cleanly."
+settle 4
+core taskStart "{\"project\":\"$project\",\"taskId\":\"web\"}"
+core taskStart "{\"project\":\"$project\",\"taskId\":\"worker\"}"
+core taskStart "{\"project\":\"$project\",\"taskId\":\"api\"}"
+settle 4
+front Wren
+settle 2
+click "Terminals"
+settle 2
+move 700,860 0.2
+settle 1
+snap terminals-page
+click "api"
+settle 3
+move 700,860 0.2
+settle 1
+snap terminals-failed
+click "Ask an agent about this failure"
+settle 2
+snap terminals-ask
+key enter
+settle 5
+move 700,860 0.2
+settle 1
+snap terminals-run
+click "Run"
+settle 4
+move 700,860 0.2
+settle 1
+snap terminals-ran

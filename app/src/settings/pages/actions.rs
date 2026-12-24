@@ -47,15 +47,14 @@ pub(in crate::settings) const ENTRIES: &[Entry] = &[
         Keyboard,
         "Your commands",
         "Only offer it in",
-        "contexts project command ssh remote host",
+        "contexts project command",
     ),
 ];
 
 /// The kinds of tab a command can be offered in, and what the sheet calls each.
-const CONTEXTS: [(&str, &str); 3] = [
+const CONTEXTS: [(&str, &str); 2] = [
     ("project", n!("A project")),
     ("command", n!("A running command")),
-    ("ssh", n!("A remote host (SSH)")),
 ];
 
 const PLACEMENTS: [(CustomCommandPlacement, Icon, &str); 5] = [

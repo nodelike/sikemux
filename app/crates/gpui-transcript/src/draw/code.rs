@@ -288,12 +288,15 @@ impl Draw<'_> {
                     .any(|known| lang.eq_ignore_ascii_case(known))
             });
         if let Some((fences, lang)) = fences {
+            let wraps = fences
+                .wraps
+                .is_some_and(|wraps| lang.eq_ignore_ascii_case(wraps));
             let lines = self.lines(
                 id.clone(),
                 code,
                 metrics,
                 colours,
-                (false, false),
+                (wraps, false),
                 window,
                 cx,
             );
@@ -311,6 +314,7 @@ impl Draw<'_> {
                 Fence {
                     id,
                     lang,
+                    name,
                     icon,
                     code: code.text.clone(),
                     lines,

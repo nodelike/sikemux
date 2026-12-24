@@ -15,17 +15,18 @@ use gpui_kit::{
     StyleRefinement, Styled, WeakEntity, Window,
 };
 use gpui_transcript::{Fence, Fences};
+use sikemux_view::chat::TERMINAL_FENCE;
 
 use tokio::sync::mpsc::UnboundedSender;
 
-use super::{math, mermaid};
+use super::{math, mermaid, terminal_card};
 use crate::core::Ask;
 use crate::diagram::{Diagram, Kept, KeptKey};
 use crate::theme::{self, Tokens, SPACE_0, SPACE_1, SPACE_1H, SPACE_2H, SPACE_3H};
 use crate::workbench::Workbench;
 
-/// Draws the ```dbml, ```mermaid and math blocks of `agent`'s chat, the math at the chat's
-/// text `scale`.
+/// Draws the ```dbml, ```mermaid, ```terminal and math blocks of `agent`'s chat, the math at
+/// the chat's text `scale`.
 pub(super) fn fences(
     bench: WeakEntity<Workbench>,
     agent: String,
@@ -34,12 +35,20 @@ pub(super) fn fences(
     scale: Rc<Cell<f32>>,
 ) -> Fences {
     Fences {
-        langs: Rc::from(["dbml", mermaid::LANG, sikemux_markdown::MATH]),
+        langs: Rc::from([
+            "dbml",
+            mermaid::LANG,
+            sikemux_markdown::MATH,
+            TERMINAL_FENCE,
+        ]),
+        wraps: None,
         draw: Rc::new(move |fence, window, cx| {
             if fence.lang.eq_ignore_ascii_case(mermaid::LANG) {
                 mermaid::block(fence, running.get(), window, cx)
             } else if fence.lang.eq_ignore_ascii_case(sikemux_markdown::MATH) {
                 math::block(fence, running.get(), scale.get(), window, cx)
+            } else if fence.lang.eq_ignore_ascii_case(TERMINAL_FENCE) {
+                terminal_card::block(fence, &bench, &agent, running.get(), window, cx)
             } else {
                 block(fence, &bench, &agent, &asks, window, cx)
             }

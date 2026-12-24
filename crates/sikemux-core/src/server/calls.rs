@@ -387,7 +387,7 @@ calls! { core, client, method, params;
     "duplicateTab" = DuplicateTab: Full, counted => super::layout::duplicate_tab(&core, params).await?,
     "activateProject" = ActivateProject: Full => super::layout::activate_project(&core, params)?,
     "openPaths" = OpenPaths: Owner => super::layout::open_paths(&core, params).await?,
-    "chooseHost" = ChooseHost: Full => super::layout::choose_host(&core, params).await?,
+    "chooseHost" = ChooseHost: Full => super::layout::choose_host(&core, params)?,
     "splitPane" = SplitPane: Full, counted_unless("keepFront") => super::layout::split_pane(&core, params)?,
     "closePane" = ClosePane: Full => super::layout::close_pane(&core, params)?,
     "separatePane" = SeparatePane: Full, counted => super::layout::separate_pane(&core, params)?,
@@ -559,9 +559,11 @@ calls! { core, client, method, params;
     "theme" = Theme: Watch, any_program => super::themes::palette_for(&core, params.unwrap_or_default()),
     "typeWhenReady": Full => super::session::type_when_asked(&core, client, parse(params)?),
     "reconnectSsh" = ReconnectSsh: Full => super::session::reconnect(&core, params).await?,
+    "stopReading" = StopReading: Full => super::session::stop_reading(&core, params)?,
     "terminalText" = TerminalText: Watch => super::session::terminal_text(&core, params).await?,
     "typeInTerminal" = TypeInTerminal: Full => super::requests::type_in_terminal(&core, client, params).await?,
     "newTerminal" = NewTerminal: Full => super::spare::new_terminal(&core, params).await?,
+    "runCommand" = RunCommand: Full => super::spare::run_command(&core, params).await?,
     "showTerminals" = ShowTerminals: Full => super::spare::show_terminals(&core).await?,
     "stripShell" = StripShell: Full => super::spare::strip_shell(&core, params).await?,
     "openSshTerminal" = OpenSshTerminal: Full, counted => super::spare::open_ssh_terminal(&core, params).await?,
@@ -583,6 +585,7 @@ calls! { core, client, method, params;
     "hostStats" = HostStats: Watch => super::host_stats::read(&core, params),
     "hostDiagnosis" = HostDiagnosis: Watch => super::diagnosis::diagnose(&core, params),
     "appIcon" = AppIcon: Watch => super::host_stats::apps::icon(&core, params).await?,
+    "checkSshHost" = CheckSshHost: Owner => super::hosts::install::check_ssh_host(&core, params)?,
     "installHost" = InstallHost: Owner => super::hosts::install::install_host(&core, params).await?,
     "hostSetup" = HostSetup: Owner => super::hosts::install::host_setup(&core, params).await?,
     "dismissHostSetup" = DismissHostSetup: Owner => super::hosts::install::dismiss_host_setup(&core, params)?,
@@ -1351,6 +1354,7 @@ mod tests {
             );
         }
         for method in [
+            "checkSshHost",
             "installHost",
             "hostSetup",
             "dismissHostSetup",
