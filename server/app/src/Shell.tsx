@@ -47,6 +47,9 @@ const ORG_ICONS: Record<OrgPage, ReactNode> = {
 const YOU_ARE: Record<OrgRole, string> = {
   owner: "You're an owner",
   admin: "You're an admin",
+  project_manager: "You're a project manager",
+  member: "You're a member",
+  guest: "You're a guest",
   user: "You're a member",
 };
 

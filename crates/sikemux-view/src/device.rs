@@ -232,11 +232,35 @@ pub struct ServerAccountView {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "snake_case")]
 pub enum OrgRole {
     Owner,
     Admin,
-    User,
+    #[serde(alias = "projectManager")]
+    ProjectManager,
+    #[serde(alias = "user")]
+    Member,
+    Guest,
+}
+
+impl OrgRole {
+    pub fn is_admin(self) -> bool {
+        matches!(self, Self::Owner | Self::Admin)
+    }
+
+    pub fn is_guest(self) -> bool {
+        matches!(self, Self::Guest)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Owner => "owner",
+            Self::Admin => "admin",
+            Self::ProjectManager => "project_manager",
+            Self::Member => "member",
+            Self::Guest => "guest",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -353,7 +377,39 @@ pub struct HostInfo {
 
 #[cfg(test)]
 mod tests {
-    use super::{AccountInfo, HostInfo, HostKind, ShedDrainState, ShedMeta};
+    use super::{AccountInfo, HostInfo, HostKind, OrgRole, ShedDrainState, ShedMeta};
+
+    #[test]
+    fn org_role_normalizes_legacy_user_and_supports_all_five_roles() {
+        let cases = [
+            ("\"owner\"", OrgRole::Owner, "\"owner\""),
+            ("\"admin\"", OrgRole::Admin, "\"admin\""),
+            (
+                "\"project_manager\"",
+                OrgRole::ProjectManager,
+                "\"project_manager\"",
+            ),
+            (
+                "\"projectManager\"",
+                OrgRole::ProjectManager,
+                "\"project_manager\"",
+            ),
+            ("\"member\"", OrgRole::Member, "\"member\""),
+            ("\"user\"", OrgRole::Member, "\"member\""),
+            ("\"guest\"", OrgRole::Guest, "\"guest\""),
+        ];
+        for (input, expected, canonical_json) in cases {
+            let parsed: Result<OrgRole, _> = serde_json::from_str(input);
+            assert_eq!(parsed.ok(), Some(expected), "failed parsing {input}");
+            let serialized = serde_json::to_string(&expected);
+            assert_eq!(serialized.ok().as_deref(), Some(canonical_json));
+        }
+        assert!(OrgRole::Owner.is_admin());
+        assert!(OrgRole::Admin.is_admin());
+        assert!(!OrgRole::ProjectManager.is_admin());
+        assert!(!OrgRole::Member.is_admin());
+        assert!(OrgRole::Guest.is_guest());
+    }
 
     #[test]
     fn an_older_linked_host_account_still_reads() {

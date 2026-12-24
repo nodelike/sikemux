@@ -356,7 +356,7 @@ async fn an_orgs_key_is_sealed_for_no_listed_host_nobody_let_in() {
 async fn an_orgs_key_is_taken_from_no_listed_holder_nobody_let_in() {
     let kept = server();
     kept.locked().generation = 1;
-    let host = Host::new(&kept, MEMBER, OrgRole::User).await;
+    let host = Host::new(&kept, MEMBER, OrgRole::Member).await;
     for member in [OWNER, MEMBER] {
         let held = list(&kept, member);
         hold(&kept, &held, &held.public().to_string());
@@ -370,18 +370,18 @@ async fn an_orgs_key_is_taken_from_no_listed_holder_nobody_let_in() {
 async fn a_host_let_in_by_its_code_is_sealed_for_and_lets_in_the_rest_of_its_account() {
     let kept = server();
     let founder = Host::founder(&kept).await;
-    let first = Host::new(&kept, MEMBER, OrgRole::User).await;
+    let first = Host::new(&kept, MEMBER, OrgRole::Member).await;
     founder.let_in(&first.code().await).await.unwrap();
     first.read().await;
     assert!(first.open());
 
-    let second = Host::new(&kept, MEMBER, OrgRole::User).await;
+    let second = Host::new(&kept, MEMBER, OrgRole::Member).await;
     let code = second.code().await;
     first.let_in(&code.to_lowercase()).await.unwrap();
     second.read().await;
     assert!(second.open());
 
-    let third = Host::new(&kept, MEMBER, OrgRole::User).await;
+    let third = Host::new(&kept, MEMBER, OrgRole::Member).await;
     third.read().await;
     kept.locked().rotate = true;
     founder.read().await;
@@ -398,7 +398,7 @@ async fn a_host_let_in_by_its_code_is_sealed_for_and_lets_in_the_rest_of_its_acc
 async fn a_host_holding_a_key_it_does_not_take_is_let_in_with_a_new_one() {
     let kept = server();
     let founder = Host::founder(&kept).await;
-    let host = Host::new(&kept, MEMBER, OrgRole::User).await;
+    let host = Host::new(&kept, MEMBER, OrgRole::Member).await;
     let held = list(&kept, OWNER);
     hold(&kept, &held, &held.public().to_string());
     hold(&kept, &held, &host.me());
@@ -413,7 +413,7 @@ async fn a_host_holding_a_key_it_does_not_take_is_let_in_with_a_new_one() {
 async fn a_code_lets_in_only_the_host_that_shows_it() {
     let kept = server();
     let founder = Host::founder(&kept).await;
-    let host = Host::new(&kept, MEMBER, OrgRole::User).await;
+    let host = Host::new(&kept, MEMBER, OrgRole::Member).await;
     let code = host.code().await;
 
     let mut altered: Vec<char> = code.chars().collect();
@@ -440,10 +440,10 @@ async fn a_code_lets_in_only_the_host_that_shows_it() {
 async fn a_member_lets_in_only_their_own_hosts() {
     let kept = server();
     let founder = Host::founder(&kept).await;
-    let member = Host::new(&kept, MEMBER, OrgRole::User).await;
+    let member = Host::new(&kept, MEMBER, OrgRole::Member).await;
     founder.let_in(&member.code().await).await.unwrap();
     member.read().await;
-    let colleague = Host::new(&kept, "member-third", OrgRole::User).await;
+    let colleague = Host::new(&kept, "member-third", OrgRole::Member).await;
     assert!(member.let_in(&colleague.code().await).await.is_err());
     colleague.read().await;
     assert!(!colleague.open());
@@ -453,7 +453,7 @@ async fn a_member_lets_in_only_their_own_hosts() {
 async fn a_host_opens_its_first_key_only_once_introduced() {
     let kept = server();
     let founder = Host::founder(&kept).await;
-    let host = Host::new(&kept, MEMBER, OrgRole::User).await;
+    let host = Host::new(&kept, MEMBER, OrgRole::Member).await;
     founder.let_in(&host.code().await).await.unwrap();
     let vouches = kept.locked().vouches.clone();
 
@@ -477,7 +477,7 @@ async fn an_introduction_outlives_a_new_key_and_a_vouch_signed_again() {
     let admin = Host::new(&kept, "member-admin", OrgRole::Admin).await;
     founder.let_in(&admin.code().await).await.unwrap();
     admin.read().await;
-    let host = Host::new(&kept, MEMBER, OrgRole::User).await;
+    let host = Host::new(&kept, MEMBER, OrgRole::Member).await;
     founder.let_in(&host.code().await).await.unwrap();
 
     let unsigned = json!("A".repeat(86));
@@ -510,7 +510,7 @@ async fn a_host_still_hears_of_those_let_in_by_one_that_left_since() {
     founder.let_in(&offline.code().await).await.unwrap();
     offline.read().await;
 
-    let host = Host::new(&kept, MEMBER, OrgRole::User).await;
+    let host = Host::new(&kept, MEMBER, OrgRole::Member).await;
     leaver.let_in(&host.code().await).await.unwrap();
     kept.locked().hosts.remove(&leaver.me());
     kept.locked().rotate = true;
@@ -530,7 +530,7 @@ async fn a_vouch_names_one_host_however_the_server_spells_memberships() {
     founder.let_in(&admin.code().await).await.unwrap();
     admin.read().await;
     let other = SecretKey::generate().public().to_string();
-    let host = Host::new(&kept, MEMBER, OrgRole::User).await;
+    let host = Host::new(&kept, MEMBER, OrgRole::Member).await;
     let code = host.code().await;
 
     (kept.locked().hosts).insert(admin.me(), format!("member-admin|{other}"));
@@ -558,7 +558,7 @@ async fn a_vouch_changed_or_made_for_another_org_counts_for_nothing() {
     let admin = Host::new(&kept, "member-admin", OrgRole::Admin).await;
     founder.let_in(&admin.code().await).await.unwrap();
     admin.read().await;
-    let host = Host::new(&kept, MEMBER, OrgRole::User).await;
+    let host = Host::new(&kept, MEMBER, OrgRole::Member).await;
     let code = host.code().await;
     admin.let_in(&code).await.unwrap();
     let wrapped = kept.locked().wraps.remove(&host.me());
@@ -586,7 +586,7 @@ async fn a_vouch_changed_or_made_for_another_org_counts_for_nothing() {
             Host::known_as(&kept, admin.secret.clone(), "member-admin", OrgRole::Admin).await;
         founder.let_in(&admin.code().await).await.unwrap();
         admin.read().await;
-        let host = Host::known_as(&kept, host.secret.clone(), MEMBER, OrgRole::User).await;
+        let host = Host::known_as(&kept, host.secret.clone(), MEMBER, OrgRole::Member).await;
         admin.let_in(&host.code().await).await.unwrap();
         let vouches = kept.locked().vouches.clone();
         (vouches.into_iter())
@@ -611,7 +611,7 @@ async fn a_host_dropped_from_the_org_is_let_in_anew() {
     let admin = Host::new(&kept, "member-admin", OrgRole::Admin).await;
     founder.let_in(&admin.code().await).await.unwrap();
     admin.read().await;
-    let host = Host::new(&kept, MEMBER, OrgRole::User).await;
+    let host = Host::new(&kept, MEMBER, OrgRole::Member).await;
     admin.let_in(&host.code().await).await.unwrap();
     host.read().await;
     founder.read().await;
@@ -632,13 +632,13 @@ async fn a_host_dropped_from_the_org_is_let_in_anew() {
 async fn an_introduction_made_with_another_code_counts_for_nothing() {
     let kept = server();
     Host::founder(&kept).await;
-    let host = Host::new(&kept, MEMBER, OrgRole::User).await;
+    let host = Host::new(&kept, MEMBER, OrgRole::Member).await;
     host.code().await;
 
     let forged = server();
     forged.locked().org = kept.locked().org.clone();
     let other = Host::founder(&forged).await;
-    let shown = Host::known_as(&forged, host.secret.clone(), MEMBER, OrgRole::User).await;
+    let shown = Host::known_as(&forged, host.secret.clone(), MEMBER, OrgRole::Member).await;
     other.let_in(&shown.code().await).await.unwrap();
     shown.read().await;
     assert!(shown.open());
@@ -721,7 +721,7 @@ async fn a_key_that_has_opened_nothing_replaces_nothing() {
 async fn a_list_without_the_host_reading_it_drops_no_host_it_trusts() {
     let kept = server();
     let founder = Host::founder(&kept).await;
-    let host = Host::new(&kept, MEMBER, OrgRole::User).await;
+    let host = Host::new(&kept, MEMBER, OrgRole::Member).await;
     founder.let_in(&host.code().await).await.unwrap();
     let listed = std::mem::take(&mut kept.locked().hosts);
     founder.read().await;
@@ -762,7 +762,7 @@ async fn a_key_from_before_hosts_were_let_in_is_replaced_once_and_sealed_for_no_
 async fn a_key_sealed_before_hosts_were_let_in_is_not_taken() {
     let kept = server();
     let founder = Host::founder(&kept).await;
-    let host = Host::new(&kept, MEMBER, OrgRole::User).await;
+    let host = Host::new(&kept, MEMBER, OrgRole::Member).await;
     founder.let_in(&host.code().await).await.unwrap();
     let hand = |seal: fn(&Key, &SecretKey, &str, &str, i64) -> String| {
         let mut kept = kept.locked();
@@ -783,11 +783,11 @@ async fn a_members_host_seals_no_key_from_before_hosts_were_let_in() {
     let kept = server();
     let key = random_key().unwrap();
     kept.locked().generation = 1;
-    let member = Host::new(&kept, MEMBER, OrgRole::User).await;
+    let member = Host::new(&kept, MEMBER, OrgRole::Member).await;
     member.keep_from_before(&kept, &key);
     member.read().await;
     assert!(member.open());
-    let own = Host::new(&kept, MEMBER, OrgRole::User).await;
+    let own = Host::new(&kept, MEMBER, OrgRole::Member).await;
     let code = own.code().await;
     assert!(member.let_in(&code).await.is_err());
     let refused = keys::put_project_refused(&member.core, &member.org.id).await;
@@ -801,7 +801,7 @@ async fn an_orgs_key_goes_only_once_the_list_and_the_vault_both_say_it_is_gone()
     for status in [403, 404] {
         let kept = server();
         let founder = Host::founder(&kept).await;
-        let host = Host::new(&kept, MEMBER, OrgRole::User).await;
+        let host = Host::new(&kept, MEMBER, OrgRole::Member).await;
         founder.let_in(&host.code().await).await.unwrap();
         host.read().await;
         assert!(host.open());
@@ -828,7 +828,7 @@ async fn an_orgs_key_goes_only_once_the_list_and_the_vault_both_say_it_is_gone()
 async fn a_let_in_the_server_did_not_take_trusts_no_host() {
     let kept = server();
     let founder = Host::founder(&kept).await;
-    let host = Host::new(&kept, MEMBER, OrgRole::User).await;
+    let host = Host::new(&kept, MEMBER, OrgRole::Member).await;
     let code = host.code().await;
     kept.locked().refuses = Some(("/keys", 500));
     assert!(founder.let_in(&code).await.is_err());
@@ -837,14 +837,14 @@ async fn a_let_in_the_server_did_not_take_trusts_no_host() {
     assert_eq!(holders(&kept), [founder.me()]);
 
     let answer = founder.let_in(&code).await.unwrap();
-    assert_eq!(answer.computer, Some(format!("{MEMBER}'s Mac")));
+    assert_eq!(answer.computer, None);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_computer_past_fifty_of_its_account_waits_for_a_place_and_says_so() {
     let kept = server();
     let founder = Host::founder(&kept).await;
-    let late = Host::new(&kept, MEMBER, OrgRole::User).await;
+    let late = Host::new(&kept, MEMBER, OrgRole::Member).await;
     let code = late.code().await;
     let earlier: Vec<SecretKey> = (0..52).map(|_| list(&kept, MEMBER)).collect();
     kept.locked().link(&late.me(), MEMBER);
@@ -871,11 +871,11 @@ async fn a_computer_past_fifty_of_its_account_waits_for_a_place_and_says_so() {
 async fn a_computer_past_fifty_of_its_account_hands_nothing_on() {
     let kept = server();
     let founder = Host::founder(&kept).await;
-    let second = Host::new(&kept, MEMBER, OrgRole::User).await;
+    let second = Host::new(&kept, MEMBER, OrgRole::Member).await;
     let code = second.code().await;
     founder.let_in(&code).await.unwrap();
     second.read().await;
-    let waits = Host::new(&kept, MEMBER, OrgRole::User).await;
+    let waits = Host::new(&kept, MEMBER, OrgRole::Member).await;
     let code = waits.code().await;
     for _ in 0..50 {
         list(&kept, OWNER);
@@ -917,7 +917,7 @@ async fn upgraded_org_hosts_use_v3_and_rotate_v2_wraps_automatically() {
 
     // Waiting host publishes its ML-KEM-768 key before being let in, so both its
     // introduction and initial wrap use Envelope v3 immediately.
-    let member = Host::new(&kept, MEMBER, OrgRole::User).await;
+    let member = Host::new(&kept, MEMBER, OrgRole::Member).await;
     let member_code = member.code().await;
     assert!(kept.locked().pq_keys.contains_key(&member.me()));
     founder.let_in(&member_code).await.unwrap();
@@ -930,7 +930,7 @@ async fn upgraded_org_hosts_use_v3_and_rotate_v2_wraps_automatically() {
 
     // Simulate a legacy v2 wrap on the founder (e.g., upgraded from an older build)
     // alongside a legacy member host that has not published a PQ key yet.
-    let legacy_member = Host::new(&kept, MEMBER, OrgRole::User).await;
+    let legacy_member = Host::new(&kept, MEMBER, OrgRole::Member).await;
     let legacy_code = legacy_member.code().await;
     kept.locked().pq_keys.remove(&legacy_member.me());
     founder.let_in(&legacy_code).await.unwrap();

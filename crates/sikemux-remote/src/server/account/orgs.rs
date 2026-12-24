@@ -462,7 +462,9 @@ pub async fn read_for(
             role: match org.role {
                 protocol::OrgRole::Owner => OrgRole::Owner,
                 protocol::OrgRole::Admin => OrgRole::Admin,
-                protocol::OrgRole::User | protocol::OrgRole::Unknown => OrgRole::User,
+                protocol::OrgRole::ProjectManager => OrgRole::ProjectManager,
+                protocol::OrgRole::Member | protocol::OrgRole::User => OrgRole::Member,
+                protocol::OrgRole::Guest | protocol::OrgRole::Unknown => OrgRole::Guest,
             },
             active: org.plan == OrgPlan::Active && org.hidden != Some(true),
             preview: org.preview == Some(true),

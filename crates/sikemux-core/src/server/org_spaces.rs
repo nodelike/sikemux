@@ -116,7 +116,7 @@ mod tests {
             orgs: vec![AccountOrg {
                 id: "org-acme".into(),
                 name: "Acme".into(),
-                role: OrgRole::User,
+                role: OrgRole::Member,
                 active: true,
                 preview: false,
                 hidden: false,

@@ -59,6 +59,7 @@ pub mod names;
 pub mod new_project;
 pub mod notify;
 pub mod open_files;
+pub mod org_catalog;
 pub mod outside;
 pub mod params;
 pub mod pictures;

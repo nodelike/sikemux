@@ -2853,7 +2853,7 @@ export const schema = {
         name: { type: ["string", "null"], maxLength: 256 },
         seatEmail: {
           description:
-            "The verified work or invite address bound to this org seat; shown to org owners and admins, and to the member on their own row.",
+            "Deprecated: omitted by servers that never expose member email addresses in org views.",
           type: "string",
           minLength: 3,
           maxLength: 320,
@@ -3120,9 +3120,9 @@ export const schema = {
     },
     OrgRole: {
       description:
-        "What a member may do. owner: everything, and alone billing, ownership and deleting the org. admin: rename the org, invite people and manage admins and users. user: see the org and its members. An org always keeps at least one owner.",
+        "What a member may do. owner: everything, and alone billing, ownership and deleting the org. admin: rename the org, invite people and manage roles and rules. project_manager: create and manage org projects when delegated by org policy. member: standard org member (legacy alias: user). guest: restricted external contractor with access only to explicitly granted projects and never org-wide vaults. An org always keeps at least one owner.",
       type: "string",
-      enum: ["owner", "admin", "user"],
+      enum: ["owner", "admin", "project_manager", "member", "guest", "user"],
     },
     OrgRoleChange: {
       type: "object",
@@ -3429,7 +3429,8 @@ export const schema = {
       properties: {
         hostKey: { $ref: "#/$defs/DeviceKey" },
         computer: {
-          description: "The computer's name, as its account named it.",
+          description:
+            "The computer's name for the asking host's own account, or a generic label (e.g. \"Org host\") for other members' hosts.",
           type: "string",
         },
         member: {
@@ -3476,7 +3477,7 @@ export const schema = {
         member: { $ref: "#/$defs/OrgMemberId" },
         computer: {
           description:
-            "The computer's name, as its account named it. Only for the asking host's own account's, and for every host to an owner's or admin's.",
+            "The computer's name, as its account named it. Only for the asking host's own account; omitted for other members' hosts.",
           type: "string",
         },
         pqKey: {

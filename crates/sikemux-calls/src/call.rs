@@ -248,6 +248,12 @@ crate::calls! {
     "orgModelKeyRemove" OrgModelKeyRemove (crate::vault::OrgEntryParams) -> ();
     "orgVaultRemake" OrgVaultRemake (crate::vault::OrgParams) -> ();
     "orgVaultLetIn" OrgVaultLetIn (crate::vault::OrgLetIn) -> crate::vault::OrgLetInAnswer;
+    "org_catalog.list" OrgCatalogList (crate::org_catalog::OrgCatalogListParams) -> crate::org_catalog::OrgCatalogResponse;
+    "org_catalog.git_token" OrgCatalogGitToken (crate::org_catalog::OrgCatalogGitTokenParams) -> crate::org_catalog::OrgCatalogGitTokenResponse;
+    "org_catalog.clone_repo" OrgCatalogCloneRepo (crate::org_catalog::OrgCatalogCloneRepoParams) -> crate::org_catalog::OrgCatalogCloneRepoResult;
+    "org_catalog.break_glass" OrgCatalogBreakGlass (crate::org_catalog::OrgCatalogBreakGlassParams) -> crate::org_catalog::OrgCatalogBreakGlassResult;
+    "org_catalog.rbac_settings" OrgCatalogRbacSettings (crate::org_catalog::OrgCatalogRbacSettingsParams) -> crate::org_catalog::OrgRbacSettings;
+    "org_catalog.update_rbac_settings" OrgCatalogUpdateRbacSettings (crate::org_catalog::UpdateOrgRbacSettingsParams) -> crate::org_catalog::OrgRbacSettingsUpdated;
     "vaultRecoverySaved" VaultRecoverySaved (crate::params::NoParams) -> ();
     "vaultShowRecovery" VaultShowRecovery (crate::params::NoParams) -> ();
     "vaultList" VaultList (Option<crate::vault::VaultListParams>) -> Vec<crate::vault::VaultEntrySummary>;

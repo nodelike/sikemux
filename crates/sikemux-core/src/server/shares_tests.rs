@@ -150,7 +150,7 @@ async fn mixed_polyrepo_with_allowed_and_remoteless_children_remains_connectable
     let acme = AccountOrg {
         id: "org-acme".into(),
         name: "Acme".into(),
-        role: OrgRole::User,
+        role: OrgRole::Member,
         active: true,
         preview: false,
         hidden: false,

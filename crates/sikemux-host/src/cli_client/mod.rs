@@ -20,7 +20,9 @@ mod bug;
 mod chat;
 mod doctor;
 mod endpoint;
+pub mod git_credential;
 mod open;
+mod org_catalog;
 mod safety;
 mod shed;
 mod triage;
@@ -74,6 +76,8 @@ fn run_inner() -> Result<i32, String> {
         "tool" => return execute_tool(rest),
         "chat" => return chat::chat(rest),
         "worktree" => return worktree::worktree(rest),
+        "org-catalog" => return org_catalog::org_catalog(rest),
+        "git-credential" => return git_credential::git_credential(rest),
         "doctor" => return doctor(),
         "bug" => return bug::bug(rest),
         "safety" => return safety::safety(rest),
@@ -117,6 +121,11 @@ Files and projects
                (the same as `sikemux <path>`)
   worktree     Sync parallel worker worktrees in a project
                [sync-all]
+  org-catalog  List org projects, clone catalog repos and inspect RBAC
+               [list|clone|break-glass|rbac-settings]
+  git-credential
+               Mint short-lived credentials for org catalog repos
+               [get|store|erase]
 
 Chats
   chat         List, start, message, read and stop chats
@@ -161,6 +170,8 @@ fn command_help(command: &str) -> Option<&'static str> {
         "doctor" => "Usage: sikemux doctor\n\nShows the latest reports Sikemux wrote when its window stopped answering or a\nprocess panicked, and where the rest of them are. It reads them from disk, so it\nworks while the app is stuck or gone.\n",
         "bug" => "Usage: sikemux bug diagnose [--previous]\n       sikemux bug pending\n       sikemux bug submit (--approval ID | --title TEXT --body TEXT) [--area AREA] [--no-diagnostics] [--credit HANDLE]\n       sikemux bug cancel ID [--reason TEXT]\n\nCollects pre-scrubbed Sikemux diagnostics or manages pending bug reports.\n",
         "worktree" => "Usage: sikemux worktree sync-all [PROJECT] [--skip-dirty] [--include-busy] [--fetch]\n\nSyncs all active worker worktrees in a project onto the latest base branch or snapshot source.\n",
+        "org-catalog" => "Usage: sikemux org-catalog list --org ORG_ID\n       sikemux org-catalog clone --org ORG_ID --project PROJECT_ID [--repo ALIAS | --repo-id ID] [--space SPACE] [--dir PATH]\n       sikemux org-catalog break-glass --org ORG_ID --project PROJECT_ID --reason TEXT\n       sikemux org-catalog rbac-settings --org ORG_ID [--project-creation POLICY] [--bitbucket-local-mode MODE]\n\nLists your org's project catalog, clones repo-backed projects with automatic\nshort-lived Git credentials, performs audited break-glass joins, or inspects and\nupdates org RBAC settings.\n",
+        "git-credential" => "Usage: sikemux git-credential [--org ORG_ID] [--project PROJECT_ID] [--repo ALIAS | --repo-id ID] [--delivery-path local|shed] [--device-id ID] [get|store|erase]\n\nGit credential helper for Sikemux org catalog repositories. Reads Git's\ncredential request from stdin and emits a short-lived, repo-scoped HTTPS token\nwithout storing secrets on disk. Also works when invoked as git-credential-sikemux.\n",
         "safety" => "Usage: sikemux safety status\n       sikemux safety freeze [--local-only] [--keep-queued] [--reason TEXT]\n       sikemux safety unfreeze [--local-only] [--reset-spend] [--raise-limit USD]\n       sikemux safety config [--max-workers N] [--warn USD] [--limit USD]\n       sikemux safety force QUEUED_ID\n       sikemux safety cancel QUEUED_ID\n\nInspects the RAM spawn governor and live burn rate, freezes or resumes all\nrunning agents across projects and linked hosts, and adjusts safety caps.\n",
         "work" => "Usage: sikemux work runs WORK_ID [--project DIR] [--limit N] [--before RUN_ID] [--filter all|escalated|failed]\n       sikemux work pause WORK_ID [--project DIR] [--reason TEXT]\n       sikemux work resume WORK_ID [--project DIR] [--reason TEXT]\n       sikemux work run-now WORK_ID [--project DIR] [--prompt TEXT]\n       sikemux work promote WORK_ID RUN_ID [--project DIR] [--title TEXT] [--details TEXT]\n       sikemux work lifecycle WORK_ID finite|standing [--project DIR] [--reason TEXT]\n\nInspects sidecar runs, pauses or resumes standing works, triggers a manual run,\npromotes a run into a finite child work, or switches a work between finite and\nstanding lifecycles.\n",
         "chat" => "Usage: sikemux chat list [--all]\n       sikemux chat start PROJECT MESSAGE [--title TASK] [--agent NAME] [--model NAME] [--wait]\n       sikemux chat send CHAT MESSAGE [--wait]\n       sikemux chat read CHAT\n       sikemux chat stop CHAT\n\nDrives Sikemux's chats from a terminal or a script. PROJECT is a project's name\nor folder, or . for the one that holds this folder. CHAT is a chat's name or id.\nA MESSAGE of - is read from stdin. A busy chat gets a message as its next turn.\n\nThe first time, outside an agent's terminal, it asks you to allow this terminal in\nSikemux, with read-only or full access, and keeps the sign-in for 30 days. In an\nagent's terminal it acts as that agent instead.\n\n  --all         List chats in every project, not only this folder's\n  --agent NAME  Start this agent, such as claude or codex\n  --model NAME  Start it on this model\n  --title TASK  Name the task in a few words; an agent's terminal needs it\n  -w, --wait    Wait for the chat's turn to end, then print what it said\n  --json        Print the answer as JSON\n\nExits with 1 when the chat stopped.\n",

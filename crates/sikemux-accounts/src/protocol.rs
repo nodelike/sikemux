@@ -1712,7 +1712,7 @@ pub struct OrgMember {
     pub id: OrgMemberId,
     pub role: OrgRole,
     pub name: Option<String>,
-    /// The verified work or invite address bound to this org seat; shown to org owners and admins, and to the member on their own row.
+    /// Deprecated: omitted by servers that never expose member email addresses in org views.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seat_email: Option<String>,
     pub image_url: Option<String>,
@@ -1904,13 +1904,19 @@ pub struct OrgRepoRuleList {
 /// A Git org prefix (such as github.com/acme) or single repository URL or slug entered by an admin.
 pub type OrgRepoRuleTarget = String;
 
-/// What a member may do. owner: everything, and alone billing, ownership and deleting the org. admin: rename the org, invite people and manage admins and users. user: see the org and its members. An org always keeps at least one owner.
+/// What a member may do. owner: everything, and alone billing, ownership and deleting the org. admin: rename the org, invite people and manage roles and rules. project_manager: create and manage org projects when delegated by org policy. member: standard org member (legacy alias: user). guest: restricted external contractor with access only to explicitly granted projects and never org-wide vaults. An org always keeps at least one owner.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum OrgRole {
     #[serde(rename = "owner")]
     Owner,
     #[serde(rename = "admin")]
     Admin,
+    #[serde(rename = "project_manager")]
+    ProjectManager,
+    #[serde(rename = "member")]
+    Member,
+    #[serde(rename = "guest")]
+    Guest,
     #[serde(rename = "user")]
     User,
     /// A value added after this build, which it cannot act on.

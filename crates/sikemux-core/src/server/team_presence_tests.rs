@@ -17,7 +17,7 @@ fn org(id: &str, name: &str) -> AccountOrg {
     AccountOrg {
         id: id.into(),
         name: name.into(),
-        role: OrgRole::User,
+        role: OrgRole::Member,
         active: true,
         preview: false,
         hidden: false,
