@@ -538,6 +538,7 @@ impl Render for CheckoutPicker {
                         .text_color(t.text_tertiary),
                 )
                 .child(list_picker::label(repo.name, current, cx))
+                .child(list_picker::detail(repo.branch, cx))
                 .when(current, |row| row.child(list_picker::check(cx)))
             });
             let rows = div()
