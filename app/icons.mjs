@@ -31,6 +31,7 @@ const DRAWN = {
   search: [ICONS, "IconSearch"],
   terminal: [ICONS, "IconTerminal"],
   globe: [ICONS, "IconGlobe"],
+  earth: [ICONS, "IconEarth"],
   stack: [ICONS, "IconStack"],
   agent: [ICONS, "IconAgent"],
   file: [ICONS, "IconFile"],

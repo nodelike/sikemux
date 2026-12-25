@@ -37,6 +37,7 @@ pub mod numbers;
 mod pane;
 pub mod path;
 mod pinned_foot;
+mod qr;
 mod select;
 pub mod selectable;
 pub mod shimmer;
@@ -69,6 +70,7 @@ pub use lists::{
 pub use model_name::model_name;
 pub use pane::{floating_panel, notice_bar, pane, pane_frame, pane_title, PaneHeader, AGENT_INSET};
 pub(crate) use pinned_foot::pinned_foot;
+pub use qr::qr_picture;
 pub use select::{select, select_across, Pick};
 pub use state_mark::{speaker_mark, status_mark, turn_mark, turn_time, twinkle};
 pub use stepper::stepper;

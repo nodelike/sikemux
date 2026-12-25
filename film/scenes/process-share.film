@@ -1,0 +1,64 @@
+# Sharing a dev server from its row: with the person's own devices, then with the internet, a
+# server that turns other names away, and what is said once a shared one stops.
+stage 1440 900
+window 1440 900
+prefer starAsked true
+prefer keptRunningNoticeShown true
+prefer themeId aura-noir
+replies terminals.json
+tailnet
+project storefront share-shop
+chat Wren
+title "API boot check"
+say "Check the dev servers boot cleanly."
+settle 4
+core taskStart "{\"project\":\"$project\",\"taskId\":\"worker\"}"
+settle 1
+core taskStart "{\"project\":\"$project\",\"taskId\":\"admin\"}"
+settle 1
+core taskStart "{\"project\":\"$project\",\"taskId\":\"web\"}"
+settle 4
+front Wren
+settle 2
+click "Terminals"
+settle 2
+move 700,860 0.2
+settle 1
+snap process-share-idle
+move "pnpm dev" 0.2
+settle 1
+snap process-share-hover
+click "Open pnpm dev on my devices"
+settle 3
+snap process-share-first
+click "Share"
+settle 4
+snap process-share-private
+click "Make public…"
+settle 1
+snap process-share-confirm
+click "Make public"
+settle 4
+snap process-share-public
+key escape
+settle 1
+move 700,860 0.2
+settle 1
+snap process-share-live
+click "Open to the internet: pnpm dev"
+settle 1
+snap process-share-badge
+key escape
+move "pnpm admin" 0.2
+settle 1
+click "Open pnpm admin on my devices"
+settle 4
+snap process-share-vite
+key escape
+settle 1
+move "pnpm dev" 0.2
+settle 1
+click "Stop pnpm dev"
+move 700,860 0.2
+settle 3
+snap process-share-stopped

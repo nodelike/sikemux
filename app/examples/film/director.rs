@@ -955,8 +955,9 @@ impl Director {
         let seconds = |at: usize| step.number(at).map(f64::from);
         let background = step.background;
         match step.verb.as_str() {
-            "stage" | "window" | "replies" | "team" | "origin" | "signed-in" | "claude-version"
-            | "tailnet" => {}
+            "stage" | "window" | "replies" | "team" | "origin" | "signed-in" | "claude-version" => {
+            }
+            "tailnet" => crate::tailnet::turn(step)?,
             "settle" => self.settle(seconds(0).unwrap_or(3.))?,
             "hold" => {
                 let started = Instant::now();

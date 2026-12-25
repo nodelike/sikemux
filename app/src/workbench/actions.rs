@@ -303,6 +303,7 @@ pub(crate) fn install(asks: Asks, cx: &mut App) {
     crate::files::install(cx);
     crate::ui::keyed::install(cx);
     crate::command_popup::install(cx);
+    crate::process_share::install(cx);
     crate::pairing::install(cx);
     crate::editor::install(cx);
     crate::settings::install(cx);

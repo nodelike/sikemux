@@ -1,0 +1,63 @@
+# Sharing a dev server from its row in a light theme.
+stage 1440 900
+window 1440 900
+prefer starAsked true
+prefer keptRunningNoticeShown true
+prefer themeId aura-day
+replies terminals.json
+tailnet
+project storefront share-shop
+chat Wren
+title "API boot check"
+say "Check the dev servers boot cleanly."
+settle 4
+core taskStart "{\"project\":\"$project\",\"taskId\":\"worker\"}"
+settle 1
+core taskStart "{\"project\":\"$project\",\"taskId\":\"admin\"}"
+settle 1
+core taskStart "{\"project\":\"$project\",\"taskId\":\"web\"}"
+settle 4
+front Wren
+settle 2
+click "Terminals"
+settle 2
+move 700,860 0.2
+settle 1
+snap process-share-day-idle
+move "pnpm dev" 0.2
+settle 1
+snap process-share-day-hover
+click "Open pnpm dev on my devices"
+settle 3
+snap process-share-day-first
+click "Share"
+settle 4
+snap process-share-day-private
+click "Make public…"
+settle 1
+snap process-share-day-confirm
+click "Make public"
+settle 4
+snap process-share-day-public
+key escape
+settle 1
+move 700,860 0.2
+settle 1
+snap process-share-day-live
+click "Open to the internet: pnpm dev"
+settle 1
+snap process-share-day-badge
+key escape
+move "pnpm admin" 0.2
+settle 1
+click "Open pnpm admin on my devices"
+settle 4
+snap process-share-day-vite
+key escape
+settle 1
+move "pnpm dev" 0.2
+settle 1
+click "Stop pnpm dev"
+move 700,860 0.2
+settle 3
+snap process-share-day-stopped

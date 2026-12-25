@@ -21,6 +21,7 @@ use crate::agents::{
 use crate::core::Target;
 use crate::hosts::Place;
 use crate::icons::Icon;
+use crate::process_share;
 use crate::reads::Read;
 use crate::theme::{Tokens, SPACE_1, SPACE_2, SPACE_2H, TEXT_2XS};
 use crate::ui::{self, IconButton, Row};
@@ -214,6 +215,11 @@ fn process_row(bench: &Workbench, listed: &RunView, cx: &mut Context<Workbench>)
         (_, Some((port, _)), _) => Some((format!(":{port}"), None)),
         _ => None,
     };
+    let ready = !broke && run.status == RunStatus::Running;
+    let carded = process_share::card_open(bench, listed);
+    let shared = ready
+        .then(|| process_share::row_note(bench, listed, cx))
+        .flatten();
     let front = bench
         .tab()
         .and_then(|tab| crate::tabs::first_view(&tab.pane));
@@ -229,15 +235,20 @@ fn process_row(bench: &Workbench, listed: &RunView, cx: &mut Context<Workbench>)
         ui::icon(Icon::Terminal, 15.).text_color(if broke { t.danger } else { t.live }),
     )
     .chosen(chosen)
+    .held(carded)
     .when_some(elsewhere, |row, project| row.detail(project))
-    .tip(run.command.clone())
+    .when(!carded, |row| row.tip(run.command.clone()))
     .children(reading_eye(bench, run.pty_id, cx))
-    .children(note.map(|(note, ink)| noted(note, ink, cx)))
+    .children(shared.or_else(|| note.map(|(note, ink)| noted(note, ink, cx))))
     .on_click(cx.listener({
         let (session, project, label) = (run.pty_id, run.project.clone(), label.clone());
-        move |bench, _, _, _| bench.open_process(session, &project, &label)
+        move |bench, _, _, cx| {
+            bench.close_share_card(cx);
+            bench.open_process(session, &project, &label)
+        }
     }));
     let mut buttons: Vec<AnyElement> = Vec::new();
+    let serves = served.is_some();
     if let Some((port, url)) = served.filter(|_| going && bench.place() == Place::This) {
         buttons.push(
             IconButton::new(
@@ -252,6 +263,9 @@ fn process_row(bench: &Workbench, listed: &RunView, cx: &mut Context<Workbench>)
             })
             .into_any_element(),
         );
+    }
+    if ready && serves {
+        buttons.extend(process_share::row_button(bench, listed, cx));
     }
     if going {
         let execution = run.execution_id.clone();
@@ -284,7 +298,8 @@ fn process_row(bench: &Workbench, listed: &RunView, cx: &mut Context<Workbench>)
             .into_any_element(),
         );
     }
-    ui::with_buttons(row, buttons)
+    let row = ui::with_buttons(row, buttons).into_any_element();
+    process_share::with_card(bench, listed, row, cx)
 }
 
 /// A row for each terminal tab of `strips` no process runs in, which brings it to the front.
