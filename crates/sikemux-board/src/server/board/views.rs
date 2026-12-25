@@ -481,6 +481,8 @@ pub(super) struct Maker {
 
 /// The most words a goal's title has and still serves as its short name.
 const MAX_NAME_WORDS: usize = 7;
+/// The longest explicit task title kept as-is without summarizing.
+const MAX_EXPLICIT_TITLE_CHARS: usize = 72;
 /// The most of the first clause of what the person asked a goal shows while it waits for a name.
 const MAX_CLAUSE_CHARS: usize = 60;
 
@@ -490,10 +492,25 @@ fn title_is_snippet_of_details(title: &str, details: &str) -> bool {
         && details.starts_with(title.trim_end_matches('…'))
 }
 
+/// Only prompt-derived cards may inherit a chat's title; explicit task titles stay authoritative.
+fn can_inherit_chat_title(card: &Card) -> bool {
+    card.asked.is_some()
+        || card.title.trim().is_empty()
+        || title_is_snippet_of_details(&card.title, &card.details)
+}
+
 /// Whether a goal titled `title` wants a short name: its title is too long to read at a glance,
 /// or is only the start of what its details say, as one made from a long first message is.
 pub fn wants_name(title: &str, details: &str) -> bool {
     title.split_whitespace().count() > MAX_NAME_WORDS || title_is_snippet_of_details(title, details)
+}
+
+fn card_wants_name(card: &Card) -> bool {
+    if can_inherit_chat_title(card) {
+        wants_name(&card.title, &card.details)
+    } else {
+        card.title.chars().count() > MAX_EXPLICIT_TITLE_CHARS
+    }
 }
 
 /// The card's current `title` and the source text to derive a short name from, when its title is
@@ -501,7 +518,7 @@ pub fn wants_name(title: &str, details: &str) -> bool {
 pub fn asked_for_name(core: &Core, project: &str, card: u64) -> Option<(String, String)> {
     let state = core.boards().state.locked();
     let goal = state.of(project)?.card(card).ok()?;
-    wants_name(&goal.title, &goal.details).then(|| {
+    card_wants_name(goal).then(|| {
         let source = if goal.title.trim().is_empty()
             || title_is_snippet_of_details(&goal.title, &goal.details)
         {
@@ -520,7 +537,7 @@ pub fn unnamed_goals(core: &Core) -> Vec<(String, u64, String)> {
     let unnamed = (state.boards.values())
         .flat_map(|board| board.cards.iter().map(move |card| (board, card)))
         .filter(|(board, card)| card.status != CardStatus::Done && board.is_goal(card))
-        .filter(|(_, card)| wants_name(&card.title, &card.details))
+        .filter(|(_, card)| card_wants_name(card))
         .filter(|(board, card)| {
             (core.board_above().goal_title)(core, &board.folder, card.id, &card.title).is_none()
         })
@@ -532,14 +549,14 @@ pub fn unnamed_goals(core: &Core) -> Vec<(String, u64, String)> {
     unnamed
 }
 
-/// The goals `agent` holds, by project, card and current title, whose titles are too long to go
-/// by and which `title` is short enough to name.
+/// The prompt-derived goals `agent` holds whose titles want a short name and which `title` is
+/// short enough to name. Explicit task titles never inherit chat titles.
 pub fn goals_to_name(core: &Core, agent: &str, title: &str) -> Vec<(String, u64, String)> {
     let state = core.boards().state.locked();
     (state.boards.values())
         .flat_map(|board| board.cards.iter().map(move |card| (board, card)))
         .filter(|(_, card)| card.parent.is_none() && card.owner_id() == Some(agent))
-        .filter(|(_, card)| wants_name(&card.title, &card.details))
+        .filter(|(_, card)| can_inherit_chat_title(card) && wants_name(&card.title, &card.details))
         .filter(|(_, card)| !wants_name(title, &card.details))
         .map(|(board, card)| (board.folder.clone(), card.id, card.title.clone()))
         .collect()
@@ -849,7 +866,7 @@ pub(super) fn card_view(core: &Core, board: &Board, card: &Card) -> BoardCard {
 /// What a goal whose title is too long to go by is called: its short name, or the first clause
 /// of what the person asked until that arrives.
 pub(super) fn display_title(core: &Core, board: &Board, card: &Card) -> Option<String> {
-    (card.parent.is_none() && wants_name(&card.title, &card.details)).then(|| {
+    (card.parent.is_none() && card_wants_name(card)).then(|| {
         (core.board_above().goal_title)(core, &board.folder, card.id, &card.title)
             .unwrap_or_else(|| first_clause(card))
     })

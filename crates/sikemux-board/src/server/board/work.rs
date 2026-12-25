@@ -5,6 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use sikemux_corekit::wall_clock::{calendar, Zone};
 use sikemux_view::calls::{CallState, PersonCall};
 use sikemux_view::proof::{ProofBadge, ProofState};
 use sikemux_view::task_list::{TaskFact, TaskHolder, TaskOf, TaskSection, TeammateTask};
@@ -111,6 +112,32 @@ pub fn format_proof_summary(proof: &ProofBadge) -> String {
     }
 }
 
+fn call_snoozed_until(call: &PersonCall, now_ms: u64) -> Option<u64> {
+    if call.state != CallState::Open {
+        return None;
+    }
+    call.snoozed_until
+        .filter(|&until| now_ms == 0 || until > now_ms)
+}
+
+fn format_snoozed_until(until: u64, now_ms: u64) -> String {
+    const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    let Some(target) = calendar(until, Zone::Host) else {
+        return "Snoozed".to_owned();
+    };
+    let time = format!("{:02}:{:02}", target.tm_hour, target.tm_min);
+    let same_day = now_ms > 0
+        && calendar(now_ms, Zone::Host).is_some_and(|today| {
+            today.tm_year == target.tm_year && today.tm_yday == target.tm_yday
+        });
+    if same_day {
+        format!("Snoozed until {time}")
+    } else {
+        let day = DAYS.get(target.tm_wday as usize).copied().unwrap_or("");
+        format!("Snoozed until {day} {time}")
+    }
+}
+
 pub(crate) fn fold_board_and_context(
     core: &Core,
     folder: &str,
@@ -121,7 +148,7 @@ pub(crate) fn fold_board_and_context(
     let open_calls: Vec<&PersonCall> = context
         .calls
         .iter()
-        .filter(|call| call.state == CallState::Open && !call.snoozed())
+        .filter(|call| call.state == CallState::Open)
         .collect();
     let mut consumed_calls: HashSet<String> = HashSet::new();
     let mut items: Vec<WorkStreamItem> = Vec::new();
@@ -146,7 +173,7 @@ pub(crate) fn fold_board_and_context(
             .iter()
             .filter(|card| card.listed() && card.dropped.is_none() && !card.is_quiet_noop())
         {
-            let matched_call = match_call_for_card(card, &open_calls, &consumed_calls);
+            let matched_call = match_call_for_card(card, &open_calls, &consumed_calls, now_ms);
             if let Some(call) = matched_call {
                 consumed_calls.insert(call.id.clone());
             }
@@ -165,7 +192,10 @@ pub(crate) fn fold_board_and_context(
     }
 
     for call in open_calls {
-        if consumed_calls.contains(&call.id) {
+        // Standalone snoozed calls live under the Needs you snoozed fold, not as duplicate radar rows.
+        if consumed_calls.contains(&call.id)
+            || (call_snoozed_until(call, now_ms).is_some() && call.forwarded.is_none())
+        {
             continue;
         }
         items.push(fold_standalone_call(call));
@@ -200,25 +230,37 @@ fn match_call_for_card<'a>(
     card: &Card,
     open_calls: &[&'a PersonCall],
     consumed: &HashSet<String>,
+    now_ms: u64,
 ) -> Option<&'a PersonCall> {
     if card.status == CardStatus::Done || card.dropped.is_some() {
         return None;
     }
-    if let Some(linked) = open_calls.iter().copied().find(|call| {
+    let is_linked = |call: &&PersonCall| {
         !consumed.contains(&call.id)
             && (call.task_id == Some(card.id) || card.active_asks.iter().any(|id| id == &call.id))
-    }) {
+    };
+    if let Some(linked) = open_calls
+        .iter()
+        .copied()
+        .find(|call| is_linked(call) && call_snoozed_until(call, now_ms).is_none())
+        .or_else(|| open_calls.iter().copied().find(is_linked))
+    {
         return Some(linked);
     }
     let agents = card_agent_ids(card);
     if agents.is_empty() {
         return None;
     }
-    open_calls.iter().copied().find(|call| {
+    let by_agent = |call: &&PersonCall| {
         !consumed.contains(&call.id)
             && call.task_id.is_none()
             && agents.contains(&call.asker.agent_id.as_str())
-    })
+    };
+    open_calls
+        .iter()
+        .copied()
+        .find(|call| by_agent(call) && call_snoozed_until(call, now_ms).is_none())
+        .or_else(|| open_calls.iter().copied().find(by_agent))
 }
 
 fn card_active_holders(card: &Card) -> Vec<&str> {
@@ -288,7 +330,9 @@ fn fold_card(
     let title = card
         .asked
         .as_ref()
-        .and_then(|asked| asked.name.clone())
+        .and_then(|asked| asked.name.as_deref())
+        .filter(|name| !name.trim().is_empty())
+        .map(str::to_owned)
         .or_else(|| display_title(core, board, card))
         .unwrap_or_else(|| card.title.clone());
 
@@ -363,6 +407,10 @@ fn fold_card(
             owner = Some(forwarded.to.name.clone());
             owner_agent = false;
             WorkState::WithOthers
+        } else if call_snoozed_until(call, now_ms).is_some() {
+            owner = Some("You".to_owned());
+            owner_agent = false;
+            WorkState::WithOthers
         } else {
             quick_actions = call_quick_actions(call);
             WorkState::NeedsYou
@@ -390,7 +438,7 @@ fn fold_card(
                 owner = None;
                 owner_agent = false;
                 internal_wait = Some(wait);
-                WorkState::BlockedExternal
+                WorkState::WithOthers
             }
             ResolvedWait::InternalDependency(wait) => {
                 internal_wait = Some(wait);
@@ -421,6 +469,7 @@ fn fold_card(
         internal_wait.as_ref(),
         proof_summary.as_deref(),
         owner.as_deref(),
+        now_ms,
     );
 
     let baton_history = build_card_baton_history(
@@ -431,6 +480,7 @@ fn fold_card(
         batons,
         state,
         updated_at,
+        now_ms,
     );
 
     let (standing, trigger_count, rule_count, suggested_rule_count) =
@@ -597,6 +647,7 @@ fn resolve_wait(
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn card_one_line_summary(
     card: &Card,
     state: WorkState,
@@ -605,6 +656,7 @@ fn card_one_line_summary(
     internal_wait: Option<&InternalWait>,
     proof_summary: Option<&str>,
     owner: Option<&str>,
+    now_ms: u64,
 ) -> String {
     match state {
         WorkState::NeedsYou => matched_call
@@ -623,6 +675,9 @@ fn card_one_line_summary(
         WorkState::WithOthers => {
             if let Some(forwarded) = matched_call.and_then(|call| call.forwarded.as_ref()) {
                 return format!("Waiting on {}", forwarded.to.name);
+            }
+            if let Some(until) = matched_call.and_then(|call| call_snoozed_until(call, now_ms)) {
+                return format_snoozed_until(until, now_ms);
             }
             if let Some(label) = external_blocker
                 .map(|blocker| one_line(&blocker.label))
@@ -687,6 +742,7 @@ fn card_one_line_summary(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_card_baton_history(
     core: &Core,
     card: &Card,
@@ -695,6 +751,7 @@ fn build_card_baton_history(
     batons: &[WorkBatonSignal],
     state: WorkState,
     updated_at: u64,
+    now_ms: u64,
 ) -> Vec<BatonHop> {
     let mut hops = card.baton_history.clone();
 
@@ -776,6 +833,15 @@ fn build_card_baton_history(
                 agent: false,
                 at: forwarded.at,
                 summary: "Forwarded for review".to_owned(),
+                from_group: card.group.clone(),
+                to_group: None,
+            });
+        } else if let Some(until) = call_snoozed_until(call, now_ms) {
+            hops.push(BatonHop {
+                actor: "You".to_owned(),
+                agent: false,
+                at: call.raised_at.max(card.updated_at),
+                summary: format_snoozed_until(until, now_ms),
                 from_group: card.group.clone(),
                 to_group: None,
             });

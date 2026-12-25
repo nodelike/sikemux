@@ -64,10 +64,10 @@ impl Summaries {
         }
     }
 
-    fn name(&self, goal: &Goal, title: String, source_title: String) -> bool {
+    fn name(&self, goal: &Goal, title: String, source_title: String, overwrite: bool) -> bool {
         let mut titles = self.titles.locked();
         if let Some((_, existing)) = titles.iter_mut().find(|(named, _)| named == goal) {
-            if existing.source_title == source_title {
+            if existing.source_title == source_title && (!overwrite || existing.title == title) {
                 return false;
             }
             existing.title = title;
@@ -107,22 +107,35 @@ fn write_whole(path: &Path, value: &impl Serialize) {
     }
 }
 
-fn keep(core: &Core, goal: &Goal, name: String, source_title: String) {
-    if core.goal_summaries().name(goal, name, source_title) {
+fn keep(core: &Core, goal: &Goal, name: String, source_title: String, overwrite: bool) {
+    if core
+        .goal_summaries()
+        .name(goal, name, source_title, overwrite)
+    {
         core.changed(What::ReadIn(Topic::Boards, Some(&goal.0), None));
     }
 }
 
-/// Deterministic short title from the agent's chat title or first clause of the prompt.
+/// Deterministic short title from the agent's chat title (for prompt-derived goals) or first clause.
 pub(crate) fn name_new(core: &Arc<Core>, project: &str, card: u64, agent: &str) {
     if let Some(title) = core.workspaces().own_title(agent) {
-        chat_titled(core, agent, &title);
-        return;
+        if chat_titled_goals(core, agent, &title)
+            .iter()
+            .any(|(known, id)| known == project && *id == card)
+        {
+            return;
+        }
     }
     if let Some((source_title, asked)) = board::asked_for_name(core, project, card) {
         let clause = first_clause(&asked);
         if !clause.is_empty() {
-            keep(core, &(project.to_owned(), card), clause, source_title);
+            keep(
+                core,
+                &(project.to_owned(), card),
+                clause,
+                source_title,
+                false,
+            );
         }
     }
 }
@@ -134,15 +147,24 @@ pub(crate) fn name_unnamed(core: &Arc<Core>) {
 }
 
 pub(crate) fn chat_titled(core: &Core, agent: &str, title: &str) {
+    let _ = chat_titled_goals(core, agent, title);
+}
+
+fn chat_titled_goals(core: &Core, agent: &str, title: &str) -> Vec<Goal> {
     let title = one_line(title);
+    let mut named = Vec::new();
     for (project, card, source_title) in board::goals_to_name(core, agent, &title) {
+        let goal = (project, card);
         keep(
             core,
-            &(project, card),
+            &goal,
             clipped(&title, MAX_TITLE_CHARS),
             source_title,
+            true,
         );
+        named.push(goal);
     }
+    named
 }
 
 fn first_clause(text: &str) -> String {

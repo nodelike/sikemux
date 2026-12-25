@@ -90,7 +90,7 @@ fn execution_host_from_summary(host: &DeviceHostSummary) -> WorkExecutionHost {
 fn open_calls_by_id(core: &Core) -> HashMap<String, PersonCall> {
     super::person_calls::shown(core)
         .into_iter()
-        .filter(|call| call.state == CallState::Open && !call.snoozed())
+        .filter(|call| call.state == CallState::Open)
         .map(|call| (call.id.clone(), call))
         .collect()
 }
@@ -437,7 +437,7 @@ pub(crate) fn of_folder(core: &Core, folder: &str) -> WorkStreamView {
 pub(crate) fn of_folder_at(core: &Core, folder: &str, now_ms: u64) -> WorkStreamView {
     let calls = super::person_calls::shown(core)
         .into_iter()
-        .filter(|call| call.state == CallState::Open && !call.snoozed() && call.project == folder)
+        .filter(|call| call.state == CallState::Open && call.project == folder)
         .collect();
 
     let teammate_tasks = super::peer::tasks(core, folder);
