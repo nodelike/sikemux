@@ -22,9 +22,8 @@ use super::{
     evidence_gate, finished, git, goal_summary, goals, harness, headless_browser, hooks, host_mode,
     host_stats, hosts, inbox, intake, layout, lifecycle, line, mail, mcp_discovery, memory, mods,
     now, org_catalog, outside, pictures, pins, project_cards, project_mgmt, remote_image,
-    session_watch,
-    settling, space, spare, stalls, swarm_safety, tailscale, tasks, tool_wal, tools, triggers,
-    updates, voice, Core,
+    session_watch, settling, space, spare, stalls, swarm_safety, tailscale, tasks, tool_wal, tools,
+    triggers, updates, voice, Core,
 };
 
 pub(crate) struct Fields {
