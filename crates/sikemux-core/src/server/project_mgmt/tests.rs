@@ -716,3 +716,299 @@ async fn apply_rejects_stale_toctou_state_revision() {
     .expect_err("stale revision must fail");
     assert!(err.contains("changed since `project.plan`"));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn merge_plan_apply_and_undo_delegate_to_core_merge_projects() {
+    use sikemux_calls::memory::{MemoryAddParams, MemoryParams, NewMemory};
+    use sikemux_view::memory::Store;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let core =
+        Core::new(Default::default(), Some(&dir.path().join("data"))).expect("core with data_dir");
+    setup_space_chief(&core, "space-personal", "Personal", None, "chief-personal");
+
+    let shop_dir = make_git_dir(dir.path(), "shop");
+    let api_dir = make_git_dir(dir.path(), "api");
+    let shop = workspace::add_project(
+        &core,
+        AddProjectParams {
+            path: shop_dir,
+            name: Some("Shop".into()),
+            id: Some("proj-shop".into()),
+            space: Some("space-personal".into()),
+        },
+    )
+    .await
+    .expect("add shop");
+    let api = workspace::add_project(
+        &core,
+        AddProjectParams {
+            path: api_dir,
+            name: Some("API".into()),
+            id: Some("proj-api".into()),
+            space: Some("space-personal".into()),
+        },
+    )
+    .await
+    .expect("add api");
+
+    // Seed a project memory rule on `api` so we verify real core merge + undo moves and restores it.
+    crate::server::memory::person_add(
+        &core,
+        crate::server::access::Peer::App,
+        MemoryAddParams {
+            project: api.path.to_string_lossy().into_owned(),
+            entry: NewMemory::Rule {
+                text: "Keep API backward compatible".into(),
+                goal: None,
+                sensitive: false,
+                store: Store::Project,
+                pinned: false,
+                supersedes: None,
+            },
+        },
+    )
+    .await
+    .expect("add api rule");
+
+    // Plan the merge via Space @Chief `project.plan`.
+    let plan = tool_plan(
+        &core,
+        &make_request(
+            "chief-personal",
+            "project.plan",
+            json!({
+                "summary": "Fold API into Shop",
+                "operations": [{
+                    "op": "merge",
+                    "targetProjectId": shop.id,
+                    "sourceProjectIds": [api.id],
+                }]
+            }),
+        ),
+    )
+    .await
+    .expect("merge plan");
+    assert_eq!(plan["valid"], true);
+    assert_eq!(plan["tier"], 2);
+    assert_eq!(plan["requiresApproval"], true);
+    assert!(
+        plan["diff"][0].as_str().unwrap().contains("1 note(s)"),
+        "preview diff should reflect real merge_projects::preview counts: {:?}",
+        plan["diff"]
+    );
+
+    // Apply opens a blocking human approval card.
+    let pending = tool_apply(
+        &core,
+        &make_request(
+            "chief-personal",
+            "project.apply",
+            json!({
+                "planId": plan["planId"],
+                "stateRevision": plan["stateRevision"],
+            }),
+        ),
+    )
+    .await
+    .expect("pending approval");
+    assert!(pending.as_str().unwrap().contains("sent for approval"));
+
+    // Approve and execute real `merge_projects::merge`.
+    let approval = core
+        .harness()
+        .questions
+        .open_approvals_for_test()
+        .into_iter()
+        .next()
+        .expect("open approval");
+    let settled = approvals::settle(&core, &approval, Some(0))
+        .await
+        .expect("settle merge");
+    let settled_body = settled
+        .split_once("Result:\n")
+        .map(|(_, body)| body)
+        .unwrap_or(&settled);
+    let settled_json: Value = serde_json::from_str(settled_body).expect("settled json");
+    assert_eq!(settled_json["ok"], true, "merge result: {settled_json}");
+
+    // `api` left the rail and its repo + rule moved into `shop`.
+    assert!(core.workspaces().project_info(&api.id).is_none());
+    let merged_shop = core
+        .workspaces()
+        .project_info(&shop.id)
+        .expect("shop remains");
+    assert_eq!(merged_shop.repos.len(), 2);
+
+    let shop_rules: Vec<String> = crate::server::memory::person_view(
+        &core,
+        crate::server::access::Peer::App,
+        MemoryParams {
+            project: shop.path.to_string_lossy().into_owned(),
+        },
+    )
+    .await
+    .expect("shop memory")
+    .stores
+    .into_iter()
+    .filter(|s| s.store == Store::Project)
+    .flat_map(|s| s.rules)
+    .map(|r| r.rule.text)
+    .collect();
+    assert_eq!(shop_rules, vec!["Keep API backward compatible"]);
+
+    // Undo via `project.undo` delegates to `merge_projects::undo` and restores `api`.
+    let undo_token = settled_json["batchUndoToken"]
+        .as_str()
+        .expect("batchUndoToken");
+    let undone = tool_undo(
+        &core,
+        &make_request(
+            "chief-personal",
+            "project.undo",
+            json!({ "batchUndoToken": undo_token }),
+        ),
+    )
+    .await
+    .expect("undo merge");
+    assert_eq!(undone["ok"], true, "undo result: {undone}");
+    assert!(core.workspaces().project_info(&api.id).is_some());
+
+    let api_rules: Vec<String> = crate::server::memory::person_view(
+        &core,
+        crate::server::access::Peer::App,
+        MemoryParams {
+            project: api.path.to_string_lossy().into_owned(),
+        },
+    )
+    .await
+    .expect("api memory")
+    .stores
+    .into_iter()
+    .filter(|s| s.store == Store::Project)
+    .flat_map(|s| s.rules)
+    .map(|r| r.rule.text)
+    .collect();
+    assert_eq!(api_rules, vec!["Keep API backward compatible"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn compound_create_rename_merge_undoes_cleanly_in_reverse_lifo_order() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let core =
+        Core::new(Default::default(), Some(&dir.path().join("data"))).expect("core with data_dir");
+    setup_space_chief(&core, "space-personal", "Personal", None, "chief-personal");
+
+    let svc_a_dir = make_git_dir(dir.path(), "svc-a");
+    let svc_b_dir = make_git_dir(dir.path(), "svc-b");
+    let svc_a = workspace::add_project(
+        &core,
+        AddProjectParams {
+            path: svc_a_dir,
+            name: Some("Service A".into()),
+            id: Some("proj-svc-a".into()),
+            space: Some("space-personal".into()),
+        },
+    )
+    .await
+    .expect("add svc-a");
+    let svc_b = workspace::add_project(
+        &core,
+        AddProjectParams {
+            path: svc_b_dir,
+            name: Some("Service B".into()),
+            id: Some("proj-svc-b".into()),
+            space: Some("space-personal".into()),
+        },
+    )
+    .await
+    .expect("add svc-b");
+
+    // Submit out-of-order: merge -> rename -> create. Canonical order must run create -> rename -> merge.
+    let plan = tool_plan(
+        &core,
+        &make_request(
+            "chief-personal",
+            "project.plan",
+            json!({
+                "summary": "Group services into Platform",
+                "operations": [
+                    {
+                        "op": "merge",
+                        "targetProjectId": "$plat",
+                        "sourceIds": [svc_a.id, svc_b.id]
+                    },
+                    { "op": "rename", "projectId": "$plat", "name": "Platform" },
+                    { "op": "create", "scope": "local", "ref": "$plat", "name": "Plat" }
+                ]
+            }),
+        ),
+    )
+    .await
+    .expect("compound plan");
+    assert_eq!(plan["valid"], true);
+    let ordered_ops: Vec<&str> = plan["orderedOps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["op"].as_str().unwrap())
+        .collect();
+    assert_eq!(ordered_ops, vec!["create", "rename", "merge"]);
+
+    let _pending = tool_apply(
+        &core,
+        &make_request(
+            "chief-personal",
+            "project.apply",
+            json!({ "planId": plan["planId"] }),
+        ),
+    )
+    .await
+    .expect("pending approval");
+
+    let approval = core
+        .harness()
+        .questions
+        .open_approvals_for_test()
+        .into_iter()
+        .next()
+        .expect("open approval");
+    let settled = approvals::settle(&core, &approval, Some(0))
+        .await
+        .expect("settle compound");
+    let settled_body = settled
+        .split_once("Result:\n")
+        .map(|(_, body)| body)
+        .unwrap_or(&settled);
+    let settled_json: Value = serde_json::from_str(settled_body).expect("settled json");
+    assert_eq!(settled_json["ok"], true, "compound result: {settled_json}");
+
+    let plat = core
+        .workspaces()
+        .projects()
+        .into_iter()
+        .find(|p| p.name == "Platform")
+        .expect("Platform project created and renamed");
+    assert!(core.workspaces().project_info(&svc_a.id).is_none());
+    assert!(core.workspaces().project_info(&svc_b.id).is_none());
+    assert_eq!(plat.repos.len(), 2);
+
+    // Reverse-LIFO undo: unmerge first -> undo rename -> remove created Platform.
+    let undo_token = settled_json["batchUndoToken"]
+        .as_str()
+        .expect("batchUndoToken");
+    let undone = tool_undo(
+        &core,
+        &make_request(
+            "chief-personal",
+            "project.undo",
+            json!({ "batchUndoToken": undo_token }),
+        ),
+    )
+    .await
+    .expect("undo compound");
+    assert_eq!(undone["ok"], true, "undo compound: {undone}");
+    assert!(core.workspaces().project_info(&plat.id).is_none());
+    assert!(core.workspaces().project_info(&svc_a.id).is_some());
+    assert!(core.workspaces().project_info(&svc_b.id).is_some());
+}

@@ -1,22 +1,20 @@
-//! Isolated merge seam for Space `@Chief` project consolidation.
-//!
-//! Validates every source-project invariant upfront and provides a clean boundary to wire
-//! directly into `@Jinbe`'s `merge_projects` core call once Org-Wide Projects PR 3 lands on `main`.
+//! Local project consolidation wired directly to core `merge_projects` (`preview`, `merge`,
+//! and `undo`) with Space `@Chief` scope/org guidance and reverse-LIFO undo tokens.
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use sikemux_calls::board::CardStatus;
-use sikemux_process::sync::Locked;
+use sikemux_calls::merge_projects::{MergeProjectsParams, UndoProjectMergeParams};
 use sikemux_view::org_catalog::OrgSyncState;
 use sikemux_view::workspace::{ProjectInfo, SpaceInfo};
 
-use crate::server::board_state::BoardParts;
 use crate::server::chat_state::ChatParts;
+use crate::server::parts::Parts;
+use crate::server::rename_project::agent_is_busy;
 use crate::server::workspace_state::WorkspaceParts;
-use crate::server::Core;
+use crate::server::{board, memory, merge_projects, Core};
 
 /// Dry-run preview for merging one or more local source projects into a target project.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -28,20 +26,40 @@ pub(crate) struct MergePreview {
     pub(crate) source_names: Vec<String>,
     pub(crate) repos_to_attach: usize,
     pub(crate) duplicate_repos_skipped: usize,
-    pub(crate) open_cards_to_move: usize,
-    pub(crate) memory_rules_to_merge: usize,
-    pub(crate) memory_knowledge_to_merge: usize,
+    pub(crate) chats_to_move: usize,
+    pub(crate) tasks_to_move: usize,
+    pub(crate) notes_to_merge: usize,
+    pub(crate) decisions_to_move: usize,
+    pub(crate) triggers_to_move: usize,
+    pub(crate) working_agents: usize,
+    pub(crate) chiefs_stepping_down: Vec<String>,
     pub(crate) chiefs_to_stop: Vec<String>,
     pub(crate) warnings: Vec<String>,
 }
 
-/// Receipt returned when a merge succeeds (including its undo token for reverse-LIFO rollback).
+/// Receipt returned when a merge succeeds (including its core `merge_id` for reverse-LIFO undo).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct MergeReceipt {
     pub(crate) target_project_id: String,
+    pub(crate) target_name: String,
     pub(crate) merged_source_ids: Vec<String>,
-    pub(crate) merge_undo_token: Option<String>,
+    pub(crate) merged_names: Vec<String>,
+    pub(crate) merge_undo_token: String,
+    pub(crate) undo_until: u64,
+}
+
+fn working_source_chief(core: &Core, source: &ProjectInfo) -> Option<(String, bool)> {
+    let chief_id = source.chief.as_deref()?;
+    let agent = core.workspaces().agent(chief_id)?;
+    let chat = core.chats().get(chief_id);
+    let waits = chat.as_ref().is_some_and(|c| c.message_waiting());
+    let running = chat.as_ref().is_some_and(|c| c.info().running);
+    if waits || running || agent_is_busy(core, &agent) {
+        Some((chief_id.to_owned(), chat.is_some()))
+    } else {
+        None
+    }
 }
 
 /// Returns `Some(reason)` if `source` cannot be used as a local merge source.
@@ -51,6 +69,9 @@ pub(crate) fn merge_source_block_reason(
     target_space: &SpaceInfo,
     stop_chief: bool,
 ) -> Option<String> {
+    if core.config().data_dir.is_none() {
+        return Some("This host keeps nothing on disk, so it can't merge projects.".to_owned());
+    }
     if source.space_home {
         return Some("Space home project cannot be merged as a source.".to_owned());
     }
@@ -70,24 +91,31 @@ pub(crate) fn merge_source_block_reason(
             }
         }
     }
-    if source.cloning.is_some() {
+    if source.cloning.is_some() || core.clones().of(&source.id).is_some() {
         return Some(format!(
             "Project `{}` has an active git clone in progress; wait for clone completion before merging.",
             source.name
         ));
     }
-    if let Some(chief_id) = source.chief.as_deref() {
-        if let Some(chat) = core.chats().get(chief_id) {
-            if chat.info().running && !stop_chief {
-                return Some(format!(
-                    "Project `{}` has a working chat @Chief (`{chief_id}`); pass `stopChief: true` or wait until it finishes before merging.",
-                    source.name
-                ));
-            }
-        } else if core.workspaces().agent_ids().contains(chief_id) {
-            // Terminal-backed @Chief cannot be stopped cleanly by merge.
+    if board::merge::kept_elsewhere(core, &source.path.to_string_lossy()) {
+        return Some(format!(
+            "Project `{}` keeps its tasks on another host; merge it there instead.",
+            source.name
+        ));
+    }
+    if let Some(refusal) = memory::merging::refusal(core) {
+        return Some(refusal);
+    }
+    if let Some((chief_id, is_chat)) = working_source_chief(core, source) {
+        if !is_chat {
             return Some(format!(
-                "Project `{}` has an active terminal @Chief (`{chief_id}`); close it before merging.",
+                "Project `{}` has an active terminal @Chief (`{chief_id}`); stop it there before merging.",
+                source.name
+            ));
+        }
+        if !stop_chief {
+            return Some(format!(
+                "Project `{}` has a working chat @Chief (`{chief_id}`); pass `stopChief: true` or wait until it finishes before merging.",
                 source.name
             ));
         }
@@ -95,7 +123,8 @@ pub(crate) fn merge_source_block_reason(
     None
 }
 
-/// Computes a non-mutating preview of merging `sources` into `target`.
+/// Computes a non-mutating preview of merging `sources` into `target` using core
+/// `merge_projects::preview`.
 pub(crate) fn preview_merge(
     core: &Core,
     target: &ProjectInfo,
@@ -110,20 +139,7 @@ pub(crate) fn preview_merge(
         return Err("Space home project cannot be a merge target.".to_owned());
     }
 
-    let mut seen_paths: BTreeSet<PathBuf> =
-        target.repos.iter().filter_map(|r| r.path.clone()).collect();
-    if target.repos.is_empty() && !target.path.as_os_str().is_empty() {
-        seen_paths.insert(target.path.clone());
-    }
-
-    let mut repos_to_attach = 0usize;
-    let mut duplicate_repos_skipped = 0usize;
-    let mut open_cards_to_move = 0usize;
-    let mut memory_rules_to_merge = 0usize;
-    let mut memory_knowledge_to_merge = 0usize;
-    let mut chiefs_to_stop = Vec::new();
-    let mut warnings = Vec::new();
-
+    let mut seen_ids: BTreeSet<&str> = BTreeSet::new();
     for source in sources {
         if source.id == target.id {
             return Err(format!(
@@ -131,15 +147,42 @@ pub(crate) fn preview_merge(
                 source.name
             ));
         }
+        if !seen_ids.insert(source.id.as_str()) {
+            return Err(format!(
+                "Project `{}` is listed more than once in `sourceProjectIds`.",
+                source.name
+            ));
+        }
         if let Some(reason) = merge_source_block_reason(core, source, target_space, stop_chief) {
             return Err(reason);
         }
+    }
 
+    let params = MergeProjectsParams {
+        target_project_id: target.id.clone(),
+        source_project_ids: sources.iter().map(|s| s.id.clone()).collect(),
+        stop_chief,
+    };
+    let core_preview = merge_projects::preview(core, &params);
+    if let Some(refusal) = core_preview.refusal {
+        return Err(refusal);
+    }
+
+    let mut seen_paths: BTreeSet<PathBuf> =
+        target.repos.iter().filter_map(|r| r.path.clone()).collect();
+    if target.repos.is_empty() && !target.path.as_os_str().is_empty() {
+        seen_paths.insert(target.path.clone());
+    }
+    let mut repos_to_attach = 0usize;
+    let mut duplicate_repos_skipped = 0usize;
+    for source in sources {
         if source.repos.is_empty() {
-            if seen_paths.insert(source.path.clone()) {
-                repos_to_attach += 1;
-            } else {
-                duplicate_repos_skipped += 1;
+            if !source.path.as_os_str().is_empty() {
+                if seen_paths.insert(source.path.clone()) {
+                    repos_to_attach += 1;
+                } else {
+                    duplicate_repos_skipped += 1;
+                }
             }
         } else {
             for repo in &source.repos {
@@ -152,35 +195,36 @@ pub(crate) fn preview_merge(
                 }
             }
         }
+    }
 
-        let folder = source.path.to_string_lossy();
-        let open_cards = core
-            .boards()
-            .state
-            .locked()
-            .of(&folder)
-            .map(|board| {
-                board
-                    .cards
-                    .iter()
-                    .filter(|card| !matches!(card.status, CardStatus::Done))
-                    .count()
-            })
-            .unwrap_or(0);
-        open_cards_to_move += open_cards;
+    let mut chats_to_move = 0usize;
+    let mut tasks_to_move = 0usize;
+    let mut notes_to_merge = 0usize;
+    let mut decisions_to_move = 0usize;
+    let mut triggers_to_move = 0usize;
+    let mut working_agents = 0usize;
+    let mut chiefs_stepping_down = Vec::new();
+    let mut chiefs_to_stop = Vec::new();
+    let mut warnings = Vec::new();
 
-        let (rules, knowledge) = crate::server::memory::project_entry_counts(core, &folder);
-        memory_rules_to_merge += rules;
-        memory_knowledge_to_merge += knowledge;
-
-        if let Some(chief_id) = source.chief.as_deref() {
-            if core
-                .chats()
-                .get(chief_id)
-                .is_some_and(|chat| chat.info().running)
-            {
-                chiefs_to_stop.push(format!("{} ({chief_id})", source.name));
+    for source in &core_preview.sources {
+        chats_to_move += source.chats;
+        tasks_to_move += source.tasks;
+        notes_to_merge += source.notes;
+        decisions_to_move += source.decisions;
+        triggers_to_move += source.triggers;
+        working_agents += source.working;
+        if source.chief_steps_down {
+            chiefs_stepping_down.push(source.name.clone());
+        }
+        if source.chief_working {
+            if !stop_chief {
+                return Err(format!(
+                    "Project `{}` has a working chat @Chief; pass `stopChief: true` or wait until it finishes before merging.",
+                    source.name
+                ));
             }
+            chiefs_to_stop.push(source.name.clone());
         }
     }
 
@@ -191,6 +235,19 @@ pub(crate) fn preview_merge(
             chiefs_to_stop.join(", ")
         ));
     }
+    if !chiefs_stepping_down.is_empty() {
+        warnings.push(format!(
+            "Source @Chief(s) will step down to regular chats in `{}`: {}.",
+            target.name,
+            chiefs_stepping_down.join(", ")
+        ));
+    }
+    if working_agents > 0 {
+        warnings.push(format!(
+            "{working_agents} agent(s) are currently mid-turn in source project(s) and will continue under `{}`.",
+            target.name
+        ));
+    }
 
     Ok(MergePreview {
         target_project_id: target.id.clone(),
@@ -199,36 +256,54 @@ pub(crate) fn preview_merge(
         source_names: sources.iter().map(|s| s.name.clone()).collect(),
         repos_to_attach,
         duplicate_repos_skipped,
-        open_cards_to_move,
-        memory_rules_to_merge,
-        memory_knowledge_to_merge,
+        chats_to_move,
+        tasks_to_move,
+        notes_to_merge,
+        decisions_to_move,
+        triggers_to_move,
+        working_agents,
+        chiefs_stepping_down,
         chiefs_to_stop,
         warnings,
     })
 }
 
-/// Executes a local project merge.
-///
-/// Seam waiting on `@Jinbe`'s `merge_projects` core call (Org-Wide Projects PR 3) to land on
-/// `main`. Once landed, delegate directly to `workspace::merge_projects` here and return its
-/// `undo_token`.
+/// Executes a local project merge via core `merge_projects::merge` and returns its undo token.
 pub(crate) async fn execute_merge(
-    _core: &Arc<Core>,
+    core: &Arc<Core>,
     target_project_id: &str,
     source_project_ids: &[String],
-    _stop_chief: bool,
+    stop_chief: bool,
 ) -> Result<MergeReceipt, String> {
-    Err(format!(
-        "Local project merge ({} -> {target_project_id}) is waiting for core `merge_projects` (Org-Wide Projects PR 3) to land on main before execution is enabled.",
-        source_project_ids.join(", ")
-    ))
+    let result = merge_projects::merge(
+        core,
+        MergeProjectsParams {
+            target_project_id: target_project_id.to_owned(),
+            source_project_ids: source_project_ids.to_vec(),
+            stop_chief,
+        },
+    )
+    .await
+    .map_err(|err| err.to_string())?;
+
+    Ok(MergeReceipt {
+        target_project_id: result.project.id,
+        target_name: result.project.name,
+        merged_source_ids: source_project_ids.to_vec(),
+        merged_names: result.merged,
+        merge_undo_token: result.merge_id,
+        undo_until: result.undo_until,
+    })
 }
 
-/// Undoes a previously executed local merge via its `merge_undo_token`.
-///
-/// Seam waiting on `@Jinbe`'s `undo_merge_projects` core call (Org-Wide Projects PR 3).
-pub(crate) async fn undo_merge(_core: &Arc<Core>, merge_undo_token: &str) -> Result<(), String> {
-    Err(format!(
-        "Merge undo (`{merge_undo_token}`) is waiting for core `undo_merge_projects` (Org-Wide Projects PR 3) to land on main."
-    ))
+/// Undoes a previously executed local merge via core `merge_projects::undo`.
+pub(crate) async fn undo_merge(core: &Arc<Core>, merge_undo_token: &str) -> Result<(), String> {
+    merge_projects::undo(
+        core,
+        UndoProjectMergeParams {
+            merge_id: merge_undo_token.to_owned(),
+        },
+    )
+    .await
+    .map_err(|err| err.to_string())
 }
