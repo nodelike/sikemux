@@ -405,7 +405,7 @@ impl AppStore {
                         })
                     });
                     for (_, bench) in benches {
-                        let _ = cx.update(|cx| {
+                        cx.update(|cx| {
                             let _ = bench.update(cx, |bench, cx| {
                                 bench.battery = crate::battery::read();
                                 bench.parts.redraw(&bench.parts.bar, cx);
@@ -730,7 +730,7 @@ fn dispatch_update(store: &Entity<AppStore>, update: Update, cx: &mut App) {
                     Update::Stopped => store.connection.stop(),
                     Update::Stuck(pid) => store.connection.hang(*pid),
                     Update::Restarting(pid, phase) => {
-                        store.connection.restart_phase(*pid, phase.clone());
+                        store.connection.restart_phase(*pid, *phase);
                     }
                     Update::RestartFailed(pid, reason) => {
                         store.connection.restart_failed(*pid, reason.clone());
@@ -780,7 +780,7 @@ fn clone_update(update: &Update) -> Option<Update> {
         Update::Lost(reason) => Some(Update::Lost(reason.clone())),
         Update::Stopped => Some(Update::Stopped),
         Update::Stuck(pid) => Some(Update::Stuck(*pid)),
-        Update::Restarting(pid, phase) => Some(Update::Restarting(*pid, phase.clone())),
+        Update::Restarting(pid, phase) => Some(Update::Restarting(*pid, *phase)),
         Update::RestartFailed(pid, reason) => Some(Update::RestartFailed(*pid, reason.clone())),
         Update::TerminalExited(session, code) => Some(Update::TerminalExited(*session, *code)),
         Update::Remote(status) => Some(Update::Remote(status.clone())),
