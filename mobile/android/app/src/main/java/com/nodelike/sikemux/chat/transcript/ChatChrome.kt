@@ -24,6 +24,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.nodelike.sikemux.core.AgentFace
+import com.nodelike.sikemux.core.AgentNames
 import com.nodelike.sikemux.core.ChatAccounts
 import com.nodelike.sikemux.core.ChatDetail
 import com.nodelike.sikemux.core.TurnPhase
@@ -144,7 +145,7 @@ private fun BrowserHeaderButton(
 @Composable
 internal fun TranscriptFooterBody(
     state: ChatSessionState,
-    provider: String,
+    agent: AgentNames,
     hostName: String,
     canAct: Boolean,
     loadAccounts: suspend () -> ChatAccounts?,
@@ -170,7 +171,7 @@ internal fun TranscriptFooterBody(
             WaitingTurnLine(wait = waiting, crew = crew, onOpenAgent = onOpenAgent)
         }
         TroubleSection(
-            rows, provider, hostName, canAct, loadAccounts,
+            rows, agent, hostName, canAct, loadAccounts,
             onRetryAttach, onFailedTurn, onMoveAccount, onHandOff,
         )
     }

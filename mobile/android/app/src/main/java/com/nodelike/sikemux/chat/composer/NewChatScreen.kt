@@ -42,6 +42,7 @@ import com.nodelike.sikemux.core.RoutesParams
 import com.nodelike.sikemux.core.SmartPickParams
 import com.nodelike.sikemux.core.Workspace
 import com.nodelike.sikemux.core.call
+import com.nodelike.sikemux.core.need
 import com.nodelike.sikemux.design.BrandMark
 import com.nodelike.sikemux.design.IconActionButton
 import com.nodelike.sikemux.design.PhoneIcons
@@ -212,7 +213,8 @@ private fun NewChatBody(
             problem = state.problem,
             blocked = blocked,
             smartPick = state.smartPick,
-            provider = launcher?.provider,
+            launcher = launcher,
+            otherAgents = workspace?.launchers.orEmpty().any { it.provider != launcher?.provider && it.need == null },
             smartPickRow = parts.smartPick,
             onPickHost = onPickHost,
             onPickProject = onPickProject,

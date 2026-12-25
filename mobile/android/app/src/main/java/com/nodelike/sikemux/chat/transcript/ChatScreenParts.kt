@@ -10,12 +10,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import com.nodelike.sikemux.core.AgentFace
+import com.nodelike.sikemux.core.AgentNames
 import com.nodelike.sikemux.core.ChatInfo
 import com.nodelike.sikemux.core.ChatMessage
 import com.nodelike.sikemux.core.DeviceAccess
-import com.nodelike.sikemux.core.DeviceView
 import com.nodelike.sikemux.core.FaceStyle
 import com.nodelike.sikemux.core.FindHit
+import com.nodelike.sikemux.core.HostSnapshot
 import com.nodelike.sikemux.core.Hub
 import com.nodelike.sikemux.core.SubagentCard
 import com.nodelike.sikemux.core.TurnState
@@ -47,6 +48,7 @@ internal data class ChatScreenHeaderInfo(
     val hostName: String,
     val watchOnly: Boolean,
     val provider: String,
+    val agent: AgentNames,
     val isChief: Boolean,
     val heading: String?,
     val handle: String?,
@@ -62,15 +64,22 @@ internal data class ChatScreenHeaderInfo(
 internal fun rememberHeaderInfo(
     hub: Hub,
     session: ChatSession,
-    view: DeviceView?,
+    snapshot: HostSnapshot,
     state: ChatSessionState,
     info: ChatInfo?,
 ): ChatScreenHeaderInfo {
+    val view = snapshot.view
     val device = hub.device(session.core)
     val hostName = device?.displayName ?: "the host"
     val watchOnly = device?.access == DeviceAccess.WATCH
     val listed = remember(view, session.agentId) { view?.inbox?.agents?.firstOrNull { it.agentId == session.agentId } }
     val provider = info?.provider ?: "agent"
+    val launchers = view?.workspace?.launchers
+    val agent =
+        remember(snapshot.catalog, launchers, provider) {
+            val label = snapshot.catalog.firstOrNull { it.type == provider }?.label ?: provider
+            AgentNames(label, launchers.orEmpty().filter { it.provider == provider }.map { it.label })
+        }
     val isChief = state.rows.head.chief == true || listed?.chief == true
     val crew = remember(view, session.agentId) { TranscriptCrew.fromView(view).writtenBy(session.agentId) }
     val crumbs =
@@ -90,6 +99,7 @@ internal fun rememberHeaderInfo(
         hostName = hostName,
         watchOnly = watchOnly,
         provider = provider,
+        agent = agent,
         isChief = isChief,
         heading = heading,
         handle = handle,
@@ -174,7 +184,7 @@ internal fun ChatScreenBody(
                     footer = {
                         TranscriptFooterBody(
                             state = state,
-                            provider = header.provider,
+                            agent = header.agent,
                             hostName = header.hostName,
                             canAct = !header.watchOnly && state.attached == ChatAttached.Live && isHostOpen,
                             loadAccounts = session::loadAccounts,

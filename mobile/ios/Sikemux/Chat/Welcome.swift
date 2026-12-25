@@ -47,9 +47,9 @@ struct Welcome: View {
         let iconSize: CGFloat = compact ? 13 : 15
 
         if noAgents {
-            Text("No agents on the host.")
-                .metaStyle(palette)
-                .multilineTextAlignment(.center)
+            AgentNeedNote(
+                need: .install, title: String(localized: "Install an agent on \(hostName)"),
+                hint: String(localized: "Then start a chat with it here."))
         } else if let project {
             let place = "\u{FFFC}"
             let parts = String(localized: "What are we making in \(place)?").components(separatedBy: place)

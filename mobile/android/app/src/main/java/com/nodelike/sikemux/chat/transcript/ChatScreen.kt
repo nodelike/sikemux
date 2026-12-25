@@ -54,7 +54,7 @@ fun ChatScreen(
     val state by session.state.collectAsState()
     val view = hostSnap.view
     val info = remember(view, session.agentId) { view?.chats?.firstOrNull { it.agentId == session.agentId } }
-    val header = rememberHeaderInfo(hub, session, view, state, info)
+    val header = rememberHeaderInfo(hub, session, hostSnap, state, info)
 
     var menuOpen by remember { mutableStateOf(false) }
     var liveSheetOpen by remember { mutableStateOf(false) }
