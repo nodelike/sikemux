@@ -575,23 +575,19 @@ pub(super) fn repo_above() -> RepoAbove {
         board_check_passed: board::check_passed,
         board_record_receipt: |core, project, input| {
             let host_key = core.remote().host_key().map(|key| key.public().to_string());
-            board::verifier::record(
-                core,
-                project,
-                board::verifier::NewReceipt {
-                    kind: input.kind,
-                    tier: input.tier,
-                    command: input.command,
-                    exit_code: input.exit_code,
-                    tree_hash: input.tree_hash,
-                    commit: input.commit,
-                    agents: input.agents,
-                    card_id: None,
-                    host_key,
-                    duration_ms: input.duration_ms,
-                    output_excerpt: input.output_excerpt,
-                },
+            let mut new = board::verifier::NewReceipt::command(
+                input.kind,
+                input.tier,
+                input.command,
+                input.exit_code,
+                input.tree_hash,
             );
+            new.commit = input.commit;
+            new.agents = input.agents;
+            new.host_key = host_key;
+            new.duration_ms = input.duration_ms;
+            new.output_excerpt = input.output_excerpt;
+            board::verifier::record(core, project, new);
         },
         board_committed: board::committed,
         harness_note_repository: |core, project, kind| {
@@ -775,6 +771,12 @@ fn is_verification_command(command: Option<&str>, label: Option<&str>) -> bool {
         "verify",
         "typecheck",
         "build",
+        "audit",
+        "validate",
+        "reconcile",
+        "review",
+        "grade",
+        "compliance",
     ]
     .iter()
     .any(|word| label_lc.contains(word))
@@ -832,10 +834,11 @@ fn record_process_verification_receipt(
     let duration_ms = run.started_at.map_or(0, |started| {
         sikemux_process::clock::epoch_ms().saturating_sub(started)
     });
+    let label = run.label.clone();
     let command = run
         .command
         .clone()
-        .or_else(|| run.label.clone())
+        .or_else(|| label.clone())
         .unwrap_or_else(|| run.task_id.clone());
     let project = run.project.clone();
     let cwd = run
@@ -855,7 +858,7 @@ fn record_process_verification_receipt(
             .filter(|out| out.status.success())
             .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
             .filter(|s| !s.is_empty());
-        let tree_hash = sha
+        let subject_hash = sha
             .as_deref()
             .and_then(|sha| {
                 crate::git::Git::quick(&cwd)
@@ -866,28 +869,27 @@ fn record_process_verification_receipt(
                     .filter(|s| !s.is_empty())
             })
             .or_else(|| sha.clone())
-            .unwrap_or_else(|| "working-tree".to_owned());
+            .unwrap_or_else(|| "workspace".to_owned());
         let host_key = core_arc
             .remote()
             .host_key()
             .map(|key| key.public().to_string());
-        board::verifier::record(
-            &core_arc,
-            &project,
-            board::verifier::NewReceipt {
-                kind: sikemux_view::proof::ProofKind::ProcessCheck,
-                tier: sikemux_view::proof::RiskTier::Standard,
-                command,
-                exit_code,
-                tree_hash,
-                commit: sha,
-                agents: vec![agent_id],
-                card_id: None,
-                host_key,
-                duration_ms,
-                output_excerpt: excerpt,
-            },
+        let mut new = board::verifier::NewReceipt::command(
+            sikemux_view::proof::ProofKind::ProcessCheck,
+            sikemux_view::proof::RiskTier::Standard,
+            command,
+            exit_code,
+            subject_hash,
         );
+        new.label = label;
+        new.fresh_context = false;
+        new.verifier_actor = Some("agent-process".to_owned());
+        new.commit = sha;
+        new.agents = vec![agent_id];
+        new.host_key = host_key;
+        new.duration_ms = duration_ms;
+        new.output_excerpt = excerpt;
+        board::verifier::record(&core_arc, &project, new);
     });
 }
 

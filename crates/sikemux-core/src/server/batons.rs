@@ -394,11 +394,11 @@ fn collect_verifications(
         .into_iter()
         .take(MAX_VERIFICATIONS)
         .filter_map(|receipt| {
-            let cmd = scrub_one_line(&receipt.command, 140)?;
+            let subject = scrub_one_line(receipt.display_subject(), 140)?;
             let status = if receipt.passed { "passed" } else { "failed" };
             Some(BatonVerification {
-                kind: format!("{:?}", receipt.kind).to_lowercase(),
-                summary: format!("{cmd} ({status})"),
+                kind: receipt.kind.as_str().to_owned(),
+                summary: format!("{subject} ({status})"),
                 passed: receipt.passed,
                 commit: receipt.commit,
                 at: receipt.ran_at,

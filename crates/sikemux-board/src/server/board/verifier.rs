@@ -28,6 +28,39 @@ fn is_zero_f64(v: &f64) -> bool {
     *v == 0.0
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+/// Computes a deterministic SHA-256 content digest (`sha256:<hex>`) over labeled byte slices so
+/// non-code deliverables (Markdown, CSV, JSON, PDF, policy packets) bind cryptographically to
+/// [`VerifierReceipt::subject_hash`] without requiring a Git repository or tree OID.
+pub fn content_digest(parts: &[(&str, &[u8])]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"sikemux-subject-digest-v1\0");
+    hasher.update((parts.len() as u64).to_le_bytes());
+    for (label, bytes) in parts {
+        hasher.update((label.len() as u64).to_le_bytes());
+        hasher.update(label.as_bytes());
+        hasher.update((bytes.len() as u64).to_le_bytes());
+        hasher.update(bytes);
+    }
+    format!("sha256:{}", hex_lower(&hasher.finalize()))
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+fn looks_like_git_sha(value: &str) -> bool {
+    (7..=40).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GoalBudget {
@@ -85,8 +118,8 @@ impl GoalBudget {
     }
 }
 
-/// Core-executed, unspoofable verification receipt bound to a command, exit code, tree hash,
-/// and host key.
+/// Core-recorded, unspoofable verification receipt bound to a subject digest (Git tree OID or
+/// deliverable content hash), verification provenance, and host key.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VerifierReceipt {
@@ -95,10 +128,34 @@ pub struct VerifierReceipt {
     pub kind: ProofKind,
     #[serde(default)]
     pub tier: RiskTier,
+    /// Human-readable name for the check or verification (e.g. "Balance sheet reconciliation",
+    /// "MSA required clauses", "Q4 deck rubric grade", or a workspace build/test check).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// Optional command for command-backed checks; empty for non-command org verifications.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub command: String,
-    pub exit_code: i32,
+    /// Optional process exit code for command-backed checks; `None` for non-process verifications.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
     pub passed: bool,
-    pub tree_hash: String,
+    /// Cryptographic digest of the verified subject: a Git tree OID for repo checks or a
+    /// `sha256:<hex>` content digest of deliverables for non-code org work.
+    #[serde(default, alias = "treeHash", skip_serializing_if = "String::is_empty")]
+    pub subject_hash: String,
+    /// Deliverable labels, paths, or artifact IDs bound to this verification receipt.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artifact_refs: Vec<String>,
+    /// True when verification executed in a fresh context isolated from the executor's session.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub fresh_context: bool,
+    /// Actor or engine that performed the verification (e.g. `"deterministic"`, cross-lab grader
+    /// model ID, `"human:counsel"`, `"core"`, `"ci"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verifier_actor: Option<String>,
+    /// Optional link to the signed [`GradeReceipt`] on the goal ledger that produced this receipt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grade_receipt_id: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -116,99 +173,80 @@ pub struct VerifierReceipt {
 }
 
 impl VerifierReceipt {
-    #[allow(clippy::too_many_arguments)]
-    pub fn signed(
+    /// Builds and signs a receipt from a [`NewReceipt`] specification.
+    pub fn signed_from(
         id: u64,
-        command: String,
-        exit_code: i32,
-        tree_hash: String,
-        host_key: Option<String>,
-        ran_at: u64,
-        duration_ms: u64,
-        output_excerpt: Option<String>,
-    ) -> Self {
-        Self::signed_typed(
-            id,
-            ProofKind::ProjectCheck,
-            RiskTier::Standard,
-            command,
-            exit_code,
-            tree_hash,
-            None,
-            None,
-            None,
-            host_key,
-            ran_at,
-            duration_ms,
-            output_excerpt,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn signed_typed(
-        id: u64,
-        kind: ProofKind,
-        tier: RiskTier,
-        command: String,
-        exit_code: i32,
-        tree_hash: String,
-        commit: Option<String>,
+        spec: &NewReceipt,
         agent_id: Option<String>,
         card_id: Option<u64>,
-        host_key: Option<String>,
         ran_at: u64,
-        duration_ms: u64,
-        output_excerpt: Option<String>,
     ) -> Self {
-        let passed = exit_code == 0;
-        let signature = receipt_signature(
+        let passed = spec
+            .exit_code
+            .map_or(spec.passed, |code| spec.passed && code == 0);
+        let label = spec
+            .label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let verifier_actor = spec
+            .verifier_actor
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let mut receipt = Self {
             id,
-            kind,
-            tier,
-            &command,
-            exit_code,
-            &tree_hash,
-            host_key.as_deref(),
-            ran_at,
-        );
-        Self {
-            id,
-            kind,
-            tier,
-            command,
-            exit_code,
+            kind: spec.kind,
+            tier: spec.tier,
+            label,
+            command: spec.command.clone(),
+            exit_code: spec.exit_code,
             passed,
-            tree_hash,
-            commit,
+            subject_hash: spec.subject_hash.clone(),
+            artifact_refs: spec.artifact_refs.clone(),
+            fresh_context: spec.fresh_context,
+            verifier_actor,
+            grade_receipt_id: spec.grade_receipt_id,
+            commit: spec.commit.clone(),
             agent_id,
             card_id,
-            host_key,
+            host_key: spec.host_key.clone(),
             ran_at,
-            duration_ms,
-            output_excerpt: output_excerpt.map(|text| clipped(text.trim(), MAX_EXCERPT_CHARS)),
-            signature,
+            duration_ms: spec.duration_ms,
+            output_excerpt: spec
+                .output_excerpt
+                .as_deref()
+                .map(|text| clipped(text.trim(), MAX_EXCERPT_CHARS)),
+            signature: String::new(),
+        };
+        receipt.signature = receipt_signature(&receipt);
+        receipt
+    }
+
+    /// Concise human-readable subject for logs, batons, and judge packets (never empty).
+    pub fn display_subject(&self) -> &str {
+        if let Some(label) = self.label.as_deref().filter(|s| !s.trim().is_empty()) {
+            return label;
         }
+        if !self.command.trim().is_empty() {
+            return self.command.as_str();
+        }
+        self.kind.default_label()
     }
 
     pub fn verify_signature(&self) -> bool {
-        let expected = receipt_signature(
-            self.id,
-            self.kind,
-            self.tier,
-            &self.command,
-            self.exit_code,
-            &self.tree_hash,
-            self.host_key.as_deref(),
-            self.ran_at,
-        );
-        self.signature == expected && self.passed == (self.exit_code == 0)
+        let exit_consistent = self.exit_code.is_none_or(|code| self.passed == (code == 0));
+        exit_consistent && self.signature == receipt_signature(self)
     }
 
     pub fn matches_commit(&self, sha: &str) -> bool {
         if sha.is_empty() {
             return false;
         }
-        self.commit.as_deref().is_some_and(|c| commit_eq(c, sha)) || commit_eq(&self.tree_hash, sha)
+        self.commit.as_deref().is_some_and(|c| commit_eq(c, sha))
+            || (!self.subject_hash.starts_with("sha256:") && commit_eq(&self.subject_hash, sha))
     }
 }
 
@@ -216,19 +254,86 @@ fn commit_eq(a: &str, b: &str) -> bool {
     a == b || (a.len() >= 7 && b.len() >= 7 && (a.starts_with(b) || b.starts_with(a)))
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct NewReceipt {
     pub kind: ProofKind,
     pub tier: RiskTier,
+    pub label: Option<String>,
     pub command: String,
-    pub exit_code: i32,
-    pub tree_hash: String,
+    pub exit_code: Option<i32>,
+    pub passed: bool,
+    pub subject_hash: String,
+    pub artifact_refs: Vec<String>,
+    pub fresh_context: bool,
+    pub verifier_actor: Option<String>,
+    pub grade_receipt_id: Option<u64>,
     pub commit: Option<String>,
     pub agents: Vec<String>,
     pub card_id: Option<u64>,
     pub host_key: Option<String>,
     pub duration_ms: u64,
     pub output_excerpt: Option<String>,
+}
+
+impl NewReceipt {
+    /// Builder for command/process-backed software checks.
+    pub fn command(
+        kind: ProofKind,
+        tier: RiskTier,
+        command: String,
+        exit_code: i32,
+        subject_hash: String,
+    ) -> Self {
+        Self {
+            kind,
+            tier,
+            label: None,
+            command,
+            exit_code: Some(exit_code),
+            passed: exit_code == 0,
+            subject_hash,
+            artifact_refs: Vec::new(),
+            fresh_context: kind.is_fresh_context_default(),
+            verifier_actor: Some("core".to_owned()),
+            grade_receipt_id: None,
+            commit: None,
+            agents: Vec::new(),
+            card_id: None,
+            host_key: None,
+            duration_ms: 0,
+            output_excerpt: None,
+        }
+    }
+
+    /// Builder for org-native non-command verification receipts (deterministic artifact checks,
+    /// policy checks, cross-lab rubric grades, or human sign-offs).
+    pub fn org(
+        kind: ProofKind,
+        tier: RiskTier,
+        label: impl Into<String>,
+        passed: bool,
+        subject_hash: String,
+    ) -> Self {
+        Self {
+            kind,
+            tier,
+            label: Some(label.into()),
+            command: String::new(),
+            exit_code: None,
+            passed,
+            subject_hash,
+            artifact_refs: Vec::new(),
+            fresh_context: kind.is_fresh_context_default(),
+            verifier_actor: None,
+            grade_receipt_id: None,
+            commit: None,
+            agents: Vec::new(),
+            card_id: None,
+            host_key: None,
+            duration_ms: 0,
+            output_excerpt: None,
+        }
+    }
 }
 
 /// Project-wide bounded receipt ledger kept on the project's board so every check is
@@ -250,16 +355,7 @@ impl ProjectReceipts {
     pub fn push(&mut self, mut receipt: VerifierReceipt) -> VerifierReceipt {
         self.next_receipt += 1;
         receipt.id = self.next_receipt;
-        receipt.signature = receipt_signature(
-            receipt.id,
-            receipt.kind,
-            receipt.tier,
-            &receipt.command,
-            receipt.exit_code,
-            &receipt.tree_hash,
-            receipt.host_key.as_deref(),
-            receipt.ran_at,
-        );
+        receipt.signature = receipt_signature(&receipt);
         self.receipts.push(receipt.clone());
         let over = self.receipts.len().saturating_sub(MAX_PROJECT_RECEIPTS);
         if over > 0 {
@@ -344,62 +440,10 @@ impl GoalLedger {
             && self.grade_receipts.is_empty()
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn push_receipt(
-        &mut self,
-        command: String,
-        exit_code: i32,
-        tree_hash: String,
-        host_key: Option<String>,
-        duration_ms: u64,
-        output_excerpt: Option<String>,
-    ) -> VerifierReceipt {
-        self.push_typed_receipt(
-            ProofKind::ProjectCheck,
-            RiskTier::Standard,
-            command,
-            exit_code,
-            tree_hash,
-            None,
-            None,
-            None,
-            host_key,
-            duration_ms,
-            output_excerpt,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn push_typed_receipt(
-        &mut self,
-        kind: ProofKind,
-        tier: RiskTier,
-        command: String,
-        exit_code: i32,
-        tree_hash: String,
-        commit: Option<String>,
-        agent_id: Option<String>,
-        card_id: Option<u64>,
-        host_key: Option<String>,
-        duration_ms: u64,
-        output_excerpt: Option<String>,
-    ) -> VerifierReceipt {
+    pub fn push_verifier_receipt(&mut self, mut receipt: VerifierReceipt) -> VerifierReceipt {
         self.next_receipt += 1;
-        let receipt = VerifierReceipt::signed_typed(
-            self.next_receipt,
-            kind,
-            tier,
-            command,
-            exit_code,
-            tree_hash,
-            commit,
-            agent_id,
-            card_id,
-            host_key,
-            epoch_ms(),
-            duration_ms,
-            output_excerpt,
-        );
+        receipt.id = self.next_receipt;
+        receipt.signature = receipt_signature(&receipt);
         self.receipts.push(receipt.clone());
         while self.receipts.len() > MAX_RECEIPTS {
             self.receipts.remove(0);
@@ -580,12 +624,9 @@ pub fn facts(core: &Core, project: &str, goal_card: u64) -> Option<GoalFacts> {
     })
 }
 
-/// Core-only entry point for recording a typed verifier receipt into both the project-wide
-/// ledger and any matching goal card ledgers.
-pub fn record(core: &Core, project: &str, new: NewReceipt) -> VerifierReceipt {
-    let now = epoch_ms();
-    let mut state = core.boards().state.locked();
-    let board = state.made(project);
+/// Appends a signed verifier receipt to both the project-wide ledger and every matched goal card
+/// ledger on `board` without releasing the board lock.
+pub(super) fn push_to_board(board: &mut Board, new: NewReceipt, now: u64) -> VerifierReceipt {
     let mut matched_cards: Vec<u64> = Vec::new();
     if let Some(id) = new.card_id {
         if board.card(id).is_ok() {
@@ -628,22 +669,8 @@ pub fn record(core: &Core, project: &str, new: NewReceipt) -> VerifierReceipt {
     }
     let primary_card = matched_cards.first().copied();
     let primary_agent = new.agents.first().cloned();
-    let draft = VerifierReceipt::signed_typed(
-        0,
-        new.kind,
-        new.tier,
-        new.command.clone(),
-        new.exit_code,
-        new.tree_hash.clone(),
-        new.commit.clone(),
-        primary_agent.clone(),
-        primary_card,
-        new.host_key.clone(),
-        now,
-        new.duration_ms,
-        new.output_excerpt.clone(),
-    );
-    let stored = board.receipts.push(draft);
+    let draft = VerifierReceipt::signed_from(0, &new, primary_agent, primary_card, now);
+    let stored = board.receipts.push(draft.clone());
 
     let mut goal_roots: Vec<u64> = Vec::new();
     for id in &matched_cards {
@@ -656,29 +683,27 @@ pub fn record(core: &Core, project: &str, new: NewReceipt) -> VerifierReceipt {
     }
     for root_id in goal_roots {
         if let Ok(card) = board.card_mut(root_id) {
-            card.goal.ledger_mut().push_typed_receipt(
-                new.kind,
-                new.tier,
-                new.command.clone(),
-                new.exit_code,
-                new.tree_hash.clone(),
-                new.commit.clone(),
-                primary_agent.clone(),
-                primary_card,
-                new.host_key.clone(),
-                new.duration_ms,
-                new.output_excerpt.clone(),
-            );
+            card.goal.ledger_mut().push_verifier_receipt(draft.clone());
             card.updated_at = now;
         }
     }
+    stored
+}
+
+/// Core-only entry point for recording a typed verifier receipt into both the project-wide
+/// ledger and any matching goal card ledgers.
+pub fn record(core: &Core, project: &str, new: NewReceipt) -> VerifierReceipt {
+    let now = epoch_ms();
+    let mut state = core.boards().state.locked();
+    let board = state.made(project);
+    let stored = push_to_board(board, new, now);
     core.boards().save(&mut state, project);
     drop(state);
     core.changed(What::View);
     stored
 }
 
-/// Core-only entry point for recording an unspoofable verifier receipt on a goal card.
+/// Core-only entry point for recording a command-backed verifier receipt on a card.
 #[allow(clippy::too_many_arguments)]
 pub fn record_receipt(
     core: &Core,
@@ -686,7 +711,7 @@ pub fn record_receipt(
     goal_card: u64,
     command: String,
     exit_code: i32,
-    tree_hash: String,
+    subject_hash: String,
     host_key: Option<String>,
     duration_ms: u64,
     output_excerpt: Option<String>,
@@ -698,23 +723,19 @@ pub fn record_receipt(
             .ok_or_else(|| "Project has no board".to_owned())?;
         let _ = board.card(goal_card)?;
     }
-    Ok(record(
-        core,
-        project,
-        NewReceipt {
-            kind: ProofKind::ProjectCheck,
-            tier: RiskTier::Standard,
-            command,
-            exit_code,
-            tree_hash: tree_hash.clone(),
-            commit: (!tree_hash.is_empty()).then_some(tree_hash),
-            agents: Vec::new(),
-            card_id: Some(goal_card),
-            host_key,
-            duration_ms,
-            output_excerpt,
-        },
-    ))
+    let mut new = NewReceipt::command(
+        ProofKind::ProjectCheck,
+        RiskTier::Standard,
+        command,
+        exit_code,
+        subject_hash.clone(),
+    );
+    new.commit = looks_like_git_sha(&subject_hash).then_some(subject_hash);
+    new.card_id = Some(goal_card);
+    new.host_key = host_key;
+    new.duration_ms = duration_ms;
+    new.output_excerpt = output_excerpt;
+    Ok(record(core, project, new))
 }
 
 /// Query receipts for a specific board card (by card id or commits on that card), newest first.
@@ -1017,25 +1038,34 @@ fn badge_label(receipt: &VerifierReceipt, state: ProofState, highest_tier: RiskT
     if state == ProofState::Unverified && highest_tier == RiskTier::High {
         return "high-risk unverified".to_owned();
     }
-    let short = match receipt.kind {
-        ProofKind::LandCheck => "land check",
-        ProofKind::RustCheck => "cargo check",
-        ProofKind::ProjectCheck => "project check",
-        ProofKind::Ci => "CI",
-        ProofKind::ProcessCheck => "check",
-        ProofKind::VisualCheck => "visual check",
-        ProofKind::FastPath => "fast-path",
-        ProofKind::DeterministicCheck => "check",
-        ProofKind::RubricGrade => "rubric grade",
-        ProofKind::PolicyCheck => "policy check",
-        ProofKind::HumanSignoff => "sign-off",
-        ProofKind::Unknown => "check",
-    };
+    let custom_label = matches!(
+        receipt.kind,
+        ProofKind::DeterministicCheck
+            | ProofKind::PolicyCheck
+            | ProofKind::RubricGrade
+            | ProofKind::HumanSignoff
+            | ProofKind::ProjectCheck
+            | ProofKind::BuildCheck
+    )
+    .then(|| {
+        receipt
+            .label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.contains('\n') && s.chars().count() <= 32)
+    })
+    .flatten();
+    let short = custom_label.unwrap_or_else(|| receipt.kind.default_label());
     match state {
-        ProofState::Verified => short.to_owned(),
-        ProofState::Failed => format!("{short} failed"),
+        ProofState::Verified | ProofState::Unknown => short.to_owned(),
+        ProofState::Failed => {
+            if short.to_ascii_lowercase().ends_with("failed") {
+                short.to_owned()
+            } else {
+                format!("{short} failed")
+            }
+        }
         ProofState::Unverified => "unverified".to_owned(),
-        ProofState::Unknown => short.to_owned(),
     }
 }
 
@@ -1121,28 +1151,304 @@ pub fn check_budget(core: &Core, project: &str, goal_card: u64) -> Result<(), St
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn receipt_signature(
-    id: u64,
-    kind: ProofKind,
-    tier: RiskTier,
-    command: &str,
-    exit_code: i32,
-    tree_hash: &str,
-    host_key: Option<&str>,
-    ran_at: u64,
-) -> String {
-    let material = format!(
-        "verifier|{id}|{}|{}|{command}|{exit_code}|{tree_hash}|{}|{ran_at}",
-        kind.as_str(),
-        tier.as_str(),
-        host_key.unwrap_or("local")
-    );
-    let digest = Sha256::digest(material.as_bytes());
-    let mut out = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut out, "{byte:02x}");
+fn receipt_signature(receipt: &VerifierReceipt) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"sikemux-verifier-receipt-v2\0");
+    hasher.update(receipt.id.to_le_bytes());
+    hasher.update(receipt.kind.as_str().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(receipt.tier.as_str().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(receipt.label.as_deref().unwrap_or("").as_bytes());
+    hasher.update(b"\0");
+    hasher.update(receipt.command.as_bytes());
+    hasher.update(b"\0");
+    match receipt.exit_code {
+        Some(code) => {
+            hasher.update([1u8]);
+            hasher.update(code.to_le_bytes());
+        }
+        None => hasher.update([0u8]),
     }
-    out
+    hasher.update([u8::from(receipt.passed)]);
+    hasher.update(receipt.subject_hash.as_bytes());
+    hasher.update(b"\0");
+    hasher.update((receipt.artifact_refs.len() as u64).to_le_bytes());
+    for artifact in &receipt.artifact_refs {
+        hasher.update((artifact.len() as u64).to_le_bytes());
+        hasher.update(artifact.as_bytes());
+    }
+    hasher.update([u8::from(receipt.fresh_context)]);
+    hasher.update(receipt.verifier_actor.as_deref().unwrap_or("").as_bytes());
+    hasher.update(b"\0");
+    match receipt.grade_receipt_id {
+        Some(grade_id) => {
+            hasher.update([1u8]);
+            hasher.update(grade_id.to_le_bytes());
+        }
+        None => hasher.update([0u8]),
+    }
+    hasher.update(receipt.host_key.as_deref().unwrap_or("local").as_bytes());
+    hasher.update(b"\0");
+    hasher.update(receipt.ran_at.to_le_bytes());
+    hex_lower(&hasher.finalize())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sikemux_view::work::{WorkLifecycle, WorkTrustTier};
+
+    fn test_card(id: u64, title: &str) -> Card {
+        Card {
+            id,
+            title: title.to_owned(),
+            details: String::new(),
+            acceptance: String::new(),
+            status: CardStatus::Open,
+            owner: None,
+            parent: None,
+            depends_on: Vec::new(),
+            created_by: None,
+            team: None,
+            result: None,
+            ticket: None,
+            trigger: None,
+            fired_on: None,
+            about: None,
+            ci: Vec::new(),
+            thought_dump: None,
+            arrivals: Vec::new(),
+            recordings: Vec::new(),
+            goal: super::super::goal::Goal::default(),
+            at: 100,
+            updated_at: 100,
+            acted_at: 100,
+            dropped: None,
+            opened_at: None,
+            checked: None,
+            commits: Vec::new(),
+            pulls: Vec::new(),
+            asked: None,
+            group: None,
+            stage: None,
+            trust_tier: WorkTrustTier::Internal,
+            external_blocker: None,
+            baton_history: Vec::new(),
+            active_asks: Vec::new(),
+            status_before_ask: None,
+            lifecycle: WorkLifecycle::Finite,
+            standing: None,
+            subject_keys: Vec::new(),
+            quiet_noop: false,
+        }
+    }
+
+    #[test]
+    fn org_native_fresh_context_receipts_round_trip_and_reject_tampering() {
+        let msa_digest = content_digest(&[(
+            "vendor-msa.md",
+            b"# MSA\nLimitation of Liability: 12 months.\nConfidentiality: mutual.\n",
+        )]);
+        assert!(msa_digest.starts_with("sha256:"));
+        assert_ne!(
+            msa_digest,
+            content_digest(&[("vendor-msa.md", b"# MSA\nModified draft.\n")])
+        );
+
+        let mut spec = NewReceipt::org(
+            ProofKind::RubricGrade,
+            RiskTier::High,
+            "MSA legal rubric",
+            true,
+            msa_digest.clone(),
+        );
+        spec.artifact_refs = vec!["vendor-msa.md".to_owned()];
+        spec.verifier_actor = Some("claude-opus-4-6".to_owned());
+        spec.grade_receipt_id = Some(7);
+        spec.host_key = Some("host-org-1".to_owned());
+        spec.output_excerpt = Some("pass (4/4 criteria, 96% confidence)".to_owned());
+
+        let receipt = VerifierReceipt::signed_from(
+            1,
+            &spec,
+            Some("agent-legal".to_owned()),
+            Some(42),
+            1_700_000_001_000,
+        );
+        assert!(receipt.verify_signature());
+        assert!(receipt.fresh_context);
+        assert!(receipt.exit_code.is_none());
+        assert!(receipt.command.is_empty());
+        assert!(receipt.commit.is_none());
+        assert_eq!(receipt.display_subject(), "MSA legal rubric");
+        assert!(!receipt.matches_commit("sha256:0000"));
+
+        // Non-code receipt JSON omits command, exitCode, and commit.
+        let json = serde_json::to_value(&receipt).unwrap();
+        assert!(json.get("command").is_none());
+        assert!(json.get("exitCode").is_none());
+        assert!(json.get("commit").is_none());
+        assert_eq!(json["freshContext"], true);
+        assert_eq!(json["verifierActor"], "claude-opus-4-6");
+        assert_eq!(json["gradeReceiptId"], 7);
+        assert_eq!(json["subjectHash"], msa_digest);
+        assert_eq!(json["artifactRefs"], serde_json::json!(["vendor-msa.md"]));
+
+        // Round-trip preserves signature validity.
+        let decoded: VerifierReceipt = serde_json::from_value(json).unwrap();
+        assert_eq!(decoded, receipt);
+        assert!(decoded.verify_signature());
+
+        // Tampering with any org provenance or outcome field breaks signature verification.
+        let mut flipped_pass = decoded.clone();
+        flipped_pass.passed = false;
+        assert!(!flipped_pass.verify_signature());
+
+        let mut flipped_fresh = decoded.clone();
+        flipped_fresh.fresh_context = false;
+        assert!(!flipped_fresh.verify_signature());
+
+        let mut swapped_actor = decoded.clone();
+        swapped_actor.verifier_actor = Some("self-executor".to_owned());
+        assert!(!swapped_actor.verify_signature());
+
+        let mut swapped_digest = decoded.clone();
+        swapped_digest.subject_hash = "sha256:deadbeef".to_owned();
+        assert!(!swapped_digest.verify_signature());
+
+        let mut swapped_artifacts = decoded.clone();
+        swapped_artifacts
+            .artifact_refs
+            .push("unverified.pdf".to_owned());
+        assert!(!swapped_artifacts.verify_signature());
+    }
+
+    #[test]
+    fn software_command_receipts_round_trip_and_use_domain_agnostic_build_label() {
+        let mut pass_spec = NewReceipt::command(
+            ProofKind::BuildCheck,
+            RiskTier::Standard,
+            "pnpm check".to_owned(),
+            0,
+            "abc1234567890".to_owned(),
+        );
+        pass_spec.commit = Some("abc1234567890".to_owned());
+        pass_spec.host_key = Some("host-dev".to_owned());
+
+        let pass = VerifierReceipt::signed_from(
+            1,
+            &pass_spec,
+            Some("agent-eng".to_owned()),
+            Some(9),
+            1_700_000_002_000,
+        );
+        assert!(pass.verify_signature());
+        assert!(pass.fresh_context);
+        assert_eq!(pass.exit_code, Some(0));
+        assert!(pass.passed);
+        assert!(pass.matches_commit("abc1234"));
+        assert!(pass.matches_commit("abc1234567890"));
+        assert_eq!(pass.display_subject(), "pnpm check");
+        assert_eq!(
+            badge_label(&pass, ProofState::Verified, RiskTier::Standard),
+            "build check"
+        );
+
+        let wire = serde_json::to_string(&pass).unwrap();
+        let decoded: VerifierReceipt = serde_json::from_str(&wire).unwrap();
+        assert_eq!(decoded, pass);
+        assert!(decoded.verify_signature());
+
+        // Claiming passed=true with non-zero exit_code fails verification.
+        let mut forged = decoded;
+        forged.exit_code = Some(1);
+        assert!(!forged.verify_signature());
+
+        // Failing build check never hardcodes "cargo check".
+        let fail_spec = NewReceipt::command(
+            ProofKind::BuildCheck,
+            RiskTier::Standard,
+            "go test ./...".to_owned(),
+            1,
+            "def4567890".to_owned(),
+        );
+        let fail = VerifierReceipt::signed_from(2, &fail_spec, None, Some(9), 1_700_000_003_000);
+        assert!(fail.verify_signature());
+        assert!(!fail.passed);
+        assert_eq!(
+            badge_label(&fail, ProofState::Failed, RiskTier::Standard),
+            "build check failed"
+        );
+    }
+
+    #[test]
+    fn non_code_board_card_badge_tracks_org_checks_escalation_and_human_signoff() {
+        let mut board = Board::default();
+        board
+            .cards
+            .push(test_card(10, "Q4 Operating Budget Reconciliation"));
+
+        let csv_hash = content_digest(&[("q4-budget.csv", b"dept,total\nOps,55000\n")]);
+        let mut fin_check = NewReceipt::org(
+            ProofKind::DeterministicCheck,
+            RiskTier::Standard,
+            "Q4 ledger balance",
+            true,
+            csv_hash.clone(),
+        );
+        fin_check.card_id = Some(10);
+        fin_check.artifact_refs = vec!["q4-budget.csv".to_owned()];
+        fin_check.verifier_actor = Some("deterministic".to_owned());
+        push_to_board(&mut board, fin_check, 1_000);
+
+        let badge = badge_for_card(&board, board.card(10).unwrap()).expect("finance badge");
+        assert_eq!(badge.state, ProofState::Verified);
+        assert_eq!(badge.kind, ProofKind::DeterministicCheck);
+        assert_eq!(badge.label, "Q4 ledger balance");
+        assert_eq!(badge.passed, 1);
+        assert_eq!(badge.failed, 0);
+        assert!(badge.commit.is_none());
+
+        // High-risk escalation from cross-lab judge marks card failed until human sign-off.
+        let mut escalated = NewReceipt::org(
+            ProofKind::RubricGrade,
+            RiskTier::High,
+            "rubric grade",
+            false,
+            csv_hash.clone(),
+        );
+        escalated.card_id = Some(10);
+        escalated.verifier_actor = Some("claude-opus-4-6".to_owned());
+        push_to_board(&mut board, escalated, 2_000);
+
+        let badge_escalated =
+            badge_for_card(&board, board.card(10).unwrap()).expect("escalated badge");
+        assert_eq!(badge_escalated.state, ProofState::Failed);
+        assert_eq!(badge_escalated.tier, RiskTier::High);
+        assert_eq!(badge_escalated.label, "rubric grade failed");
+        assert_eq!(badge_escalated.passed, 1);
+        assert_eq!(badge_escalated.failed, 1);
+
+        // Human sign-off supersedes escalation cleanly on the non-git card.
+        let mut signoff = NewReceipt::org(
+            ProofKind::HumanSignoff,
+            RiskTier::High,
+            "CFO sign-off",
+            true,
+            csv_hash,
+        );
+        signoff.card_id = Some(10);
+        signoff.verifier_actor = Some("human:cfo".to_owned());
+        push_to_board(&mut board, signoff, 3_000);
+
+        let badge_signed = badge_for_card(&board, board.card(10).unwrap()).expect("sign-off badge");
+        assert_eq!(badge_signed.state, ProofState::Verified);
+        assert_eq!(badge_signed.kind, ProofKind::HumanSignoff);
+        assert_eq!(badge_signed.tier, RiskTier::High);
+        assert_eq!(badge_signed.label, "CFO sign-off");
+        assert_eq!(badge_signed.passed, 2);
+        assert_eq!(badge_signed.failed, 1);
+        assert!(badge_signed.commit.is_none());
+    }
 }
