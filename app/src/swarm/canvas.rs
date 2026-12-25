@@ -742,7 +742,7 @@ impl Words {
         let size = ((TEXT_XS * zoom * 2.).round() / 2.).clamp(TEXT_3XS_H, 14.);
         Words {
             name: lens || zoom >= 0.5 || dot.radius > 17.,
-            title: lens || zoom >= 0.7,
+            title: lens || zoom >= 0.85,
             line: lens || zoom >= 1.3,
             size,
             wide: (2. * HALF_WIDE * zoom - 8.).clamp(76., 260.),
@@ -1115,8 +1115,21 @@ pub fn map(bench: &Workbench, view: &SwarmSafetyView, cx: &mut Context<Workbench
                 radius: 0.,
                 name: (0., 0.),
             };
-            let middle = Curve::between(end(a), end(b), -26. * camera.zoom).at(0.5);
-            clash_label(&link.label, middle, DIMMED + (1. - DIMMED) * link.lit, &t)
+            let curve = Curve::between(end(a), end(b), -26. * camera.zoom);
+            let covered = |(x, y): Pair| {
+                (map.dots.iter().enumerate()).any(|(at, dot)| {
+                    let (to, radius) = (camera.on(map.disc(at)), dot.radius * camera.zoom);
+                    let words = Words::at(camera.zoom, dot, false);
+                    (x - to.0).abs() < radius + 30.
+                        && (to.1 - radius - 9.0..to.1 + radius + words.tall() + 9.).contains(&y)
+                })
+            };
+            // In the middle of its line, or a little along it when an agent is there.
+            let place = ([0.5, 0.42, 0.58, 0.34, 0.66].into_iter())
+                .map(|along| curve.at(along))
+                .find(|place| !covered(*place))
+                .unwrap_or_else(|| curve.at(0.5));
+            clash_label(&link.label, place, DIMMED + (1. - DIMMED) * link.lit, &t)
         })
         .collect();
     let peek = (map.chosen.as_deref())

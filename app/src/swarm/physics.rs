@@ -18,8 +18,8 @@ const CONTACT: f32 = 6.0e6;
 const SPRING: f32 = 26.;
 const CENTRE: f32 = 1.6;
 /// How near an agent may sit to a line between two others, and how hard it is moved off one.
-const OFF_LINE: f32 = 62.;
-const ASIDE: f32 = 3200.;
+const OFF_LINE: f32 = 75.;
+const ASIDE: f32 = 16_000.;
 /// How hard a host's agents keep together, and two hosts' frames keep apart.
 const GATHER: f32 = 3.;
 const FRAMES_APART: f32 = 3.0e7;
@@ -35,6 +35,8 @@ const QUIET_BEATS: u8 = 10;
 const SETTLES_IN: usize = 1500;
 const SETTLE_WORK: usize = 60_000;
 
+/// How far out from its lead each round of workers starts.
+const RING: f32 = 200.;
 /// Turning each new worker by this much more round its lead never puts two on one line.
 const GOLDEN: f32 = 2.399_963;
 
@@ -184,7 +186,93 @@ impl Physics {
             .collect();
         self.pulls = pulls;
         self.hosts = hosts;
+        if !self.laid_out {
+            self.fan_out();
+        }
         self.wake();
+    }
+
+    /// Starts a new map untangled: each lead's workers fan out from it, each with a share of the
+    /// turn for how many are under it, and the biggest teams sit nearest the middle.
+    fn fan_out(&mut self) {
+        let count = self.bodies.len();
+        // On another host than its lead, an agent starts a team of its own there.
+        let lead_of: Vec<Option<usize>> = (self.bodies.iter())
+            .map(|body| {
+                (body.node.lead).filter(|lead| {
+                    (self.bodies.get(*lead)).is_some_and(|l| l.node.host == body.node.host)
+                })
+            })
+            .collect();
+        let under = |lead: usize| {
+            (lead_of.iter().enumerate())
+                .filter(move |(_, of)| **of == Some(lead))
+                .map(|(at, _)| at)
+        };
+        let mut next_host = 0.;
+        for host in 0..self.hosts {
+            let mut teams: Vec<Vec<(usize, Pair)>> = Vec::new();
+            for top in 0..count {
+                let here = self.bodies.get(top).is_some_and(|b| b.node.host == host);
+                if !here || lead_of.get(top) != Some(&None) {
+                    continue;
+                }
+                let mut order = vec![(top, 0usize)];
+                let mut seen = 0;
+                while let Some(&(at, deep)) = order.get(seen) {
+                    seen += 1;
+                    order.extend(under(at).map(|worker| (worker, deep + 1)));
+                }
+                let mut ends = vec![0f32; count];
+                for &(at, _) in order.iter().rev() {
+                    let below: f32 = under(at).filter_map(|w| ends.get(w)).sum();
+                    if let Some(ends) = ends.get_mut(at) {
+                        *ends = below.max(1.);
+                    }
+                }
+                let mut turns = vec![(0f32, std::f32::consts::TAU); count];
+                let mut team = Vec::new();
+                for (at, deep) in order {
+                    let (from, share) = turns.get(at).copied().unwrap_or_default();
+                    let (turn, out) = (from + share / 2., deep as f32 * RING);
+                    team.push((at, (turn.cos() * out, turn.sin() * out)));
+                    let each = share / ends.get(at).copied().unwrap_or(1.);
+                    let mut from = from;
+                    for worker in under(at) {
+                        let share = each * ends.get(worker).copied().unwrap_or(1.);
+                        if let Some(turn) = turns.get_mut(worker) {
+                            *turn = (from, share);
+                        }
+                        from += share;
+                    }
+                }
+                teams.push(team);
+            }
+            teams.sort_by_key(|team| std::cmp::Reverse(team.len()));
+            let reach = |team: &[(usize, Pair)]| {
+                (team.iter()).fold(0f32, |far, (_, (x, y))| far.max(x.hypot(*y))) + RING / 2.
+            };
+            let first = teams.first().map_or(0., |team| reach(team));
+            let mut taken = first * first;
+            let mut places: Vec<(usize, Pair)> = Vec::new();
+            for (at, team) in teams.iter().enumerate() {
+                let turn = at as f32 * GOLDEN;
+                let room = reach(team);
+                let out = if at == 0 { 0. } else { taken.sqrt() + room };
+                taken += if at == 0 { 0. } else { 2. * room * room };
+                let middle = (turn.cos() * out, turn.sin() * out);
+                places
+                    .extend((team.iter()).map(|(at, (x, y))| (*at, (middle.0 + x, middle.1 + y))));
+            }
+            let half = (places.iter()).fold(0f32, |far, (_, (x, _))| far.max(x.abs())) + RING / 2.;
+            next_host += half;
+            for (at, (x, y)) in places {
+                if let Some(body) = self.bodies.get_mut(at) {
+                    body.at = (next_host + x, y / self.wide);
+                }
+            }
+            next_host += half;
+        }
     }
 
     pub fn group(&mut self, by_host: bool) {
