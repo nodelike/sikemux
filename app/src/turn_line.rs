@@ -73,7 +73,10 @@ pub fn said(turn: &TurnState, maker: &str, now: u64) -> Option<Said> {
                     agents: Vec::new(),
                 });
             };
-            let mut parts = vec![changed(done.changes).to_owned()];
+            let mut parts: Vec<String> = changed(done.changes)
+                .map(str::to_owned)
+                .into_iter()
+                .collect();
             if done.changes != WorkAt::None {
                 match (done.checks, done.tests) {
                     (ChecksStand::Pass, Some(tests)) => {
@@ -318,15 +321,16 @@ pub fn about(ms: u64) -> String {
     t!("about {minutes} min", minutes = ms.div_ceil(60_000).max(1))
 }
 
-fn changed(changes: WorkAt) -> &'static str {
-    match changes {
-        WorkAt::None | WorkAt::Unknown => t!("no changes"),
+fn changed(changes: WorkAt) -> Option<&'static str> {
+    Some(match changes {
+        WorkAt::None => t!("no changes"),
         WorkAt::Uncommitted => t!("uncommitted"),
         WorkAt::Committed => t!("committed"),
         WorkAt::Landed => t!("landed"),
         WorkAt::Staged => t!("on staging"),
         WorkAt::Shipped => t!("shipped"),
-    }
+        WorkAt::Unknown => return None,
+    })
 }
 
 /// The words on a step's button.
@@ -578,4 +582,52 @@ fn header_fact(said: &Said, key: SharedString, cx: &App) -> Div {
             fact.child(ui::icon(Icon::Hourglass, 12.).text_color(t.cmd))
         })
         .child(words(said, key, TEXT_XS_H, 1, false, None, cx))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sikemux_view::turn::TurnDone;
+
+    fn done_turn(changes: WorkAt, checks: ChecksStand) -> TurnState {
+        TurnState {
+            state: TurnPhase::Done,
+            since: 1,
+            on: None,
+            wait: None,
+            call: None,
+            done: Some(TurnDone {
+                changes,
+                checks,
+                tests: None,
+                healthy: None,
+                next: Vec::new(),
+                proof: None,
+            }),
+            stopped: None,
+            failed: None,
+            seen: false,
+        }
+    }
+
+    #[test]
+    fn done_with_unknown_changes_omits_no_changes() {
+        let turn = done_turn(WorkAt::Unknown, ChecksStand::NotChecked);
+        let shown = said(&turn, "Claude", 0).expect("done line");
+        assert_eq!(shown.word, "Done");
+        assert!(shown.parts.is_empty(), "{:?}", shown.parts);
+
+        let checked = done_turn(WorkAt::Unknown, ChecksStand::Pass);
+        let shown = said(&checked, "Claude", 0).expect("done line");
+        assert_eq!(shown.word, "Done");
+        assert_eq!(shown.parts, vec![SharedString::from("checks pass")]);
+    }
+
+    #[test]
+    fn done_with_no_changes_still_says_no_changes() {
+        let turn = done_turn(WorkAt::None, ChecksStand::NotChecked);
+        let shown = said(&turn, "Claude", 0).expect("done line");
+        assert_eq!(shown.word, "Done");
+        assert_eq!(shown.parts, vec![SharedString::from("no changes")]);
+    }
 }
