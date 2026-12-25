@@ -96,7 +96,6 @@ mod syntax;
 mod tabs;
 mod task_list;
 mod task_share;
-mod task_sheet;
 mod tasks;
 mod team_presence;
 pub mod terminal;

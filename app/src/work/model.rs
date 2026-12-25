@@ -13,17 +13,35 @@ use sikemux_view::work::{
     WorkTrustTier,
 };
 
-/// Who held a Work, as the surface names them: never an agent's name or harness.
+/// Who held a Work, as the list names them: never an agent's name or harness.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Holder {
     You,
     Person(String),
+    /// A teammate, through agents of their own.
+    PersonsAgents(String),
     Agents,
+}
+
+impl Holder {
+    /// Who answers for it: a teammate and their own agents are one side.
+    fn side(&self) -> Option<&str> {
+        match self {
+            Self::Person(name) | Self::PersonsAgents(name) => Some(name),
+            Self::You | Self::Agents => None,
+        }
+    }
+
+    fn same_side(&self, other: &Self) -> bool {
+        self == other || self.side().is_some_and(|side| Some(side) == other.side())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct BatonHop {
     pub who: Holder,
+    /// The agent that did it, by bare name: one of ours, or the teammate's own.
+    pub agent: Option<String>,
     pub at: u64,
     pub note: Option<String>,
     /// The org's own groups it passed from and to, when it has any.
@@ -68,6 +86,7 @@ pub(crate) enum With {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Event {
     pub who: Holder,
+    pub agent: Option<String>,
     pub at: u64,
     pub note: Option<String>,
     pub handoff: Option<Handoff>,
@@ -77,6 +96,7 @@ pub(crate) struct Event {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Handoff {
     pub from: Holder,
+    pub from_agent: Option<String>,
     pub held: u64,
     pub from_group: Option<String>,
     pub to_group: Option<String>,
@@ -123,14 +143,19 @@ pub(crate) struct WorkItem {
     pub since: u64,
     /// The core's one line on where it stands.
     pub line: String,
+    /// What was asked for, as the stream carries it: cut short, on one line.
+    pub request: Option<String>,
     /// Why it is here, when the asker said more than the line.
     pub context: Option<String>,
     /// The question put to the person, while one waits.
     pub ask: Option<String>,
     pub requester: Holder,
+    /// The agent that filed it, by bare name.
+    pub requester_agent: Option<String>,
     /// Who answers for it, when the core names someone.
     pub owner: Option<Holder>,
-    /// The agent that has it, by name: never drawn, but a search finds the Work by it.
+    /// The agent that has it, by bare name: only the memo says it, but a search finds the Work
+    /// by it.
     pub owner_agent: Option<String>,
     pub group: Option<String>,
     pub stage: Option<String>,
@@ -190,6 +215,13 @@ impl WorkItem {
         if let (WorkState::WithOthers, Some(owner)) = (self.state, &self.owner) {
             return Some((With::Holder(owner.clone()), self.since));
         }
+        if let (WorkState::Running, Some(owner)) = (self.state, &self.owner) {
+            let since = (self.trail.iter().rev())
+                .take_while(|hop| hop.who == *owner && hop.agent == self.owner_agent)
+                .last()
+                .map_or(self.since, |hop| hop.at);
+            return Some((With::Holder(owner.clone()), since));
+        }
         if let Some(last) = self.trail.last() {
             let since = (self.trail.iter().rev())
                 .take_while(|hop| hop.who == last.who)
@@ -201,11 +233,29 @@ impl WorkItem {
         Some((With::Holder(holder), self.since))
     }
 
+    /// The agent behind [`Self::with`]'s holder, by bare name.
+    pub(crate) fn with_agent(&self) -> Option<&str> {
+        let (With::Holder(holder), _) = self.with()? else {
+            return None;
+        };
+        if self.owner.as_ref() == Some(&holder) {
+            return self.owner_agent.as_deref();
+        }
+        (self.trail.last())
+            .filter(|hop| hop.who == holder)
+            .and_then(|hop| hop.agent.as_deref())
+    }
+
+    /// Nobody has it, so there is no one to watch, open or steer.
+    pub(crate) fn unowned(&self) -> bool {
+        (self.internal_wait.as_ref()).is_some_and(|wait| wait.kind == InternalWaitKind::Unassigned)
+    }
+
     /// Who finished it, once it is done.
-    pub(crate) fn finisher(&self) -> Option<&Holder> {
+    pub(crate) fn finisher(&self) -> Option<(&Holder, Option<&str>)> {
         (self.trail.last())
             .filter(|_| self.state == WorkState::Done)
-            .map(|hop| &hop.who)
+            .map(|hop| (&hop.who, hop.agent.as_deref()))
     }
 
     /// How many times it changed hands or moved between org groups.
@@ -222,7 +272,8 @@ impl WorkItem {
             .chain(self.trail.iter().map(|hop| &hop.who))
             .chain(self.owner.iter());
         for who in all {
-            if Some(who) != besides && !seen.contains(who) {
+            let known = besides.into_iter().chain(&seen);
+            if !known.into_iter().any(|held| held.same_side(who)) {
                 seen.push(who.clone());
             }
         }
@@ -242,6 +293,7 @@ impl WorkItem {
                     held_since = hop.at;
                     Handoff {
                         from: before.who.clone(),
+                        from_agent: before.agent.clone(),
                         held: hop.at.saturating_sub(start),
                         from_group: hop.from.clone(),
                         to_group: hop.to.clone(),
@@ -250,6 +302,7 @@ impl WorkItem {
                 });
             events.push(Event {
                 who: hop.who.clone(),
+                agent: hop.agent.clone(),
                 at: hop.at,
                 note: hop.note.clone(),
                 handoff,
@@ -262,7 +315,7 @@ impl WorkItem {
 }
 
 fn is_handoff(before: &BatonHop, hop: &BatonHop) -> bool {
-    before.who != hop.who
+    !before.who.same_side(&hop.who)
         || matches!(
             (hop.from.as_deref(), hop.to.as_deref()),
             (Some(from), Some(to)) if from != to
@@ -356,8 +409,12 @@ fn of_item(
     let trail = (item.baton_history.iter())
         .map(|hop| BatonHop {
             who: holder_of(&hop.actor, hop.agent),
+            agent: match hop.agent {
+                true => agent_name(&hop.actor),
+                false => hop.through.as_deref().and_then(agent_name),
+            },
             at: hop.at,
-            note: Some(hop.summary.clone()).filter(|words| !words.trim().is_empty()),
+            note: hop_note(&hop.summary, hop.through.as_deref()),
             from: hop.from_group.clone(),
             to: hop.to_group.clone(),
         })
@@ -382,14 +439,25 @@ fn of_item(
         production: item.trust_tier == WorkTrustTier::Production,
         since: item.updated_at,
         line: item.one_line_summary.clone(),
-        context: call.and_then(context_of).or_else(|| item.details.clone()),
+        request: item.details.clone().filter(|_| item.task_id.is_some()),
+        context: (call.and_then(context_of))
+            .or_else(|| item.details.clone().filter(|_| item.task_id.is_none())),
         ask: (call.filter(|_| item.state == WorkState::NeedsYou)).map(|call| call.question.clone()),
         requester: (item.requester.as_deref())
             .map_or(Holder::You, |name| holder_of(name, item.requester_agent)),
+        requester_agent: (item.requester.as_deref())
+            .filter(|_| item.requester_agent)
+            .and_then(agent_name),
         owner: (item.owner.as_deref())
             .filter(|name| !name.trim().is_empty())
-            .map(|name| holder_of(name, item.owner_agent)),
-        owner_agent: (item.owner.clone()).filter(|_| item.owner_agent),
+            .map(|name| match holder_of(name, item.owner_agent) {
+                Holder::Person(name) if item.owner_through.is_some() => Holder::PersonsAgents(name),
+                holder => holder,
+            }),
+        owner_agent: match item.owner_agent {
+            true => item.owner.as_deref().and_then(agent_name),
+            false => item.owner_through.as_deref().and_then(agent_name),
+        },
         group: item.group.clone(),
         stage: item.stage.clone(),
         choices: (item.quick_actions.iter())
@@ -430,6 +498,41 @@ fn holder_of(name: &str, agent: bool) -> Holder {
         "You" => Holder::You,
         bare => Holder::Person(shown_name(bare)),
     }
+}
+
+/// An agent's own name, or none when the core could only say it was one of them.
+fn agent_name(name: &str) -> Option<String> {
+    let bare = name.trim().trim_start_matches('@');
+    (!bare.is_empty() && bare != "Agents").then(|| bare.to_owned())
+}
+
+/// What a hop did. The core's words for a teammate's hop open with their agent, which the line
+/// already names.
+fn hop_note(summary: &str, through: Option<&str>) -> Option<String> {
+    let summary = summary.trim();
+    let named = through.map(|name| format!("@{}", name.trim_start_matches('@')));
+    let told = match summary.split_once(" · ") {
+        Some((who, rest)) if named.as_deref().is_some_and(|name| opens_with(who, name)) => rest,
+        None if named
+            .as_deref()
+            .is_some_and(|name| opens_with(summary, name)) =>
+        {
+            ""
+        }
+        _ => summary,
+    };
+    match (told.is_empty(), summary.is_empty()) {
+        (false, _) => Some(told.to_owned()),
+        (true, false) => Some(t!("Picked up work").to_owned()),
+        (true, true) => None,
+    }
+}
+
+/// Whether `label` is only the agent `name`, with or without its harness in brackets.
+fn opens_with(label: &str, name: &str) -> bool {
+    label
+        .strip_prefix(name)
+        .is_some_and(|rest| rest.is_empty() || (rest.starts_with(" (") && rest.ends_with(')')))
 }
 
 /// A name fit for a row: an address keeps only what comes before its `@`.
@@ -485,9 +588,11 @@ fn snoozed(from: &Sources) -> Vec<WorkItem> {
                 production: call.action.is_some(),
                 since: call.raised_at,
                 line: call.question.clone(),
+                request: None,
                 context: context_of(call),
                 ask: Some(call.question.clone()),
                 requester: requester.clone(),
+                requester_agent: None,
                 owner: None,
                 owner_agent: None,
                 group: None,
@@ -498,6 +603,7 @@ fn snoozed(from: &Sources) -> Vec<WorkItem> {
                 outputs: Vec::new(),
                 trail: vec![BatonHop {
                     who: requester,
+                    agent: None,
                     at: call.raised_at,
                     note: None,
                     from: None,
@@ -542,9 +648,11 @@ fn dropped(from: &Sources) -> Vec<WorkItem> {
                 production: false,
                 since: row.since,
                 line: why.clone().unwrap_or_else(|| t!("Dropped").to_owned()),
+                request: None,
                 context: None,
                 ask: None,
                 requester: Holder::You,
+                requester_agent: None,
                 owner: None,
                 owner_agent: None,
                 group: None,

@@ -11,9 +11,13 @@ use sikemux_view::chat::TriggerWhen;
 use sikemux_view::work::RunOutcome;
 
 use super::model::{Holder, Lifecycle, With, WorkItem, WorkState};
+use crate::agents::rows::AgentRow;
 use crate::icons::Icon;
 use crate::theme::{self, Tokens, SPACE_1, SPACE_1H, SPACE_2};
 use crate::ui;
+
+/// What every project's chief is called.
+const CHIEF: &str = "Chief";
 
 /// The person's own picture, drawn where they hold a Work.
 pub(super) type Me = Option<Arc<Image>>;
@@ -118,7 +122,51 @@ pub(super) fn holder_words(holder: &Holder) -> String {
     match holder {
         Holder::You => t!("You").to_owned(),
         Holder::Person(name) => name.clone(),
+        Holder::PersonsAgents(name) => t!("{person}'s agents", person = name),
         Holder::Agents => t!("Agents").to_owned(),
+    }
+}
+
+/// A holder as the memo says them: an agent by its own name, a teammate's as theirs.
+pub(super) fn named_words(holder: &Holder, agent: Option<&str>) -> String {
+    match (holder, agent) {
+        (Holder::Agents, Some(agent)) => format!("@{agent}"),
+        (Holder::Person(person) | Holder::PersonsAgents(person), Some(agent)) => {
+            t!("{person}'s @{agent}", person = person, agent = agent)
+        }
+        _ => holder_words(holder),
+    }
+}
+
+/// Everyone whose own face the memo can draw.
+#[derive(Default)]
+pub(super) struct Faces {
+    pub me: Me,
+    /// The project's open agents.
+    pub agents: Vec<AgentRow>,
+}
+
+/// A holder's face in the memo: a named agent's own, or the Sikemux mark for a chief.
+pub(super) fn named_face(
+    holder: &Holder,
+    agent: Option<&str>,
+    size: f32,
+    faces: &Faces,
+    cx: &App,
+) -> Div {
+    let marked = |mark: AnyElement| disc(size, Tokens::get(cx)).child(mark);
+    match (holder, agent) {
+        (Holder::Agents, Some(agent)) => {
+            let row = (faces.agents.iter()).find(|row| row.name.as_deref() == Some(agent));
+            match row {
+                Some(row) if row.chief || row.face.is_some() => marked(row.mark(size, cx)),
+                None if agent == CHIEF => marked(ui::chief_mark(size)),
+                _ => face(holder, size, &faces.me, cx),
+            }
+        }
+        (Holder::Person(_) | Holder::PersonsAgents(_), Some(CHIEF)) => marked(ui::chief_mark(size)),
+        (Holder::Person(_), Some(_)) => face(&Holder::Agents, size, &faces.me, cx),
+        _ => face(holder, size, &faces.me, cx),
     }
 }
 
@@ -149,7 +197,7 @@ pub(super) fn face(holder: &Holder, size: f32, me: &Me, cx: &App) -> Div {
                 .child(ui::icon(Icon::User, size * 0.56).text_color(t.text_secondary)),
         },
         Holder::Person(name) => ui::initials(name, name, size, cx),
-        Holder::Agents => disc(size, t)
+        Holder::Agents | Holder::PersonsAgents(_) => disc(size, t)
             .bg(t.accent.opacity(0.16))
             .child(ui::icon(Icon::Agent, size * 0.6).text_color(t.accent)),
     }
@@ -164,12 +212,17 @@ pub(super) fn with_face(with: &With, size: f32, me: &Me, cx: &App) -> Div {
         With::Outside { hint, .. } => brand(hint).unwrap_or(Icon::Globe),
         With::Check { hint, .. } => brand(hint).unwrap_or(Icon::Timer),
         With::Work(_) => Icon::Link,
-        With::Nobody => Icon::User,
+        With::Nobody => {
+            return disc(size, t)
+                .bg(gpui_kit::transparent_black())
+                .border_1()
+                .border_dashed()
+                .border_color(t.text_tertiary)
+        }
     };
     disc(size, t)
         .border_1()
         .border_color(t.line)
-        .when(matches!(with, With::Nobody), |it| it.border_dashed())
         .child(ui::picture(glyph, size * 0.58, t.text_secondary))
 }
 

@@ -1261,7 +1261,7 @@ const MORE: f32 = 32.;
 
 /// Up to two lines of words, with what they name as the chat's chips. Words of the item `key` whose
 /// pills run past the two lines end on a count of them, worked out once they are laid out.
-pub(crate) fn sentence(
+fn sentence(
     key: Option<&str>,
     pieces: &[Piece],
     bench: &Workbench,
