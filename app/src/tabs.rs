@@ -905,7 +905,7 @@ pub fn shows(tab: &LayoutTab, kind: PaneKind) -> Option<&String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -953,7 +953,7 @@ mod tests {
         (link, updates, asked)
     }
 
-    fn view_with_project() -> DeviceView {
+    pub(crate) fn view_with_project() -> DeviceView {
         let mut workspace = sikemux_view::workspace::Workspace::default();
         workspace.projects.push(
             serde_json::from_value(json!({
