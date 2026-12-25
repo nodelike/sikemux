@@ -147,6 +147,9 @@ impl World {
         let recorded_api = (team.is_some() && account.is_none())
             .then(|| teammates::RecordedApi::start(work))
             .transpose()?;
+        if let Some(api) = &recorded_api {
+            key_for_server(&socket, &api.url)?;
+        }
         let log = std::fs::File::create(work.join("core.log"))?;
         let mut command = core_command(&args.core, &bin);
         command
@@ -1046,6 +1049,19 @@ fn seat_team(folder: &Path, work: &Path, home: &Path, socket: &Path) -> anyhow::
             digest.get(..16).unwrap_or_default()
         )),
     )?;
+    Ok(())
+}
+
+/// Gives the server at `url` the recorded host key: a core keeps one key per server, and drops
+/// the account of a server whose key it does not have.
+fn key_for_server(socket: &Path, url: &str) -> anyhow::Result<()> {
+    let id = sikemux_client::accounts::config::ServerId::from_origin(url)?;
+    let beside = |suffix: String| {
+        let mut path = socket.as_os_str().to_owned();
+        path.push(suffix);
+        path
+    };
+    std::fs::copy(beside(".host".into()), beside(format!(".{id}.host")))?;
     Ok(())
 }
 
