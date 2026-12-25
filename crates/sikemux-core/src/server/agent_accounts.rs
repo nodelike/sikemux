@@ -37,6 +37,7 @@ use crate::flights::{shared, Flights};
 use crate::launch::discovery;
 use sikemux_agents::custom_agents;
 use sikemux_process::sync::Locked;
+use sikemux_view::turn::AccountHold;
 use sikemux_wire::protocol::ChatAccount;
 
 /// The program the account's agent runs as, found afresh.
@@ -1062,30 +1063,43 @@ pub(super) fn mark_signed_out(core: &Core, account: Account) {
     signed_out(core, &account.provider, account.config_path.as_deref());
 }
 
+/// What the provider holds the account for, read off what it said as it refused a turn.
+pub(super) fn hold_said(said: &str) -> AccountHold {
+    let said = said.to_lowercase();
+    let says = |signs: &[&str]| signs.iter().any(|sign| said.contains(sign));
+    if says(&[
+        "validation_required",
+        "verify your account",
+        "confirm this account is yours",
+    ]) {
+        AccountHold::Verification
+    } else if says(&[
+        "subscription_required",
+        "do not have a valid license",
+        "(#3501)",
+    ]) {
+        AccountHold::License
+    } else {
+        AccountHold::Unpaid
+    }
+}
+
 fn payment_refusal_reason(failure: &crate::acp::failure::Failure) -> (&'static str, u64) {
-    let text = format!(
-        "{}\n{}",
-        failure.title,
-        failure.details.as_deref().unwrap_or_default()
-    )
-    .to_lowercase();
-    if failure.verify_at.is_some()
-        || text.contains("validation_required")
-        || text.contains("verify your account")
-        || text.contains("confirm this account is yours")
-    {
-        return (
+    let details = failure.details.as_deref().unwrap_or_default();
+    let hold = match failure.verify_at {
+        Some(_) => AccountHold::Verification,
+        None => hold_said(&format!("{}\n{details}", failure.title)),
+    };
+    match hold {
+        AccountHold::Verification => (
             usage::ACCOUNT_NEEDS_VERIFICATION,
             unpaid::VERIFICATION_HOLD_MS,
-        );
+        ),
+        AccountHold::License => (usage::LICENSE_REQUIRED, unpaid::HOLD_MS),
+        AccountHold::Unpaid | AccountHold::Unknown => {
+            (usage::SUBSCRIPTION_PAST_DUE, unpaid::HOLD_MS)
+        }
     }
-    if text.contains("subscription_required")
-        || text.contains("do not have a valid license")
-        || text.contains("(#3501)")
-    {
-        return (usage::LICENSE_REQUIRED, unpaid::HOLD_MS);
-    }
-    (usage::SUBSCRIPTION_PAST_DUE, unpaid::HOLD_MS)
 }
 
 /// How a turn of a chat on `account`, one of the person's profiles or the default one when

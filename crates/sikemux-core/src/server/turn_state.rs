@@ -633,6 +633,8 @@ fn failed(core: &Core, agent_id: &str, ended: &Ended) -> Option<TurnFailed> {
     };
     Some(TurnFailed {
         why,
+        hold: (why == FailureKind::Payment)
+            .then(|| super::agent_accounts::hold_said(&problem.said)),
         said: Some(problem.said.clone()).filter(|said| !said.is_empty()),
         resets_at,
         can,
