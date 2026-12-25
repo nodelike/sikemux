@@ -15,7 +15,7 @@ use sikemux_calls::board::{
 };
 use sikemux_calls::call;
 use sikemux_view::task_list::{
-    AskingOff, ProjectTasks, SharedBy, TaskOf, TaskRow, TaskSection, TeammateAsk, TeammateAsks,
+    AskingOff, ProjectTasks, SharedBy, TaskOf, TaskSection, TeammateAsk, TeammateAsks,
 };
 use sikemux_view::teammates::{Teammate, TeammateTrust, TeammateTrustState};
 
@@ -747,31 +747,19 @@ fn folder(bench: &Workbench) -> Option<String> {
     (bench.project()).map(|project| project.path.to_string_lossy().into_owned())
 }
 
-/// Opens what a row stands for: a call on the Calls page, a task the person asked on its sheet,
-/// else the chat of the agent holding it. Finished work counts as opened from then on.
-pub(crate) fn open(bench: &mut Workbench, agent: &str, row: &TaskRow, cx: &mut Context<Workbench>) {
-    let id = match &row.of {
-        TaskOf::Call { id } => return bench.open_in_asks(id, agent, cx),
-        TaskOf::Task { id } => *id,
-    };
-    if matches!(row.section, TaskSection::Finished | TaskSection::Verified) {
-        if let Some(project) = folder(bench) {
-            (bench.target()).call_typed::<call::BoardUpdate>(BoardUpdateParams {
-                opened: true,
-                ..update(project, id)
-            });
-        }
-    }
-    if row.asked {
-        if let Some(project) = bench.project() {
-            let (project, folder) = (
-                project.id.clone(),
-                project.path.to_string_lossy().into_owned(),
-            );
-            return bench.open_sheet(project, folder, id, cx);
-        }
-    }
-    if let Some(holder) = &row.holder {
-        bench.open_agent(&holder.agent_id, cx);
+/// Finished task `id` on `agent`'s desk counts as opened from now on.
+pub(crate) fn seen_finished(bench: &Workbench, agent: &str, id: u64) {
+    let waiting = of_desk(bench, agent).is_some_and(|list| {
+        (list.rows.iter()).any(|row| {
+            row.of == TaskOf::Task { id }
+                && matches!(row.section, TaskSection::Finished | TaskSection::Verified)
+        })
+    });
+    let project = crate::calls::project_of(bench, agent).filter(|_| waiting);
+    if let Some(project) = project {
+        (bench.target()).call_typed::<call::BoardUpdate>(BoardUpdateParams {
+            opened: true,
+            ..update(project, id)
+        });
     }
 }

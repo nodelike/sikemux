@@ -282,11 +282,12 @@ pub(crate) fn detail_sync(
     let deliverables = resolve_deliverables(core, &item, pending_ask.as_ref(), &runs, &open_calls);
     let activity = fold_activity(&item.baton_history);
 
-    let board_owner = board::project_view(core, &folder)
-        .cards
-        .into_iter()
-        .find(|card| card.id == params.work_id)
-        .and_then(|card| card.owner);
+    let card = (board::project_view(core, &folder).cards.into_iter())
+        .find(|card| card.id == params.work_id);
+    // The stream carries the request cut short; this is where all of it is read.
+    let request = (card.as_ref()).map(|card| card.details.trim().to_owned());
+    item.details = request.filter(|words| !words.is_empty()).or(item.details);
+    let board_owner = card.and_then(|card| card.owner);
     let steer_agent_id = pending_ask
         .as_ref()
         .map(|call| call.asker.agent_id.clone())
@@ -769,7 +770,7 @@ fn baton_signals(core: &Core, folder: &str) -> Vec<WorkBatonSignal> {
             let resumed_actor = core
                 .names()
                 .name(resumed_agent_id)
-                .unwrap_or_else(|| "Owner".to_owned());
+                .unwrap_or_else(|| "Agents".to_owned());
             signals.push(WorkBatonSignal {
                 at: resumed_at,
                 actor: resumed_actor,

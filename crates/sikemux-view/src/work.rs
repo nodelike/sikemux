@@ -373,6 +373,9 @@ pub struct BatonHop {
     /// Whether the actor is an agent, which surfaces fold into one "Agents".
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub agent: bool,
+    /// The actor's own agent that did it, by bare name, when the actor is a teammate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub through: Option<String>,
     pub at: u64,
     pub summary: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -479,6 +482,9 @@ pub struct WorkStreamItem {
     /// Whether `owner` is an agent (folded into "Agents" in UI) rather than a human teammate.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub owner_agent: bool,
+    /// The owner's own agent that holds it, by bare name, when the owner is a teammate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_through: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requester: Option<String>,
     /// Whether the requester is an agent.

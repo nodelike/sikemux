@@ -365,7 +365,7 @@ fn fold_card(
     }
 
     let matched_trigger = match_trigger_for_card(card, external_triggers, chiefs, open_card_counts);
-    let resolved_wait = resolve_wait(board, card, matched_trigger);
+    let resolved_wait = resolve_wait(core, board, card, matched_trigger);
 
     let requester_agent = card.asked.is_none() && card.created_by.is_some();
     let requester = match (&card.asked, &card.created_by) {
@@ -375,7 +375,7 @@ fn fold_card(
                 .name
                 .clone()
                 .or_else(|| core.names().name(&maker.id))
-                .unwrap_or_else(|| "Team".to_owned()),
+                .unwrap_or_else(|| "Agents".to_owned()),
         ),
     };
 
@@ -472,6 +472,9 @@ fn fold_card(
         now_ms,
     );
 
+    let details = Some(clipped(&one_line(&card.details), LISTED_TEXT_CHARS))
+        .filter(|text| !text.is_empty() && *text != one_line_summary);
+
     let baton_history = build_card_baton_history(
         core,
         card,
@@ -497,10 +500,11 @@ fn fold_card(
         state,
         done_today,
         one_line_summary,
-        details: None,
+        details,
         external_url: None,
         owner,
         owner_agent,
+        owner_through: None,
         requester,
         requester_agent,
         trust_tier: matched_call.map_or(card.trust_tier, |call| call_trust(call, card.trust_tier)),
@@ -562,6 +566,7 @@ enum ResolvedWait {
 }
 
 fn resolve_wait(
+    core: &Core,
     board: &Board,
     card: &Card,
     trigger: Option<&WorkExternalTrigger>,
@@ -644,7 +649,32 @@ fn resolve_wait(
         }));
     }
 
-    None
+    unheld(core, board, card).then(|| {
+        ResolvedWait::InternalUnassigned(InternalWait {
+            kind: InternalWaitKind::Unassigned,
+            label: match card_agent_ids(card).is_empty() {
+                true => "No owner yet",
+                false => "No owner — previous worker closed",
+            }
+            .to_owned(),
+            since: card.updated_at,
+            depends_on: Vec::new(),
+        })
+    })
+}
+
+/// Whether no open agent is on the card or on unfinished work under it.
+fn unheld(core: &Core, board: &Board, card: &Card) -> bool {
+    let moves_by_itself = card.is_standing()
+        || (card.status == CardStatus::Progress && card_agent_ids(card).is_empty());
+    !moves_by_itself
+        && views::live_holder(core, card).is_none()
+        && !(board.cards.iter()).any(|under| {
+            under.status != CardStatus::Done
+                && under.dropped.is_none()
+                && board.up_from(under).any(|above| above.id == card.id)
+                && views::live_holder(core, under).is_some()
+        })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -767,6 +797,7 @@ fn build_card_baton_history(
         hops.push(BatonHop {
             actor: starter,
             agent: requester_agent,
+            through: None,
             at: card.at,
             summary: "Started work".to_owned(),
             from_group: None,
@@ -780,10 +811,11 @@ fn build_card_baton_history(
             let actor = core
                 .names()
                 .name(&holder.agent)
-                .unwrap_or_else(|| "Owner".to_owned());
+                .unwrap_or_else(|| "Agents".to_owned());
             hops.push(BatonHop {
                 actor,
                 agent: true,
+                through: None,
                 at: hop_at,
                 summary: "Picked up work".to_owned(),
                 from_group: None,
@@ -799,6 +831,7 @@ fn build_card_baton_history(
             hops.push(BatonHop {
                 actor: owner_name,
                 agent: true,
+                through: None,
                 at: claim_at,
                 summary: "Picked up work".to_owned(),
                 from_group: None,
@@ -818,6 +851,7 @@ fn build_card_baton_history(
             hops.push(BatonHop {
                 actor: baton.actor.clone(),
                 agent: baton.agent_id.is_some(),
+                through: None,
                 at: baton.at,
                 summary: one_line(&baton.summary),
                 from_group: baton.from_group.clone(),
@@ -831,6 +865,7 @@ fn build_card_baton_history(
             hops.push(BatonHop {
                 actor: forwarded.to.name.clone(),
                 agent: false,
+                through: None,
                 at: forwarded.at,
                 summary: "Forwarded for review".to_owned(),
                 from_group: card.group.clone(),
@@ -840,6 +875,7 @@ fn build_card_baton_history(
             hops.push(BatonHop {
                 actor: "You".to_owned(),
                 agent: false,
+                through: None,
                 at: call.raised_at.max(card.updated_at),
                 summary: format_snoozed_until(until, now_ms),
                 from_group: card.group.clone(),
@@ -864,6 +900,7 @@ fn build_card_baton_history(
         hops.push(BatonHop {
             actor,
             agent,
+            through: None,
             at: updated_at,
             summary,
             from_group: card.group.clone(),
@@ -949,6 +986,7 @@ fn fold_standalone_call(call: &PersonCall) -> WorkStreamItem {
     let mut hops = vec![BatonHop {
         actor: requester.clone().unwrap_or_else(|| "You".to_owned()),
         agent: false,
+        through: None,
         at: call.raised_at,
         summary: "Raised for decision".to_owned(),
         from_group: None,
@@ -960,6 +998,7 @@ fn fold_standalone_call(call: &PersonCall) -> WorkStreamItem {
             hops.push(BatonHop {
                 actor: forwarded.to.name.clone(),
                 agent: false,
+                through: None,
                 at: forwarded.at,
                 summary: "Forwarded for review".to_owned(),
                 from_group: None,
@@ -977,6 +1016,7 @@ fn fold_standalone_call(call: &PersonCall) -> WorkStreamItem {
                 hops.push(BatonHop {
                     actor: returned.name.clone(),
                     agent: false,
+                    through: None,
                     at: call.raised_at,
                     summary: "Returned for your review".to_owned(),
                     from_group: None,
@@ -1003,6 +1043,7 @@ fn fold_standalone_call(call: &PersonCall) -> WorkStreamItem {
         external_url: None,
         owner,
         owner_agent: false,
+        owner_through: None,
         requester,
         requester_agent: false,
         trust_tier: call_trust(call, WorkTrustTier::Internal),
@@ -1121,6 +1162,9 @@ fn fold_teammate_task(task: &TeammateTask, now_ms: u64) -> WorkStreamItem {
         external_url: row.external_url.clone(),
         owner: (!state.is_done()).then(|| task.person.name.clone()),
         owner_agent: false,
+        owner_through: (row.section == TaskSection::Moving && !row.needs_you)
+            .then(|| row.holder.as_ref().and_then(holder_name))
+            .flatten(),
         requester: Some(task.person.name.clone()),
         requester_agent: false,
         trust_tier: WorkTrustTier::Internal,
@@ -1160,11 +1204,13 @@ fn push_distinct_part(parts: &mut Vec<String>, candidate: Option<&str>) {
     parts.push(text.to_owned());
 }
 
-fn format_holder_label(holder: &TaskHolder) -> Option<String> {
+fn holder_name(holder: &TaskHolder) -> Option<String> {
     let bare = holder.name.trim().trim_start_matches('@');
-    if bare.is_empty() {
-        return None;
-    }
+    (!bare.is_empty()).then(|| bare.to_owned())
+}
+
+fn format_holder_label(holder: &TaskHolder) -> Option<String> {
+    let bare = holder_name(holder)?;
     match holder
         .cli
         .as_deref()
@@ -1372,6 +1418,7 @@ fn build_teammate_baton_history(
 ) -> Vec<BatonHop> {
     let row = &task.row;
     let to_group = group.map(str::to_owned);
+    let through = row.holder.as_ref().and_then(holder_name);
     let mut hops = Vec::new();
 
     if row.section == TaskSection::Dropped {
@@ -1395,6 +1442,7 @@ fn build_teammate_baton_history(
         hops.push(BatonHop {
             actor: task.person.name.clone(),
             agent: false,
+            through: None,
             at: row.since,
             summary: clipped(&parts.join(" · "), 180),
             from_group: None,
@@ -1420,6 +1468,7 @@ fn build_teammate_baton_history(
         hops.push(BatonHop {
             actor: task.person.name.clone(),
             agent: false,
+            through,
             at: row.since,
             summary,
             from_group: None,
@@ -1434,6 +1483,7 @@ fn build_teammate_baton_history(
         hops.push(BatonHop {
             actor: task.person.name.clone(),
             agent: false,
+            through: None,
             at: row.since,
             summary: clipped(&parts.join(" · "), 180),
             from_group: None,
@@ -1452,6 +1502,7 @@ fn build_teammate_baton_history(
         hops.push(BatonHop {
             actor: task.person.name.clone(),
             agent: false,
+            through: None,
             at: row.since,
             summary: clipped(&parts.join(" · "), 180),
             from_group: None,
@@ -1468,6 +1519,7 @@ fn build_teammate_baton_history(
         hops.push(BatonHop {
             actor: task.person.name.clone(),
             agent: false,
+            through: None,
             at: row.since,
             summary: clipped(&parts.join(" · "), 180),
             from_group: None,
@@ -1483,6 +1535,7 @@ fn build_teammate_baton_history(
         hops.push(BatonHop {
             actor: task.person.name.clone(),
             agent: false,
+            through: None,
             at: row.since,
             summary: clipped(&parts.join(" · "), 180),
             from_group: None,
@@ -1505,6 +1558,7 @@ fn build_teammate_baton_history(
             hops.push(BatonHop {
                 actor: task.person.name.clone(),
                 agent: false,
+                through: None,
                 at: row.since,
                 summary: clipped(summary, 180),
                 from_group: None,
@@ -1513,6 +1567,7 @@ fn build_teammate_baton_history(
             hops.push(BatonHop {
                 actor: task.person.name.clone(),
                 agent: false,
+                through,
                 at: task.heard.max(row.since),
                 summary: clipped(&progress_parts.join(" · "), 180),
                 from_group: None,
@@ -1522,6 +1577,7 @@ fn build_teammate_baton_history(
             hops.push(BatonHop {
                 actor: task.person.name.clone(),
                 agent: false,
+                through: None,
                 at: row.since,
                 summary: clipped(summary, 180),
                 from_group: None,
@@ -1532,6 +1588,7 @@ fn build_teammate_baton_history(
         hops.push(BatonHop {
             actor: task.person.name.clone(),
             agent: false,
+            through,
             at: row.since,
             summary: clipped(&progress_parts.join(" · "), 180),
             from_group: None,
@@ -1541,6 +1598,7 @@ fn build_teammate_baton_history(
         hops.push(BatonHop {
             actor: task.person.name.clone(),
             agent: false,
+            through: None,
             at: row.since,
             summary: "In progress".to_owned(),
             from_group: None,

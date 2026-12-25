@@ -496,7 +496,6 @@ impl Workbench {
         self.look_for_older(false, crate::pickers::recent::PAGE, cx);
         self.front_moved(cx);
         self.keep_opened_task(cx);
-        self.keep_task_sheet(cx);
         if calls_moved {
             crate::task_list::reread(self);
         }

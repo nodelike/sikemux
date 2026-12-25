@@ -476,7 +476,9 @@ fn free_form_groups_and_stages_pass_through_with_only_internal_or_production_tru
     let tasks = task_list::of_folder(&core, PROJECT);
     let embedded = tasks.work.expect("ProjectTasks.work should be populated");
     assert_eq!(embedded.items.len(), 1);
-    assert_eq!(embedded.counts.running, 1);
+    // Nobody has picked it up, so it waits rather than runs.
+    assert_eq!(embedded.counts.with_others, 1);
+    assert_eq!(embedded.counts.running, 0);
 }
 
 #[tokio::test]
@@ -501,6 +503,7 @@ async fn work_check_external_refreshes_pollable_blocker_and_declines_non_pollabl
             baton_history: vec![BatonHop {
                 actor: "You".to_owned(),
                 agent: false,
+                through: None,
                 at: 1_000,
                 summary: "Submitted request".to_owned(),
                 from_group: None,
@@ -2263,9 +2266,11 @@ fn done_today_survives_utc_midnight_and_orphaned_or_dep_blocked_cards_are_blocke
         },
     );
 
+    let prereq_item = view.find(&format!("task:{prereq_id}")).unwrap();
+    assert_eq!(prereq_item.state, WorkState::WithOthers);
     assert_eq!(
-        view.find(&format!("task:{prereq_id}")).unwrap().state,
-        WorkState::Running
+        prereq_item.internal_wait.as_ref().unwrap().kind,
+        sikemux_view::work::InternalWaitKind::Unassigned
     );
     let dep_item = view.find(&format!("task:{dep_blocked_id}")).unwrap();
     assert_eq!(dep_item.state, WorkState::WithOthers);
@@ -2293,9 +2298,9 @@ fn done_today_survives_utc_midnight_and_orphaned_or_dep_blocked_cards_are_blocke
     assert_eq!(done_item.state, WorkState::Done);
     assert!(done_item.is_done_today());
 
-    assert_eq!(view.counts.running, 1);
+    assert_eq!(view.counts.running, 0);
     assert_eq!(view.counts.blocked_external, 0);
-    assert_eq!(view.counts.with_others, 2);
+    assert_eq!(view.counts.with_others, 3);
     assert_eq!(view.counts.done_today, 1);
 }
 
@@ -2845,6 +2850,9 @@ fn teammate_task_surfaces_rich_holder_facts_details_result_and_proof() {
     assert_eq!(active.task_id, None);
     assert_eq!(active.state, WorkState::WithOthers);
     assert_eq!(active.owner.as_deref(), Some("Sujal rajput"));
+    assert_eq!(active.owner_through.as_deref(), Some("Shizuru"));
+    let last = active.baton_history.last().unwrap();
+    assert_eq!(last.through.as_deref(), Some("Shizuru"));
     assert_eq!(active.group.as_deref(), Some("Workspace"));
     assert_eq!(active.stage.as_deref(), Some("In review"));
     assert_eq!(
@@ -3410,6 +3418,7 @@ fn work_stream_always_sorts_active_items_before_newer_done_items() {
     use sikemux_board::server::board_state::BoardParts;
 
     let core = Core::new(Default::default(), None).unwrap();
+    core.names().pin(HashSet::from(["agent-worker".to_owned()]));
     let folder = "/tmp/work-sort-active-before-done";
 
     let (blocked_id, running_id, waiting_id, done_id) = {
@@ -3585,6 +3594,48 @@ fn goal_title_cache_invalidates_on_rename_and_ignores_stale_legacy_entries() {
         "renamed goal card must invalidate cached summary, got {:?}",
         renamed_item.title
     );
+}
+
+#[test]
+fn agent_filed_work_nobody_holds_waits_for_an_owner_until_an_open_agent_takes_it() {
+    use sikemux_view::work::InternalWaitKind;
+
+    let core = Core::new(Default::default(), None).unwrap();
+    let folder = "/tmp/work-filed-by-agent-unowned";
+    let chief = By::Agent("agent-chief".to_owned());
+    let filed = |title: &str, owner: Option<&str>| {
+        let adding = Adding {
+            title: title.to_owned(),
+            details: "Let a chief reach a teammate's chief on the same repo".to_owned(),
+            ..Adding::default()
+        };
+        add_card(&core, folder, &chief, adding, owner).unwrap().0
+    };
+    let unowned = filed("Cross-org agent coordination", None);
+    let closed = filed("Held by an agent that closed", Some("agent-closed"));
+    let read = || work::of_folder(&core, folder);
+
+    let view = read();
+    for id in [unowned, closed] {
+        let item = view.find(&format!("task:{id}")).unwrap();
+        assert_eq!(item.state, WorkState::WithOthers);
+        assert_eq!(
+            item.internal_wait.as_ref().unwrap().kind,
+            InternalWaitKind::Unassigned
+        );
+        assert!(item.owner.is_none() && !item.owner_agent);
+        assert_eq!(
+            item.details.as_deref(),
+            Some("Let a chief reach a teammate's chief on the same repo")
+        );
+    }
+    assert_eq!(view.counts.running, 0);
+
+    core.names().pin(HashSet::from(["agent-closed".to_owned()]));
+    let view = read();
+    let held = view.find(&format!("task:{closed}")).unwrap();
+    assert_eq!(held.state, WorkState::Running);
+    assert!(held.internal_wait.is_none());
 }
 
 #[test]

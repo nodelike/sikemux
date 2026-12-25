@@ -857,6 +857,7 @@ fn change_in_with_side_effects(
         card.baton_history.push(sikemux_view::work::BatonHop {
             actor,
             agent,
+            through: None,
             at: now,
             summary: String::new(),
             from_group: previous_group,

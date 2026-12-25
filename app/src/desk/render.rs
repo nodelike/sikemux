@@ -1904,7 +1904,6 @@ fn work_page(
 }
 
 fn tasks_desk(bench: &Workbench, agent: &str, cx: &mut Context<Workbench>) -> AnyElement {
-    let sheet = crate::task_sheet::sheet_over(bench, cx);
     let page = work_page(bench, agent, cx);
     div()
         .relative()
@@ -1933,7 +1932,6 @@ fn tasks_desk(bench: &Workbench, agent: &str, cx: &mut Context<Workbench>) -> An
                 )
                 .child(div().flex_1().min_h_0().child(page)),
         )
-        .children(sheet)
         .into_any_element()
 }
 

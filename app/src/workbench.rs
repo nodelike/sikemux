@@ -132,8 +132,6 @@ pub struct Workbench {
     pub(crate) visits: crate::visits::Visits,
     /// The person's ask opened from its card, while it is open.
     pub(crate) opened_task: Option<crate::opened_task::OpenedTask>,
-    /// The task the Tasks view shows on its sheet, while it does.
-    pub(crate) task_sheet: Option<crate::task_sheet::Sheet>,
     pub rails: crate::rail::Rails,
     /// Tabs asked to close that the layout still lists, and when, so a second click or ⌘W
     /// before the core's answer does not ask for a tab it has already closed.
@@ -512,7 +510,6 @@ impl Workbench {
             front_copy_noted: None,
             visits: Default::default(),
             opened_task: None,
-            task_sheet: None,
             rails,
             closing_tabs: Default::default(),
             agent_card: crate::agents::card::Card::default(),
