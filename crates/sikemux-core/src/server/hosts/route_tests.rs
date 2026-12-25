@@ -71,8 +71,8 @@ fn local_row() -> AgentShown {
         proof: Some(sikemux_view::proof::ProofBadge {
             state: sikemux_view::proof::ProofState::Verified,
             tier: sikemux_view::proof::RiskTier::Standard,
-            kind: sikemux_view::proof::ProofKind::RustCheck,
-            label: "cargo check".into(),
+            kind: sikemux_view::proof::ProofKind::BuildCheck,
+            label: "build check".into(),
             passed: 1,
             failed: 0,
             ran_at: 18,

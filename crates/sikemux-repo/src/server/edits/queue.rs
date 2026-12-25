@@ -978,7 +978,7 @@ async fn check(core: &Arc<Core>, key: &Key, batch: Vec<Waiting>) -> Option<Stack
             record_land_receipt(
                 core,
                 &key.0,
-                ProofKind::RustCheck,
+                ProofKind::BuildCheck,
                 batch_risk,
                 command.clone(),
                 0,
@@ -995,7 +995,7 @@ async fn check(core: &Arc<Core>, key: &Key, batch: Vec<Waiting>) -> Option<Stack
             record_land_receipt(
                 core,
                 &key.0,
-                ProofKind::RustCheck,
+                ProofKind::BuildCheck,
                 batch_risk,
                 command.clone(),
                 1,
@@ -1442,7 +1442,7 @@ async fn check_from(
             record_land_receipt(
                 core,
                 repo,
-                ProofKind::RustCheck,
+                ProofKind::BuildCheck,
                 risk,
                 command,
                 1,
@@ -1460,7 +1460,7 @@ async fn check_from(
         record_land_receipt(
             core,
             repo,
-            ProofKind::RustCheck,
+            ProofKind::BuildCheck,
             risk,
             command,
             0,

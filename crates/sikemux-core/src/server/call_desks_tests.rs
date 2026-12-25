@@ -179,40 +179,29 @@ async fn proof_badge_is_not_attached_to_asks() {
     team.chief();
     team.open("worker", Some("chief"));
 
-    verifier::record(
-        &team.core,
-        &team.path,
-        NewReceipt {
-            kind: ProofKind::RustCheck,
-            tier: RiskTier::Standard,
-            command: "cargo check".into(),
-            exit_code: 1,
-            tree_hash: "deadbeef".into(),
-            commit: Some("deadbeef".into()),
-            agents: vec!["chief".into()],
-            card_id: None,
-            host_key: None,
-            duration_ms: 10,
-            output_excerpt: None,
-        },
+    let mut failed = NewReceipt::command(
+        ProofKind::BuildCheck,
+        RiskTier::Standard,
+        "cargo check".into(),
+        1,
+        "deadbeef".into(),
     );
-    verifier::record(
-        &team.core,
-        &team.path,
-        NewReceipt {
-            kind: ProofKind::RustCheck,
-            tier: RiskTier::Standard,
-            command: "cargo check".into(),
-            exit_code: 0,
-            tree_hash: "cafebabe".into(),
-            commit: Some("cafebabe".into()),
-            agents: vec!["worker".into()],
-            card_id: None,
-            host_key: None,
-            duration_ms: 10,
-            output_excerpt: None,
-        },
+    failed.commit = Some("deadbeef".into());
+    failed.agents = vec!["chief".into()];
+    failed.duration_ms = 10;
+    verifier::record(&team.core, &team.path, failed);
+
+    let mut passed = NewReceipt::command(
+        ProofKind::BuildCheck,
+        RiskTier::Standard,
+        "cargo check".into(),
+        0,
+        "cafebabe".into(),
     );
+    passed.commit = Some("cafebabe".into());
+    passed.agents = vec!["worker".into()];
+    passed.duration_ms = 10;
+    verifier::record(&team.core, &team.path, passed);
 
     let raise_for = |agent: &str, chief: bool| {
         let id = person_calls::raise(

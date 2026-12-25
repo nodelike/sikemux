@@ -1304,23 +1304,20 @@ fn record_visual_verification_receipt(
         return;
     }
     let host_key = core.remote().host_key().map(|key| key.public().to_string());
-    board::verifier::record(
-        core,
-        project,
-        board::verifier::NewReceipt {
-            kind: sikemux_view::proof::ProofKind::VisualCheck,
-            tier: sikemux_view::proof::RiskTier::Low,
-            command,
-            exit_code: 0,
-            tree_hash: "visual".to_owned(),
-            commit: None,
-            agents: vec![agent_id.to_owned()],
-            card_id: None,
-            host_key,
-            duration_ms,
-            output_excerpt: None,
-        },
+    let mut new = board::verifier::NewReceipt::org(
+        sikemux_view::proof::ProofKind::VisualCheck,
+        sikemux_view::proof::RiskTier::Low,
+        command.clone(),
+        true,
+        String::new(),
     );
+    new.command = command;
+    new.fresh_context = false;
+    new.verifier_actor = Some("agent-tool".to_owned());
+    new.agents = vec![agent_id.to_owned()];
+    new.host_key = host_key;
+    new.duration_ms = duration_ms;
+    board::verifier::record(core, project, new);
 }
 
 fn check_egress_taint(
