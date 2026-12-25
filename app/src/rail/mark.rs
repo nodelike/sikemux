@@ -1,0 +1,98 @@
+//! What a project or a workspace is marked with, wherever it is named.
+
+use gpui_kit::{AnyElement, App, IntoElement, SharedString, Styled};
+use sikemux_view::device::AccountOrg;
+use sikemux_view::workspace::{space_home_project_id, ProjectInfo, SpaceInfo};
+
+use crate::hosts::Place;
+use crate::icons::Icon;
+use crate::theme::Tokens;
+use crate::ui;
+use crate::workbench::Workbench;
+
+/// The folder a project's row is marked with, wherever a project is named.
+pub(crate) fn project_glyph(size: f32, cx: &App) -> gpui_kit::Svg {
+    ui::icon(Icon::Folder, size).text_color(Tokens::get(cx).live)
+}
+
+#[derive(Clone)]
+pub(crate) enum PlaceMark {
+    Org {
+        name: String,
+        id: String,
+    },
+    /// A workspace's own icon.
+    Icon(Option<Icon>),
+    /// A project no org shares.
+    Folder,
+}
+
+impl PlaceMark {
+    pub(super) fn of_project(project: Option<&ProjectInfo>) -> Self {
+        match project
+            .and_then(|project| project.shared.as_ref())
+            .filter(|shared| !shared.name.is_empty())
+        {
+            Some(shared) => Self::Org {
+                name: shared.name.clone(),
+                id: shared.org.clone(),
+            },
+            None => Self::Folder,
+        }
+    }
+
+    pub(super) fn of_space(space: &SpaceInfo, org: Option<&AccountOrg>) -> Self {
+        match org {
+            Some(org) => Self::Org {
+                name: org.name.clone(),
+                id: org.id.clone(),
+            },
+            None => Self::Icon(Icon::named(&space.icon)),
+        }
+    }
+
+    /// Fills `size` with an org's mark; a line icon weighs more, so it draws a little smaller.
+    pub(crate) fn draw(&self, size: f32, cx: &App) -> AnyElement {
+        match self {
+            Self::Org { name, id } => ui::org_mark(name, id, size, cx).into_any_element(),
+            Self::Icon(icon) => ui::icon(icon.unwrap_or(Icon::Folder), size - 2.)
+                .text_color(Tokens::get(cx).text_secondary)
+                .into_any_element(),
+            Self::Folder => project_glyph(size - 1., cx).into_any_element(),
+        }
+    }
+}
+
+/// The name and mark of what the chief of `project` on `place` is the chief of: the project, or
+/// the workspace whose home it is.
+pub(crate) fn chief_of(
+    bench: &Workbench,
+    place: &Place,
+    project: &ProjectInfo,
+) -> (SharedString, PlaceMark) {
+    let space = bench
+        .view_at(place)
+        .filter(|_| project.space_home)
+        .and_then(|view| {
+            (view.workspace.spaces.iter())
+                .find(|space| space_home_project_id(&space.id) == project.id)
+        });
+    let Some(space) = space else {
+        return (
+            project.name.clone().into(),
+            PlaceMark::of_project(Some(project)),
+        );
+    };
+    let orgs = crate::servers::orgs(bench);
+    let org = org_of(space, &orgs);
+    (space_name(space, org), PlaceMark::of_space(space, org))
+}
+
+pub(super) fn org_of<'a>(space: &SpaceInfo, orgs: &'a [AccountOrg]) -> Option<&'a AccountOrg> {
+    let id = space.org_id.as_ref()?;
+    orgs.iter().find(|org| org.id == *id)
+}
+
+pub(super) fn space_name(space: &SpaceInfo, org: Option<&AccountOrg>) -> SharedString {
+    org.map_or(&space.name, |org| &org.name).clone().into()
+}

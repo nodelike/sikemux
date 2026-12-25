@@ -158,6 +158,11 @@ fn wear_fonts(ui: &str, mono: &str, cx: &App) {
     FONTS.with_borrow_mut(|fonts| *fonts = worn);
 }
 
+/// The ground a near-white logo stands on while the theme is light.
+pub fn pale_logo_tile() -> Hsla {
+    hex(PALE_LOGO_TILE).into()
+}
+
 /// The spacing scale, as DESIGN.md names it; an `H` step is the half-way size between two.
 pub const SPACE_0: Pixels = px(2.);
 pub const SPACE_1: Pixels = px(4.);
@@ -303,6 +308,7 @@ pub(crate) fn wear_spacing(density: f32, gap: f32) {
 /// What a find in a terminal tints its matches with, the current one brighter, in every theme.
 const FIND_MATCH: u32 = 0x433866;
 const FIND_CURRENT: u32 = 0xa277ff;
+const PALE_LOGO_TILE: u32 = 0x17171c;
 
 #[derive(Clone)]
 pub struct Tokens {

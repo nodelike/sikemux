@@ -17,7 +17,7 @@ use sikemux_view::turn::TurnPhase;
 use crate::agents::rows::AgentRow;
 use crate::icons::Icon;
 use crate::pickers::switcher::Held;
-use crate::theme::{self, Tokens, SPACE_1H, TEXT_SM, TEXT_XS};
+use crate::theme::{self, Tokens, SPACE_1H, SPACE_2, SPACE_3, TEXT_SM, TEXT_XS};
 use crate::toast;
 use crate::ui::{self, Clicks};
 use crate::visits::Visit;
@@ -448,8 +448,83 @@ pub(crate) fn title(
     agent: &AgentRow,
     cx: &mut Context<Workbench>,
 ) -> AnyElement {
-    let weak = cx.weak_entity();
     let words = agent.title.clone();
+    opening_recents(view, project, agent, cx, move |cx| {
+        ui::text(words.clone(), 13.5, FontWeight::SEMIBOLD)
+            .min_w_0()
+            .truncate()
+            .text_color(Tokens::get(cx).text_primary)
+    })
+}
+
+/// The chief's title: its role, @Chief, then the name and mark of what it is the chief of,
+/// which leads the title instead while both rails are shut. Short of room the role goes whole
+/// before the name is cut.
+pub(crate) fn chief_title(
+    view: &str,
+    (name, mark): (SharedString, crate::rail::PlaceMark),
+    leads: bool,
+    agent: &AgentRow,
+    cx: &mut Context<Workbench>,
+) -> AnyElement {
+    let ahead = leads.then(|| name.to_string());
+    let handle = agent.title.clone();
+    opening_recents(view, ahead, agent, cx, move |cx| {
+        let t = Tokens::get(cx);
+        let quiet = |words: SharedString| {
+            ui::text(words, 12.5, FontWeight::NORMAL).text_color(t.text_tertiary)
+        };
+        // The role wraps out of sight under the line that is left.
+        div()
+            .flex()
+            .flex_wrap_reverse()
+            .content_end()
+            .min_w_0()
+            .h(px(18.))
+            .overflow_hidden()
+            .line_height(px(18.))
+            .child(
+                ui::text(
+                    crate::agents::rows::chief_role(),
+                    13.5,
+                    FontWeight::SEMIBOLD,
+                )
+                .flex_none()
+                .mr(SPACE_2)
+                .text_color(t.text_primary),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .min_w_0()
+                    .h(px(18.))
+                    .child(quiet(handle.clone().into()).flex_none())
+                    .when(!leads, |line| {
+                        line.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .min_w_0()
+                                .ml(SPACE_3)
+                                .gap(SPACE_1H)
+                                .child(div().flex_none().child(mark.draw(15., cx)))
+                                .child(quiet(name.clone()).min_w_0().truncate()),
+                        )
+                    }),
+            )
+    })
+}
+
+/// `words` as a header's title, led by `project`, which lists the recent chats when clicked.
+fn opening_recents(
+    view: &str,
+    project: Option<String>,
+    agent: &AgentRow,
+    cx: &mut Context<Workbench>,
+    words: impl Fn(&App) -> Div + 'static,
+) -> AnyElement {
+    let weak = cx.weak_entity();
     let id = SharedString::from(format!("recent-chats:{view}"));
     let trigger = SharedString::from(format!("chat-title:{view}"));
     let left = agent.id.clone();
@@ -478,12 +553,7 @@ pub(crate) fn title(
                         .mr(px(5.))
                         .text_color(t.text_tertiary)
                 }))
-                .child(
-                    ui::text(words.clone(), 13.5, FontWeight::SEMIBOLD)
-                        .min_w_0()
-                        .truncate()
-                        .text_color(t.text_primary),
-                )
+                .child(words(cx))
                 .into_any_element()
         })
         .content(move |_, _, cx| {

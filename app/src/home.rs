@@ -513,8 +513,15 @@ fn agent_header(
         Some(field) => field.into_any_element(),
         None => {
             let focused = !bench.rails.side_open && !bench.rails.tab_open;
-            let title =
-                crate::recents::title(view, focused.then(|| project.name.clone()), agent, cx);
+            let title = match agent.chief {
+                true => {
+                    let place = crate::rail::chief_of(bench, &agent.place, project);
+                    crate::recents::chief_title(view, place, focused, agent, cx)
+                }
+                false => {
+                    crate::recents::title(view, focused.then(|| project.name.clone()), agent, cx)
+                }
+            };
             let renamed = !agent.chief;
             // The title takes the first press itself, so the second is caught on its way down.
             let rename = cx.listener(move |bench, press: &MouseDownEvent, window, cx| {
@@ -531,7 +538,6 @@ fn agent_header(
                 .into_any_element()
         }
     };
-    let chief = agent.chief.then(|| chief_fact(project, cx));
     let weak = cx.weak_entity();
     let chain = (!agent.chief)
         .then(|| chain_to(bench, project, agent, &weak, cx))
@@ -539,7 +545,6 @@ fn agent_header(
     let side = side_of(bench, agent, cx);
     PaneHeader::new(agent.title.clone())
         .when_some(chain, PaneHeader::back)
-        .when_some(chief, PaneHeader::fact)
         .title_view(title)
         .mark(match (agent.chief, agent.face.is_some()) {
             (true, _) => agent.mark(16., cx),
@@ -645,15 +650,6 @@ fn side_of(bench: &Workbench, agent: &AgentRow, cx: &mut Context<Workbench>) -> 
             .child(t!("side of @{name}", name = name))
             .into_any_element(),
     )
-}
-
-/// What follows @Chief in its chat's header: the project it is the chief of.
-fn chief_fact(project: &ProjectInfo, cx: &App) -> AnyElement {
-    div()
-        .text_size(crate::theme::ui_text(TEXT_XS))
-        .text_color(Tokens::get(cx).text_tertiary)
-        .child(project.name.clone())
-        .into_any_element()
 }
 
 /// The chain down to a worker in a project with a chief, leading its header: @Chief, then each

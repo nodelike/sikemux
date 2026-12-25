@@ -16,6 +16,7 @@ use sikemux_view::prefs::{PreferenceChange, ProjectSort};
 use sikemux_view::workspace::{ProjectInfo, ProjectStanding};
 use sikemux_wire::protocol::{AgentGroup, AgentStatus};
 
+use super::mark::PlaceMark;
 use super::Rail;
 use crate::agents::rows::AgentRow;
 use crate::copies::{CopyRows, Folded, HostCopy};
@@ -30,11 +31,6 @@ use crate::toast;
 use crate::ui::{self, Clicks, IconButton, Row};
 use crate::workbench::{Strip, Workbench};
 use crate::{keymap, tabs};
-
-/// The folder a project's row is marked with, wherever a project is named.
-pub(crate) fn project_glyph(size: f32, cx: &App) -> gpui_kit::Svg {
-    ui::icon(Icon::Folder, size).text_color(Tokens::get(cx).live)
-}
 
 pub(super) fn masthead(bench: &Workbench, cx: &mut Context<Workbench>) -> impl IntoElement {
     let t = Tokens::get(cx).clone();
@@ -208,11 +204,7 @@ pub(super) fn project_tree(
             ))
     });
     let project = (front.as_ref()).and_then(|copy| bench.project_on(&copy.place, &copy.project));
-    let shared = project.and_then(|project| project.shared.as_ref());
-    let mark = match shared.filter(|shared| !shared.name.is_empty()) {
-        Some(shared) => ui::org_mark(&shared.name, &shared.org, 14., cx).into_any_element(),
-        None => project_glyph(13., cx).into_any_element(),
-    };
+    let mark = PlaceMark::of_project(project).draw(14., cx);
     let offline = project
         .and_then(|project| crate::servers::offline_for(bench, project))
         .map(|server| crate::servers::offline_ring(&key, server, cx));

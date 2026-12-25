@@ -11,6 +11,7 @@ use gpui_kit::{
 };
 use sikemux_view::device::{AccountInfo, AccountOrg, ServerAccountView};
 
+use super::mark::{org_of, space_name, PlaceMark};
 use super::Rail;
 use crate::icons::Icon;
 use crate::keymap;
@@ -40,8 +41,8 @@ pub(super) fn account(bench: &Workbench, cx: &mut Context<Workbench>) -> impl In
     let shown = bench.shown_space();
     let front = workspaces.iter().find(|workspace| workspace.id == shown);
     let mark = match front.map(|workspace| &workspace.mark) {
-        Some(WorkspaceMark::Org { name, id }) => ui::org_mark(name, id, 20., cx).into_any_element(),
-        Some(WorkspaceMark::Icon(Some(icon))) if shown.is_some() => ui::icon(*icon, 16.)
+        Some(PlaceMark::Org { name, id }) => ui::org_mark(name, id, 20., cx).into_any_element(),
+        Some(PlaceMark::Icon(Some(icon))) if shown.is_some() => ui::icon(*icon, 16.)
             .text_color(t.text_secondary)
             .into_any_element(),
         _ => match account {
@@ -208,19 +209,12 @@ pub(super) fn account(bench: &Workbench, cx: &mut Context<Workbench>) -> impl In
     foot(&t).child(switcher).into_any_element()
 }
 
-/// How a workspace is drawn in the switcher: its org's logo, or its own icon.
-#[derive(Clone)]
-enum WorkspaceMark {
-    Org { name: String, id: String },
-    Icon(Option<Icon>),
-}
-
 /// One page of the side rail's workspaces, as the switcher lists it.
 #[derive(Clone)]
 struct Workspace {
     id: Option<String>,
     name: SharedString,
-    mark: WorkspaceMark,
+    mark: PlaceMark,
     /// Its org's plan has lapsed.
     lapsed: bool,
     /// How many of its org's people are online.
@@ -240,23 +234,17 @@ fn workspaces(
     let all = Workspace {
         id: None,
         name: t!("All workspaces").into(),
-        mark: WorkspaceMark::Icon(Some(Icon::Stack)),
+        mark: PlaceMark::Icon(Some(Icon::Stack)),
         lapsed: false,
         online: 0,
         offline: None,
     };
     let spaces = spaces.iter().map(|space| {
-        let org = (space.org_id.as_ref()).and_then(|id| orgs.iter().find(|org| org.id == *id));
+        let org = org_of(space, orgs);
         Workspace {
             id: Some(space.id.clone()),
-            name: org.map_or(&space.name, |org| &org.name).clone().into(),
-            mark: match org {
-                Some(org) => WorkspaceMark::Org {
-                    name: org.name.clone(),
-                    id: org.id.clone(),
-                },
-                None => WorkspaceMark::Icon(Icon::named(&space.icon)),
-            },
+            name: space_name(space, org),
+            mark: PlaceMark::of_space(space, org),
             lapsed: org.is_some_and(|org| !org.active),
             online: org.map_or(0, |org| team.online_in(&org.id)),
             offline: org.and_then(|org| bench.servers.offline(&org.id)).cloned(),
@@ -272,12 +260,7 @@ fn workspace_item(workspace: Workspace, at: usize, chosen: bool) -> PopupMenuIte
         let keys = (at < 9)
             .then(|| keymap::hint_named(&format!("space.goto{}", at + 1), cx))
             .flatten();
-        let mark = match &workspace.mark {
-            WorkspaceMark::Org { name, id } => ui::org_mark(name, id, 16., cx).into_any_element(),
-            WorkspaceMark::Icon(icon) => ui::icon(icon.unwrap_or(Icon::Folder), 14.)
-                .text_color(t.text_secondary)
-                .into_any_element(),
-        };
+        let mark = workspace.mark.draw(16., cx);
         div()
             .flex_1()
             .min_w_0()

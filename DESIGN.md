@@ -31,6 +31,11 @@ made for other apps.
   in a split. The title opens the recent chats and leads with the project only when both
   rails are shut; it gives way first, then the handle, never the buttons. Everything about the
   chat that is not Share or Desk sits in `⋯`, Switch to TUI first.
+- `@Chief`'s header reads its S, "Chief of staff", `@Chief`, then the mark and name of what it is
+  the chief of, marked as the rail marks it: the org's logo or letter, the green folder, or the
+  workspace's icon. Short of room the role goes first and whole. With both rails shut the name
+  leads and is not said twice.
+- A near-white logo with no ground of its own stands on a dark tile on Light, wherever it shows.
 - Leaving and ending are two words. `⌘W` leaves a chat, whose agent keeps working, and never
   asks. End stops the agent, and asks only mid-turn. Both say so in a toast with Undo.
 - `⌃Tab` lists the recent chats while Ctrl is held. Held for 180 ms, `⌘` swaps the handles of

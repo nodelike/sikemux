@@ -77,6 +77,7 @@ pub use stepper::stepper;
 
 use std::f32::consts::TAU;
 
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     canvas, div, img, point, px, svg, AnyElement, App, Context, Div, ElementId, FontWeight,
     HighlightStyle, Hsla, ImageSource, Img, InteractiveElement, IntoElement, ObjectFit,
@@ -343,24 +344,28 @@ pub(crate) fn hue_of(key: &str) -> f32 {
 }
 
 /// An org's logo in a rounded square, or its first letter tinted by its id when it has none.
+/// A pale logo stands on a dark tile while the theme is light, where it would not show.
 pub fn org_mark(name: &str, id: &str, size: f32, cx: &App) -> Div {
     if let Some(logo) = cx
         .try_global::<crate::picture::OrgLogos>()
-        .and_then(|logos| logos.image(id))
+        .and_then(|logos| logos.logo(id))
     {
+        let swallowed = logo.pale && !Tokens::get(cx).dark;
         return div()
             .size(px(size))
             .flex_none()
             .rounded(theme::radius_2())
             .overflow_hidden()
+            .when(swallowed, |tile| tile.bg(theme::pale_logo_tile()))
             .child(
-                img(crate::picture::sharp_cover(logo, size))
+                img(crate::picture::sharp_cover(logo.image, size))
                     .size_full()
                     .rounded(theme::radius_2())
                     .object_fit(ObjectFit::Cover),
             );
     }
     let hue = hue_of(id);
+    let lightness = if Tokens::get(cx).dark { 0.68 } else { 0.34 };
     let letter: String = name.chars().take(1).flat_map(char::to_uppercase).collect();
     div()
         .size(px(size))
@@ -370,7 +375,7 @@ pub fn org_mark(name: &str, id: &str, size: f32, cx: &App) -> Div {
         .justify_center()
         .rounded(theme::radius_2())
         .bg(gpui_kit::hsla(hue, 0.5, 0.5, 0.2))
-        .text_color(gpui_kit::hsla(hue, 0.6, 0.68, 1.))
+        .text_color(gpui_kit::hsla(hue, 0.6, lightness, 1.))
         .text_size(px(size * 0.5))
         .font_weight(FontWeight::SEMIBOLD)
         .child(letter)
