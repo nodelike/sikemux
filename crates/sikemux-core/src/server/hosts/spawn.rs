@@ -269,15 +269,28 @@ pub(crate) async fn spawn_on(
     };
     let lead_id = request.agent_id.clone().unwrap_or_default();
     crate::server::spawn::rename_in(core, &lead_id);
-    let workspace_id = core
+    let owning_project = core
         .workspaces()
         .projects()
         .into_iter()
-        .find(|project| cwd == project.path || cwd.starts_with(&project.path))
-        .and_then(|project| project.identity);
+        .find(|project| cwd == project.path || cwd.starts_with(&project.path));
+    let requested_repo = text(params, "repo").map(str::to_owned);
+    let workspace_id = owning_project
+        .as_ref()
+        .and_then(|project| project.identity.clone());
     let packed = {
         let cwd = cwd.clone();
         blocking(move || {
+            if !crate::git::is_git_repo(&cwd) {
+                if let Some(proj) = owning_project.as_ref() {
+                    if let Some(attached) =
+                        code::find_uncloned_attached_repo(proj, requested_repo.as_deref())
+                    {
+                        return code::package_for_remote_repo(&proj.name, attached, &cwd)
+                            .map_err(Into::into);
+                    }
+                }
+            }
             code::package_for_with_workspace(&cwd, uncommitted, workspace_id).map_err(Into::into)
         })
         .await
@@ -290,7 +303,14 @@ pub(crate) async fn spawn_on(
         }
     };
     let is_workspace = packed.code.mode == CodeMode::WorkspaceSnapshot;
-    let started_from = if is_workspace {
+    let started_from = if packed.code.remote_only {
+        let label = packed
+            .code
+            .repo_alias
+            .as_deref()
+            .unwrap_or(&packed.code.project);
+        format!("{}'s local checkout of {label}", link.name)
+    } else if is_workspace {
         if packed.code.zero_commit_git {
             "a workspace snapshot of your 0-commit git folder".to_owned()
         } else {
@@ -535,47 +555,60 @@ pub(crate) async fn hand_over(
             }
         }
         Ok(answer) if answer.get("needs").and_then(Value::as_str) == Some("bundle") => {
-            let tips: Vec<String> = answer
-                .get("tips")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect();
-            let shallow_ok = answer.get("shallowOk").and_then(Value::as_bool) == Some(true);
-            let (repo, commit) = (packed.repo.clone(), packed.code.commit.clone());
-            match blocking(move || {
-                code::bundle_for(&repo, &commit, &tips, shallow_ok).map_err(Into::into)
-            })
-            .await
-            {
-                Ok(built) => {
-                    let mut second_params = spawn_params;
-                    second_params.code.shallow_roots = built.shallow_roots;
-                    let second_task = params_of::<asks::Spawn>(&second_params);
-                    match call(
-                        core,
-                        &link.id,
-                        asks::Spawn::METHOD,
-                        second_task,
-                        Some(built.file.path()),
-                        BUNDLE_TRANSFER_WAIT,
-                        &id,
-                    )
-                    .await
-                    {
-                        Ok(answer)
-                            if answer.get("needs").and_then(Value::as_str) == Some("bundle") =>
+            if packed.code.remote_only {
+                let label = packed
+                    .code
+                    .repo_alias
+                    .as_deref()
+                    .unwrap_or(&packed.code.project);
+                Err(Failed::Refused(format!(
+                    "{} does not have a local checkout of {label}",
+                    link.name
+                )))
+            } else {
+                let tips: Vec<String> = answer
+                    .get("tips")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect();
+                let shallow_ok = answer.get("shallowOk").and_then(Value::as_bool) == Some(true);
+                let (repo, commit) = (packed.repo.clone(), packed.code.commit.clone());
+                match blocking(move || {
+                    code::bundle_for(&repo, &commit, &tips, shallow_ok).map_err(Into::into)
+                })
+                .await
+                {
+                    Ok(built) => {
+                        let mut second_params = spawn_params;
+                        second_params.code.shallow_roots = built.shallow_roots;
+                        let second_task = params_of::<asks::Spawn>(&second_params);
+                        match call(
+                            core,
+                            &link.id,
+                            asks::Spawn::METHOD,
+                            second_task,
+                            Some(built.file.path()),
+                            BUNDLE_TRANSFER_WAIT,
+                            &id,
+                        )
+                        .await
                         {
-                            Err(Failed::Refused(
-                                "it could not take your code from the bundle".into(),
-                            ))
+                            Ok(answer)
+                                if answer.get("needs").and_then(Value::as_str)
+                                    == Some("bundle") =>
+                            {
+                                Err(Failed::Refused(
+                                    "it could not take your code from the bundle".into(),
+                                ))
+                            }
+                            answer => answer,
                         }
-                        answer => answer,
                     }
+                    Err(error) => Err(Failed::Refused(error.to_string())),
                 }
-                Err(error) => Err(Failed::Refused(error.to_string())),
             }
         }
         answer => answer,

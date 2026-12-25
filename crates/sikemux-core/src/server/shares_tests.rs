@@ -1012,3 +1012,99 @@ async fn reaction_gifs_disabled_by_default_in_org_projects_and_overridable_in_se
     assert!(!gifs_enabled(&core, "agent-personal", &personal_dir));
     assert!(!gifs_enabled(&core, "agent-org", &org_dir));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn org_project_uses_orgproj_share_key_preserves_identity_and_purges_plaintext_on_revocation()
+{
+    use crate::server::ServerCore;
+    use sikemux_calls::org_catalog::{GitPermission, ProjectAccessSource, ProjectRole};
+    use sikemux_view::org_catalog::{OrgProjectLink, OrgSyncState};
+    use sikemux_view::workspace::{org_project_identity, ProjectInfo};
+
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let core = Core::new(Default::default(), Some(&data)).unwrap();
+
+    // 0-repo managed org project under data_dir/projects/<id>.
+    let managed = core.workspaces().project_dir("proj-launch");
+    std::fs::create_dir_all(&managed).unwrap();
+    let stable_id = org_project_identity("org-acme", "op-launch");
+    core.workspaces()
+        .mutate_projects(|projects, _, _| {
+            projects.push(ProjectInfo {
+                id: "proj-launch".into(),
+                name: "Launch Ops".into(),
+                path: managed.clone(),
+                identity: Some(stable_id.clone()),
+                org_project: Some(OrgProjectLink {
+                    org_id: "org-acme".into(),
+                    org_project_id: "op-launch".into(),
+                    slug: "launch-ops".into(),
+                    role: ProjectRole::Contributor,
+                    can_write: true,
+                    can_manage: false,
+                    can_approve_production: false,
+                    git_permission: GitPermission::Write,
+                    org_sync_state: OrgSyncState::Active,
+                    execution_policy: None,
+                    access_source: Some(ProjectAccessSource::Direct),
+                    via_break_glass: false,
+                    vault_epoch: Some(1),
+                    last_synced_at: Some(100),
+                }),
+                ..ProjectInfo::default()
+            });
+            Ok(())
+        })
+        .unwrap();
+
+    // Even with 0 repos, opted_in_identities emits the orgproj:<org>:<id> share target.
+    let targets = opted_in_identities(&core, &managed);
+    assert_eq!(targets.len(), 1);
+    assert_eq!(targets[0].identity, stable_id);
+    assert_eq!(targets[0].key, key(&stable_id));
+
+    // git::set_identities MUST NOT clobber orgproj:<org>:<id> back to a git remote identity.
+    crate::server::git::set_identities(
+        &core,
+        vec![(
+            managed.clone(),
+            Some(ProjectIdentities::Single("github.com/acme/other".into())),
+        )],
+    );
+    assert_eq!(
+        core.workspaces()
+            .project_info("proj-launch")
+            .unwrap()
+            .identity
+            .as_deref(),
+        Some(stable_id.as_str())
+    );
+
+    // Seed an org-vault plaintext store in memory + SQLite and verify purge_org_project_plaintext deletes both.
+    let store_key = crate::server::memory::seed_org_store_for_test(&core, "org-acme", "op-launch");
+    assert_eq!(
+        crate::server::memory::has_org_store_for_test(&core, &store_key),
+        (true, true)
+    );
+    crate::server::memory::purge_org_project_plaintext(&core, "org-acme", "op-launch");
+    assert_eq!(
+        crate::server::memory::has_org_store_for_test(&core, &store_key),
+        (false, false),
+        "revoked org project plaintext cache must be purged from memory and SQLite"
+    );
+
+    // Marking the org project Revoked stops outbound opted_in_identities immediately.
+    core.workspaces()
+        .mutate_projects(|projects, _, _| {
+            if let Some(p) = projects.iter_mut().find(|p| p.id == "proj-launch") {
+                if let Some(link) = p.org_project.as_mut() {
+                    link.org_sync_state = OrgSyncState::Revoked;
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert!(opted_in_identities(&core, &managed).is_empty());
+}

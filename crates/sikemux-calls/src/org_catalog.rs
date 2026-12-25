@@ -4,89 +4,16 @@
 //! desktop, mobile, and CLI clients share one typed contract with zero duplicated schemas.
 
 use std::fmt;
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use sikemux_view::device::OrgRole;
+pub use sikemux_view::org_catalog::{
+    BitbucketLocalMode, GitPermission, GitProvider, OrgProjectStatus, OrgSyncState,
+    ProjectAccessSource, ProjectCreationPolicy, ProjectDefaultAccess, ProjectExecutionPolicy,
+    ProjectRole,
+};
 use sikemux_view::workspace::ProjectInfo;
-
-/// Who may create new projects inside an organization.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ProjectCreationPolicy {
-    EveryMember,
-    ManagersAndAdmins,
-    AdminsOnly,
-}
-
-/// How Bitbucket Cloud local checkouts authenticate.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum BitbucketLocalMode {
-    Proxy,
-    Oauth3lo,
-}
-
-/// Default project visibility across the organization.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ProjectDefaultAccess {
-    AllMembers,
-    AssignedOnly,
-}
-
-/// Effective or assigned role within a single org project.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ProjectRole {
-    Lead,
-    Contributor,
-    Viewer,
-}
-
-/// Where work in an org project is allowed to execute.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ProjectExecutionPolicy {
-    Any,
-    ShedPreferred,
-    ShedOnly,
-}
-
-/// Lifecycle state of an org project.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum OrgProjectStatus {
-    Active,
-    Archived,
-}
-
-/// Supported Git hosting providers for repo-backed org projects.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum GitProvider {
-    Github,
-    BitbucketCloud,
-    BitbucketDc,
-    Gitlab,
-}
-
-/// Effective repository permission granted to the member.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum GitPermission {
-    Read,
-    Write,
-}
-
-/// How the member obtained access to an org project.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ProjectAccessSource {
-    Direct,
-    Team,
-    DefaultAccess,
-    BreakGlass,
-}
 
 /// Caller-requested delivery path when minting a short-lived Git credential.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -289,6 +216,8 @@ pub struct OrgCatalogCloneRepoParams {
     pub org_id: String,
     pub project_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo_alias: Option<String>,
@@ -391,4 +320,76 @@ pub struct OrgRbacSettingsUpdated {
     pub project_creation: ProjectCreationPolicy,
     pub revocation_epoch: u64,
     pub bitbucket_local_mode: BitbucketLocalMode,
+}
+
+/// Params for `org_catalog.sync`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgCatalogSyncParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_id: Option<String>,
+}
+
+/// Summary returned by `org_catalog.sync`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgCatalogSyncResult {
+    pub synced_orgs: usize,
+    pub projects_materialized: usize,
+    pub projects_updated: usize,
+    pub projects_revoked: usize,
+    pub repos_matched_in_memory: usize,
+}
+
+/// Params for `org_catalog.link_repo`.
+/// When `path` is provided, binds that local checkout to `org_repo_id` on `project_id`.
+/// When `path` is omitted and `scan` is true, scans configured `project_roots` on demand and
+/// returns matching local checkout candidates without auto-mutating unless unambiguous or requested.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgCatalogLinkRepoParams {
+    pub project_id: String,
+    pub org_repo_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<PathBuf>,
+    #[serde(default)]
+    pub scan: bool,
+}
+
+/// A local checkout candidate found during an explicit on-demand `project_roots` scan.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgCatalogLinkRepoCandidate {
+    pub path: PathBuf,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<String>,
+}
+
+/// Answer for `org_catalog.link_repo`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgCatalogLinkRepoResult {
+    pub project: ProjectInfo,
+    #[serde(default)]
+    pub linked: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub candidates: Vec<OrgCatalogLinkRepoCandidate>,
+}
+
+/// Params for `org_catalog.connect_project`: links an existing local project to an org project
+/// in place (preserving local chats, repos, and history without creating a duplicate rail entry).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgCatalogConnectProjectParams {
+    pub local_project_id: String,
+    pub org_id: String,
+    pub org_project_id: String,
+}
+
+/// Answer for `org_catalog.connect_project`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgCatalogConnectProjectResult {
+    pub project: ProjectInfo,
 }

@@ -93,8 +93,11 @@ pub fn projects_folder(core: &Core) -> Option<PathBuf> {
     let roots = (core.preferences().get().project_roots.into_iter())
         .map(|root| sikemux_process::paths::expand_home(&root.path))
         .filter(|root| root.is_dir());
-    let mut parents: Vec<PathBuf> = (core.workspaces().project_paths().into_iter())
-        .filter_map(|path| path.parent().map(Path::to_path_buf))
+    let mut parents: Vec<PathBuf> = (core.workspaces().projects().into_iter())
+        .filter(|project| {
+            !project.space_home && !core.workspaces().is_managed_project(&project.path)
+        })
+        .filter_map(|project| project.path.parent().map(Path::to_path_buf))
         .collect();
     parents.sort();
     let mut groups: Vec<&[PathBuf]> = parents.chunk_by(|a, b| a == b).collect();
@@ -219,7 +222,10 @@ pub async fn create(core: &Arc<Core>, params: NewProjectParams) -> CoreResult<Pr
             Err(error) => {
                 let _ = super::workspace::remove_project(
                     core,
-                    super::workspace::RemoveProjectParams { path: project.path },
+                    super::workspace::RemoveProjectParams {
+                        path: project.path,
+                        project_id: Some(project.id),
+                    },
                 );
                 if created_dir {
                     let _ = std::fs::remove_dir_all(&dir);

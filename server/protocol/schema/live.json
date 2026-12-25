@@ -27,7 +27,8 @@
         "mods.changed",
         "plan.changed",
         "orgs.changed",
-        "shares.changed"
+        "shares.changed",
+        "catalog.changed"
       ]
     },
     "RevokeReason": {

@@ -1005,6 +1005,8 @@ mod tests {
             space_home: false,
             execution_lease: None,
             work_badge: None,
+            org_project: None,
+            org_match_hint: None,
         }
     }
 

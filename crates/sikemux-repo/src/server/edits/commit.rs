@@ -248,6 +248,17 @@ pub async fn call(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, S
         if message.is_none() && !(sync || land || push) {
             return Err("message must be the commit message".to_owned().into());
         }
+        // Block direct main-checkout agent commits when a repository is shared by >1 open projects.
+        if message.is_some() && !has_git_worktree {
+            let is_linked_wt = crate::server::worktree::agent::linked_at(&dir).is_some();
+            if !is_linked_wt && core.workspaces().is_shared_repo(&dir) {
+                return Err(format!(
+                    "Cannot commit directly on shared checkout {} because it is attached to multiple open projects; work in an isolated worktree (checkout: \"own\") and land from there.",
+                    dir.display()
+                )
+                .into());
+            }
+        }
         let own = super::land::own_checkout_of(&core, &agent_id, &dir);
         if land && own.is_none() {
             lands_from(&core, &agent_id, &project, &dir)?;
@@ -672,7 +683,7 @@ pub fn checkout_for(
     let project_info = project_info_for(core, agent_id, project);
     let attached_repos: Vec<PathBuf> = project_info
         .as_ref()
-        .map(|info| info.repos.iter().map(|repo| repo.path.clone()).collect())
+        .map(|info| info.local_repos().map(|(_, p)| p.to_path_buf()).collect())
         .unwrap_or_default();
     let workspace_root =
         workspace_project_root(core, agent_id).filter(|root| root != project && root.is_dir());
@@ -745,11 +756,14 @@ pub fn checkout_for(
                             return Ok((real, found));
                         }
                     }
-                    if let Some(info) = project_info.as_ref().filter(|info| info.repos.len() > 1) {
+                    if let Some(info) = project_info
+                        .as_ref()
+                        .filter(|info| info.local_repo_count() > 1)
+                    {
                         return Err(format!(
                             "Nothing was committed: project \"{}\" has {} attached repositories ({}). Name the paths to commit inside the repository that holds them.",
                             info.name,
-                            info.repos.len(),
+                            info.local_repo_count(),
                             info.repo_names_summary()
                         ));
                     }

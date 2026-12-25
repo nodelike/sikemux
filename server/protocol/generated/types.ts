@@ -65,7 +65,8 @@ export type AccountEventType =
   | "mods.changed"
   | "plan.changed"
   | "orgs.changed"
-  | "shares.changed";
+  | "shares.changed"
+  | "catalog.changed";
 export const accountEventTypeValues: readonly AccountEventType[] = [
   "device.added",
   "device.changed",
@@ -80,6 +81,7 @@ export const accountEventTypeValues: readonly AccountEventType[] = [
   "plan.changed",
   "orgs.changed",
   "shares.changed",
+  "catalog.changed",
 ];
 
 /** The name, email and picture the account signed in with, for a host to show who it belongs to. */
@@ -2506,6 +2508,8 @@ export interface ShareRegistration {
   host: DeviceKey;
   /** The normalized repository address (for example github.com/acme/web). Required when the org has allowed repository rules configured. */
   repo?: string;
+  /** Optional org catalog project ID when sharing an org-linked project (including zero-repo projects). */
+  projectId?: string;
 }
 
 /** The share registry as one host sees it: each of its account's orgs whose Team plan is paid. shares.changed and orgs.changed say when to read it again. */

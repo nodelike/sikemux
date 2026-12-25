@@ -23,6 +23,7 @@ pub mod memory;
 pub mod model_providers;
 pub mod notch;
 pub mod now;
+pub mod org_catalog;
 pub mod owners;
 pub mod pins;
 pub mod playbook;

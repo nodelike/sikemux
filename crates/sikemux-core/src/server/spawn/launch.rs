@@ -286,6 +286,14 @@ pub(crate) fn start_for_host(core: &Arc<Core>, plan: ForHost) -> Result<Value, S
         crate::server::yolo_policy::enforce_launch(core, &launch.cwd, launch.permission_mode);
     launch.permission_mode = clamped_mode;
     let project = core.workspaces().project_of(&launch.cwd);
+    if core
+        .workspaces()
+        .project_by_path_or_id(&project)
+        .and_then(|p| p.org_project)
+        .is_some_and(|link| link.is_viewer() || !link.is_active())
+    {
+        launch.permission_mode = PermissionMode::WorkspaceWrite;
+    }
     let named = core.names().adopt(
         Adopted {
             agent_id: &plan.agent_id,
@@ -416,6 +424,10 @@ pub(super) fn start(
         .map_or(target_cwd, |resumed| resumed.cwd.clone());
     let project_info = core.workspaces().project_by_path_or_id(&target_project);
     let target_repo = resolve_spawn_repo(project_info.as_ref(), &cwd, repo, own)?;
+    // When a canonical repository checkout is shared across multiple open projects (refcount > 1),
+    // automatically isolate spawned workers in a worktree instead of editing the shared checkout.
+    let shared_repo = resume.is_none() && !own && is_shared_main_checkout(core, &target_repo);
+    let own = own || shared_repo;
     let (mut checkout, cwd) = if own {
         let prompt = text_param(params, "prompt", MAX_PROMPT_BYTES)?.unwrap_or_default();
         let branch = checkout_branch(branch, Some(&task), prompt);
@@ -474,6 +486,16 @@ pub(super) fn start(
     let (clamped_mode, _) =
         crate::server::yolo_policy::enforce_launch(core, &launch.cwd, launch.permission_mode);
     launch.permission_mode = clamped_mode;
+    if core
+        .workspaces()
+        .projects()
+        .into_iter()
+        .find(|project| project.id == target_project)
+        .and_then(|project| project.org_project)
+        .is_some_and(|link| link.is_viewer() || !link.is_active())
+    {
+        launch.permission_mode = PermissionMode::WorkspaceWrite;
+    }
     if let Some(effort) = effort_param(params, &provider)? {
         launch.effort = Some(effort);
     } else if let Some(role_effort) = resolved_role
@@ -488,7 +510,7 @@ pub(super) fn start(
         saved::same_account(&provider, &launch, saved)?;
     }
     launch.resume_id = resume.map(|saved| saved.session_id.clone());
-    let project = target_project;
+    let project = target_project.clone();
     let (agent_id, named) = match hired {
         Some(hired) => {
             let named = core.names().adopt(
@@ -535,6 +557,11 @@ pub(super) fn start(
         error.to_string()
     })?;
     if let Some(tree) = &checkout.0 {
+        let owner_project_id = project_info
+            .as_ref()
+            .map(|info| info.id.as_str())
+            .unwrap_or(&target_project);
+        worktree::agent::stamp_owner(&tree.path, owner_project_id, &agent_id, &tree.repo);
         worktree::agent::warm_up(tree);
     }
     let own_tree = (checkout.0.as_ref()).or_else(|| resumed.as_ref()?.worktree.as_ref());
@@ -741,15 +768,35 @@ fn cwd_matches_repo(cwd: &Path, repo_path: &Path) -> bool {
         .is_some_and(|main| main == real_repo)
 }
 
+fn is_shared_main_checkout(core: &Core, target: &Path) -> bool {
+    if !target.is_dir() {
+        return false;
+    }
+    let repo_root = sikemux_process::files::repo_root(target)
+        .map(Path::to_path_buf)
+        .or_else(|| crate::git::main_checkout(target));
+    let Some(root) = repo_root else {
+        return false;
+    };
+    let main = crate::git::main_checkout(&root).unwrap_or(root.clone());
+    // If target is already inside a linked worktree, it is already isolated.
+    let real_root = sikemux_process::files::real_path(&root).unwrap_or(root);
+    let real_main = sikemux_process::files::real_path(&main).unwrap_or(main);
+    if real_root != real_main {
+        return false;
+    }
+    core.workspaces().is_shared_repo(&real_main)
+}
+
 /// Resolves the working directory / repository root for `agent_spawn` under `0/1/N`-repo projects.
 ///
 /// - When `repo` is given: resolves against `project.repos` (id, path, name, basename), with a
 ///   fallback to `cwd.join(repo)` when that subfolder is a git repo. Errors clearly if a 0-repo
-///   project has no matching repo.
+///   project has no matching repo or if the matched repo is not cloned locally yet.
 /// - When `repo` is omitted and `own == true`:
-///   - `0 repos`: returns `cwd` so `cut_or_snapshot_with` creates a clean folder snapshot.
-///   - `1 repo`: targets that single attached repo (or `cwd` if already inside it).
-///   - `N > 1 repos`: targets `cwd` if already inside one of the attached repos, otherwise
+///   - `0 local repos`: returns `cwd` so `cut_or_snapshot_with` creates a clean folder snapshot.
+///   - `1 local repo`: targets that single attached repo (or `cwd` if already inside it).
+///   - `N > 1 local repos`: targets `cwd` if already inside one of the attached repos, otherwise
 ///     returns an ambiguity error listing every attached repository.
 /// - When `repo` is omitted and `own == false`: returns `cwd` directly with zero git assumptions.
 pub(crate) fn resolve_spawn_repo(
@@ -762,7 +809,15 @@ pub(crate) fn resolve_spawn_repo(
         if let Some(info) = project {
             if info.has_repos() {
                 match info.resolve_repo(spec) {
-                    Ok(attached) => return Ok(attached.path.clone()),
+                    Ok(attached) => {
+                        if let Some(path) = attached.path.as_ref() {
+                            return Ok(path.clone());
+                        }
+                        return Err(format!(
+                            "repository \"{}\" is attached to project \"{}\" but not cloned locally yet",
+                            attached.name, info.name
+                        ));
+                    }
                     Err(err) => {
                         let candidate = cwd.join(spec);
                         if !Path::new(spec).is_absolute()
@@ -801,20 +856,18 @@ pub(crate) fn resolve_spawn_repo(
     let Some(info) = project else {
         return Ok(cwd.to_path_buf());
     };
-    match info.repos.as_slice() {
+    let local: Vec<&Path> = info.local_repos().map(|(_, p)| p).collect();
+    match local.as_slice() {
         [] => Ok(cwd.to_path_buf()),
         [only] => {
-            if cwd_matches_repo(cwd, &only.path) {
+            if cwd_matches_repo(cwd, only) {
                 Ok(cwd.to_path_buf())
             } else {
-                Ok(only.path.clone())
+                Ok((*only).to_path_buf())
             }
         }
         many => {
-            if many
-                .iter()
-                .any(|attached| cwd_matches_repo(cwd, &attached.path))
-            {
+            if many.iter().any(|attached| cwd_matches_repo(cwd, attached)) {
                 Ok(cwd.to_path_buf())
             } else {
                 Err(format!(

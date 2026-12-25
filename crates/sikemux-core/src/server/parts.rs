@@ -20,9 +20,10 @@ use super::{streams, themes, ServerConfig};
 use super::{
     agent_vault, auto_classifier, batons, bug_reports, chief, device_view, egress_proxy,
     evidence_gate, finished, git, goal_summary, goals, harness, hooks, host_mode, host_stats,
-    hosts, inbox, intake, layout, lifecycle, line, mail, mcp_discovery, memory, mods, now, outside,
-    pictures, pins, project_cards, remote_image, session_watch, settling, space, spare, stalls,
-    swarm_safety, tailscale, tasks, tool_wal, tools, triggers, updates, voice, Core,
+    hosts, inbox, intake, layout, lifecycle, line, mail, mcp_discovery, memory, mods, now,
+    org_catalog, outside, pictures, pins, project_cards, remote_image, session_watch, settling,
+    space, spare, stalls, swarm_safety, tailscale, tasks, tool_wal, tools, triggers, updates,
+    voice, Core,
 };
 
 pub(crate) struct Fields {
@@ -86,6 +87,7 @@ pub(crate) struct Fields {
     pub(super) intake: intake::Intake,
     pub(super) exact_call_auth: sikemux_trust::ExactCallAuthGate,
     pub(super) mcp_discovery: mcp_discovery::McpDiscoveryIndex,
+    pub(super) org_catalog_sync: org_catalog::sync::CatalogSync,
 }
 
 pub(crate) trait Parts {
@@ -143,6 +145,7 @@ pub(crate) trait Parts {
     fn intake(&self) -> &intake::Intake;
     fn exact_call_auth(&self) -> &sikemux_trust::ExactCallAuthGate;
     fn mcp_discovery(&self) -> &mcp_discovery::McpDiscoveryIndex;
+    fn org_catalog_sync(&self) -> &org_catalog::sync::CatalogSync;
 }
 
 impl Parts for Core {
@@ -361,11 +364,15 @@ impl Parts for Core {
     fn mcp_discovery(&self) -> &mcp_discovery::McpDiscoveryIndex {
         &self.kept::<Fields>().mcp_discovery
     }
+
+    fn org_catalog_sync(&self) -> &org_catalog::sync::CatalogSync {
+        &self.kept::<Fields>().org_catalog_sync
+    }
 }
 
 /// Walking every part of the core.
 pub(crate) trait PartCore {
-    fn parts(&self) -> [&dyn Part; 55];
+    fn parts(&self) -> [&dyn Part; 56];
 
     /// Every feature's tasks, to end when the core stops.
     fn start_parts(self: &Arc<Self>) -> Vec<JoinHandle<()>>;
@@ -381,7 +388,7 @@ pub(crate) trait PartCore {
 }
 
 impl PartCore for Core {
-    fn parts(&self) -> [&dyn Part; 55] {
+    fn parts(&self) -> [&dyn Part; 56] {
         [
             self.harness(),
             self.outside(),
@@ -436,6 +443,7 @@ impl PartCore for Core {
             self.chiefs(),
             self.now(),
             self.finishing(),
+            self.org_catalog_sync(),
             &super::lsp::Lsp,
             &super::fast_forward::FastForward,
         ]

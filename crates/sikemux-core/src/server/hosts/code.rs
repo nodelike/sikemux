@@ -81,6 +81,13 @@ pub(crate) struct Code {
     /// Shallow boundary commit IDs when the accompanying git bundle is a shallow seed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shallow_roots: Vec<String>,
+    /// Attached repo alias when resolving an uncloned repo on a peer host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_alias: Option<String>,
+    /// True when the lead's host does not have a local checkout of the repo and asks the peer
+    /// to cut a worktree directly from its own local checkout of `identity`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub remote_only: bool,
 }
 
 impl Code {
@@ -134,6 +141,97 @@ pub(crate) fn package_for(cwd: &Path, uncommitted: bool) -> Result<Packed, Strin
     package_for_with_workspace(cwd, uncommitted, None)
 }
 
+/// Normalizes an attached repo's identity in memory without spawning subprocesses.
+pub(crate) fn attached_repo_identity(
+    repo: &sikemux_view::workspace::AttachedRepo,
+) -> Option<String> {
+    repo.identity
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            repo.remote_url
+                .as_deref()
+                .map(crate::server::org_catalog::sync::fast_normalized_remote)
+                .filter(|s| !s.is_empty())
+        })
+}
+
+/// Finds an uncloned attached repo on `project` matching `requested_repo` (or the primary/only
+/// uncloned repo when `requested_repo` is `None`).
+pub(crate) fn find_uncloned_attached_repo<'a>(
+    project: &'a sikemux_view::workspace::ProjectInfo,
+    requested_repo: Option<&str>,
+) -> Option<&'a sikemux_view::workspace::AttachedRepo> {
+    if let Some(req) = requested_repo.map(str::trim).filter(|s| !s.is_empty()) {
+        return project.repos.iter().find(|repo| {
+            repo.path.is_none()
+                && (repo.name.eq_ignore_ascii_case(req)
+                    || repo.id == req
+                    || repo.org_repo_id.as_deref() == Some(req)
+                    || repo
+                        .repo_slug
+                        .as_deref()
+                        .is_some_and(|slug| slug.eq_ignore_ascii_case(req)))
+        });
+    }
+    let mut uncloned = project.repos.iter().filter(|repo| repo.path.is_none());
+    let first = uncloned.next()?;
+    if first.primary {
+        return Some(first);
+    }
+    if let Some(primary) = project
+        .repos
+        .iter()
+        .find(|repo| repo.path.is_none() && repo.primary)
+    {
+        return Some(primary);
+    }
+    // If there is only one uncloned repo (or no local repos at all), default to the first.
+    if uncloned.next().is_none() || project.local_repos().next().is_none() {
+        Some(first)
+    } else {
+        None
+    }
+}
+
+/// Packages an uncloned attached repo reference so a peer host holding a local checkout of that
+/// repository can cut a worktree directly from its own `HEAD` without bundling an empty managed dir.
+pub(crate) fn package_for_remote_repo(
+    project_name: &str,
+    repo: &sikemux_view::workspace::AttachedRepo,
+    fallback_path: &Path,
+) -> Result<Packed, String> {
+    let identity = attached_repo_identity(repo).ok_or_else(|| {
+        format!(
+            "attached repository {} has no remote URL or identity",
+            repo.name
+        )
+    })?;
+    Ok(Packed {
+        repo: fallback_path.to_path_buf(),
+        code: Code {
+            mode: CodeMode::GitBundle,
+            project: project_name.to_owned(),
+            remote: repo.remote_url.clone(),
+            identity: Some(identity),
+            workspace_id: None,
+            zero_commit_git: false,
+            root_commit: None,
+            origin: repo.remote_url.clone(),
+            commit: String::new(),
+            branch: repo.default_branch.clone(),
+            inside: String::new(),
+            patch: None,
+            shallow_roots: Vec::new(),
+            repo_alias: Some(repo.name.clone()),
+            remote_only: true,
+        },
+        left_behind: 0,
+    })
+}
+
 /// Same as [`package_for`], carrying the project's `ws:<uuid>` workspace identity when known so
 /// non-git folders and 0-commit repositories bootstrap cleanly onto linked hosts.
 pub(crate) fn package_for_with_workspace(
@@ -168,6 +266,8 @@ pub(crate) fn package_for_with_workspace(
                 inside: String::new(),
                 patch: None,
                 shallow_roots: Vec::new(),
+                repo_alias: None,
+                remote_only: false,
             },
             left_behind: 0,
         });
@@ -206,6 +306,8 @@ pub(crate) fn package_for_with_workspace(
                 inside: inside(cwd, &repo).to_string_lossy().into_owned(),
                 patch: None,
                 shallow_roots: Vec::new(),
+                repo_alias: None,
+                remote_only: false,
             },
             repo,
             left_behind: 0,
@@ -228,6 +330,8 @@ pub(crate) fn package_for_with_workspace(
         },
         commit,
         shallow_roots: Vec::new(),
+        repo_alias: None,
+        remote_only: false,
     };
     let left_behind = match uncommitted {
         true => 0,
@@ -591,11 +695,26 @@ fn watched(git: Git, args: &[&str], dir: &Path) -> Result<String, String> {
     }
 }
 
+fn project_repo_roots(core: &Core) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    for project in core.workspaces().projects() {
+        if !crate::server::workspace::is_managed_project(&project.path) {
+            roots.push(project.path.clone());
+        }
+        for (_, repo_path) in project.local_repos() {
+            roots.push(repo_path.to_path_buf());
+        }
+    }
+    roots.sort();
+    roots.dedup();
+    roots
+}
+
 /// The checkouts of this host's projects of the repository `code` comes from: the same
 /// repository identity, which a repository with no remote has too, else, from a host that sends
 /// none, one of the same remote.
 fn projects_with(core: &Core, code: &Code) -> Vec<PathBuf> {
-    let mut repos: Vec<PathBuf> = (core.workspaces().project_paths().into_iter())
+    let mut repos: Vec<PathBuf> = (project_repo_roots(core).into_iter())
         .filter_map(|project| {
             let repo = Git::quick(&project)
                 .trimmed(&["rev-parse", "--path-format=absolute", "--show-toplevel"])
@@ -920,9 +1039,15 @@ fn chosen_clone(
     if let Some(repo) = repos.iter().find(standing) {
         return Ok(Some(repo.clone()));
     }
-    let chosen = (there.and_then(|id| core.workspaces().project_info(id)))
-        .and_then(|project| toplevel(&project.path))
-        .filter(|repo| repos.contains(repo));
+    let chosen = (there.and_then(|id| core.workspaces().project_info(id))).and_then(|project| {
+        toplevel(&project.path)
+            .filter(|repo| repos.contains(repo))
+            .or_else(|| {
+                project.local_repos().find_map(|(_, repo_path)| {
+                    toplevel(repo_path).filter(|repo| repos.contains(repo))
+                })
+            })
+    });
     match (chosen, repos.as_slice()) {
         (Some(repo), _) => Ok(Some(repo)),
         (None, []) => Ok(None),
@@ -940,7 +1065,7 @@ fn chosen_clone(
 
 /// Whether `dir` is the repository of one of this host's projects.
 fn is_project_repo(core: &Core, dir: &Path) -> bool {
-    core.workspaces().project_paths().iter().any(|project| {
+    project_repo_roots(core).iter().any(|project| {
         Git::quick(project)
             .trimmed(&["rev-parse", "--path-format=absolute", "--show-toplevel"])
             .is_ok_and(|top| Path::new(&top) == dir)
@@ -1071,6 +1196,35 @@ pub(crate) fn checkout(
 ) -> Result<Checked, String> {
     if code.mode == CodeMode::WorkspaceSnapshot {
         return workspace_sync::checkout_workspace(core, host, agent_id, code, bundle, branch);
+    }
+    if code.remote_only {
+        let Some(repo) = worker_repo(core, code) else {
+            let label = code.repo_alias.as_deref().unwrap_or(&code.project);
+            return Err(format!(
+                "this host does not have a local checkout of {label}"
+            ));
+        };
+        let head = Git::quick(&repo)
+            .trimmed(&["rev-parse", "HEAD"])
+            .map_err(|error| format!("peer checkout has no HEAD commit: {error}"))?;
+        let inside = relative(&code.inside)?;
+        let (branch, path) = worktree::cut(&repo, branch, &head)?;
+        worktree::seed_in_background(&repo, &path);
+        return Ok(Checked::Ready(
+            Box::new(Tree {
+                agent_id: agent_id.to_owned(),
+                repo,
+                path: path.clone(),
+                branch,
+                base: head,
+                lead_changes: None,
+                sent: None,
+                workspace_sync: false,
+                zero_commit_git: false,
+                base_manifest: None,
+            }),
+            path.join(inside),
+        ));
     }
     if !is_commit_id(&code.commit) {
         return Err("the lead's commit is not a commit id".into());
@@ -1508,6 +1662,8 @@ mod tests {
             inside: String::new(),
             patch: None,
             shallow_roots: Vec::new(),
+            repo_alias: None,
+            remote_only: false,
         };
         let started = Instant::now();
         let opened = open_project(&core, &code, None, true, None, false, None)
@@ -1569,5 +1725,44 @@ mod tests {
 
         let packed = package_for_with_workspace(&wt, false, None).expect("package worktree");
         assert_eq!(packed.code.project, "sikemux");
+    }
+
+    #[test]
+    fn find_and_package_uncloned_attached_repo_uses_remote_only_git_bundle() {
+        let project = sikemux_view::workspace::ProjectInfo {
+            id: "proj-org".into(),
+            name: "Infra".into(),
+            path: PathBuf::from("/data/projects/proj-org"),
+            repos: vec![sikemux_view::workspace::AttachedRepo {
+                id: "repo-tf".into(),
+                path: None,
+                name: "terraform".into(),
+                primary: true,
+                identity: None,
+                git: None,
+                code_host: None,
+                org_repo_id: Some("org-repo-1".into()),
+                remote_url: Some("git@github.com:acme/terraform.git".into()),
+                repo_slug: Some("acme/terraform".into()),
+                provider: Some(sikemux_view::org_catalog::GitProvider::Github),
+                default_branch: Some("main".into()),
+                suggested_local_path: None,
+                existing_project: None,
+            }],
+            ..sikemux_view::workspace::ProjectInfo::default()
+        };
+
+        let found = find_uncloned_attached_repo(&project, Some("terraform"))
+            .expect("should resolve uncloned attached repo by alias");
+        let packed = package_for_remote_repo(&project.name, found, &project.path)
+            .expect("should package remote-only git bundle reference");
+        assert_eq!(packed.code.mode, CodeMode::GitBundle);
+        assert!(packed.code.remote_only);
+        assert_eq!(
+            packed.code.identity.as_deref(),
+            Some("github.com/acme/terraform")
+        );
+        assert_eq!(packed.code.repo_alias.as_deref(), Some("terraform"));
+        assert_eq!(packed.code.branch.as_deref(), Some("main"));
     }
 }

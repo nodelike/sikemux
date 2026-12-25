@@ -256,6 +256,9 @@ crate::calls! {
     "org_catalog.break_glass" OrgCatalogBreakGlass (crate::org_catalog::OrgCatalogBreakGlassParams) -> crate::org_catalog::OrgCatalogBreakGlassResult;
     "org_catalog.rbac_settings" OrgCatalogRbacSettings (crate::org_catalog::OrgCatalogRbacSettingsParams) -> crate::org_catalog::OrgRbacSettings;
     "org_catalog.update_rbac_settings" OrgCatalogUpdateRbacSettings (crate::org_catalog::UpdateOrgRbacSettingsParams) -> crate::org_catalog::OrgRbacSettingsUpdated;
+    "org_catalog.sync" OrgCatalogSync (crate::org_catalog::OrgCatalogSyncParams) -> crate::org_catalog::OrgCatalogSyncResult;
+    "org_catalog.link_repo" OrgCatalogLinkRepo (crate::org_catalog::OrgCatalogLinkRepoParams) -> crate::org_catalog::OrgCatalogLinkRepoResult;
+    "org_catalog.connect_project" OrgCatalogConnectProject (crate::org_catalog::OrgCatalogConnectProjectParams) -> crate::org_catalog::OrgCatalogConnectProjectResult;
     "vaultRecoverySaved" VaultRecoverySaved (crate::params::NoParams) -> ();
     "vaultShowRecovery" VaultShowRecovery (crate::params::NoParams) -> ();
     "vaultList" VaultList (Option<crate::vault::VaultListParams>) -> Vec<crate::vault::VaultEntrySummary>;

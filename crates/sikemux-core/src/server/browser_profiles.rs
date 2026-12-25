@@ -61,7 +61,9 @@ impl<'a> ProjectPinIndex<'a> {
         }
         let mut pinned_projects = HashMap::new();
         for project in projects {
-            if project.space_home {
+            if project.space_home
+                || sikemux_workspace::server::workspace::is_managed_project(&project.path)
+            {
                 continue;
             }
             let normalized = resolve_path(&project.path);
@@ -156,12 +158,14 @@ pub fn apply_to_projects(
         let index =
             ProjectPinIndex::new(profiles, default_id, project_pins, projects, resolve_path);
         for project in projects.iter_mut() {
+            let skip_parent = project.space_home
+                || sikemux_workspace::server::workspace::is_managed_project(&project.path);
             project.browser_profile = Some(index.resolve(
                 spaces,
                 Some(project.path.as_path()),
                 Some(project.name.as_str()),
                 project.space.as_deref(),
-                project.space_home,
+                skip_parent,
                 resolve_path,
             ));
         }
@@ -185,6 +189,9 @@ pub fn resolve_for_project(
             ProjectPinIndex::new(profiles, default_id, project_pins, projects, resolve_path);
         let path = project_path.map(Path::new);
         let is_space_home = path.is_some_and(|folder| {
+            if sikemux_workspace::server::workspace::is_managed_project(folder) {
+                return true;
+            }
             let target = resolve_path(folder);
             projects
                 .iter()
@@ -742,6 +749,8 @@ mod tests {
             space_home: false,
             execution_lease: None,
             work_badge: None,
+            org_project: None,
+            org_match_hint: None,
         }
     }
 

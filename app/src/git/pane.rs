@@ -785,7 +785,7 @@ impl GitPane {
         if self.repo == self.project_repo {
             let project = bench.project()?;
             let attached = (project.repos.iter())
-                .find(|held| held.path == Path::new(&self.project_repo))
+                .find(|held| held.path.as_deref() == Some(Path::new(&self.project_repo)))
                 .and_then(|held| held.git.as_ref());
             let of_project = (self.section.is_none())
                 .then_some(project.git.as_ref())

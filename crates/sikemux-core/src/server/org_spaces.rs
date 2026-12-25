@@ -19,10 +19,17 @@ pub(crate) fn link(core: &Core) {
     let org_of_space = |space: &SpaceInfo| -> Option<String> {
         let projects = core.workspaces().projects_in_space(&space.id);
         let first = projects.first()?;
-        let org_of = |path: &std::path::Path| peer::connected_org(core, &path.to_string_lossy());
-        let org = org_of(&first.path)?;
+        let org_of = |project: &sikemux_view::workspace::ProjectInfo| {
+            project
+                .org_project
+                .as_ref()
+                .filter(|link| link.is_active())
+                .map(|link| link.org_id.clone())
+                .or_else(|| peer::connected_org(core, &project.path.to_string_lossy()))
+        };
+        let org = org_of(first)?;
         (projects.iter())
-            .all(|project| org_of(&project.path).as_deref() == Some(&org))
+            .all(|project| org_of(project).as_deref() == Some(&org))
             .then_some(org)
     };
     let mut spaces = core.workspaces().spaces();

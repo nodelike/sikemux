@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use sikemux_view::workspace::{AgentWorktree, Workspace, WorkspaceAgent};
 use sikemux_wire::protocol::ChatInfo;
@@ -22,6 +22,9 @@ pub struct WorkspaceAbove {
     pub projects_changed: fn(&Core),
     /// The project at this path is no longer offered.
     pub project_removed: fn(&Core, &str),
+    /// Local repo paths detached or released by project removal; core tears down watchers/LSP
+    /// only when their refcount across remaining `tracked_paths()` drops to zero.
+    pub repo_paths_released: fn(&Core, Vec<PathBuf>),
     /// The person picked which code hosts the project at this path uses.
     pub code_hosts_picked: fn(&Arc<Core>, &str),
     /// This agent is about to leave the workspace.

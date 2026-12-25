@@ -157,7 +157,7 @@ impl Outside {
         let Some(watcher) = watch(core, &top, seen.clone()) else {
             return;
         };
-        let project = core.workspaces().project_of(&top);
+        let project = super::log_key_for_path(core, &top);
         reconcile(store, &top, &seen, Look::Whole { since });
         let mut checkouts = self.checkouts.locked();
         if checkouts.len() >= MAX_CHECKOUTS {
@@ -376,7 +376,7 @@ impl Outside {
         let (project, seen) = match watched {
             Some((project, seen)) => (project, seen),
             None if !paths.is_empty() => (
-                core.workspaces().project_of(&top),
+                super::log_key_for_path(core, &top),
                 Arc::new(Mutex::new(Seen::default())),
             ),
             None => return,

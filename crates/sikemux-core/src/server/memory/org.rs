@@ -512,6 +512,69 @@ async fn sharing(core: &Arc<Core>) -> Option<Sharing> {
     for known in core.workspaces().projects() {
         let folder = known.path.to_string_lossy().into_owned();
         let local_key = known.identity.clone().unwrap_or_else(|| folder.clone());
+        if let Some(link) = &known.org_project {
+            if !link.is_active() {
+                continue;
+            }
+            let Some(list) = registry.orgs.iter().find(|list| list.org == link.org_id) else {
+                continue;
+            };
+            shared_orgs
+                .entry(local_key.clone())
+                .or_insert_with(|| list.org.clone());
+            let (Some(me), Some(org)) = (
+                list.members.iter().find(|member| member.you),
+                orgs.iter().find(|org| org.id == list.org),
+            ) else {
+                continue;
+            };
+            if org.hidden {
+                aside.insert(list.org.clone());
+                continue;
+            }
+            match vault::holds_key(core, &list.org) {
+                Some(true) => {}
+                Some(false) => {
+                    shut.entry(local_key.clone())
+                        .or_insert_with(|| org.name.clone());
+                    continue;
+                }
+                None => {
+                    aside.insert(list.org.clone());
+                    continue;
+                }
+            }
+            let manages = vault::manages_org(core, &list.org);
+            let approves = match approves_cache.get(&list.org).copied() {
+                Some(value) => value,
+                None => {
+                    let value = crate::server::account::org_policy(core, &list.org)
+                        .await
+                        .admins_approve_rules;
+                    approves_cache.insert(list.org.clone(), value);
+                    value
+                }
+            };
+            let writes = org.active && !link.is_viewer() && (manages || !approves);
+            let identity =
+                sikemux_view::workspace::org_project_identity(&link.org_id, &link.org_project_id);
+            let project = crate::server::shares::key(&identity);
+            shared.insert(
+                local_key,
+                vec![Shared {
+                    org: list.org.clone(),
+                    name: org.name.clone(),
+                    project,
+                    member: me.id.clone(),
+                    active: org.active,
+                    writes,
+                    members: first_names(list),
+                    child_name: None,
+                    child_rel: None,
+                }],
+            );
+            continue;
+        }
         let targets = crate::server::shares::opted_in_identities(core, &known.path);
         if targets.is_empty() {
             continue;
@@ -750,6 +813,61 @@ fn forget_org(core: &Core, state: &mut State, key: &str, kept_for: Option<KeptFo
         core.memory().save(state, &to);
     }
     core.memory().forget(key);
+}
+
+/// Immediately purges any locally cached org-vault plaintext for a revoked/archived org project
+/// without copying org entries into the local project store.
+pub(crate) fn purge_cached_plaintext(core: &Core, org_id: &str, org_project_id: &str) {
+    let identity = sikemux_view::workspace::org_project_identity(org_id, org_project_id);
+    let project_hash = crate::server::shares::key(&identity);
+    let store_key = format!("org:{org_id}:{project_hash}");
+    let changed = {
+        let memory = core.memory();
+        let mut state = memory.state.locked();
+        let removed_held = state.held.remove(&store_key).is_some();
+        let mut removed_shared = false;
+        state.shared.retain(|_, entries| {
+            let before = entries.len();
+            entries.retain(|entry| entry.key() != store_key);
+            removed_shared |= entries.len() != before;
+            !entries.is_empty()
+        });
+        removed_held || removed_shared
+    };
+    core.memory().forget(&store_key);
+    if changed {
+        tell_clients(core, false);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn seed_org_store_for_test(core: &Core, org_id: &str, org_project_id: &str) -> String {
+    let identity = sikemux_view::workspace::org_project_identity(org_id, org_project_id);
+    let project_hash = crate::server::shares::key(&identity);
+    let store_key = format!("org:{org_id}:{project_hash}");
+    let memory = core.memory();
+    let mut state = memory.state.locked();
+    let held = Held::new(&store_key, Store::Org);
+    state.held.insert(store_key.clone(), held);
+    memory.save(&mut state, &store_key);
+    store_key
+}
+
+#[cfg(test)]
+pub(crate) fn has_org_store_for_test(core: &Core, store_key: &str) -> (bool, bool) {
+    let in_mem = core.memory().state.locked().held.contains_key(store_key);
+    let in_db: i64 = core
+        .memory()
+        .db()
+        .locked()
+        .connection()
+        .query_row(
+            "SELECT COUNT(*) FROM stores WHERE key = ?1",
+            [store_key],
+            |row| row.get(0),
+        )
+        .unwrap_or(0);
+    (in_mem, in_db > 0)
 }
 
 /// Brings the vault's entry into the project's org store here, keeping the changes made here

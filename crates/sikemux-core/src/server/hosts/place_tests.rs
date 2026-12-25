@@ -1387,3 +1387,62 @@ fn browser_and_vault_work_stays_on_local_desk_host_under_elevated_pressure() {
     .expect("explicit linux selector should still route to temple");
     assert_eq!(explicit_linux.key, "temple");
 }
+
+#[test]
+fn zero_repo_managed_project_routes_to_warm_peer_when_local_lacks_repo() {
+    let throne = host_status("macos", 10, 32, 0, &[("antigravity", 90)], &["cargo"]);
+    let temple = host_status("linux", 16, 32, 0, &[("claude", 100)], &["cargo"]);
+    let plan = role_plan(
+        "engineering",
+        false,
+        &[
+            ("antigravity", Some("gemini-4-neon"), Some("high")),
+            ("claude", None, Some("medium")),
+        ],
+    );
+    let selected = select_host(
+        vec![
+            HostInput {
+                key: LOCAL_KEY.to_owned(),
+                name: "this".to_owned(),
+                link: None,
+                status: throne,
+                warm_repo: false,
+                active_load: 0,
+                pending: 0,
+            },
+            HostInput {
+                key: "temple".to_owned(),
+                name: "temple".to_owned(),
+                link: Some(link("temple", "temple")),
+                status: temple,
+                warm_repo: true,
+                active_load: 0,
+                pending: 0,
+            },
+        ],
+        Vec::new(),
+        &SelectParams {
+            selector_label: "auto",
+            mode: AutoMode::Omitted,
+            plan: &plan,
+            req: &Requirements::default(),
+            inferred_caps: &[],
+            inferred_os: None,
+            heavy_build: false,
+            local_pressure: PressureLevel::None,
+            local_builds: 0,
+            local_os: "macos",
+            local_active_load: 0,
+        },
+    )
+    .expect("warm peer should be selected when local lacks repo");
+
+    assert_eq!(selected.key, "temple");
+    assert!(selected.link.is_some());
+    assert!(
+        selected.placed_because.contains("peer has repo checkout"),
+        "expected warm-peer checkout placement reason, got: {}",
+        selected.placed_because
+    );
+}

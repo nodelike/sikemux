@@ -50,6 +50,26 @@ const WORKSPACE_FILES: [&str; 5] = [
 /// The repository and the branch its lands go on.
 type Key = (PathBuf, String);
 
+fn canonical_repo_key(repo: &Path) -> PathBuf {
+    sikemux_process::files::real_path(repo).unwrap_or_else(|_| repo.to_owned())
+}
+
+fn project_key_for_agent(
+    workspaces: &crate::server::workspace::Workspaces,
+    agent_id: &str,
+) -> Option<String> {
+    let agent = workspaces.agent(agent_id)?;
+    let project = workspaces.project_info(&agent.project)?;
+    Some(project.path.to_string_lossy().into_owned())
+}
+
+fn agent_project_key(core: &Core, agent_id: &str) -> Option<String> {
+    if let Some(key) = project_key_for_agent(core.workspaces(), agent_id) {
+        return Some(key);
+    }
+    core.names().get(agent_id).map(|named| named.project)
+}
+
 #[derive(Default)]
 pub struct LandQueue(Mutex<HashMap<Key, Line>>);
 
@@ -179,6 +199,7 @@ fn put_in_line(
         head,
         since,
     } = sent;
+    let repo = canonical_repo_key(&repo);
     let here = line(git(&repo, &["rev-parse", &format!("refs/heads/{base}")])?);
     let tip = land::laid_on(&repo, &base, &here, &[&head]);
     let Some(laid) = land::lay(
@@ -526,7 +547,11 @@ pub fn resume(core: &Arc<Core>) {
         let mut lines = core.land_queue().0.locked();
         for saved in saved {
             let (key, checkout, since) = match saved.sent {
-                Some(sent) => ((sent.repo, sent.base), None, sent.since),
+                Some(sent) => (
+                    (canonical_repo_key(&sent.repo), sent.base),
+                    None,
+                    sent.since,
+                ),
                 None => {
                     let Some(worktree) = land::own_checkout(core, &saved.agent) else {
                         eprintln!(
@@ -538,7 +563,11 @@ pub fn resume(core: &Arc<Core>) {
                     let Some(base) = worktree.base.clone() else {
                         continue;
                     };
-                    ((worktree.repo, base), Some(worktree.path), None)
+                    (
+                        (canonical_repo_key(&worktree.repo), base),
+                        Some(worktree.path),
+                        None,
+                    )
                 }
             };
             lines.entry(key.clone()).or_default().waiting.push(Waiting {
@@ -1300,7 +1329,8 @@ fn landed(
     stacked: &Stack,
     pushed: Option<&super::push::Pushed>,
 ) -> (Landed, HashMap<(String, String), String>) {
-    let project = core.workspaces().project_of(repo);
+    let fallback_project = core.workspaces().project_of(repo);
+    let mut touched_projects: BTreeSet<String> = BTreeSet::new();
     let signing = Signing::of(core);
     let final_tip = match pushed {
         Some(pushed) if pushed.blocked.is_empty() && pushed.note.is_none() => {
@@ -1346,7 +1376,10 @@ fn landed(
                 .filter_map(|line| line.split_once(' '))
                 .map(|(sha, subject)| (sha.to_owned(), subject.to_owned()))
                 .collect();
-        (core.repo_above().board_committed)(core, &project, &waiting.agent, &commits, true);
+        let agent_project =
+            agent_project_key(core, &waiting.agent).unwrap_or_else(|| fallback_project.clone());
+        touched_projects.insert(agent_project.clone());
+        (core.repo_above().board_committed)(core, &agent_project, &waiting.agent, &commits, true);
         onto = laid.tip.clone();
         landed.push((waiting.clone(), laid.commits.clone(), stays));
     }
@@ -1360,7 +1393,12 @@ fn landed(
             .map(str::to_owned)
             .collect();
         if !changed.is_empty() {
-            (core.repo_above().memory_land_diff)(core, &project, &changed, &final_tip);
+            if touched_projects.is_empty() {
+                touched_projects.insert(fallback_project);
+            }
+            for project in touched_projects {
+                (core.repo_above().memory_land_diff)(core, &project, &changed, &final_tip);
+            }
         }
     }
     (landed, rebased)
@@ -1376,7 +1414,7 @@ pub async fn check_before_push(
     head: &str,
     agent: &str,
 ) -> Result<(), String> {
-    let key: Key = (repo.to_owned(), base.to_owned());
+    let key: Key = (canonical_repo_key(repo), base.to_owned());
     let from = {
         let (repo, base, head) = (repo.to_owned(), base.to_owned(), head.to_owned());
         blocking(move || Ok(checked_below(&repo, &base, &head)))
@@ -1691,25 +1729,42 @@ fn record_land_receipt(
     duration_ms: u64,
     output_excerpt: Option<String>,
 ) {
-    let project = core.workspaces().project_of(repo);
     let tree_hash = git(repo, &["rev-parse", &format!("{commit}^{{tree}}")])
         .map(line)
         .unwrap_or_else(|_| commit.to_owned());
-    (core.repo_above().board_record_receipt)(
-        core,
-        &project,
-        ReceiptInput {
-            kind,
-            tier,
-            command,
-            exit_code,
-            tree_hash,
-            commit: Some(commit.to_owned()),
-            agents,
-            duration_ms,
-            output_excerpt,
-        },
-    );
+    // Route each receipt to the explicit project of the agent(s) that queued it rather than
+    // guessing from `project_of(repo)`, which is ambiguous on M:N shared repositories.
+    let mut by_project: Vec<(String, Vec<String>)> = Vec::new();
+    let fallback = || core.workspaces().project_of(repo);
+    if agents.is_empty() {
+        by_project.push((fallback(), Vec::new()));
+    } else {
+        for agent_id in agents {
+            let project = agent_project_key(core, &agent_id).unwrap_or_else(fallback);
+            if let Some((_, list)) = by_project.iter_mut().find(|(p, _)| *p == project) {
+                list.push(agent_id);
+            } else {
+                by_project.push((project, vec![agent_id]));
+            }
+        }
+    }
+    for (project, project_agents) in by_project {
+        (core.repo_above().board_record_receipt)(
+            core,
+            &project,
+            ReceiptInput {
+                kind,
+                tier,
+                command: command.clone(),
+                exit_code,
+                tree_hash: tree_hash.clone(),
+                commit: Some(commit.to_owned()),
+                agents: project_agents,
+                duration_ms,
+                output_excerpt: output_excerpt.clone(),
+            },
+        );
+    }
 }
 
 /// The `landChecks` of `sikemux.json` at `to` whose paths the change from `from` touches, each
@@ -2281,6 +2336,79 @@ mod tests {
         assert_eq!(
             local_only(&repo, "feat/pr-457", std::slice::from_ref(&sha)),
             ""
+        );
+    }
+
+    #[test]
+    fn canonical_repo_key_and_agent_project_routing_for_shared_repo() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("terraform");
+        let infra = dir.path().join("infra");
+        let studio = dir.path().join("studio");
+        for p in [&repo, &infra, &studio] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        git(&repo, &["init", "-b", "main"]).unwrap();
+
+        let workspaces = crate::server::workspace::Workspaces::new(None, None);
+        workspaces
+            .mutate_projects(|projects, _, _| {
+                projects.push(sikemux_view::workspace::ProjectInfo {
+                    id: "proj-infra".into(),
+                    name: "Infra".into(),
+                    path: infra.clone(),
+                    ..sikemux_view::workspace::ProjectInfo::default()
+                });
+                projects.push(sikemux_view::workspace::ProjectInfo {
+                    id: "proj-studio".into(),
+                    name: "Studio".into(),
+                    path: studio.clone(),
+                    ..sikemux_view::workspace::ProjectInfo::default()
+                });
+                Ok(())
+            })
+            .unwrap();
+        workspaces
+            .attach_project_repo("proj-infra", repo.clone(), Some("terraform".into()), true)
+            .unwrap();
+        workspaces
+            .attach_project_repo("proj-studio", repo.clone(), Some("terraform".into()), true)
+            .unwrap();
+
+        for (agent_id, project_id) in [
+            ("agent-infra", "proj-infra"),
+            ("agent-studio", "proj-studio"),
+        ] {
+            workspaces
+                .put_agent_draft(
+                    serde_json::json!({
+                        "id": agent_id,
+                        "provider": "claude",
+                        "project": project_id,
+                        "cwd": repo,
+                        "title": agent_id,
+                        "permissionMode": "bypass",
+                        "createdAt": 1,
+                    })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                )
+                .unwrap();
+        }
+
+        // Receipts and board/memory routing resolve explicitly via agent.project, never ambiguous project_of(repo).
+        assert_eq!(
+            project_key_for_agent(&workspaces, "agent-infra").as_deref(),
+            Some(infra.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            project_key_for_agent(&workspaces, "agent-studio").as_deref(),
+            Some(studio.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            canonical_repo_key(&repo.join(".")),
+            canonical_repo_key(&repo)
         );
     }
 }

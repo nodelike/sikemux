@@ -60,6 +60,9 @@ pub(crate) use brief::{
 };
 pub(crate) use check::settle;
 pub(crate) use now_check::{set_aside, why as set_aside_why, SetAside};
+pub(crate) use org::purge_cached_plaintext as purge_org_project_plaintext;
+#[cfg(test)]
+pub(crate) use org::{has_org_store_for_test, seed_org_store_for_test};
 pub(crate) use personal_sync::{sync_personal, COLLECTION as PERSONAL_SYNC_COLLECTION};
 pub(crate) use promote::promote_all;
 pub(crate) use record::{

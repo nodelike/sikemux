@@ -70,6 +70,8 @@ fn project() -> ProjectInfo {
         space_home: false,
         execution_lease: None,
         work_badge: None,
+        org_project: None,
+        org_match_hint: None,
     }
 }
 
@@ -1388,7 +1390,7 @@ fn v7_to_v8_migration_populates_repos_and_preserves_workspace_state() {
     let alpha = workspaces.project_info("proj-alpha").unwrap();
     assert_eq!(alpha.repos.len(), 1);
     assert!(alpha.repos[0].primary);
-    assert_eq!(alpha.repos[0].path, git_dir);
+    assert_eq!(alpha.repos[0].path.as_deref(), Some(git_dir.as_path()));
     assert_eq!(
         alpha.repos[0].identity.as_deref(),
         Some("github.com/acme/alpha")
@@ -1485,7 +1487,10 @@ fn zero_and_multi_repo_attach_detach_primary_rename_and_lookup() {
         .attach_project_repo("proj-ops", inner_repo.clone(), None, false)
         .unwrap();
     assert_eq!(p3.repos.len(), 3);
-    assert_eq!(p3.primary_repo().unwrap().path, external_api);
+    assert_eq!(
+        p3.primary_repo().unwrap().path.as_deref(),
+        Some(external_api.as_path())
+    );
 
     // Re-attaching an existing canonical path is idempotent and updates primary/name.
     let web_id = p2.repos[1].id.clone();
@@ -1530,18 +1535,24 @@ fn zero_and_multi_repo_attach_detach_primary_rename_and_lookup() {
         .unwrap();
     let after_rename = workspaces.project_info("proj-ops").unwrap();
     assert_eq!(after_rename.path, renamed_dir);
-    assert!(after_rename.repos.iter().any(|r| r.path == external_api));
-    assert!(after_rename.repos.iter().any(|r| r.path == external_web));
     assert!(after_rename
         .repos
         .iter()
-        .any(|r| r.path == renamed_dir.join("docs-repo")));
+        .any(|r| r.path.as_deref() == Some(external_api.as_path())));
+    assert!(after_rename
+        .repos
+        .iter()
+        .any(|r| r.path.as_deref() == Some(external_web.as_path())));
+    assert!(after_rename
+        .repos
+        .iter()
+        .any(|r| r.path.as_deref() == Some(renamed_dir.join("docs-repo").as_path())));
 
     // set_primary_project_repo switches primary cleanly.
     let api_id = after_rename
         .repos
         .iter()
-        .find(|r| r.path == external_api)
+        .find(|r| r.path.as_deref() == Some(external_api.as_path()))
         .unwrap()
         .id
         .clone();
@@ -1589,4 +1600,141 @@ fn zero_and_multi_repo_attach_detach_primary_rename_and_lookup() {
     assert!(workspaces
         .attach_project_repo(&home.id, external_api, None, false)
         .is_err());
+}
+
+#[test]
+fn managed_project_safety_and_mn_shared_checkout_refcounting() {
+    let data = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let root_path = sikemux_process::files::real_path(root.path()).unwrap();
+    let terraform = root_path.join("terraform");
+    let infra_home = root_path.join("infra-work");
+    let studio_home = root_path.join("studio-work");
+    for dir in [&terraform, &infra_home, &studio_home] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    crate::git::Git::quick(&terraform)
+        .trimmed(&["init", "-q", "-b", "main"])
+        .unwrap();
+
+    let workspaces = Workspaces::new(Some(data.path()), None);
+    workspaces.set_spaces(vec![test_space("personal")]).unwrap();
+
+    // Managed 0-repo project under data_dir/projects/<id> is recognized as managed, excluded
+    // from tracked_paths(), and never inherits space from ancestor folders.
+    let managed_dir = workspaces.project_dir("proj-org-zero");
+    std::fs::create_dir_all(&managed_dir).unwrap();
+    assert!(workspaces.is_managed_project(&managed_dir));
+    workspaces
+        .mutate_projects(|projects, _, _| {
+            projects.push(ProjectInfo {
+                id: "proj-org-zero".into(),
+                name: "Org Zero".into(),
+                path: managed_dir.clone(),
+                identity: Some("orgproj:org-1:p-zero".into()),
+                ..ProjectInfo::default()
+            });
+            Ok(())
+        })
+        .unwrap();
+    assert!(
+        !workspaces.tracked_paths().contains(&managed_dir),
+        "managed 0-repo project dir must stay out of tracked_paths()"
+    );
+    // Space inheritance skips managed project folders even if data_dir were added to a space.
+    workspaces
+        .add_project(
+            data.path().to_path_buf(),
+            Some("data".into()),
+            Some("p-data".into()),
+            Some("personal".into()),
+        )
+        .unwrap();
+    let zero_view = resolved_project(&workspaces, "proj-org-zero");
+    assert_eq!(zero_view.space, None);
+    assert!(!zero_view.space_followed);
+
+    // M:N shared checkout: standalone terraform + infra + studio all referencing terraform.
+    let standalone = workspaces
+        .add_project(
+            terraform.clone(),
+            Some("terraform".into()),
+            Some("proj-standalone".into()),
+            None,
+        )
+        .unwrap();
+    assert_eq!(workspaces.repo_refcount(&terraform), 1);
+    assert!(!workspaces.is_shared_repo(&terraform));
+
+    workspaces
+        .add_project(
+            infra_home.clone(),
+            Some("Infra".into()),
+            Some("proj-infra".into()),
+            None,
+        )
+        .unwrap();
+    let infra = workspaces
+        .attach_project_repo(
+            "proj-infra",
+            terraform.clone(),
+            Some("terraform".into()),
+            true,
+        )
+        .unwrap();
+    // Attaching a folder that is already open as a standalone project surfaces DuplicateProjectHint.
+    let hint = infra.repos[0]
+        .existing_project
+        .as_ref()
+        .expect("duplicate project hint expected when attaching standalone project folder");
+    assert_eq!(hint.project_id, standalone.id);
+    assert_eq!(hint.project_name, "terraform");
+
+    workspaces
+        .add_project(
+            studio_home.clone(),
+            Some("Studio".into()),
+            Some("proj-studio".into()),
+            None,
+        )
+        .unwrap();
+    workspaces
+        .attach_project_repo(
+            "proj-studio",
+            terraform.clone(),
+            Some("terraform".into()),
+            true,
+        )
+        .unwrap();
+
+    assert_eq!(workspaces.repo_refcount(&terraform), 3);
+    assert!(workspaces.is_shared_repo(&terraform));
+    assert!(workspaces.project_has_shared_repo("proj-infra"));
+    assert!(workspaces.project_has_shared_repo("proj-studio"));
+
+    // Removing proj-infra keeps terraform tracked because proj-studio and proj-standalone still hold it.
+    let (removed_id, removed_path, released) = workspaces
+        .remove_project(&infra_home, Some("proj-infra"))
+        .unwrap();
+    assert_eq!(removed_id, "proj-infra");
+    assert_eq!(removed_path, infra_home);
+    assert!(released.contains(&terraform));
+    assert!(workspaces.project_info("proj-infra").is_none());
+    assert!(workspaces.project_info("proj-studio").is_some());
+    assert!(workspaces.project_info("proj-standalone").is_some());
+    assert_eq!(workspaces.repo_refcount(&terraform), 2);
+    assert!(workspaces.tracked_canonical_set().contains(&terraform));
+
+    // Removing the remaining two projects drops refcount to 0 and removes terraform from tracked_paths().
+    workspaces
+        .remove_project(&studio_home, Some("proj-studio"))
+        .unwrap();
+    assert_eq!(workspaces.repo_refcount(&terraform), 1);
+    assert!(workspaces.tracked_canonical_set().contains(&terraform));
+
+    workspaces
+        .remove_project(&terraform, Some("proj-standalone"))
+        .unwrap();
+    assert_eq!(workspaces.repo_refcount(&terraform), 0);
+    assert!(!workspaces.tracked_canonical_set().contains(&terraform));
 }

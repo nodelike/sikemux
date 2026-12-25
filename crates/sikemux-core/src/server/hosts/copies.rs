@@ -42,6 +42,12 @@ pub(crate) struct Held {
     identity: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     root_commit: Option<String>,
+    /// Identities of all locally cloned repositories attached to this project, so peer hosts can
+    /// route multi-repo and org-linked spawns even when `project.identity` is `orgproj:` or `ws:`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    repo_identities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    repo_root_commits: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     git: Option<ProjectGit>,
     /// The project's chief on that host, by agent id, once it has one.
@@ -173,8 +179,13 @@ impl Copies {
             .into_iter()
             .flatten()
             .any(|held| {
-                identity.is_some_and(|id| held.identity.as_deref() == Some(id))
-                    || root_commit.is_some_and(|root| held.root_commit.as_deref() == Some(root))
+                identity.is_some_and(|id| {
+                    held.identity.as_deref() == Some(id)
+                        || held.repo_identities.iter().any(|rid| rid == id)
+                }) || root_commit.is_some_and(|root| {
+                    held.root_commit.as_deref() == Some(root)
+                        || held.repo_root_commits.iter().any(|rc| rc == root)
+                })
             });
         if in_projects {
             return true;
@@ -416,6 +427,25 @@ fn held_here(core: &Core) -> Vec<Held> {
             let path_str = project.path.to_string_lossy();
             let git = core.git().shown(&path_str).1;
             let root_commit = crate::git::remote::root_commit(&path_str);
+            let mut repo_identities = Vec::new();
+            let mut repo_root_commits = Vec::new();
+            for (repo, repo_path) in project.local_repos() {
+                let repo_str = repo_path.to_string_lossy();
+                if let Some(id) = repo
+                    .identity
+                    .clone()
+                    .or_else(|| crate::git::remote::project_identity(&repo_str))
+                {
+                    if !repo_identities.contains(&id) {
+                        repo_identities.push(id);
+                    }
+                }
+                if let Some(rc) = crate::git::remote::root_commit(&repo_str) {
+                    if !repo_root_commits.contains(&rc) {
+                        repo_root_commits.push(rc);
+                    }
+                }
+            }
             let name = sikemux_view::workspace::canonical_project_name(
                 &project.name,
                 &project.path,
@@ -430,6 +460,8 @@ fn held_here(core: &Core) -> Vec<Held> {
                     .is_some_and(|identity| holds_copy(core, identity)),
                 root_commit,
                 identity: project.identity,
+                repo_identities,
+                repo_root_commits,
                 chief_count: project.chief_count,
                 chief_wrote: (project.chief.as_deref())
                     .and_then(|chief| crate::server::chief::person_wrote_at(core, chief))
@@ -585,6 +617,8 @@ mod tests {
             path: PathBuf::from(path),
             identity: identity.map(str::to_owned),
             root_commit: None,
+            repo_identities: Vec::new(),
+            repo_root_commits: Vec::new(),
             git: None,
             chief: None,
             chief_count: 0,

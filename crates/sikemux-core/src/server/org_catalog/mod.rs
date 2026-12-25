@@ -1,31 +1,40 @@
-//! Org Project Catalog, Org RBAC settings, Break-Glass Join, and automatic Git repo access.
+//! Org Project Catalog, Org RBAC settings, Break-Glass Join, automatic Git repo access,
+//! and background in-memory catalog sync into the local workspace.
 //!
 //! Calls `nodelike/sikemux-ee` `/ee/v1/orgs/:orgId/...` routes as this host, keeps tokens
 //! redacted from logs/argv/URLs, and configures local checkouts with `sikemux git-credential`.
+
+pub(crate) mod sync;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use reqwest::Method;
+use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use sikemux_calls::org_catalog::{
-    GitDeliveryPath, GitDeliveryRequestPath, OrgCatalogBreakGlassParams,
+    GitDeliveryPath, GitDeliveryRequestPath, GitPermission, OrgCatalogBreakGlassParams,
     OrgCatalogBreakGlassResult, OrgCatalogCloneRepoParams, OrgCatalogCloneRepoResult,
-    OrgCatalogGitTokenParams, OrgCatalogGitTokenResponse, OrgCatalogListParams,
-    OrgCatalogRbacSettingsParams, OrgCatalogResponse, OrgRbacSettings, OrgRbacSettingsUpdated,
-    UpdateOrgRbacSettingsParams,
+    OrgCatalogConnectProjectParams, OrgCatalogConnectProjectResult, OrgCatalogGitTokenParams,
+    OrgCatalogGitTokenResponse, OrgCatalogLinkRepoCandidate, OrgCatalogLinkRepoParams,
+    OrgCatalogLinkRepoResult, OrgCatalogListParams, OrgCatalogRbacSettingsParams,
+    OrgCatalogResponse, OrgCatalogSyncParams, OrgCatalogSyncResult, OrgRbacSettings,
+    OrgRbacSettingsUpdated, UpdateOrgRbacSettingsParams,
 };
+use sikemux_calls::project_roots::ScanParams;
 use sikemux_git::git_command;
-use sikemux_workspace::server::workspace::AddProjectParamsExt;
+use sikemux_git::remote::normalized_remote;
+use sikemux_view::workspace::{org_project_identity, AttachedRepo, ProjectInfo};
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
+use crate::server::changed::{ChangedCore, What};
 use crate::server::remote_state::RemoteParts;
+use crate::server::workspace_state::WorkspaceParts;
 
-use super::account::api::as_host;
+use super::account::api::{as_host_on, host_request_on};
 use super::connection::blocking;
 use super::new_project::{claim_folder, folder_name, projects_folder, repo_name};
-use super::workspace::{add_project, AddProjectParams};
 use super::{Core, CoreError, CoreResult};
 
 const CLONE_USER_ENV: &str = "SIKEMUX_CLONE_GIT_USER";
@@ -49,7 +58,7 @@ pub struct ProxyUrlTarget {
     pub repo_id: String,
 }
 
-fn validate_path_segment(name: &str, value: &str) -> CoreResult<String> {
+pub(crate) fn validate_path_segment(name: &str, value: &str) -> CoreResult<String> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
         return Err(CoreError::from(format!("{name} is required")));
@@ -88,6 +97,37 @@ fn validate_clone_url(url: &str) -> CoreResult<String> {
         ));
     }
     Ok(trimmed.to_owned())
+}
+
+pub(crate) fn resolve_org_server(
+    core: &Core,
+    org_id: &str,
+) -> CoreResult<(Arc<crate::server::registry::ServerContext>, String, String)> {
+    let trimmed = org_id.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::from("orgId is required"));
+    }
+    if let Some((server, raw)) = core.servers().for_org_str(trimmed) {
+        let raw_validated = validate_path_segment("orgId", &raw)?;
+        let canonical = server.canonical_org_id(&raw_validated);
+        return Ok((server, raw_validated, canonical));
+    }
+    let raw_validated = validate_path_segment("orgId", trimmed)?;
+    let primary = core.servers().primary();
+    let canonical = primary.canonical_org_id(&raw_validated);
+    Ok((primary, raw_validated, canonical))
+}
+
+async fn as_host_for_org<T: DeserializeOwned>(
+    core: &Core,
+    org_id: &str,
+    method: Method,
+    suffix: &str,
+    body: Option<Value>,
+) -> CoreResult<T> {
+    let (server, raw_org, _) = resolve_org_server(core, org_id)?;
+    let path = format!("/ee/v1/orgs/{raw_org}{suffix}");
+    as_host_on(core, &server, method, &path, body).await
 }
 
 /// Parses Git credential helper stdin (`key=value` lines ending at EOF or a blank line).
@@ -231,13 +271,87 @@ pub fn format_credential_helper_command(
     Ok(format!("!{}", parts.join(" ")))
 }
 
+/// Conditional fetch result for `GET /ee/v1/orgs/:orgId/catalog` using weak `ETag` / `If-None-Match`.
+pub(crate) enum CatalogFetch {
+    NotModified,
+    Modified {
+        catalog: OrgCatalogResponse,
+        etag: Option<String>,
+    },
+}
+
+/// Fetches `GET /ee/v1/orgs/:orgId/catalog` with optional `If-None-Match`, honoring `304 Not Modified`.
+pub(crate) async fn fetch_catalog_if_modified(
+    core: &Core,
+    org_id: &str,
+    etag: Option<&str>,
+) -> CoreResult<CatalogFetch> {
+    let (server, raw_org, _) = resolve_org_server(core, org_id)?;
+    let path = format!("/ee/v1/orgs/{raw_org}/catalog");
+    let (base, authorization, _) =
+        super::account::api::sign_host_request_on(&server, "GET", &path, &[])?;
+    let mut request = server
+        .http_client()?
+        .request(Method::GET, format!("{base}{path}"))
+        .header("authorization", authorization);
+    if let Some(tag) = etag.map(str::trim).filter(|t| !t.is_empty()) {
+        request = request.header(reqwest::header::IF_NONE_MATCH, tag);
+    }
+    let response = request.send().await.map_err(|error| {
+        CoreError::unreachable(
+            &format!("the accounts server did not answer {path}"),
+            &error,
+        )
+    })?;
+    let status = response.status();
+    if status == reqwest::StatusCode::NOT_MODIFIED {
+        return Ok(CatalogFetch::NotModified);
+    }
+    let next_etag = response
+        .headers()
+        .get(reqwest::header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let body = response
+        .text()
+        .await
+        .map_err(|error| CoreError::from(format!("could not read catalog response: {error}")))?;
+    if !status.is_success() {
+        let trimmed = body.trim();
+        return Err(CoreError::from(if trimmed.is_empty() {
+            format!("the accounts server answered {status}")
+        } else {
+            format!("the accounts server answered {status}: {trimmed}")
+        }));
+    }
+    let mut catalog: OrgCatalogResponse = serde_json::from_str(&body).map_err(|error| {
+        CoreError::from(format!(
+            "the accounts server sent an unreadable catalog: {error}"
+        ))
+    })?;
+    catalog.normalize();
+    Ok(CatalogFetch::Modified {
+        catalog,
+        etag: next_etag,
+    })
+}
+
 /// Fetches `GET /ee/v1/orgs/:orgId/catalog` for the signed-in account.
 pub async fn list(core: &Core, params: OrgCatalogListParams) -> CoreResult<OrgCatalogResponse> {
-    let org_id = validate_path_segment("orgId", &params.org_id)?;
-    let path = format!("/ee/v1/orgs/{org_id}/catalog");
-    let mut catalog: OrgCatalogResponse = as_host(core, Method::GET, &path, None).await?;
+    let mut catalog: OrgCatalogResponse =
+        as_host_for_org(core, &params.org_id, Method::GET, "/catalog", None).await?;
     catalog.normalize();
     Ok(catalog)
+}
+
+/// Runs an immediate in-memory catalog sync for one or all signed-in orgs.
+pub async fn sync_catalog(
+    core: &Arc<Core>,
+    params: OrgCatalogSyncParams,
+) -> CoreResult<OrgCatalogSyncResult> {
+    sync::sync_all(core, params.org_id.as_deref(), false).await
 }
 
 /// Mints a short-lived repo-scoped Git credential via `POST /ee/v1/orgs/:orgId/projects/:projectId/git-token`.
@@ -245,15 +359,42 @@ pub async fn git_token(
     core: &Core,
     params: OrgCatalogGitTokenParams,
 ) -> CoreResult<OrgCatalogGitTokenResponse> {
-    let org_id = validate_path_segment("orgId", &params.org_id)?;
+    let (server, raw_org, canonical_org) = resolve_org_server(core, &params.org_id)?;
     let project_id = validate_path_segment("projectId", &params.project_id)?;
-    let path = format!("/ee/v1/orgs/{org_id}/projects/{project_id}/git-token");
 
-    let host_key = params.host_key.or_else(|| {
-        core.remote()
-            .host_key()
-            .map(|secret| secret.public().to_string())
+    let local_link = core.workspaces().projects().into_iter().find_map(|p| {
+        let link = p.org_project?;
+        ((link.org_id == canonical_org || link.org_id == raw_org)
+            && link.org_project_id == project_id)
+            .then_some(link)
     });
+    let mut permission = params.permission;
+    if let Some(link) = local_link {
+        if !link.is_active() {
+            return Err(CoreError::from(
+                "org project access has been revoked or archived",
+            ));
+        }
+        if link.is_viewer() {
+            permission = Some(GitPermission::Read);
+        }
+    }
+
+    let path = format!("/ee/v1/orgs/{raw_org}/projects/{project_id}/git-token");
+
+    let host_key = params
+        .host_key
+        .or_else(|| {
+            server
+                .remote
+                .host_key()
+                .map(|secret| secret.public().to_string())
+        })
+        .or_else(|| {
+            core.remote()
+                .host_key()
+                .map(|secret| secret.public().to_string())
+        });
     let device_id = params.device_id.or_else(|| host_key.clone());
 
     let mut body = serde_json::Map::new();
@@ -263,7 +404,7 @@ pub async fn git_token(
     if let Some(repo_alias) = params.repo_alias.filter(|s| !s.trim().is_empty()) {
         body.insert("repoAlias".into(), Value::String(repo_alias));
     }
-    if let Some(permission) = params.permission {
+    if let Some(permission) = permission {
         body.insert("permission".into(), json!(permission));
     }
     if let Some(delivery_path) = params.delivery_path {
@@ -276,7 +417,14 @@ pub async fn git_token(
         body.insert("deviceId".into(), Value::String(device_id));
     }
 
-    as_host(core, Method::POST, &path, Some(Value::Object(body))).await
+    as_host_on(
+        core,
+        &server,
+        Method::POST,
+        &path,
+        Some(Value::Object(body)),
+    )
+    .await
 }
 
 /// Performs an audited break-glass join on a restricted org project.
@@ -284,7 +432,6 @@ pub async fn break_glass(
     core: &Core,
     params: OrgCatalogBreakGlassParams,
 ) -> CoreResult<OrgCatalogBreakGlassResult> {
-    let org_id = validate_path_segment("orgId", &params.org_id)?;
     let project_id = validate_path_segment("projectId", &params.project_id)?;
     let reason = params.reason.trim();
     if reason.len() < 5 {
@@ -292,8 +439,17 @@ pub async fn break_glass(
             "break-glass join requires a reason of at least 5 characters",
         ));
     }
-    let path = format!("/ee/v1/orgs/{org_id}/projects/{project_id}/break-glass");
-    as_host(core, Method::POST, &path, Some(json!({ "reason": reason }))).await
+    let suffix = format!("/projects/{project_id}/break-glass");
+    let result: OrgCatalogBreakGlassResult = as_host_for_org(
+        core,
+        &params.org_id,
+        Method::POST,
+        &suffix,
+        Some(json!({ "reason": reason })),
+    )
+    .await?;
+    sync::wake(core);
+    Ok(result)
 }
 
 /// Reads org-level RBAC settings via `GET /ee/v1/orgs/:orgId/catalog`.
@@ -323,7 +479,6 @@ pub async fn update_rbac_settings(
     core: &Core,
     params: UpdateOrgRbacSettingsParams,
 ) -> CoreResult<OrgRbacSettingsUpdated> {
-    let org_id = validate_path_segment("orgId", &params.org_id)?;
     let mut body = serde_json::Map::new();
     if let Some(policy) = params.project_creation {
         body.insert("projectCreation".into(), json!(policy));
@@ -336,25 +491,64 @@ pub async fn update_rbac_settings(
             "at least one RBAC setting (projectCreation or bitbucketLocalMode) is required",
         ));
     }
-    let path = format!("/ee/v1/orgs/{org_id}/rbac/settings");
-    as_host(core, Method::PATCH, &path, Some(Value::Object(body))).await
+    as_host_for_org(
+        core,
+        &params.org_id,
+        Method::PATCH,
+        "/rbac/settings",
+        Some(Value::Object(body)),
+    )
+    .await
+}
+
+/// Best-effort async display-name sync back to `PATCH /ee/v1/orgs/:orgId/projects/:projectId`.
+pub(crate) fn sync_project_name(
+    core: Arc<Core>,
+    org_id: String,
+    org_project_id: String,
+    name: String,
+) {
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    runtime.spawn(async move {
+        let Ok((server, raw_org, _)) = resolve_org_server(&core, &org_id) else {
+            return;
+        };
+        let Ok(project_id) = validate_path_segment("projectId", &org_project_id) else {
+            return;
+        };
+        let path = format!("/ee/v1/orgs/{raw_org}/projects/{project_id}");
+        if let Err(error) = host_request_on(
+            &core,
+            &server,
+            Method::PATCH,
+            &path,
+            Some(json!({ "name": name })),
+        )
+        .await
+        {
+            eprintln!("sikemux core: could not sync org project rename for {project_id}: {error}");
+        }
+    });
 }
 
 /// Mints a short-lived local Git credential for a catalog repo, clones it cleanly without
 /// exposing tokens on argv/URLs/logs, persists `credential.<url>.helper` and commit author
-/// identity in repo-local `.git/config`, and registers the checkout as a Sikemux project.
+/// identity in repo-local `.git/config`, and attaches the checkout to the target org project
+/// (never spawning a duplicate top-level standalone project).
 pub async fn clone_repo(
     core: &Arc<Core>,
     params: OrgCatalogCloneRepoParams,
 ) -> CoreResult<OrgCatalogCloneRepoResult> {
-    let org_id = validate_path_segment("orgId", &params.org_id)?;
-    let project_id = validate_path_segment("projectId", &params.project_id)?;
+    let (_, raw_org, canonical_org) = resolve_org_server(core, &params.org_id)?;
+    let org_project_id = validate_path_segment("projectId", &params.project_id)?;
 
     let minted = git_token(
         core,
         OrgCatalogGitTokenParams {
-            org_id: org_id.clone(),
-            project_id: project_id.clone(),
+            org_id: params.org_id.clone(),
+            project_id: org_project_id.clone(),
             repo_id: params.repo_id.clone(),
             repo_alias: params.repo_alias.clone(),
             permission: None,
@@ -380,8 +574,8 @@ pub async fn clone_repo(
         Some(
             format_credential_helper_command(
                 &sikemux_bin,
-                &org_id,
-                &project_id,
+                &raw_org,
+                &org_project_id,
                 Some(&minted.repo_alias),
                 Some(&minted.repo_id),
                 GitDeliveryRequestPath::Local,
@@ -445,15 +639,89 @@ pub async fn clone_repo(
         return Err(error);
     }
 
-    let project = match add_project(
-        core,
-        AddProjectParams {
-            space: params.space,
-            ..AddProjectParams::named(dir.clone(), repo_label)
-        },
-    )
-    .await
-    {
+    let norm_identity = normalized_remote(&minted.remote_url);
+    let org_space_id = params.space.clone().or_else(|| {
+        core.workspaces()
+            .spaces()
+            .into_iter()
+            .find(|space| space.org_id.as_deref() == Some(canonical_org.as_str()))
+            .map(|space| space.id)
+    });
+
+    let attached = core.workspaces().mutate_projects(|projects, _, _| {
+        let target_idx = params
+            .local_project_id
+            .as_deref()
+            .and_then(|local_id| projects.iter().position(|p| p.id == local_id))
+            .or_else(|| {
+                projects.iter().position(|p| {
+                    p.org_project.as_ref().is_some_and(|link| {
+                        (link.org_id == canonical_org || link.org_id == raw_org)
+                            && link.org_project_id == org_project_id
+                    })
+                })
+            });
+
+        let project = if let Some(idx) = target_idx {
+            projects
+                .get_mut(idx)
+                .ok_or_else(|| CoreError::from("target project vanished during clone"))?
+        } else {
+            let new_id = uuid::Uuid::new_v4().to_string();
+            let managed_path = core.workspaces().project_dir(&new_id);
+            let _ = std::fs::create_dir_all(&managed_path);
+            projects.push(ProjectInfo {
+                id: new_id,
+                path: managed_path,
+                name: repo_label.clone(),
+                space: org_space_id.clone(),
+                identity: Some(org_project_identity(&canonical_org, &org_project_id)),
+                ..ProjectInfo::default()
+            });
+            projects
+                .last_mut()
+                .ok_or_else(|| CoreError::from("failed to append managed project"))?
+        };
+
+        let existing = project.repos.iter_mut().find(|repo| {
+            repo.org_repo_id.as_deref() == Some(minted.repo_id.as_str())
+                || repo
+                    .identity
+                    .as_deref()
+                    .is_some_and(|id| id.eq_ignore_ascii_case(&norm_identity))
+                || (!minted.repo_alias.is_empty()
+                    && repo.name.eq_ignore_ascii_case(&minted.repo_alias))
+        });
+        if let Some(repo) = existing {
+            repo.path = Some(dir.clone());
+            repo.identity = Some(norm_identity.clone());
+            repo.org_repo_id = Some(minted.repo_id.clone());
+            repo.remote_url = Some(minted.remote_url.clone());
+            repo.repo_slug = Some(minted.repo_slug.clone());
+            repo.provider = Some(minted.provider);
+        } else {
+            let primary = project.repos.is_empty();
+            project.repos.push(AttachedRepo {
+                id: format!("org-repo-{}", minted.repo_id),
+                name: repo_label.clone(),
+                path: Some(dir.clone()),
+                primary,
+                identity: Some(norm_identity.clone()),
+                git: None,
+                code_host: None,
+                org_repo_id: Some(minted.repo_id.clone()),
+                remote_url: Some(minted.remote_url.clone()),
+                repo_slug: Some(minted.repo_slug.clone()),
+                provider: Some(minted.provider),
+                default_branch: None,
+                suggested_local_path: None,
+                existing_project: None,
+            });
+        }
+        Ok(project.clone())
+    });
+
+    let project = match attached {
         Ok(project) => project,
         Err(error) => {
             let _ = std::fs::remove_dir_all(&dir);
@@ -461,10 +729,16 @@ pub async fn clone_repo(
         }
     };
 
+    super::git::follow_projects(core);
+    core.changed(What::View);
+    if project.org_project.is_none() {
+        sync::wake(core);
+    }
+
     Ok(OrgCatalogCloneRepoResult {
         project,
-        org_id,
-        org_project_id: project_id,
+        org_id: canonical_org,
+        org_project_id,
         repo_id: minted.repo_id,
         repo_alias: minted.repo_alias,
         clone_url,
@@ -472,6 +746,176 @@ pub async fn clone_repo(
         delivery_path: minted.delivery_path,
         permission: minted.permission,
     })
+}
+
+/// Binds a local repository checkout to an org repo on a project, or runs an explicit
+/// on-demand `project_roots` scan to locate matching local checkouts.
+pub async fn link_repo(
+    core: &Arc<Core>,
+    params: OrgCatalogLinkRepoParams,
+) -> CoreResult<OrgCatalogLinkRepoResult> {
+    let project = core
+        .workspaces()
+        .project_info(&params.project_id)
+        .ok_or_else(|| CoreError::from(format!("project {} not found", params.project_id)))?;
+    let target_repo = project
+        .repos
+        .iter()
+        .find(|repo| {
+            repo.org_repo_id.as_deref() == Some(params.org_repo_id.as_str())
+                || repo.id == params.org_repo_id
+        })
+        .cloned()
+        .ok_or_else(|| {
+            CoreError::from(format!(
+                "repo {} not found on project {}",
+                params.org_repo_id, params.project_id
+            ))
+        })?;
+
+    if let Some(raw_path) = params.path {
+        let canonical = blocking(move || {
+            let resolved = sikemux_process::files::real_path(&raw_path).unwrap_or(raw_path);
+            if !resolved.is_dir() {
+                return Err(CoreError::from(format!(
+                    "{} is not a directory",
+                    resolved.display()
+                )));
+            }
+            if !crate::git::is_git_repo(&resolved) {
+                return Err(CoreError::from(format!(
+                    "{} is not a git repository",
+                    resolved.display()
+                )));
+            }
+            let identity = crate::git::remote::project_identity(&resolved.to_string_lossy());
+            Ok((resolved, identity))
+        })
+        .await?;
+        let (path, detected_identity) = canonical;
+        let updated = core.workspaces().mutate_projects(|projects, _, _| {
+            let Some(project) = projects.iter_mut().find(|p| p.id == params.project_id) else {
+                return Err(CoreError::from(format!(
+                    "project {} not found",
+                    params.project_id
+                )));
+            };
+            let Some(repo) = project.repos.iter_mut().find(|repo| {
+                repo.org_repo_id.as_deref() == Some(params.org_repo_id.as_str())
+                    || repo.id == params.org_repo_id
+            }) else {
+                return Err(CoreError::from(format!(
+                    "repo {} not found on project {}",
+                    params.org_repo_id, params.project_id
+                )));
+            };
+            repo.path = Some(path.clone());
+            if repo.identity.is_none() {
+                repo.identity = detected_identity.clone();
+            }
+            Ok(project.clone())
+        })?;
+        super::git::follow_projects(core);
+        core.changed(What::View);
+        return Ok(OrgCatalogLinkRepoResult {
+            project: updated,
+            linked: true,
+            candidates: Vec::new(),
+        });
+    }
+
+    if !params.scan {
+        return Ok(OrgCatalogLinkRepoResult {
+            project,
+            linked: false,
+            candidates: Vec::new(),
+        });
+    }
+
+    let wanted_identity = target_repo
+        .identity
+        .clone()
+        .or_else(|| target_repo.remote_url.as_deref().map(normalized_remote));
+    let roots = core.preferences().get().project_roots;
+    let candidates = blocking(move || {
+        let entries = super::project_roots::scan(ScanParams { roots }).map_err(CoreError::from)?;
+        let mut matched = Vec::new();
+        for entry in entries {
+            let identity = crate::git::remote::project_identity(&entry.path);
+            let is_match = match (&wanted_identity, &identity) {
+                (Some(wanted), Some(found)) => wanted.eq_ignore_ascii_case(found),
+                (None, _) => true,
+                _ => false,
+            };
+            if is_match {
+                matched.push(OrgCatalogLinkRepoCandidate {
+                    path: PathBuf::from(entry.path),
+                    name: entry.name,
+                    identity,
+                });
+            }
+        }
+        Ok(matched)
+    })
+    .await?;
+
+    Ok(OrgCatalogLinkRepoResult {
+        project,
+        linked: false,
+        candidates,
+    })
+}
+
+/// Connects an existing local project to an org project in place, keeping its local chats,
+/// folder, and repos intact without creating a duplicate rail entry.
+pub async fn connect_project(
+    core: &Arc<Core>,
+    params: OrgCatalogConnectProjectParams,
+) -> CoreResult<OrgCatalogConnectProjectResult> {
+    let (_, _, canonical_org) = resolve_org_server(core, &params.org_id)?;
+    let catalog = list(
+        core,
+        OrgCatalogListParams {
+            org_id: params.org_id.clone(),
+        },
+    )
+    .await?;
+    let cproj = catalog
+        .projects
+        .iter()
+        .find(|project| project.id == params.org_project_id)
+        .ok_or_else(|| {
+            CoreError::from(format!(
+                "org project {} not found in catalog for {}",
+                params.org_project_id, params.org_id
+            ))
+        })?;
+
+    super::org_spaces::link(core);
+    let org_space_id = core
+        .workspaces()
+        .spaces()
+        .into_iter()
+        .find(|space| space.org_id.as_deref() == Some(canonical_org.as_str()))
+        .map(|space| space.id);
+    let known = sync::collect_in_memory_identities(core);
+
+    let updated = core.workspaces().mutate_projects(|projects, _, _| {
+        sync::connect_local_project(
+            projects,
+            &known,
+            &params.local_project_id,
+            &canonical_org,
+            org_space_id.as_deref(),
+            cproj,
+            catalog.revocation_epoch,
+        )
+    })?;
+
+    super::git::follow_projects(core);
+    super::memory::shares_changed(core);
+    core.changed(What::View);
+    Ok(OrgCatalogConnectProjectResult { project: updated })
 }
 
 fn resolve_sikemux_binary() -> String {

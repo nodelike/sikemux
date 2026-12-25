@@ -53,6 +53,7 @@ enum AccountEventType: String, Codable, Hashable, Sendable {
     case planChanged = "plan.changed"
     case orgsChanged = "orgs.changed"
     case sharesChanged = "shares.changed"
+    case catalogChanged = "catalog.changed"
     /// A value added after this build, which it cannot act on.
     case unknown
 

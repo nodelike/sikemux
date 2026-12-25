@@ -26,6 +26,61 @@ use crate::server::{Core, CoreResult};
 use crate::tasks::config::{self, ConfigLoad, WorktreeHook};
 
 pub const NOT_IN_GIT: &str = "is not in a git repository";
+pub const OWNER_STAMP_FILE: &str = "sikemux-owner.json";
+
+/// Ownership metadata stamped inside a managed git worktree's admin directory
+/// (`<gitdir>/worktrees/<name>/sikemux-owner.json`), leaving shared `MERGE_QUEUE` untouched.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeOwner {
+    pub project_id: String,
+    pub agent_id: String,
+    pub repo_path: PathBuf,
+    pub created_at: u64,
+}
+
+/// Stamps `<gitdir>/worktrees/<name>/sikemux-owner.json` on a managed git worktree.
+/// No-op for snapshot directories or non-git folders.
+pub fn stamp_owner(worktree_path: &Path, project_id: &str, agent_id: &str, repo_path: &Path) {
+    if super::snapshot::is_snapshot(worktree_path) {
+        return;
+    }
+    let Ok(git_dir) =
+        Git::quick(worktree_path).trimmed(&["rev-parse", "--path-format=absolute", "--git-dir"])
+    else {
+        return;
+    };
+    let git_dir = PathBuf::from(git_dir);
+    // Only stamp linked worktree admin dirs (`.../.git/worktrees/<name>`), never main `.git`.
+    if git_dir
+        .parent()
+        .and_then(|parent| parent.file_name())
+        .and_then(|name| name.to_str())
+        != Some("worktrees")
+    {
+        return;
+    }
+    let stamp = WorktreeOwner {
+        project_id: project_id.to_owned(),
+        agent_id: agent_id.to_owned(),
+        repo_path: sikemux_process::files::real_path(repo_path)
+            .unwrap_or_else(|_| repo_path.to_path_buf()),
+        created_at: sikemux_process::clock::epoch_ms(),
+    };
+    if let Ok(bytes) = serde_json::to_vec_pretty(&stamp) {
+        let _ =
+            sikemux_process::files::write_atomic(&git_dir.join(OWNER_STAMP_FILE), &bytes, false);
+    }
+}
+
+/// Reads `<gitdir>/worktrees/<name>/sikemux-owner.json` for a managed git worktree, if present.
+pub fn read_owner(worktree_path: &Path) -> Option<WorktreeOwner> {
+    let git_dir = Git::quick(worktree_path)
+        .trimmed(&["rev-parse", "--path-format=absolute", "--git-dir"])
+        .ok()?;
+    let bytes = std::fs::read(Path::new(&git_dir).join(OWNER_STAMP_FILE)).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
 
 /// A worktree of the repository `checkout` is in, cut from where it is now on
 /// the branch `branch`, with what it needs copied in, and the folder in it
@@ -361,41 +416,47 @@ pub async fn for_agent(
             if spec.is_absolute() && spec.is_dir() {
                 spec
             } else if let Some(info) = project_info.as_ref().filter(|info| info.has_repos()) {
-                info.resolve_repo(&spec.to_string_lossy())?.path.clone()
+                info.resolve_local_repo(&spec.to_string_lossy())?
+                    .1
+                    .to_path_buf()
             } else {
                 spec
             }
         }
-        None => match project_info
-            .as_ref()
-            .map(|info| (info, info.repos.as_slice()))
-        {
-            Some((_, [only])) => {
-                if cwd_in_repo(&cwd, &only.path) {
-                    cwd.clone()
-                } else {
-                    only.path.clone()
+        None => {
+            let local_repos: Vec<PathBuf> = project_info
+                .as_ref()
+                .map(|info| info.local_repos().map(|(_, p)| p.to_path_buf()).collect())
+                .unwrap_or_default();
+            match (project_info.as_ref(), local_repos.as_slice()) {
+                (Some(_), [only]) => {
+                    if cwd_in_repo(&cwd, only) {
+                        cwd.clone()
+                    } else {
+                        only.clone()
+                    }
                 }
-            }
-            Some((info, [_, _, ..])) => {
-                if info.repos.iter().any(|repo| cwd_in_repo(&cwd, &repo.path)) {
-                    cwd.clone()
-                } else {
-                    return Err(format!(
-                        "project \"{}\" has {} attached repositories ({}); pass repo to choose which repository to branch from",
-                        info.name,
-                        info.repos.len(),
-                        info.repo_names_summary()
-                    )
-                    .into());
+                (Some(info), [_, _, ..]) => {
+                    if local_repos.iter().any(|repo| cwd_in_repo(&cwd, repo)) {
+                        cwd.clone()
+                    } else {
+                        return Err(format!(
+                            "project \"{}\" has {} attached repositories ({}); pass repo to choose which repository to branch from",
+                            info.name,
+                            local_repos.len(),
+                            info.repo_names_summary()
+                        )
+                        .into());
+                    }
                 }
+                _ => cwd.clone(),
             }
-            _ => cwd.clone(),
-        },
+        }
     };
     let branch = branch_for(&params.message);
     let (mut worktree, tree_cwd) =
         blocking(move || Ok(cut_or_snapshot(&checkout, &cwd, &branch)?)).await?;
+    stamp_owner(&worktree.path, &agent.project, &agent.id, &worktree.repo);
     checkout::claim(core, &mut worktree);
     warm_up(&worktree);
     let project = project_info.map_or(agent.cwd, |project| project.path);
@@ -891,6 +952,40 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(sub_snap.path.join("notes.md")).unwrap(),
             "roadmap draft\n"
+        );
+    }
+
+    #[test]
+    fn stamp_owner_writes_metadata_in_worktree_gitdir() {
+        let parent = tempfile::tempdir().unwrap();
+        let repo = parent.path().join("terraform");
+        std::fs::create_dir(&repo).unwrap();
+        let commit = ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q"];
+        Git::quick(&repo).trimmed(&["init", "-q"]).unwrap();
+        Git::quick(&repo)
+            .trimmed(&[&commit[..], &["--allow-empty", "-m", "base"]].concat())
+            .unwrap();
+
+        let (tree, _) = cut_for(&repo, &repo, "feat/infra-dns").unwrap();
+        stamp_owner(&tree.path, "proj-infra", "agent-dns", &tree.repo);
+
+        let gitdir = PathBuf::from(
+            Git::quick(&tree.path)
+                .trimmed(&["rev-parse", "--path-format=absolute", "--git-dir"])
+                .unwrap(),
+        );
+        let owner_file = gitdir.join("sikemux-owner.json");
+        assert!(
+            owner_file.is_file(),
+            "sikemux-owner.json must exist in worktree gitdir"
+        );
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&owner_file).unwrap()).unwrap();
+        assert_eq!(parsed["projectId"], "proj-infra");
+        assert_eq!(parsed["agentId"], "agent-dns");
+        assert_eq!(
+            parsed["repoPath"].as_str().unwrap(),
+            tree.repo.to_string_lossy()
         );
     }
 }

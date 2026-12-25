@@ -33,8 +33,18 @@ fn held(core: &Core) -> Vec<Held> {
         if core.hosts().copies.home_of(core, &known).is_some() {
             continue;
         }
+        if let Some(link) = &known.org_project {
+            if !link.is_active() || link.is_viewer() {
+                continue;
+            }
+        }
         let folder = known.path.to_string_lossy().into_owned();
-        let org = shared_with(core, &folder);
+        let org = known
+            .org_project
+            .as_ref()
+            .filter(|link| link.is_active())
+            .map(|link| link.org_id.clone())
+            .or_else(|| shared_with(core, &folder));
         let chief_here = known.chief.is_some();
         for target in opted_in_identities(core, &known.path) {
             by_key

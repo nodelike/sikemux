@@ -119,6 +119,8 @@ pub(crate) async fn open_baton_there(
             inside,
             patch,
             shallow_roots: Vec::new(),
+            repo_alias: None,
+            remote_only: false,
         })
     })
     .await?;

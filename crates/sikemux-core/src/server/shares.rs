@@ -327,7 +327,31 @@ pub(crate) fn non_git_share_target(
     })
 }
 
+pub(crate) fn org_project_of_folder(
+    core: &Core,
+    path: &Path,
+) -> Option<sikemux_view::org_catalog::OrgProjectLink> {
+    let canonical = canonical_path(path);
+    core.workspaces()
+        .projects()
+        .into_iter()
+        .find(|project| project.path == path || canonical_path(&project.path) == canonical)
+        .and_then(|project| project.org_project)
+}
+
 pub(crate) fn opted_in_identities(core: &Core, path: &Path) -> Vec<ShareTarget> {
+    if let Some(link) = org_project_of_folder(core, path) {
+        if !link.is_active() {
+            return Vec::new();
+        }
+        let identity =
+            sikemux_view::workspace::org_project_identity(&link.org_id, &link.org_project_id);
+        return vec![ShareTarget {
+            key: key(&identity),
+            identity,
+            child: None,
+        }];
+    }
     let Some(identities) = project_identities(core, path) else {
         let folder = path.to_string_lossy();
         let Some(org) = shared_with(core, &folder) else {
@@ -390,6 +414,11 @@ pub(crate) fn shared_with(core: &Core, folder: &str) -> Option<String> {
     state.of(folder)?.settings.shared_with.clone()
 }
 
+/// Snapshot of cached share identities without touching disk or running git.
+pub(crate) fn cached_identities_snapshot(core: &Core) -> HashMap<PathBuf, ProjectIdentities> {
+    core.peer().shares.identities.locked().clone()
+}
+
 /// Cached identities without touching disk, safe on hot UI snapshot paths.
 fn cached_identities(core: &Core, path: &Path) -> Option<ProjectIdentities> {
     if let Some(found) = core.peer().shares.identities.locked().get(path).cloned() {
@@ -445,6 +474,9 @@ fn shared_via_polyrepo_parent(core: &Core, folder: &str) -> Option<(String, Stri
 }
 
 fn effective_shared_with(core: &Core, folder: &str) -> Option<String> {
+    if let Some(link) = org_project_of_folder(core, Path::new(folder)) {
+        return link.is_active().then_some(link.org_id);
+    }
     shared_with(core, folder)
         .or_else(|| shared_via_polyrepo_parent(core, folder).map(|(_, org, _)| org))
 }
@@ -461,6 +493,9 @@ pub(crate) fn paused(core: &Core, folder: &str) -> bool {
 
 pub(crate) fn project_org(core: &Core, path: &Path) -> Option<String> {
     let folder = core.workspaces().project_of(path);
+    if let Some(link) = org_project_of_folder(core, Path::new(&folder)) {
+        return (link.is_active() && active(core, &link.org_id)).then_some(link.org_id);
+    }
     if let Some(org) = effective_shared_with(core, &folder).filter(|org| active(core, org)) {
         if !opted_in_identities(core, Path::new(&folder)).is_empty() {
             return Some(org);
@@ -474,6 +509,9 @@ fn has_org_id(org_id: Option<&str>) -> bool {
 }
 
 fn folder_is_org_project(core: &Core, path: &Path) -> bool {
+    if let Some(link) = org_project_of_folder(core, path) {
+        return link.is_active();
+    }
     if core
         .workspaces()
         .space_of_path(path)

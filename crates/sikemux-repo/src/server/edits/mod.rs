@@ -44,6 +44,17 @@ pub use owners::{authors, before, commit_lines, git, owners_at, Owners};
 pub use sikemux_corekit::lines::{changed, replaced, Lines, Replaced};
 use sikemux_view::owners::CheckoutParams;
 
+/// Canonical edit-log bucket key for a file or checkout path: when inside a git checkout, uses the
+/// canonical checkout root so agents from different projects sharing one repository share one edit
+/// log and attribution matches `who_wrote` / `collisions`. Falls back to `project_of(path)`.
+pub fn log_key_for_path(core: &Core, path: &Path) -> String {
+    if let Some(root) = sikemux_process::files::repo_root(path) {
+        let canonical = sikemux_process::files::real_path(root).unwrap_or_else(|_| root.to_owned());
+        return canonical.to_string_lossy().into_owned();
+    }
+    core.workspaces().project_of(path)
+}
+
 const FOLDER: &str = "edits";
 const MAX_PER_PROJECT: usize = 5000;
 /// Tool calls a chat may have open at once before the oldest is let go of.
@@ -367,7 +378,7 @@ impl Edits {
         let abs = path.to_string_lossy().into_owned();
         let lines = changed(before, after, 1);
         if !lines.is_empty() {
-            let project = core.workspaces().project_of(&top);
+            let project = log_key_for_path(core, &top);
             let named = core.names().get(agent_id);
             let (cli, model, feed, turn) = match core.chats().get(agent_id) {
                 Some(chat) => (
@@ -419,15 +430,31 @@ impl Edits {
         })
     }
 
-    /// Every file `agent_id` has changed in its project, by absolute path.
+    /// Every file `agent_id` has changed in its project or checkout, by absolute path.
     pub fn paths_of(&self, core: &Core, agent_id: &str) -> HashSet<String> {
-        let Some(named) = core.names().get(agent_id) else {
-            return HashSet::new();
-        };
-        self.matching(&named.project, |edit| edit.agent_id == agent_id)
-            .into_iter()
-            .map(|edit| edit.path)
-            .collect()
+        let mut keys = Vec::new();
+        if let Some(named) = core.names().get(agent_id) {
+            keys.push(named.project);
+        }
+        if let Some(top) = self.checkout_of(core, agent_id) {
+            let top_key = top.to_string_lossy().into_owned();
+            if !keys.contains(&top_key) {
+                keys.push(top_key);
+            }
+        }
+        if let Some(agent) = core.workspaces().agent(agent_id) {
+            let cwd_key = log_key_for_path(core, &agent.cwd);
+            if !keys.contains(&cwd_key) {
+                keys.push(cwd_key);
+            }
+        }
+        let mut paths = HashSet::new();
+        for key in keys {
+            for edit in self.matching(&key, |edit| edit.agent_id == agent_id) {
+                paths.insert(edit.path);
+            }
+        }
+        paths
     }
 
     /// Touched `(project, agent_id, path, last_at_ms)` tuples from in-memory logs only.
@@ -613,16 +640,23 @@ impl Store {
         let mut batch: HashMap<String, Vec<Edit>> = HashMap::new();
         for mut done in finished {
             let named = core.names().get(&done.agent_id);
-            let project = match &named {
+            let fallback_project = match &named {
                 Some(named) => named.project.clone(),
                 None => project_of(&done.cwd, &projects),
             };
             core.collisions()
                 .wrote(core, &done.agent_id, &done.cwd, &mut done.changes);
-            batch
-                .entry(project)
-                .or_default()
-                .extend(edits(done, named.map(|named| named.name)));
+            for edit in edits(done, named.map(|named| named.name)) {
+                let edit_path = Path::new(&edit.path);
+                let bucket = if let Some(root) = sikemux_process::files::repo_root(edit_path) {
+                    let canonical =
+                        sikemux_process::files::real_path(root).unwrap_or_else(|_| root.to_owned());
+                    canonical.to_string_lossy().into_owned()
+                } else {
+                    fallback_project.clone()
+                };
+                batch.entry(bucket).or_default().push(edit);
+            }
         }
         for (project, edits) in batch {
             self.append(&project, &edits);
@@ -779,8 +813,31 @@ pub async fn change_owners(core: &Arc<Core>, params: CheckoutParams) -> CoreResu
 pub async fn read_edits(core: &Arc<Core>, filter: Filter) -> CoreResult<Vec<Edit>> {
     let core = core.clone();
     blocking(move || {
-        let project = core.workspaces().project_of(&filter.project);
-        Ok(core.edits().read(&project, &filter))
+        let mut keys = Vec::new();
+        let primary = log_key_for_path(&core, &filter.project);
+        keys.push(primary);
+        let project_str = filter.project.to_string_lossy();
+        if let Some(info) = core.workspaces().project_by_path_or_id(&project_str) {
+            let proj_key = core.workspaces().project_of(&info.path);
+            if !keys.contains(&proj_key) {
+                keys.push(proj_key);
+            }
+            for (_, repo_path) in info.local_repos() {
+                let repo_key = log_key_for_path(&core, repo_path);
+                if !keys.contains(&repo_key) {
+                    keys.push(repo_key);
+                }
+            }
+        }
+        if let [only] = keys.as_slice() {
+            return Ok(core.edits().read(only, &filter));
+        }
+        let mut all = Vec::new();
+        for key in keys {
+            all.extend(core.edits().read(&key, &filter));
+        }
+        all.sort_by_key(|edit| edit.at);
+        Ok(all)
     })
     .await
 }

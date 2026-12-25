@@ -1,0 +1,165 @@
+//! Shared Org Project Catalog & RBAC enums and project-link metadata.
+//!
+//! Used by both `sikemux-view` (for `ProjectInfo.org_project` and `AttachedRepo`) and
+//! `sikemux-calls` (for `org_catalog.*` RPC contracts) so there is one canonical schema.
+
+use serde::{Deserialize, Serialize};
+
+/// Who may create new projects inside an organization.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectCreationPolicy {
+    EveryMember,
+    ManagersAndAdmins,
+    AdminsOnly,
+}
+
+/// How Bitbucket Cloud local checkouts authenticate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BitbucketLocalMode {
+    Proxy,
+    Oauth3lo,
+}
+
+/// Default project visibility across the organization.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectDefaultAccess {
+    AllMembers,
+    AssignedOnly,
+}
+
+/// Effective or assigned role within a single org project.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectRole {
+    Lead,
+    Contributor,
+    Viewer,
+}
+
+/// Where work in an org project is allowed to execute.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectExecutionPolicy {
+    Any,
+    ShedPreferred,
+    ShedOnly,
+}
+
+/// Lifecycle state of an org project.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrgProjectStatus {
+    Active,
+    Archived,
+}
+
+/// Supported Git hosting providers for repo-backed org projects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitProvider {
+    Github,
+    BitbucketCloud,
+    BitbucketDc,
+    Gitlab,
+}
+
+/// Effective repository permission granted to the member.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitPermission {
+    Read,
+    Write,
+}
+
+/// How the member obtained access to an org project.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectAccessSource {
+    Direct,
+    Team,
+    DefaultAccess,
+    BreakGlass,
+}
+
+impl ProjectAccessSource {
+    /// True when the member was explicitly added to the project (directly or via a team),
+    /// as opposed to seeing it through org-wide default access or break-glass.
+    pub fn is_explicit(self) -> bool {
+        matches!(self, Self::Direct | Self::Team)
+    }
+}
+
+/// Local sync state of an org-linked project.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrgSyncState {
+    #[default]
+    Active,
+    Revoked,
+    Archived,
+}
+
+fn default_git_permission() -> GitPermission {
+    GitPermission::Read
+}
+
+/// Link tying a local `ProjectInfo` to an authoritative org catalog project.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgProjectLink {
+    pub org_id: String,
+    pub org_project_id: String,
+    pub slug: String,
+    pub role: ProjectRole,
+    #[serde(default)]
+    pub can_write: bool,
+    #[serde(default)]
+    pub can_manage: bool,
+    #[serde(default)]
+    pub can_approve_production: bool,
+    #[serde(default = "default_git_permission")]
+    pub git_permission: GitPermission,
+    #[serde(default)]
+    pub org_sync_state: OrgSyncState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_policy: Option<ProjectExecutionPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_source: Option<ProjectAccessSource>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub via_break_glass: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_synced_at: Option<u64>,
+}
+
+impl OrgProjectLink {
+    pub fn is_active(&self) -> bool {
+        self.org_sync_state == OrgSyncState::Active
+    }
+
+    pub fn is_viewer(&self) -> bool {
+        self.role == ProjectRole::Viewer || !self.can_write
+    }
+
+    pub fn is_explicit(&self) -> bool {
+        self.access_source
+            .is_some_and(ProjectAccessSource::is_explicit)
+    }
+}
+
+/// Hint recorded on an unlinked local project when an org catalog project appears to match it
+/// by shared repository remote URL or slug, avoiding duplicate auto-materialized rail entries.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgMatchHint {
+    pub org_id: String,
+    pub org_project_id: String,
+    pub org_project_name: String,
+    pub org_project_slug: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_repo_identity: Option<String>,
+}

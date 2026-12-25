@@ -122,6 +122,7 @@ export const schema = {
         "plan.changed",
         "orgs.changed",
         "shares.changed",
+        "catalog.changed",
       ],
     },
     AccountProfile: {
@@ -4613,6 +4614,13 @@ export const schema = {
           type: "string",
           minLength: 1,
           maxLength: 512,
+        },
+        projectId: {
+          description:
+            "Optional org catalog project ID when sharing an org-linked project (including zero-repo projects).",
+          type: "string",
+          minLength: 1,
+          maxLength: 128,
         },
       },
       required: ["org", "project", "host"],

@@ -244,8 +244,12 @@ pub(super) fn remove_footer(
                     .on_click(move |_, _, cx| {
                         let (place, path) = (place_yes.clone(), path_yes.clone());
                         this_yes.update(cx, |bench, _| {
-                            Target::new(&bench.asks, place)
-                                .call_typed::<call::RemoveProject>(RemoveProjectParams { path });
+                            Target::new(&bench.asks, place).call_typed::<call::RemoveProject>(
+                                RemoveProjectParams {
+                                    path,
+                                    project_id: None,
+                                },
+                            );
                         });
                     })
                     .child(t!("Remove")),

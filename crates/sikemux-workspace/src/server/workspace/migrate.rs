@@ -156,11 +156,18 @@ pub fn populate_project_repos(saved: &mut Saved) {
         project.repos.push(AttachedRepo {
             id: uuid::Uuid::new_v4().to_string(),
             name: repo_name,
-            path: project.path.clone(),
+            path: Some(project.path.clone()),
             primary: true,
             identity: repo_identity,
             git: None,
             code_host: None,
+            org_repo_id: None,
+            remote_url: None,
+            repo_slug: None,
+            provider: None,
+            default_branch: None,
+            suggested_local_path: None,
+            existing_project: None,
         });
     }
 }
@@ -248,6 +255,8 @@ fn from_app(saved: &mut Saved, app: &Value, earlier: &Earlier) {
                 space_home: false,
                 execution_lease: None,
                 work_badge: None,
+                org_project: None,
+                org_match_hint: None,
             })
         })
         .filter(|project| project.path.is_absolute())

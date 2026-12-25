@@ -999,9 +999,10 @@ impl Workbench {
     /// The code host of the project holding `repo`, with the account chosen for it there.
     pub(crate) fn code_host_of(&self, repo: &str) -> Option<(ProjectCodeHost, Option<String>)> {
         let attached = self.projects().iter().find_map(|project| {
-            let held = (project.repos.iter())
-                .filter(|held| Path::new(repo).starts_with(&held.path))
-                .max_by_key(|held| held.path.as_os_str().len())?;
+            let (held, _) = project
+                .local_repos()
+                .filter(|(_, path)| Path::new(repo).starts_with(path))
+                .max_by_key(|(_, path)| path.as_os_str().len())?;
             Some((project, held.code_host.clone()))
         });
         let (project, host) = attached.or_else(|| {
@@ -1207,8 +1208,10 @@ impl Workbench {
             cx.new(|cx| RepoStream::new(target, bench, cx))
         });
         let away = self.out_of_reach();
-        let main = (self.project().and_then(|project| project.primary_repo()))
-            .map(|repo| repo.path.to_string_lossy().into_owned());
+        let main = self
+            .project()
+            .and_then(|project| project.primary_local_repo())
+            .map(|(_, path)| path.to_string_lossy().into_owned());
         let repos = self.git_repos().cloned().unwrap_or_default();
         let reread = std::mem::take(&mut self.git.behind) || back;
         let wanted = self.git.wanted.take();
