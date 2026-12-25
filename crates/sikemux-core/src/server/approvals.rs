@@ -1159,6 +1159,94 @@ pub(crate) async fn propose_push(
     ))
 }
 
+/// Puts an `agent_spawn` Auto Mode left to the person on an approval card, which starts the
+/// worker exactly as the agent asked for it.
+pub(crate) fn propose_spawn(
+    core: &Arc<Core>,
+    request: &HarnessRequest,
+    why: &str,
+) -> Result<Value, String> {
+    let agent_id = request
+        .agent_id
+        .clone()
+        .ok_or("this tool needs the calling agent's id")?;
+    let arguments = serde_json::to_value(request).map_err(|error| error.to_string())?;
+    // The request's own id is new on every try, so it does not tell two calls apart.
+    let args_hash = hash_arguments(&request.params);
+    let dedup_key = ApprovalDedupKey {
+        agent_id: agent_id.clone(),
+        plugin: "agent".to_owned(),
+        method: "agent.spawn".to_owned(),
+        args_hash: args_hash.clone(),
+    };
+    if has_duplicate_open_approval(core, &dedup_key) {
+        return Ok(json!(
+            "This worker is already sent to the person to approve. Stop here and end your turn without retrying: what they decide comes to you as a message."
+        ));
+    }
+    let text_of = |name: &str| request.params.get(name).and_then(Value::as_str);
+    let title = crate::text::clipped(text_of("title").unwrap_or("a worker"), 80);
+    let cli = text_of("cli").unwrap_or("a helper");
+    let brief = crate::text::one_line(text_of("prompt").unwrap_or_default());
+    let text = format!(
+        "Start {cli} on \"{title}\".\n\nIts brief: {}\n\nAuto Mode left this to you: {why}",
+        crate::text::clipped(&brief, 400)
+    );
+    let choices = vec![
+        QuestionChoice {
+            label: "Start it".into(),
+            detail: Some("Just this once, with this brief".into()),
+            picture: None,
+            recommended: false,
+        },
+        QuestionChoice {
+            label: "Refuse".into(),
+            detail: Some("Start nothing".into()),
+            picture: None,
+            recommended: false,
+        },
+    ];
+    let exact_call_token =
+        issue_exact_call_token(core, &agent_id, "agent", "agent.spawn", None, &arguments)?;
+    let approval = Approval {
+        plugin: "agent".to_owned(),
+        method: "agent.spawn".to_owned(),
+        direct: true,
+        agent_tool: None,
+        agent_id: Some(agent_id.clone()),
+        args_hash: Some(args_hash),
+        budget: None,
+        exact_call_token: Some(exact_call_token),
+        does: vec![Does::Approve, Does::Decline],
+        held: Some(Arc::new(Held {
+            arguments,
+            caller: plugins::caller_of(core, request),
+        })),
+    };
+    questions::put_to_person(
+        core,
+        &agent_id,
+        &request.project,
+        format!("Start {title}?"),
+        text,
+        choices,
+        approval,
+    )?;
+    Ok(json!(
+        "Sent to the person to approve; nothing is started yet. Stop here and end your turn without retrying or asking them again: once they approve, Sikemux starts it itself, and what they decide comes to you as a message."
+    ))
+}
+
+/// Starts the worker the person approved. A failure is told to the agent, as the approval is
+/// spent and the card cannot be answered again.
+async fn spawn_approved(core: &Arc<Core>, held: &Value) -> Result<Value, String> {
+    let request: HarnessRequest =
+        serde_json::from_value(held.clone()).map_err(|error| error.to_string())?;
+    Ok(super::harness::spawn_approved(core, &request)
+        .await
+        .unwrap_or_else(|why| json!(format!("But it did not start: {why}"))))
+}
+
 /// Makes the push or land the person approved, unless the checkout moved on since. A failure is
 /// told to the agent, as the approval is spent and the card cannot be answered again.
 async fn push_approved(core: &Arc<Core>, agent_id: &str, held: &Value) -> Result<Value, String> {
@@ -1264,6 +1352,12 @@ pub(crate) async fn settle(
                 as_caller(
                     held.caller.clone(),
                     super::project_mgmt::execute_approved_apply(core, agent_id, &held.arguments),
+                )
+                .await?
+            } else if plugin == "agent" && method == "agent.spawn" {
+                as_caller(
+                    held.caller.clone(),
+                    Box::pin(spawn_approved(core, &held.arguments)),
                 )
                 .await?
             } else if *direct || agent_tool.is_none() {

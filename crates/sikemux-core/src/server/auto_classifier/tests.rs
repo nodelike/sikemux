@@ -946,3 +946,106 @@ async fn non_claude_codex_driver_permission_and_harness_mcp_auto_mode_routing() 
     assert_eq!(recent[0].category, "external_mail");
     assert_eq!(recent[0].decision, ClassifierDecision::Escalate);
 }
+
+/// `checkout: "own"`, which every worker with a worktree of its own is started with, was taken
+/// for a payment, so no lead in Auto Mode could start one, and a yes from the person did not help.
+#[tokio::test]
+async fn a_worker_is_no_payment_and_starts_once_the_person_approves_it() {
+    let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let dir = tempfile::tempdir().unwrap();
+    let (data, project) = (dir.path().join("data"), dir.path().join("workspace"));
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&project).unwrap();
+    let core = Core::new(Default::default(), Some(&data)).unwrap();
+    let launch = ChatLaunch {
+        agent_id: "lead".into(),
+        provider: "opencode".into(),
+        cwd: project.clone(),
+        program: "/bin/false".into(),
+        args: Vec::new(),
+        env: Default::default(),
+        mcp_servers: Vec::new(),
+        resume_id: None,
+        permission_mode: PermissionMode::Auto,
+        model: None,
+        model_provider: None,
+        effort: None,
+        account: None,
+        fallbacks: Vec::new(),
+    };
+    core.chats()
+        .insert(&core, launch, Origin::default(), None)
+        .unwrap();
+    let spawn = HarnessRequest {
+        id: "1".into(),
+        project: project.to_string_lossy().into_owned(),
+        agent_id: Some("lead".into()),
+        method: "agent.spawn".into(),
+        params: json!({
+            "title": "Fix the refund page", "checkout": "own", "cli": "codex",
+            "prompt": "The OAuth sign-in and the payment form lose the passkey."
+        }),
+    };
+    assert_eq!(
+        gate_harness_call(&core, &spawn).await,
+        Ok(super::Gate::Open)
+    );
+
+    core.space().taint().mark_untrusted("lead", "a web page");
+    let told = crate::server::harness::dispatch_for_test(&core, spawn.clone())
+        .await
+        .unwrap();
+    assert!(
+        told.to_string().contains("nothing is started yet"),
+        "{told}"
+    );
+    let picks = |choice: usize| {
+        let open = core.harness().questions.open_ids();
+        assert_eq!(open.len(), 1, "one card waits on the person");
+        let given = sikemux_calls::questions::AnswerParams {
+            id: open.into_iter().next().unwrap(),
+            choice: Some(choice),
+            ..Default::default()
+        };
+        crate::server::questions::answer(&core, given)
+    };
+    picks(1).await.unwrap();
+    assert!(core.harness().questions.open_ids().is_empty());
+
+    // Approving runs the held call: here it gets as far as finding no such agent to start.
+    let held = HarnessRequest {
+        params: json!({ "title": "t", "prompt": "p", "checkout": "own", "cli": "no-such-agent" }),
+        ..spawn
+    };
+    let failed = crate::server::harness::spawn_approved(&core, &held).await;
+    assert!(failed.is_err(), "{failed:?}");
+    core.space().taint().mark_untrusted("lead", "a web page");
+    crate::server::harness::dispatch_for_test(&core, held)
+        .await
+        .unwrap();
+    picks(0).await.unwrap();
+    assert!(core.harness().questions.open_ids().is_empty());
+}
+
+#[test]
+fn switching_a_git_branch_is_no_payment() {
+    let clean = TaintState::default();
+    for (command, pays) in [
+        ("git checkout main", false),
+        ("open https://shop.example/checkout", true),
+    ] {
+        let gate = evaluate_deterministic(
+            &shell_candidate(command, &clean, clean_auth()),
+            None,
+            Some(Path::new("/workspace/acme")),
+        );
+        let asks = matches!(
+            gate,
+            DeterministicOutcome::AlwaysHuman {
+                category: "payment_gate",
+                ..
+            }
+        );
+        assert_eq!(asks, pays, "{command}: {gate:?}");
+    }
+}

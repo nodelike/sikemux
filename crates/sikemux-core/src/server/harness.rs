@@ -760,6 +760,14 @@ pub(crate) fn dispatch_within<'a>(
     Box::pin(dispatch(core, request, None))
 }
 
+/// Starts the worker of an `agent_spawn` the person approved.
+pub(crate) async fn spawn_approved(
+    core: &Arc<Core>,
+    request: &HarnessRequest,
+) -> Result<Value, String> {
+    handing(core, request, spawn::spawn(core, request).await)
+}
+
 #[inline(never)]
 async fn dispatch(
     core: &Arc<Core>,
@@ -803,7 +811,10 @@ async fn dispatch(
         &request.params,
     )?;
     if let Gate::AskPerson(why) = super::auto_classifier::gate_harness_call(core, &request).await? {
-        return super::approvals::propose_push(core, request, &why).await;
+        return match request.method.as_str() {
+            "agent.spawn" => super::approvals::propose_spawn(core, &request, &why),
+            _ => super::approvals::propose_push(core, request, &why).await,
+        };
     }
     let turn_id_for_wal = request
         .agent_id
