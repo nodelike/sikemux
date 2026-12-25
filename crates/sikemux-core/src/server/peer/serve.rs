@@ -4,7 +4,10 @@ use std::time::Duration;
 
 use iroh::endpoint::{Connection, SendStream};
 use serde_json::json;
-use sikemux_accounts::peer::{PeerHear, PeerSay, SharedAgentIntent, SharedBoard, SharedDecision};
+use sikemux_accounts::peer::{
+    AgentDeliveryStatus, PeerHear, PeerSay, PeerTicketV2, SharedAgentIntent, SharedBoard,
+    SharedDecision,
+};
 use sikemux_client::join;
 use sikemux_git::remote::ChildRepo;
 use sikemux_view::task_list::TaskRow;
@@ -50,6 +53,20 @@ pub(crate) async fn serve(
             }
             Err(refusal) => Some(refused(refusal.reason())),
         },
+        Ok(PeerSay::TicketV2 { mut ticket }) => {
+            let min_epoch = core.peer().a2a.min_revocation_epoch(ticket.scope_id());
+            match server.remote.check_peer_v2(&ticket, &from, min_epoch, 0) {
+                Ok(()) => {
+                    ticket.to_org = server.canonical_org_id(&ticket.to_org);
+                    if !ticket.is_cross_org() {
+                        ticket.from_org = server.canonical_org_id(&ticket.from_org);
+                    }
+                    let mut said = frames::<PeerSay>(reader);
+                    answer_v2(&core, &server, &from, ticket, &mut said, &mut writer).await
+                }
+                Err(refusal) => Some(refused(refusal.reason())),
+            }
+        }
         _ => Some(refused("a session opens with a ticket")),
     };
     if let Some(last) = last {
@@ -196,6 +213,31 @@ async fn answer(
                     .await;
                     join::send(writer, &frame).await.ok()?;
                 }
+                PeerSay::TicketV2 { .. } => {
+                    return Some(refused("cannot switch a v1 session to PeerTicketV2"));
+                }
+                PeerSay::AgentMessage { id, message } => {
+                    let frame = PeerHear::AgentMessageAck {
+                        id,
+                        message_id: message.message_id,
+                        status: AgentDeliveryStatus::Rejected,
+                        reason: Some(
+                            "PeerTicketV2 with `a2a` cap is required for agent messages".into(),
+                        ),
+                        retry_after_secs: None,
+                    };
+                    join::send(writer, &frame).await.ok()?;
+                }
+                PeerSay::AgentThreadControl { id, .. } => {
+                    let frame = PeerHear::Ack {
+                        id,
+                        ok: false,
+                        reason: Some(
+                            "PeerTicketV2 with `a2a` cap is required for thread control".into(),
+                        ),
+                    };
+                    join::send(writer, &frame).await.ok()?;
+                }
             },
             Some(frame) = answers.recv() => {
                 join::send(writer, &frame).await.ok()?;
@@ -211,6 +253,88 @@ async fn answer(
 fn refused(reason: impl Into<String>) -> PeerHear {
     PeerHear::Refused {
         reason: reason.into(),
+    }
+}
+
+async fn answer_v2(
+    core: &Arc<Core>,
+    server: &Arc<crate::server::registry::ServerContext>,
+    from: &str,
+    mut ticket: PeerTicketV2,
+    said: &mut mpsc::Receiver<PeerSay>,
+    writer: &mut SendStream,
+) -> Option<PeerHear> {
+    let mut until = sikemux_accounts::peer::good_until_v2(&ticket);
+    let mut changes = core.peer().changed.subscribe();
+    loop {
+        if !shares::active(core, &ticket.to_org) {
+            return Some(refused("the org's Team plan is unpaid"));
+        }
+        if !ticket.is_cross_org() && has_left(core, &ticket.to_org, &ticket.member) {
+            return Some(refused("they are no longer in the org"));
+        }
+        let min_epoch = core.peer().a2a.min_revocation_epoch(ticket.scope_id());
+        if ticket.revocation_epoch < min_epoch {
+            return Some(refused("the federation or peer ticket has been revoked"));
+        }
+        let left = u64::try_from(until - now()).unwrap_or(0);
+        tokio::select! {
+            next = said.recv() => match next? {
+                PeerSay::TicketV2 { ticket: mut next } => {
+                    let next_epoch = core.peer().a2a.min_revocation_epoch(next.scope_id());
+                    match server.remote.check_peer_v2(&next, from, next_epoch, 0) {
+                        Ok(()) => {
+                            next.to_org = server.canonical_org_id(&next.to_org);
+                            if !next.is_cross_org() {
+                                next.from_org = server.canonical_org_id(&next.from_org);
+                            }
+                            let same = next.scope_id() == ticket.scope_id()
+                                && next.from_org == ticket.from_org
+                                && next.to_org == ticket.to_org
+                                && next.member == ticket.member;
+                            if same {
+                                until = sikemux_accounts::peer::good_until_v2(&next);
+                                ticket = next;
+                            } else {
+                                return Some(refused("a v2 session keeps one scope and one person"));
+                            }
+                        }
+                        Err(refusal) => return Some(refused(refusal.reason())),
+                    }
+                }
+                PeerSay::AgentMessage { id, message } => {
+                    let frame = super::super::peer_a2a::handle_agent_message(
+                        core, &ticket, from, id, *message,
+                    )
+                    .await;
+                    join::send(writer, &frame).await.ok()?;
+                }
+                PeerSay::AgentThreadControl { id, control } => {
+                    let frame = super::super::peer_a2a::handle_agent_thread_control(
+                        core, &ticket, id, control,
+                    );
+                    join::send(writer, &frame).await.ok()?;
+                }
+                PeerSay::Ticket { .. } => {
+                    return Some(refused("cannot downgrade a PeerTicketV2 session to v1"));
+                }
+                PeerSay::Read { .. }
+                | PeerSay::Ask { .. }
+                | PeerSay::ForwardAsk { .. }
+                | PeerSay::CancelForwardedAsk { .. }
+                | PeerSay::ForwardedAskReply { .. }
+                | PeerSay::GiveItem { .. }
+                | PeerSay::CancelGivenItem { .. }
+                | PeerSay::WorkRequest { .. }
+                | PeerSay::WorkStatus { .. } => {
+                    return Some(refused("unsupported frame on PeerTicketV2 A2A session"));
+                }
+            },
+            _ = changes.changed() => {}
+            () = tokio::time::sleep(Duration::from_secs(left)) => {
+                return Some(refused("the ticket ran out"));
+            }
+        }
     }
 }
 
@@ -411,7 +535,7 @@ pub(crate) fn agent_edit_paths(core: &Core, folder: &str, agent_id: &str) -> Vec
     paths
 }
 
-pub(super) fn shared_folder(
+pub(crate) fn shared_folder(
     core: &Core,
     org: &str,
     project: &str,

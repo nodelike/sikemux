@@ -37,7 +37,7 @@ pub(crate) use read::{
     batons, connected_org, heed_asking, hosts_for_member, local_folder_for_key, member_teammate,
     online_members, registry_teammates, shared_by, tasks, teammate_of_host,
 };
-pub(crate) use serve::{active_intents_for, agent_edit_paths, child_folder, serve};
+pub(crate) use serve::{active_intents_for, agent_edit_paths, child_folder, serve, shared_folder};
 
 #[cfg(test)]
 use self::read::receive_frame;
@@ -84,6 +84,7 @@ pub(crate) struct Peer {
     kept: Kept,
     pub(crate) shares: shares::Reconciling,
     pub(crate) outbox: super::peer_send::Outbox,
+    pub(crate) a2a: super::peer_a2a::PeerA2A,
 }
 
 impl Peer {
@@ -99,6 +100,7 @@ impl Peer {
             kept,
             shares: shares::Reconciling::new(data_dir),
             outbox: super::peer_send::Outbox::new(data_dir),
+            a2a: super::peer_a2a::PeerA2A::new(data_dir),
         }
     }
 
@@ -142,6 +144,7 @@ impl super::part::Part for Peer {
     fn flush(&self) {
         self.kept.flush();
         self.outbox.flush_file();
+        self.a2a.flush_file();
     }
 
     fn start(&self, core: &Arc<Core>) -> Vec<JoinHandle<()>> {

@@ -45,7 +45,10 @@ pub(crate) use delivery::{
 };
 #[cfg(test)]
 pub(crate) use format::with_brief_and_tail;
-pub(crate) use format::{task, task_with_tail, Answered, Answering, Carried, Sender};
+pub(crate) use format::{
+    task, task_with_tail, wrap_external_agent_message, Answered, Answering, Carried,
+    ExternalMessageFrame, Sender,
+};
 pub(crate) use mailbox::Mailbox;
 pub(crate) use reports::{
     calm_reports, recheck_calm_for_child, report, report_as, report_calm, report_ci, report_land,
@@ -162,6 +165,23 @@ pub(crate) async fn hand_task(
         }
         Err(error) => Err(error.to_string()),
     }
+}
+
+/// Delivers a pre-wrapped `<external-agent-message>` frame to a local agent without adding an
+/// inner `<agent-message>` wrapper. External messages can never satisfy permission prompts.
+pub(crate) async fn deliver_external_a2a(
+    core: &Arc<Core>,
+    target: &Listed,
+    wrapped_xml: String,
+) -> Result<Value, String> {
+    let mut letter = Letter::from_sender(
+        Sender::Hosts,
+        MessageKind::Message,
+        wrapped_xml.clone(),
+        None,
+    );
+    letter.waits = true;
+    deliver_as(core, target, letter, wrapped_xml).await
 }
 
 /// The latest messages between agents in `project`, newest first.

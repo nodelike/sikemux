@@ -1189,6 +1189,30 @@ impl Remote {
         )
     }
 
+    /// Checks a `PeerTicketV2` (same-org or federated cross-org) against trusted server keys,
+    /// host bindings, and the minimum accepted revocation epoch.
+    pub fn check_peer_v2(
+        &self,
+        ticket: &sikemux_accounts::peer::PeerTicketV2,
+        from: &str,
+        min_revocation_epoch: u64,
+        offline_grace_secs: i64,
+    ) -> Result<(), Refusal> {
+        let keys = self.join_keys();
+        let to = self.core_id().unwrap_or_default();
+        sikemux_accounts::peer::check_v2(
+            ticket,
+            &keys,
+            &sikemux_accounts::peer::ExpectedV2 {
+                from,
+                to: &to,
+                now: epoch_secs() as i64,
+                min_revocation_epoch,
+                offline_grace_secs,
+            },
+        )
+    }
+
     fn check_ticket(&self, ticket: &JoinTicket, phone: &str) -> Result<(), Refusal> {
         let keys = self.join_keys();
         let inner = self.inner.locked();
