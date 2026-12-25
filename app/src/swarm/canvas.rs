@@ -1004,7 +1004,7 @@ pub fn map(bench: &Workbench, view: &SwarmSafetyView, cx: &mut Context<Workbench
     let ground = Ground {
         pan: camera.pan,
         grid: 26. * camera.zoom,
-        dots: t.line_soft,
+        dots: t.line,
         lines: lines(map, &agents, &t),
     };
     let moving = map.moving();

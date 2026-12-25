@@ -1072,7 +1072,7 @@ impl Frame {
 
     fn paint_dots(&self, bounds: Bounds<Pixels>, seen: Bounds<Pixels>, window: &mut Window) {
         let (pan, step) = (self.pan, 24. * self.zoom);
-        paint_dot_grid(bounds, seen, pan, step, self.t.line_soft, window);
+        paint_dot_grid(bounds, seen, pan, step, self.t.line, window);
     }
 
     fn paint_groups(&self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
@@ -2091,7 +2091,7 @@ pub(crate) fn paint_dot_grid(
         step *= 2.;
     }
     let dot = Hsla {
-        a: ink.a.max(0.08) * 1.6,
+        a: (ink.a.max(0.08) * 1.6).min(1.),
         ..ink
     };
     let Some(tile) = dot_tile(dot) else {
