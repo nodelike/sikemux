@@ -1,10 +1,11 @@
-//! The Swarm page: every agent on every host on one wall, or as a map of who spawned whom,
+//! The Swarm page: every agent on every host as a living map of who spawned whom, or on one wall,
 //! under the brake, the spend and the spawn limits that hold them.
 
 mod bar;
 mod brake;
 mod canvas;
 mod model;
+mod physics;
 mod slot;
 mod wall;
 
@@ -48,7 +49,7 @@ pub fn install(cx: &mut App) {
 /// shown, and what is on its way to the core.
 pub struct Page {
     pub view: Option<SwarmSafetyView>,
-    /// The map in place of the wall.
+    /// The map, which the page opens on, in place of the wall.
     pub canvas: bool,
     /// The wall's bands are projects, not hosts.
     pub by_project: bool,
@@ -73,7 +74,7 @@ impl Page {
     pub fn new(cx: &mut Context<Workbench>) -> Self {
         Self {
             view: None,
-            canvas: false,
+            canvas: true,
             by_project: false,
             focus: cx.focus_handle(),
             map: canvas::Map::default(),
@@ -162,24 +163,32 @@ fn header(bench: &Workbench, t: &Tokens, cx: &mut Context<Workbench>) -> AnyElem
         bench.parts.redraw_stage(cx);
     }));
     let grouping = match page.canvas {
-        true => Segmented::words(
-            "swarm-map-grouping",
-            vec![(t!("By host").into(), None), (t!("By lead").into(), None)],
-            usize::from(page.map.by_lead),
-        )
-        .on_select(cx.listener(|bench, at: &usize, _, cx| {
-            bench.swarm.map.regroup(*at == 1);
-            bench.parts.redraw_stage(cx);
-        })),
-        false => Segmented::words(
-            "swarm-wall-grouping",
-            vec![(t!("Host").into(), None), (t!("Project").into(), None)],
-            usize::from(page.by_project),
-        )
-        .on_select(cx.listener(|bench, at: &usize, _, cx| {
-            bench.swarm.by_project = *at == 1;
-            bench.parts.redraw_stage(cx);
-        })),
+        true if !page.map.many_hosts() => None,
+        true => Some(
+            Segmented::words(
+                "swarm-map-grouping",
+                vec![(t!("By host").into(), None), (t!("By lead").into(), None)],
+                usize::from(page.map.by_lead),
+            )
+            .on_select(cx.listener(|bench, at: &usize, _, cx| {
+                let page = &mut bench.swarm;
+                if let Some(view) = &page.view {
+                    page.map.regroup(*at == 1, view);
+                }
+                bench.parts.redraw_stage(cx);
+            })),
+        ),
+        false => Some(
+            Segmented::words(
+                "swarm-wall-grouping",
+                vec![(t!("Host").into(), None), (t!("Project").into(), None)],
+                usize::from(page.by_project),
+            )
+            .on_select(cx.listener(|bench, at: &usize, _, cx| {
+                bench.swarm.by_project = *at == 1;
+                bench.parts.redraw_stage(cx);
+            })),
+        ),
     };
     div()
         .flex_none()
@@ -192,7 +201,7 @@ fn header(bench: &Workbench, t: &Tokens, cx: &mut Context<Workbench>) -> AnyElem
         .child(shows)
         .children((page.view.as_ref()).map(|view| counts(view, t)))
         .child(div().flex_1())
-        .child(grouping)
+        .children(grouping)
         .children((page.view.as_ref()).map(|view| sync_button(bench, view, t, cx)))
         .child(close_button(cx))
         .into_any_element()

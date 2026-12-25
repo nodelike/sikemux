@@ -88,6 +88,10 @@ made for other apps.
 - A Library card's picture shows the artifact's whole width from its top, in the
   theme worn, and follows the card's rounded corners inside its border.
 - A starred artifact has a filled amber star everywhere; one that isn't has the outline.
+- The Swarm opens on its map, a graph that lays itself out: a round node for each agent, its mark
+  inside a ring in the colour of its state and `@Name` under it. It opens already settled, moves
+  only for a change or a drag, and draws nothing at rest. Pointing at a node keeps it and
+  what it is tied to and dims the rest. A click opens the chat, a right click its card.
 - Freeze all, the one control that stops everyone's work, is pressed and held; it
   fills while it is held.
 - Settings pages are one sheet, not stacked cards: each section is a spaced-capital
