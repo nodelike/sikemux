@@ -109,6 +109,44 @@ impl RecordedApi {
     }
 }
 
+/// Welcomes a host's live connection and keeps it open with nothing to say, so the host counts
+/// the server as reachable.
+fn hold_live(
+    mut stream: std::net::TcpStream,
+    mut reader: BufReader<std::net::TcpStream>,
+    key: &str,
+) -> std::io::Result<()> {
+    use aws_lc_rs::digest;
+    let accept = base64::Engine::encode(
+        &base64::engine::general_purpose::STANDARD,
+        digest::digest(
+            &digest::SHA1_FOR_LEGACY_USE_ONLY,
+            format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").as_bytes(),
+        ),
+    );
+    write!(
+        stream,
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+    )?;
+    for message in [
+        json!({ "type": "challenge", "nonce": "0".repeat(64), "expiresAt": "2100-01-01T00:00:00Z" }),
+        json!({ "type": "ready", "latest": 0, "heartbeatMs": 3_600_000 }),
+    ] {
+        let text = message.to_string();
+        // A final text frame. The length of anything over 125 bytes takes two more bytes.
+        stream.write_all(&[0x81])?;
+        match u8::try_from(text.len()) {
+            Ok(len) if len < 126 => stream.write_all(&[len])?,
+            _ => {
+                stream.write_all(&[126])?;
+                stream.write_all(&u16::try_from(text.len()).unwrap_or(u16::MAX).to_be_bytes())?;
+            }
+        }
+        stream.write_all(text.as_bytes())?;
+    }
+    std::io::copy(&mut reader, &mut std::io::sink()).map(drop)
+}
+
 fn handle_recorded_http(
     stream: &mut std::net::TcpStream,
     orgs: &Value,
@@ -130,6 +168,7 @@ fn handle_recorded_http(
         .next()
         .unwrap_or_default();
     let mut content_len = 0usize;
+    let mut live_key = None;
     loop {
         let mut header = String::new();
         if reader.read_line(&mut header)? == 0 || header == "\r\n" || header == "\n" {
@@ -139,7 +178,15 @@ fn handle_recorded_http(
             if k.trim().eq_ignore_ascii_case("content-length") {
                 content_len = v.trim().parse().unwrap_or(0);
             }
+            if k.trim().eq_ignore_ascii_case("sec-websocket-key") {
+                live_key = Some(v.trim().to_owned());
+            }
         }
+    }
+    if let (("GET", "/v1/live"), Some(key)) = ((method, path), live_key) {
+        let live = stream.try_clone()?;
+        std::thread::spawn(move || hold_live(live, reader, &key));
+        return Ok(());
     }
     let mut body = vec![0u8; content_len.min(1024 * 1024)];
     if !body.is_empty() {
