@@ -2,17 +2,5 @@
   "attribution": {
     "commit": "",
     "pr": ""
-  },
-  "skillOverrides": {
-    "bitbucket-rest": "off",
-    "brandkit": "off",
-    "design-taste-frontend-v1": "off",
-    "image-to-code": "off",
-    "imagegen-frontend-mobile": "off",
-    "imagegen-frontend-web": "off",
-    "minimalist-ui": "off",
-    "pr-generation": "off",
-    "ship-ticket": "off",
-    "work-log": "off"
   }
 }
