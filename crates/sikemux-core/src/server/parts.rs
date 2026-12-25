@@ -22,7 +22,7 @@ use super::{
     evidence_gate, finished, git, goal_summary, goals, harness, hooks, host_mode, host_stats,
     hosts, inbox, intake, layout, lifecycle, line, mail, mcp_discovery, memory, mods, now, outside,
     pictures, pins, project_cards, remote_image, session_watch, settling, space, spare, stalls,
-    swarm_safety, tasks, tool_wal, tools, triggers, updates, voice, Core,
+    swarm_safety, tailscale, tasks, tool_wal, tools, triggers, updates, voice, Core,
 };
 
 pub(crate) struct Fields {
@@ -64,6 +64,7 @@ pub(crate) struct Fields {
     pub(super) inbox: inbox::Turns,
     /// Hosts linked with this one, and the agents of teams shared with them.
     pub(super) hosts: hosts::Hosts,
+    pub(super) tailscale: tailscale::Tailscale,
     pub(super) mods: mods::Mods,
     pub(super) chiefs: chief::Chiefs,
     pub(super) now: now::Now,
@@ -120,6 +121,7 @@ pub(crate) trait Parts {
     fn layouts(&self) -> &layout::Layouts;
     fn inbox(&self) -> &inbox::Turns;
     fn hosts(&self) -> &hosts::Hosts;
+    fn tailscale(&self) -> &tailscale::Tailscale;
     fn mods(&self) -> &mods::Mods;
     fn chiefs(&self) -> &chief::Chiefs;
     fn now(&self) -> &now::Now;
@@ -272,6 +274,10 @@ impl Parts for Core {
         &self.kept::<Fields>().hosts
     }
 
+    fn tailscale(&self) -> &tailscale::Tailscale {
+        &self.kept::<Fields>().tailscale
+    }
+
     fn mods(&self) -> &mods::Mods {
         &self.kept::<Fields>().mods
     }
@@ -359,7 +365,7 @@ impl Parts for Core {
 
 /// Walking every part of the core.
 pub(crate) trait PartCore {
-    fn parts(&self) -> [&dyn Part; 54];
+    fn parts(&self) -> [&dyn Part; 55];
 
     /// Every feature's tasks, to end when the core stops.
     fn start_parts(self: &Arc<Self>) -> Vec<JoinHandle<()>>;
@@ -375,7 +381,7 @@ pub(crate) trait PartCore {
 }
 
 impl PartCore for Core {
-    fn parts(&self) -> [&dyn Part; 54] {
+    fn parts(&self) -> [&dyn Part; 55] {
         [
             self.harness(),
             self.outside(),
@@ -404,6 +410,7 @@ impl PartCore for Core {
             self.checks(),
             self.workspaces(),
             self.hosts(),
+            self.tailscale(),
             self.ports(),
             self.spares(),
             self.device_view(),

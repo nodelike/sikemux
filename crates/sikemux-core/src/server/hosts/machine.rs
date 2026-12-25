@@ -142,6 +142,8 @@ pub(crate) struct HostStatus {
     pub clis: Vec<CliRoom>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub browser_home: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tailnet_id: Option<String>,
 }
 
 impl HostStatus {
@@ -930,7 +932,56 @@ pub(crate) fn status_here(core: &Core) -> HostStatus {
         tools: cached_tools(),
         clis: signed_in_clis_here(core, epoch_ms()),
         browser_home: core.window().is_open(),
+        tailnet_id: core.tailscale().own_node_id(),
     }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TailnetIdParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) tailnet_id: Option<String>,
+}
+
+/// Pushes this host's current Tailscale node ID to currently connected linked hosts so they
+/// recognize it on the tailnet without waiting for the next status poll.
+pub(crate) fn broadcast_tailnet_id(core: &Core, tailnet_id: Option<String>) {
+    if tokio::runtime::Handle::try_current().is_err() {
+        return;
+    }
+    let params = params_of::<asks::TailnetId>(&TailnetIdParams { tailnet_id });
+    let connections: Vec<iroh::endpoint::Connection> = core
+        .hosts()
+        .state
+        .locked()
+        .connections
+        .values()
+        .cloned()
+        .collect();
+    for connection in connections {
+        let params = params.clone();
+        tokio::spawn(async move {
+            let _ = super::link::ask(
+                &connection,
+                asks::TailnetId::METHOD,
+                params,
+                None,
+                ASK_WAIT,
+                None,
+            )
+            .await;
+        });
+    }
+}
+
+pub(crate) fn tailnet_id_here(
+    core: &Core,
+    host: &str,
+    params: TailnetIdParams,
+) -> super::link::Answer {
+    core.tailscale()
+        .note_host_tailnet_id(core, host, params.tailnet_id, true);
+    Ok(serde_json::Value::Null)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1038,6 +1089,8 @@ async fn fetch_status(core: &Arc<Core>, host: &str) {
                         core.changed(What::Read(Topic::Hosts));
                     }
                 }
+                core.tailscale()
+                    .note_host_tailnet_id(core, host, status.tailnet_id.clone(), true);
                 core.hosts()
                     .machines
                     .record_status_at(host.to_owned(), status, requested_at);

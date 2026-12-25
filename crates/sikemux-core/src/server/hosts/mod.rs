@@ -1157,6 +1157,7 @@ pub(crate) fn unlinked(core: &Core, host: &str, why: &str) {
     core.hosts().receipts.forget(host);
     core.hosts().copies.forget(host);
     core.hosts().machines.forget(host);
+    core.tailscale().forget_host(core, host);
     core.hosts().browser_tunnels.forget(host);
     let connection = {
         let mut state = core.hosts().state.locked();
@@ -1364,12 +1365,18 @@ fn answered<T: Serialize>(result: CoreResult<T>) -> link::Answer {
 
 /// What this host tells a host it links with about itself.
 fn introduction(core: &Core) -> Value {
-    json!({
+    let mut info = json!({
         "name": super::host::info().name,
         "platform": super::host::PLATFORM,
         "kind": super::host::kind(),
         "addresses": own_addresses(core),
-    })
+    });
+    if let Some(tailnet_id) = core.tailscale().own_node_id() {
+        if let Some(fields) = info.as_object_mut() {
+            fields.insert("tailnetId".into(), tailnet_id.into());
+        }
+    }
+    info
 }
 
 fn not_linked(core: &Core, host: &str) -> CoreError {
