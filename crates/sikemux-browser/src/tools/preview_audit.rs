@@ -322,28 +322,88 @@ pub(super) const PREVIEW_LINT_SCRIPT: &str = r#"
     let unfoldedWords = 0;
     const visibleChunks = [];
     const proseChunks = [];
-    let visibleChars = 0;
-    let proseChars = 0;
     const MAX_AUDIT_CHARS = 200000;
     if (document.body) {
         const skip = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE", "SVG"]);
-        const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+        const invisibleTags = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE"]);
+        const inlineTags = new Set([
+            "A", "ABBR", "B", "BDI", "BDO", "BIG", "CITE", "CODE", "DATA", "DFN",
+            "EM", "I", "KBD", "MARK", "Q", "S", "SAMP", "SMALL", "SPAN", "STRONG",
+            "SUB", "SUP", "TIME", "U", "VAR", "WBR",
+        ]);
+        const isInlineEl = (el) => {
+            if (!el || el.nodeType !== 1 || el === document.body) return false;
+            const d = String((getComputedStyle(el).display || "")).toLowerCase();
+            if (d) {
+                if (d !== "inline" && d !== "contents") return false;
+            } else if (!inlineTags.has(el.tagName)) {
+                return false;
+            }
+            const p = el.parentElement;
+            if (p && p.nodeType === 1) {
+                const pd = String((getComputedStyle(p).display || "")).toLowerCase();
+                if (pd.includes("flex") || pd.includes("grid")) return false;
+            }
+            return true;
+        };
+        const blockOwner = (el) => {
+            for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) {
+                if (!isInlineEl(cur)) return cur;
+            }
+            return document.body;
+        };
+        const appendChunk = (chunks, state, block, txt, leadWs, trailWs) => {
+            if (state.chars >= MAX_AUDIT_CHARS) return;
+            if (state.block === block && chunks.length > 0) {
+                const sep = (state.space || leadWs) ? " " : "";
+                chunks[chunks.length - 1] += sep + txt;
+                state.chars += sep.length + txt.length;
+            } else {
+                chunks.push(txt);
+                state.chars += txt.length + 1;
+                state.block = block;
+            }
+            state.space = trailWs;
+        };
+        const visibleState = { block: null, space: false, chars: 0 };
+        const proseState = { block: null, space: false, chars: 0 };
+        const showMask = NodeFilter.SHOW_TEXT | (NodeFilter.SHOW_ELEMENT || 1);
+        const walker = document.createTreeWalker(document.body, showMask);
         let node;
         let checked = 0;
         while ((node = walker.nextNode())) {
-            const txt = (node.nodeValue || "").trim();
-            if (!txt) continue;
+            if (node.nodeType === 1) {
+                if (invisibleTags.has(node.tagName) || isHidden(node)) continue;
+                if (node.tagName === "BR" || node.tagName === "SVG" || !isInlineEl(node)) {
+                    visibleState.block = null;
+                    visibleState.space = false;
+                    proseState.block = null;
+                    proseState.space = false;
+                }
+                continue;
+            }
+            const raw = node.nodeValue || "";
             const el = node.parentElement;
             if (!el || skip.has(el.tagName) || el.closest("script,style,noscript,template,svg")) continue;
             if (isHidden(el)) continue;
-            unfoldedWords += txt.split(/\s+/).filter(Boolean).length;
-            if (visibleChars < MAX_AUDIT_CHARS) {
-                visibleChunks.push(txt);
-                visibleChars += txt.length + 1;
+            const txt = raw.trim();
+            if (!txt) {
+                if (raw.length > 0) {
+                    const block = blockOwner(el);
+                    if (visibleState.block === block) visibleState.space = true;
+                    if (proseState.block === block && !el.closest("code,pre,kbd,samp")) {
+                        proseState.space = true;
+                    }
+                }
+                continue;
             }
-            if (proseChars < MAX_AUDIT_CHARS && !el.closest("code,pre,kbd,samp")) {
-                proseChunks.push(txt);
-                proseChars += txt.length + 1;
+            const leadWs = /^\s/.test(raw);
+            const trailWs = /\s$/.test(raw);
+            const block = blockOwner(el);
+            unfoldedWords += txt.split(/\s+/).filter(Boolean).length;
+            appendChunk(visibleChunks, visibleState, block, txt, leadWs, trailWs);
+            if (!el.closest("code,pre,kbd,samp")) {
+                appendChunk(proseChunks, proseState, block, txt, leadWs, trailWs);
             }
             if (checked < 400 && !seen.has(el)) {
                 seen.add(el);
@@ -842,16 +902,16 @@ pub(super) fn audit_preview_text(
     let mut email_count = 0usize;
     let mut email_samples = Vec::new();
     for token in visible_text.split_whitespace() {
-        let cleaned = token.trim_matches(|c: char| {
-            matches!(
-                c,
-                '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | ',' | ';' | ':' | '"' | '\'' | '.'
-            )
-        });
-        if let Some(masked) = real_email_masked(cleaned) {
-            email_count += 1;
-            if email_samples.len() < 3 && !email_samples.contains(&masked) {
-                email_samples.push(masked);
+        if !token.contains('@') {
+            continue;
+        }
+        for part in split_single_middot(token) {
+            let cleaned = trim_email_wrappers(part);
+            if let Some(masked) = real_email_masked(cleaned) {
+                email_count += 1;
+                if email_samples.len() < 3 && !email_samples.contains(&masked) {
+                    email_samples.push(masked);
+                }
             }
         }
     }
@@ -867,6 +927,63 @@ pub(super) fn audit_preview_text(
     warnings
 }
 
+fn split_single_middot(token: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    for (idx, ch) in token.char_indices() {
+        if ch != '·' {
+            continue;
+        }
+        let prev_is_middot = token.get(..idx).is_some_and(|head| head.ends_with('·'));
+        let next_start = idx + ch.len_utf8();
+        let next_is_middot = token
+            .get(next_start..)
+            .is_some_and(|tail| tail.starts_with('·'));
+        if !prev_is_middot && !next_is_middot {
+            if let Some(piece) = token.get(start..idx).filter(|s| !s.is_empty()) {
+                parts.push(piece);
+            }
+            start = next_start;
+        }
+    }
+    if let Some(tail) = token.get(start..).filter(|s| !s.is_empty()) {
+        parts.push(tail);
+    }
+    parts
+}
+
+fn trim_email_wrappers(token: &str) -> &str {
+    token
+        .trim_matches(|c: char| {
+            matches!(
+                c,
+                '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | ',' | ';' | ':' | '"' | '\''
+            )
+        })
+        .trim_end_matches('.')
+}
+
+fn is_masked_email_local(local: &str) -> bool {
+    if local
+        .chars()
+        .any(|c| matches!(c, '*' | '•' | '●' | '◦' | '▪' | '■' | '…' | '·' | '∙' | '‧'))
+    {
+        return true;
+    }
+    if local.starts_with('.')
+        || local.ends_with('.')
+        || local.contains("..")
+        || local.contains("___")
+        || local.contains("---")
+    {
+        return true;
+    }
+    local
+        .as_bytes()
+        .windows(3)
+        .any(|w| w.iter().all(|b| b.eq_ignore_ascii_case(&b'x')))
+}
+
 pub(super) fn real_email_masked(candidate: &str) -> Option<String> {
     let (local, domain) = candidate.split_once('@')?;
     if local.is_empty()
@@ -874,6 +991,7 @@ pub(super) fn real_email_masked(candidate: &str) -> Option<String> {
         || domain.is_empty()
         || domain.len() > 253
         || domain.contains('@')
+        || is_masked_email_local(local)
     {
         return None;
     }
