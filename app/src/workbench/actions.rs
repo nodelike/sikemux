@@ -162,7 +162,8 @@ commands! {
         bench.toggle_finder(window, cx);
         bench.redraw(super::PartSet::FINDER | super::PartSet::SHELL, cx);
     };
-    NewTerminal = "terminal.new" opens |bench, _, cx| bench.new_terminal(cx);
+    /// Beside the chat in front, on its desk, else in the project.
+    NewTerminal = "terminal.new" opens |bench, _, cx| bench.new_terminal_here(cx);
     Triage = "sikemux.triage" opens |bench, _, cx| bench.triage(cx);
     /// Bigger text in the chat, editor or terminal that has the focus, or zooms a desk page.
     TextSizeIncrease = "text.sizeIncrease" (KeepsSettings) acts |bench, window, cx| {

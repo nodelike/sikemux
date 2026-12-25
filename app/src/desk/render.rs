@@ -537,10 +537,13 @@ fn head(
                     .contains(&(place.clone(), *session)))
                 .then(|| bench.session_at(place, *session))
                 .flatten();
-                (
-                    ui::picture(icon, 13., tint),
-                    shell.map_or_else(|| title.clone(), crate::terminal::name_of),
-                )
+                let port = shell.and_then(|shell| bench.served_by(place, shell.id));
+                let name = shell.map_or_else(|| title.clone(), crate::terminal::desk_name_of);
+                let label = match port {
+                    Some((port, _)) => format!("{name} :{port}"),
+                    None => name,
+                };
+                (ui::picture(icon, 13., tint), label)
             }
             DeskItem::Mod(id) => {
                 let info = bench.mod_info(id);

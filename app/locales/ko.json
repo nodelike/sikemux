@@ -126,7 +126,6 @@
   "A short title": "짧은 제목",
   "A snapshot of a folder outside Git": "Git 외부 폴더의 스냅샷",
   "A step this version does not know": "이 버전에서 알 수 없는 단계",
-  "A terminal tab in this project, another login on this host, or a new terminal under Terminals": "이 프로젝트의 터미널 탭, 이 호스트의 다른 로그인, 또는 터미널 아래의 새 터미널",
   "A tick as the pointer reaches the island.": "포인터가 아일랜드에 닿을 때 딸깍 느낌을 줍니다.",
   "A trigger wakes it in {time}": "{time} 후 트리거가 깨움",
   "A window that keeps to one project": "한 프로젝트 전용 창",

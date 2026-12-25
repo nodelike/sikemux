@@ -58,7 +58,10 @@ made for other apps.
   ground at the foot the resets it holds. Timed windows refill; a reset refills one now. A used
   reset holds for five seconds beside its Undo before it is sent, even with the popover closed.
 - Terminals live on the right rail's Terminals page, its icon dotted red when something
-  failed: New terminal, Connect…, then PROCESSES (failed first) and SHELLS as one-line rows.
+  failed: New terminal, Connect…, then PROCESSES (failed first), SHELLS and IN CHATS as one-line
+  rows. IN CHATS is there only while a chat's Desk holds a terminal: the command it runs (else its
+  shell), its port, its host when that is another one, and the chat's `@Name`. A running row offers
+  Stop and an idle one ×, never both. The Desk tab reads the same command and port.
   A machine reached over SSH is a terminal with its address, never a host. Connect… lists the
   SSH config's hosts, then "On your tailnet" while Tailscale runs: a dot, Online or Offline, and
   Install Sikemux here behind the row's ⋯.
@@ -68,6 +71,8 @@ made for other apps.
   amber before it opens. What stops a link is said in that card with the one thing that fixes it.
 - Amber on a link means the internet can open it, and nothing else. While any is open the top bar
   wears an amber `Public` chip, whose popover ends it in one click.
+- ⌘T opens a terminal on the Desk of the chat in front, else in the project; New terminal always
+  means the project, so it drops its ⌘T hint while a chat is in front.
 - A terminal pane is the terminal alone. Two quiet things may float on it: Ask on a failed
   line, and `reading ×` while an agent may read it.
 - A command an agent suggests for a terminal is a card with one button: Run here, Paste over

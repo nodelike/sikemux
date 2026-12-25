@@ -141,7 +141,6 @@ impl Feed {
         self.tasks = None;
         self.batons.clear();
         self.runs.clear();
-        self.ports.clear();
         self.activity = None;
         self.mods = None;
         self.git_project_repo = None;

@@ -126,7 +126,6 @@
   "A short title": "Короткий заголовок",
   "A snapshot of a folder outside Git": "Снимок папки вне Git",
   "A step this version does not know": "Шаг, неизвестный этой версии",
-  "A terminal tab in this project, another login on this host, or a new terminal under Terminals": "Вкладка терминала в этом проекте, другой вход на этом хосте или новый терминал в разделе «Терминалы»",
   "A tick as the pointer reaches the island.": "Отклик, когда указатель достигает островка.",
   "A trigger wakes it in {time}": "Триггер разбудит его через {time}",
   "A window that keeps to one project": "Окно только для одного проекта",

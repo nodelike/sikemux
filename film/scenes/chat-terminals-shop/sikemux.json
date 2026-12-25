@@ -1,0 +1,4 @@
+{
+  "version": 1,
+  "tasks": [{ "id": "worker", "label": "worker", "command": "node src/worker.js" }]
+}
