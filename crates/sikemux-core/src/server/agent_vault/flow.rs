@@ -7,7 +7,7 @@ use sikemux_calls::vault::{
     VaultApprovalAnswerParams, VaultApprovalsParams, VaultAuditStatus, VaultCategory,
     VaultDeliveryMode, VaultDocumentInput, VaultEntrySummary, VaultFieldKind, VaultPendingApproval,
     VaultPendingRequest, VaultRequestCancelParams, VaultRequestSubmitParams, VaultRequestsParams,
-    VaultResolveBrowserParams, VaultResolvedBrowser, VaultSource, VaultUpsertParams,
+    VaultResolveBrowserParams, VaultResolvedBrowser, VaultScope, VaultSource, VaultUpsertParams,
 };
 use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;
@@ -448,6 +448,12 @@ pub(crate) async fn resolve_for_browser(
                 ))
             })?
     };
+
+    if core.host_mode().is_org_shed() && matches!(entry.scope, VaultScope::Personal) {
+        core.host_mode()
+            .forbid_personal_scope("vault")
+            .map_err(CoreError::from)?;
+    }
 
     let real_agent_id =
         crate::server::hosts::browser_mesh::unwrap_remote_agent_id(&params.agent_id);

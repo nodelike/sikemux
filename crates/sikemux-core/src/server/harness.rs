@@ -540,28 +540,64 @@ pub(crate) async fn answer_of(
 }
 
 pub(crate) async fn forward(core: &Core, request: HarnessRequest) -> Result<Value, String> {
-    if request.method.starts_with("browser.") && !core.window().is_open() {
-        if let Some(arc) = core.arc() {
-            if super::hosts::browser_mesh::remote_home_for(core, request.agent_id.as_deref())
-                .is_some()
-            {
-                return super::hosts::browser_mesh::forward_browser(&arc, request).await;
-            }
-        }
-        if core.headless_browser().is_available() {
-            let method = methods::of(&request.method);
-            let encoded = serde_json::to_value(&request).map_err(|error| error.to_string())?;
-            return core
-                .headless_browser()
-                .call(
-                    core,
-                    WindowCall::Harness { request: encoded },
+    if request.method.starts_with("browser.") {
+        use super::hosts::browser_mesh::{self, BrowserTarget};
+
+        let target = browser_mesh::resolve_target(core, &request)?;
+        let method_name = request.method.clone();
+        let agent_id = request.agent_id.clone();
+        let req_tab_id = request
+            .params
+            .get("tabId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
+        let method = methods::of(&request.method);
+        let outcome = match &target {
+            BrowserTarget::LocalWindow => {
+                let pinned = request.agent_id.as_deref().filter(|_| method.pinned);
+                let call = core.window().call(
+                    WindowCall::Harness {
+                        request: serde_json::to_value(&request)
+                            .map_err(|error| error.to_string())?,
+                    },
                     method.purpose,
-                    CORE_REPLY_TIMEOUT,
-                    no_answer(&request.method),
-                )
-                .await;
+                    false,
+                    pinned,
+                )?;
+                answer_of(core, call, CORE_REPLY_TIMEOUT, no_answer(&request.method)).await
+            }
+            BrowserTarget::LocalHeadless => {
+                let encoded = serde_json::to_value(&request).map_err(|error| error.to_string())?;
+                core.headless_browser()
+                    .call(
+                        core,
+                        WindowCall::Harness { request: encoded },
+                        method.purpose,
+                        CORE_REPLY_TIMEOUT,
+                        no_answer(&request.method),
+                    )
+                    .await
+            }
+            BrowserTarget::RemoteMesh {
+                host_id, host_name, ..
+            } => {
+                let arc = core
+                    .arc()
+                    .ok_or_else(|| "browser mesh routing is unavailable".to_owned())?;
+                browser_mesh::forward_browser_to(&arc, host_id, host_name, request).await
+            }
+        };
+        if let Ok(ref value) = outcome {
+            core.hosts().browser_routes.record_call(
+                &method_name,
+                agent_id.as_deref(),
+                req_tab_id.as_deref(),
+                value,
+                &target,
+            );
         }
+        return outcome;
     }
     let method = methods::of(&request.method);
     let pinned = request.agent_id.as_deref().filter(|_| method.pinned);

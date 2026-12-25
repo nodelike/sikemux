@@ -172,6 +172,8 @@ pub(crate) struct Hosts {
     pub(crate) placement_lock: Mutex<()>,
     /// Active reverse loopback tunnels and outbound mappings for cross-host browser routing.
     pub(crate) browser_tunnels: browser_mesh::BrowserTunnels,
+    /// Sticky tab and agent browser target pins preventing split-brain across mesh/headless transitions.
+    pub(crate) browser_routes: browser_mesh::BrowserRoutes,
     /// Tries hosts out of reach again and tells leads when one stays away.
     pub(crate) wake: Wake,
     /// Links with the account's other hosts, when it may have one not linked.
@@ -210,6 +212,7 @@ impl Hosts {
             pending_dispatches: place::PendingDispatches::default(),
             placement_lock: Mutex::new(()),
             browser_tunnels: browser_mesh::BrowserTunnels::default(),
+            browser_routes: browser_mesh::BrowserRoutes::default(),
             wake: Wake::default(),
             relink: Wake::default(),
             linking: AtomicBool::new(false),
@@ -1273,6 +1276,7 @@ async fn until_closed(core: Arc<Core>, host: String, connection: Connection) {
     };
     if current {
         core.hosts().browser_tunnels.forget(&host);
+        core.hosts().browser_routes.forget_host(&host);
         core.hosts().note_down(&host, was_stable);
         if let iroh::endpoint::ConnectionError::ApplicationClosed(close) = closed {
             if DialFailure::closed(&close) == DialFailure::NotLinked {
@@ -1340,6 +1344,7 @@ pub(crate) fn unlinked(core: &Core, host: &str, why: &str) {
     core.hosts().machines.forget(host);
     core.tailscale().forget_host(core, host);
     core.hosts().browser_tunnels.forget(host);
+    core.hosts().browser_routes.forget_host(host);
     let connection = {
         let mut state = core.hosts().state.locked();
         state.down.remove(host);
@@ -1357,6 +1362,7 @@ pub(crate) fn unlinked(core: &Core, host: &str, why: &str) {
 /// Remote access went off: every link connection closes with it.
 pub(crate) fn halt(core: &Core) {
     core.hosts().browser_tunnels.close_all();
+    core.hosts().browser_routes.forget_remote();
     let connections: Vec<Connection> = {
         let mut state = core.hosts().state.locked();
         state

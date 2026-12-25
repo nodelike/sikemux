@@ -45,6 +45,9 @@ pub(crate) fn remote_home_for(
     core: &Core,
     agent_id: Option<&str>,
 ) -> Option<(String, String, Option<String>)> {
+    if core.host_mode().is_org_shed() {
+        return None;
+    }
     let id = agent_id?;
     let (lead_host, lead_id) = route::lead_remote(core, id)?;
     if !core.hosts().is_connected(&lead_host) {
@@ -134,6 +137,9 @@ pub(super) async fn call_here(
     from_host: &str,
     params: VaultCallParams,
 ) -> Answer {
+    if core.host_mode().is_org_shed() {
+        return Err("org shed hosts do not serve remote Vault Mesh calls".into());
+    }
     let op = match params.method.as_str() {
         "vault.list" => VaultOp::List,
         "vault.fill" => VaultOp::Fill,

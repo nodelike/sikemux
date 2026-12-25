@@ -1382,49 +1382,136 @@ fn allowed_tab_owners(core: &Core, caller: &str) -> Vec<String> {
 }
 
 /// Resolves and pins `requested_tab_id` (or the calling agent's active open browser tab when
-/// omitted) in the host window's `BrowserManager`. Leads may pass a live `tabId` owned by a
-/// local worker they started (directly or transitively) so the person takes over that worker's
-/// tab without reload.
+/// omitted) in the owning browser engine (local desktop window, local headless `sikemux-browserd`,
+/// or pinned remote Browser Mesh peer). Leads may pass a live `tabId` owned by a local worker
+/// they started (directly or transitively) so the person takes over that worker's tab without reload.
 async fn resolve_and_pin_tab(
     core: &Arc<Core>,
     agent_id: &str,
     requested_tab_id: Option<&str>,
 ) -> Result<Option<CallTab>, String> {
+    use super::hosts::browser_mesh::{self, BrowserTarget};
+
     let allowed_agents = if requested_tab_id.is_some() {
         allowed_tab_owners(core, agent_id)
     } else {
         vec![agent_id.to_owned()]
     };
-    if core.window().is_open() {
-        let request = json!({
-            "id": format!("takeover-pin-{}", uuid::Uuid::new_v4().simple()),
-            "project": "/",
-            "agentId": agent_id,
-            "method": "browser.takeover.pin",
-            "params": {
-                "tabId": requested_tab_id,
-                "allowedAgents": allowed_agents,
-            },
+    let target = if core.window().is_open() {
+        Some(BrowserTarget::LocalWindow)
+    } else {
+        let pinned = core
+            .hosts()
+            .browser_routes
+            .pinned_for(Some(agent_id), requested_tab_id)
+            .or_else(|| {
+                requested_tab_id.and_then(|_| {
+                    allowed_agents.iter().find_map(|candidate| {
+                        core.hosts()
+                            .browser_routes
+                            .pinned_for(Some(candidate), requested_tab_id)
+                    })
+                })
+            })
+            .filter(|t| browser_mesh::is_target_live(core, t));
+        pinned.or_else(|| {
+            core.window()
+                .has_headless_browser()
+                .then_some(BrowserTarget::LocalHeadless)
+        })
+    };
+
+    if let Some(target) = target {
+        let req_id = format!("takeover-pin-{}", uuid::Uuid::new_v4().simple());
+        let params = json!({
+            "tabId": requested_tab_id,
+            "allowedAgents": allowed_agents,
         });
-        if let Ok(call) = core.window().call(
-            WindowCall::Harness { request },
-            "pin browser tab for takeover",
-            false,
-            Some(agent_id),
-        ) {
-            let id = call.id;
-            match tokio::time::timeout(TAKEOVER_WINDOW_WAIT, call.answer).await {
-                Ok(Ok(Ok(value))) => {
+        let outcome = match &target {
+            BrowserTarget::LocalWindow => {
+                let request = json!({
+                    "id": req_id,
+                    "project": "/",
+                    "agentId": agent_id,
+                    "method": "browser.takeover.pin",
+                    "params": params,
+                });
+                match core.window().call(
+                    WindowCall::Harness { request },
+                    "pin browser tab for takeover",
+                    false,
+                    Some(agent_id),
+                ) {
+                    Ok(call) => {
+                        let id = call.id;
+                        match tokio::time::timeout(TAKEOVER_WINDOW_WAIT, call.answer).await {
+                            Ok(Ok(res)) => Some(res),
+                            Ok(Err(_)) => None,
+                            Err(_) => {
+                                core.window().forget(id);
+                                None
+                            }
+                        }
+                    }
+                    Err(_) => None,
+                }
+            }
+            BrowserTarget::LocalHeadless => {
+                let request = json!({
+                    "id": req_id,
+                    "project": "/",
+                    "agentId": agent_id,
+                    "method": "browser.takeover.pin",
+                    "params": params,
+                });
+                Some(
+                    core.headless_browser()
+                        .call(
+                            core,
+                            WindowCall::Harness { request },
+                            "pin browser tab for takeover",
+                            TAKEOVER_WINDOW_WAIT,
+                            "timed out pinning headless browser tab for takeover".into(),
+                        )
+                        .await,
+                )
+            }
+            BrowserTarget::RemoteMesh {
+                host_id, host_name, ..
+            } => {
+                let harness_req = crate::cli::protocol::HarnessRequest {
+                    id: req_id,
+                    project: "/".to_owned(),
+                    agent_id: Some(agent_id.to_owned()),
+                    method: "browser.takeover.pin".to_owned(),
+                    params,
+                };
+                tokio::time::timeout(
+                    TAKEOVER_WINDOW_WAIT,
+                    browser_mesh::forward_browser_to(core, host_id, host_name, harness_req),
+                )
+                .await
+                .ok()
+            }
+        };
+        if let Some(res) = outcome {
+            match res {
+                Ok(value) => {
                     return match value.get("tab") {
                         Some(Value::Null) | None => Ok(None),
-                        Some(tab) => serde_json::from_value::<CallTab>(tab.clone())
-                            .map(Some)
-                            .map_err(|error| format!("invalid browser tab info: {error}")),
+                        Some(tab) => {
+                            let call_tab = serde_json::from_value::<CallTab>(tab.clone())
+                                .map_err(|error| format!("invalid browser tab info: {error}"))?;
+                            core.hosts().browser_routes.record_tab(
+                                &call_tab.tab_id,
+                                Some(&call_tab.agent_id),
+                                &target,
+                            );
+                            Ok(Some(call_tab))
+                        }
                     };
                 }
-                Ok(Ok(Err(error))) => return Err(error),
-                Ok(Err(_)) => {}
-                Err(_) => core.window().forget(id),
+                Err(error) => return Err(error),
             }
         }
     }
@@ -1455,36 +1542,94 @@ async fn resolve_and_pin_tab(
 /// Releases the takeover pin, unprojects the tab back to its owner, and lifts person locks so
 /// the agent can resume driving the tab immediately. Returns the tab's latest URL if still open.
 pub(super) async fn release_takeover_tab(core: &Arc<Core>, tab_id: &str) -> Option<String> {
-    if !core.window().is_open() {
-        return None;
-    }
-    let request = json!({
-        "id": format!("takeover-release-{}", uuid::Uuid::new_v4().simple()),
-        "project": "/",
-        "agentId": null,
-        "method": "browser.takeover.release",
-        "params": { "tabId": tab_id },
-    });
-    let Ok(call) = core.window().call(
-        WindowCall::Harness { request },
-        "release browser takeover tab",
-        false,
-        None,
-    ) else {
+    use super::hosts::browser_mesh::{self, BrowserTarget};
+
+    let target = if core.window().is_open() {
+        BrowserTarget::LocalWindow
+    } else if let Some(pinned) = core
+        .hosts()
+        .browser_routes
+        .target_for_tab(tab_id)
+        .filter(|t| browser_mesh::is_target_live(core, t))
+    {
+        pinned
+    } else if core.window().has_headless_browser() {
+        BrowserTarget::LocalHeadless
+    } else {
         return None;
     };
-    let id = call.id;
-    match tokio::time::timeout(TAKEOVER_WINDOW_WAIT, call.answer).await {
-        Ok(Ok(Ok(value))) => value
-            .get("currentUrl")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-        Ok(Ok(Err(_))) | Ok(Err(_)) => None,
-        Err(_) => {
-            core.window().forget(id);
-            None
+
+    let req_id = format!("takeover-release-{}", uuid::Uuid::new_v4().simple());
+    let params = json!({ "tabId": tab_id });
+    let value = match target {
+        BrowserTarget::LocalWindow => {
+            let request = json!({
+                "id": req_id,
+                "project": "/",
+                "agentId": null,
+                "method": "browser.takeover.release",
+                "params": params,
+            });
+            let Ok(call) = core.window().call(
+                WindowCall::Harness { request },
+                "release browser takeover tab",
+                false,
+                None,
+            ) else {
+                return None;
+            };
+            let id = call.id;
+            match tokio::time::timeout(TAKEOVER_WINDOW_WAIT, call.answer).await {
+                Ok(Ok(Ok(value))) => value,
+                Ok(Ok(Err(_))) | Ok(Err(_)) => return None,
+                Err(_) => {
+                    core.window().forget(id);
+                    return None;
+                }
+            }
         }
-    }
+        BrowserTarget::LocalHeadless => {
+            let request = json!({
+                "id": req_id,
+                "project": "/",
+                "agentId": null,
+                "method": "browser.takeover.release",
+                "params": params,
+            });
+            core.headless_browser()
+                .call(
+                    core,
+                    WindowCall::Harness { request },
+                    "release browser takeover tab",
+                    TAKEOVER_WINDOW_WAIT,
+                    "timed out releasing headless browser takeover tab".into(),
+                )
+                .await
+                .ok()?
+        }
+        BrowserTarget::RemoteMesh {
+            host_id, host_name, ..
+        } => {
+            let harness_req = crate::cli::protocol::HarnessRequest {
+                id: req_id,
+                project: "/".to_owned(),
+                agent_id: None,
+                method: "browser.takeover.release".to_owned(),
+                params,
+            };
+            tokio::time::timeout(
+                TAKEOVER_WINDOW_WAIT,
+                browser_mesh::forward_browser_to(core, &host_id, &host_name, harness_req),
+            )
+            .await
+            .ok()?
+            .ok()?
+        }
+    };
+    value
+        .get("currentUrl")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
 }
 
 /// The person manually closed a pinned takeover tab while its ask was still open: close the open

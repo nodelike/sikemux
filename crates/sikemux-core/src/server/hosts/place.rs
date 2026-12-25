@@ -32,7 +32,7 @@ const GIB: u64 = 1 << 30;
 const SMALL_RAM_LIMIT: u64 = 8 * GIB;
 const LOCAL_KEY: &str = "this";
 
-const KNOWN_CAPS: [&str; 5] = ["browser", "desk", "sim", "xcode", "gpu"];
+const KNOWN_CAPS: [&str; 6] = ["browser", "browser-headless", "desk", "sim", "xcode", "gpu"];
 const KNOWN_TOOLS: [&str; 12] = [
     "cargo", "rustc", "node", "pnpm", "bun", "docker", "kache", "sccache", "python3", "go", "gh",
     "adb",
@@ -135,6 +135,9 @@ pub(crate) struct Requirements {
     pub arch: Option<&'static str>,
     pub capabilities: Vec<String>,
     pub tools: Vec<String>,
+    /// True when the prompt inferred browser/vault work and no mesh Browser Home is online,
+    /// so either a desktop Browser Home or a standalone `browser-headless` host satisfies it.
+    pub needs_any_browser: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -322,12 +325,24 @@ fn infer_interactive_caps(prompt: &str, title: Option<&str>) -> Vec<&'static str
     caps
 }
 
+fn has_desktop_browser(status: &HostStatus) -> bool {
+    status.browser_home || status.has_capability("browser")
+}
+
+fn has_headless_browser(status: &HostStatus) -> bool {
+    status.browser_headless || status.has_capability("browser-headless")
+}
+
+fn has_any_browser(status: &HostStatus) -> bool {
+    has_desktop_browser(status) || has_headless_browser(status)
+}
+
 fn local_can_serve_interactive(status: &HostStatus, inferred_caps: &[&str]) -> bool {
     let needs_browser_or_vault = inferred_caps
         .iter()
         .any(|cap| matches!(*cap, "browser" | "vault"));
     if needs_browser_or_vault {
-        return status.browser_home || status.has_capability("browser");
+        return has_any_browser(status);
     }
     inferred_caps
         .iter()
@@ -693,9 +708,17 @@ fn host_constraint_reason(status: &HostStatus, req: &Requirements) -> Option<Str
         }
     }
     for cap in &req.capabilities {
-        if !status.has_capability(cap) {
+        let satisfied = match cap.as_str() {
+            "browser" => has_desktop_browser(status),
+            "browser-headless" => has_headless_browser(status),
+            _ => status.has_capability(cap),
+        };
+        if !satisfied {
             return Some(format!("missing capability {cap}"));
         }
+    }
+    if req.needs_any_browser && !has_any_browser(status) {
+        return Some("missing capability browser (or browser-headless)".into());
     }
     for tool in &req.tools {
         if !status.has_tool(tool) {
@@ -782,11 +805,14 @@ fn score_candidate(candidate: &Candidate, ctx: &ScoreContext) -> (f64, Vec<Strin
             reasons.push(format!("{os} affinity"));
         }
     }
-    if ctx.prefers_browser_home
-        && (candidate.status.browser_home || candidate.status.has_capability("browser"))
-    {
-        score += 25.0;
-        reasons.push("browser home".to_owned());
+    if ctx.prefers_browser_home {
+        if has_desktop_browser(&candidate.status) {
+            score += 25.0;
+            reasons.push("browser home".to_owned());
+        } else if has_headless_browser(&candidate.status) {
+            score += 10.0;
+            reasons.push("headless browser".to_owned());
+        }
     }
 
     reasons.push(format!("{active}/{slots} slots"));
@@ -1148,17 +1174,17 @@ pub(crate) fn resolve(core: &Arc<Core>, request: PlaceRequest<'_>) -> Result<Tar
     let has_mesh_browser_home = super::browser_mesh::active(core).is_some();
     let inferred_caps = infer_interactive_caps(request.prompt, request.title);
     for cap in &inferred_caps {
-        let required_cap = match *cap {
+        match *cap {
             "browser" | "vault" => {
-                if has_mesh_browser_home {
-                    continue;
+                if !has_mesh_browser_home {
+                    req.needs_any_browser = true;
                 }
-                "browser"
             }
-            other => other,
-        };
-        if !req.capabilities.iter().any(|seen| seen == required_cap) {
-            req.capabilities.push(required_cap.to_owned());
+            other => {
+                if !req.capabilities.iter().any(|seen| seen == other) {
+                    req.capabilities.push(other.to_owned());
+                }
+            }
         }
     }
     let inferred_os = infer_os_affinity(request.prompt, request.title);

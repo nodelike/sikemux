@@ -371,6 +371,10 @@ fn browser_mesh_from_json(mesh: &Value, signed_in: bool) -> DoctorCheck {
         .get("connectedHosts")
         .and_then(Value::as_u64)
         .unwrap_or(0);
+    let headless_available = mesh
+        .get("headlessAvailable")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
 
     match mode {
         "local" => DoctorCheck {
@@ -380,6 +384,17 @@ fn browser_mesh_from_json(mesh: &Value, signed_in: bool) -> DoctorCheck {
             status: CheckStatus::Ok,
             summary: format!(
                 "local desk browser active ({connected}/{linked} linked hosts online)"
+            ),
+            detail: None,
+            fix: None,
+        },
+        "local-headless" => DoctorCheck {
+            id: "browser_mesh".into(),
+            category: "runtime".into(),
+            label: "Browser mesh".into(),
+            status: CheckStatus::Ok,
+            summary: format!(
+                "local headless browser fallback ready (sikemux-browserd) · {connected}/{linked} linked hosts online"
             ),
             detail: None,
             fix: None,
@@ -395,12 +410,42 @@ fn browser_mesh_from_json(mesh: &Value, signed_in: bool) -> DoctorCheck {
             } else {
                 format!("{host_name} ({os})")
             };
+            let fallback = if headless_available {
+                " (local headless fallback ready)"
+            } else {
+                ""
+            };
             DoctorCheck {
                 id: "browser_mesh".into(),
                 category: "runtime".into(),
                 label: "Browser mesh".into(),
                 status: CheckStatus::Ok,
-                summary: format!("routed via {target} · {connected}/{linked} linked hosts online"),
+                summary: format!(
+                    "routed via {target}{fallback} · {connected}/{linked} linked hosts online"
+                ),
+                detail: None,
+                fix: None,
+            }
+        }
+        "remote-headless" => {
+            let host_name = mesh
+                .get("hostName")
+                .and_then(Value::as_str)
+                .unwrap_or("linked host");
+            let os = mesh.get("os").and_then(Value::as_str).unwrap_or_default();
+            let target = if os.is_empty() {
+                host_name.to_owned()
+            } else {
+                format!("{host_name} ({os})")
+            };
+            DoctorCheck {
+                id: "browser_mesh".into(),
+                category: "runtime".into(),
+                label: "Browser mesh".into(),
+                status: CheckStatus::Ok,
+                summary: format!(
+                    "routed via headless peer {target} · {connected}/{linked} linked hosts online"
+                ),
                 detail: None,
                 fix: None,
             }

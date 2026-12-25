@@ -54,6 +54,7 @@ pub(crate) fn tool_list(core: &Core, request: &HarnessRequest) -> Result<Value, 
         .map(normalize_domain)
         .filter(|d| !d.is_empty());
 
+    let org_shed = core.host_mode().is_org_shed();
     let listed = core.agent_vault().store.locked().list(&VaultListParams {
         category,
         scope: None,
@@ -63,6 +64,7 @@ pub(crate) fn tool_list(core: &Core, request: &HarnessRequest) -> Result<Value, 
 
     let entries: Vec<Value> = listed
         .into_iter()
+        .filter(|entry| !(org_shed && matches!(entry.scope, VaultScope::Personal)))
         .map(|entry| {
             let fields: Vec<Value> = entry
                 .fields
@@ -401,7 +403,13 @@ pub(crate) fn resolve_secrets_page_field(
 /// Blind-fills a Vault reference (`vault:<id>.<field>` for text inputs or `vault:<id>` for file uploads)
 /// into the active/target browser tab strictly inside the host without exposing plaintext to the agent.
 pub(crate) async fn tool_fill(core: &Arc<Core>, request: HarnessRequest) -> Result<Value, String> {
+    let use_local_headless = !core.window().is_open()
+        && matches!(
+            crate::server::hosts::browser_mesh::resolve_target(core, &request),
+            Ok(crate::server::hosts::browser_mesh::BrowserTarget::LocalHeadless)
+        );
     if !core.window().is_open()
+        && !use_local_headless
         && crate::server::hosts::vault_mesh::remote_home_for(core, request.agent_id.as_deref())
             .is_some()
     {
@@ -455,10 +463,13 @@ pub(crate) async fn tool_fill_local(
         .locked()
         .entry(&parsed.entry_id)?
         .ok_or_else(|| format!("vault entry '{}' was not found", parsed.entry_id))?;
+    if core.host_mode().is_org_shed() && matches!(entry.scope, VaultScope::Personal) {
+        core.host_mode().forbid_personal_scope("vault")?;
+    }
 
     let mut forwarded_params = serde_json::Map::new();
     for passthrough in [
-        "tabId", "index", "selector", "field", "replace", "submit", "report",
+        "tabId", "index", "selector", "field", "replace", "submit", "report", "local",
     ] {
         if let Some(val) = params.get(passthrough) {
             forwarded_params.insert(passthrough.to_owned(), val.clone());
