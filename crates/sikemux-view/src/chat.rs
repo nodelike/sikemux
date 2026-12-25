@@ -384,6 +384,9 @@ pub struct SessionEnded {
     pub message: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<FailureKind>,
+    /// The ways the agent offered to be signed in, when it would not start until it is.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sign_in_methods: Vec<SignInMethod>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

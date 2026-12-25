@@ -14,6 +14,7 @@ use crate::acp::failure::{session_gone, sounds_offline};
 use crate::acp::pickers;
 use crate::acp::{air, native, permission_mode_id};
 use crate::agent_accounts::antigravity as accounts;
+use crate::agent_catalog::ChatDriver;
 use crate::launch::PermissionMode;
 use crate::server::chat::prompt::prompt_blocks;
 use sikemux_wire::protocol::ChatLaunch;
@@ -159,7 +160,7 @@ impl Acp {
             &launch.agent_id,
             antigravity::MCP_RETRY_BACKOFF,
             &antigravity::AUTH_RETRY_BACKOFFS,
-            move || sign_in_sink.needs_sign_in(),
+            move || sign_in_sink.needs_sign_in(Vec::new()),
             || Self::begin_once(launch, brief, sink.clone()),
         )
         .await
@@ -170,7 +171,7 @@ impl Acp {
         brief: Option<&str>,
         sink: Sink,
     ) -> Result<(Self, Opened), BeginError> {
-        let account = account_of(launch).inspect_err(|_| sink.needs_sign_in())?;
+        let account = account_of(launch).inspect_err(|_| sink.needs_sign_in(Vec::new()))?;
         let servers = server_names(launch);
         let offers_tools = servers
             .iter()
@@ -218,11 +219,15 @@ impl Acp {
             ended = process.exited() => Err(ended),
         }
         .map_err(failed)?;
-        let command =
-            crate::agent_catalog::agent(&launch.provider).map_or("", |entry| entry.command);
-        let sign_in = match account {
-            Some(_) => Vec::new(),
-            None => crate::acp::sign_in::methods(&initialized, command),
+        let sign_in = match crate::agent_catalog::agent(&launch.provider) {
+            Some(entry) if account.is_none() => {
+                let args = match entry.chat {
+                    Some(ChatDriver::Acp { args, .. }) => args,
+                    _ => &[],
+                };
+                crate::acp::sign_in::methods(&initialized, entry.command, args)
+            }
+            _ => Vec::new(),
         };
         let key_sign_in = crate::agent_catalog::AgentKind::from_name(&launch.provider)
             .filter(|_| account.is_none())
@@ -291,7 +296,7 @@ impl Acp {
                     return Err(BeginError::SignIn(said));
                 }
                 if !sounds_offline(&said) {
-                    driver.sink.needs_sign_in();
+                    driver.sink.needs_sign_in(sign_in);
                 }
                 return Err(BeginError::Other(said));
             }

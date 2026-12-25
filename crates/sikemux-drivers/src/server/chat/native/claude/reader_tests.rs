@@ -197,7 +197,7 @@ impl super::super::super::session::SinkPort for CaptureSink {
     fn withdraw_permission(&self, _tool_call_id: &str) {}
     fn prompted(&self, _text: &str, _paths: &[String], _person: bool) {}
     fn error_text(&self, _message: String) {}
-    fn needs_sign_in(&self) {}
+    fn needs_sign_in(&self, _: Vec<sikemux_view::chat::SignInMethod>) {}
     fn broke(&self, _reason: String) {}
     fn approves(&self) -> bool {
         false
