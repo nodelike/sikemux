@@ -109,6 +109,9 @@ pub struct Inner {
     has_earlier: bool,
     /// `has_earlier` was set while the feed was held, so its clients are sent the view whole.
     earlier_unsent: bool,
+    /// The seq of the view that first told clients `has_earlier` is set; any client resuming
+    /// from an earlier seq needs the view whole to learn `older_before`.
+    earlier_seq: Option<u64>,
     gif_cut: gifs::Cut,
 }
 
@@ -357,6 +360,7 @@ impl Feed {
                 reach: None,
                 has_earlier: false,
                 earlier_unsent: false,
+                earlier_seq: None,
                 gif_cut: gifs::Cut::default(),
             }),
         }))
@@ -477,6 +481,7 @@ impl Feed {
                 reach: state.reach,
                 has_earlier: false,
                 earlier_unsent: false,
+                earlier_seq: None,
                 gif_cut: gifs::Cut::default(),
             }),
         }));
@@ -1123,7 +1128,9 @@ impl Feed {
         }
         if inner.subscribers.is_empty() {
             inner.holding = false;
-            inner.earlier_unsent = false;
+            if std::mem::take(&mut inner.earlier_unsent) {
+                inner.earlier_seq = Some(self.send_view(&mut inner));
+            }
             self.let_go(&mut inner);
             return;
         }
@@ -1138,6 +1145,9 @@ impl Feed {
         self.fold(&mut inner).number(seq + 1);
         let older = Self::holds_older(&inner);
         let anew = std::mem::take(&mut inner.earlier_unsent);
+        if anew {
+            inner.earlier_seq = Some(seq);
+        }
         let fold = self.fold(&mut inner);
         let changes = (!anew)
             .then(|| fold.catch_up(since).or_else(|| fold.added_since(since)))
@@ -1147,10 +1157,14 @@ impl Feed {
                     view: Box::new(fold.view(older)),
                 }]
             });
+        let is_view = matches!(changes.as_slice(), [ChatChange::View { .. }]);
         if let Some(frame) = self.frame(seq, &changes) {
-            inner
-                .subscribers
-                .retain(|_, subscriber| subscriber.client.send(frame.clone()));
+            inner.subscribers.retain(|_, subscriber| {
+                if is_view {
+                    subscriber.behind = None;
+                }
+                subscriber.client.send(frame.clone())
+            });
         }
     }
 
@@ -1274,14 +1288,15 @@ impl Feed {
     pub fn tell_earlier(&self, earlier: Earlier) {
         *self.earlier.locked() = Some(earlier);
         let mut inner = self.inner.locked();
-        if std::mem::replace(&mut inner.has_earlier, true) || inner.subscribers.is_empty() {
+        if std::mem::replace(&mut inner.has_earlier, true) {
             return;
         }
         if inner.holding {
             inner.earlier_unsent = true;
             return;
         }
-        self.send_view(&mut inner);
+        let seq = self.send_view(&mut inner);
+        inner.earlier_seq = Some(seq);
     }
 
     /// Reads further back into the session until the history holds `turns` turns before

@@ -318,6 +318,145 @@ async fn a_listening_client_learns_of_turns_read_before_its_rows() {
     assert!(older.is_some(), "the client is told it can page back");
 }
 
+/// An unheld reopened chat (show_saved) streams saved turns row by row to an already-attached
+/// client, then calls `tell_earlier` when earlier turns were trimmed. The resulting view frame
+/// must advance `seq` past the last delivered frame so clients do not drop it as a duplicate
+/// (task #269).
+#[tokio::test]
+async fn streamed_saved_history_sends_more_before_on_a_fresh_seq() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = crate::server::Core::new(Default::default(), None).unwrap();
+    let (client, mut frames) = ClientConn::inside(&core, crate::server::access::Peer::Local);
+    let feed = Feed::new(
+        "agent".into(),
+        PermissionMode::WorkspaceWrite,
+        Some(dir.path()),
+    );
+    let mut seq = mark_of(&attached(&feed, &client, &mut frames, None)).seq;
+
+    feed.leave_room();
+    for n in 0..3 {
+        feed.emit(
+            ChatEventKind::SessionUpdate,
+            text("user_message_chunk", None, &format!("ask {n}")),
+        );
+        feed.emit(
+            ChatEventKind::SessionUpdate,
+            text("agent_message_chunk", Some(&format!("m{n}")), "done"),
+        );
+    }
+    let mut earlier_batch = Some(vec![
+        (
+            "agent".to_owned(),
+            text("user_message_chunk", None, "earlier ask")["update"].clone(),
+        ),
+        (
+            "agent".to_owned(),
+            text("agent_message_chunk", Some("e0"), "earlier done")["update"].clone(),
+        ),
+    ]);
+    feed.tell_earlier(Box::new(move || Ok(earlier_batch.take())));
+    // Follow up with a live turn to confirm seq stays contiguous after the view frame.
+    feed.emit(
+        ChatEventKind::TurnCompleted,
+        json!({ "stopReason": "end_turn" }),
+    );
+
+    let mut older_before = None;
+    let mut saw_view_at = None;
+    let mut saw_after_view = false;
+    while let Ok(frame) = frames.try_recv() {
+        let frame = sikemux_wire::protocol::read_frame_sync(&mut &frame[..])
+            .unwrap()
+            .unwrap();
+        let Ok(ServerMessage::Event {
+            event:
+                Event::Chat {
+                    seq: frame_seq,
+                    changes,
+                    ..
+                },
+        }) = serde_json::from_slice(&frame.payload)
+        else {
+            continue;
+        };
+        // Mirror real clients (GPUI, iOS, Android, TUI): drop frames with seq <= mark.seq
+        // and require contiguous seqs.
+        if frame_seq <= seq {
+            continue;
+        }
+        assert_eq!(
+            frame_seq,
+            seq + 1,
+            "streamed chat frames must remain contiguous across tell_earlier"
+        );
+        seq = frame_seq;
+        let changes: Vec<ChatChange> = serde_json::from_value(changes).unwrap();
+        if saw_view_at.is_some() {
+            saw_after_view = true;
+        }
+        for change in changes {
+            if let ChatChange::View { view } = change {
+                older_before = view.older_before;
+                saw_view_at = Some(frame_seq);
+            }
+        }
+    }
+    assert!(
+        saw_view_at.is_some(),
+        "the listening client must accept ChatChange::View with a strictly newer seq"
+    );
+    let before = older_before.expect("the listening client must learn older_before");
+    assert!(
+        saw_after_view,
+        "subsequent frames after tell_earlier must stay contiguous"
+    );
+
+    let page = feed.history(feed.id(), before, 5).unwrap();
+    assert_eq!(prompts(&page.rows), vec!["earlier ask"]);
+    assert_eq!(page.older_before, None);
+}
+
+/// A client that detached before `tell_earlier` ran must receive a whole Live view on reconnect
+/// (not a Resumed delta without `older_before`), even when no clients were listening at the time.
+#[tokio::test]
+async fn reconnecting_client_learns_of_earlier_turns_added_while_detached() {
+    let core = crate::server::Core::new(Default::default(), None).unwrap();
+    let (client, mut frames) = ClientConn::inside(&core, crate::server::access::Peer::Local);
+    let feed = Feed::new("agent".into(), PermissionMode::WorkspaceWrite, None);
+    feed.leave_room();
+    feed.emit(
+        ChatEventKind::SessionUpdate,
+        text("user_message_chunk", None, "ask 0"),
+    );
+    feed.emit(
+        ChatEventKind::SessionUpdate,
+        text("agent_message_chunk", Some("m0"), "done"),
+    );
+    let left_at = mark_of(&attached(&feed, &client, &mut frames, None));
+    let left_seq = left_at.seq;
+    feed.unsubscribe(client.id);
+
+    feed.tell_earlier(Box::new(|| Ok(None)));
+
+    let back = attached(&feed, &client, &mut frames, Some(left_at));
+    match back {
+        ChatAttachment::Live { view, mark } => {
+            let view: sikemux_view::chat::ChatView = serde_json::from_value(view).unwrap();
+            assert!(
+                view.older_before.is_some(),
+                "reconnecting client must get older_before"
+            );
+            assert!(mark.seq > left_seq);
+            // A subsequent reconnect from the new mark can resume normally.
+            feed.unsubscribe(client.id);
+            let again = attached(&feed, &client, &mut frames, Some(mark));
+            assert!(matches!(again, ChatAttachment::Resumed { .. }));
+        }
+        other => panic!("expected Live view after tell_earlier, got {other:?}"),
+    }
+}
+
 #[tokio::test]
 async fn end_turn_logs_live_model_and_strips_sikemux_routing_prefix() {
     use sikemux_chat::server::chat::{complete_turn_for_test, idle};
