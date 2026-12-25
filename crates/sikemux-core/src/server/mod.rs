@@ -86,7 +86,7 @@ mod goals;
 #[cfg(unix)]
 mod handover;
 pub mod harness;
-pub(crate) mod headless_browser;
+pub mod headless_browser;
 mod hooks;
 mod org_spaces;
 pub(crate) mod peer_a2a;

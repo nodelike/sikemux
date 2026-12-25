@@ -35,6 +35,7 @@ APPIMAGES=("$BUNDLE"/appimage/*.AppImage)
 TARBALLS=("$BUNDLE"/tar/*.tar.gz)
 PACMAN_PACKAGES=("$BUNDLE"/arch/*.pkg.tar.zst)
 HOSTS=("$ROOT"/target/host/sikemux-host-"$VERSION"-linux-*.tar.gz)
+BROWSERD=("$ROOT"/target/browserd/sikemux-browserd-linux-*.tar.gz)
 SYMBOLS=("$ROOT"/target/symbols/Sikemux_"$VERSION"_*.dSYM.zip)
 LINUX_HELPERS=("$ROOT"/packaging/binaries/sikemux-desktop-*-unknown-linux-gnu)
 shopt -u nullglob
@@ -44,9 +45,11 @@ shopt -u nullglob
 [[ ${#TARBALLS[@]} -eq 2 ]] || fail "expected the amd64 and arm64 Linux tarballs, found ${#TARBALLS[@]}"
 [[ ${#PACMAN_PACKAGES[@]} -eq 1 ]] || fail "expected exactly one Arch package, found ${#PACMAN_PACKAGES[@]}"
 [[ ${#HOSTS[@]} -eq 2 ]] || fail "expected the x86_64 and aarch64 host cores, found ${#HOSTS[@]}"
+[[ ${#BROWSERD[@]} -eq 0 || ${#BROWSERD[@]} -eq 2 ]] || fail "expected 0 or 2 (x86_64 and arm64) headless browser companions, found ${#BROWSERD[@]}"
 [[ ${#SYMBOLS[@]} -eq 3 ]] || fail "expected the Mac app's, core's and notch helper's symbols, found ${#SYMBOLS[@]}"
 [[ ${#LINUX_HELPERS[@]} -eq 0 || ${#LINUX_HELPERS[@]} -eq 2 ]] || fail "expected 0 or 2 (x86_64 and aarch64) Linux desktop helpers, found ${#LINUX_HELPERS[@]}"
 HOST_SIGS=("${HOSTS[@]/%/.sig}")
+BROWSERD_SHA=("${BROWSERD[@]/%/.sha256}")
 DMG="${DMGS[0]}"
 HELPERS=("${PUBLISHED_HELPER_FILES[@]/#/$ROOT/packaging/binaries/}" ${LINUX_HELPERS[@]+"${LINUX_HELPERS[@]}"})
 APPIMAGE_SIGS=("${APPIMAGES[@]/%/.sig}")
@@ -57,8 +60,12 @@ PACMAN_PACKAGE="${PACMAN_PACKAGES[0]}"
 PACMAN_REPOSITORY=("$ROOT/target/packages/pacman/sikemux.db" "$ROOT/target/packages/pacman/sikemux.db.sig" "$ROOT/target/packages/pacman/$(basename "$PACMAN_PACKAGE").sig" "$ROOT/packaging/linux/sikemux-archive.asc")
 INSTALLER="$ROOT/scripts/install.sh"
 PACKAGES_INDEX="$ROOT/target/packages/packages-index-$VERSION.tar"
-for file in "$PACKAGES_INDEX" "$DMG" "$TAR" "$SIG" "${HELPERS[@]}" "${DEBS[@]}" "${APPIMAGES[@]}" "${HOSTS[@]}" "${HOST_SIGS[@]}" "$INSTALLER" "${APPIMAGE_SIGS[@]}" "${SYMBOLS[@]}" "${TARBALLS[@]}" "${TARBALL_SIGS[@]}" "$PACMAN_PACKAGE" "${PACMAN_REPOSITORY[@]}" "$MANIFEST"; do
+for file in "$PACKAGES_INDEX" "$DMG" "$TAR" "$SIG" "${HELPERS[@]}" "${DEBS[@]}" "${APPIMAGES[@]}" "${HOSTS[@]}" "${HOST_SIGS[@]}" "$INSTALLER" "${APPIMAGE_SIGS[@]}" "${SYMBOLS[@]}" "${TARBALLS[@]}" "${TARBALL_SIGS[@]}" "$PACMAN_PACKAGE" "${PACMAN_REPOSITORY[@]}" ${BROWSERD[@]+"${BROWSERD[@]}"} ${BROWSERD_SHA[@]+"${BROWSERD_SHA[@]}"} "$MANIFEST"; do
   [[ -s "$file" ]] || fail "$file is missing or empty"
+done
+for companion in ${BROWSERD[@]+"${BROWSERD[@]}"}; do
+  (cd "$(dirname "$companion")" && sha256sum -c "$(basename "$companion").sha256" >/dev/null) ||
+    fail "$companion does not match its sha256 checksum"
 done
 [[ "$(node -p "require('$MANIFEST').version")" == "$VERSION" ]] || fail "$MANIFEST is not for v$VERSION"
 for signed in "${HOSTS[@]}" "${APPIMAGES[@]}" "${TARBALLS[@]}"; do
@@ -92,6 +99,9 @@ path.write_text(json.dumps(manifest, indent=2) + "\n")
 PY
 
 RELEASE_CMD=(gh release create "v$VERSION" --verify-tag --title "v$VERSION" --notes "$NOTES" "$PACKAGES_INDEX" "$DMG" "$TAR" "$SIG" "${HELPERS[@]}" "${DEBS[@]}" "${APPIMAGES[@]}" "${HOSTS[@]}" "${HOST_SIGS[@]}" "$INSTALLER" "${APPIMAGE_SIGS[@]}" "${SYMBOLS[@]}" "${TARBALLS[@]}" "${TARBALL_SIGS[@]}" "$PACMAN_PACKAGE" "${PACMAN_REPOSITORY[@]}")
+if (( ${#BROWSERD[@]} > 0 )); then
+  RELEASE_CMD+=("${BROWSERD[@]}" "${BROWSERD_SHA[@]}")
+fi
 # The staff feed takes a nightly unless it serves a newer build, or a stable candidate that
 # has not shipped yet or is still building: staff machines must update to the candidate, and
 # never would from a nightly of the release after it.

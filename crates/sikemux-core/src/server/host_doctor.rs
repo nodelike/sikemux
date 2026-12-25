@@ -127,6 +127,7 @@ impl DoctorReport {
 pub struct RuntimeFacts {
     pub core_check: Option<DoctorCheck>,
     pub browser_mesh_check: Option<DoctorCheck>,
+    pub browser_self_test_check: Option<DoctorCheck>,
 }
 
 /// Runs the full read-only host readiness audit.
@@ -153,6 +154,9 @@ pub async fn run_doctor(runtime: RuntimeFacts) -> DoctorReport {
     }
     if let Some(browser_mesh_check) = runtime.browser_mesh_check {
         checks.push(browser_mesh_check);
+    }
+    if let Some(browser_self_test_check) = runtime.browser_self_test_check {
+        checks.push(browser_self_test_check);
     }
 
     #[cfg(target_os = "linux")]
@@ -194,7 +198,7 @@ pub async fn run_smoke(runtime: RuntimeFacts) -> DoctorReport {
         fix: None,
     });
 
-    let checks = vec![
+    let mut checks = vec![
         runtime.core_check.unwrap_or_else(|| DoctorCheck {
             id: "core_daemon".into(),
             category: "runtime".into(),
@@ -217,8 +221,113 @@ pub async fn run_smoke(runtime: RuntimeFacts) -> DoctorReport {
             fix: Some("start and sign in this host to connect to a Browser Home".into()),
         }),
     ];
+    if let Some(browser_self_test_check) = runtime.browser_self_test_check {
+        checks.push(browser_self_test_check);
+    }
 
     DoctorReport::from_parts("smoke", checks, clis)
+}
+
+/// Runs a live offline smoke test of `sikemux-browserd` (sandbox + private Xvfb + WebKitGTK
+/// navigation, JS evaluation, and PNG screenshot capture).
+pub async fn run_browser_self_test() -> DoctorCheck {
+    if !cfg!(target_os = "linux") {
+        return DoctorCheck {
+            id: "headless_browser_self_test".into(),
+            category: "browser".into(),
+            label: "Headless browser".into(),
+            status: CheckStatus::Skip,
+            summary: "standalone headless browser is Linux-only".into(),
+            detail: None,
+            fix: None,
+        };
+    }
+
+    let binary = crate::server::headless_browser::resolve_binary_path();
+    let xvfb = crate::server::headless_browser::resolve_xvfb_path();
+
+    if binary.is_none() {
+        return DoctorCheck {
+            id: "headless_browser_self_test".into(),
+            category: "browser".into(),
+            label: "Headless browser".into(),
+            status: CheckStatus::Fail,
+            summary: "sikemux-browserd is not installed".into(),
+            detail: xvfb
+                .as_ref()
+                .map(|path| format!("Xvfb found at {}", path.display()))
+                .or_else(|| Some("Xvfb is also missing".into())),
+            fix: Some(
+                "run `sikemux host browser install` (or `curl -fsSL https://sikemux.com/install | sh -s -- --host --browser`)"
+                    .into(),
+            ),
+        };
+    }
+
+    if xvfb.is_none() {
+        return DoctorCheck {
+            id: "headless_browser_self_test".into(),
+            category: "browser".into(),
+            label: "Headless browser".into(),
+            status: CheckStatus::Fail,
+            summary: "Xvfb is not installed".into(),
+            detail: binary.map(|path| format!("sikemux-browserd found at {}", path.display())),
+            fix: Some(
+                "run `sikemux host browser install` or install `xvfb` (`apt install xvfb` / `pacman -S xorg-server-xvfb`)"
+                    .into(),
+            ),
+        };
+    }
+
+    match crate::server::headless_browser::run_self_test().await {
+        Ok(report) => {
+            let elapsed_ms = report
+                .get("elapsedMs")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            let shot_bytes = report
+                .get("screenshotBytes")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            let title = report
+                .get("stateTitle")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("browserd-ok");
+            let detail = report
+                .get("binaryPath")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+            DoctorCheck {
+                id: "headless_browser_self_test".into(),
+                category: "browser".into(),
+                label: "Headless browser".into(),
+                status: CheckStatus::Ok,
+                summary: format!(
+                    "self-test passed in {:.2}s (title: {title}, screenshot: {:.1} KB)",
+                    elapsed_ms as f64 / 1000.0,
+                    shot_bytes as f64 / 1024.0
+                ),
+                detail,
+                fix: None,
+            }
+        }
+        Err(error) => {
+            let fix = if error.contains("userns") || error.contains("CLONE_NEWUSER") {
+                "allow unprivileged user namespaces for bubblewrap, or inside an isolated container set `SIKEMUX_BROWSER_ALLOW_CONTAINER_NO_USERNS=1`"
+            } else {
+                "verify `xvfb`, `libwebkit2gtk-4.1`, and fonts are installed (`sikemux host browser install`)"
+            };
+            DoctorCheck {
+                id: "headless_browser_self_test".into(),
+                category: "browser".into(),
+                label: "Headless browser".into(),
+                status: CheckStatus::Fail,
+                summary: "self-test failed".into(),
+                detail: Some(error),
+                fix: Some(fix.into()),
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]

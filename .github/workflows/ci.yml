@@ -209,7 +209,7 @@ jobs:
           gpui=false
           backdrop=false
 
-          if matches core '^(crates/|plugins/|helpers/desktop/|app/(crates/textmate-highlight/|Cargo\.toml$|assets/icons/(check|close)\.svg$)|server/protocol/(vectors|fixtures|fixtures-core)/|shared/(signin/|chat/defaultPalette\.json$)|tools/|brand/(mark|wordmark|windows)/|packaging/(linux/build-packages\.txt$|windows/resources\.rs$)|\.github/triage/PLAYBOOK\.md$|Cargo\.(toml|lock)$|\.cargo/|\.config/(hakari|nextest)\.toml$|clippy\.toml$|rust-toolchain\.toml$|scripts/(check-rust\.sh|check-phone-deps\.mjs)$)'; then
+          if matches core '^(crates/|plugins/|helpers/(desktop|browserd)/|app/(crates/textmate-highlight/|Cargo\.toml$|assets/icons/(check|close)\.svg$)|server/protocol/(vectors|fixtures|fixtures-core)/|shared/(signin/|chat/defaultPalette\.json$)|tools/|brand/(mark|wordmark|windows)/|packaging/(linux/build-packages\.txt$|windows/resources\.rs$)|\.github/triage/PLAYBOOK\.md$|Cargo\.(toml|lock)$|\.cargo/|\.config/(hakari|nextest)\.toml$|clippy\.toml$|rust-toolchain\.toml$|scripts/(check-rust\.sh|check-phone-deps\.mjs)$)'; then
             core=true
           fi
 
@@ -252,7 +252,7 @@ jobs:
           }
           area simulator '^(helpers/sim/|crates/sikemux-simulator/|crates/helper_build\.rs$|scripts/build-sim-(helper|fixture)\.mjs$|scripts/lib/build\.mjs$|rust-toolchain\.toml$)'
           area helpers '^(helpers/(notch|voice|desktop)/|scripts/build-(notch|voice|desktop)-helper\.mjs$|scripts/generate-(notch-icons|notch-sources|wire-types)\.mjs$|crates/sikemux-(wire|view)/src/|shared/(ui|buddies|assets/agent-logos)/|brand/mark/|app/assets/icons/|crates/sikemux-core/src/assets/agent-catalog\.json$|scripts/lib/build\.mjs$|scripts/app-metadata\.mjs$)'
-          area packaging '^(scripts/build-linux\.sh$|scripts/build-core\.mjs$|scripts/smoke-core\.mjs$|scripts/app-metadata\.mjs$|scripts/lib/build\.mjs$|scripts/install\.sh$|scripts/package-host\.sh$|scripts/smoke-host-install\.sh$|brand/linux/|packaging/linux/|crates/sikemux-agents/resources/sikemux_pi_tools\.ts$)'
+          area packaging '^(scripts/build-linux\.sh$|scripts/build-core\.mjs$|scripts/smoke-core\.mjs$|scripts/app-metadata\.mjs$|scripts/lib/build\.mjs$|scripts/install\.sh$|scripts/package-host\.sh$|scripts/package-browserd\.sh$|scripts/smoke-host-install\.sh$|brand/linux/|packaging/(linux|shed)/|crates/sikemux-agents/resources/sikemux_pi_tools\.ts$)'
 
   frontend:
     name: Frontend quality, build, and tests

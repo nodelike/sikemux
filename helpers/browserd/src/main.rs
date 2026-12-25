@@ -28,6 +28,13 @@ fn main() {
 }
 
 #[cfg(target_os = "linux")]
+enum CliAction {
+    Help,
+    Version,
+    Run(CliArgs),
+}
+
+#[cfg(target_os = "linux")]
 struct CliArgs {
     socket: Option<std::path::PathBuf>,
     data_dir: Option<std::path::PathBuf>,
@@ -37,7 +44,22 @@ struct CliArgs {
 }
 
 #[cfg(target_os = "linux")]
-fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, String> {
+const HELP: &str = "\
+Usage: sikemux-browserd --socket <path> [options]
+       sikemux-browserd --self-test [--allow-container-no-userns]
+
+Options:
+  --socket <path>               Local Unix socket of the sikemux-host core
+  --data-dir <path>             Core data directory for persistent browser profiles
+  --idle-timeout <secs>         Seconds with no tabs/streams before exiting (default: 900)
+  --allow-container-no-userns   Allow running without bubblewrap userns inside containers
+  --self-test                   Run an offline WebKitGTK + Xvfb smoke check and exit
+  -h, --help                    Show this help message
+  -V, --version                 Show the version
+";
+
+#[cfg(target_os = "linux")]
+fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliAction, String> {
     let mut socket = None;
     let mut data_dir = None;
     let mut idle_timeout_secs: u64 = 15 * 60;
@@ -47,6 +69,8 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, String
     let mut args = iter.into_iter().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "-h" | "--help" => return Ok(CliAction::Help),
+            "-V" | "--version" => return Ok(CliAction::Version),
             "--socket" => {
                 let value = args
                     .next()
@@ -84,20 +108,30 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, String
         return Err("missing required --socket <path> (or pass --self-test)".to_owned());
     }
 
-    Ok(CliArgs {
+    Ok(CliAction::Run(CliArgs {
         socket,
         data_dir,
         idle_timeout: std::time::Duration::from_secs(idle_timeout_secs),
         allow_container_no_userns,
         self_test,
-    })
+    }))
 }
 
 #[cfg(target_os = "linux")]
 fn linux_main() -> Result<(), String> {
     use std::sync::Arc;
 
-    let args = parse_args(std::env::args())?;
+    let args = match parse_args(std::env::args())? {
+        CliAction::Help => {
+            print!("{HELP}");
+            return Ok(());
+        }
+        CliAction::Version => {
+            println!("sikemux-browserd {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        CliAction::Run(args) => args,
+    };
 
     // Strict startup order before GTK or Tokio spawns any threads:
     // 1. Verify bubblewrap userns sandbox (or apply explicit container opt-in).
@@ -224,11 +258,11 @@ fn run_self_test(
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use super::parse_args;
+    use super::{parse_args, CliAction};
 
     #[test]
     fn parses_daemon_and_self_test_flags() {
-        let daemon = parse_args([
+        let CliAction::Run(daemon) = parse_args([
             "sikemux-browserd".into(),
             "--socket".into(),
             "/tmp/core.sock".into(),
@@ -238,7 +272,9 @@ mod tests {
             "/tmp/data".into(),
             "--allow-container-no-userns".into(),
         ])
-        .expect("daemon args");
+        .expect("daemon args") else {
+            panic!("expected Run");
+        };
         assert_eq!(
             daemon.socket.as_deref(),
             Some(std::path::Path::new("/tmp/core.sock"))
@@ -247,10 +283,22 @@ mod tests {
         assert!(daemon.allow_container_no_userns);
         assert!(!daemon.self_test);
 
-        let selftest =
-            parse_args(["sikemux-browserd".into(), "--self-test".into()]).expect("self-test args");
+        let CliAction::Run(selftest) =
+            parse_args(["sikemux-browserd".into(), "--self-test".into()]).expect("self-test args")
+        else {
+            panic!("expected Run");
+        };
         assert!(selftest.self_test);
         assert!(selftest.socket.is_none());
+
+        assert!(matches!(
+            parse_args(["sikemux-browserd".into(), "--help".into()]).expect("help"),
+            CliAction::Help
+        ));
+        assert!(matches!(
+            parse_args(["sikemux-browserd".into(), "--version".into()]).expect("version"),
+            CliAction::Version
+        ));
 
         assert!(parse_args(["sikemux-browserd".into()]).is_err());
     }

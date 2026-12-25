@@ -1233,6 +1233,66 @@ jobs:
           if-no-files-found: error
           path: target/host/*.tar.gz
 
+  # Optional standalone headless browser companion for Linux hosts (`install.sh --browser`).
+  # Built in parallel on Ubuntu 22.04 (WebKitGTK 4.1, glibc 2.35) so `build-host` stays
+  # 100% free of GUI libraries and macOS/mobile release jobs pay zero time or DMG cost.
+  build-browserd:
+    name: Build the Linux headless browser companion (${{ matrix.arch }})
+    needs: plan
+    if: *planned
+    strategy:
+      matrix:
+        include: *linux_machines
+    runs-on: ${{ matrix.runner }}
+    container: ubuntu:22.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env: *compiled_into_core
+    steps:
+      - *container_git
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.RELEASE_SHA }}
+          persist-credentials: false
+
+      - *plan_files
+
+      - *package_tools
+
+      - name: Setup Rust
+        uses: ./.github/actions/setup-rust
+
+      - *setup_sccache
+
+      - *keep_symbols
+
+      - name: Build and pack sikemux-browserd
+        run: |
+          cargo build --locked --release -p sikemux-browserd --bin sikemux-browserd
+          scripts/keep-linux-symbols.sh target/release/sikemux-browserd "$RUNNER_TEMP/symbols/sikemux-browserd-${{ matrix.arch }}.debug"
+          scripts/package-browserd.sh "${{ matrix.arch }}"
+
+      - *sccache_stats
+
+      - name: Keep sikemux-browserd on the run
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sikemux-browserd-${{ matrix.arch }}-${{ github.ref_name }}
+          if-no-files-found: error
+          path: |
+            target/browserd/*.tar.gz
+            target/browserd/*.tar.gz.sha256
+
+      - name: Keep sikemux-browserd's symbols
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-symbols-browserd-${{ matrix.arch }}
+          if-no-files-found: error
+          path: ${{ runner.temp }}/symbols/*.debug
+
   sign-host:
     name: Sign the Linux host cores, the AppImages and the package repositories
     needs: [plan, build-host, build-linux, build-arch]
@@ -1326,12 +1386,12 @@ jobs:
   # release's crashes from these files, so they go before the release does.
   sentry:
     name: Send the symbols to Sentry
-    needs: [plan, mac-orchestrate, build, linux-core, build-linux, build-host]
+    needs: [plan, mac-orchestrate, build, linux-core, build-linux, build-host, build-browserd]
     if: >-
       always() && !cancelled() && needs.plan.result == 'success' &&
       (needs.mac-orchestrate.result == 'success' || needs.build.result == 'success') &&
       needs.linux-core.result == 'success' && needs.build-linux.result == 'success' &&
-      needs.build-host.result == 'success'
+      needs.build-host.result == 'success' && needs.build-browserd.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -1387,6 +1447,7 @@ jobs:
         build-linux,
         build-arch,
         build-host,
+        build-browserd,
         sign-host,
         rehearsal,
         sentry,
@@ -1400,6 +1461,7 @@ jobs:
       (needs.mac-orchestrate.result == 'success' || needs.verify.result == 'success') &&
       needs.build-linux.result == 'success' && needs.build-arch.result == 'success' &&
       needs.sentry.result == 'success' && needs.build-host.result == 'success' &&
+      needs.build-browserd.result == 'success' &&
       needs.sign-host.result == 'success' && needs.rehearsal.result == 'success' &&
       (needs.pushed-checks.outputs.passed == 'true' ||
       needs.promotion-checks.result == 'success' ||
@@ -1464,6 +1526,13 @@ jobs:
           pattern: sikemux-host-*-${{ github.ref_name }}
           merge-multiple: true
           path: target/host
+
+      - name: Fetch the Linux headless browser companions
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: sikemux-browserd-*-${{ github.ref_name }}
+          merge-multiple: true
+          path: target/browserd
 
       - name: Fetch their signatures
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
