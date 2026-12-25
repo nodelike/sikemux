@@ -741,6 +741,7 @@ impl Workbench {
                     crate::theme::set_scrollbars(preferences.scrollbars, cx);
                     crate::motion::set_motion(preferences.motion, cx);
                     if crate::i18n::speak(preferences.language.as_deref()) {
+                        crate::keymap::show_menus(cx);
                         cx.refresh_windows();
                     }
                     crate::see_through::set(&preferences, cx);

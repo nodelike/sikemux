@@ -6,8 +6,7 @@ use std::time::Duration;
 
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, white, AnyElement, Context, Hsla, InteractiveElement, IntoElement, ParentElement,
-    Styled,
+    div, px, AnyElement, Context, Hsla, InteractiveElement, IntoElement, ParentElement, Styled,
 };
 
 use crate::core::RestartPhase;
@@ -210,7 +209,7 @@ pub fn opening(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElem
         .filter(|_| bench.connection.slow_start);
     let mark = div()
         .relative()
-        .child(ui::icon(Icon::Logo, 34.).text_color(white()).opacity(0.9))
+        .child(ui::icon(Icon::Logo, 34.).text_color(t.accent))
         .when_some(words, |mark, words| {
             mark.child(
                 div()

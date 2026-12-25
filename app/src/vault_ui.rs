@@ -74,15 +74,6 @@ pub fn category_icon(category: VaultCategory) -> Icon {
     }
 }
 
-pub fn category_color(category: VaultCategory, t: &Tokens) -> Hsla {
-    match category {
-        VaultCategory::Details => t.live,
-        VaultCategory::Secrets => t.warn,
-        VaultCategory::Payments => t.danger,
-        VaultCategory::Documents => t.warn,
-    }
-}
-
 pub fn category_label(category: VaultCategory) -> &'static str {
     match category {
         VaultCategory::Details => t!("Details"),
@@ -125,8 +116,7 @@ pub fn pill(label: impl Into<SharedString>, color: Hsla, glyph: Option<Icon>, cx
         .child(label.into())
 }
 
-fn card_brand_mark(brand: CardBrand, cx: &App) -> AnyElement {
-    let t = Tokens::get(cx);
+fn card_brand_mark(brand: CardBrand, ink: Hsla) -> AnyElement {
     match brand {
         CardBrand::Visa => div()
             .flex_none()
@@ -168,7 +158,7 @@ fn card_brand_mark(brand: CardBrand, cx: &App) -> AnyElement {
                 div()
                     .text_size(theme::ui_text(10.5))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(t.text_secondary)
+                    .text_color(ink)
                     .child("Mastercard"),
             )
             .into_any_element(),
@@ -196,7 +186,7 @@ fn card_brand_mark(brand: CardBrand, cx: &App) -> AnyElement {
             .child("RuPay")
             .into_any_element(),
         CardBrand::Generic => ui::icon(Icon::CreditCard, 15.)
-            .text_color(t.text_secondary)
+            .text_color(ink)
             .into_any_element(),
     }
 }
@@ -285,7 +275,7 @@ pub fn dark_glass_card(
                                 .child(l.to_owned())
                         })),
                 )
-                .child(card_brand_mark(brand, cx)),
+                .child(card_brand_mark(brand, ink)),
         )
         .child(
             div()
@@ -372,7 +362,7 @@ pub fn format_actor(actor: &str) -> String {
 
 pub fn icon_tile(category: VaultCategory, source: &VaultSource, size: f32, cx: &App) -> Div {
     let t = Tokens::get(cx);
-    let color = category_color(category, t);
+    let color = t.text_secondary;
     let inner: AnyElement = match source {
         VaultSource::OnePassword { .. } => ui::picture(Icon::OnePassword, size * 0.56, t.accent),
         VaultSource::Sikemux => ui::icon(category_icon(category), size * 0.52)

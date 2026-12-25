@@ -1159,7 +1159,7 @@ fn avatar(person: &Teammate, size: f32, bench: &Workbench, cx: &App) -> AnyEleme
     if person.picture.is_some() {
         return crate::task_list::face(person, size, &bench.asks, cx);
     }
-    ui::quiet_initials(&person.name, &person.member, size).into_any_element()
+    ui::quiet_initials(&person.name, &person.member, size, cx).into_any_element()
 }
 
 fn status(target: &SendTeammateTarget, sending: bool, t: &Tokens) -> AnyElement {

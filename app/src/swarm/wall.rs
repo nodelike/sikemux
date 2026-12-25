@@ -42,7 +42,6 @@ pub fn wall(bench: &Workbench, view: &SwarmSafetyView, cx: &mut Context<Workbenc
         .overflow_y_scroll()
         .px(SPACE_3H)
         .pb(SPACE_3H)
-        .children(callouts(bench, view, &t, cx))
         .child(
             div()
                 .w_full()
@@ -68,8 +67,8 @@ pub fn wall(bench: &Workbench, view: &SwarmSafetyView, cx: &mut Context<Workbenc
         .into_any_element()
 }
 
-/// What the wall says over its bands: each clash, and how the last Sync all went.
-fn callouts(
+/// What the page says over either view: each clash, and how the last Sync all went.
+pub(super) fn callouts(
     bench: &Workbench,
     view: &SwarmSafetyView,
     t: &Tokens,
@@ -82,10 +81,10 @@ fn callouts(
     callouts
 }
 
-/// A line across the wall on `tint`'s wash, with what can be done about it at its end.
+/// A line across the page on `tint`'s wash, with what can be done about it at its end.
 fn callout(glyph: Icon, tint: Hsla, t: &Tokens) -> gpui_kit::Div {
     div()
-        .mb(px(GAP))
+        .flex_none()
         .min_h(px(34.))
         .px(SPACE_3)
         .py(SPACE_1H)
@@ -302,7 +301,7 @@ fn band(
         .child(band_head(group, bench.swarm.by_project, t, cx))
         .child(div().w_full().flex().flex_col().gap(px(GAP)).children(rows))
         .when(!group.queued.is_empty(), |band| {
-            band.child(queue(view, &group.queued, t, cx))
+            band.child(div().mt(px(GAP)).child(queue(view, &group.queued, t, cx)))
         })
         .into_any_element()
 }
@@ -689,8 +688,8 @@ fn tile(
         .into_any_element()
 }
 
-/// What waits in line under a band, each with Start now and Cancel.
-fn queue(
+/// What waits in line, under a wall's band or over the map, each with Start now and Cancel.
+pub(super) fn queue(
     view: &SwarmSafetyView,
     queued: &[&QueuedSpawnView],
     t: &Tokens,
@@ -746,7 +745,6 @@ fn queue(
             )
     });
     div()
-        .mt(px(GAP))
         .min_h(px(26.))
         .flex()
         .flex_wrap()
