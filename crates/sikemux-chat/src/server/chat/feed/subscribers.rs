@@ -86,7 +86,7 @@ fn send_direct_attachment<T: Serialize + ?Sized>(
 /// behind: a slow client is sent only how the chat stands once it catches up.
 pub struct Subscriber {
     pub client: Arc<ClientConn>,
-    behind: Option<u64>,
+    pub(super) behind: Option<u64>,
 }
 
 /// Past this much waiting to go out to a client, it is not sent each change
@@ -183,12 +183,21 @@ impl Feed {
     }
 
     /// Sends every client the chat as it stands, in place of what each holds.
-    pub fn send_view(&self, inner: &mut Inner) {
+    pub fn send_view(&self, inner: &mut Inner) -> u64 {
         if inner.subscribers.is_empty() {
-            return;
+            if let Some(fold) = inner.fold.as_mut() {
+                fold.flush();
+            }
+            let seq = inner.replay.delivered();
+            if let Some(fold) = inner.fold.as_mut() {
+                fold.number(seq + 1);
+            }
+            return seq;
         }
-        self.flush_locked(inner);
-        let seq = inner.replay.seq;
+        self.fold(inner).flush();
+        let seq = inner.replay.delivered();
+        self.fold(inner).number(seq + 1);
+        inner.flushed_at = Some(Instant::now());
         let older = Self::holds_older(inner);
         let view = self.fold(inner).view(older);
         let Some(frame) = self.frame(
@@ -197,12 +206,13 @@ impl Feed {
                 view: Box::new(view),
             }],
         ) else {
-            return;
+            return seq;
         };
         inner.subscribers.retain(|_, subscriber| {
             subscriber.behind = None;
             subscriber.client.send(frame.clone())
         });
+        seq
     }
 
     fn catch_up_later(&self, inner: &mut Inner) {
@@ -241,13 +251,17 @@ impl Feed {
             .collect();
         for (id, since) in ready {
             let changes = {
+                let must_view = inner.earlier_seq.is_some_and(|at| since < at);
                 let older = Self::holds_older(&inner);
                 let fold = self.fold(&mut inner);
-                fold.catch_up(since).unwrap_or_else(|| {
-                    vec![ChatChange::View {
-                        view: Box::new(fold.view(older)),
-                    }]
-                })
+                (!must_view)
+                    .then(|| fold.catch_up(since))
+                    .flatten()
+                    .unwrap_or_else(|| {
+                        vec![ChatChange::View {
+                            view: Box::new(fold.view(older)),
+                        }]
+                    })
             };
             let frame = self.frame(seq, &changes);
             if let Some(subscriber) = inner.subscribers.get_mut(&id) {
@@ -368,7 +382,11 @@ impl Feed {
         fold.set_draft(standing.draft);
         self.flush_locked(&mut inner);
         let resumed = since
-            .filter(|since| since.feed == self.id && since.seq <= inner.replay.seq)
+            .filter(|since| {
+                since.feed == self.id
+                    && since.seq <= inner.replay.seq
+                    && !inner.earlier_seq.is_some_and(|at| since.seq < at)
+            })
             .and_then(|since| self.fold(&mut inner).catch_up(since.seq));
         let mark = self.mark(&inner);
         match resumed {
