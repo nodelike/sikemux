@@ -146,6 +146,7 @@ fn view_shows(event: &Event) -> bool {
         | Event::Network { .. }
         | Event::FocusAgent { .. }
         | Event::Notice { .. }
+        | Event::AskNotice { .. }
         | Event::AccountDevice { .. }
         | Event::Changed { .. }
         | Event::Stream { .. } => false,
