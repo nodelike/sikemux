@@ -728,7 +728,8 @@ fn add_menu(agent: &str, cx: &Context<Workbench>) -> impl IntoElement {
             };
             let here = workbench.read(cx).place() == crate::hosts::Place::This;
             let mods = mods_for(workbench.read(cx));
-            let popup = (Opening::all().filter(|_| here)).fold(popup, |popup, opening| {
+            let openings = Opening::all().filter(|opening| here || *opening == Opening::Browser);
+            let popup = openings.fold(popup, |popup, opening| {
                 let (bench, agent) = (bench.clone(), agent.clone());
                 popup.item(
                     ui::MenuRow::new(opening.label())
@@ -741,9 +742,9 @@ fn add_menu(agent: &str, cx: &Context<Workbench>) -> impl IntoElement {
                         }),
                 )
             });
-            let popup = match here && !mods.is_empty() {
-                true => popup.separator(),
-                false => popup,
+            let popup = match mods.is_empty() {
+                true => popup,
+                false => popup.separator(),
             };
             mods.into_iter().fold(popup, |popup, (id, name, icon)| {
                 let (bench, agent) = (bench.clone(), agent.clone());

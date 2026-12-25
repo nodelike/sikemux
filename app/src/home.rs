@@ -234,6 +234,13 @@ fn empty_stage(cx: &mut Context<Workbench>) -> impl IntoElement {
                         }),
                 )
                 .child(
+                    Button::new("empty-open-browser", t!("Open browser"), Variant::Outline)
+                        .keys(hint(actions::NewPage::ID))
+                        .on_click(|_, window, cx| {
+                            crate::keymap::dispatch(actions::NewPage::ID, window, cx)
+                        }),
+                )
+                .child(
                     Button::new("empty-open-file", t!("Open file"), Variant::Outline)
                         .keys(hint(actions::OpenFile::ID))
                         .on_click(|_, window, cx| {
@@ -406,7 +413,7 @@ fn pane_header(
                 if desk_open {
                     t!("Close the desk")
                 } else {
-                    t!("Open the desk")
+                    t!("Open the desk: browser, files, terminals")
                 },
             )
             .compact()
