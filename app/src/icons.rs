@@ -309,6 +309,7 @@ icons!(
     WindowClose => "window-close",
     Notion => "notion",
     Sentry => "sentry",
+    Tailscale => "tailscale",
     Atlassian => "atlassian",
     Stripe => "stripe",
     Supabase => "supabase",

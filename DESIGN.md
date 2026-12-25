@@ -44,7 +44,9 @@ made for other apps.
   sync dimmed, never an alarm colour. One org shows no headings.
 - Terminals live on the right rail's Terminals page, its icon dotted red when something
   failed: New terminal, Connect…, then PROCESSES (failed first) and SHELLS as one-line rows.
-  A machine reached over SSH is a terminal with its address, never a host.
+  A machine reached over SSH is a terminal with its address, never a host. Connect… lists the
+  SSH config's hosts, then "On your tailnet" while Tailscale runs: a dot, Online or Offline, and
+  Install Sikemux here behind the row's ⋯.
 - A terminal pane is the terminal alone. Two quiet things may float on it: Ask on a failed
   line, and `reading ×` while an agent may read it.
 - A command an agent suggests for a terminal is a card with one button: Run here, Paste over

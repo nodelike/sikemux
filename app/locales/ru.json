@@ -1595,7 +1595,6 @@
   "No checkout to sync": "Нет checkout для синхронизации",
   "No commits": "Нет коммитов",
   "No connector matches “{query}”.": "Нет коннекторов по запросу «{query}».",
-  "No connectors in this build.": "В этой сборке нет коннекторов.",
   "No connectors in this category.": "В этой категории нет коннекторов.",
   "No contact details yet": "Контактных данных пока нет",
   "No cost": "Нет затрат",

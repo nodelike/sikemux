@@ -1595,7 +1595,6 @@
   "No checkout to sync": "동기화할 체크아웃 없음",
   "No commits": "커밋 없음",
   "No connector matches “{query}”.": "“{query}”와 일치하는 커넥터가 없습니다.",
-  "No connectors in this build.": "이 빌드에는 커넥터가 없습니다.",
   "No connectors in this category.": "이 카테고리에 커넥터가 없습니다.",
   "No contact details yet": "아직 연락처 정보가 없습니다",
   "No cost": "비용 없음",

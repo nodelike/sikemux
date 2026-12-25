@@ -9,6 +9,7 @@ use gpui_kit::{
     div, AnyElement, App, Context, IntoElement, ParentElement, PathPromptOptions, Styled, Window,
 };
 use sikemux_calls::ssh::SshHost;
+use sikemux_view::device::HostKind;
 use sikemux_view::prefs::{PreferenceChange, ProjectRoot, MAX_PROJECT_DEPTH};
 
 use crate::core::Target;
@@ -27,6 +28,7 @@ use sikemux_calls::new_project;
 use sikemux_calls::new_project::CloneProjectParams;
 use sikemux_calls::new_project::NewProjectParams;
 use sikemux_calls::workspace::AddProjectParams;
+use sikemux_view::tailscale::TailnetPeer;
 use sikemux_view::workspace::ProjectInfo;
 
 const PROJECT: &str = "project:";
@@ -133,6 +135,28 @@ fn host_typed(query: &str, known: &[String]) -> Option<Row> {
         .mark(Mark::Icon(Icon::Server))
         .trailing()
     })
+}
+
+/// A machine on the person's tailnet, reached over SSH by its tailnet name.
+fn tailnet_row(peer: &TailnetPeer) -> Row {
+    let kind = match peer.os.as_str() {
+        "macos" => HostKind::Laptop,
+        _ => HostKind::Server,
+    };
+    let (tone, state) = match peer.online {
+        true => (ui::Tone::Ok, t!("Online")),
+        false => (ui::Tone::Idle, t!("Offline")),
+    };
+    let address = peer.dns_name.clone();
+    Row::new(format!("{HOST}{address}"), peer.name.clone())
+        .tone(tone)
+        .meta(state)
+        .mark(Mark::Icon(crate::hosts::host_icon(kind)))
+        .group(t!("On your tailnet"))
+        .also(&peer.dns_name)
+        .also_does(Icon::Server, t!("Install Sikemux here"), move |bench| {
+            bench.open_install_pane(&address)
+        })
 }
 
 fn edit_ssh_config_row(hosts: usize) -> Row {
@@ -500,9 +524,9 @@ impl Workbench {
         };
         let spec = match picking {
             Picking::Hosts => {
-                let known: Vec<String> = (self.reads.ssh_hosts.iter())
-                    .map(|host| host.alias.clone())
-                    .collect();
+                let aliases = self.reads.ssh_hosts.iter().map(|host| &host.alias);
+                let peers = self.reads.tailscale.peers.iter().map(|peer| &peer.dns_name);
+                let known: Vec<String> = aliases.chain(peers).cloned().collect();
                 spec.typed(move |query| host_typed(query, &known))
                     .last(edit_ssh_config_row(self.reads.ssh_hosts.len()))
             }
@@ -600,13 +624,12 @@ impl Workbench {
                 rows.push(
                     Row::new(format!("{HOST}{alias}"), alias.to_owned())
                         .meta(line.clone())
-                        .mark(Mark::Icon(crate::hosts::host_icon(
-                            sikemux_view::device::HostKind::Server,
-                        )))
+                        .mark(Mark::Icon(crate::hosts::host_icon(HostKind::Server)))
                         .group(t!("SSH hosts"))
                         .also(&line),
                 );
             }
+            rows.extend(self.reads.tailscale.peers.iter().map(tailnet_row));
         }
         rows
     }

@@ -202,6 +202,7 @@ crate::calls! {
     "servers.sign_out" ServersSignOut (crate::servers::ServerIdParams) -> ();
     "servers.remove" ServersRemove (crate::servers::ServerIdParams) -> ();
     "sshHosts" SshHosts (crate::params::NoParams) -> Vec<crate::ssh::SshHost>;
+    "tailscale" Tailscale (crate::params::NoParams) -> sikemux_view::tailscale::TailscaleView;
     "cancelResume" CancelResume (crate::agent_accounts::ChatAccountsParams) -> ();
     "forgetAgentStatus" ForgetAgentStatus (crate::agent_accounts::Forget) -> ();
     "removeAgentAccount" RemoveAgentAccount (crate::agent_accounts::Removing) -> sikemux_view::agent_accounts::Book;

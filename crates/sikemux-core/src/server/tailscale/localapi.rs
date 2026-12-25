@@ -33,6 +33,17 @@ pub(crate) struct DiscoveryPaths {
 }
 
 impl DiscoveryPaths {
+    /// A test kit's core finds only the tailnet its kit stands in, never this machine's own.
+    #[cfg(feature = "host-addresses-file")]
+    pub(crate) fn system() -> Self {
+        Self {
+            unix_sockets: Vec::new(),
+            standalone_dir: sikemux_process::paths::config_dir()
+                .map(|dir| dir.join("dev/tailscale")),
+        }
+    }
+
+    #[cfg(not(feature = "host-addresses-file"))]
     pub(crate) fn system() -> Self {
         #[cfg(target_os = "macos")]
         {

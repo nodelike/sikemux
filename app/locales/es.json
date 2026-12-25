@@ -1595,7 +1595,6 @@
   "No checkout to sync": "No hay copia de trabajo para sincronizar",
   "No commits": "Sin commits",
   "No connector matches “{query}”.": "Ningún conector coincide con «{query}».",
-  "No connectors in this build.": "No hay conectores en esta compilación.",
   "No connectors in this category.": "No hay conectores en esta categoría.",
   "No contact details yet": "Aún no hay datos de contacto",
   "No cost": "Sin coste",
