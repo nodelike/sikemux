@@ -209,6 +209,7 @@ pub mod turn_state;
 mod update_reports;
 pub mod updates;
 pub(crate) mod work;
+pub mod work_graph;
 pub(crate) use sikemux_serve::server::updating;
 mod upgrade;
 pub mod usage;
@@ -669,6 +670,7 @@ impl ServerCore for Core {
                     mcp_discovery: mcp_discovery::McpDiscoveryIndex::default(),
                     org_catalog_sync: org_catalog::sync::CatalogSync::default(),
                     project_mgmt: project_mgmt::ProjectMgmt::default(),
+                    work_graph: work_graph::WorkGraph::new(data_dir),
                 }) as sikemux_kernel::Parts,
             ]
         });

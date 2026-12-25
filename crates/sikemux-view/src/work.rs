@@ -365,6 +365,31 @@ impl QuietRadarCounts {
     }
 }
 
+/// Typed reason/transition for a baton hop on a work item.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BatonHopKind {
+    Started,
+    HandedOff,
+    ReturnedForRework,
+    Escalated,
+    Approved,
+    TookOver,
+}
+
+impl BatonHopKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            BatonHopKind::Started => "started",
+            BatonHopKind::HandedOff => "handed_off",
+            BatonHopKind::ReturnedForRework => "returned_for_rework",
+            BatonHopKind::Escalated => "escalated",
+            BatonHopKind::Approved => "approved",
+            BatonHopKind::TookOver => "took_over",
+        }
+    }
+}
+
 /// One step in the chronological history of who started, held, or handed off a work item.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

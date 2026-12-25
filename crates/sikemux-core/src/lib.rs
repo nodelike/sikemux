@@ -18,4 +18,5 @@ pub use sikemux_git::files;
 pub use sikemux_pages as pages;
 pub use sikemux_tasks as tasks;
 pub mod server;
+pub use server::work_graph;
 pub mod spill;
