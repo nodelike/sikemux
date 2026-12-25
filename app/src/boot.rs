@@ -34,7 +34,7 @@ pub(crate) struct Stuck {
 const RESTART_TIMEOUT: Duration = Duration::from_secs(12);
 
 /// How the window stands with its core: which version answered, and why it does not now.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Connection {
     pub(crate) version: String,
     pub(crate) lost: Option<String>,

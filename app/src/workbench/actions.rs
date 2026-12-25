@@ -276,7 +276,7 @@ pub(super) fn listen_others(shell: Stateful<Div>, cx: &Context<Workbench>) -> St
 }
 
 /// Sets up what each part of the app binds or keeps for the whole app, once.
-pub(super) fn install(asks: mpsc::UnboundedSender<Ask>, cx: &mut App) {
+pub(crate) fn install(asks: mpsc::UnboundedSender<Ask>, cx: &mut App) {
     crate::faces::install(cx);
     crate::file_icons::install(cx);
     crate::syntax::install(cx);

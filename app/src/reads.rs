@@ -746,9 +746,13 @@ impl Workbench {
                     }
                     crate::see_through::set(&preferences, cx);
                     crate::screens::experience::preferences_read(self, &preferences, cx);
-                    self.preferences = Some(preferences);
+                    self.preferences = Some(preferences.clone());
+                    let store = self.store.clone();
+                    store.update(cx, |store, _| {
+                        store.preferences = Some(preferences);
+                    });
                     self.sync_chat_views(cx);
-                    self.read_usage_at_start();
+                    self.read_usage_at_start(cx);
                     self.redraw_composers(cx);
                 }
                 self.terminals.redraw_all(cx);
@@ -867,7 +871,11 @@ impl Workbench {
             }
             Read::ProjectConfig => {
                 if let Some(config) = decoded(value, "project config") {
-                    crate::keymap::bind_project_actions(&crate::commands::action_keys(&config), cx);
+                    let actions = crate::commands::action_keys(&config);
+                    self.project_actions = actions;
+                    if self.store.read(cx).is_focused_or_primary(self.window_id) {
+                        crate::keymap::bind_project_actions(&self.project_actions, cx);
+                    }
                     let mut dirty = PartSet::STAGE;
                     if self.overlays.in_layer(crate::overlays::Layer::Finder) {
                         dirty |= PartSet::FINDER;

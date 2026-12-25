@@ -2,7 +2,7 @@
 
 use gpui_kit::{px, size, AppContext, Styled, TitlebarOptions, WindowDecorations, WindowOptions};
 use sikemux_gpui::{
-    console, core, icons, memory, theme, window_bounds, window_buttons_at, workbench,
+    console, core, icons, memory, store, theme, window_bounds, window_buttons_at, workbench,
 };
 use sikemux_hostkit::crash_reports::{self, Process};
 
@@ -70,9 +70,19 @@ fn main() {
             focus: !behind,
             ..Default::default()
         };
+        let store = store::AppStore::init(link, cx);
+        let store_for_window = store.clone();
         #[expect(clippy::expect_used, reason = "the app cannot run without its window")]
         let (window, bench) = gpui_kit::open_window(options, cx, |window, cx| {
-            cx.new(|cx| workbench::Workbench::new(link, window, cx))
+            cx.new(|cx| {
+                workbench::Workbench::in_store(
+                    store_for_window,
+                    store::WindowScope::All,
+                    true,
+                    window,
+                    cx,
+                )
+            })
         })
         .expect("window opens");
         window_bounds::follow(window, &bench, initial.saved, cx);
@@ -95,7 +105,7 @@ fn main() {
             crash_reports::stop()
         })
         .detach();
-        sikemux_gpui::follow_opened(bench.clone(), opened, cx);
+        sikemux_gpui::follow_opened(store, opened, cx);
         #[cfg(feature = "drive")]
         sikemux_gpui::drive::listen(window, bench, cx);
         if !behind {

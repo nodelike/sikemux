@@ -7,12 +7,14 @@ use std::collections::HashSet;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use gpui_kit::Context;
+use gpui_kit::{App, Context, Entity};
 use serde::{Deserialize, Serialize};
+use sikemux_view::device::DeviceView;
 use sikemux_view::layout::PaneKind;
 use sikemux_wire::protocol::{NoticeGoal, SessionKind};
 use tokio::sync::mpsc;
 
+use crate::store::AppStore;
 use crate::toast;
 use crate::workbench::Workbench;
 
@@ -39,7 +41,7 @@ pub enum Opens {
 }
 
 /// Posts a notification; clicking it brings Sikemux forward on what it is about.
-pub fn post(title: String, body: String, opens: Option<Opens>, cx: &mut Context<Workbench>) {
+pub fn post(title: String, body: String, opens: Option<Opens>, cx: &mut App) {
     follow_clicks(cx);
     let opens = opens.and_then(|opens| serde_json::to_string(&opens).ok());
     #[cfg(target_os = "macos")]
@@ -56,8 +58,8 @@ pub fn post(title: String, body: String, opens: Option<Opens>, cx: &mut Context<
 /// Where a click on a notification goes, with what it opens.
 static CLICKS: OnceLock<mpsc::UnboundedSender<Option<String>>> = OnceLock::new();
 
-/// Brings Sikemux forward on what each clicked notification opens, heard once for every one.
-fn follow_clicks(cx: &mut Context<Workbench>) {
+/// Brings Sikemux forward on what each clicked notification opens, routed via `WindowRegistry`.
+pub(crate) fn follow_clicks(cx: &mut App) {
     if CLICKS.get().is_some() {
         return;
     }
@@ -71,21 +73,25 @@ fn follow_clicks(cx: &mut Context<Workbench>) {
             let _ = clicks.send(Some(clicked.tag.to_string()).filter(|opens| !opens.is_empty()));
         }
     });
-    cx.spawn(async move |bench, cx| {
+    cx.spawn(async move |cx| {
         while let Some(opens) = clicked.recv().await {
-            let shown = bench.update(cx, |bench, cx| {
-                cx.activate(true);
-                match opens.and_then(|opens| {
-                    serde_json::from_str::<serde_json::Value>(&opens)
-                        .and_then(serde_json::from_value)
-                        .ok()
-                }) {
-                    Some(Opens::Agent(agent)) => bench.open_notified(&agent, cx),
-                    None => {}
-                }
+            let parsed = opens.and_then(|opens| {
+                serde_json::from_str::<serde_json::Value>(&opens)
+                    .and_then(serde_json::from_value)
+                    .ok()
             });
-            if shown.is_err() {
-                break;
+            let agent = parsed.map(|Opens::Agent(agent)| agent);
+            let target = cx.update(|cx| {
+                cx.activate(true);
+                let store = AppStore::current(cx)?;
+                store.read(cx).route_target(None, None, agent.as_deref())
+            });
+            let Some((_, handle, bench)) = target else {
+                continue;
+            };
+            let _ = handle.update(cx, |_, window, _| window.activate_window());
+            if let Some(agent) = agent {
+                let _ = bench.update(cx, |bench, cx| bench.open_notified(&agent, cx));
             }
         }
     })
@@ -246,6 +252,43 @@ fn tone() -> Vec<u8> {
     wav
 }
 
+/// Posts what the core said about an agent or a goal, handled once in `AppStore`.
+pub(crate) fn notice_in_store(
+    store: &Entity<AppStore>,
+    title: String,
+    body: String,
+    agent: String,
+    goal: Option<NoticeGoal>,
+    cx: &mut App,
+) {
+    let enabled = store
+        .read(cx)
+        .preferences
+        .as_ref()
+        .is_some_and(|prefs| prefs.agent_notifications);
+    if !enabled {
+        return;
+    }
+    if cx.active_window().is_some() {
+        if goal.is_some() {
+            let target = store.read(cx).focused_or_primary();
+            if let Some((_, _, bench)) = target {
+                let _ = bench.update(cx, |bench, cx| {
+                    bench.notify(
+                        crate::toast::info(t!("{title}: {body}", title = title, body = body)),
+                        cx,
+                    );
+                });
+            }
+        }
+        return;
+    }
+    if let Some(window) = cx.windows().first().copied() {
+        let _ = window.update(cx, |_, window, _| window.request_attention());
+    }
+    post(title, body, Some(Opens::Agent(agent)), cx);
+}
+
 /// Posts what the core said about an agent or a goal, while the person is away from Sikemux and
 /// asked to hear. How a goal moved also shows as a toast while Sikemux is in front.
 pub fn notice(
@@ -294,16 +337,41 @@ pub fn introduce(bench: &Workbench, cx: &mut Context<Workbench>) {
     test(cx);
 }
 
-/// Says once, the first time Sikemux opens onto terminals, tasks or chats that ran on while it
-/// was closed, how to stop them.
-pub fn kept_running(bench: &mut Workbench, cx: &mut Context<Workbench>) {
-    if bench.kept_running_told {
+/// Says once per process, the first time Sikemux opens onto terminals, tasks or chats that ran on
+/// while it was closed, how to stop them.
+pub(crate) fn kept_running_in_store(
+    store: &Entity<AppStore>,
+    bench: &mut Workbench,
+    cx: &mut Context<Workbench>,
+) {
+    let should_show = store.update(cx, |store, _| {
+        if store.kept_running_told {
+            return false;
+        }
+        let (Some(view), Some(preferences)) = (store.this_view(), store.preferences.as_ref())
+        else {
+            return false;
+        };
+        let unshown = !preferences.kept_running_notice_shown;
+        let kept = kept_running_count(view);
+        store.kept_running_told = true;
+        unshown && kept > 0
+    });
+    if !should_show {
         return;
     }
-    let (Some(view), Some(preferences)) = (bench.this_view(), bench.preferences_read()) else {
-        return;
-    };
-    let unshown = !preferences.kept_running_notice_shown;
+    crate::settings::set(bench, PreferenceChange::KeptRunningNoticeShown(true));
+    bench.notify_for::<KeptRunning>(
+        toast::info(t!(
+            "Your terminals and agents kept running while Sikemux was closed. Use Quit and Stop Everything ({keys}) to stop them.",
+            keys = STOP_EVERYTHING_KEYS
+        )),
+        KEPT_RUNNING_SHOWN,
+        cx,
+    );
+}
+
+fn kept_running_count(view: &DeviceView) -> usize {
     let mut shown = HashSet::new();
     let layout = &view.layout;
     let strips = layout
@@ -327,31 +395,25 @@ pub fn kept_running(bench: &mut Workbench, cx: &mut Context<Workbench>) {
     let terminals = running(SessionKind::Terminal)
         .filter(|session| shown.contains(session.id.to_string().as_str()))
         .count();
-    let kept = terminals + running(SessionKind::Task).count() + view.chats.len();
-    bench.kept_running_told = true;
-    if !unshown || kept == 0 {
-        return;
-    }
-    crate::settings::set(bench, PreferenceChange::KeptRunningNoticeShown(true));
-    bench.notify_for::<KeptRunning>(
-        toast::info(t!(
-            "Your terminals and agents kept running while Sikemux was closed. Use Quit and Stop Everything ({keys}) to stop them.",
-            keys = STOP_EVERYTHING_KEYS
-        )),
-        KEPT_RUNNING_SHOWN,
-        cx,
-    );
+    terminals + running(SessionKind::Task).count() + view.chats.len()
 }
 
-struct KeptRunning;
-
 /// Keeps the Dock or launcher icon's badge at the number of things waiting on the person.
-pub fn badge(bench: &mut Workbench) {
-    let count = bench.this_view().map_or(0, |view| view.inbox.needed);
-    if count != std::mem::replace(&mut bench.badge, count) {
+pub(crate) fn badge_in_store(store: &mut AppStore, view: &DeviceView) {
+    let count = view.inbox.needed;
+    if count != std::mem::replace(&mut store.badge, count) {
         show_badge(count);
     }
 }
+
+/// Says once, the first time Sikemux opens onto terminals, tasks or chats that ran on while it
+/// was closed, how to stop them.
+pub fn kept_running(bench: &mut Workbench, cx: &mut Context<Workbench>) {
+    let store = bench.store.clone();
+    kept_running_in_store(&store, bench, cx);
+}
+
+struct KeptRunning;
 
 fn show_badge(count: usize) {
     #[cfg(target_os = "macos")]

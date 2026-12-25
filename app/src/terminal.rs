@@ -1012,7 +1012,7 @@ fn draw(
 fn session_info(bench: &Workbench, id: TermKey) -> Option<&SessionInfo> {
     let view = match bench.terminals.place(id) {
         Place::This => bench.this_view()?,
-        Place::Account(host) => bench.feeds.host(&host)?.view.as_ref()?,
+        Place::Account(host) => bench.feeds.host(&host)?.view.as_deref()?,
     };
     view.sessions
         .iter()

@@ -1753,10 +1753,9 @@ impl Workbench {
     }
 
     /// Reads the limits as the app starts, once the core has listed its agents.
-    pub(crate) fn read_usage_at_start(&mut self) {
+    pub(crate) fn read_usage_at_start(&mut self, cx: &mut gpui_kit::App) {
         let ready = self.preferences().onboarding_complete && !self.launchers().is_empty();
-        if self.usage_wanted && ready {
-            self.usage_wanted = false;
+        if ready && self.store.update(cx, |store, _| store.take_usage_wanted()) {
             self.read_usage();
         }
     }

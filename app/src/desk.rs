@@ -31,7 +31,6 @@ use sikemux_process::sync::Locked;
 use sikemux_view::goals::{AgentDesk, DeskTerminal};
 use tokio::sync::mpsc;
 
-use crate::core::Ask;
 use crate::theme::Tokens;
 use crate::workbench::{Strip, Workbench};
 
@@ -174,7 +173,6 @@ pub fn listen(desks: &Entity<Desks>, window: &mut Window, cx: &mut Context<Workb
     });
     let activation = cx.observe_window_activation(window, |bench, window, cx| {
         if window.is_window_active() {
-            let _ = bench.asks.send(Ask::RegisterWindow);
             crate::agents::limits::window_came_forward(bench, cx);
         }
     });

@@ -130,7 +130,7 @@ fn join_link(link: &str) -> Option<String> {
 /// Linux hands over, brings the window forward. What is handed over while the app is still
 /// opening waits for its window.
 pub fn follow_opened(
-    bench: Entity<Workbench>,
+    store: Entity<crate::store::AppStore>,
     mut opened: tokio::sync::mpsc::UnboundedReceiver<Vec<String>>,
     cx: &mut App,
 ) {
@@ -138,12 +138,16 @@ pub fn follow_opened(
         while let Some(urls) = opened.recv().await {
             let (files, links): (Vec<_>, Vec<_>) =
                 urls.into_iter().partition(|url| url.starts_with("file:"));
-            let paths = files
+            let paths: Vec<PathBuf> = files
                 .iter()
                 .filter_map(|file| Url::parse(file).ok()?.to_file_path().ok())
                 .collect();
-            bench.update(cx, |bench, cx| {
-                let forward = files.is_empty() || !links.is_empty();
+            let forward = files.is_empty() || !links.is_empty();
+            let target = cx.update(|cx| store.read(cx).route_target(None, None, None));
+            let Some((_, _, bench)) = target else {
+                continue;
+            };
+            let _ = bench.update(cx, |bench, cx| {
                 bench.open_handed_paths(paths, cx);
                 for link in links {
                     follow(bench, &link, cx);

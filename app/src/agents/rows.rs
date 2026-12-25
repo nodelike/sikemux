@@ -93,7 +93,7 @@ impl Workbench {
     pub fn asked_at(&self, row: &AgentRow) -> Place {
         let views = std::iter::once((Place::This, &self.feeds.this))
             .chain((self.feeds.hosts()).map(|(host, feed)| (Place::Account(host.clone()), feed)))
-            .filter_map(|(place, feed)| Some((place, feed.view.as_ref()?)));
+            .filter_map(|(place, feed)| Some((place, feed.view.as_deref()?)));
         let lists = |view: &DeviceView| {
             (view.inbox.remote_agents.iter()).any(|worker| worker.shown.agent_id == row.id)
         };
@@ -157,7 +157,7 @@ impl Workbench {
 
     pub fn agent_at(&self, place: &Place, project: &str, id: &str) -> Option<AgentRow> {
         let feed = self.feeds.at(place)?;
-        let view = feed.view.as_ref()?;
+        let view = feed.view.as_deref()?;
         if let Some(mut row) = rows_of(view)
             .find(|row| row.agent_id == id && row.project.as_deref() == Some(project))
             .and_then(|row| agent_row(row, place))
@@ -184,7 +184,7 @@ impl Workbench {
         places()
             .find_map(|place| {
                 let feed = self.feeds.at(&place)?;
-                let mut row = rows_of(feed.view.as_ref()?)
+                let mut row = rows_of(feed.view.as_deref()?)
                     .find(|row| row.agent_id == id)
                     .and_then(|row| agent_row(row, &place))?;
                 row.reachable = self.feeds.reaches(&place);
@@ -230,7 +230,7 @@ impl Workbench {
         let Some(feed) = self.feeds.at(place) else {
             return Vec::new();
         };
-        let Some(view) = feed.view.as_ref() else {
+        let Some(view) = feed.view.as_deref() else {
             return Vec::new();
         };
         let reachable = self.feeds.reaches(place);

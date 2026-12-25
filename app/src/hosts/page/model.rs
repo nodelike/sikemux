@@ -36,7 +36,7 @@ pub struct Listed<'a> {
 
 impl<'a> Listed<'a> {
     pub fn view(&self) -> Option<&'a DeviceView> {
-        self.feed?.view.as_ref()
+        self.feed?.view.as_deref()
     }
 
     pub fn stats(&self) -> Option<&'a HostStats> {
@@ -337,7 +337,7 @@ fn state(feed: Option<&Feed>, reached: bool, alert: Option<&HostAlert>) -> State
             .or(feed.and_then(|feed| feed.away_since));
         return State::Offline { since };
     }
-    let updating = (feed.and_then(|feed| feed.view.as_ref()))
+    let updating = (feed.and_then(|feed| feed.view.as_deref()))
         .and_then(crate::hosts::host_updates)
         .is_some_and(|updates| {
             matches!(

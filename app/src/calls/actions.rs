@@ -22,9 +22,9 @@ use crate::workbench::Workbench;
 impl Workbench {
     /// Each core's view this window holds, with where it is.
     pub(crate) fn views(&self) -> impl Iterator<Item = (Place, &DeviceView)> {
-        let this = (self.feeds.this.view.as_ref()).map(|view| (Place::This, view));
+        let this = (self.feeds.this.view.as_deref()).map(|view| (Place::This, view));
         let hosts = (self.feeds.hosts())
-            .filter_map(|(key, feed)| Some((Place::Account(key.clone()), feed.view.as_ref()?)));
+            .filter_map(|(key, feed)| Some((Place::Account(key.clone()), feed.view.as_deref()?)));
         this.into_iter().chain(hosts)
     }
 
