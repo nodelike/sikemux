@@ -920,7 +920,7 @@ fn page_preview_ready_forces_eager_sync_decode_and_catches_blank_jpeg_frames() {
             }})()"#
         );
         ctx.eval::<(), _>(script.as_str()).unwrap();
-        while ctx.execute_pending_job() {}
+        ctx.drain_jobs().unwrap();
         ctx.eval::<String, _>("__getReport()").unwrap()
     });
     let report: Value = serde_json::from_str(&report_json).unwrap();

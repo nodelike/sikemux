@@ -12,7 +12,7 @@ testing = []
 sikemux-remote = { path = "../sikemux-remote" }
 sikemux-git = { path = "../sikemux-git" }
 notify = "8"
-git2 = { version = "0.21", default-features = false, features = ["vendored-libgit2"] }
+git2 = { version = "0.22", default-features = false, features = ["vendored-libgit2"] }
 sha2 = "0.11"
 hex = "0.4"
 uuid = { version = "1", features = ["v4", "v7"] }
