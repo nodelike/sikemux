@@ -2,6 +2,9 @@
 
 use super::*;
 
+/// The prompt of the film's shells: without the name of the person or of the Mac it films on.
+pub(super) const PROMPT: &str = "PROMPT='%F{6}%1~%f %F{5}❯%f '\n";
+
 /// The throwaway core the film talks to, started by this process so a dev core trusts it.
 pub(super) struct World {
     pub(super) core: Child,
@@ -101,10 +104,7 @@ impl World {
         )?;
         std::fs::write(
             home.join(".zshrc"),
-            format!(
-                "path=({} $path)\nPROMPT='%F{{6}}%1~%f %F{{5}}❯%f '\n",
-                bin.display()
-            ),
+            format!("path=({} $path)\n{PROMPT}", bin.display()),
         )?;
         let ssh: String = args
             .world

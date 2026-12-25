@@ -245,6 +245,15 @@ fn listening(
     }
 }
 
+/// A core notes the name it sent in the folder of the accounts server it sent it to.
+fn sent_its_name(data: &Path) -> bool {
+    std::fs::read_dir(data.join("servers")).is_ok_and(|servers| {
+        servers
+            .flatten()
+            .any(|server| server.path().join("account-host-name").exists())
+    })
+}
+
 /// Renames the core on the account once its first name check has sent the computer's name,
 /// since a rename before that check is taken back.
 fn name_on_account(
@@ -255,7 +264,7 @@ fn name_on_account(
     name: &str,
 ) -> anyhow::Result<()> {
     let started = Instant::now();
-    while !data.join("account-host-name").exists() {
+    while !sent_its_name(data) {
         if started.elapsed() > Duration::from_secs(30) {
             bail!("the core signed in as {name} never sent its own name to the account");
         }
@@ -279,6 +288,7 @@ impl World {
             (self.account.as_mut()).ok_or_else(|| anyhow!("the film is not signed in"))?;
         account.prepare(&home)?;
         let api = account.api.clone();
+        std::fs::write(home.join(".zshrc"), super::world::PROMPT)?;
         let socket = work.join("core.sock");
         let log = std::fs::File::create(work.join("core.log"))?;
         let mut command = super::world::core_command(&self.core_program, &self.work.join("bin"));
