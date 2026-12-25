@@ -445,12 +445,12 @@ fn each_chat_agent_is_offered_once_or_once_per_account_built_in_included_in_a_mo
         ]
     );
     let by_id = |id: &str| offered.iter().find(|launcher| launcher.id == id).unwrap();
-    assert_eq!(by_id("claude:work").label, "Claude · Work");
+    assert_eq!(by_id("claude:work").label, "Claude");
     assert_eq!(
         by_id("claude:work").agent.config_path.as_deref(),
         Some("~/.work")
     );
-    assert_eq!(by_id("codex:cx").label, "Codex · Default");
+    assert_eq!(by_id("codex:cx").label, "Codex");
     assert_eq!(by_id("claude:builtin-claude").agent.config_path, None);
     assert_eq!(by_id("opencode").permission_mode, PermissionMode::Bypass);
     assert_eq!(by_id("grok").permission_mode, PermissionMode::Bypass);
@@ -463,6 +463,137 @@ fn each_chat_agent_is_offered_once_or_once_per_account_built_in_included_in_a_mo
     assert_eq!(
         by_id("opencode").permission_mode,
         PermissionMode::WorkspaceWrite
+    );
+}
+
+#[test]
+fn legacy_custom_profile_names_are_stripped_on_load_and_never_reemitted() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace_json = serde_json::json!({
+        "version": 8,
+        "accounts": {
+            "profiles": [
+                {
+                    "id": "profile-mvbaaojq",
+                    "name": "Kishore Pers",
+                    "provider": "claude",
+                    "accent": "#d97757",
+                    "configPath": "~/.claude-kishore-pers"
+                },
+                {
+                    "id": "profile-1a212e8b79d",
+                    "name": "Kishore Ruby",
+                    "provider": "antigravity",
+                    "accent": "#4285f4",
+                    "configPath": "~/.gemini-kishore-ruby"
+                },
+                {
+                    "id": "profile-1a2a2d37966",
+                    "name": "Vikas",
+                    "provider": "claude",
+                    "accent": "#d97757",
+                    "configPath": "~/.claude-vikas"
+                }
+            ],
+            "selected": {
+                "claude": "profile-1a2a2d37966",
+                "antigravity": "profile-1a212e8b79d"
+            },
+            "smart": true,
+            "projects": {}
+        }
+    });
+    std::fs::write(
+        dir.path().join("workspace.json"),
+        serde_json::to_vec_pretty(&workspace_json).unwrap(),
+    )
+    .unwrap();
+
+    let workspaces = Workspaces::new(Some(dir.path()), None);
+    let book = workspaces.accounts().unwrap().with_built_ins();
+    let forbidden = ["Kishore Pers", "Kishore Ruby", "Vikas"];
+
+    for profile in &book.profiles {
+        assert_eq!(profile.name, profile.canonical_name());
+        for banned in forbidden {
+            assert!(!profile.name.contains(banned));
+        }
+    }
+
+    let signed_out = sikemux_view::agent_accounts::AccountStatus {
+        signed_in: false,
+        ..Default::default()
+    };
+    let claude_pers = book.profile("profile-mvbaaojq").unwrap();
+    assert_eq!(claude_pers.shown_name(Some(&signed_out)), "Claude");
+    assert_eq!(claude_pers.shown_name(None), "Claude");
+
+    let agy_ruby = book.profile("profile-1a212e8b79d").unwrap();
+    assert_eq!(agy_ruby.shown_name(None), "Antigravity");
+
+    let offered = workspaces.offered();
+    workspaces.set_launchers(offered.clone());
+    for launcher in &offered {
+        for banned in forbidden {
+            assert!(
+                !launcher.label.contains(banned),
+                "launcher {} leaked custom profile name: {}",
+                launcher.id,
+                launcher.label
+            );
+        }
+    }
+    for usage_account in workspaces.usage_accounts() {
+        for banned in forbidden {
+            assert!(
+                !usage_account.label.contains(banned),
+                "usage account {} leaked custom profile name: {}",
+                usage_account.launcher,
+                usage_account.label
+            );
+        }
+    }
+
+    let on_disk = std::fs::read_to_string(dir.path().join("workspace.json")).unwrap();
+    for banned in forbidden {
+        assert!(
+            !on_disk.contains(banned),
+            "workspace.json still contained legacy custom profile name {banned}"
+        );
+    }
+
+    // Re-submitting custom profile names via set_accounts or Book::save must strip them too.
+    let mut attempt = book.clone();
+    attempt.save(crate::agent_accounts::Profile {
+        id: "profile-mvbaaojq".into(),
+        name: "Kishore Pers".into(),
+        provider: "claude".into(),
+        accent: "#d97757".into(),
+        executable_path: None,
+        config_path: Some("~/.claude-kishore-pers".into()),
+        environment_keys: Vec::new(),
+    });
+    assert_eq!(attempt.profile("profile-mvbaaojq").unwrap().name, "Claude");
+
+    let mut raw = Book::default();
+    raw.profiles.push(crate::agent_accounts::Profile {
+        id: "profile-1a212e8b79d".into(),
+        name: "Kishore Ruby".into(),
+        provider: "antigravity".into(),
+        accent: "#4285f4".into(),
+        executable_path: None,
+        config_path: Some("~/.gemini-kishore-ruby".into()),
+        environment_keys: Vec::new(),
+    });
+    workspaces.set_accounts(raw).unwrap();
+    assert_eq!(
+        workspaces
+            .accounts()
+            .unwrap()
+            .profile("profile-1a212e8b79d")
+            .unwrap()
+            .name,
+        "Antigravity"
     );
 }
 

@@ -680,6 +680,150 @@ pub(crate) async fn codex_account(
     ))
 }
 
+#[derive(serde::Deserialize)]
+struct AntigravityOAuthEmail {
+    id_token_email: Option<String>,
+    email: Option<String>,
+    token: Option<MaybeNestedEmail>,
+    user: Option<MaybeNestedEmail>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum MaybeNestedEmail {
+    Obj(AntigravityNestedEmail),
+    Other(serde::de::IgnoredAny),
+}
+
+impl MaybeNestedEmail {
+    fn as_obj(&self) -> Option<&AntigravityNestedEmail> {
+        match self {
+            Self::Obj(obj) => Some(obj),
+            Self::Other(_) => None,
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct AntigravityNestedEmail {
+    id_token_email: Option<String>,
+    email: Option<String>,
+}
+
+fn valid_account_email(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 254
+        || trimmed
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return None;
+    }
+    let (local, domain) = trimmed.split_once('@')?;
+    if local.is_empty() || domain.is_empty() || domain.contains('@') || !domain.contains('.') {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+fn antigravity_email_from_log_text(text: &str) -> Option<String> {
+    const MARKERS: [&str; 2] = [
+        "applyAuthResult: email=",
+        "OAuth: authenticated successfully as ",
+    ];
+    let mut found = None;
+    for line in text.lines() {
+        for marker in MARKERS {
+            if let Some((_, rest)) = line.rsplit_once(marker) {
+                let candidate = rest
+                    .split(|ch: char| {
+                        ch.is_whitespace() || matches!(ch, ',' | ')' | ']' | '"' | '\'')
+                    })
+                    .next()
+                    .unwrap_or_default();
+                if let Some(email) = valid_account_email(candidate) {
+                    found = Some(email);
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Reads the signed-in Google email for an Antigravity profile from its local metadata or
+/// recent `agy` CLI logs, without touching credentials or triggering Keychain prompts.
+pub(crate) fn antigravity_email_in(gemini_dir: &Path) -> Option<String> {
+    let token_files = [
+        gemini_dir.join("antigravity-cli/antigravity-oauth-token"),
+        gemini_dir.join("antigravity-acp/antigravity-oauth-token"),
+        gemini_dir.join("antigravity-acp/acp_token.json"),
+    ];
+    for path in token_files {
+        if let Ok(bytes) = std::fs::read(&path) {
+            if let Ok(meta) = serde_json::from_slice::<AntigravityOAuthEmail>(&bytes) {
+                let email = [
+                    meta.id_token_email.as_deref(),
+                    meta.token
+                        .as_ref()
+                        .and_then(MaybeNestedEmail::as_obj)
+                        .and_then(|t| t.id_token_email.as_deref()),
+                    meta.email.as_deref(),
+                    meta.token
+                        .as_ref()
+                        .and_then(MaybeNestedEmail::as_obj)
+                        .and_then(|t| t.email.as_deref()),
+                    meta.user
+                        .as_ref()
+                        .and_then(MaybeNestedEmail::as_obj)
+                        .and_then(|u| u.email.as_deref()),
+                ]
+                .into_iter()
+                .flatten()
+                .find_map(valid_account_email);
+                if email.is_some() {
+                    return email;
+                }
+            }
+        }
+    }
+
+    let cli_dir = gemini_dir.join("antigravity-cli");
+    if let Ok(text) = std::fs::read_to_string(cli_dir.join("cli.log")) {
+        if let Some(email) = antigravity_email_from_log_text(&text) {
+            return Some(email);
+        }
+    }
+
+    let log_dir = cli_dir.join("log");
+    let mut names: Vec<String> = std::fs::read_dir(&log_dir)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| name.starts_with("cli-") && name.ends_with(".log"))
+        .collect();
+    names.sort_unstable_by(|a, b| b.cmp(a));
+    for name in names.into_iter().take(20) {
+        if let Ok(text) = std::fs::read_to_string(log_dir.join(name)) {
+            if let Some(email) = antigravity_email_from_log_text(&text) {
+                return Some(email);
+            }
+        }
+    }
+    None
+}
+
+async fn antigravity_email(config_path: Option<&str>) -> Option<String> {
+    let gemini_dir = match config_path.map(str::trim).filter(|path| !path.is_empty()) {
+        Some(folder) => sikemux_process::paths::account_dir(folder),
+        None => sikemux_process::paths::home()?.join(".gemini"),
+    };
+    tokio::task::spawn_blocking(move || antigravity_email_in(&gemini_dir))
+        .await
+        .ok()
+        .flatten()
+}
+
 async fn ask_account(
     provider: &str,
     program: &Path,
@@ -707,12 +851,20 @@ async fn ask_account(
     }
     let status = check_sign_in(provider, program, config_path, providers).await;
     let account = match &status {
-        AgentStatus::Ready { account } => Ok(AccountStatus {
-            signed_in: true,
-            method: account.clone(),
-            sessions,
-            ..AccountStatus::default()
-        }),
+        AgentStatus::Ready { account } => {
+            let email = if kind == AgentKind::Antigravity && account.as_deref() != Some("apiKey") {
+                antigravity_email(config_path).await
+            } else {
+                None
+            };
+            Ok(AccountStatus {
+                signed_in: true,
+                email,
+                method: account.clone(),
+                sessions,
+                ..AccountStatus::default()
+            })
+        }
         AgentStatus::SignedOut { .. } => Ok(AccountStatus {
             sessions,
             ..AccountStatus::default()

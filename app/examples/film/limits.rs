@@ -84,6 +84,7 @@ pub(super) fn staged(listed: &serde_json::Value) -> anyhow::Result<StagedAccount
             launcher: format!("{}:{id}", account.provider),
             provider: account.provider.clone(),
             label: account.name.clone(),
+            email: account.email.clone(),
             signed_in: account.email.is_some(),
             usage: Some(Usage {
                 provider: account.provider.clone(),

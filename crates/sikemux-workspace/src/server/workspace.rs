@@ -412,6 +412,10 @@ impl Workspaces {
         }
         let pruned = prune_managed_host_mirrors(&mut saved);
         let reconciled = projects::reconcile_worktree_projects(&mut saved);
+        let stripped = saved
+            .accounts
+            .as_mut()
+            .is_some_and(Book::strip_custom_names);
         if saved.version < 8 {
             migrate::populate_project_repos(&mut saved);
         }
@@ -435,7 +439,7 @@ impl Workspaces {
             offers_asking: Mutex::default(),
             offers_read: Mutex::default(),
         };
-        if upgraded || pruned || reconciled {
+        if upgraded || pruned || reconciled || stripped {
             workspaces.file.save(&workspaces.published.locked().saved);
         }
         workspaces
