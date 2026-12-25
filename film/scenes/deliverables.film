@@ -21,13 +21,13 @@ snap hover
 click 943,533
 settle 1
 snap share-asked
-click "Create public link"
+click 860,505
 move 760,560
 hold 1.2
 snap shared
 click 1061,147
 settle 1
-click "Create public link"
+click 860,505
 move 760,160
 hold 1.2
 snap set-shared
