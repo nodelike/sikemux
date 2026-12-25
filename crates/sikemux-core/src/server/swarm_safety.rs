@@ -497,10 +497,26 @@ impl SwarmSafety {
     pub(crate) fn set_spawn_queue_wait_for_test(&self, wait: Duration) {
         self.state.locked().spawn_wait_override = Some(wait);
     }
+
+    pub(crate) fn is_a2a_blocked(&self) -> bool {
+        let state = self.state.locked();
+        state.frozen || state.hard_limit_tripped
+    }
 }
 
 pub(crate) fn is_frozen(core: &Core) -> bool {
     core.swarm_safety().is_frozen()
+}
+
+pub(crate) fn is_a2a_blocked(core: &Core) -> bool {
+    core.swarm_safety().is_a2a_blocked()
+}
+
+#[cfg(test)]
+pub(crate) fn set_a2a_block_for_test(core: &Core, frozen: bool, hard_limit_tripped: bool) {
+    let mut state = core.swarm_safety().state.locked();
+    state.frozen = frozen;
+    state.hard_limit_tripped = hard_limit_tripped;
 }
 
 pub(crate) fn check_not_frozen(core: &Core) -> Result<(), String> {

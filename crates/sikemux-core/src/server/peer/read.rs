@@ -286,7 +286,7 @@ async fn read_once(
                         let _ = answer.send(Err(reason));
                     }
                 }
-                Some(PeerHear::Ack { .. }) => {}
+                Some(PeerHear::Ack { .. } | PeerHear::AgentMessageAck { .. }) => {}
             },
             Some(asking) = asked.recv() => {
                 next_id += 1;

@@ -45,6 +45,11 @@ const MAX_CHAT_ASKS: usize = 10;
 const MAX_EDIT_PATHS: usize = 6;
 const ALLOW_OPTION: &str = "allow";
 const DECLINE_OPTION: &str = "decline";
+const TEAMMATE_A2A_SUBPREFIX: &str = "a2a:";
+const A2A_ALLOW_CHIEF_OPTION: &str = "a2a_allow_chief";
+const A2A_ALLOW_PULL_ONLY_OPTION: &str = "a2a_allow_pull_only";
+const A2A_ALLOW_WORKERS_OPTION: &str = "a2a_allow_workers";
+const A2A_DECLINE_OPTION: &str = "a2a_decline";
 
 const PROMPT: &str = r#"An AI agent working for a teammate of the person you work for asks about a task on their shared board. Below are the task and the newest words of the agent working on it. Answer the question from those only, in at most a few short sentences of plain text. When they don't answer it, say so; never guess. Never pass on a password, key or token.
 
@@ -67,15 +72,64 @@ pub(crate) struct Asker {
     pub agent_cli: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum A2ATargetScope {
+    /// Default posture: only `@Chief` may be woken or addressed by peer agents.
+    #[default]
+    ChiefOnly,
+    /// Opt-in: `@Chief` and active project workers in the bound project.
+    ProjectWorkers,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "status")]
+pub(crate) enum A2ATrustState {
+    #[default]
+    Pending,
+    Allowed {
+        #[serde(default)]
+        targets: A2ATargetScope,
+        /// Per-peer downgrade toggle: queue inbound messages without auto-waking `@Chief`.
+        #[serde(default)]
+        pull_only: bool,
+    },
+    Paused,
+    Revoked,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct A2ATrustRecord {
+    pub(crate) scope_id: String,
+    pub(crate) org: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) org_slug: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) federation_id: Option<String>,
+    pub(crate) member: String,
+    pub(crate) name: String,
+    #[serde(default)]
+    pub(crate) state: A2ATrustState,
+    #[serde(default)]
+    pub(crate) updated_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) first_message_preview: Option<String>,
+}
+
 #[derive(Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Kept {
     /// By project.
     #[serde(default)]
     stopped: BTreeMap<String, Stopped>,
-    /// Global per-teammate trust keyed by `"{org}|{member}"`.
+    /// Global per-teammate read-only trust keyed by `"{org}|{member}"`.
     #[serde(default)]
     trust: BTreeMap<String, TrustRecord>,
+    /// Separate per-teammate A2A trust keyed by `"{scope_id}|{member}"` (`org_id` for same-org,
+    /// `federation_id` for cross-org). Never inherited from read-only `trust`.
+    #[serde(default)]
+    a2a_trust: BTreeMap<String, A2ATrustRecord>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -101,7 +155,21 @@ fn trust_call_key(org: &str, member: &str) -> String {
 }
 
 fn parse_trust_call_key(key: &str) -> Option<(&str, &str)> {
-    key.strip_prefix(TEAMMATE_TRUST)?.split_once('|')
+    let rest = key.strip_prefix(TEAMMATE_TRUST)?;
+    if rest.starts_with(TEAMMATE_A2A_SUBPREFIX) {
+        return None;
+    }
+    rest.split_once('|')
+}
+
+fn a2a_trust_call_key(scope_id: &str, member: &str) -> String {
+    format!("{TEAMMATE_TRUST}{TEAMMATE_A2A_SUBPREFIX}{scope_id}|{member}")
+}
+
+fn parse_a2a_trust_call_key(key: &str) -> Option<(&str, &str)> {
+    key.strip_prefix(TEAMMATE_TRUST)?
+        .strip_prefix(TEAMMATE_A2A_SUBPREFIX)?
+        .split_once('|')
 }
 
 fn first_name(name: &str) -> &str {
@@ -184,6 +252,153 @@ impl Teammates {
         kept.trust
             .get(&trust_key(org, member))
             .is_some_and(|record| record.state == TeammateTrustState::Allowed)
+    }
+
+    /// Returns the separate A2A trust posture for `(scope_id, member)`.
+    /// Intentionally never inherits read-only `agent_read` trust from `kept.trust`.
+    #[allow(dead_code)]
+    pub(crate) fn a2a_trust(&self, scope_id: &str, member: &str) -> A2ATrustState {
+        let kept = self.kept.locked();
+        kept.a2a_trust
+            .get(&trust_key(scope_id, member))
+            .map_or(A2ATrustState::Pending, |record| record.state)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn ensure_a2a_pending(
+        &self,
+        scope_id: &str,
+        org: &str,
+        org_slug: Option<&str>,
+        federation_id: Option<&str>,
+        member: &str,
+        name: &str,
+        preview: &str,
+        now: u64,
+    ) -> A2ATrustState {
+        let (state, save) = {
+            let mut kept = self.kept.locked();
+            let key = trust_key(scope_id, member);
+            if let Some(record) = kept.a2a_trust.get_mut(&key) {
+                let mut changed = false;
+                if !name.is_empty() && record.name != name {
+                    record.name = name.to_owned();
+                    changed = true;
+                }
+                if org_slug.is_some() && record.org_slug.as_deref() != org_slug {
+                    record.org_slug = org_slug.map(str::to_owned);
+                    changed = true;
+                }
+                let state = record.state;
+                let save = changed.then(|| self.file.prepare(&*kept)).flatten();
+                (state, save)
+            } else {
+                let headline = sikemux_fold::first_words(preview);
+                kept.a2a_trust.insert(
+                    key,
+                    A2ATrustRecord {
+                        scope_id: scope_id.to_owned(),
+                        org: org.to_owned(),
+                        org_slug: org_slug.map(str::to_owned),
+                        federation_id: federation_id.map(str::to_owned),
+                        member: member.to_owned(),
+                        name: if name.is_empty() {
+                            "Teammate".to_owned()
+                        } else {
+                            name.to_owned()
+                        },
+                        state: A2ATrustState::Pending,
+                        updated_at: now,
+                        first_message_preview: (!headline.is_empty()).then_some(headline),
+                    },
+                );
+                (A2ATrustState::Pending, self.file.prepare(&*kept))
+            }
+        };
+        if let Some(save) = save {
+            save.write_blocking();
+        }
+        state
+    }
+
+    pub(crate) fn set_a2a_trust(
+        &self,
+        scope_id: &str,
+        member: &str,
+        org: Option<&str>,
+        name: Option<&str>,
+        state: A2ATrustState,
+        now: u64,
+    ) {
+        let save = {
+            let mut kept = self.kept.locked();
+            let key = trust_key(scope_id, member);
+            if let Some(record) = kept.a2a_trust.get_mut(&key) {
+                record.state = state;
+                record.updated_at = now;
+                if let Some(name) = name.filter(|n| !n.is_empty()) {
+                    record.name = name.to_owned();
+                }
+                if state != A2ATrustState::Pending {
+                    record.first_message_preview = None;
+                }
+            } else {
+                let federation_id = org.filter(|o| *o != scope_id).map(|_| scope_id.to_owned());
+                kept.a2a_trust.insert(
+                    key,
+                    A2ATrustRecord {
+                        scope_id: scope_id.to_owned(),
+                        org: org.unwrap_or(scope_id).to_owned(),
+                        org_slug: None,
+                        federation_id,
+                        member: member.to_owned(),
+                        name: name.unwrap_or("Teammate").to_owned(),
+                        state,
+                        updated_at: now,
+                        first_message_preview: None,
+                    },
+                );
+            }
+            self.file.prepare(&*kept)
+        };
+        if let Some(save) = save {
+            save.write_blocking();
+        }
+    }
+
+    /// Toggles the per-peer `pull_only` downgrade on an already-allowed A2A peer.
+    #[allow(dead_code)]
+    pub(crate) fn set_a2a_pull_only(
+        &self,
+        scope_id: &str,
+        member: &str,
+        pull_only: bool,
+        now: u64,
+    ) -> bool {
+        let (updated, save) = {
+            let mut kept = self.kept.locked();
+            let key = trust_key(scope_id, member);
+            if let Some(record) = kept.a2a_trust.get_mut(&key) {
+                if let A2ATrustState::Allowed { targets, .. } = record.state {
+                    record.state = A2ATrustState::Allowed { targets, pull_only };
+                    record.updated_at = now;
+                    (true, self.file.prepare(&*kept))
+                } else {
+                    (false, None)
+                }
+            } else {
+                (false, None)
+            }
+        };
+        if let Some(save) = save {
+            save.write_blocking();
+        }
+        updated
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn revoke_a2a(&self, scope_id: &str, member: &str, now: u64) {
+        self.set_a2a_trust(scope_id, member, None, None, A2ATrustState::Revoked, now);
     }
 
     #[cfg(test)]
@@ -1376,9 +1591,123 @@ pub(crate) fn sync_all_chat_asks(core: &Core) {
     }
 }
 
+/// Raises a dedicated Story Deck trust card for first-contact agent-to-agent coordination.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn ensure_a2a_trust_call(
+    core: &Core,
+    project: &str,
+    scope_id: &str,
+    org_label: &str,
+    is_cross_org: bool,
+    member: &str,
+    member_name: &str,
+    from_agent: &str,
+    preview: &str,
+) {
+    let key = a2a_trust_call_key(scope_id, member);
+    if !person_calls::open_keyed_all(core, &key).is_empty() {
+        return;
+    }
+    let first = first_name(member_name);
+    let scope_text = if is_cross_org {
+        format!("partner org {org_label}")
+    } else {
+        org_label.to_owned()
+    };
+    let excerpt = sikemux_fold::first_words(preview);
+    let preview_line = if excerpt.is_empty() {
+        String::new()
+    } else {
+        format!(" First message: \"{excerpt}\"")
+    };
+    let raise = Raise {
+        project: project.to_owned(),
+        asker: CallAsker {
+            agent_id: String::new(),
+            name: "Sikemux".to_owned(),
+            cli: "sikemux".to_owned(),
+            chief: false,
+        },
+        question: format!("Allow {member_name}'s agents to message @Chief?"),
+        context: Some(format!(
+            "@{from_agent} ({member_name}, {scope_text}) wants to coordinate with your @Chief on this project. Replies run inside the Internal-only sandbox (no Vault, personal memory, cross-project reads, or Production actions).{preview_line}"
+        )),
+        options: vec![
+            CallOption {
+                id: A2A_ALLOW_CHIEF_OPTION.to_owned(),
+                label: format!("Allow {first} (@Chief only)"),
+                detail: Some("Wake @Chief inside the Internal-only sandbox (default)".to_owned()),
+                picture: None,
+            },
+            CallOption {
+                id: A2A_ALLOW_PULL_ONLY_OPTION.to_owned(),
+                label: format!("Allow {first} (pull-only)"),
+                detail: Some("Queue messages without auto-waking @Chief".to_owned()),
+                picture: None,
+            },
+            CallOption {
+                id: A2A_ALLOW_WORKERS_OPTION.to_owned(),
+                label: format!("Allow {first} (@Chief + project workers)"),
+                detail: Some("Let peer agents coordinate with workers in this project".to_owned()),
+                picture: None,
+            },
+            CallOption {
+                id: A2A_DECLINE_OPTION.to_owned(),
+                label: "Decline".to_owned(),
+                detail: Some("Revoke agent-to-agent messages from this peer".to_owned()),
+                picture: None,
+            },
+        ],
+        pick: Some(A2A_ALLOW_CHIEF_OPTION.to_owned()),
+        against: None,
+        evidence: Vec::new(),
+        action: None,
+        brief: None,
+        place: None,
+        key: Some(key),
+        yes: None,
+    };
+    if let Err(problem) = person_calls::raise(core, raise) {
+        eprintln!("sikemux core: an A2A trust request was not put to the person: {problem}");
+    }
+}
+
 /// The person allowed or declined a teammate's first ask request from Story Deck.
 pub(crate) fn trust_call_answered(core: &Arc<Core>, call: &PersonCall, key: &str) {
     person_calls::set_outcome(core, &call.id, ended_call(CallResult::Heard));
+    if let Some((scope_id, member)) = parse_a2a_trust_call_key(key) {
+        let next_state = match call
+            .answer
+            .as_ref()
+            .and_then(|answer| answer.option.as_deref())
+        {
+            Some(A2A_ALLOW_CHIEF_OPTION) => A2ATrustState::Allowed {
+                targets: A2ATargetScope::ChiefOnly,
+                pull_only: false,
+            },
+            Some(A2A_ALLOW_PULL_ONLY_OPTION) => A2ATrustState::Allowed {
+                targets: A2ATargetScope::ChiefOnly,
+                pull_only: true,
+            },
+            Some(A2A_ALLOW_WORKERS_OPTION) => A2ATrustState::Allowed {
+                targets: A2ATargetScope::ProjectWorkers,
+                pull_only: false,
+            },
+            Some(A2A_DECLINE_OPTION) => A2ATrustState::Revoked,
+            _ => return,
+        };
+        core.harness().mailbox.asks.teammates.set_a2a_trust(
+            scope_id,
+            member,
+            None,
+            None,
+            next_state,
+            epoch_ms(),
+        );
+        super::peer::changed(core);
+        core.changed(What::Read(Topic::Boards));
+        return;
+    }
     let Some((org, member)) = parse_trust_call_key(key) else {
         return;
     };

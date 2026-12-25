@@ -756,7 +756,11 @@ pub(crate) fn resolve_teammate(core: &Core, folder: &str, named: &str) -> Teamma
     let Some(&tm) = matched.first() else {
         return TeammateLookup::NotFound;
     };
-    if tm.status == TeammateStatus::NotSharing {
+    let copies: Vec<Copy> = copies_of(core, folder)
+        .into_iter()
+        .filter(|copy| copy.person.member == tm.person.member)
+        .collect();
+    if tm.status == TeammateStatus::NotSharing || (tm.shared_keys.is_empty() && copies.is_empty()) {
         let org = if tm.org_name.is_empty() {
             "your org".to_owned()
         } else {
@@ -767,10 +771,6 @@ pub(crate) fn resolve_teammate(core: &Core, folder: &str, named: &str) -> Teamma
             tm.person.name
         ));
     }
-    let copies: Vec<Copy> = copies_of(core, folder)
-        .into_iter()
-        .filter(|copy| copy.person.member == tm.person.member)
-        .collect();
     if let Some(id) = task_id {
         let mut best_task: Option<TeammateTaskTarget> = None;
         for copy in &copies {
@@ -845,8 +845,8 @@ pub(crate) fn resolve_teammate(core: &Core, folder: &str, named: &str) -> Teamma
         });
         let heard = copy.map_or(0, |c| c.heard);
         (
-            connected,
             tier,
+            connected,
             has_active,
             has_chief,
             heard,

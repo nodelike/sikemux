@@ -12,9 +12,9 @@ use std::time::Duration;
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use sikemux_accounts::peer::{
-    ForwardedAskAction, ForwardedAskPayload, ForwardedAskReplyPayload, ForwardedPageBlob,
-    ForwardedPictureBlob, GiveItemKind, GiveItemPayload, PeerHear, PeerSay, WorkRequestMode,
-    WorkRequestPayload, WorkStatusPayload, PEER_ALPN,
+    AgentDeliveryStatus, ForwardedAskAction, ForwardedAskPayload, ForwardedAskReplyPayload,
+    ForwardedPageBlob, ForwardedPictureBlob, GiveItemKind, GiveItemPayload, PeerAgentMessage,
+    PeerHear, PeerSay, WorkRequestMode, WorkRequestPayload, WorkStatusPayload, PEER_ALPN,
 };
 use sikemux_calls::baton::{BatonResumed, ResumeBatonParams};
 use sikemux_calls::harness::{PageSender, ReceivedKind};
@@ -72,6 +72,7 @@ pub(crate) enum QueuedKind {
     CancelGivenItem { item_id: String },
     WorkRequest { request: Box<WorkRequestPayload> },
     WorkStatus { status: Box<WorkStatusPayload> },
+    AgentMessage { message: Box<PeerAgentMessage> },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -358,6 +359,7 @@ impl Outbox {
                         QueuedKind::ForwardAsk { .. }
                             | QueuedKind::GiveItem { .. }
                             | QueuedKind::WorkRequest { .. }
+                            | QueuedKind::AgentMessage { .. }
                     )
             })
             .count()
@@ -432,6 +434,30 @@ pub(crate) async fn send_frame_to_host(
         Ok(PeerHear::Ack {
             ok: false, reason, ..
         }) => SendOutcome::Refused(reason.unwrap_or_else(|| "refused by teammate's host".into())),
+        Ok(PeerHear::AgentMessageAck {
+            status: AgentDeliveryStatus::Delivered | AgentDeliveryStatus::QueuedPullOnly,
+            ..
+        }) => SendOutcome::Delivered,
+        Ok(PeerHear::AgentMessageAck {
+            status: AgentDeliveryStatus::PendingTrust,
+            reason,
+            ..
+        }) => SendOutcome::Refused(format!(
+            "Waiting for {}",
+            reason.unwrap_or_else(|| "teammate A2A trust approval".into())
+        )),
+        Ok(PeerHear::AgentMessageAck {
+            status: AgentDeliveryStatus::HostBusy | AgentDeliveryStatus::RateLimited,
+            ..
+        }) => SendOutcome::Unreachable,
+        Ok(PeerHear::AgentMessageAck {
+            status:
+                AgentDeliveryStatus::CapReached
+                | AgentDeliveryStatus::Revoked
+                | AgentDeliveryStatus::Rejected,
+            reason,
+            ..
+        }) => SendOutcome::Refused(reason.unwrap_or_else(|| "A2A message refused".into())),
         Ok(PeerHear::Refused { reason }) => SendOutcome::Refused(reason),
         Ok(PeerHear::Gone) => SendOutcome::Refused("teammate is no longer sharing this org".into()),
         Ok(_) => {
@@ -511,6 +537,24 @@ pub(crate) async fn flush_outbox(core: &Arc<Core>, org: Option<&str>, member: Op
                     }
                 }
                 PeerSay::WorkStatus { id: seq, status }
+            }
+            QueuedKind::AgentMessage { message } => {
+                let mut scrubbed = message.clone();
+                match crate::server::peer_a2a::scrub_outbound_a2a_body(&scrubbed.body, None) {
+                    Ok(body) => scrubbed.body = body,
+                    Err(reason) => {
+                        eprintln!(
+                            "sikemux core: blocked outbound A2A message {} via DLP: {reason}",
+                            scrubbed.message_id
+                        );
+                        core.peer().outbox.remove_by_id(&entry.id);
+                        continue;
+                    }
+                }
+                PeerSay::AgentMessage {
+                    id: seq,
+                    message: scrubbed,
+                }
             }
         };
         match try_deliver_to_member(core, &entry.org, &entry.member, &entry.hosts, &frame).await {

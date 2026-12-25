@@ -1345,3 +1345,127 @@ async fn shared_board_carries_safe_task_details_and_scrubs_secrets() {
     assert_eq!(secret_row.result, None, "secret result must be scrubbed");
     assert_eq!(secret_row.group.as_deref(), Some("Ops"));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn decision_1092_bare_teammate_prefers_workspace_match_even_when_unrelated_project_connected()
+{
+    let (core, _dir, folder, _pid, org_id, sales_key, _ai_key, miq_key) =
+        setup_fernhill_polyrepo_with_vikas("marketingiq").await;
+
+    let vikas = Teammate {
+        member: "member-vikas".into(),
+        name: "Vikas".into(),
+        picture: None,
+        you: false,
+    };
+    let now = epoch_ms();
+    // Unrelated project sales-academy-web is CONNECTED with fresher board copy, while
+    // workspace-matched marketingiq-web is temporarily disconnected. Decision #1092 requires
+    // respecting project binding rather than silently routing to an unrelated connected project.
+    core.peer().keep_board_for_test(
+        None,
+        org_id.clone(),
+        vikas.clone(),
+        sales_key.clone(),
+        now + 10_000,
+        SharedBoard {
+            tasks: vec![],
+            decisions: vec![],
+            active: vec![SharedAgentIntent {
+                agent: "Chief".into(),
+                title: Some("Sales Academy work".into()),
+                intent: Some("Sales Academy work".into()),
+                paths: vec![],
+                repo: Some("sales-academy-web".into()),
+            }],
+            batons: vec![],
+        },
+    );
+    core.peer().keep_board_for_test(
+        None,
+        org_id.clone(),
+        vikas,
+        miq_key.clone(),
+        now,
+        SharedBoard {
+            tasks: vec![],
+            decisions: vec![],
+            active: vec![SharedAgentIntent {
+                agent: "Chief".into(),
+                title: Some("MarketingIQ work".into()),
+                intent: Some("MarketingIQ work".into()),
+                paths: vec![],
+                repo: Some("marketingiq-web".into()),
+            }],
+            batons: vec![],
+        },
+    );
+
+    let host = "b9d7cda84ff7710e77b54e15cc286eb171b38a55a57850be2827fb690a89755f";
+    attach_mock_session(
+        &core,
+        &org_id,
+        host,
+        &sales_key,
+        "member-vikas",
+        true,
+        |_| {},
+    );
+    attach_mock_session(
+        &core,
+        &org_id,
+        host,
+        &miq_key,
+        "member-vikas",
+        false,
+        |_| {},
+    );
+
+    let TeammateLookup::Board(target) = resolve_teammate(&core, &folder, "Vikas") else {
+        panic!("expected workspace-matched marketingiq-web even while disconnected");
+    };
+    assert_eq!(target.project_key, miq_key);
+    assert_eq!(target.repo.as_deref(), Some("marketingiq-web"));
+
+    // Org teammate who has a connected host on another repo, but zero overlapping shared repos
+    // with this project, must return a clear binding error instead of routing to an empty key.
+    let unrelated_key = shares::key("bitbucket.org/fernhill/unrelated-repo");
+    core.peer().set_registry_for_test(ShareRegistry {
+        orgs: vec![OrgShareList {
+            org: org_id.clone(),
+            members: vec![
+                ShareMember {
+                    id: "member-kishore".into(),
+                    name: "Kishore".into(),
+                    image_url: None,
+                    you: true,
+                    online: Some(true),
+                },
+                ShareMember {
+                    id: "member-maya".into(),
+                    name: "Maya Patel".into(),
+                    image_url: None,
+                    you: false,
+                    online: Some(true),
+                },
+            ],
+            shares: vec![SharedProject {
+                project: unrelated_key,
+                member: "member-maya".into(),
+                host: host.into(),
+            }],
+            mine: vec![],
+            allowed_repos: None,
+            pending_repo_requests: None,
+        }],
+    });
+    match resolve_teammate(&core, &folder, "Maya") {
+        TeammateLookup::Error(msg) => {
+            assert!(
+                msg.contains("hasn't shared any overlapping repositories"),
+                "unexpected error: {msg}"
+            );
+        }
+        _ => panic!("expected clear overlapping-repository error for unshared teammate"),
+    }
+}

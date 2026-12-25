@@ -705,6 +705,12 @@ async fn dispatch(
         ));
     }
     if let Some(agent_id) = request.agent_id.as_deref() {
+        core.space().taint().check_external_chat_tool(
+            agent_id,
+            &request.project,
+            &request.method,
+            &request.params,
+        )?;
         check_egress_taint(core, agent_id, &request.method, &request.params)?;
     }
     super::evidence_gate::check_harness_gate(
@@ -1590,6 +1596,11 @@ pub(super) fn handing(
         for agent in &reached {
             core.names().mark_for_person(agent, mark);
         }
+    }
+    // Propagate active external A2A ChatTaint to any child spawned or messaged during a tainted turn
+    // so an agent can never escape the Internal-only sandbox via delegation.
+    for agent in &reached {
+        core.space().taint().inherit_external_chat(from, agent);
     }
     answer
 }

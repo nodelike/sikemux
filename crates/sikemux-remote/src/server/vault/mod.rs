@@ -24,7 +24,7 @@ mod hosts;
 mod local;
 pub mod org;
 pub mod personal;
-mod seal;
+pub(crate) mod seal;
 pub mod shown;
 mod sync;
 mod trust;
