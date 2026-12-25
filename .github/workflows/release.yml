@@ -1386,7 +1386,16 @@ jobs:
   # release's crashes from these files, so they go before the release does.
   sentry:
     name: Send the symbols to Sentry
-    needs: [plan, mac-orchestrate, build, linux-core, build-linux, build-host, build-browserd]
+    needs:
+      [
+        plan,
+        mac-orchestrate,
+        build,
+        linux-core,
+        build-linux,
+        build-host,
+        build-browserd,
+      ]
     if: >-
       always() && !cancelled() && needs.plan.result == 'success' &&
       (needs.mac-orchestrate.result == 'success' || needs.build.result == 'success') &&
