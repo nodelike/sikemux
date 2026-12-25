@@ -11,8 +11,8 @@ use gpui_kit::component::menu::PopupMenuItem;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
-    div, img, px, AppContext, Context, Entity, Image, InteractiveElement, IntoElement,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
+    div, img, px, App, AppContext, Context, Div, Entity, FontWeight, Image, InteractiveElement,
+    IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
 };
 use sikemux_calls::agent_accounts::Account as AgentAccount;
 use sikemux_calls::agent_accounts::AccountUsage;
@@ -46,7 +46,7 @@ use sikemux_view::agent_catalog::AgentKind;
 use crate::core::{typed_call, Asks, Target};
 use crate::hosts::Place;
 use crate::theme;
-use crate::theme::{SPACE_2, TEXT_3XS_H};
+use crate::theme::{Tokens, SPACE_2, TEXT_3XS, TEXT_3XS_H};
 use crate::workbench::Workbench;
 use sikemux_view::agent_accounts::BUILT_IN;
 
@@ -287,6 +287,95 @@ pub fn face(picture: Arc<Image>, provider: &str, size: f32, cx: &gpui_kit::App) 
                         .child(crate::ui::mark(provider, disc - 1., cx)),
                 ),
         )
+}
+
+/// What an account is called, and the email or organisation that tells it from another of
+/// the same name. A signed-out account has only its name.
+pub fn who(bench: &Workbench, place: &Place, profile: &Profile) -> (String, Option<String>) {
+    let status = status_on(bench, place, profile).and_then(|status| status.as_ref().ok());
+    let name = profile.shown_name(status);
+    // Grok's email comes only with its plan usage.
+    let read = || match place {
+        Place::This => usage(bench, profile)?.email.clone(),
+        Place::Account(_) => None,
+    };
+    let email = status.and_then(|status| status.email.clone()).or_else(read);
+    if name.contains('@') {
+        return (profile.canonical_name(), email.or(Some(name)));
+    }
+    let organization = status
+        .and_then(|status| status.organization.clone())
+        .filter(|organization| *organization != name);
+    (name, email.or(organization))
+}
+
+/// `who` on one line, with most of the email hidden.
+pub fn who_line(name: &str, detail: Option<&str>, size: f32, cx: &App) -> Div {
+    let t = Tokens::get(cx);
+    let part = |text: String| crate::ui::text(text, size, FontWeight::NORMAL);
+    let detail = detail.map(|detail| match detail.contains('@') {
+        true => masked_email(detail, size, cx),
+        false => part(detail.to_owned()).min_w_0().truncate(),
+    });
+    div()
+        .min_w_0()
+        .flex()
+        .items_baseline()
+        .overflow_hidden()
+        .child(part(name.to_owned()).flex_none())
+        .when_some(detail, |line, detail| {
+            line.child(
+                part("·".into())
+                    .flex_none()
+                    .mx(px(4.))
+                    .text_color(t.icon_quiet),
+            )
+            .child(detail.text_color(t.text_secondary))
+        })
+}
+
+/// `who` in words, for menus and screen readers.
+pub fn who_said(name: &str, detail: Option<&str>) -> String {
+    match detail {
+        Some(mail) if mail.contains('@') => {
+            let (start, end) = masked(mail);
+            format!("{name} {start}•••{end}")
+        }
+        Some(detail) => format!("{name} {detail}"),
+        None => name.to_owned(),
+    }
+}
+
+/// An email with most of it hidden.
+pub fn masked_email(mail: &str, size: f32, cx: &App) -> Div {
+    let part = |text: String| crate::ui::text(text, size, FontWeight::NORMAL);
+    let (start, end) = masked(mail);
+    div()
+        .min_w_0()
+        .flex()
+        .items_baseline()
+        .overflow_hidden()
+        .child(part(start).flex_none())
+        .child(
+            crate::ui::text("•••", TEXT_3XS, FontWeight::NORMAL)
+                .flex_none()
+                .mx(px(1.))
+                .text_color(Tokens::get(cx).text_tertiary),
+        )
+        .child(part(end).min_w_0().truncate())
+}
+
+/// An email cut to what tells accounts apart: `vik` and `s@gmail.com`.
+pub fn masked(mail: &str) -> (String, String) {
+    let (local, domain) = mail.split_once('@').unwrap_or((mail, ""));
+    let letters: Vec<char> = local.chars().collect();
+    let start = letters.iter().take(3.min(letters.len() / 2)).collect();
+    let last = letters.last().filter(|_| letters.len() > 4);
+    let end = last.into_iter().collect::<String>();
+    match domain {
+        "" => (start, end),
+        domain => (start, format!("{end}@{domain}")),
+    }
 }
 
 /// The account of `provider` a chat names by `label`, the name it is shown by.
