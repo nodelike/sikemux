@@ -47,11 +47,11 @@ impl Words {
     }
 
     pub(super) fn find(&self, item: &WorkItem) -> bool {
-        let with = parts::with_words(&item.with().0);
+        let with = item.with().map(|(with, _)| parts::with_words(&with));
         let said = [
             Some(item.title.as_str()),
             Some(parts::state_label(item)),
-            Some(&with),
+            with.as_deref(),
             Some(&item.line),
             item.owner_agent.as_deref(),
             item.group.as_deref(),

@@ -31,11 +31,12 @@ pub(super) fn state_words(state: WorkState) -> &'static str {
     }
 }
 
-/// What a row's State column says.
+/// What a row says of its state, snoozed and dropped Work included.
 pub(super) fn state_label(item: &WorkItem) -> &'static str {
-    match item.dropped {
-        Some(_) => t!("Dropped"),
-        None => state_words(item.state),
+    match (item.snoozed_until, &item.dropped) {
+        (Some(_), _) => t!("Snoozed"),
+        (_, Some(_)) => t!("Dropped"),
+        _ => state_words(item.state),
     }
 }
 
@@ -55,9 +56,9 @@ pub(super) fn state_color(state: WorkState, t: &Tokens) -> Hsla {
 pub(super) fn state_text_color(state: WorkState, t: &Tokens) -> Hsla {
     match state {
         WorkState::NeedsYou | WorkState::BlockedExternal => state_color(state, t),
-        WorkState::Watching => t.text_secondary,
-        WorkState::Paused => t.text_tertiary,
-        _ => t.text_primary,
+        WorkState::WithOthers | WorkState::Watching => t.text_secondary,
+        WorkState::Paused | WorkState::Done => t.text_tertiary,
+        WorkState::Running => t.text_primary,
     }
 }
 
@@ -80,7 +81,7 @@ pub(super) fn state_mark(state: WorkState, size: f32, cx: &App) -> AnyElement {
                 .into_any_element();
         }
         WorkState::Running => Icon::CircleMoving,
-        WorkState::WithOthers => Icon::HandOff,
+        WorkState::WithOthers => Icon::Hourglass,
         WorkState::BlockedExternal => Icon::CircleSlash,
         WorkState::Watching => Icon::Eye,
         WorkState::Paused => Icon::Pause,
@@ -93,16 +94,11 @@ pub(super) fn state_mark(state: WorkState, size: f32, cx: &App) -> AnyElement {
 pub(super) fn state_pill(item: &WorkItem, cx: &App) -> Div {
     let t = Tokens::get(cx);
     let color = state_color(item.state, t);
-    let words = match (item.snoozed_until, &item.dropped) {
-        (Some(_), _) => t!("Snoozed"),
-        (_, Some(_)) => t!("Dropped"),
-        _ => state_words(item.state),
-    };
     pill()
         .bg(color.opacity(0.14))
         .text_color(color)
         .child(div().size(px(6.)).rounded_full().bg(color))
-        .child(words)
+        .child(state_label(item))
 }
 
 /// Said only when a yes changes something outside: Internal Work wears nothing.
@@ -129,7 +125,10 @@ pub(super) fn holder_words(holder: &Holder) -> String {
 pub(super) fn with_words(with: &With) -> String {
     match with {
         With::Holder(holder) => holder_words(holder),
-        With::Outside { label, .. } => label.clone(),
+        With::Outside { label, .. } | With::Check { label, .. } | With::Work(label) => {
+            label.clone()
+        }
+        With::Nobody => t!("No owner").to_owned(),
     }
 }
 
@@ -156,22 +155,22 @@ pub(super) fn face(holder: &Holder, size: f32, me: &Me, cx: &App) -> Div {
     }
 }
 
-/// Who has a Work right now, outside parties drawn by their own mark.
+/// Who has a Work right now, or the mark of what it waits for.
 pub(super) fn with_face(with: &With, size: f32, me: &Me, cx: &App) -> Div {
     let t = Tokens::get(cx);
-    match with {
-        With::Holder(holder) => face(holder, size, me, cx),
-        With::Outside { hint, .. } => {
-            let glyph = (hint.as_deref())
-                .and_then(|hint| Icon::named(&hint.to_lowercase()))
-                .unwrap_or(Icon::Globe);
-            disc(size, t)
-                .bg(t.surface_raised)
-                .border_1()
-                .border_color(t.line)
-                .child(ui::picture(glyph, size * 0.58, t.text_secondary))
-        }
-    }
+    let brand = |hint: &Option<String>| Icon::named(&hint.as_deref()?.to_lowercase());
+    let glyph = match with {
+        With::Holder(holder) => return face(holder, size, me, cx),
+        With::Outside { hint, .. } => brand(hint).unwrap_or(Icon::Globe),
+        With::Check { hint, .. } => brand(hint).unwrap_or(Icon::Timer),
+        With::Work(_) => Icon::Link,
+        With::Nobody => Icon::User,
+    };
+    disc(size, t)
+        .border_1()
+        .border_color(t.line)
+        .when(matches!(with, With::Nobody), |it| it.border_dashed())
+        .child(ui::picture(glyph, size * 0.58, t.text_secondary))
 }
 
 fn disc(size: f32, t: &Tokens) -> Div {

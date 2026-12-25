@@ -1,5 +1,5 @@
-//! The desk's Work page: one feed of every Work, what needs the person first and the rest newest
-//! first, and a tab-free one-column memo for any one Work.
+//! The desk's Work page: one feed of every Work, what needs the person first and finished Work
+//! last, and a tab-free one-column memo for any one Work.
 
 mod list;
 mod memo;
