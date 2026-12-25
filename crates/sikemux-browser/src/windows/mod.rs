@@ -514,6 +514,10 @@ impl Tab {
             .with(move |page| page.place((x + left, y, width - left - right, height), frame));
     }
 
+    pub fn reparent(&self, _parent: crate::ParentView) -> bool {
+        false
+    }
+
     pub(crate) fn set_history_swipe(&self, enabled: bool) {
         self.run(move |page| {
             // SAFETY: on the window's thread, with the page's live webview.

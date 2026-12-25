@@ -10,7 +10,7 @@ use crate::host::{BrowserResult, Error};
 use crate::macos;
 #[cfg(not(target_os = "linux"))]
 use crate::PARKED_ORIGIN;
-use crate::{viewport, BrowserBounds, Tab};
+use crate::{viewport, BrowserBounds, DeskOwnership, ParentView, Tab, WindowKey};
 
 pub(crate) type AppliedLayout = (viewport::Layout, bool, bool, Option<(f64, f64, f64, f64)>);
 
@@ -20,32 +20,246 @@ impl BrowserManager {
     /// pane squeezed to a sliver parks them too, and is never remembered as
     /// the size a parked page lays out at.
     pub fn set_bounds(&self, agent_id: &str, bounds: Option<BrowserBounds>) -> BrowserResult<()> {
+        self.set_bounds_in(agent_id, 0, None, bounds)
+    }
+
+    /// Per-window placement for `agent_id`. Only the active owner's bounds drive the live
+    /// webview; other visible windows keep their request queued and see `ShownElsewhere`.
+    pub fn set_bounds_in(
+        &self,
+        agent_id: &str,
+        window: WindowKey,
+        parent: Option<ParentView>,
+        bounds: Option<BrowserBounds>,
+    ) -> BrowserResult<()> {
         validate_agent_id(agent_id)?;
         if let Some(bounds) = &bounds {
             validate_bounds(bounds)?;
         }
         let collapsed = bounds.as_ref().is_some_and(viewport::collapsed);
         let bounds = bounds.filter(|area| !viewport::collapsed(area));
-        {
+        let host_parent = if bounds.is_some() && parent.is_none() {
+            self.host().window().ok()
+        } else {
+            None
+        };
+        let parent_to_apply = {
             let mut agents = self.agents.locked();
             let agent = match agents.get_mut(agent_id) {
                 Some(agent) => agent,
                 None if bounds.is_some() => agents.entry(agent_id.to_owned()).or_default(),
                 None => return Ok(()),
             };
-            if let Some(area) = &bounds {
-                agent.seen = Some((area.width, area.height));
+            let prev_parent_ptr = agent.active_parent.map(|p| p.view as usize);
+            match bounds {
+                Some(area) => {
+                    let resolved_parent = parent.or(host_parent);
+                    agent.seen = Some((area.width, area.height));
+                    if let Some(parent_view) = resolved_parent {
+                        agent
+                            .window_bounds
+                            .insert(window, (parent_view, area.clone()));
+                    }
+                    let owner_missing = agent
+                        .active_owner
+                        .is_none_or(|owner| !agent.window_bounds.contains_key(&owner));
+                    if agent.active_owner == Some(window) || owner_missing {
+                        agent.active_owner = Some(window);
+                        if let Some(parent_view) = resolved_parent {
+                            agent.active_parent = Some(parent_view);
+                        }
+                        agent.bounds = Some(area);
+                    }
+                    if !collapsed {
+                        agent.desk_coming = false;
+                    }
+                }
+                None => {
+                    agent.window_bounds.remove(&window);
+                    if agent.active_owner == Some(window) {
+                        if let Some((&next_win, (next_parent, next_bounds))) =
+                            agent.window_bounds.iter().next()
+                        {
+                            agent.active_owner = Some(next_win);
+                            agent.active_parent = Some(*next_parent);
+                            agent.bounds = Some(next_bounds.clone());
+                        } else {
+                            agent.active_owner = None;
+                            agent.bounds = None;
+                        }
+                    }
+                    if !collapsed {
+                        agent.desk_coming = false;
+                    }
+                }
             }
-            agent.bounds = bounds;
-            if !collapsed {
-                agent.desk_coming = false;
+            let next_parent = agent.active_parent;
+            let next_parent_ptr = next_parent.map(|p| p.view as usize);
+            if next_parent_ptr != prev_parent_ptr {
+                next_parent
+            } else {
+                None
             }
+        };
+        if let Some(new_parent) = parent_to_apply {
+            self.reparent_desk_views(agent_id, new_parent);
         }
         self.relayout(agent_id);
         if !collapsed {
             self.desk_answers.notify_waiters();
         }
         Ok(())
+    }
+
+    /// Transfers ownership of `agent_id`'s live browser views to `window` and reparents them.
+    pub fn claim_desk(
+        &self,
+        agent_id: &str,
+        window: WindowKey,
+        parent: Option<ParentView>,
+    ) -> BrowserResult<()> {
+        validate_agent_id(agent_id)?;
+        let host_parent = if parent.is_none() {
+            self.host().window().ok()
+        } else {
+            None
+        };
+        let reparent_to = {
+            let mut agents = self.agents.locked();
+            let agent = agents.entry(agent_id.to_owned()).or_default();
+            let prev_parent_ptr = agent.active_parent.map(|p| p.view as usize);
+            agent.active_owner = Some(window);
+            if let Some((kept_parent, kept_bounds)) = agent.window_bounds.get(&window).cloned() {
+                agent.active_parent = Some(parent.unwrap_or(kept_parent));
+                agent.bounds = Some(kept_bounds);
+            } else if let Some(resolved) = parent.or(host_parent) {
+                agent.active_parent = Some(resolved);
+            }
+            let next_parent = agent.active_parent;
+            if next_parent.map(|p| p.view as usize) != prev_parent_ptr {
+                next_parent
+            } else {
+                None
+            }
+        };
+        if let Some(new_parent) = reparent_to {
+            self.reparent_desk_views(agent_id, new_parent);
+        }
+        self.relayout(agent_id);
+        self.desk_answers.notify_waiters();
+        Ok(())
+    }
+
+    /// Whether `window` owns `agent_id`'s live browser views, or another window holds them.
+    pub fn desk_ownership(&self, agent_id: &str, window: WindowKey) -> DeskOwnership {
+        let agents = self.agents.locked();
+        let Some(agent) = agents.get(agent_id) else {
+            return DeskOwnership::Owned;
+        };
+        match agent.active_owner {
+            Some(owner) if owner != window && agent.window_bounds.contains_key(&owner) => {
+                DeskOwnership::ShownElsewhere(owner)
+            }
+            _ => DeskOwnership::Owned,
+        }
+    }
+
+    /// The window currently owning `agent_id`'s live browser views, if any.
+    pub fn owner_window(&self, agent_id: &str) -> Option<WindowKey> {
+        self.agents.locked().get(agent_id)?.active_owner
+    }
+
+    /// Drops a closing window's bounds and drawing state, reparenting any live views to another
+    /// requesting window or `fallback_parent` so closing the window never tears down live tabs.
+    pub fn window_closed(&self, window: WindowKey, fallback_parent: Option<ParentView>) {
+        self.drawing_windows.locked().remove(&window);
+        let affected: Vec<(String, Option<ParentView>)> = {
+            let mut agents = self.agents.locked();
+            let mut list = Vec::new();
+            for (agent_id, agent) in agents.iter_mut() {
+                let had_bounds = agent.window_bounds.remove(&window).is_some();
+                let was_owner = agent.active_owner == Some(window);
+                if !had_bounds && !was_owner {
+                    continue;
+                }
+                if was_owner {
+                    if let Some((&next_win, (next_parent, next_bounds))) =
+                        agent.window_bounds.iter().next()
+                    {
+                        agent.active_owner = Some(next_win);
+                        agent.active_parent = Some(*next_parent);
+                        agent.bounds = Some(next_bounds.clone());
+                        list.push((agent_id.clone(), Some(*next_parent)));
+                    } else {
+                        agent.active_owner = None;
+                        agent.bounds = None;
+                        agent.active_parent = fallback_parent;
+                        list.push((agent_id.clone(), fallback_parent));
+                    }
+                }
+            }
+            list
+        };
+        for (agent_id, next_parent) in affected {
+            if let Some(parent) = next_parent {
+                self.reparent_desk_views(&agent_id, parent);
+            }
+            self.relayout(&agent_id);
+        }
+        self.desk_answers.notify_waiters();
+    }
+
+    fn reparent_desk_views(&self, agent_id: &str, parent: ParentView) {
+        let (projected_here, projected_away): (Vec<String>, HashSet<String>) = {
+            let map = self
+                .tab_display_desk
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut here = Vec::new();
+            let mut away = HashSet::new();
+            for (tab_id, target) in map.iter() {
+                if target == agent_id {
+                    here.push(tab_id.clone());
+                } else {
+                    away.insert(tab_id.clone());
+                }
+            }
+            (here, away)
+        };
+        let views: Vec<(String, Tab)> = {
+            let agents = self.agents.locked();
+            let mut collected = Vec::new();
+            if let Some(agent) = agents.get(agent_id) {
+                for (tab_id, view) in &agent.views {
+                    if !projected_away.contains(tab_id) {
+                        collected.push((tab_id.clone(), view.clone()));
+                    }
+                }
+            }
+            for tab_id in &projected_here {
+                if let Some(owner) = agents
+                    .values()
+                    .find(|agent| agent.views.contains_key(tab_id))
+                {
+                    if let Some(view) = owner.views.get(tab_id) {
+                        collected.push((tab_id.clone(), view.clone()));
+                    }
+                }
+            }
+            collected
+        };
+        let mut reparented_ids = HashSet::new();
+        for (tab_id, view) in views {
+            if view.reparent(parent) {
+                reparented_ids.insert(tab_id);
+            }
+        }
+        if !reparented_ids.is_empty() {
+            let mut agents = self.agents.locked();
+            for agent in agents.values_mut() {
+                agent.applied.retain(|id, _| !reparented_ids.contains(id));
+            }
+        }
     }
 
     /// Keeps the end of the agent's artifact scrolling clear of the floating composer at `bounds`

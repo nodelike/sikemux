@@ -109,13 +109,70 @@ impl Workbench {
                 if let Some(keystroke) = keys
                     .and_then(|keys| Keystroke::parse_with_os(&keys, cx.platform_info().os).ok())
                 {
-                    let page = self.desks.read(cx).pages.get(&shortcut.agent_id);
-                    if let Some(focus) = page.map(|page| page.focus.clone()) {
-                        focus.focus(window, cx);
+                    let current_wid = window.window_handle().window_id();
+                    let target_ptr = shortcut.window_ptr;
+                    let owner_key = self
+                        .desks
+                        .read(cx)
+                        .engine
+                        .as_ref()
+                        .and_then(|engine| engine.owner_window(&shortcut.agent_id));
+                    let handles = self.store.read(cx).windows.all_handles();
+                    let mut target = None;
+                    if let Some(ptr) = target_ptr {
+                        for (wid, handle) in &handles {
+                            if *wid == current_wid {
+                                if super::window_pointer(window) == Some(ptr) {
+                                    target = Some((*wid, *handle));
+                                    break;
+                                }
+                            } else if let Ok(true) =
+                                handle.update(cx, |_, w, _| super::window_pointer(w) == Some(ptr))
+                            {
+                                target = Some((*wid, *handle));
+                                break;
+                            }
+                        }
                     }
-                    window.defer(cx, move |window, cx| {
-                        window.dispatch_keystroke(keystroke, cx);
-                    });
+                    if target.is_none() {
+                        if let Some(key) = owner_key {
+                            target = handles.iter().find(|(wid, _)| wid.as_u64() == key).copied();
+                        }
+                    }
+                    if target.is_none() {
+                        target = self
+                            .store
+                            .read(cx)
+                            .windows
+                            .focused_or_primary()
+                            .map(|(wid, handle, _)| (wid, handle));
+                    }
+                    let (target_wid, target_handle) =
+                        target.unwrap_or((current_wid, window.window_handle()));
+                    if target_wid == current_wid {
+                        let page = self.desks.read(cx).page(current_wid, &shortcut.agent_id);
+                        if let Some(focus) = page.map(|page| page.focus.clone()) {
+                            focus.focus(window, cx);
+                        }
+                        window.defer(cx, move |window, cx| {
+                            window.dispatch_keystroke(keystroke, cx);
+                        });
+                    } else {
+                        let desks = self.desks.clone();
+                        let agent_id = shortcut.agent_id.clone();
+                        cx.defer(move |cx| {
+                            let focus = desks
+                                .read(cx)
+                                .page(target_wid, &agent_id)
+                                .map(|page| page.focus.clone());
+                            let _ = target_handle.update(cx, |_, window, cx| {
+                                if let Some(focus) = focus {
+                                    focus.focus(window, cx);
+                                }
+                                window.dispatch_keystroke(keystroke, cx);
+                            });
+                        });
+                    }
                 }
             }
             Heard::Acting(agent) => {
@@ -123,7 +180,12 @@ impl Workbench {
                 self.show_pages(&agent, cx);
                 if !self.desk_in_sight(&agent) {
                     if let Some(engine) = self.desks.read(cx).engine.clone() {
-                        let _ = engine.set_bounds(&agent, None);
+                        let _ = engine.set_bounds_in(
+                            &agent,
+                            window.window_handle().window_id().as_u64(),
+                            None,
+                            None,
+                        );
                     }
                 }
             }
@@ -1231,7 +1293,11 @@ impl Workbench {
             .filter(|finding| finding.input.read(cx).focus_handle(cx).is_focused(window))
             .map(|finding| finding.agent.clone());
         floating.or(finding).or_else(|| {
-            desks.pages.iter().find_map(|(agent, page)| {
+            let wid = self.window_id;
+            desks.pages.iter().find_map(|((page_wid, agent), page)| {
+                if *page_wid != wid {
+                    return None;
+                }
                 let address = page.address.read(cx).focus_handle(cx);
                 (page.focus.is_focused(window) || address.is_focused(window)).then(|| agent.clone())
             })
@@ -1407,8 +1473,9 @@ pub fn prepare(bench: &mut Workbench, window: &mut Window, cx: &mut Context<Work
         .iter()
         .filter(|agent| bench.desks.read(cx).kinds.get(*agent) == Some(&DeskKind::Simulator))
         .collect();
+    let window_id = bench.window_id;
     bench.sims.update(cx, |sims, cx| {
-        sims.stop_screens_hidden(&agents);
+        sims.stop_screens_hidden_in(window_id, &agents);
         for agent in simulated {
             match sims.live(agent) {
                 true => sims.start_screen(agent, cx),
@@ -1420,8 +1487,9 @@ pub fn prepare(bench: &mut Workbench, window: &mut Window, cx: &mut Context<Work
         return;
     };
     shut_desks_restored_empty(bench, &engine, cx);
+    let parent = bench.desks.read(cx).parent_view(window);
     for agent in agents.clone() {
-        if bench.desks.read(cx).pages.contains_key(&agent) {
+        if bench.desks.read(cx).page(window_id, &agent).is_some() {
             continue;
         }
         if !bench.desks.read(cx).strips.contains_key(&agent) {
@@ -1443,7 +1511,7 @@ pub fn prepare(bench: &mut Workbench, window: &mut Window, cx: &mut Context<Work
                 if let InputEvent::PressEnter { .. } = event {
                     let input = address.read(cx).value().trim().to_string();
                     bench.go_typed(&typed, &input, cx);
-                    let page = bench.desks.read(cx).pages.get(&typed);
+                    let page = bench.desks.read(cx).page(window_id, &typed);
                     if let Some(focus) = page.map(|page| page.focus.clone()) {
                         focus.focus(window, cx);
                     }
@@ -1454,6 +1522,8 @@ pub fn prepare(bench: &mut Workbench, window: &mut Window, cx: &mut Context<Work
             surface: NativeSurface::new(DeskPage {
                 engine: engine.clone(),
                 agent: agent.clone(),
+                window_id,
+                parent,
             }),
             focus: cx.focus_handle(),
             address,
@@ -1461,7 +1531,7 @@ pub fn prepare(bench: &mut Workbench, window: &mut Window, cx: &mut Context<Work
         };
         bench
             .desks
-            .update(cx, |desks, _| desks.pages.insert(agent, page));
+            .update(cx, |desks, _| desks.pages.insert((window_id, agent), page));
     }
     let wanted = (bench.desks).update(cx, |desks, _| {
         desks.take_page_wanted(&agents, Instant::now())
@@ -1471,7 +1541,7 @@ pub fn prepare(bench: &mut Workbench, window: &mut Window, cx: &mut Context<Work
         bench.focus_view(&desk, window, cx);
     }
     if let Some(agent) = bench.desks.read(cx).address_wanted.clone() {
-        if bench.desks.read(cx).pages.contains_key(&agent) {
+        if bench.desks.read(cx).page(window_id, &agent).is_some() {
             bench
                 .desks
                 .update(cx, |desks, _| desks.address_wanted = None);
@@ -1483,7 +1553,10 @@ pub fn prepare(bench: &mut Workbench, window: &mut Window, cx: &mut Context<Work
     let shown: Vec<(Entity<InputState>, String)> = desks
         .pages
         .iter()
-        .filter_map(|(agent, page)| {
+        .filter_map(|((page_wid, agent), page)| {
+            if *page_wid != window_id {
+                return None;
+            }
             let url = desks
                 .displayed_page(agent)
                 .map(|displayed| shown_address(displayed.tab()))?;

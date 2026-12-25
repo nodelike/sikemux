@@ -26,8 +26,8 @@ pub(crate) use crate::strip::{TabPage, TabStrip};
 #[cfg(windows)]
 use crate::windows::page;
 use crate::{
-    documents, downloads, favicon, history, local_files, viewport, BrowserBounds, PageDialog, Tab,
-    TabStall, BLANK_URL,
+    documents, downloads, favicon, history, local_files, viewport, BrowserBounds, PageDialog,
+    ParentView, Tab, TabStall, WindowKey, BLANK_URL,
 };
 pub(crate) use page::introduce_as;
 
@@ -84,6 +84,12 @@ pub(crate) struct AgentBrowser {
     pub(crate) strip: TabStrip,
     pub(crate) views: HashMap<String, Tab>,
     pub(crate) bounds: Option<BrowserBounds>,
+    /// Per-window requested bounds and parent view for multi-window desks.
+    pub(crate) window_bounds: HashMap<WindowKey, (ParentView, BrowserBounds)>,
+    /// Window that currently owns this agent's live browser view(s).
+    pub(crate) active_owner: Option<WindowKey>,
+    /// Parent native view for `active_owner`, used when creating or reparenting tabs.
+    pub(crate) active_parent: Option<ParentView>,
     /// The size of the page area the last time it showed a page.
     pub(crate) seen: Option<(f64, f64)>,
     /// The app was told the agent took the wheel and has not yet said where its desk shows,
@@ -272,8 +278,8 @@ pub struct BrowserManager {
     pub(crate) load_changed: tokio::sync::Notify,
     /// Rung whenever any tab opens or closes a JS alert/confirm/prompt dialog.
     pub(crate) dialog_changed: tokio::sync::Notify,
-    /// Whether the window's frames are seen, so a desk it brings out gets placed.
-    window_draws: AtomicBool,
+    /// Windows whose frames are currently visible, so a desk brought out gets placed.
+    drawing_windows: Mutex<HashSet<WindowKey>>,
     pub(crate) host: Arc<dyn Host>,
     pub(crate) me: Weak<BrowserManager>,
     /// The view off screen that pictures of pages at other widths are taken in, made once.
@@ -308,7 +314,7 @@ impl BrowserManager {
             desk_answers: tokio::sync::Notify::new(),
             load_changed: tokio::sync::Notify::new(),
             dialog_changed: tokio::sync::Notify::new(),
-            window_draws: AtomicBool::default(),
+            drawing_windows: Mutex::default(),
             host,
             me: me.clone(),
             picturer: tokio::sync::Mutex::new(None),
@@ -366,11 +372,21 @@ impl BrowserManager {
         out
     }
 
-    /// Tells the engine whether the window's frames are seen. A window that is covered,
+    /// Tells the engine whether `window`'s frames are seen. A window that is covered,
     /// minimized or on a sleeping display draws none, so its desks are not placed meanwhile.
-    pub fn set_window_draws(&self, draws: bool) {
-        self.window_draws.store(draws, Ordering::Release);
+    pub fn set_window_draws_in(&self, window: WindowKey, draws: bool) {
+        let mut windows = self.drawing_windows.locked();
+        if draws {
+            windows.insert(window);
+        } else {
+            windows.remove(&window);
+        }
+        drop(windows);
         self.desk_answers.notify_waiters();
+    }
+
+    pub(crate) fn any_window_draws(&self) -> bool {
+        !self.drawing_windows.locked().is_empty()
     }
 
     pub(super) fn sync_activity_assertion(&self) {

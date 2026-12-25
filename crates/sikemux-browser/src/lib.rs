@@ -55,6 +55,16 @@ pub use manager::{ArtifactOpen, ArtifactOutcome, BrowserManager};
 pub use quote::QuoteLook;
 pub use strip::TabPage;
 pub use tab::{Opener, ParentView, ProfileStore, Tab, TabProfile, TabSpec};
+
+/// Opaque window identifier passed by the host UI (no UI toolkit dependency here).
+pub type WindowKey = u64;
+
+/// Whether a window currently owns an agent's live browser view or another window does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeskOwnership {
+    Owned,
+    ShownElsewhere(WindowKey),
+}
 #[cfg(windows)]
 pub use windows::{run_pages_on_this_thread, runtime_version};
 
@@ -270,6 +280,9 @@ pub struct BrowserShortcut {
     pub code: String,
     pub shift: bool,
     pub alt: bool,
+    /// Native pointer of the parent view currently holding the focused tab, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_ptr: Option<usize>,
 }
 
 /// A file a page saved, announced when it starts and again when it ends. macOS never reports the saved path back, so the path

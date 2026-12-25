@@ -616,6 +616,30 @@ impl Parent<'_> {
     }
 }
 
+/// Moves a live tab view into `parent` without animating layer changes. Skips reparenting
+/// while the page is in HTML5 fullscreen, since WebKit crashes if a fullscreen view is detached.
+pub fn reparent(webview: &WKWebView, parent: Parent<'_>) -> bool {
+    let view: &NSView = webview;
+    // SAFETY: main thread, and `webview` is alive.
+    if let Some(current) = unsafe { view.superview() } {
+        if std::ptr::eq(Retained::as_ptr(&current), parent.view as *const NSView) {
+            return true;
+        }
+    }
+    // SAFETY: guarded by `respondsToSelector(sel!(fullscreenState))` on the main thread.
+    let in_fullscreen = webview.respondsToSelector(sel!(fullscreenState))
+        && unsafe { webview.fullscreenState() } != WKFullscreenState::NotInFullscreen;
+    if in_fullscreen {
+        return false;
+    }
+    CATransaction::begin();
+    CATransaction::setDisableActions(true);
+    view.removeFromSuperview();
+    parent.adopt(view);
+    CATransaction::commit();
+    true
+}
+
 pub enum Start<'a> {
     Load(&'a str),
     LoadIn(&'a str, crate::ProfileStore),

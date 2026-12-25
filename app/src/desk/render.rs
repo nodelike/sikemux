@@ -149,7 +149,9 @@ fn elsewhere(bench: &Workbench, host: &str, cx: &mut Context<Workbench>) -> AnyE
 pub(crate) fn page_focus(bench: &Workbench, agent: &str, cx: &App) -> Option<FocusHandle> {
     let desks = bench.desks.read(cx);
     match bench.desk_kind(agent, cx) {
-        DeskKind::Pages => desks.pages.get(agent).map(|page| page.focus.clone()),
+        DeskKind::Pages => desks
+            .page(bench.window_id, agent)
+            .map(|page| page.focus.clone()),
         DeskKind::Tasks => {
             (desks.work_pages.get(agent)).map(|page| crate::work::focus_of(page, cx))
         }
@@ -1127,8 +1129,7 @@ fn pages_desk(
         bench
             .desks
             .read(cx)
-            .pages
-            .get(agent)
+            .page(bench.window_id, agent)
             .map(|page| page.focus.clone()),
     ) {
         (true, Some(target_desk), Some(tab), Some(focus)) => {
@@ -1136,7 +1137,7 @@ fn pages_desk(
         }
         _ => None,
     };
-    let page = bench.desks.read(cx).pages.get(agent);
+    let page = bench.desks.read(cx).page(bench.window_id, agent);
     let show_bar = !no_pages || opening.is_some();
     let body = div()
         .flex_1()
@@ -1509,7 +1510,7 @@ fn navigation(
     cx: &Context<Workbench>,
 ) -> gpui_kit::Div {
     let t = Tokens::get(cx).clone();
-    let page = bench.desks.read(cx).pages.get(agent);
+    let page = bench.desks.read(cx).page(bench.window_id, agent);
     let front_tab_id = front.map(|tab| tab.id.clone());
     let (back_owner, back_tab) = (front_owner.to_owned(), front_tab_id.clone());
     let (fwd_owner, fwd_tab) = (front_owner.to_owned(), front_tab_id.clone());

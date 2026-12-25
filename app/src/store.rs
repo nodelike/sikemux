@@ -195,6 +195,42 @@ impl WindowRegistry {
             .collect()
     }
 
+    pub fn all_handles(&self) -> Vec<(WindowId, AnyWindowHandle)> {
+        self.entries
+            .iter()
+            .map(|(id, entry)| (*id, entry.handle))
+            .collect()
+    }
+
+    /// Returns secondary windows pinned to a space or project that no longer exists.
+    pub fn stale_scoped_windows(
+        &self,
+        workspace: &sikemux_view::workspace::Workspace,
+    ) -> Vec<(WindowId, AnyWindowHandle)> {
+        if workspace.projects.is_empty() && workspace.spaces.is_empty() {
+            return Vec::new();
+        }
+        self.entries
+            .iter()
+            .filter_map(|(id, entry)| {
+                if entry.is_primary {
+                    return None;
+                }
+                let stale = match &entry.scope {
+                    WindowScope::All => false,
+                    WindowScope::Space(space_id) => {
+                        !workspace.spaces.iter().any(|space| space.id == *space_id)
+                    }
+                    WindowScope::Project(project_id) => !workspace
+                        .projects
+                        .iter()
+                        .any(|project| project.id == *project_id),
+                };
+                stale.then_some((*id, entry.handle))
+            })
+            .collect()
+    }
+
     pub fn len(&self) -> usize {
         self.entries.len()
     }
@@ -687,21 +723,26 @@ fn dispatch_update(store: &Entity<AppStore>, update: Update, cx: &mut App) {
         Update::View(place, view) => {
             let view = Arc::new(*view);
             let here = place == Place::This;
-            let (benches, kept_target) = store.update(cx, |store, _| {
+            let (benches, kept_target, stale_windows) = store.update(cx, |store, _| {
                 store.views.insert(place.clone(), Arc::clone(&view));
-                let kept_target = if here {
+                let (kept_target, stale_windows) = if here {
                     store.settle_open_waits();
                     crate::notifications::badge_in_store(store, &view);
-                    if !store.kept_running_told && store.preferences.is_some() {
+                    let kept = if !store.kept_running_told && store.preferences.is_some() {
                         store.windows.focused_or_primary()
                     } else {
                         None
-                    }
+                    };
+                    (kept, store.windows.stale_scoped_windows(&view.workspace))
                 } else {
-                    None
+                    (None, Vec::new())
                 };
-                (store.windows.all_benches(), kept_target)
+                (store.windows.all_benches(), kept_target, stale_windows)
             });
+            for (wid, handle) in stale_windows {
+                crate::windows::close_cleanup(store, wid, cx);
+                let _ = handle.update(cx, |_, window, _| window.remove_window());
+            }
             for (_, bench) in benches {
                 let _ = bench.update(cx, |bench, cx| {
                     bench.view_arrived(place.clone(), Arc::clone(&view), cx);

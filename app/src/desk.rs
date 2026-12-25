@@ -21,10 +21,11 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::input::InputState;
-use gpui_kit::{App, Context, Entity, FocusHandle, Subscription, Window};
+use gpui_kit::{App, Context, Entity, FocusHandle, Subscription, Window, WindowId};
 use gpui_native_view::NativeSurface;
 use sikemux_browser::{
-    BrowserDownload, BrowserManager, BrowserShortcut, BrowserSnapshot, ProjectedTab,
+    BrowserDownload, BrowserManager, BrowserShortcut, BrowserSnapshot, DeskOwnership, ParentView,
+    ProjectedTab,
 };
 use sikemux_pages::page_id_of;
 use sikemux_process::sync::Locked;
@@ -36,9 +37,10 @@ use crate::workbench::{Strip, Workbench};
 
 pub use actions::prepare;
 pub(crate) use actions::DeskNews;
+pub(crate) use engine::window_pointer;
 pub(crate) use engine::PageFiles;
 pub use engine::{run, spawn};
-use engine::{runtime, window_pointer, DeskHost};
+use engine::{runtime, DeskHost};
 pub use render::pane;
 pub(crate) use render::{call_page, page_focus};
 use render::{idle_blank, shown_address};
@@ -58,7 +60,7 @@ pub struct Desks {
     pub(crate) strips: HashMap<String, Arc<BrowserSnapshot>>,
     pub(crate) projected: HashMap<String, Vec<ProjectedTab>>,
     pub(crate) borrowed_to: HashMap<String, String>,
-    pub(crate) pages: HashMap<String, Page>,
+    pub(crate) pages: HashMap<(WindowId, String), Page>,
     /// Each agent's tabs as last heard, so only a tab it newly opened brings its desk out.
     known: HashMap<String, HashSet<String>>,
     /// What each agent's desk shows: its pages, its simulator or its calls.
@@ -177,12 +179,13 @@ pub fn listen(desks: &Entity<Desks>, window: &mut Window, cx: &mut Context<Workb
         }
     });
     let engine = desks.read(cx).engine.clone();
+    let window_key = window.window_handle().window_id().as_u64();
     if let Some(engine) = &engine {
-        engine.set_window_draws(window.is_visible());
+        engine.set_window_draws_in(window_key, window.is_visible());
     }
     let visibility = window.observe_window_visibility(move |visibility, _, _| {
         if let Some(engine) = &engine {
-            engine.set_window_draws(visibility.is_visible());
+            engine.set_window_draws_in(window_key, visibility.is_visible());
         }
     });
     DeskEars {
@@ -517,6 +520,41 @@ impl Desks {
         self.engine.as_ref()
     }
 
+    pub(crate) fn page(&self, window_id: WindowId, agent: &str) -> Option<&Page> {
+        self.pages.get(&(window_id, agent.to_owned()))
+    }
+
+    pub(crate) fn parent_view(&self, window: &Window) -> Option<ParentView> {
+        let ground = *self.page_files.ground.locked();
+        window_pointer(window)
+            .map(|ptr| ParentView::beneath(ptr as *mut std::ffi::c_void).with_ground(ground))
+    }
+
+    pub(crate) fn forget_window(&mut self, window_id: WindowId) {
+        self.pages.retain(|(wid, _), _| *wid != window_id);
+        if let Some(engine) = &self.engine {
+            engine.set_window_draws_in(window_id.as_u64(), false);
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn claim_desk(&self, agent: &str, window: &Window) -> Result<(), String> {
+        let Some(engine) = &self.engine else {
+            return Ok(());
+        };
+        let parent = self.parent_view(window);
+        engine
+            .claim_desk(agent, window.window_handle().window_id().as_u64(), parent)
+            .map_err(|error| error.to_string())
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn desk_ownership(&self, agent: &str, window_id: WindowId) -> DeskOwnership {
+        self.engine.as_ref().map_or(DeskOwnership::Owned, |engine| {
+            engine.desk_ownership(agent, window_id.as_u64())
+        })
+    }
+
     /// Agents whose pages or device came back from the last run, each with its linked host, let
     /// go on their host's first view if they are no longer in it.
     pub fn expect(&mut self, agents: impl IntoIterator<Item = (String, Option<String>)>) {
@@ -572,7 +610,7 @@ impl Desks {
         self.strips.remove(agent);
         self.projected.remove(agent);
         self.borrowed_to.retain(|_, target| target != agent);
-        self.pages.remove(agent);
+        self.pages.retain(|(_, a), _| a != agent);
         self.known.remove(agent);
         self.kinds.remove(agent);
         self.call_pages.remove(agent);
