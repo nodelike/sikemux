@@ -163,10 +163,6 @@ impl Tailscale {
         snapshot.peer_ips.get(&node_id).cloned().unwrap_or_default()
     }
 
-    pub(crate) fn set_endpoint(&self, endpoint: Option<Endpoint>) {
-        *self.endpoint.locked() = endpoint;
-    }
-
     /// Verifies via LocalAPI `whois` that `remote_addr` belongs to the same Tailscale user as this host.
     /// Fails closed whenever Tailscale is unavailable, `remote_addr` is not a tailnet IP, or `whois` disagrees.
     pub(crate) async fn verify_same_user(&self, remote_addr: SocketAddr) -> Result<(), String> {
