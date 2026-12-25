@@ -299,8 +299,10 @@ class DeviceIdentityStoreTest {
 
                 withTimeout(3_000L) {
                     firstBindStarted.await()
-                    // Wait past onlineWaitMs so the timeout clears online without deadlocking.
-                    delay(300L)
+                    // Wait until the timeout clears online without deadlocking.
+                    while (store.onlineAttempt != null) {
+                        delay(10L)
+                    }
 
                     val recovered = store.device()
                     assertSame(freshDevice, recovered)
@@ -357,9 +359,11 @@ class DeviceIdentityStoreTest {
                 val first = async(Dispatchers.Default) { store.device() }
                 withTimeout(3_000L) {
                     bindStarted.await()
+                    val failedAttempt = checkNotNull(store.onlineAttempt)
                     first.cancel()
                     releaseFailure.complete(Unit)
-                    delay(100L)
+                    failedAttempt.join()
+                    first.join()
 
                     assertSame(recoveredDevice, store.device())
                     assertEquals(2, createCount.get())
