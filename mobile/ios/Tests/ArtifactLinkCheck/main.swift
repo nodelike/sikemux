@@ -16,6 +16,11 @@ struct ArtifactLinkCheck {
         ] {
             precondition(ArtifactLink.url(raw) == nil, "\(raw) was taken for an artifact link")
         }
+        let (bullet, asked) = CallLine.parsed("- Compare the [mockups](sikemux://artifact/\(id)?ask=q1) first")
+        let links = asked.runs.compactMap { run in run.link.map { (String(asked[run.range].characters), $0) } }
+        precondition(bullet == "\u{2022} " && String(asked.characters) == "Compare the mockups first")
+        precondition(links.count == 1 && links[0].0 == "mockups", "an ask lost its artifact link")
+        precondition(ArtifactLink.page(links[0].1) == id && CallLine.mark(links[0].1) == ArtifactLink.mark)
         print("ok")
     }
 }

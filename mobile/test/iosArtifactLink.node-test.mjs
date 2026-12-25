@@ -24,6 +24,8 @@ function runArtifactLinkCheck() {
         "-o",
         binary,
         join(ios, "Sikemux", "Chat", "Transcript", "ArtifactLink.swift"),
+        join(ios, "Sikemux", "Chat", "Transcript", "ServiceMark.swift"),
+        join(ios, "Sikemux", "Calls", "CallLine.swift"),
         join(ios, "Tests", "ArtifactLinkCheck", "main.swift"),
       ],
       { stdio: "pipe" },
@@ -35,7 +37,7 @@ function runArtifactLinkCheck() {
 }
 
 test(
-  "an artifact link in an iOS answer keeps the artifact it opens",
+  "an artifact link in an iOS answer or ask keeps the artifact it opens",
   { skip: !swiftAvailable },
   () => {
     assert.equal(runArtifactLinkCheck(), "ok");

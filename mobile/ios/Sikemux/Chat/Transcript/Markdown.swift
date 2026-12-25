@@ -162,7 +162,7 @@ struct Inline {
             if let url = TranscriptLink.openable(link.href) {
                 return linked(label, url, mark: ServiceMark.of(url))
             } else if opensArtifacts, let url = ArtifactLink.url(link.href) {
-                return linked(label, url, mark: "IconPresentation")
+                return linked(label, url, mark: ArtifactLink.mark)
             } else if link.file == true, paths {
                 label = FileGlyph.mark(size: 12) + AttributedString(" ") + label
                 label.link = TranscriptLink.file(link.href)

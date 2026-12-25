@@ -2,6 +2,7 @@ import Foundation
 
 /// A link in an answer to an artifact on the chat's host, which the phone opens itself.
 enum ArtifactLink {
+    static let mark = "IconPresentation"
     private static let prefix = "sikemux://artifact/"
 
     static func url(_ raw: String) -> URL? {

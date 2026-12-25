@@ -2,7 +2,7 @@
   "maxLines": {
     "mobile/ios/Sikemux/Account/AccountSheet.swift": 411,
     "mobile/ios/Sikemux/Artifacts/ArtifactStore.swift": 672,
-    "mobile/ios/Sikemux/Calls/CallBody.swift": 525,
+    "mobile/ios/Sikemux/Calls/CallBody.swift": 411,
     "mobile/ios/Sikemux/Calls/CallWords.swift": 568,
     "mobile/ios/Sikemux/Calls/StoryDeckChrome.swift": 401,
     "mobile/ios/Sikemux/Calls/StoryDeckView.swift": 440,
