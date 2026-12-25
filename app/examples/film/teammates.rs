@@ -21,6 +21,8 @@ use std::sync::{Arc, Mutex};
 /// `profile.json` so `shareProject`/`unshareProject` work in throwaway film runs without Postgres.
 pub(super) struct RecordedApi {
     pub(super) url: String,
+    /// Each org's catalog as the enterprise API would answer it, by org.
+    catalogs: Arc<Mutex<Value>>,
     _guard: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -40,6 +42,9 @@ impl RecordedApi {
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_else(|| json!({}));
 
+        let catalogs = Arc::new(Mutex::new(json!({})));
+        let served = catalogs.clone();
+
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let port = listener.local_addr()?.port();
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -51,14 +56,56 @@ impl RecordedApi {
                     break;
                 }
                 let Ok(mut stream) = stream else { continue };
-                let _ = handle_recorded_http(&mut stream, &orgs, &shares, &profile);
+                let _ = handle_recorded_http(&mut stream, &orgs, &shares, &profile, &served);
             }
         });
 
         Ok(Self {
             url: format!("http://127.0.0.1:{port}"),
+            catalogs,
             _guard: stop,
         })
+    }
+
+    /// Serves `catalog` as its org's from now on, with each `(slug, change)` made to it first:
+    /// `gone` drops the project, `archived` puts it away and `viewer` leaves the person reading.
+    pub(super) fn serve_catalog(
+        &self,
+        mut catalog: Value,
+        changes: &[(&str, &str)],
+    ) -> anyhow::Result<String> {
+        let org = (catalog.get("orgId").and_then(Value::as_str))
+            .context("the catalog names no orgId")?
+            .to_owned();
+        let projects = (catalog.get_mut("projects").and_then(Value::as_array_mut))
+            .context("the catalog has no projects")?;
+        for (slug, change) in changes {
+            let named = |project: &Value| project.get("slug").and_then(Value::as_str) == Some(slug);
+            if *change == "gone" {
+                projects.retain(|project| !named(project));
+                continue;
+            }
+            let project = (projects.iter_mut())
+                .find(|project| named(project))
+                .and_then(Value::as_object_mut)
+                .with_context(|| format!("the catalog has no {slug}"))?;
+            match *change {
+                "archived" => {
+                    project.insert("status".into(), json!("archived"));
+                }
+                "viewer" => {
+                    project.insert("effectiveRole".into(), json!("viewer"));
+                    project.insert("canWrite".into(), json!(false));
+                    project.insert("gitPermission".into(), json!("read"));
+                }
+                other => bail!("a catalog project can't be made {other}"),
+            }
+        }
+        let mut served = self.catalogs.lock().unwrap_or_else(|e| e.into_inner());
+        (served.as_object_mut())
+            .context("the served catalogs are not an object")?
+            .insert(org.clone(), catalog);
+        Ok(org)
     }
 }
 
@@ -67,6 +114,7 @@ fn handle_recorded_http(
     orgs: &Value,
     shares: &Mutex<Value>,
     profile: &Value,
+    catalogs: &Mutex<Value>,
 ) -> std::io::Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut request_line = String::new();
@@ -98,7 +146,17 @@ fn handle_recorded_http(
         reader.read_exact(&mut body)?;
     }
 
+    let catalog = path
+        .strip_prefix("/ee/v1/orgs/")
+        .and_then(|rest| rest.strip_suffix("/catalog"))
+        .and_then(|org| {
+            let served = catalogs.lock().unwrap_or_else(|e| e.into_inner());
+            served.get(org).cloned()
+        });
     let (status, payload) = match (method, path) {
+        ("GET", _) if catalog.is_some() => {
+            ("200 OK", serde_json::to_vec(&catalog).unwrap_or_default())
+        }
         ("GET", "/v1/account/orgs") => ("200 OK", serde_json::to_vec(orgs).unwrap_or_default()),
         ("GET", "/v1/account/shares") => {
             let guard = shares.lock().unwrap_or_else(|e| e.into_inner());
