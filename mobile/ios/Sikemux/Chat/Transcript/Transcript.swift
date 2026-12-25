@@ -46,6 +46,7 @@ struct Transcript<Footer: View>: View {
             row: { entry in TranscriptRow(entry: entry) }
         )
         .environment(\.openURL, OpenURLAction { url in opened(url) })
+        .environment(\.opensArtifacts, context.core != nil)
         .sheet(item: Bindable(context).picture) { picture in ImageViewer(picture: picture) }
         .liftedSheet(shown: Bindable(context).showsSubagent, tall: true, scrolls: false) {
             if let id = context.subagentShown {
@@ -53,6 +54,7 @@ struct Transcript<Footer: View>: View {
                     .environment(context)
                     .environment(\.crew, crew)
                     .environment(\.openURL, OpenURLAction { url in opened(url) })
+                    .environment(\.opensArtifacts, context.core != nil)
             }
         }
         .onChange(of: ObjectIdentifier(context), initial: true) { [scroll] in
@@ -65,6 +67,14 @@ struct Transcript<Footer: View>: View {
     private func opened(_ url: URL) -> OpenURLAction.Result {
         if let agent = WhyLink.agent(url) ?? AgentChip.agent(url) {
             if let core = context.core { AgentChat.open(core: core, agent: agent) { failure = $0 } }
+            return .handled
+        }
+        if let page = ArtifactLink.page(url) {
+            if let core = context.core {
+                Haptics.tap()
+                context.showsSubagent = false
+                Router.shared.push(.artifact(core: core, id: page))
+            }
             return .handled
         }
         guard let path = TranscriptLink.filePath(url) else { return .systemAction }

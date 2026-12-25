@@ -181,14 +181,21 @@ internal class InlineMarkdownBuilder(
     private fun AnnotatedString.Builder.appendWebLink(
         url: String,
         content: () -> Unit,
+    ) = appendMarkedLink(
+        url = url,
+        mark = HostFileRules.serviceMarkIcon(url)?.let(PhoneIcons::named),
+        onOpen = { callbacks.onOpenUrl(url) },
+        content = content,
+    )
+
+    private fun AnnotatedString.Builder.appendMarkedLink(
+        url: String,
+        mark: ImageVector?,
+        onOpen: () -> Unit,
+        content: () -> Unit,
     ) {
         val linkInk = palette.accent.mixedWith(palette.ink, 0.5f)
-        HostFileRules.serviceMarkIcon(url)?.let { iconName ->
-            PhoneIcons.named(iconName)?.let { vector ->
-                val id = registerIcon(vector = vector, tint = linkInk)
-                appendInline(id, "")
-            }
-        }
+        mark?.let { appendInline(registerIcon(vector = it, tint = linkInk), "") }
         pushLink(
             LinkAnnotation.Clickable(
                 tag = url,
@@ -196,7 +203,7 @@ internal class InlineMarkdownBuilder(
                     TextLinkStyles(
                         SpanStyle(color = linkInk, textDecoration = TextDecoration.Underline, letterSpacing = 0.sp),
                     ),
-            ) { callbacks.onOpenUrl(url) },
+            ) { onOpen() },
         )
         content()
         pop()
@@ -333,8 +340,16 @@ internal class InlineMarkdownBuilder(
         }
         val web = HostFileRules.openableUrl(el.href)
         val imgPath = if (el.file == true && allowPaths) HostFileRules.imagePath(el.href) else null
+        val artifact = ArtifactLink.page(el.href)
+        val openArtifact = callbacks.onOpenArtifact
         when {
             web != null -> appendWebLink(web) { appendNodes(el.c, false) }
+            artifact != null && openArtifact != null -> {
+                val title = el.title ?: FindText.words(MdElement.P(el.c), false)
+                appendMarkedLink(el.href, PhoneIcons.Presentation, { openArtifact(artifact, title) }) {
+                    appendNodes(el.c, false)
+                }
+            }
             imgPath != null -> {
                 val iconId = registerIcon(vector = PhoneIcons.File, tint = palette.inkDim)
                 appendInline(iconId, "")

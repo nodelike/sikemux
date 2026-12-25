@@ -44,6 +44,8 @@ struct Inline {
     var why: [WhyChip] = []
     /// The host's agents, whose `@name` the words draw as their chip.
     var crew: Crew?
+    /// Whether a tap can open an artifact on the chat's host.
+    var opensArtifacts = false
 
     func string(_ nodes: [MdNode]) -> AttributedString {
         var out = AttributedString()
@@ -79,7 +81,9 @@ struct Inline {
     }
 
     private func inner(_ paths: Bool) -> Inline {
-        Inline(palette: palette, style: style, paths: paths, marks: marks, cursor: cursor, why: why, crew: crew)
+        Inline(
+            palette: palette, style: style, paths: paths, marks: marks, cursor: cursor, why: why, crew: crew,
+            opensArtifacts: opensArtifacts)
     }
 
     private func string(_ node: MdNode) -> AttributedString {
@@ -138,7 +142,8 @@ struct Inline {
             return PathChip.run(visibleText(path.c), href: path.href, palette: palette)
         case .img(let image):
             if let url = TranscriptLink.openable(image.src) {
-                return linked(plain(image.alt.isEmpty ? image.src : image.alt, counts: false), url)
+                let label = plain(image.alt.isEmpty ? image.src : image.alt, counts: false)
+                return linked(label, url, mark: ServiceMark.of(url))
             }
             if paths, let url = TranscriptLink.file(image.src) {
                 var run = plain(image.alt.isEmpty ? image.src : image.alt, counts: false)
@@ -155,7 +160,9 @@ struct Inline {
             }
             var label = inner(false).string(link.c)
             if let url = TranscriptLink.openable(link.href) {
-                return linked(label, url)
+                return linked(label, url, mark: ServiceMark.of(url))
+            } else if opensArtifacts, let url = ArtifactLink.url(link.href) {
+                return linked(label, url, mark: "IconPresentation")
             } else if link.file == true, paths {
                 label = FileGlyph.mark(size: 12) + AttributedString(" ") + label
                 label.link = TranscriptLink.file(link.href)
@@ -167,13 +174,13 @@ struct Inline {
         }
     }
 
-    /// A web link as the Mac's reply draws it: lavender and underlined, after the mark of the service it leads to.
-    private func linked(_ label: AttributedString, _ url: URL) -> AttributedString {
+    /// A link as the Mac's reply draws it: lavender and underlined, after the mark of where it leads.
+    private func linked(_ label: AttributedString, _ url: URL, mark: String?) -> AttributedString {
         let ink = palette.accent.mixed(with: palette.ink, 0.5)
         var words = label
         words.foregroundColor = ink
         words.underlineStyle = Text.LineStyle(pattern: .solid, color: ink.opacity(0.4))
-        if let mark = ServiceMark.of(url) {
+        if let mark {
             words = FileGlyph.mark(icon: mark, size: 12, tint: ink) + AttributedString(" ") + words
         }
         words.link = url
@@ -266,11 +273,12 @@ struct BlockView: View, Equatable {
 
     @Environment(\.whyChips) private var why
     @Environment(\.crew) private var crew
+    @Environment(\.opensArtifacts) private var opensArtifacts
 
     private var inline: Inline {
         Inline(
             palette: palette, style: style, marks: marks, cursor: marks.map { FindCursor($0.base) }, why: why,
-            crew: crew)
+            crew: crew, opensArtifacts: opensArtifacts)
     }
 
     var body: some View {
@@ -329,7 +337,7 @@ struct BlockView: View, Equatable {
                 lead ? ProseStyle(size: style.size * 1.07, lineHeight: style.lineHeight, color: style.color) : style
             let words = Inline(
                 palette: palette, style: set, marks: marks, cursor: marks.map { FindCursor($0.base) }, why: why,
-                crew: crew)
+                crew: crew, opensArtifacts: opensArtifacts)
             if let pieces = paragraphPieces(paragraph.c, isLight: palette.isLight) {
                 PictureParagraph(pieces: pieces, inline: words, style: set, fading: fading)
             } else {
@@ -352,6 +360,7 @@ struct BlockView: View, Equatable {
 private struct HeadingBlock: View {
     @Environment(\.whyChips) private var why
     @Environment(\.crew) private var crew
+    @Environment(\.opensArtifacts) private var opensArtifacts
     let heading: MdElement.H
     let style: ProseStyle
     let palette: Palette
@@ -372,7 +381,9 @@ private struct HeadingBlock: View {
         let bodyNodes = section?.nodes ?? heading.c
         let split = aside ? Self.splitTrailingAside(bodyNodes) : (title: bodyNodes, aside: [])
         let cursor = marks.map { FindCursor($0.base + (section?.skippedUtf16 ?? 0)) }
-        let inline = Inline(palette: palette, style: set, marks: marks, cursor: cursor, why: why, crew: crew)
+        let inline = Inline(
+            palette: palette, style: set, marks: marks, cursor: cursor, why: why, crew: crew,
+            opensArtifacts: opensArtifacts)
         let titleWords = Self.set(inline.string(split.title), font: Theme.ui(size, .semibold), tracking: tracking)
         let words =
             split.aside.isEmpty
@@ -493,6 +504,7 @@ private func isBlock(_ node: MdNode) -> Bool {
 struct Contents: View {
     @Environment(\.whyChips) private var why
     @Environment(\.crew) private var crew
+    @Environment(\.opensArtifacts) private var opensArtifacts
     let nodes: [MdNode]
     let style: ProseStyle
     let palette: Palette
@@ -531,7 +543,8 @@ struct Contents: View {
                 case .words(let run, let start):
                     let words = Inline(
                         palette: palette, style: style, marks: marks?.from(start),
-                        cursor: marks.map { _ in FindCursor(start) }, why: why, crew: crew)
+                        cursor: marks.map { _ in FindCursor(start) }, why: why, crew: crew,
+                        opensArtifacts: opensArtifacts)
                     if let pieces = paragraphPieces(run, isLight: palette.isLight) {
                         PictureParagraph(pieces: pieces, inline: words, style: style)
                     } else {
@@ -863,8 +876,10 @@ enum ServiceMark {
 /// A table sized from its text up front, scrolling sideways in its own box when it is wider than the screen.
 private struct TableBlock: View {
     @Environment(\.palette) private var palette
+    @Environment(\.displayScale) private var scale
     @Environment(\.whyChips) private var why
     @Environment(\.crew) private var crew
+    @Environment(\.opensArtifacts) private var opensArtifacts
     let table: MdElement.Table
     let style: ProseStyle
 
@@ -922,12 +937,15 @@ private struct TableBlock: View {
                 let words =
                     head
                     ? AttributedString(visibleText(nodes).uppercased())
-                    : Inline(palette: palette, style: set, why: why, crew: crew).string(nodes)
-                Text(words)
+                    : Inline(
+                        palette: palette, style: set, why: why, crew: crew, opensArtifacts: opensArtifacts
+                    ).string(nodes)
+                FileGlyph.text(words, ink: palette.inkDim, scale: scale)
                     .font(head ? Theme.ui(12, .semibold) : set.font)
                     .tracking(head ? 0.6 : 0)
                     .foregroundStyle(set.color)
                     .lineSpacing(set.spacing)
+                    .pillRenderer(palette: palette)
                     .multilineTextAlignment(alignment(column))
                     .frame(width: width - 20, alignment: frameAlignment(column))
                     .padding(.horizontal, 10)

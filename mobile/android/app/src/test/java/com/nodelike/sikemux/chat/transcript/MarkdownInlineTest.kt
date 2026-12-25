@@ -1,5 +1,7 @@
 package com.nodelike.sikemux.chat.transcript
 
+import androidx.compose.ui.text.LinkAnnotation
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.IntSize
 import com.nodelike.sikemux.core.MdElement
@@ -30,14 +32,59 @@ class MarkdownInlineTest {
         nodes: List<MdNode>,
         crew: TranscriptCrew = TranscriptCrew(listOf(chief)),
         whyChips: List<WhyChip> = emptyList(),
+        callbacks: MarkdownCallbacks = MarkdownCallbacks(),
     ): BuiltInline =
         InlineMarkdownBuilder(
             crew = crew,
             whyChips = whyChips,
             marks = null,
             palette = SikemuxPalette.Standard,
-            callbacks = MarkdownCallbacks(),
+            callbacks = callbacks,
         ).build(nodes)
+
+    private fun artifactLink(suffix: String = "") =
+        listOf(
+            MdNode.Text("I rewrote "),
+            MdNode.Element(
+                MdElement.A(
+                    href = "sikemux://artifact/7003c4fda33247dd88a1124787c5c458$suffix",
+                    title = "Full-App UI/UX Cleanup & Reorganization Plan",
+                    c = listOf(MdNode.Text("Full-App UI/UX Cleanup & Reorganization…")),
+                ),
+            ),
+        )
+
+    @Test
+    fun artifactLinkIsMarkedAndATapOpensItsArtifact() {
+        for (suffix in listOf("", "?ask=q1", "#plan")) {
+            val opened = mutableListOf<Pair<String, String>>()
+            val callbacks = MarkdownCallbacks(onOpenArtifact = { page, title -> opened += page to title })
+            val built = buildInline(artifactLink(suffix), callbacks = callbacks)
+
+            val link = built.annotated.getLinkAnnotations(0, built.annotated.length).single()
+            assertEquals(1, built.inlines.size)
+            assertEquals(
+                "Full-App UI/UX Cleanup & Reorganization…",
+                built.annotated.text.substring(link.start, link.end),
+            )
+            val clickable = link.item as LinkAnnotation.Clickable
+            assertEquals(TextDecoration.Underline, clickable.styles?.style?.textDecoration)
+            clickable.linkInteractionListener?.onClick(clickable)
+            assertEquals(
+                listOf("7003c4fda33247dd88a1124787c5c458" to "Full-App UI/UX Cleanup & Reorganization Plan"),
+                opened,
+            )
+        }
+    }
+
+    @Test
+    fun artifactLinkIsPlainWordsWhereNothingCanOpenIt() {
+        val built = buildInline(artifactLink())
+
+        assertEquals("I rewrote Full-App UI/UX Cleanup & Reorganization…", built.annotated.text)
+        assertTrue(built.annotated.getLinkAnnotations(0, built.annotated.length).isEmpty())
+        assertTrue(built.inlines.isEmpty())
+    }
 
     @Test
     fun buildsServiceLinkFilePathAndHostImageIconsWithoutEmptyAlternateTextCrash() {

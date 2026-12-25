@@ -209,6 +209,13 @@ data class WhyChipWords(
     val title: String,
 )
 
+object ArtifactLink {
+    private val link = Regex("^sikemux://artifact/([0-9a-fA-F]{32})(?:[?#].*)?$")
+
+    // The artifact the link names, without the ask or place that may follow it.
+    fun page(href: String): String? = link.find(href)?.groupValues?.get(1)
+}
+
 object WhyLink {
     const val PREFIX = "sikemux://why/"
 
