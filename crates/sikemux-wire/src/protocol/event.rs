@@ -63,9 +63,12 @@ pub enum Event {
         agent_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         goal: Option<NoticeGoal>,
-        /// The ask it tells of.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        call_id: Option<String>,
+    },
+    AskNotice {
+        title: String,
+        body: String,
+        agent_id: String,
+        call_id: String,
     },
     AccountDevice {
         key: String,

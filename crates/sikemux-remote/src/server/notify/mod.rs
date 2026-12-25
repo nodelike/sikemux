@@ -1394,12 +1394,24 @@ fn alert_all_with(core: &Core, draft: &Draft, now: u64, push_allowed: bool) {
         && (push_allowed || !away)
         && due(core, APP, draft, now)
     {
-        let told = core.window().tell(Event::Notice {
-            title: draft.title.clone(),
-            body: draft.body.clone(),
-            agent_id: draft.agent_id.clone(),
-            goal: None,
-            call_id: draft.call_id.clone(),
+        let (title, body, agent_id) = (
+            draft.title.clone(),
+            draft.body.clone(),
+            draft.agent_id.clone(),
+        );
+        let told = core.window().tell(match draft.call_id.clone() {
+            Some(call_id) => Event::AskNotice {
+                title,
+                body,
+                agent_id,
+                call_id,
+            },
+            None => Event::Notice {
+                title,
+                body,
+                agent_id,
+                goal: None,
+            },
         });
         if told {
             sent(core, APP, draft, now);

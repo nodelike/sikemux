@@ -116,7 +116,6 @@ pub fn tell(core: &Core, now: u64) {
         body: draft.body.clone(),
         agent_id: String::new(),
         goal: Some(goal),
-        call_id: None,
     });
     alert_phones(core, &draft, now, |phone| {
         !core
