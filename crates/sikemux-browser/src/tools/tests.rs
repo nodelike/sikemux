@@ -1330,3 +1330,24 @@ fn preview_lint_keeps_inline_masked_email_spans_joined_while_catching_real_email
         "expected both real emails to be flagged (visible={visible:?}): {warnings:?}"
     );
 }
+
+#[test]
+fn preview_content_audit_catches_wall_of_text_wide_tables_and_code_path_jargon() {
+    let huge = "dense audit prose explaining internal widgets ".repeat(400);
+    let non_pre = format!(
+        "{huge} Check app/src/chat/sync.rs:42, app/src/agents/terminal_pages.rs:118, \
+         crates/sikemux-core/src/server/harness/pages.rs:943, and server/src/routes/auth.ts:45."
+    );
+    let wide_tables = vec![sikemux_pages::WideTable {
+        columns: 6,
+        sample: "Screen | File | Line | Owner | Severity | Status".to_owned(),
+    }];
+    let warnings = audit_preview_content(&non_pre, &huge, &non_pre, &wide_tables, &[]);
+    assert!(warnings.iter().any(|w| w["kind"] == "wallOfText"));
+    assert!(warnings
+        .iter()
+        .any(|w| w["kind"] == "wideTable" && w["maxColumns"] == 6));
+    assert!(warnings
+        .iter()
+        .any(|w| w["kind"] == "codePathJargon" && w["count"] == 4));
+}
