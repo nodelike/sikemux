@@ -2,6 +2,7 @@ mod attention;
 mod automation;
 mod general;
 mod layout;
+mod repos;
 mod setup;
 mod trust;
 mod work;
@@ -39,6 +40,7 @@ pub(super) fn filter_count(
     let static_rows = [
         format!("folder path {folder}"),
         "space".to_owned(),
+        "repositories git attach detach main".to_owned(),
         "browser profile".to_owned(),
         "language servers lsp trust".to_owned(),
         "new chats start in a worktree".to_owned(),
@@ -107,6 +109,19 @@ pub(super) fn page(
             t!("Where this project lives on this host."),
             None,
             general_rows,
+            wide,
+            groups.is_empty(),
+            cx,
+        ));
+    }
+
+    if let Some(group) = repos::repos_group(bench, settings, folder, query, narrow_rows, this, cx) {
+        groups.push(gutter_group(
+            t!("Repositories"),
+            group.count,
+            t!("The code this project works on, if any."),
+            group.action,
+            group.rows,
             wide,
             groups.is_empty(),
             cx,

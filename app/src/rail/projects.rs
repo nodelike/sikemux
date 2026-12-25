@@ -411,6 +411,15 @@ fn project_menu(
                         }))),
                 );
             if let Some(id) = renamed.clone() {
+                popup = popup.item(
+                    ui::MenuRow::new(t!("Attach repositories…"))
+                        .icon(Icon::Git)
+                        .item(cx)
+                        .on_click(act(Rc::new({
+                            let id = id.clone();
+                            move |bench, _, cx| bench.choose_repos(&id, cx)
+                        }))),
+                );
                 popup = popup.item(if path.is_dir() {
                     ui::MenuRow::new(t!("Rename folder…"))
                         .icon(Icon::Pencil)
@@ -840,8 +849,13 @@ fn surfaces(
     let keyed = workbench.rails.keyed(Rail::Side);
     let bench = cx.entity().downgrade();
     let mut rows: Vec<AnyElement> = Vec::new();
+    let has_repos = (workbench.project())
+        .is_none_or(|project| project.has_repos() || project.cloning.is_some());
     for (index, surface) in crate::pane_kind::SURFACES.into_iter().enumerate() {
         let (kind, command) = (surface.kind, surface.command);
+        if kind == PaneKind::Git && !has_repos && front != Some(kind) {
+            continue;
+        }
         let bench = bench.clone();
         let keys = keymap::hint(command, cx);
         let row = tree_row(

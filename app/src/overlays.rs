@@ -85,6 +85,7 @@ overlays! {
     sending_teammate: crate::send_to::SendToTeammate => SendToTeammate, Dialog, true, crate::send_to::view;
     installing_mod: crate::mod_install::Installing => InstallingMod, Dialog, true, crate::mod_install::view;
     installing_theme: crate::theme_install::Installing => InstallingTheme, Dialog, true, crate::theme_install::view;
+    making_project: crate::new_project::Making => MakingProject, Dialog, true, crate::new_project::view;
     renaming_folder: crate::rename_folder::Renaming => RenamingFolder, Dialog, true, crate::rename_folder::view;
     /// The bug report the person is writing, and then the issue it was filed as.
     reporting_bug: crate::screens::bug_report::Reporting => ReportingBug, Dialog, true, crate::screens::bug_report::view;

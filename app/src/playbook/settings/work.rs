@@ -36,8 +36,9 @@ pub(super) fn work_landing_group(
 ) -> Option<Vec<AnyElement>> {
     let mut rows = Vec::new();
     let project = bench.project_at(folder);
+    let has_repos = project.is_some_and(|project| project.has_repos());
 
-    if match_row(query, "new chats start in a worktree edits branch") {
+    if has_repos && match_row(query, "new chats start in a worktree edits branch") {
         let on = project.is_some_and(|p| p.worktree_default);
         let preferences = bench.preferences();
         let (this_wt, folder_wt, map_wt) = (
@@ -110,7 +111,7 @@ pub(super) fn work_landing_group(
         }
 
         if let Some(means) =
-            means.filter(|_| match_row(query, "landed means committed pushed merged"))
+            means.filter(|_| has_repos && match_row(query, "landed means committed pushed merged"))
         {
             let chosen = MEANS
                 .iter()

@@ -83,6 +83,14 @@ made for other apps.
 - Work's STATE column is one plain label. Standing work that is watching or paused stays
   quiet (secondary and tertiary ink, no accent); its Triggers, Playbook and Runs show only
   when they hold something, so finite work wears none of that chrome.
+- A project is a name and a place to work; repositories are something it may have. With none,
+  nothing about git shows: no Changes row in the tree, no worktree switch, and Changes itself is
+  one calm line with a way to attach one, never a warning. With one, git reads as it always has.
+  With several, the main one opens first, and Changes names the repository beside its branch, in
+  the menu that switches both.
+- New project asks for a name and offers no repository, a new one or existing ones, on one
+  small sheet. Settings keeps a project's repositories as rows under General. Main is a star,
+  as in Changes; detaching leaves the folder alone, so it asks nothing and offers Undo.
 - Thoughts is a capture transcript, never an inbox: under each thought sits one quiet receipt
   line (`→`, the agent's mark, `@Chief · Project`, or `Saved`) that opens where it went. No
   standing buttons, filter chips or counts; what else can be done shows on hover. Every menu

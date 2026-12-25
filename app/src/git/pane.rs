@@ -691,7 +691,11 @@ impl GitPane {
             .map(|s| s.branch.as_str())
             .unwrap_or_default();
         if self.repo == self.project_repo {
-            let project_git = bench.project()?.git.as_ref()?;
+            let project = bench.project()?;
+            let attached = (project.repos.iter())
+                .find(|held| held.path == Path::new(&self.project_repo))
+                .and_then(|held| held.git.as_ref());
+            let project_git = attached.or(project.git.as_ref())?;
             if project_git.branch == branch {
                 return project_git.pull.clone();
             }

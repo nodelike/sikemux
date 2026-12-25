@@ -651,19 +651,6 @@ impl Workbench {
         cx.notify();
     }
 
-    /// Puts `text` in the open palette's field for the person to finish typing.
-    pub fn type_in_palette(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(palette) = self.overlays.palette.as_mut() else {
-            return;
-        };
-        palette.input.update(cx, |input, cx| {
-            input.set_value(text.clone(), window, cx);
-            input.focus(window, cx);
-        });
-        palette.filter(&text);
-        self.parts.redraw(&self.parts.finder, cx);
-    }
-
     /// Closes the open palette with nothing picked.
     pub fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(spec) = self.leave_palette(window, cx) else {
