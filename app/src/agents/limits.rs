@@ -707,37 +707,15 @@ fn who(agent: &Agent, shown: &Shown, cx: &App) -> Div {
 
 /// The account's sign-in with most of it hidden, or the person's own name on it.
 fn signed_in_as(agent: &Agent, shown: &Shown, size: f32, cx: &App) -> Option<Div> {
-    let part = |text: String| ui::text(text, size, FontWeight::NORMAL);
-    let line = div().min_w_0().flex().items_baseline().overflow_hidden();
     let mail = (shown.email).or_else(|| shown.name.contains('@').then_some(shown.name.as_str()));
     if let Some(mail) = mail {
-        let (start, end) = masked(mail);
-        return Some(
-            line.child(part(start).flex_none())
-                .child(
-                    ui::text("•••", TEXT_3XS, FontWeight::NORMAL)
-                        .flex_none()
-                        .mx(px(1.))
-                        .text_color(Tokens::get(cx).text_tertiary),
-                )
-                .child(part(end).min_w_0().truncate()),
-        );
+        return Some(crate::accounts::masked_email(mail, size, cx));
     }
-    (shown.profile.is_some() && shown.name != agent.name)
-        .then(|| line.child(part(shown.name.clone()).min_w_0().truncate()))
-}
-
-/// An email cut to what tells accounts apart: `vik` and `s@gmail.com`.
-fn masked(mail: &str) -> (String, String) {
-    let (local, domain) = mail.split_once('@').unwrap_or((mail, ""));
-    let letters: Vec<char> = local.chars().collect();
-    let start = letters.iter().take(3.min(letters.len() / 2)).collect();
-    let last = letters.last().filter(|_| letters.len() > 4);
-    let end = last.into_iter().collect::<String>();
-    match domain {
-        "" => (start, end),
-        domain => (start, format!("{end}@{domain}")),
-    }
+    (shown.profile.is_some() && shown.name != agent.name).then(|| {
+        ui::text(shown.name.clone(), size, FontWeight::NORMAL)
+            .min_w_0()
+            .truncate()
+    })
 }
 
 /// The agent's mark, with a dot on it when new chats start on this account.
@@ -1700,7 +1678,7 @@ fn done_row(done: &Resetting, cx: &App) -> Div {
 fn said_as(agent: &Agent, shown: &Shown) -> String {
     match shown.name.contains('@') {
         true => {
-            let (start, end) = masked(&shown.name);
+            let (start, end) = crate::accounts::masked(&shown.name);
             format!("{} {start}•••{end}", agent.name)
         }
         false => shown.name.clone(),
