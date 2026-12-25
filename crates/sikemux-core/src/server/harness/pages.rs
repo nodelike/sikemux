@@ -641,47 +641,50 @@ pub(crate) async fn show_page(
     let project = crate::server::caller::project_of(core, &request);
     let ask = (asker.as_deref()).and_then(|agent_id| core.chats().get(agent_id)?.answering());
     let derived_from_param = parse_derived_from(&request.params);
-    let (page, owner_agent, content_changed, should_sync, archived_id) = match requested_id {
-        Some(id) => {
-            if !crate::pages::is_page_id(&id) {
-                return Err(format!(
-                    "{id} is no page Sikemux keeps; page_list finds the kept ones"
-                ));
-            }
-            let explicit_path = request
-                .params
-                .get("path")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|p| !p.is_empty())
-                .map(PathBuf::from);
-            if let Some(path) = explicit_path.as_deref() {
-                if !path.is_absolute() {
-                    return Err("path must be absolute".into());
+    let roster_names = super::project_roster_names(core, &project);
+    let (page, owner_agent, content_changed, should_sync, archived_id, lint_warnings) =
+        match requested_id {
+            Some(id) => {
+                if !crate::pages::is_page_id(&id) {
+                    return Err(format!(
+                        "{id} is no page Sikemux keeps; page_list finds the kept ones"
+                    ));
                 }
-                if !sikemux_pages::is_artifact_source(path) {
-                    return Err("page_show with id only updates .md or .html artifacts".into());
+                let explicit_path = request
+                    .params
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .map(PathBuf::from);
+                if let Some(path) = explicit_path.as_deref() {
+                    if !path.is_absolute() {
+                        return Err("path must be absolute".into());
+                    }
+                    if !sikemux_pages::is_artifact_source(path) {
+                        return Err("page_show with id only updates .md or .html artifacts".into());
+                    }
                 }
-            }
-            let explicit_title = request
-                .params
-                .get("title")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|t| !t.is_empty())
-                .map(str::to_owned);
-            if crate::pages::page_file(&dir, &id).is_none() {
-                let _ = crate::server::hosts::pages::fetch_from_linked_hosts(core, &id).await;
-            }
-            let fallback_agent = asker.clone().unwrap_or_default();
-            let fallback_name = asker
-                .as_deref()
-                .and_then(|agent_id| core.names().get(agent_id))
-                .map(|named| named.name)
-                .unwrap_or_default();
-            let fallback_project = project.clone();
-            let derived_from_update = derived_from_param.clone();
-            blocking(move || {
+                let explicit_title = request
+                    .params
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .map(str::to_owned);
+                if crate::pages::page_file(&dir, &id).is_none() {
+                    let _ = crate::server::hosts::pages::fetch_from_linked_hosts(core, &id).await;
+                }
+                let fallback_agent = asker.clone().unwrap_or_default();
+                let fallback_name = asker
+                    .as_deref()
+                    .and_then(|agent_id| core.names().get(agent_id))
+                    .map(|named| named.name)
+                    .unwrap_or_default();
+                let fallback_project = project.clone();
+                let derived_from_update = derived_from_param.clone();
+                let roster_for_lint = roster_names.clone();
+                blocking(move || {
                 let kept = crate::pages::page_file(&dir, &id).is_some();
                 if !kept {
                     return Ok(Err(format!(
@@ -786,74 +789,100 @@ pub(crate) async fn show_page(
                     .or(existing_title)
                     .unwrap_or_else(|| "Page".to_owned());
                 let should_sync = changed || explicit_path.is_some();
+                let md_source = explicit_path
+                    .clone()
+                    .or_else(|| {
+                        changed
+                            .then(|| {
+                                std::fs::read_to_string(sikemux_pages::source_file(&dir, &id))
+                                    .ok()
+                                    .map(PathBuf::from)
+                            })
+                            .flatten()
+                    })
+                    .filter(|src| sikemux_pages::is_markdown_source(src));
+                let lint_warnings = md_source
+                    .and_then(|src| std::fs::read_to_string(src).ok())
+                    .map(|raw| sikemux_pages::audit_markdown(&raw, &roster_for_lint))
+                    .unwrap_or_default();
                 Ok(Ok((
                     crate::pages::PageRef { id, title },
                     owner,
                     changed,
                     should_sync,
                     archived_id,
+                    lint_warnings,
                 )))
             })
             .await
             .map_err(|error| error.to_string())??
-        }
-        None => {
-            let path = PathBuf::from(required_text(&request.params, "path")?);
-            if !path.is_absolute() {
-                return Err("path must be absolute".into());
             }
-            let title = required_text(&request.params, "title")?.to_owned();
-            let owner = asker.clone().unwrap_or_default();
-            let work_id = request.params.get("workId").and_then(Value::as_i64);
-            let agent_name = (asker.as_deref())
-                .and_then(|agent_id| core.names().get(agent_id))
-                .map(|named| named.name)
-                .unwrap_or_default();
-            let asset_kind = match AssetKind::from_path(&path) {
-                AssetKind::Markdown => AssetKind::Markdown,
-                AssetKind::Html => AssetKind::Html,
-                _ => AssetKind::Artifact,
-            };
-            let source_path = Some(path.to_string_lossy().into_owned());
-            let mut asset_input = page_index::GeneratedAssetInput {
-                project: project.clone(),
-                agent: owner.clone(),
-                agent_name,
-                ask,
-                work_id,
-                asset_kind,
-                source_path,
-                ..Default::default()
-            };
-            let derived_from_new = derived_from_param.clone();
-            let page = blocking(move || {
-                let page = crate::pages::publish(&dir, &path, &title);
-                if let Ok(page) = &page {
-                    asset_input.id = Some(page.id.clone());
-                    asset_input.title = page.title.clone();
-                    asset_input.media_meta_json = std::fs::metadata(&path)
-                        .ok()
-                        .map(|meta| json!({ "bytes": meta.len() }).to_string());
-                    if let Err(error) = index.index_generated_asset(&asset_input) {
-                        eprintln!("sikemux core: page {} was not indexed: {error}", page.id);
-                    }
-                    if !derived_from_new.is_empty() {
-                        if let Err(error) = index.set_derived_from(&page.id, &derived_from_new) {
-                            eprintln!(
+            None => {
+                let path = PathBuf::from(required_text(&request.params, "path")?);
+                if !path.is_absolute() {
+                    return Err("path must be absolute".into());
+                }
+                let title = required_text(&request.params, "title")?.to_owned();
+                let owner = asker.clone().unwrap_or_default();
+                let work_id = request.params.get("workId").and_then(Value::as_i64);
+                let agent_name = (asker.as_deref())
+                    .and_then(|agent_id| core.names().get(agent_id))
+                    .map(|named| named.name)
+                    .unwrap_or_default();
+                let asset_kind = match AssetKind::from_path(&path) {
+                    AssetKind::Markdown => AssetKind::Markdown,
+                    AssetKind::Html => AssetKind::Html,
+                    _ => AssetKind::Artifact,
+                };
+                let source_path = Some(path.to_string_lossy().into_owned());
+                let mut asset_input = page_index::GeneratedAssetInput {
+                    project: project.clone(),
+                    agent: owner.clone(),
+                    agent_name,
+                    ask,
+                    work_id,
+                    asset_kind,
+                    source_path,
+                    ..Default::default()
+                };
+                let derived_from_new = derived_from_param.clone();
+                let roster_for_lint = roster_names.clone();
+                let (page, lint_warnings) = blocking(move || {
+                    let page = crate::pages::publish(&dir, &path, &title);
+                    let mut lint_warnings = Vec::new();
+                    if let Ok(page) = &page {
+                        asset_input.id = Some(page.id.clone());
+                        asset_input.title = page.title.clone();
+                        asset_input.media_meta_json = std::fs::metadata(&path)
+                            .ok()
+                            .map(|meta| json!({ "bytes": meta.len() }).to_string());
+                        if let Err(error) = index.index_generated_asset(&asset_input) {
+                            eprintln!("sikemux core: page {} was not indexed: {error}", page.id);
+                        }
+                        if !derived_from_new.is_empty() {
+                            if let Err(error) = index.set_derived_from(&page.id, &derived_from_new)
+                            {
+                                eprintln!(
                                 "sikemux core: derived_from for page {} was not stored: {error}",
                                 page.id
                             );
+                            }
+                        }
+                        adopt_deliverable_share_for_page(&index, &dir, &page.id, 1);
+                        if sikemux_pages::is_markdown_source(&path) {
+                            if let Ok(raw) = std::fs::read_to_string(&path) {
+                                lint_warnings =
+                                    sikemux_pages::audit_markdown(&raw, &roster_for_lint);
+                            }
                         }
                     }
-                    adopt_deliverable_share_for_page(&index, &dir, &page.id, 1);
-                }
-                Ok(page)
-            })
-            .await
-            .map_err(|error| error.to_string())??;
-            (page, owner, true, true, None)
-        }
-    };
+                    Ok(page.map(|page| (page, lint_warnings)))
+                })
+                .await
+                .map_err(|error| error.to_string())??;
+                (page, owner, true, true, None, lint_warnings)
+            }
+        };
     if content_changed {
         core.changed(What::ReadIn(
             Topic::Pages,
@@ -977,6 +1006,14 @@ pub(crate) async fn show_page(
     if !stored_derived_from.is_empty() {
         if let Some(object) = answer.as_object_mut() {
             object.insert("derivedFrom".into(), json!(stored_derived_from));
+        }
+    }
+    if !lint_warnings.is_empty() {
+        if let Some(object) = answer.as_object_mut() {
+            object.insert(
+                "warnings".into(),
+                serde_json::to_value(&lint_warnings).unwrap_or_default(),
+            );
         }
     }
     Ok(answer)

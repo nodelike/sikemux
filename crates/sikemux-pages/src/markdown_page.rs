@@ -13,14 +13,14 @@ use pulldown_cmark::{
 use regex::Regex;
 
 #[derive(Default)]
-struct Frontmatter {
-    title: Option<String>,
-    subtitle: Option<String>,
-    eyebrow: Option<String>,
-    date: Option<String>,
-    author: Option<String>,
+pub(crate) struct Frontmatter {
+    pub(crate) title: Option<String>,
+    pub(crate) subtitle: Option<String>,
+    pub(crate) eyebrow: Option<String>,
+    pub(crate) date: Option<String>,
+    pub(crate) author: Option<String>,
     /// `Some(dark)` when the frontmatter picks a theme; otherwise the reader's theme decides.
-    dark: Option<bool>,
+    pub(crate) dark: Option<bool>,
 }
 
 pub(crate) fn render(markdown: &str) -> String {
@@ -87,7 +87,7 @@ pub(crate) fn render(markdown: &str) -> String {
     doc
 }
 
-fn parse_frontmatter(source: &str) -> (Frontmatter, &str) {
+pub(crate) fn parse_frontmatter(source: &str) -> (Frontmatter, &str) {
     let rest = if let Some(after) = source.strip_prefix("---\r\n") {
         after
     } else if let Some(after) = source.strip_prefix("---\n") {

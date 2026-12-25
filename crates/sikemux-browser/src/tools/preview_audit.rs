@@ -322,6 +322,7 @@ pub(super) const PREVIEW_LINT_SCRIPT: &str = r#"
     let unfoldedWords = 0;
     const visibleChunks = [];
     const proseChunks = [];
+    const nonPreChunks = [];
     const MAX_AUDIT_CHARS = 200000;
     if (document.body) {
         const skip = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE", "SVG"]);
@@ -367,6 +368,7 @@ pub(super) const PREVIEW_LINT_SCRIPT: &str = r#"
         };
         const visibleState = { block: null, space: false, chars: 0 };
         const proseState = { block: null, space: false, chars: 0 };
+        const nonPreState = { block: null, space: false, chars: 0 };
         const showMask = NodeFilter.SHOW_TEXT | (NodeFilter.SHOW_ELEMENT || 1);
         const walker = document.createTreeWalker(document.body, showMask);
         let node;
@@ -379,6 +381,8 @@ pub(super) const PREVIEW_LINT_SCRIPT: &str = r#"
                     visibleState.space = false;
                     proseState.block = null;
                     proseState.space = false;
+                    nonPreState.block = null;
+                    nonPreState.space = false;
                 }
                 continue;
             }
@@ -391,6 +395,9 @@ pub(super) const PREVIEW_LINT_SCRIPT: &str = r#"
                 if (raw.length > 0) {
                     const block = blockOwner(el);
                     if (visibleState.block === block) visibleState.space = true;
+                    if (nonPreState.block === block && !el.closest("pre")) {
+                        nonPreState.space = true;
+                    }
                     if (proseState.block === block && !el.closest("code,pre,kbd,samp")) {
                         proseState.space = true;
                     }
@@ -402,6 +409,9 @@ pub(super) const PREVIEW_LINT_SCRIPT: &str = r#"
             const block = blockOwner(el);
             unfoldedWords += txt.split(/\s+/).filter(Boolean).length;
             appendChunk(visibleChunks, visibleState, block, txt, leadWs, trailWs);
+            if (!el.closest("pre")) {
+                appendChunk(nonPreChunks, nonPreState, block, txt, leadWs, trailWs);
+            }
             if (!el.closest("code,pre,kbd,samp")) {
                 appendChunk(proseChunks, proseState, block, txt, leadWs, trailWs);
             }
@@ -559,6 +569,48 @@ pub(super) const PREVIEW_LINT_SCRIPT: &str = r#"
             });
         }
     }
+    const wideTables = [];
+    if (document.body && typeof document.body.querySelectorAll === "function") {
+        const tables = document.body.querySelectorAll("table");
+        const tLimit = Math.min(tables.length || 0, 64);
+        for (let i = 0; i < tLimit; i++) {
+            const table = tables[i];
+            if (!table || isHidden(table)) continue;
+            const rows = table.rows && typeof table.rows.length === "number"
+                ? table.rows
+                : (typeof table.querySelectorAll === "function" ? table.querySelectorAll("tr") : []);
+            let maxCols = 0;
+            let headerSample = "";
+            const rLimit = Math.min(rows.length || 0, 64);
+            for (let r = 0; r < rLimit; r++) {
+                const row = rows[r];
+                if (!row || isHidden(row)) continue;
+                const cells = row.cells && typeof row.cells.length === "number"
+                    ? row.cells
+                    : (typeof row.querySelectorAll === "function" ? row.querySelectorAll("th,td") : []);
+                let cols = 0;
+                const labels = [];
+                const cLimit = Math.min(cells.length || 0, 32);
+                for (let c = 0; c < cLimit; c++) {
+                    const cell = cells[c];
+                    if (!cell) continue;
+                    const span = parseInt(cell.colSpan || (typeof cell.getAttribute === "function" ? cell.getAttribute("colspan") : 1), 10);
+                    cols += Number.isFinite(span) && span > 0 ? span : 1;
+                    if (!headerSample && labels.length < 6) {
+                        const t = String(cell.textContent || "").replace(/\s+/g, " ").trim();
+                        if (t) labels.push(t.slice(0, 24));
+                    }
+                }
+                if (cols > maxCols) maxCols = cols;
+                if (!headerSample && labels.length > 0) {
+                    headerSample = labels.join(" | ");
+                }
+            }
+            if (maxCols >= 5) {
+                wideTables.push({ columns: maxCols, sample: headerSample.slice(0, 80) });
+            }
+        }
+    }
     if (lowContrastCount > 0) {
         warnings.push({ kind: "lowContrast", count: lowContrastCount, samples: lowContrastSamples });
     }
@@ -566,6 +618,8 @@ pub(super) const PREVIEW_LINT_SCRIPT: &str = r#"
         unfoldedWords,
         visibleText: visibleChunks.join("\n"),
         proseText: proseChunks.join("\n"),
+        nonPreText: nonPreChunks.join("\n"),
+        wideTables: wideTables.slice(0, 12),
         unloadedImages: unloadedImages.slice(0, 12),
         warnings
     });
@@ -822,213 +876,33 @@ pub(super) fn preview_mobile_check_script(wait_for_resize: bool) -> String {
     }
 }
 
-const SAFE_EMAIL_DOMAINS: &[&str] = &[
-    "example.com",
-    "example.org",
-    "example.net",
-    "test.com",
-    "test.org",
-    "localhost",
-    "invalid",
-    "placeholder.com",
-    "acme.com",
-];
-
+#[cfg(test)]
+#[cfg(test)]
 pub(super) fn audit_preview_text(
     visible_text: &str,
     prose_text: &str,
     roster_names: &[String],
 ) -> Vec<Value> {
-    let mut warnings = Vec::new();
-
-    let mut em_dash_count = 0usize;
-    let mut em_dash_samples = Vec::new();
-    for (idx, _) in prose_text.match_indices('\u{2014}') {
-        em_dash_count += 1;
-        if em_dash_samples.len() < 3 {
-            let mut start = idx.saturating_sub(24);
-            while start > 0 && !prose_text.is_char_boundary(start) {
-                start -= 1;
-            }
-            let mut end = (idx + '\u{2014}'.len_utf8() + 24).min(prose_text.len());
-            while end < prose_text.len() && !prose_text.is_char_boundary(end) {
-                end += 1;
-            }
-            if let Some(snippet) = prose_text.get(start..end) {
-                em_dash_samples.push(snippet.split_whitespace().collect::<Vec<_>>().join(" "));
-            }
-        }
-    }
-    if em_dash_count > 0 {
-        warnings.push(json!({
-            "kind": "emDash",
-            "count": em_dash_count,
-            "samples": em_dash_samples,
-            "message": "Replace em dashes (U+2014) with commas, periods, parentheses, or colons.",
-        }));
-    }
-
-    let mut unprefixed = Vec::new();
-    for name in roster_names {
-        if name.len() < 3 {
-            continue;
-        }
-        let found = prose_text.match_indices(name.as_str()).any(|(idx, _)| {
-            let before = prose_text
-                .get(..idx)
-                .and_then(|head| head.chars().next_back());
-            let after = prose_text
-                .get(idx + name.len()..)
-                .and_then(|tail| tail.chars().next());
-            let clean_before = before.is_none_or(|c| {
-                c != '@' && !c.is_alphanumeric() && !matches!(c, '_' | '-' | '/' | '.')
-            });
-            let clean_after =
-                after.is_none_or(|c| !c.is_alphanumeric() && !matches!(c, '_' | '-' | '/'));
-            clean_before && clean_after
-        });
-        if found {
-            unprefixed.push(name.clone());
-        }
-    }
-    if !unprefixed.is_empty() {
-        warnings.push(json!({
-            "kind": "unprefixedAgentName",
-            "names": unprefixed,
-            "message": "Prefix agent names with @ everywhere they appear.",
-        }));
-    }
-
-    let mut email_count = 0usize;
-    let mut email_samples = Vec::new();
-    for token in visible_text.split_whitespace() {
-        if !token.contains('@') {
-            continue;
-        }
-        for part in split_single_middot(token) {
-            let cleaned = trim_email_wrappers(part);
-            if let Some(masked) = real_email_masked(cleaned) {
-                email_count += 1;
-                if email_samples.len() < 3 && !email_samples.contains(&masked) {
-                    email_samples.push(masked);
-                }
-            }
-        }
-    }
-    if email_count > 0 {
-        warnings.push(json!({
-            "kind": "piiEmail",
-            "count": email_count,
-            "samples": email_samples,
-            "message": "Remove real email addresses and PII from user-facing pages.",
-        }));
-    }
-
-    warnings
+    audit_preview_content(visible_text, prose_text, prose_text, &[], roster_names)
 }
 
-fn split_single_middot(token: &str) -> Vec<&str> {
-    let mut parts = Vec::new();
-    let mut start = 0usize;
-    for (idx, ch) in token.char_indices() {
-        if ch != '·' {
-            continue;
-        }
-        let prev_is_middot = token.get(..idx).is_some_and(|head| head.ends_with('·'));
-        let next_start = idx + ch.len_utf8();
-        let next_is_middot = token
-            .get(next_start..)
-            .is_some_and(|tail| tail.starts_with('·'));
-        if !prev_is_middot && !next_is_middot {
-            if let Some(piece) = token.get(start..idx).filter(|s| !s.is_empty()) {
-                parts.push(piece);
-            }
-            start = next_start;
-        }
-    }
-    if let Some(tail) = token.get(start..).filter(|s| !s.is_empty()) {
-        parts.push(tail);
-    }
-    parts
-}
-
-fn trim_email_wrappers(token: &str) -> &str {
-    token
-        .trim_matches(|c: char| {
-            matches!(
-                c,
-                '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | ',' | ';' | ':' | '"' | '\''
-            )
-        })
-        .trim_end_matches('.')
-}
-
-fn is_masked_email_local(local: &str) -> bool {
-    if local
-        .chars()
-        .any(|c| matches!(c, '*' | '•' | '●' | '◦' | '▪' | '■' | '…' | '·' | '∙' | '‧'))
-    {
-        return true;
-    }
-    if local.starts_with('.')
-        || local.ends_with('.')
-        || local.contains("..")
-        || local.contains("___")
-        || local.contains("---")
-    {
-        return true;
-    }
-    local
-        .as_bytes()
-        .windows(3)
-        .any(|w| w.iter().all(|b| b.eq_ignore_ascii_case(&b'x')))
-}
-
-pub(super) fn real_email_masked(candidate: &str) -> Option<String> {
-    let (local, domain) = candidate.split_once('@')?;
-    if local.is_empty()
-        || local.len() > 64
-        || domain.is_empty()
-        || domain.len() > 253
-        || domain.contains('@')
-        || is_masked_email_local(local)
-    {
-        return None;
-    }
-    if !local
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b"._%+-".contains(&b))
-    {
-        return None;
-    }
-    let domain_lower = domain.to_ascii_lowercase();
-    if SAFE_EMAIL_DOMAINS
-        .iter()
-        .any(|safe| domain_lower == *safe || domain_lower.ends_with(&format!(".{safe}")))
-    {
-        return None;
-    }
-    let labels: Vec<&str> = domain_lower.split('.').collect();
-    if labels.len() < 2 {
-        return None;
-    }
-    let tld = labels.last().copied()?;
-    if !(2..=16).contains(&tld.len()) || !tld.bytes().all(|b| b.is_ascii_alphabetic()) {
-        return None;
-    }
-    for label in &labels {
-        if label.is_empty()
-            || label.starts_with('-')
-            || label.ends_with('-')
-            || !label
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        {
-            return None;
-        }
-    }
-    let first = local.chars().next().unwrap_or('*');
-    Some(format!("{first}***@{domain_lower}"))
+pub(super) fn audit_preview_content(
+    visible_text: &str,
+    prose_text: &str,
+    non_pre_text: &str,
+    wide_tables: &[sikemux_pages::WideTable],
+    roster_names: &[String],
+) -> Vec<Value> {
+    sikemux_pages::audit_text(
+        visible_text,
+        prose_text,
+        non_pre_text,
+        wide_tables,
+        roster_names,
+    )
+    .into_iter()
+    .filter_map(|warning| serde_json::to_value(warning).ok())
+    .collect()
 }
 
 pub(super) fn merge_mobile_check(

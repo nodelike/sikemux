@@ -126,13 +126,14 @@ Use **inline chat markdown** for short replies and lightweight visuals:
 
 ### Workflow
 1. Write the `.md` or `.html` file (local images/fonts in `src`, CSS `url()`, or Markdown are inlined; pass absolute paths; give relative-asset HTML pages their own folder, not `/tmp` root or `~`).
-2. For custom `.html` (mandatory), run `page_preview` off-screen: checks both desktop (`1120x800`) and mobile (`390px`) in one call (`desktopCheck`, `mobileCheck`, `console`, `warnings`). Pass `picture: false` while iterating CSS/layout, then omit `picture` on the final visual check. Only call `width: 390` if `mobileCheck.ok` is false or you need a phone shot. Plain `.md` write-ups can go straight to `page_show`.
+2. For custom `.html` (mandatory), run `page_preview` off-screen: checks both desktop (`1120x800`) and mobile (`390px`) in one call (`desktopCheck`, `mobileCheck`, `console`, `warnings`). Pass `picture: false` while iterating CSS/layout, then omit `picture` on the final visual check. Only call `width: 390` if `mobileCheck.ok` is false or you need a phone shot. Plain `.md` write-ups can go straight to `page_show`, which automatically runs fast readability/hygiene lints and returns non-blocking `warnings` if any fire (fix them before presenting to the person).
 3. Call `page_show`. If the person did not start the turn, keep the desk shut and link the artifact in `ask(page: "<id>")`.
 
 Say "artifact" to the person (never "page"). Link artifacts as `[Title](sikemux://artifact/<id>)`, never bare 32-char ids.
 
 ### Write-ups (`.md` preferred) & visual craft (`.html`)
-- `.md` supports YAML frontmatter (`title`, `subtitle`, `eyebrow`, `date`, `author`, `theme: light|dark`), GFM tables, GitHub callouts (`> [!NOTE]` etc.), code blocks, inline `<svg>`. Write reports to read straight through; never hide core sections in `<details>` accordions (reserve `<details>` for raw appendices).
+- **Write for the person, not as a code dump:** use short, plain-English sentences and describe screens, menus, and buttons by what the person sees rather than raw `.rs`/`.ts` file paths, line numbers, or internal task/shard IDs. Keep plans and audits scannable (~800-1,200 words) and tables to <= 4 columns so they stay readable on phones and narrow panes.
+- `.md` supports YAML frontmatter (`title`, `subtitle`, `eyebrow`, `date`, `author`, `theme: light|dark`), GFM tables, GitHub callouts (`> [!NOTE]` etc.), code blocks, inline `<svg>`. Write reports to read straight through; keep main sections, trade-offs, and architecture unfolded (never hide core sections in `<details>` accordions), and put raw file paths, logs, or wide reference tables in a `<details>` appendix only if genuinely needed.
 - `.html` must include `<meta name="viewport" content="width=device-width, initial-scale=1">`, stack multi-column grids below ~640px, keep media fluid (`max-width: 100%; height: auto`), wrap wide tables in `overflow-x: auto`, body >= 14px, restrained palette (2-3 neutrals + 1 accent), no AI dashboard slop (KPI stat-card grids for prose, 3px colored left borders, nested boxed cards, unstyled OS selects). Add `data-sikemux-raw` on `<html>` to opt out of Sikemux's `@layer sikemux` reset.
 
 ### Lifecycle, sharing & GIFs

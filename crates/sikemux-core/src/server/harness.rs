@@ -1151,20 +1151,7 @@ async fn dispatch(
             if let Value::Object(map) = &mut request.params {
                 map.remove("_prebuilt");
             }
-            let running = core.running_agents();
-            let mut roster: Vec<String> = core
-                .names()
-                .of(&running)
-                .into_iter()
-                .filter(|named| named.project == request.project)
-                .map(|named| named.name)
-                .filter(|name| name.len() >= 3)
-                .collect();
-            if !roster.iter().any(|name| name == "Chief") {
-                roster.push("Chief".to_owned());
-            }
-            roster.sort();
-            roster.dedup();
+            let roster = project_roster_names(core, &request.project);
             set_param(&mut request.params, "_rosterNames", json!(roster));
             DispatchOutcome::Pending(Box::pin(forward(core, request)))
         }
@@ -1811,6 +1798,24 @@ fn set_param(params: &mut Value, key: &str, value: Value) {
     if let Some(fields) = params.as_object_mut() {
         fields.insert(key.to_owned(), value);
     }
+}
+
+pub(super) fn project_roster_names(core: &Core, project: &str) -> Vec<String> {
+    let running = core.running_agents();
+    let mut roster: Vec<String> = core
+        .names()
+        .of(&running)
+        .into_iter()
+        .filter(|named| named.project == project)
+        .map(|named| named.name)
+        .filter(|name| name.len() >= 3)
+        .collect();
+    if !roster.iter().any(|name| name == "Chief") {
+        roster.push("Chief".to_owned());
+    }
+    roster.sort();
+    roster.dedup();
+    roster
 }
 
 pub(super) fn is_background_agent(core: &Core, agent_id: &str) -> bool {
