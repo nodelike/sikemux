@@ -1,0 +1,27 @@
+# @Chief's chat in a narrow split: its role leaves the header whole before the project's name is cut.
+stage 1440 900
+window 1180 760
+prefer themeId aura-noir
+project storefront shop
+servers chief-header-servers.json
+shared storefront srv_nodelike/org_1
+settle 3
+core openChief {"project":"storefront"}
+front Chief storefront
+settle 6
+snap chief-header-split-whole-dark
+key cmd-d
+settle 3
+snap chief-header-split-org-dark
+prefer themeId aura-day
+settle 2
+snap chief-header-split-org-light
+core openChief {"project":"infra"}
+front Chief infra
+settle 3
+key cmd-d
+settle 3
+snap chief-header-split-local-light
+prefer themeId aura-noir
+settle 2
+snap chief-header-split-local-dark
