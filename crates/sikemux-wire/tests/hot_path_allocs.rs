@@ -158,6 +158,7 @@ fn boxed_wire_variants_preserve_flat_json_shape() {
             update_required: None,
             notifications: Vec::new(),
             require_approval: false,
+            tailnet_only: false,
             held: None,
         }),
     };
