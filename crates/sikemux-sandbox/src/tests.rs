@@ -1,7 +1,9 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use crate::linux::build_bwrap_args;
+use crate::linux::{
+    build_bwrap_args, evaluate_userns_access, read_userns_sysctls_from, UsernsCheck, UsernsSysctls,
+};
 use crate::macos::{escape_sbpl_string, generate_sbpl_profile};
 use crate::windows::{WindowsSandboxBackend, WindowsSandboxPlan};
 use crate::{
@@ -209,6 +211,82 @@ fn windows_plan_and_fail_closed_behavior() {
     let relaxed = strict.with_require_enforced(false);
     let ok = WindowsSandboxBackend.wrap(&relaxed, cmd);
     assert!(ok.is_ok());
+}
+
+#[test]
+fn linux_userns_check_detects_apparmor_restriction_and_sysctl_fast_paths() {
+    let tmp_root = std::env::temp_dir().join(format!(
+        "sikemux-sandbox-apparmor-userns-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_root);
+    let kernel_dir = tmp_root.join("kernel");
+    let user_dir = tmp_root.join("user");
+    std::fs::create_dir_all(&kernel_dir).expect("create fake proc/sys/kernel");
+    std::fs::create_dir_all(&user_dir).expect("create fake proc/sys/user");
+
+    // Ubuntu 24.04/26.04: unprivileged_userns_clone=1 (or absent), apparmor_restrict_unprivileged_userns=1.
+    std::fs::write(kernel_dir.join("unprivileged_userns_clone"), "1\n").expect("write clone");
+    std::fs::write(
+        kernel_dir.join("apparmor_restrict_unprivileged_userns"),
+        "1\n",
+    )
+    .expect("write apparmor");
+    std::fs::write(user_dir.join("max_user_namespaces"), "15000\n").expect("write max_userns");
+
+    let ubuntu_sysctls = read_userns_sysctls_from(&tmp_root);
+    assert_eq!(
+        ubuntu_sysctls,
+        UsernsSysctls {
+            unprivileged_userns_clone: Some(true),
+            max_user_namespaces: Some(15000),
+            apparmor_restrict_unprivileged_userns: Some(true),
+        }
+    );
+    // Without an AppArmor profile permitting bwrap, the probe fails -> RestrictedByAppArmor.
+    assert_eq!(
+        evaluate_userns_access(ubuntu_sysctls, || false),
+        UsernsCheck::RestrictedByAppArmor
+    );
+    // With an AppArmor profile permitting /usr/bin/bwrap, the probe succeeds -> Allowed.
+    assert_eq!(
+        evaluate_userns_access(ubuntu_sysctls, || true),
+        UsernsCheck::Allowed
+    );
+
+    // Fast-path sysctl disables must short-circuit without invoking the subprocess probe.
+    let disabled_clone = UsernsSysctls {
+        unprivileged_userns_clone: Some(false),
+        max_user_namespaces: Some(15000),
+        apparmor_restrict_unprivileged_userns: None,
+    };
+    assert_eq!(
+        evaluate_userns_access(disabled_clone, || panic!("probe must not run")),
+        UsernsCheck::DisabledBySysctl
+    );
+
+    let zero_max = UsernsSysctls {
+        unprivileged_userns_clone: None,
+        max_user_namespaces: Some(0),
+        apparmor_restrict_unprivileged_userns: None,
+    };
+    assert_eq!(
+        evaluate_userns_access(zero_max, || panic!("probe must not run")),
+        UsernsCheck::DisabledBySysctl
+    );
+
+    // Non-AppArmor probe failure (e.g., container seccomp blocking CLONE_NEWUSER).
+    let unrestricted_sysctls = UsernsSysctls {
+        unprivileged_userns_clone: Some(true),
+        max_user_namespaces: Some(15000),
+        apparmor_restrict_unprivileged_userns: Some(false),
+    };
+    assert_eq!(
+        evaluate_userns_access(unrestricted_sysctls, || false),
+        UsernsCheck::ProbeFailed
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_root);
 }
 
 #[test]
