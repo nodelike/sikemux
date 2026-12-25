@@ -768,7 +768,12 @@ impl Words {
 
     fn tall(self) -> f32 {
         let lines = [self.name, self.title > 0., self.line];
-        6. + lines.iter().filter(|line| **line).count() as f32 * (self.size + 3.)
+        6. + lines.iter().filter(|line| **line).count() as f32 * self.row()
+    }
+
+    /// How tall each line of it is.
+    fn row(self) -> f32 {
+        self.size + 3.
     }
 
     /// About half the width of what is said of `agent`.
@@ -1578,9 +1583,9 @@ fn said(
         agent.state,
         SwarmAgentState::Frozen | SwarmAgentState::Asleep | SwarmAgentState::Stopped
     );
-    let name_ink = match quiet {
-        true => t.text_tertiary,
-        false => t.text_primary,
+    let (name_ink, title_ink) = match quiet {
+        true => (t.text_tertiary, t.text_tertiary),
+        false => (t.text_primary, t.text_secondary),
     };
     // An agent with no name goes by its title alone.
     let (first, second) = match handle {
@@ -1634,6 +1639,7 @@ fn said(
                     .flex()
                     .flex_col()
                     .items_center()
+                    .line_height(crate::theme::ui_text(words.row()))
                     .when(look.lens, |label| {
                         label
                             .px(SPACE_2)
@@ -1651,7 +1657,7 @@ fn said(
                             }),
                     )
                     .children((second.filter(|_| words.title > 0.)).map(|title| {
-                        said(title, words.small(), FontWeight::NORMAL, t.text_tertiary)
+                        said(title, words.small(), FontWeight::NORMAL, title_ink)
                             .opacity(words.title)
                     }))
                     .children(line),
