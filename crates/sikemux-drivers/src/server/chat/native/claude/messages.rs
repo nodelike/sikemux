@@ -146,6 +146,7 @@ pub(crate) enum SystemEvent {
     ApiRetry {
         attempt: Option<u64>,
         error_status: Option<u64>,
+        error: Option<String>,
     },
     CompactBoundary {
         compact_metadata: Option<CompactMetadata>,

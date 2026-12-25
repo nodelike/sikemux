@@ -48,8 +48,9 @@ internal fun HostWithoutSnapshot(
     val palette = SikemuxTheme.palette
     val typography = SikemuxTheme.typography
     val haptics = LocalHaptics.current
+    val phoneOffline by hub.phoneOffline.collectAsState()
     val outdated = entry.status.outdated
-    if (entry.connecting && entry.status.problem == null) {
+    if (entry.connecting && entry.status.problem == null && !phoneOffline) {
         Box(contentAlignment = Alignment.Center, modifier = modifier.fillMaxSize()) {
             Row(
                 horizontalArrangement = Arrangement.spacedBy(SikemuxSpace.s2h),
@@ -65,7 +66,12 @@ internal fun HostWithoutSnapshot(
         when (outdated) {
             OutdatedSide.Host -> "This host needs a newer Sikemux" to null
             OutdatedSide.Phone -> "Update this app" to "This host runs a newer Sikemux."
-            null -> "Can't reach ${entry.name}" to "It may be asleep, offline, or have remote access turned off."
+            null ->
+                if (phoneOffline) {
+                    "This phone is offline" to "Connect to Wi-Fi or cellular to reach ${entry.name}."
+                } else {
+                    "Can't reach ${entry.name}" to "It may be asleep, offline, or have remote access turned off."
+                }
         }
     HomePromptState(
         icon = hostKindIcon(entry.hostKind),

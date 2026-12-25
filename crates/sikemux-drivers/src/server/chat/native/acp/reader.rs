@@ -152,7 +152,27 @@ impl Driver {
         if self.antigravity {
             if !self.sink.reloading() {
                 if antigravity::is_network_issue_notice(&update) {
-                    self.turns.locked().saw_network_notice = true;
+                    let retry_attempt = {
+                        let mut turns = self.turns.locked();
+                        turns.saw_network_notice = true;
+                        if turns.unanswered > 0 {
+                            turns.network_retry_attempt += 1;
+                            Some(turns.network_retry_attempt)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(attempt) = retry_attempt {
+                        self.sink.update(
+                            session_id,
+                            crate::acp::failure::retrying(
+                                "antigravity:network",
+                                "connection",
+                                attempt,
+                                "",
+                            ),
+                        );
+                    }
                     return;
                 }
                 if matches!(
@@ -163,7 +183,9 @@ impl Driver {
                             | UpdateKind::ToolCall
                     )
                 ) {
-                    self.turns.locked().saw_network_notice = false;
+                    let mut turns = self.turns.locked();
+                    turns.saw_network_notice = false;
+                    turns.network_retry_attempt = 0;
                 }
             }
             self.track_antigravity_tool(&update);
@@ -200,6 +222,7 @@ impl Driver {
         }
         mcp_calls::as_mcp_call(&mut update, &self.servers);
         offer_compact(&mut update, self.compact);
+        sanitize_retry_warning(&mut update);
         self.follow_unprompted(&update);
         self.sink.update(session_id, update);
     }
@@ -384,6 +407,7 @@ impl Reads for Driver {
             turns.missing_sikemux_tools = false;
             turns.unknown_model_key = None;
             turns.saw_network_notice = false;
+            turns.network_retry_attempt = 0;
             turns.prompt_settled.notify_waiters();
             let was = std::mem::take(&mut turns.compacting);
             if was {
@@ -396,5 +420,35 @@ impl Reads for Driver {
         }
         self.asked_questions.clear();
         self.rpc.close();
+    }
+}
+
+fn sanitize_retry_warning(update: &mut Value) {
+    let Some(failure) = update
+        .pointer_mut("/_meta/jetbrains/air/sessionFailure")
+        .and_then(Value::as_object_mut)
+    else {
+        return;
+    };
+    if failure.get("severity").and_then(Value::as_str) != Some("warning") {
+        return;
+    }
+    let raw_title = failure
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let mut category = failure
+        .get("category")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    if category != "connection" && crate::acp::failure::sounds_offline(&raw_title) {
+        category = "connection".to_owned();
+        failure.insert("category".to_owned(), Value::String(category.clone()));
+    }
+    let cleaned = crate::acp::failure::clean_retry_detail(&category, &raw_title);
+    if cleaned != raw_title {
+        failure.insert("title".to_owned(), Value::String(cleaned));
     }
 }

@@ -149,9 +149,10 @@ fun TerminalScreen(
     }
 
     val snapshots by hub.snapshots.collectAsState()
+    val phoneOffline by hub.phoneOffline.collectAsState()
     val snapshot = snapshots[core] ?: HostSnapshot(core = core)
     val device = hub.device(core)
-    val status = summarizeHostStatus(snapshot, device)
+    val status = summarizeHostStatus(snapshot, device, phoneOffline = phoneOffline)
     val listedAgent = snapshot.view?.inbox?.agents?.firstOrNull { it.session == session }
     val currentTitle = listedAgent?.title ?: title
     val state = remember(core, session) { TerminalState() }

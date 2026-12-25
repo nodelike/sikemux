@@ -122,6 +122,7 @@ final class Hub {
     private(set) var devices: [PairedDevice] = []
     private(set) var loaded = false
     private(set) var problem: String?
+    private(set) var phoneOffline = false
     @ObservationIgnored var deviceResolver: (any ServerDeviceResolver)?
 
     var hosts: [String: HostLive] = [:]
@@ -683,6 +684,10 @@ final class Hub {
     }
 
     private func networkChanged(_ status: NWPath.Status, key: String) {
+        phoneOffline = status != .satisfied
+        #if DEBUG
+            if Showcase.current != nil { phoneOffline = false }
+        #endif
         defer { lastPath = key }
         guard lastPath != nil, key != lastPath, status == .satisfied, !away, !backgrounded else { return }
         Self.log.info("network changed (\(key, privacy: .public))")

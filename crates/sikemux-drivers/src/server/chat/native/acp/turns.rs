@@ -37,6 +37,8 @@ pub(super) struct Turns {
     /// True when Antigravity streamed its canned network-issue warning chunk during the turn.
     #[serde(skip)]
     pub(super) saw_network_notice: bool,
+    #[serde(skip)]
+    pub(super) network_retry_attempt: u64,
     /// True when Antigravity opened with no selectable models in `configOptions`.
     #[serde(skip)]
     pub(super) model_catalog_empty: bool,

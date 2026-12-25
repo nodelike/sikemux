@@ -147,12 +147,8 @@ struct DeviceBody: View {
     @ViewBuilder
     private func unreachable(_ status: HostStatus, _ device: PairedDevice?) -> some View {
         let hostName = device?.displayName ?? String(localized: "this host")
-        let words: (String, String?) =
-            switch status.outdated {
-            case .host: ("This host needs a newer Sikemux", nil)
-            case .phone: ("Update this app", "This host runs a newer Sikemux.")
-            case nil: ("Can't reach \(hostName)", "It may be asleep, offline, or have remote access turned off.")
-            }
+        let words = HostStatus.unreachableCopy(
+            hostName: hostName, phoneOffline: hub.phoneOffline, outdated: status.outdated)
         Prompt(
             icon: status.outdated != nil ? Icons.download : (device?.kind ?? .laptop).icon, title: words.0,
             detail: words.1, fill: true
