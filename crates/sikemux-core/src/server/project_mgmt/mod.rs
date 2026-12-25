@@ -181,7 +181,7 @@ struct RawOperation {
     project_id: Option<String>,
     #[serde(default)]
     target_project_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "sourceIds")]
     source_project_ids: Vec<String>,
     #[serde(default)]
     org_id: Option<String>,
@@ -1527,7 +1527,20 @@ pub(crate) async fn tool_plan(core: &Arc<Core>, request: &HarnessRequest) -> Res
                         });
                         continue;
                     }
+                    let mut seen_src = HashSet::new();
                     for src in &sources {
+                        if !seen_src.insert(src.id.as_str()) {
+                            refusals.push(PlanRefusal {
+                                op_index: Some(idx),
+                                code: "merge_blocked",
+                                reason: format!(
+                                    "Project `{}` is listed more than once in `sourceProjectIds`.",
+                                    src.name
+                                ),
+                            });
+                            source_failed = true;
+                            break;
+                        }
                         if let Some(reason) =
                             merge::merge_source_block_reason(core, src, &space, stop_chief)
                         {
@@ -1561,13 +1574,14 @@ pub(crate) async fn tool_plan(core: &Arc<Core>, request: &HarnessRequest) -> Res
                         Ok(preview) => {
                             warnings.extend(preview.warnings.clone());
                             format!(
-                                "Merge [{}] into `{}` (+{} repo(s), {} open card(s), {} rules, {} notes)",
+                                "Merge [{}] into `{}` (+{} repo(s), {} chat(s), {} task(s), {} note(s), {} decision(s))",
                                 preview.source_names.join(", "),
                                 preview.target_name,
                                 preview.repos_to_attach,
-                                preview.open_cards_to_move,
-                                preview.memory_rules_to_merge,
-                                preview.memory_knowledge_to_merge
+                                preview.chats_to_move,
+                                preview.tasks_to_move,
+                                preview.notes_to_merge,
+                                preview.decisions_to_move
                             )
                         }
                         Err(reason) => {
@@ -2670,11 +2684,9 @@ async fn execute_single_op(
             let receipt =
                 merge::execute_merge(core, &target_id, &sources, raw.stop_chief.unwrap_or(false))
                     .await?;
-            if let Some(token) = receipt.merge_undo_token.clone() {
-                undo_entries.push(UndoEntry::Merge {
-                    merge_undo_token: token,
-                });
-            }
+            undo_entries.push(UndoEntry::Merge {
+                merge_undo_token: receipt.merge_undo_token.clone(),
+            });
             Ok(serde_json::to_value(receipt).unwrap_or_default())
         }
         ("connect_org", _) => {
