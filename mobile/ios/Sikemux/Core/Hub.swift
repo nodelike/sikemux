@@ -684,10 +684,7 @@ final class Hub {
     }
 
     private func networkChanged(_ status: NWPath.Status, key: String) {
-        phoneOffline = status != .satisfied
-        #if DEBUG
-            if Showcase.current != nil { phoneOffline = false }
-        #endif
+        phoneOffline = status != .satisfied && !isShowcaseMode
         defer { lastPath = key }
         guard lastPath != nil, key != lastPath, status == .satisfied, !away, !backgrounded else { return }
         Self.log.info("network changed (\(key, privacy: .public))")

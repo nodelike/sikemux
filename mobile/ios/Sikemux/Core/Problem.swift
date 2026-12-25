@@ -55,6 +55,14 @@ func isOfflineTransportError(_ error: Error) -> Bool {
     return false
 }
 
+var isShowcaseMode: Bool {
+    #if DEBUG
+        return Showcase.current != nil
+    #else
+        return false
+    #endif
+}
+
 /// A problem the phone itself names, in the words shown to the person.
 struct ChatProblem: LocalizedError {
     let errorDescription: String?
