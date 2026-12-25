@@ -81,7 +81,7 @@ click "Receipt rounding on multi-currency orders"
 settle 2
 key cmd-k
 settle 3
-click 1150,800
+click 900,800
 settle 1
 snap work-composer-beside-chat-dark
 click 560,800
@@ -127,7 +127,7 @@ click "Receipt rounding on multi-currency orders"
 settle 2
 key cmd-k
 settle 3
-click 1150,800
+click 900,800
 settle 1
 snap work-composer-beside-chat-light
 click 560,800
