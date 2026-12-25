@@ -44,18 +44,18 @@ pub async fn run<T: Send + 'static>(
 }
 
 #[cfg(target_os = "macos")]
-pub(super) fn window_pointer(window: &Window) -> Option<usize> {
+pub(crate) fn window_pointer(window: &Window) -> Option<usize> {
     gpui_native_view::window_view(window)
         .map(|view| gpui_native_view::Retained::as_ptr(&view) as usize)
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn window_pointer(window: &Window) -> Option<usize> {
+pub(crate) fn window_pointer(window: &Window) -> Option<usize> {
     gpui_native_view::window_x11(window).map(|window| window as usize)
 }
 
 #[cfg(windows)]
-pub(super) fn window_pointer(window: &Window) -> Option<usize> {
+pub(crate) fn window_pointer(window: &Window) -> Option<usize> {
     sikemux_browser::run_pages_on_this_thread();
     gpui_native_view::window_hwnd(window).map(|window| window as usize)
 }
@@ -208,6 +208,8 @@ impl PageFiles {
 pub(super) struct DeskPage {
     pub(super) engine: Arc<BrowserManager>,
     pub(super) agent: String,
+    pub(super) window_id: gpui_kit::WindowId,
+    pub(super) parent: Option<ParentView>,
 }
 
 impl Surface for DeskPage {
@@ -231,13 +233,23 @@ impl Surface for DeskPage {
                 scale: f64::from(scale),
             },
         );
-        if let Err(error) = self.engine.set_bounds(&self.agent, bounds) {
+        if let Err(error) =
+            self.engine
+                .set_bounds_in(&self.agent, self.window_id.as_u64(), self.parent, bounds)
+        {
             eprintln!("sikemux: the desk's page could not be placed: {error}");
         }
     }
 
     #[cfg(target_os = "macos")]
     fn responder(&self) -> Option<gpui_native_view::Retained<gpui_native_view::NSView>> {
+        if self
+            .engine
+            .desk_ownership(&self.agent, self.window_id.as_u64())
+            != sikemux_browser::DeskOwnership::Owned
+        {
+            return None;
+        }
         self.engine.displayed_view(&self.agent).ok()?.1.view_here()
     }
 }

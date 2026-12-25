@@ -271,7 +271,7 @@ impl Workbench {
         let Some(agent) = self.end_page_find(cx) else {
             return;
         };
-        if let Some(page) = self.desks.read(cx).pages.get(&agent) {
+        if let Some(page) = self.desks.read(cx).page(self.window_id, &agent) {
             page.focus.clone().focus(window, cx);
         }
     }

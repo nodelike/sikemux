@@ -74,8 +74,11 @@ pub(super) fn dom_code(key_code: u16, key: &str) -> String {
     }
 }
 
-/// Tab under the key window's first responder, if any.
-pub(super) fn focused_tab(event: &NSEvent, mtm: MainThreadMarker) -> Option<(String, String)> {
+/// Tab under the key window's first responder, if any, plus its superview pointer.
+pub(super) fn focused_tab(
+    event: &NSEvent,
+    mtm: MainThreadMarker,
+) -> Option<(String, String, Option<usize>)> {
     let window = event.window(mtm)?;
     let responder = window.firstResponder()?;
     let view = responder.downcast_ref::<NSView>()?;
@@ -88,7 +91,10 @@ pub(super) fn focused_tab(event: &NSEvent, mtm: MainThreadMarker) -> Option<(Str
                     .events
                     .display_desk()
                     .unwrap_or_else(|| tab.owner_agent_id.clone());
-                (id.clone(), desk)
+                // SAFETY: main thread, and `tab.webview` is retained in `TABS`.
+                let window_ptr = unsafe { tab.webview.superview() }
+                    .map(|parent| Retained::as_ptr(&parent) as usize);
+                (id.clone(), desk, window_ptr)
             })
     })
 }
@@ -125,7 +131,7 @@ pub fn install_shortcuts(shortcut: impl Fn(BrowserShortcut) + 'static) {
             return std::ptr::null_mut();
         }
         crate::input::note_person(event);
-        if let Some((tab_id, _)) = focused_tab(event, mtm) {
+        if let Some((tab_id, _, _)) = focused_tab(event, mtm) {
             crate::person::typed_in(&tab_id);
         }
         let flags = event.modifierFlags();
@@ -139,7 +145,7 @@ pub fn install_shortcuts(shortcut: impl Fn(BrowserShortcut) + 'static) {
         if !forwards_chord(&key, flags) {
             return pass;
         }
-        let Some((tab_id, agent_id)) = focused_tab(event, mtm) else {
+        let Some((tab_id, agent_id, window_ptr)) = focused_tab(event, mtm) else {
             return pass;
         };
         shortcut(BrowserShortcut {
@@ -149,6 +155,7 @@ pub fn install_shortcuts(shortcut: impl Fn(BrowserShortcut) + 'static) {
             key,
             shift: flags.contains(NSEventModifierFlags::Shift),
             alt: false,
+            window_ptr,
         });
         std::ptr::null_mut()
     });

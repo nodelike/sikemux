@@ -176,7 +176,7 @@ impl BrowserManager {
             if !coming {
                 return;
             }
-            let draws = self.window_draws.load(Ordering::Acquire);
+            let draws = self.any_window_draws();
             let limit = if draws { DESK_GUARD } else { DESK_WAIT };
             let in_time = tokio::time::timeout_at(started + limit, answered).await;
             if in_time.is_err() {
@@ -201,7 +201,14 @@ impl BrowserManager {
         opened_by: Option<OpenedBy>,
         store: ProfileStore,
     ) -> BrowserResult<Tab> {
-        let parent = self.host().window().map_err(Error::Window)?;
+        let parent = self
+            .agents
+            .locked()
+            .get(agent_id)
+            .and_then(|agent| agent.active_parent)
+            .map(Ok)
+            .unwrap_or_else(|| self.host().window())
+            .map_err(Error::Window)?;
         // A fresh page starts silent; the old view's sound left with it.
         self.note_page(agent_id, tab_id, |page| page.playing_audio = false);
         let size = self

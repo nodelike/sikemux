@@ -252,6 +252,7 @@ fn chord_of(event: &gdk::EventKey) -> Option<BrowserShortcut> {
         code: dom_code(key),
         shift: state.contains(gdk::ModifierType::SHIFT_MASK),
         alt: false,
+        window_ptr: None,
     })
 }
 

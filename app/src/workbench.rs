@@ -254,15 +254,15 @@ impl Workbench {
         cx.defer_in(window, |bench, _, cx| crate::accounts::read(bench, cx));
         let store_for_close = store.clone();
         window.on_window_should_close(cx, move |window, cx| {
-            crate::window_bounds::flush_window(window, cx);
             let close_secondary = {
                 let store = store_for_close.read(cx);
                 !store.is_primary(window_id) && store.windows.len() > 1
             };
             if close_secondary {
-                crate::store::AppStore::unregister_window(&store_for_close, window_id, cx);
+                crate::windows::close_cleanup(&store_for_close, window_id, cx);
                 return true;
             }
+            crate::window_bounds::flush_window(window, cx);
             #[cfg(target_os = "macos")]
             {
                 // The window's close button hides the app as ⌘H does, so the Dock, a link or

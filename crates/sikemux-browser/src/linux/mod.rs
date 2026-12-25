@@ -605,6 +605,10 @@ impl Tab {
             .with(move |page| page.place((x + left, y, width - left - right, height), frame));
     }
 
+    pub fn reparent(&self, _parent: crate::ParentView) -> bool {
+        false
+    }
+
     pub(crate) fn place_shown(
         &self,
         frame: (f64, f64, f64, f64),

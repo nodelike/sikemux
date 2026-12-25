@@ -1,9 +1,6 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-use gpui_kit::{px, size, AppContext, Styled, TitlebarOptions, WindowDecorations, WindowOptions};
-use sikemux_gpui::{
-    console, core, icons, memory, store, theme, window_bounds, window_buttons_at, workbench,
-};
+use sikemux_gpui::{console, core, icons, memory, store, theme, window_bounds, windows};
 use sikemux_hostkit::crash_reports::{self, Process};
 
 fn main() {
@@ -51,47 +48,18 @@ fn main() {
         let behind = std::env::var_os(sikemux_process::vars::LAUNCH_BEHIND).is_some();
         #[cfg(feature = "drive")]
         let behind = behind || sikemux_gpui::drive::stays_behind();
-        let initial = window_bounds::initial_window(cx);
-        let options = WindowOptions {
-            window_bounds: Some(initial.bounds),
-            display_id: initial.display_id,
-            window_min_size: Some(size(
-                px(window_bounds::MIN_WINDOW_SIZE.0),
-                px(window_bounds::MIN_WINDOW_SIZE.1),
-            )),
-            titlebar: Some(TitlebarOptions {
-                title: Some("Sikemux".into()),
-                appears_transparent: cfg!(any(target_os = "macos", target_os = "windows")),
-                traffic_light_position: cfg!(target_os = "macos").then(window_buttons_at),
-            }),
-            window_decorations: Some(WindowDecorations::Server),
-            app_owns_titlebar_drag: true,
-            app_id: Some(core::IDENTIFIER.into()),
-            focus: !behind,
-            ..Default::default()
-        };
         let store = store::AppStore::init(link, cx);
-        let store_for_window = store.clone();
+        let mut initial = window_bounds::initial_windows(cx).into_iter();
         #[expect(clippy::expect_used, reason = "the app cannot run without its window")]
-        let (window, bench) = gpui_kit::open_window(options, cx, |window, cx| {
-            cx.new(|cx| {
-                workbench::Workbench::in_store(
-                    store_for_window,
-                    store::WindowScope::All,
-                    true,
-                    window,
-                    cx,
-                )
-            })
-        })
-        .expect("window opens");
-        window_bounds::follow(window, &bench, initial.saved, cx);
-        // GPUI Kit's root fills the window with its theme's background, over the ground
-        // that the panes' grain and picture paint on. The shell sets that ground itself.
-        if let Some(root) = window.downcast::<gpui_kit::base::Root>() {
-            let _ = root.update(cx, |root, _, _| {
-                root.style().background = Some(gpui_kit::transparent_black().into());
-            });
+        let mut first = initial.next().expect("at least one initial window");
+        first.is_primary = true;
+        #[expect(clippy::expect_used, reason = "the app cannot run without its window")]
+        #[cfg_attr(not(feature = "drive"), allow(unused_variables))]
+        let (window, bench) =
+            windows::open_window(&store, first, !behind, cx).expect("window opens");
+        for mut extra in initial {
+            extra.is_primary = false;
+            let _ = windows::open_window(&store, extra, false, cx);
         }
         crash_reports::started(
             began,
