@@ -509,6 +509,7 @@ impl RenderOnce for Ring {
             .justify_center()
             .rounded(radius_2())
             .bg(wash)
+            .cursor_pointer()
             .on_hover(keep_over)
             .child(ui::ring(filled, 12.5, 1.25, ink.opacity(0.32)))
     }
@@ -1971,5 +1972,112 @@ impl Workbench {
             return;
         }
         Target::here(&self.asks).call_typed::<call::ReadAgentUsages>(NoParams {});
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{point, size, Bounds, Modifiers, Pixels, Point, TestAppContext, VisualTestContext};
+    use gpui_kit::AppContext as _;
+    use serde_json::json;
+    use tokio::sync::mpsc;
+
+    use super::*;
+    use crate::core::{Link, Update};
+    use crate::hosts::Place;
+    use crate::reads::Read;
+
+    fn settle(window: &mut VisualTestContext) {
+        for _ in 0..3 {
+            window.update(|window, _| window.refresh());
+            window.run_until_parked();
+        }
+    }
+
+    fn bounds_of(id: &str, window: &mut VisualTestContext) -> Option<Bounds<Pixels>> {
+        window.update(|window, _| {
+            (gpui_base::test_support::snapshots(window).iter())
+                .find(|element| {
+                    element.visible()
+                        && element
+                            .path()
+                            .last()
+                            .is_some_and(|last| last.to_string() == id)
+                })
+                .map(|element| element.bounds())
+        })
+    }
+
+    fn click(at: Point<Pixels>, window: &mut VisualTestContext) {
+        window.simulate_click(at, Modifiers::none());
+        settle(window);
+    }
+
+    #[gpui::test]
+    fn the_popover_closes_on_a_press_anywhere_else(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            theme::install(cx);
+        });
+        let (updates, from_core) = mpsc::unbounded_channel();
+        let (asks, _asked) = mpsc::unbounded_channel();
+        let link = Link {
+            updates: from_core,
+            asks: asks.into(),
+        };
+        let mut made = None;
+        let (_, window) = cx.add_window_view(|window, cx| {
+            let bench = cx.new(|cx| Workbench::new(link, window, cx));
+            made = Some(bench.clone());
+            gpui_kit::base::Root::new(bench, window, cx)
+        });
+        let bench = made.expect("window built");
+        window.simulate_resize(size(px(1200.), px(800.)));
+        let catalog = json!([{
+            "type": "claude", "label": "Claude", "about": "", "command": "claude",
+            "brand": "claude", "maker": null, "featured": true, "accounts": true,
+            "usage": true, "deletableChats": true, "resumesByPath": false,
+            "relocatableSessions": false, "bypass": true, "terminalBypass": true,
+            "commitModels": [], "efforts": [], "install": null, "login": null, "chat": null,
+        }]);
+        let usage = json!([{
+            "launcher": "claude", "provider": "claude", "label": "Claude", "signedIn": true,
+            "readAt": 1, "problem": null,
+            "usage": {
+                "provider": "claude", "plan": null, "unavailableReason": null,
+                "windows": [{
+                    "label": "Week", "usedPercent": 40., "resetsAt": null, "windowMinutes": 10080,
+                }],
+            },
+        }]);
+        let view = crate::tabs::tests::view_with_project();
+        for update in [
+            Update::View(Place::This, Box::new(view)),
+            Update::Read(Place::This, Read::Catalog, catalog),
+            Update::Read(Place::This, Read::Usage, usage),
+        ] {
+            updates.send(update).expect("window listens");
+        }
+        settle(window);
+
+        let shown = |window: &mut VisualTestContext| {
+            window.update(|_, cx| bench.read(cx).accounts.limits.shown)
+        };
+        let ring = bounds_of("plan-limits-ring", window)
+            .expect("ring drawn")
+            .center();
+        let outside = [point(px(600.), px(300.)), point(px(100.), px(100.)), ring];
+        for at in outside {
+            click(ring, window);
+            assert!(shown(window), "opens before {at:?}");
+            click(ring - point(px(20.), px(60.)), window);
+            assert!(shown(window), "stays open on a press inside");
+            click(at, window);
+            assert!(!shown(window), "closes on {at:?}");
+        }
+        click(ring, window);
+        window.simulate_keystrokes("escape");
+        settle(window);
+        assert!(!shown(window), "closes on Escape");
     }
 }
