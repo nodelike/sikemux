@@ -439,6 +439,12 @@ impl Workbench {
         let moved = self.view_at(&place).map_or_else(Vec::new, |shown| {
             crate::rename_folder::moved_folders(&shown.workspace, &view.workspace)
         });
+        let repos_moved = self.place() == place
+            && (self.view_at(&place).zip(self.watched.project.as_deref())).is_some_and(
+                |(shown, folder)| {
+                    crate::project_repos::attached_moved(&shown.workspace, &view.workspace, folder)
+                },
+            );
         match &place {
             Place::This => {
                 let voice_call = view.voice_call.clone();
@@ -457,6 +463,9 @@ impl Workbench {
             Place::Account(host) => {
                 self.feeds.host_mut(host).view = Some(view);
             }
+        }
+        if repos_moved {
+            self.follow_attached(cx);
         }
         if !moved.is_empty() {
             self.follow_folders(&place, &moved, cx);
@@ -630,12 +639,20 @@ impl Workbench {
             }
             if self.git_repo().is_none() && self.git_repos().is_some() {
                 let affects = match (self.watched.project.as_deref(), project, paths) {
-                    (Some(folder), Some(changed), Some(paths)) => {
-                        crate::core::paths_affect_folder(folder, changed, paths, false)
-                    }
-                    (Some(folder), Some(changed), None) => {
-                        Path::new(folder).starts_with(changed)
-                            || Path::new(changed).starts_with(folder)
+                    (Some(folder), Some(changed), paths) => {
+                        let attached =
+                            (self.git_repos().into_iter().flatten()).map(|repo| repo.path.as_str());
+                        std::iter::once(folder)
+                            .chain(attached)
+                            .any(|folder| match paths {
+                                Some(paths) => {
+                                    crate::core::paths_affect_folder(folder, changed, paths, false)
+                                }
+                                None => {
+                                    Path::new(folder).starts_with(changed)
+                                        || Path::new(changed).starts_with(folder)
+                                }
+                            })
                     }
                     _ => true,
                 };

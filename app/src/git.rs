@@ -984,12 +984,19 @@ impl Workbench {
 
     /// The code host of the project holding `repo`, with the account chosen for it there.
     pub(crate) fn code_host_of(&self, repo: &str) -> Option<(ProjectCodeHost, Option<String>)> {
-        let project = self
-            .projects()
-            .iter()
-            .filter(|project| Path::new(repo).starts_with(&project.path))
-            .max_by_key(|project| project.path.as_os_str().len())?;
-        let host = project.code_host.clone()?;
+        let attached = self.projects().iter().find_map(|project| {
+            let held = (project.repos.iter())
+                .filter(|held| Path::new(repo).starts_with(&held.path))
+                .max_by_key(|held| held.path.as_os_str().len())?;
+            Some((project, held.code_host.clone()))
+        });
+        let (project, host) = attached.or_else(|| {
+            (self.projects().iter())
+                .filter(|project| Path::new(repo).starts_with(&project.path))
+                .max_by_key(|project| project.path.as_os_str().len())
+                .map(|project| (project, project.code_host.clone()))
+        })?;
+        let host = host?;
         let account = project
             .code_hosts
             .get(&host.host)
@@ -1018,7 +1025,7 @@ impl Workbench {
         }
     }
 
-    /// The repositories directly inside the project folder, while it is not one itself.
+    /// The project's repositories, unless its folder is its only one.
     pub(crate) fn git_repos(&self) -> Option<&Vec<DiscoveredRepo>> {
         self.feeds
             .in_front()
@@ -1036,7 +1043,7 @@ impl Workbench {
         self.follow_git_repo(was, cx);
     }
 
-    /// Shows the repositories inside the project folder again.
+    /// Shows the project's repositories again.
     pub(crate) fn list_git_repos(&mut self, cx: &mut Context<Self>) {
         let was = self.git_repo();
         self.git.listing = true;
@@ -1050,13 +1057,13 @@ impl Workbench {
             return;
         };
         let place = self.place();
-        let finding =
-            self.target()
-                .request_typed::<git_call::DiscoverRepos>(git_call::DiscoverRepos {
-                    root: folder.clone(),
-                });
+        let finding = self
+            .target()
+            .request_typed::<git_call::ProjectRepo>(git_call::ProjectRepo {
+                project: folder.clone(),
+            });
         cx.spawn(async move |bench, cx| {
-            let Ok(repos) = finding.await else {
+            let Ok(found) = finding.await else {
                 return;
             };
             let _ = bench.update(cx, |bench, cx| {
@@ -1065,10 +1072,9 @@ impl Workbench {
                 {
                     return;
                 }
-                if let Some(found) = bench.feeds.at_mut(&place).git_project_repo.as_mut() {
-                    found.repos = Some(repos);
-                    bench.parts.redraw_stage(cx);
-                }
+                let was = bench.git_repo();
+                bench.feeds.at_mut(&place).git_project_repo = Some(found);
+                bench.follow_git_repo(was, cx);
             });
         })
         .detach();

@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use gpui_kit::base::Button as BaseButton;
 use gpui_kit::component::switch::Switch;
@@ -8,7 +8,6 @@ use gpui_kit::{
 };
 use sikemux_calls::call;
 use sikemux_calls::workspace::RemoveProjectParams;
-use sikemux_view::prefs::PreferenceChange;
 
 use super::layout::{match_row, setting_row, value_pill, value_row, GUTTER_GAP, GUTTER_WIDTH};
 use crate::core::Target;
@@ -17,7 +16,7 @@ use crate::icons::Icon;
 use crate::playbook::{inherited_profile, PlaybookTab};
 use crate::theme::{self, Tokens, SPACE_1, SPACE_1H, TEXT_XS};
 use crate::toast;
-use crate::ui::{select, Button, IconButton, Pick, Variant};
+use crate::ui::{Button, IconButton, Variant};
 use crate::workbench::Workbench;
 
 pub(super) fn general_group(
@@ -182,61 +181,6 @@ pub(super) fn general_group(
         ));
     }
 
-    let is_git_root = project.is_some_and(|p| p.git.is_some());
-    if !is_git_root {
-        if let Some(repos) = settings.repos.as_ref().filter(|r| r.len() > 1) {
-            if match_row(query, "default git repository") {
-                let preferences = bench.preferences();
-                let chosen = preferences.default_git_repos.get(folder).cloned();
-                let current_label = chosen
-                    .as_deref()
-                    .and_then(|p| {
-                        Path::new(p)
-                            .file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                    })
-                    .unwrap_or_else(|| t!("Ask each time").to_owned());
-                let mut picks = vec![Pick::new("", t!("Ask each time"))];
-                for repo in repos {
-                    picks.push(Pick::new(repo.path.clone(), repo.name.clone()));
-                }
-                let (this_git, folder_git, map_git) = (
-                    this.clone(),
-                    folder.to_owned(),
-                    preferences.default_git_repos.clone(),
-                );
-                let picker = select(
-                    "home-set-git-repo",
-                    current_label,
-                    picks,
-                    Some(chosen.unwrap_or_default().into()),
-                    false,
-                    move |key, _, cx| {
-                        let pick = (!key.is_empty()).then(|| key.to_string());
-                        let (folder, map) = (folder_git.clone(), map_git.clone());
-                        this_git.update(cx, |bench, _| {
-                            bench.set_project_map(
-                                PreferenceChange::DefaultGitRepos,
-                                map,
-                                &folder,
-                                pick,
-                            );
-                        });
-                    },
-                    cx,
-                );
-                rows.push(setting_row(
-                    t!("Default git repository"),
-                    None,
-                    false,
-                    narrow,
-                    picker,
-                    cx,
-                ));
-            }
-        }
-    }
-
     (!rows.is_empty()).then_some(rows)
 }
 
@@ -376,7 +320,7 @@ pub(super) fn remove_footer(
     })
 }
 
-fn short_path(folder: &str) -> String {
+pub(super) fn short_path(folder: &str) -> String {
     if let Ok(home) = std::env::var("HOME") {
         if let Some(rest) = folder.strip_prefix(&home) {
             return format!("~{rest}");

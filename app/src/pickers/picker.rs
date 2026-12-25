@@ -26,7 +26,6 @@ use sikemux_calls::move_agent::MoveParams;
 use sikemux_calls::move_agent::MoveToFolder;
 use sikemux_calls::new_project;
 use sikemux_calls::new_project::CloneProjectParams;
-use sikemux_calls::new_project::NewProjectParams;
 use sikemux_calls::workspace::AddProjectParams;
 use sikemux_view::tailscale::TailnetPeer;
 use sikemux_view::workspace::ProjectInfo;
@@ -115,7 +114,7 @@ fn typed(query: &str, make: bool) -> Option<Row> {
             format!("{NEW}{query}"),
             t!("New project “{name}”", name = query),
         )
-        .meta(t!("new git repository in your projects folder"))
+        .meta(t!("with or without a repository"))
         .mark(Mark::Place(Icon::FolderPlus))
         .trailing()
     })
@@ -484,9 +483,9 @@ impl Workbench {
             true if make => spec.aside(
                 Icon::FolderPlus,
                 t!("New project…"),
-                |bench, window, cx| {
-                    let start = bench.new_folder_start();
-                    bench.type_in_palette(start, window, cx);
+                move |bench, window, cx| {
+                    bench.close_palette(window, cx);
+                    bench.new_project("", then, window, cx);
                 },
             ),
             _ => spec,
@@ -533,14 +532,6 @@ impl Workbench {
             _ => spec,
         };
         self.toggle_palette(spec, window, cx);
-    }
-
-    /// Where the path of a new project folder starts, for the person to type its name after.
-    fn new_folder_start(&self) -> String {
-        let home = this_home();
-        let root = self.preferences().project_roots.first();
-        let parent = root.map(|root| tilde(root.path.trim_end_matches('/'), home.as_deref()));
-        format!("{}/", parent.as_deref().unwrap_or("~"))
     }
 
     /// Lists what the core answered since the picker opened.
@@ -684,19 +675,7 @@ impl Workbench {
         } else if let Some(path) = key.strip_prefix(CREATE) {
             self.make_folder(path.to_owned(), then, window, cx);
         } else if let Some(name) = key.strip_prefix(NEW) {
-            let space = (self.place() == crate::hosts::Place::This)
-                .then(|| self.shown_space())
-                .flatten();
-            let made = self
-                .target()
-                .request_typed::<call::NewProject>(NewProjectParams {
-                    name: name.to_owned(),
-                    space,
-                    folder: None,
-                    init_git: true,
-                    repos: Vec::new(),
-                });
-            self.made_project(made, then, window, cx);
+            self.new_project(name, then, window, cx);
         } else if let Some(url) = key.strip_prefix(CLONE) {
             let space = (self.place() == crate::hosts::Place::This)
                 .then(|| self.shown_space())
@@ -744,7 +723,6 @@ impl Workbench {
         .detach();
     }
 
-    /// Brings forward the project the core made, saying where, or says why it was not made.
     fn made_project(
         &mut self,
         made: impl std::future::Future<Output = Result<ProjectInfo, String>> + 'static,
@@ -754,27 +732,40 @@ impl Workbench {
     ) {
         cx.spawn_in(window, async move |bench, cx| {
             let made = made.await;
-            let _ = bench.update_in(cx, |bench, window, cx| match made {
-                Ok(project) => {
-                    let home = bench.home_at(&bench.place());
-                    let path = tilde(&project.path.to_string_lossy(), home.as_deref());
-                    let said = match project.cloning {
-                        Some(_) => t!("Cloning into {path}", path = path),
-                        None => t!("Made {path}", path = path),
-                    };
-                    bench.notify(toast::success(said), cx);
-                    let opens_on_chat = bench.opens_on_chat(&project.id);
-                    bench.activate_project(&project.id);
-                    if then == ThenPicked::StartChat && !opens_on_chat {
-                        bench.start_chat_in(&project.id, window, cx);
-                    }
-                }
-                Err(error) => bench.notify(
-                    toast::error(t!("No project made: {error}", error = error)),
-                    cx,
-                ),
+            let _ = bench.update_in(cx, |bench, window, cx| {
+                bench.show_made(made, then, window, cx)
             });
         })
         .detach();
+    }
+
+    /// Brings forward the project the core made, saying where, or says why it was not made.
+    pub(crate) fn show_made(
+        &mut self,
+        made: Result<ProjectInfo, String>,
+        then: ThenPicked,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match made {
+            Ok(project) => {
+                let home = self.home_at(&self.place());
+                let path = tilde(&project.path.to_string_lossy(), home.as_deref());
+                let said = match project.cloning {
+                    Some(_) => t!("Cloning into {path}", path = path),
+                    None => t!("Made {path}", path = path),
+                };
+                self.notify(toast::success(said), cx);
+                let opens_on_chat = self.opens_on_chat(&project.id);
+                self.activate_project(&project.id);
+                if then == ThenPicked::StartChat && !opens_on_chat {
+                    self.start_chat_in(&project.id, window, cx);
+                }
+            }
+            Err(error) => self.notify(
+                toast::error(t!("No project made: {error}", error = error)),
+                cx,
+            ),
+        }
     }
 }

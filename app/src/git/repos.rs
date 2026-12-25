@@ -1,31 +1,61 @@
-//! The repositories inside a project folder that is not one itself, which the Git tab
-//! lists until one is opened, with the one opened by default marked.
+//! A project's repositories, which the Changes tab lists until one is opened, with the main one
+//! marked; or, in a project without any, how to attach one.
 
-use crate::ui::Clicks;
+use std::path::Path;
+
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     div, px, AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
     StatefulInteractiveElement, Styled,
 };
-use sikemux_view::prefs::PreferenceChange;
 
+use crate::hosts::Place;
 use crate::icons::Icon;
 use crate::theme::{self, Tokens, SPACE_1H, SPACE_2, SPACE_2H, SPACE_3, TEXT_2XS, TEXT_XS_H};
-use crate::ui;
+use crate::ui::{self, Button, Clicks, Variant};
 use crate::workbench::Workbench;
 
-/// Opens `repo` by default in the project at `folder`, or with none goes back to asking.
-fn set_default(bench: &Workbench, folder: &str, repo: Option<&str>) {
-    let mut chosen = bench.preferences().default_git_repos.clone();
-    match repo {
-        Some(repo) => {
-            chosen.insert(folder.to_owned(), repo.to_owned());
-        }
-        None => {
-            chosen.remove(folder);
-        }
-    }
-    crate::settings::set(bench, PreferenceChange::DefaultGitRepos(chosen));
+/// What Changes says in a project with no repository: that there is nothing to follow yet, and
+/// how to give it one.
+fn none_yet(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
+    let t = Tokens::get(cx).clone();
+    let project = bench.project();
+    let cloning = project.is_some_and(|project| project.cloning.is_some());
+    let attach = (project.filter(|project| !project.space_home && !cloning))
+        .filter(|_| bench.place() == Place::This)
+        .map(|project| project.id.clone());
+    let (title, said) = if cloning {
+        (
+            t!("Cloning…"),
+            t!("Changes show here once the repository is down."),
+        )
+    } else {
+        (
+            t!("No repository in this project"),
+            t!("Attach one to follow its changes, branches and worktrees here."),
+        )
+    };
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(SPACE_1H)
+        .child(ui::text(title, TEXT_XS_H, FontWeight::MEDIUM).text_color(t.text_secondary))
+        .child(ui::meta(said, cx))
+        .children(attach.map(|id| {
+            div().pt(SPACE_2).child(
+                Button::new(
+                    "git-attach-repos",
+                    t!("Attach repositories…"),
+                    Variant::Outline,
+                )
+                .icon(Icon::Plus)
+                .on_click(cx.listener(move |bench, _, _, cx| bench.choose_repos(&id, cx))),
+            )
+        }))
+        .into_any_element()
 }
 
 pub fn picker(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
@@ -37,41 +67,32 @@ pub fn picker(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
         .unwrap_or_default()
         .to_owned();
     let repos = bench.git_repos().cloned().unwrap_or_default();
-    let name = folder.rsplit('/').next().unwrap_or_default().to_owned();
     if repos.is_empty() {
-        return div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap(SPACE_1H)
-            .child(
-                ui::text(t!("Not a repository"), TEXT_XS_H, FontWeight::MEDIUM)
-                    .text_color(t.danger),
-            )
-            .child(ui::meta(
-                t!(
-                    "No repository at {folder}, and none in the folders directly inside it.",
-                    folder = folder
-                ),
-                cx,
-            ))
-            .into_any_element();
+        return none_yet(bench, cx);
     }
-    let chosen = bench.preferences().default_git_repos.get(&folder).cloned();
+    let project = bench
+        .project()
+        .filter(|held| held.path == Path::new(&folder));
+    let name = project.map_or_else(
+        || ui::path::file_name(Path::new(&folder)),
+        |project| project.name.clone(),
+    );
     let count = if repos.len() == 1 {
-        t!("1 repository inside").to_owned()
+        t!("1 repository").to_owned()
     } else {
-        t!("{count} repositories inside", count = repos.len())
+        t!("{count} repositories", count = repos.len())
     };
     let rows = repos.iter().enumerate().map(|(index, repo)| {
         let path = repo.path.clone();
         let changes = repo.changes;
         let (ahead, behind) = (repo.ahead, repo.behind);
         let branch = Some(repo.branch.as_str()).filter(|branch| !branch.is_empty());
-        let default = chosen.as_deref() == Some(path.as_str());
-        let (opened, starred, folder) = (path.clone(), path, folder.clone());
+        let attached = project.and_then(|project| {
+            let held = (project.repos.iter()).find(|held| held.path == Path::new(&path))?;
+            Some((project.clone(), held.clone()))
+        });
+        let main = (attached.as_ref()).is_some_and(|(_, held)| held.primary);
+        let opened = path;
         div()
             .id(("git-repo", index))
             .h(px(32.))
@@ -123,22 +144,29 @@ pub fn picker(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
                         "—".into()
                     }),
             )
-            .child(
-                ui::IconButton::new(
-                    ("git-repo-default", index),
-                    Icon::Star,
-                    if default {
-                        t!("Opened by default; click to stop")
-                    } else {
-                        t!("Open this one by default in this project")
-                    },
-                )
-                .small()
-                .tint(if default { t.accent } else { t.text_tertiary })
-                .on_click(cx.listener(move |bench, _, _, cx| {
-                    cx.stop_propagation();
-                    set_default(bench, &folder, (!default).then_some(starred.as_str()));
-                })),
+            .when_some(
+                attached.filter(|_| repos.len() > 1),
+                |row, (project, held)| {
+                    row.child(
+                        ui::IconButton::new(
+                            ("git-repo-main", index),
+                            if main { Icon::StarFill } else { Icon::Star },
+                            if main {
+                                t!("The main repository, opened first")
+                            } else {
+                                t!("Make main")
+                            },
+                        )
+                        .small()
+                        .tint(if main { t.accent } else { t.text_tertiary })
+                        .on_click(cx.listener(move |bench, _, _, cx| {
+                            cx.stop_propagation();
+                            if !main {
+                                bench.make_main_repo(&project, &held, cx);
+                            }
+                        })),
+                    )
+                },
             )
     });
     div()

@@ -2,6 +2,7 @@
 //! for its project, the switch in the strip on the chat's composer flips that, and the first message with
 //! it on has the core make the worktree and start the chat there before it goes.
 
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use gpui_kit::{Context, Window};
@@ -65,9 +66,23 @@ impl Workbench {
             .is_some_and(|(switch, _)| matches!(switch, Switch::Choosing { on: true }))
     }
 
+    /// The main repository of `agent`'s project when it has several and the chat sits in none
+    /// of them, since the core can't tell which one a worktree there would be of.
+    fn worktree_repo(&self, agent: &str) -> Option<PathBuf> {
+        let saved = (self.shown()?.workspace.agents.iter()).find(|saved| saved.id == agent)?;
+        let project = (self.projects().iter()).find(|project| project.id == saved.project)?;
+        let inside =
+            (project.repos.iter()).any(|repo| Path::new(&saved.cwd).starts_with(&repo.path));
+        if project.repo_count() < 2 || inside {
+            return None;
+        }
+        Some(project.primary_repo()?.path.clone())
+    }
+
     /// Has the core make `agent` a worktree named after `message` and start its chat there;
     /// the message goes once the chat is ready in it.
     pub(crate) fn begin_worktree(&mut self, agent: &str, message: String, cx: &mut Context<Self>) {
+        let repo = self.worktree_repo(agent);
         let Some(composing) = self
             .chats
             .open
@@ -85,7 +100,7 @@ impl Workbench {
             AgentWorktreeParams {
                 agent_id: agent.to_owned(),
                 message,
-                repo: None,
+                repo,
             },
         );
         self.redraw_composer(agent, cx);

@@ -189,10 +189,13 @@ impl GitPane {
         let where_label = (!narrow_760)
             .then(|| self.current_worktree_where(cx))
             .flatten();
-        let multi_repos = self
-            .bench
-            .upgrade()
-            .is_some_and(|bench| bench.read(cx).git_repos().is_some());
+        let repo_name = self.bench.upgrade().and_then(|bench| {
+            let repos = bench.read(cx).git_repos().filter(|repos| repos.len() > 1)?;
+            (repos.iter())
+                .find(|repo| repo.path == self.project_repo)
+                .map(|repo| repo.name.clone())
+        });
+        let multi_repos = repo_name.is_some();
         let has_menu = self.worktrees.len() > 1 || multi_repos;
         let glyph = if is_wt { Icon::Checkout } else { Icon::Git };
         let trigger = BarChip {
@@ -203,7 +206,9 @@ impl GitPane {
             disabled: false,
             tip: if has_menu {
                 Some(
-                    if is_wt {
+                    if multi_repos {
+                        t!("Switch checkout or repository")
+                    } else if is_wt {
                         t!("Agent worktree · switch checkout")
                     } else {
                         t!("Project folder · switch checkout")
@@ -218,6 +223,14 @@ impl GitPane {
                 .items_center()
                 .gap(px(7.))
                 .child(ui::icon(glyph, 13.).text_color(t.text_tertiary))
+                .children(repo_name.map(|name| {
+                    div()
+                        .max_w(px(140.))
+                        .truncate()
+                        .text_size(theme::ui_text(13.))
+                        .text_color(t.text_secondary)
+                        .child(name)
+                }))
                 .child(
                     div()
                         .max_w(px(180.))
