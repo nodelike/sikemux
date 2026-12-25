@@ -38,6 +38,7 @@ use crate::harness::runs::{CommandLaunch, Launch, Run, RunStatus, Runs};
 use sikemux_view::layout::{Pane, PaneKind};
 use sikemux_wire::protocol::{SessionId, TaskSessionInfo, WindowCall};
 
+use super::auto_classifier::Gate;
 use super::connection::blocking;
 use super::messages::{self, Mailbox};
 use super::questions::{self, Questions};
@@ -654,6 +655,14 @@ pub(crate) async fn dispatch_for_test(
     dispatch(core, request, None).await
 }
 
+/// [`dispatch`] for a call made while handling another.
+pub(crate) fn dispatch_within<'a>(
+    core: &'a Arc<Core>,
+    request: HarnessRequest,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, String>> + Send + 'a>> {
+    Box::pin(dispatch(core, request, None))
+}
+
 #[inline(never)]
 async fn dispatch(
     core: &Arc<Core>,
@@ -689,7 +698,9 @@ async fn dispatch(
         &request.method,
         &request.params,
     )?;
-    super::auto_classifier::gate_harness_call(core, &request).await?;
+    if let Gate::AskPerson(why) = super::auto_classifier::gate_harness_call(core, &request).await? {
+        return super::approvals::propose_push(core, request, &why).await;
+    }
     let turn_id_for_wal = request
         .agent_id
         .as_deref()

@@ -437,18 +437,26 @@ pub(crate) fn evaluate_driver_permission(
     });
 }
 
+/// What becomes of a harness call Auto Mode did not block.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Gate {
+    Open,
+    /// The person decides on an approval card; holds why Auto Mode left it to them.
+    AskPerson(String),
+}
+
 /// Choke Point 2: Sikemux MCP / harness dispatch intercept when the calling agent is in
 /// `PermissionMode::Auto`. Preserves all existing taint, budget, and human-approval guards.
 pub(crate) async fn gate_harness_call(
     core: &Arc<Core>,
     request: &HarnessRequest,
-) -> Result<(), String> {
+) -> Result<Gate, String> {
     let Some(agent_id) = request.agent_id.as_deref() else {
-        return Ok(());
+        return Ok(Gate::Open);
     };
     let mode = active_permission_mode(core, agent_id);
     if mode != Some(PermissionMode::Auto) {
-        return Ok(());
+        return Ok(Gate::Open);
     }
 
     let read_only_plugin = if request.method == "plugins.call" {
@@ -481,7 +489,7 @@ pub(crate) async fn gate_harness_call(
         &taint,
         auth_snapshot,
     ) else {
-        return Ok(());
+        return Ok(Gate::Open);
     };
 
     let workspace_root = core
@@ -520,7 +528,7 @@ pub(crate) async fn gate_harness_call(
         .await;
 
     match result.decision {
-        ClassifierDecision::Allow => Ok(()),
+        ClassifierDecision::Allow => Ok(Gate::Open),
         ClassifierDecision::Block => Err(format!(
             "Auto Mode blocked `{}` ({}): {}",
             candidate.action, result.receipt.category, result.receipt.reason
@@ -529,10 +537,13 @@ pub(crate) async fn gate_harness_call(
             // Preserve downstream interactive human approval cards for tools that already open
             // a blocking person approval card (mail.send and gated plugin tools), unless the
             // 3-block circuit breaker tripped.
-            if result.receipt.tier != ClassifierTier::CircuitBreaker
-                && has_builtin_human_approval(core, request)
-            {
-                return Ok(());
+            if result.receipt.tier != ClassifierTier::CircuitBreaker {
+                if has_builtin_human_approval(core, request) {
+                    return Ok(Gate::Open);
+                }
+                if request.method == "git.commit" {
+                    return Ok(Gate::AskPerson(result.receipt.reason));
+                }
             }
             Err(format!(
                 "Auto Mode requires human approval for `{}` ({}): {}. Call `ask` to request confirmation from the person.",
