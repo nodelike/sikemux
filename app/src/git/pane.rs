@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::{
-    div, AnyElement, App, AppContext, Context, Entity, FocusHandle, Focusable, Hsla,
+    div, AnyElement, App, AppContext, Context, Div, Entity, FocusHandle, Focusable, Hsla,
     InteractiveElement, IntoElement, ParentElement, Render, SharedString, Styled, Subscription,
     WeakEntity, Window,
 };
@@ -24,9 +24,9 @@ use sikemux_view::git::{GitChange, GitFile, GitStatus};
 use sikemux_view::owners::{CommitLines, Owners};
 use sikemux_view::workspace::{ProjectCodeHost, ProjectPull};
 
-mod bar;
+pub(super) mod bar;
 mod owners;
-mod pickers;
+pub(super) mod pickers;
 
 pub fn install(cx: &mut App) {
     pickers::install(cx);
@@ -43,8 +43,8 @@ use crate::ui;
 use crate::workbench::Workbench;
 
 const NARROW_900: f32 = 900.;
-const NARROW_760: f32 = 760.;
-const NARROW_660: f32 = 660.;
+pub(super) const NARROW_760: f32 = 760.;
+pub(super) const NARROW_660: f32 = 660.;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DiffMode {
@@ -86,6 +86,34 @@ pub(super) struct AskedNote {
     pub text: SharedString,
 }
 
+/// A pull, push or pull request of one repository among several that did not go through, told
+/// under its name.
+pub(super) struct Trouble {
+    pub op: BusyOp,
+    /// The remote has commits this copy lacks, so pulling first lets `op` through.
+    pub behind: bool,
+    pub said: SharedString,
+    /// Those commits were counted, so none left to pull means it is settled.
+    counted: bool,
+}
+
+impl Trouble {
+    pub fn label(&self) -> SharedString {
+        match self.op {
+            _ if self.behind && self.said.is_empty() => t!("Pull first"),
+            _ if self.behind => t!("Rejected"),
+            BusyOp::Fetch => t!("Fetch failed"),
+            BusyOp::Pull | BusyOp::Sync => t!("Pull failed"),
+            BusyOp::Push => t!("Push failed"),
+            BusyOp::Pr => t!("Pull request failed"),
+        }
+        .into()
+    }
+}
+
+/// How long a repository says what its last pull or push did.
+const OUTCOME_SHOWS: Duration = Duration::from_secs(6);
+
 /// What git's status letter for one file means: the letter shown, its colour, and tooltip word.
 pub(super) fn decoration(
     change: GitChange,
@@ -123,6 +151,12 @@ pub struct GitPane {
     commit_lines: CommitLines,
     asked_commit: Option<String>,
     pane_width: f32,
+    /// The repository's name when it is one of several in a stream.
+    pub(super) section: Option<SharedString>,
+    pub(super) trouble: Option<Trouble>,
+    pub(super) outcome: Option<(SharedString, Instant)>,
+    reading: bool,
+    read_again: bool,
     pub(super) ask: Option<AskDraft>,
     pub(super) asked: Vec<AskedNote>,
     pub(super) flash_card: Option<(String, Instant)>,
@@ -181,12 +215,34 @@ impl GitPane {
             commit_lines: CommitLines::default(),
             asked_commit: None,
             pane_width: 0.,
+            section: None,
+            trouble: None,
+            outcome: None,
+            reading: false,
+            read_again: false,
             ask: None,
             asked: Vec::new(),
             flash_card: None,
             focus: cx.focus_handle(),
         };
         pane.read_worktrees(cx);
+        pane
+    }
+
+    /// The pane behind one repository of a stream, which reads its own status and tells how its
+    /// syncs went in place.
+    pub(super) fn section(
+        core: Target,
+        repo: String,
+        name: SharedString,
+        mode: DiffMode,
+        bench: WeakEntity<Workbench>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut pane = Self::new(core, repo, bench, cx);
+        pane.section = Some(name);
+        pane.review = Review::shut(mode);
+        pane.refresh_status(cx);
         pane
     }
 
@@ -204,7 +260,15 @@ impl GitPane {
 
     fn apply_status(&mut self, status: Result<GitStatus, String>, cx: &mut Context<Self>) {
         let ahead = status.as_ref().map_or(0, |s| s.ahead);
+        let behind = status.as_ref().map_or(-1, |s| s.behind);
         self.status = Some(status);
+        if let Some(trouble) = self.trouble.as_mut().filter(|trouble| trouble.behind) {
+            match behind {
+                0 if trouble.counted => self.trouble = None,
+                1.. => trouble.counted = true,
+                _ => {}
+            }
+        }
         if self.scope == Scope::ToPush && ahead <= 0 {
             self.scope = Scope::Changes;
             self.to_push = None;
@@ -221,6 +285,18 @@ impl GitPane {
         paths: Option<&[String]>,
         cx: &mut Context<Self>,
     ) {
+        if self.section.is_some() {
+            let touched = match (project, paths) {
+                (Some(project), Some(paths)) => {
+                    crate::core::paths_affect_folder(&self.repo, project, paths, false)
+                }
+                _ => true,
+            };
+            if !touched {
+                return;
+            }
+            self.refresh_status(cx);
+        }
         if matches!(self.scope, Scope::Commit(_)) {
             return;
         }
@@ -244,7 +320,7 @@ impl GitPane {
                 if self.scope == Scope::ToPush {
                     self.read_to_push(cx);
                 }
-                if self.repo != self.project_repo {
+                if self.section.is_none() && self.repo != self.project_repo {
                     self.refresh_status(cx);
                 }
             }
@@ -356,12 +432,20 @@ impl GitPane {
         self.asked.clear();
         self.review.sync_ask(None, Vec::new());
         self.owners = Owners::default();
+        self.trouble = None;
+        self.outcome = None;
         self.refresh_status(cx);
         self.read_worktrees(cx);
         cx.notify();
     }
 
+    /// Reads the status again; asked for while a read is out, once more after it.
     fn refresh_status(&mut self, cx: &mut Context<Self>) {
+        if self.reading {
+            self.read_again = true;
+            return;
+        }
+        self.reading = true;
         let repo = self.repo.clone();
         let answer = self
             .core
@@ -369,8 +453,12 @@ impl GitPane {
         cx.spawn(async move |pane, cx| {
             let status = answer.await;
             pane.update(cx, |pane, cx| {
+                pane.reading = false;
                 if pane.repo == repo {
                     pane.apply_status(status, cx);
+                }
+                if std::mem::take(&mut pane.read_again) {
+                    pane.refresh_status(cx);
                 }
             })
             .ok();
@@ -573,6 +661,10 @@ impl GitPane {
             Some(ln) => format!("{}:{ln}", ask.path),
             None => ask.path.clone(),
         };
+        let reference = match &self.section {
+            Some(repo) => format!("{repo}/{reference}"),
+            None => reference,
+        };
         let message = format!("In `{reference}`: {text}");
         if let Some(recipient) = ask.recipient {
             let _ = self.bench.update(cx, |bench, cx| {
@@ -695,12 +787,64 @@ impl GitPane {
             let attached = (project.repos.iter())
                 .find(|held| held.path == Path::new(&self.project_repo))
                 .and_then(|held| held.git.as_ref());
-            let project_git = attached.or(project.git.as_ref())?;
+            let of_project = (self.section.is_none())
+                .then_some(project.git.as_ref())
+                .flatten();
+            let project_git = attached.or(of_project)?;
             if project_git.branch == branch {
                 return project_git.pull.clone();
             }
         }
         None
+    }
+
+    /// Whether the branch is one a pull request can be opened from.
+    pub(super) fn can_open_pr(&self) -> bool {
+        self.status_ok()
+            .is_some_and(|s| !s.branch.is_empty() && !is_default_branch(&s.branch))
+    }
+
+    /// The branch's upstream, or where publishing it would put it.
+    pub(super) fn remote(&self) -> String {
+        self.status_ok().map_or_else(
+            || "origin".to_owned(),
+            |s| {
+                s.upstream
+                    .clone()
+                    .unwrap_or_else(|| format!("origin/{}", s.branch))
+            },
+        )
+    }
+
+    pub(super) fn ahead(&self) -> usize {
+        self.status_ok().map_or(0, |s| s.ahead.max(0) as usize)
+    }
+
+    pub(super) fn behind(&self) -> usize {
+        self.status_ok().map_or(0, |s| s.behind.max(0) as usize)
+    }
+
+    /// Whether the branch has no upstream yet, so a push makes one.
+    pub(super) fn publishes(&self) -> bool {
+        self.status_ok()
+            .is_some_and(|s| s.upstream.is_none() && !s.branch.is_empty())
+    }
+
+    /// Whether there are commits to send to a branch the remote already has.
+    pub(super) fn can_push(&self) -> bool {
+        self.ahead() > 0 && !self.publishes()
+    }
+
+    pub(super) fn in_sync(&self) -> bool {
+        self.status_ok().is_some_and(|s| s.upstream.is_some()) && self.ahead() + self.behind() == 0
+    }
+
+    pub(super) fn status_error(&self) -> Option<&str> {
+        self.status.as_ref()?.as_ref().err().map(String::as_str)
+    }
+
+    pub(super) fn is_away(&self) -> bool {
+        self.out_of_reach.is_some()
     }
 
     pub(super) fn worktree_label(&self, wt: &GitWorktree, cx: &App) -> SharedString {
@@ -758,6 +902,134 @@ impl GitPane {
         }
     }
 
+    /// Tells that a sync went through: as `short` under the repository's name in a stream, else
+    /// as `full` in a toast.
+    fn done(&mut self, short: String, full: Notification, cx: &mut Context<Self>) {
+        if self.section.is_none() {
+            self.say(full, cx);
+            return;
+        }
+        let at = Instant::now();
+        self.outcome = Some((short.into(), at));
+        cx.spawn(async move |pane, cx| {
+            cx.background_executor().timer(OUTCOME_SHOWS).await;
+            let _ = pane.update(cx, |pane, cx| {
+                if pane.outcome.as_ref().is_some_and(|(_, shown)| *shown == at) {
+                    pane.outcome = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn op_failed(&mut self, op: BusyOp, error: &str, cx: &mut Context<Self>) {
+        if self.section.is_none() {
+            self.fail(error, cx);
+            return;
+        }
+        let behind = matches!(op, BusyOp::Push | BusyOp::Pr) && was_rejected(error);
+        let mut said = error_line(error).to_owned();
+        if looks_like_auth_error(error) {
+            said = format!(
+                "{said} · {}",
+                t!("Check Git/GitHub sign-in in Settings → Connectors")
+            );
+        }
+        self.trouble = Some(Trouble {
+            op,
+            behind,
+            said: said.into(),
+            counted: false,
+        });
+        if behind {
+            self.count_new_commits(cx);
+        }
+    }
+
+    /// Fetches after a rejected push, so the repository says how many commits it lacks.
+    fn count_new_commits(&mut self, cx: &mut Context<Self>) {
+        let answer = self.core.request_typed::<git_call::Fetch>(git_call::Fetch {
+            repo: self.repo.clone(),
+            remote: None,
+        });
+        cx.spawn(async move |pane, cx| {
+            if answer.await.is_ok() {
+                let _ = pane.update(cx, |pane, cx| {
+                    pane.fetched_at = Some(Instant::now());
+                    pane.refresh_status(cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Stops `op` while the remote has commits this copy lacks, and says so.
+    fn stopped_behind(&mut self, op: BusyOp, cx: &mut Context<Self>) -> bool {
+        let behind = self.behind();
+        if behind == 0 {
+            return false;
+        }
+        if self.section.is_some() {
+            self.trouble = Some(Trouble {
+                op,
+                behind: true,
+                said: SharedString::default(),
+                counted: true,
+            });
+            cx.notify();
+        } else {
+            self.say(
+                toast::error(t!(
+                    "{remote} has {n} you don't have. Pull first.",
+                    remote = self.remote(),
+                    n = plural(behind, "commit")
+                ))
+                .autohide(true),
+                cx,
+            );
+        }
+        true
+    }
+
+    /// Tries again what [`Trouble`] tells of, pulling first when the remote was ahead.
+    pub(super) fn retry(&mut self, cx: &mut Context<Self>) {
+        if self.busy.is_some() {
+            return;
+        }
+        let Some(trouble) = self.trouble.take() else {
+            return;
+        };
+        let again = move |pane: &mut Self, cx: &mut Context<Self>| match trouble.op {
+            BusyOp::Push => pane.send(cx),
+            BusyOp::Pr => pane.send_and_open_pr(cx),
+            BusyOp::Fetch => pane.fetch(cx),
+            BusyOp::Pull | BusyOp::Sync => pane.pull(cx),
+        };
+        if !trouble.behind {
+            again(self, cx);
+            return;
+        }
+        self.run_op::<git_call::Pull>(
+            BusyOp::Pull,
+            git_call::Pull {
+                repo: self.repo.clone(),
+            },
+            cx,
+            move |pane, answer, cx| {
+                if answer.is_ok() {
+                    pane.fetched_at = Some(Instant::now());
+                    again(pane, cx);
+                }
+            },
+        );
+    }
+
+    pub(super) fn dismiss_trouble(&mut self, cx: &mut Context<Self>) {
+        self.trouble = None;
+        cx.notify();
+    }
+
     fn run_op<C>(
         &mut self,
         op: BusyOp,
@@ -781,13 +1053,15 @@ impl GitPane {
             return;
         }
         self.busy = Some(op);
+        self.trouble = None;
+        self.outcome = None;
         let answer = self.core.request_typed::<C>(params);
         cx.spawn(async move |pane, cx| {
             let answer = answer.await;
             pane.update(cx, |pane, cx| {
                 pane.busy = None;
                 if let Err(error) = &answer {
-                    pane.fail(error, cx);
+                    pane.op_failed(op, error, cx);
                 }
                 then(pane, answer, cx);
                 pane.refresh_status(cx);
@@ -814,22 +1088,15 @@ impl GitPane {
             move |pane, answer, cx| {
                 if answer.is_ok() {
                     pane.fetched_at = Some(Instant::now());
-                    pane.say(toast::info(t!("Fetched {remote}", remote = remote)), cx);
+                    let full = toast::info(t!("Fetched {remote}", remote = remote));
+                    pane.done(t!("Fetched").to_owned(), full, cx);
                 }
             },
         );
     }
 
     pub(crate) fn pull(&mut self, cx: &mut Context<Self>) {
-        let (behind, remote) = match self.status_ok() {
-            Some(s) => (
-                s.behind.max(0) as usize,
-                s.upstream
-                    .clone()
-                    .unwrap_or_else(|| format!("origin/{}", s.branch)),
-            ),
-            None => (0, "origin".to_owned()),
-        };
+        let (behind, remote) = (self.behind(), self.remote());
         self.run_op::<git_call::Pull>(
             BusyOp::Pull,
             git_call::Pull {
@@ -839,44 +1106,32 @@ impl GitPane {
             move |pane, answer, cx| {
                 if answer.is_ok() {
                     pane.fetched_at = Some(Instant::now());
-                    let msg = if behind > 0 {
-                        t!(
-                            "Pulled {n} from {remote}",
-                            n = plural(behind, "commit"),
-                            remote = remote
+                    let (short, full) = if behind > 0 {
+                        let n = plural(behind, "commit");
+                        (
+                            t!("Pulled {n}", n = n),
+                            t!("Pulled {n} from {remote}", n = n, remote = remote),
                         )
                     } else {
-                        t!("Pulled from {remote}", remote = remote)
+                        (
+                            t!("Pulled").to_owned(),
+                            t!("Pulled from {remote}", remote = remote),
+                        )
                     };
-                    pane.say(toast::success(msg), cx);
+                    pane.done(short, toast::success(full), cx);
                 }
             },
         );
     }
 
     pub(crate) fn push(&mut self, cx: &mut Context<Self>) {
-        let (ahead, behind, remote) = match self.status_ok() {
-            Some(s) => (
-                s.ahead.max(0) as usize,
-                s.behind.max(0) as usize,
-                s.upstream
-                    .clone()
-                    .unwrap_or_else(|| format!("origin/{}", s.branch)),
-            ),
-            None => (0, 0, "origin".to_owned()),
-        };
-        if behind > 0 {
-            self.say(
-                toast::error(t!(
-                    "{remote} has {n} you don't have. Pull first.",
-                    remote = remote,
-                    n = plural(behind, "commit")
-                ))
-                .autohide(true),
-                cx,
-            );
-            return;
+        if !self.stopped_behind(BusyOp::Push, cx) {
+            self.send(cx);
         }
+    }
+
+    fn send(&mut self, cx: &mut Context<Self>) {
+        let (ahead, remote) = (self.ahead(), self.remote());
         self.run_op::<git_call::Push>(
             BusyOp::Push,
             git_call::Push {
@@ -889,16 +1144,19 @@ impl GitPane {
                     if pane.scope == Scope::ToPush {
                         pane.scope = Scope::Changes;
                     }
-                    let msg = if ahead > 0 {
-                        t!(
-                            "Pushed {n} to {remote}",
-                            n = plural(ahead, "commit"),
-                            remote = remote
+                    let (short, full) = if ahead > 0 {
+                        let n = plural(ahead, "commit");
+                        (
+                            t!("Pushed {n}", n = n),
+                            t!("Pushed {n} to {remote}", n = n, remote = remote),
                         )
                     } else {
-                        t!("Pushed to {remote}", remote = remote)
+                        (
+                            t!("Pushed").to_owned(),
+                            t!("Pushed to {remote}", remote = remote),
+                        )
                     };
-                    pane.say(toast::success(msg), cx);
+                    pane.done(short, toast::success(full), cx);
                 }
             },
         );
@@ -909,16 +1167,8 @@ impl GitPane {
             self.open_url_in_desk_or_browser(&pull.url, pull.number, cx);
             return;
         }
-        let (ahead, behind, branch, remote) = match self.status_ok() {
-            Some(s) => (
-                s.ahead.max(0) as usize,
-                s.behind.max(0) as usize,
-                s.branch.clone(),
-                s.upstream
-                    .clone()
-                    .unwrap_or_else(|| format!("origin/{}", s.branch)),
-            ),
-            None => return,
+        let Some(branch) = self.status_ok().map(|s| s.branch.clone()) else {
+            return;
         };
         if is_default_branch(&branch) {
             self.say(
@@ -930,18 +1180,12 @@ impl GitPane {
             );
             return;
         }
-        if behind > 0 {
-            self.say(
-                toast::error(t!(
-                    "{remote} has {n} you don't have. Pull first.",
-                    remote = remote,
-                    n = plural(behind, "commit")
-                ))
-                .autohide(true),
-                cx,
-            );
-            return;
+        if !self.stopped_behind(BusyOp::Pr, cx) {
+            self.send_and_open_pr(cx);
         }
+    }
+
+    fn send_and_open_pr(&mut self, cx: &mut Context<Self>) {
         let open_compare = |pane: &mut Self, cx: &mut Context<Self>| {
             let params = PullRequestUrlParams {
                 repo: pane.repo.clone(),
@@ -949,11 +1193,12 @@ impl GitPane {
             pane.run_op::<call::GitPullRequestUrl>(BusyOp::Pr, params, cx, |pane, answer, cx| {
                 if let Ok(url) = answer {
                     cx.open_url(&url);
-                    pane.say(toast::info(t!("Opened pull request page")), cx);
+                    let said = t!("Opened pull request page");
+                    pane.done(said.to_owned(), toast::info(said), cx);
                 }
             });
         };
-        if ahead > 0 || self.status_ok().is_some_and(|s| s.upstream.is_none()) {
+        if self.ahead() > 0 || self.status_ok().is_some_and(|s| s.upstream.is_none()) {
             self.run_op::<git_call::Push>(
                 BusyOp::Push,
                 git_call::Push {
@@ -1018,23 +1263,7 @@ impl Render for GitPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         ui::forget_spots(|| "git-".into());
         let bar: AnyElement = self.top_bar(cx);
-        let away = self.out_of_reach.clone().map(|host| {
-            let t = Tokens::get(cx);
-            div()
-                .flex_none()
-                .px(SPACE_2H)
-                .py(SPACE_1H)
-                .border_b(crate::theme::border())
-                .border_color(t.border)
-                .bg(t.warn.opacity(0.08))
-                .font_family(theme::ui_font())
-                .text_size(theme::ui_text(TEXT_2XS))
-                .text_color(t.warn)
-                .child(t!(
-                    "{host} is out of reach · showing last known state",
-                    host = host
-                ))
-        });
+        let away = (self.out_of_reach.clone()).map(|host| away_strip(host, cx));
         let stream = review(self, window, cx);
         ui::pane(cx)
             .track_focus(&self.focus)
@@ -1056,7 +1285,25 @@ impl Render for GitPane {
     }
 }
 
-pub(super) fn is_default_branch(branch: &str) -> bool {
+pub(super) fn away_strip(host: SharedString, cx: &App) -> Div {
+    let t = Tokens::get(cx);
+    div()
+        .flex_none()
+        .px(SPACE_2H)
+        .py(SPACE_1H)
+        .border_b(crate::theme::border())
+        .border_color(t.border)
+        .bg(t.warn.opacity(0.08))
+        .font_family(theme::ui_font())
+        .text_size(theme::ui_text(TEXT_2XS))
+        .text_color(t.warn)
+        .child(t!(
+            "{host} is out of reach · showing last known state",
+            host = host
+        ))
+}
+
+fn is_default_branch(branch: &str) -> bool {
     matches!(branch, "main" | "master" | "develop" | "trunk")
 }
 
@@ -1066,6 +1313,22 @@ pub(super) fn plural(n: usize, word: &str) -> String {
     } else {
         format!("{n} {word}s")
     }
+}
+
+fn was_rejected(error: &str) -> bool {
+    error.contains("[rejected]")
+        || error.contains("non-fast-forward")
+        || error.contains("fetch first")
+}
+
+/// The line of git's answer that says what went wrong, past where it was pushing to.
+fn error_line(error: &str) -> &str {
+    (error.lines().map(str::trim))
+        .find(|line| {
+            line.starts_with("error:") || line.starts_with("fatal:") || line.starts_with("! [")
+        })
+        .or_else(|| error.trim().lines().next())
+        .unwrap_or_default()
 }
 
 fn looks_like_auth_error(error: &str) -> bool {

@@ -5,18 +5,19 @@
 use gpui_kit::base::{Button as BaseButton, Selectable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    canvas, div, px, AnyElement, App, Context, FontWeight, Hsla, InteractiveElement, IntoElement,
-    ParentElement, RenderOnce, SharedString, StatefulInteractiveElement, Styled, Window,
+    canvas, div, px, AnyElement, App, Context, Div, FontWeight, Hsla, InteractiveElement,
+    IntoElement, ParentElement, RenderOnce, SharedString, StatefulInteractiveElement, Styled,
+    Window,
 };
 
-use super::{is_default_branch, pickers, plural, BusyOp, DiffMode, GitPane, Scope};
+use super::{pickers, plural, BusyOp, DiffMode, GitPane, Scope};
 use crate::icons::Icon;
 use crate::theme::{
     self, radius_2, Tokens, SPACE_1, SPACE_1H, SPACE_2, SPACE_2H, TEXT_2XS, TEXT_XS, TEXT_XS_H,
 };
 use crate::ui::{self, Clicks};
 
-const BAR_HEIGHT: f32 = 44.;
+pub(in crate::git) const BAR_HEIGHT: f32 = 44.;
 
 type PaneAction = Box<dyn Fn(&mut GitPane, &mut Context<GitPane>)>;
 
@@ -58,93 +59,25 @@ impl GitPane {
 
         let branch_chip = self.branch_switcher(&branch, narrow_760, cx);
         let scope_tabs = self.scope_tabs(work_count, ahead, narrow_760, cx);
-        let totals = (!narrow_900 && stream_count > 0 && (adds > 0 || dels > 0)).then(|| {
-            div()
-                .flex_none()
-                .ml(px(10.))
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .font_family(theme::mono_font())
-                .text_size(theme::ui_text(TEXT_2XS))
-                .when(adds > 0, |pm| {
-                    pm.child(div().text_color(t.git_added).child(format!("+{adds}")))
-                })
-                .when(dels > 0, |pm| {
-                    pm.child(div().text_color(t.git_deleted).child(format!("−{dels}")))
-                })
-        });
+        let totals = (!narrow_900 && stream_count > 0)
+            .then(|| totals(adds, dels, &t))
+            .flatten();
 
         let view_controls = (stream_count > 0).then(|| {
-            let mode = self.review.mode();
-            div()
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap(px(2.))
-                .child(
-                    div()
-                        .relative()
-                        .children(ui::spot(|| "git-mode-unified".into()))
-                        .child(
-                            ui::IconButton::new(
-                                "git-mode-unified",
-                                Icon::Rows2,
-                                t!("Unified diff"),
-                            )
-                            .glyph(14.)
-                            .quiet(false)
-                            .pressed(mode == DiffMode::Unified)
-                            .on_click(cx.listener(|pane, _, _, cx| {
-                                pane.review.set_mode(DiffMode::Unified);
-                                cx.notify();
-                            })),
-                        ),
-                )
-                .child(
-                    div()
-                        .relative()
-                        .children(ui::spot(|| "git-mode-split".into()))
-                        .child(
-                            ui::IconButton::new("git-mode-split", Icon::Columns2, t!("Split diff"))
-                                .glyph(14.)
-                                .quiet(false)
-                                .pressed(mode == DiffMode::Split)
-                                .on_click(cx.listener(|pane, _, _, cx| {
-                                    pane.review.set_mode(DiffMode::Split);
-                                    cx.notify();
-                                })),
-                        ),
-                )
-                .child(
-                    ui::IconButton::new(
-                        "git-fold-all",
-                        if all_folded {
-                            Icon::ExpandAll
-                        } else {
-                            Icon::CollapseAll
-                        },
-                        if all_folded {
-                            t!("Unfold all")
-                        } else {
-                            t!("Fold all")
-                        },
-                    )
-                    .glyph(14.)
-                    .quiet(false)
-                    .on_click(cx.listener(move |pane, _, _, cx| {
-                        pane.review.fold_all(!all_folded);
-                        cx.notify();
-                    })),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .w(crate::theme::border())
-                        .h(px(14.))
-                        .mx(if narrow_760 { SPACE_1 } else { SPACE_2 })
-                        .bg(t.border),
-                )
+            view_controls(
+                self.review.mode(),
+                all_folded,
+                narrow_760,
+                |pane: &mut Self, mode, cx| {
+                    pane.review.set_mode(mode);
+                    cx.notify();
+                },
+                |pane, folded, cx| {
+                    pane.review.fold_all(folded);
+                    cx.notify();
+                },
+                cx,
+            )
         });
 
         let sync = self.sync_controls(
@@ -189,14 +122,7 @@ impl GitPane {
         let where_label = (!narrow_760)
             .then(|| self.current_worktree_where(cx))
             .flatten();
-        let repo_name = self.bench.upgrade().and_then(|bench| {
-            let repos = bench.read(cx).git_repos().filter(|repos| repos.len() > 1)?;
-            (repos.iter())
-                .find(|repo| repo.path == self.project_repo)
-                .map(|repo| repo.name.clone())
-        });
-        let multi_repos = repo_name.is_some();
-        let has_menu = self.worktrees.len() > 1 || multi_repos;
+        let has_menu = self.worktrees.len() > 1;
         let glyph = if is_wt { Icon::Checkout } else { Icon::Git };
         let trigger = BarChip {
             id: "git-branch-chip".into(),
@@ -206,9 +132,7 @@ impl GitPane {
             disabled: false,
             tip: if has_menu {
                 Some(
-                    if multi_repos {
-                        t!("Switch checkout or repository")
-                    } else if is_wt {
+                    if is_wt {
                         t!("Agent worktree · switch checkout")
                     } else {
                         t!("Project folder · switch checkout")
@@ -223,14 +147,6 @@ impl GitPane {
                 .items_center()
                 .gap(px(7.))
                 .child(ui::icon(glyph, 13.).text_color(t.text_tertiary))
-                .children(repo_name.map(|name| {
-                    div()
-                        .max_w(px(140.))
-                        .truncate()
-                        .text_size(theme::ui_text(13.))
-                        .text_color(t.text_secondary)
-                        .child(name)
-                }))
                 .child(
                     div()
                         .max_w(px(180.))
@@ -256,13 +172,8 @@ impl GitPane {
         if !has_menu {
             return trigger.into_any_element();
         }
-        pickers::checkout_popover(
-            trigger,
-            cx.entity().downgrade(),
-            self.bench.clone(),
-            multi_repos,
-        )
-        .into_any_element()
+        pickers::checkout_popover("git-branch-menu", trigger, cx.entity().downgrade())
+            .into_any_element()
     }
 
     fn scope_tabs(
@@ -453,7 +364,7 @@ impl GitPane {
         let t = Tokens::get(cx).clone();
         let busy = self.busy;
         let open_pr = self.open_pull(cx);
-        let default_branch = is_default_branch(branch);
+        let can_open_pr = self.can_open_pr();
         let can_push = ahead > 0 || (!has_upstream && !branch.is_empty());
         let remote = self
             .status_ok()
@@ -464,7 +375,7 @@ impl GitPane {
             Some(BusyOp::Pull)
         } else if can_push {
             Some(BusyOp::Push)
-        } else if open_pr.is_none() && !default_branch && !branch.is_empty() {
+        } else if open_pr.is_none() && can_open_pr {
             Some(BusyOp::Pr)
         } else {
             None
@@ -532,47 +443,15 @@ impl GitPane {
             let is_busy = busy == Some(BusyOp::Pull);
             let is_next = next_step == Some(BusyOp::Pull);
             let body = if is_busy {
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(SPACE_1H)
-                    .text_size(theme::ui_text(TEXT_XS_H))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(t.warn)
-                    .child(ui::working(12., t.warn))
-                    .child(t!("Pulling…"))
-                    .into_any_element()
+                working_body(t!("Pulling…"), &t)
             } else {
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(SPACE_1H)
-                    .child(ui::icon(Icon::Pull, 13.).text_color(if is_next {
-                        t.text_primary
-                    } else {
-                        t.text_tertiary
-                    }))
-                    .when(!narrow_660, |btn| {
-                        btn.child(
-                            div()
-                                .text_size(theme::ui_text(TEXT_XS_H))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(if is_next {
-                                    t.text_primary
-                                } else {
-                                    t.text_secondary
-                                })
-                                .child(t!("Pull")),
-                        )
-                    })
-                    .child(
-                        div()
-                            .text_size(theme::ui_text(TEXT_2XS))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(t.warn)
-                            .child(behind.to_string()),
-                    )
-                    .into_any_element()
+                action_body(
+                    Icon::Pull,
+                    (!narrow_660).then(|| t!("Pull")),
+                    Some((behind, t.warn)),
+                    is_next,
+                    &t,
+                )
             };
             div()
                 .id("git-pull-wrap")
@@ -617,53 +496,21 @@ impl GitPane {
                 .into()
             };
             let body = if is_busy {
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(SPACE_1H)
-                    .text_size(theme::ui_text(TEXT_XS_H))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(t.warn)
-                    .child(ui::working(12., t.warn))
-                    .child(t!("Pushing…"))
-                    .into_any_element()
+                working_body(t!("Pushing…"), &t)
             } else {
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(SPACE_1H)
-                    .child(ui::icon(Icon::Push, 13.).text_color(if is_next {
-                        t.text_primary
-                    } else {
-                        t.text_tertiary
-                    }))
-                    .when(!narrow_660, |btn| {
-                        btn.child(
-                            div()
-                                .text_size(theme::ui_text(TEXT_XS_H))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(if is_next {
-                                    t.text_primary
-                                } else {
-                                    t.text_secondary
-                                })
-                                .child(if has_upstream {
-                                    t!("Push")
-                                } else {
-                                    t!("Publish")
-                                }),
-                        )
-                    })
-                    .when(ahead > 0, |btn| {
-                        btn.child(
-                            div()
-                                .text_size(theme::ui_text(TEXT_2XS))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(t.live)
-                                .child(ahead.to_string()),
-                        )
-                    })
-                    .into_any_element()
+                action_body(
+                    Icon::Push,
+                    (!narrow_660).then(|| {
+                        if has_upstream {
+                            t!("Push")
+                        } else {
+                            t!("Publish")
+                        }
+                    }),
+                    (ahead > 0).then_some((ahead, t.live)),
+                    is_next,
+                    &t,
+                )
             };
             div()
                 .id("git-push-wrap")
@@ -681,7 +528,7 @@ impl GitPane {
                 })
         });
 
-        let pr_btn = (open_pr.is_some() || (!default_branch && !branch.is_empty())).then(|| {
+        let pr_btn = (open_pr.is_some() || can_open_pr).then(|| {
             let is_busy = busy == Some(BusyOp::Pr);
             let is_next = next_step == Some(BusyOp::Pr);
             let tip: SharedString = match &open_pr {
@@ -689,16 +536,7 @@ impl GitPane {
                 None => t!("Open a pull request").into(),
             };
             let body = if is_busy {
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(SPACE_1H)
-                    .text_size(theme::ui_text(TEXT_XS_H))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(t.warn)
-                    .child(ui::working(12., t.warn))
-                    .child(t!("Opening…"))
-                    .into_any_element()
+                working_body(t!("Opening…"), &t)
             } else if let Some(pull) = &open_pr {
                 div()
                     .flex()
@@ -715,31 +553,17 @@ impl GitPane {
                     .child(ui::icon(Icon::ExternalLink, 11.).text_color(t.text_tertiary))
                     .into_any_element()
             } else {
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(SPACE_1H)
-                    .child(ui::icon(Icon::PullRequest, 13.).text_color(if is_next {
-                        t.text_primary
+                action_body(
+                    Icon::PullRequest,
+                    Some(if narrow_760 {
+                        t!("PR")
                     } else {
-                        t.text_tertiary
-                    }))
-                    .child(
-                        div()
-                            .text_size(theme::ui_text(TEXT_XS_H))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(if is_next {
-                                t.text_primary
-                            } else {
-                                t.text_secondary
-                            })
-                            .child(if narrow_760 {
-                                t!("PR")
-                            } else {
-                                t!("Create PR")
-                            }),
-                    )
-                    .into_any_element()
+                        t!("Create PR")
+                    }),
+                    None,
+                    is_next,
+                    &t,
+                )
             };
             div()
                 .id("git-pr-wrap")
@@ -771,16 +595,171 @@ impl GitPane {
     }
 }
 
+/// `+A −D` in the bar's size, or nothing when no line was counted.
+pub(in crate::git) fn totals(adds: usize, dels: usize, t: &Tokens) -> Option<Div> {
+    (adds > 0 || dels > 0).then(|| {
+        div()
+            .flex_none()
+            .ml(px(10.))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .font_family(theme::mono_font())
+            .text_size(theme::ui_text(TEXT_2XS))
+            .when(adds > 0, |pm| {
+                pm.child(div().text_color(t.git_added).child(format!("+{adds}")))
+            })
+            .when(dels > 0, |pm| {
+                pm.child(div().text_color(t.git_deleted).child(format!("−{dels}")))
+            })
+    })
+}
+
+/// How the diffs show: unified or side by side, and all folded or not, with a line after them.
+pub(in crate::git) fn view_controls<V: 'static>(
+    mode: DiffMode,
+    all_folded: bool,
+    narrow: bool,
+    set_mode: fn(&mut V, DiffMode, &mut Context<V>),
+    fold_all: fn(&mut V, bool, &mut Context<V>),
+    cx: &Context<V>,
+) -> Div {
+    let border = Tokens::get(cx).border;
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(2.))
+        .child(
+            div()
+                .relative()
+                .children(ui::spot(|| "git-mode-unified".into()))
+                .child(
+                    ui::IconButton::new("git-mode-unified", Icon::Rows2, t!("Unified diff"))
+                        .glyph(14.)
+                        .quiet(false)
+                        .pressed(mode == DiffMode::Unified)
+                        .on_click(
+                            cx.listener(move |view, _, _, cx| {
+                                set_mode(view, DiffMode::Unified, cx)
+                            }),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .relative()
+                .children(ui::spot(|| "git-mode-split".into()))
+                .child(
+                    ui::IconButton::new("git-mode-split", Icon::Columns2, t!("Split diff"))
+                        .glyph(14.)
+                        .quiet(false)
+                        .pressed(mode == DiffMode::Split)
+                        .on_click(
+                            cx.listener(move |view, _, _, cx| set_mode(view, DiffMode::Split, cx)),
+                        ),
+                ),
+        )
+        .child(
+            ui::IconButton::new(
+                "git-fold-all",
+                if all_folded {
+                    Icon::ExpandAll
+                } else {
+                    Icon::CollapseAll
+                },
+                if all_folded {
+                    t!("Unfold all")
+                } else {
+                    t!("Fold all")
+                },
+            )
+            .glyph(14.)
+            .quiet(false)
+            .on_click(cx.listener(move |view, _, _, cx| fold_all(view, !all_folded, cx))),
+        )
+        .child(
+            div()
+                .flex_none()
+                .w(crate::theme::border())
+                .h(px(14.))
+                .mx(if narrow { SPACE_1 } else { SPACE_2 })
+                .bg(border),
+        )
+}
+
+pub(in crate::git) fn working_body(said: &'static str, t: &Tokens) -> AnyElement {
+    div()
+        .flex()
+        .items_center()
+        .gap(SPACE_1H)
+        .text_size(theme::ui_text(TEXT_XS_H))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(t.warn)
+        .child(ui::working(12., t.warn))
+        .child(said)
+        .into_any_element()
+}
+
+/// What a sync button shows: its icon, its name where there is room, and how many commits.
+pub(in crate::git) fn action_body(
+    icon: Icon,
+    label: Option<&'static str>,
+    count: Option<(usize, Hsla)>,
+    next: bool,
+    t: &Tokens,
+) -> AnyElement {
+    let (glyph, ink) = if next {
+        (t.text_primary, t.text_primary)
+    } else {
+        (t.text_tertiary, t.text_secondary)
+    };
+    div()
+        .flex()
+        .items_center()
+        .gap(SPACE_1H)
+        .child(ui::icon(icon, 13.).text_color(glyph))
+        .children(label.map(|label| {
+            div()
+                .text_size(theme::ui_text(TEXT_XS_H))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(ink)
+                .child(label)
+        }))
+        .children(count.map(|(count, colour)| {
+            div()
+                .text_size(theme::ui_text(TEXT_2XS))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(colour)
+                .child(count.to_string())
+        }))
+        .into_any_element()
+}
+
 /// A borderless top-bar button/tab that doubles as a `ui::menu_button` trigger.
 #[derive(IntoElement)]
-struct BarChip {
-    id: SharedString,
-    selected: bool,
-    active: bool,
-    next: bool,
-    disabled: bool,
-    tip: Option<SharedString>,
-    body: AnyElement,
+pub(in crate::git) struct BarChip {
+    pub id: SharedString,
+    pub selected: bool,
+    pub active: bool,
+    pub next: bool,
+    pub disabled: bool,
+    pub tip: Option<SharedString>,
+    pub body: AnyElement,
+}
+
+impl BarChip {
+    pub fn new(id: impl Into<SharedString>, body: AnyElement) -> Self {
+        Self {
+            id: id.into(),
+            selected: false,
+            active: false,
+            next: false,
+            disabled: false,
+            tip: None,
+            body,
+        }
+    }
 }
 
 impl Selectable for BarChip {

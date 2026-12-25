@@ -64,7 +64,7 @@ pub(super) fn repos_group(
             .when(several, |row| {
                 let primary = repo.primary;
                 let (icon, tip) = if primary {
-                    (Icon::StarFill, t!("The main repository, opened first"))
+                    (Icon::StarFill, t!("The main repository"))
                 } else {
                     (Icon::Star, t!("Make main"))
                 };

@@ -18,7 +18,7 @@ settle 6
 click 100,255
 settle 8
 snap project-repos-changes
-click 400,68
+click 390,68
 move 700,700
 settle 2
 snap project-repos-switcher

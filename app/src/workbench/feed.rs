@@ -644,38 +644,32 @@ impl Workbench {
             return;
         }
         if topic == Topic::Git {
-            match (&self.git.pane, self.git_in_front()) {
-                (Some(pane), true) => {
-                    pane.update(cx, |pane, cx| pane.git_moved(project, paths, cx))
+            let in_front = self.git_in_front();
+            match (&self.git.stream, &self.git.pane) {
+                (None, None) => {}
+                _ if !in_front => self.git.behind = true,
+                (Some(stream), _) => {
+                    stream.update(cx, |stream, cx| stream.git_moved(project, paths, cx));
                 }
-                (Some(_), false) => self.git.behind = true,
-                (None, _) => {}
+                (None, Some(pane)) => {
+                    pane.update(cx, |pane, cx| pane.git_moved(project, paths, cx));
+                }
             }
-            if self.git_repo().is_none() && self.git_repos().is_some() {
+            if self.git_repos().is_some_and(Vec::is_empty) {
                 let affects = match (self.watched.project.as_deref(), project, paths) {
-                    (Some(folder), Some(changed), paths) => {
-                        let attached =
-                            (self.git_repos().into_iter().flatten()).map(|repo| repo.path.as_str());
-                        std::iter::once(folder)
-                            .chain(attached)
-                            .any(|folder| match paths {
-                                Some(paths) => {
-                                    crate::core::paths_affect_folder(folder, changed, paths, false)
-                                }
-                                None => {
-                                    Path::new(folder).starts_with(changed)
-                                        || Path::new(changed).starts_with(folder)
-                                }
-                            })
+                    (Some(folder), Some(changed), Some(paths)) => {
+                        crate::core::paths_affect_folder(folder, changed, paths, false)
+                    }
+                    (Some(folder), Some(changed), None) => {
+                        Path::new(folder).starts_with(changed)
+                            || Path::new(changed).starts_with(folder)
                     }
                     _ => true,
                 };
-                if affects {
-                    if self.git_in_front() {
-                        self.refresh_git_repos(cx);
-                    } else {
-                        self.git.repos_behind = true;
-                    }
+                if affects && in_front {
+                    self.refresh_git_repos(cx);
+                } else if affects {
+                    self.git.repos_behind = true;
                 }
             }
         }
@@ -747,7 +741,6 @@ impl Workbench {
         }
         let feed = self.feeds.at_mut(&place);
         feed.git_project_repo = None;
-        self.git.listing = false;
         self.git.repos_behind = false;
         match &path {
             Some(path) => {
