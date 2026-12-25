@@ -244,7 +244,7 @@ impl Director {
                         account.orgs.clone_from(&core.orgs);
                     }
                     if view.account.as_deref() != Some(&account) {
-                        view.account = Some(Box::new(account));
+                        std::sync::Arc::make_mut(view).account = Some(Box::new(account));
                         bench.redraw_all(cx);
                     }
                 }
@@ -280,6 +280,7 @@ impl Director {
                 let Some(view) = bench.feeds.this.view.as_mut() else {
                     return;
                 };
+                let view = std::sync::Arc::make_mut(view);
                 let orgs = || servers.iter().flat_map(|server| &server.orgs);
                 let mut moved = false;
                 if let Some(account) = view.account.as_deref_mut() {
@@ -326,7 +327,7 @@ impl Director {
                 let Some(view) = bench.feeds.this.view.as_mut() else {
                     return;
                 };
-                let mut moved = false;
+                let mut new_calls = Vec::new();
                 for call in &calls {
                     if view.calls.iter().any(|shown| shown.id == call.id) {
                         continue;
@@ -343,10 +344,10 @@ impl Director {
                     {
                         call.project = project.path.to_string_lossy().into_owned();
                     }
-                    view.calls.push(call);
-                    moved = true;
+                    new_calls.push(call);
                 }
-                if moved {
+                if !new_calls.is_empty() {
+                    std::sync::Arc::make_mut(view).calls.extend(new_calls);
                     cx.notify();
                 }
             })

@@ -158,7 +158,7 @@ fn main() -> anyhow::Result<()> {
         cx.update(|cx| {
             bench.update(cx, |bench, cx| {
                 if let Some(view) = bench.feeds.this.view.as_mut() {
-                    view.account = Some(Box::new(shown));
+                    std::sync::Arc::make_mut(view).account = Some(Box::new(shown));
                 }
                 cx.notify();
             })
