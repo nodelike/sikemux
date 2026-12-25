@@ -5,30 +5,34 @@ stage 1440 900
 window 1440 900
 prefer themeId aura-noir
 project storefront shop
-project payments-api shop
-project infra shop
 servers chief-header-servers.json
+shared storefront srv_nodelike/org_1
+shared payments-api srv_nodelike/org_2
 settle 3
 core setSpaces chief-header-spaces.json
-core updateProject "{\"id\":\"storefront\",\"patch\":{\"space\":\"nodelike\"}}"
-core updateProject "{\"id\":\"payments-api\",\"patch\":{\"space\":\"northwind\"}}"
-settle 3
-core openChief "{\"project\":\"storefront\"}"
+settle 2
+core openChief {"project":"storefront"}
+front Chief storefront
 settle 3
 snap chief-header-org-dark
-core openChief "{\"project\":\"payments-api\"}"
+core openChief {"project":"payments-api"}
+front Chief payments-api
 settle 3
 snap chief-header-letter-dark
-core openChief "{\"project\":\"infra\"}"
+core openChief {"project":"infra"}
+front Chief infra
 settle 3
 snap chief-header-local-dark
-core openSpaceChief "{\"space\":\"nodelike\"}"
+core openSpaceChief {"space":"nodelike"}
+front Chief space-home:nodelike
 settle 3
 snap chief-header-space-dark
-core openSpaceChief "{\"space\":\"personal\"}"
+core openSpaceChief {"space":"personal"}
+front Chief space-home:personal
 settle 3
 snap chief-header-space-icon-dark
-core openChief "{\"project\":\"storefront\"}"
+core openChief {"project":"storefront"}
+front Chief storefront
 settle 2
 key cmd-b
 settle 2
@@ -36,25 +40,29 @@ snap chief-header-focus-dark
 key cmd-b
 settle 2
 prefer themeId aura-day
-core openChief "{\"project\":\"storefront\"}"
+core openChief {"project":"storefront"}
+front Chief storefront
 settle 3
 snap chief-header-org-light
-core openChief "{\"project\":\"payments-api\"}"
+core openChief {"project":"payments-api"}
+front Chief payments-api
 settle 3
 snap chief-header-letter-light
-core openChief "{\"project\":\"infra\"}"
+core openChief {"project":"infra"}
+front Chief infra
 settle 3
 snap chief-header-local-light
-core openSpaceChief "{\"space\":\"nodelike\"}"
+core openSpaceChief {"space":"nodelike"}
+front Chief space-home:nodelike
 settle 3
 snap chief-header-space-light
-core openSpaceChief "{\"space\":\"personal\"}"
+core openSpaceChief {"space":"personal"}
+front Chief space-home:personal
 settle 3
 snap chief-header-space-icon-light
-core openChief "{\"project\":\"storefront\"}"
+core openChief {"project":"storefront"}
+front Chief storefront
 settle 2
 key cmd-b
 settle 2
 snap chief-header-focus-light
-key cmd-b
-settle 2

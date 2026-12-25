@@ -709,7 +709,10 @@ impl World {
                 )?;
             }
             "front" => {
-                let (project, _) = self.project()?.clone();
+                let project = match step.text(1) {
+                    Ok(project) => project.to_owned(),
+                    Err(_) => self.project()?.0.clone(),
+                };
                 let chat = (self.named.get(step.text(0)?).cloned())
                     .ok_or_else(|| anyhow!("no chat named {}", step.text(0).unwrap_or_default()))?;
                 self.call(
@@ -910,7 +913,7 @@ impl World {
                     .replace("$chat", self.chat.as_deref().unwrap_or_default())
                     .replace("$checkout", self.checkout.as_deref().unwrap_or_default());
                 let answer = self.call(step.text(0)?, serde_json::from_str(&params)?)?;
-                if let (Ok("openChief"), Some(chief)) =
+                if let (Ok("openChief" | "openSpaceChief"), Some(chief)) =
                     (step.text(0), answer.get("agentId").and_then(Value::as_str))
                 {
                     self.named.insert("Chief".to_owned(), chief.to_owned());

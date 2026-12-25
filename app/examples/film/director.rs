@@ -102,6 +102,8 @@ pub(super) struct Director {
     pub(super) servers: Vec<sikemux_view::device::ServerAccountView>,
     /// The pictures of the scene's orgs, by the name each org's logo goes by.
     pub(super) logos: Vec<(String, Vec<u8>)>,
+    /// The projects a scene shares with one of its orgs, each by its id and the org's.
+    pub(super) shares: Vec<(String, String)>,
     /// The accounts and plan limits a scene shows over whatever the core says.
     #[cfg(feature = "drive")]
     pub(super) limits: Option<sikemux_gpui::drive::StagedAccounts>,
@@ -291,6 +293,7 @@ impl Director {
             return;
         };
         let servers = &self.servers;
+        let shares = &self.shares;
         #[cfg(feature = "drive")]
         let logos = &self.logos;
         self.cx.update(|cx| {
@@ -324,6 +327,18 @@ impl Director {
                         .collect();
                     moved = account.orgs != theirs;
                     account.orgs = theirs;
+                }
+                for (id, org) in shares {
+                    let project = (view.workspace.projects.iter_mut())
+                        .find(|project| project.id == *id && project.shared.is_none());
+                    if let Some(project) = project {
+                        project.shared = Some(sikemux_view::teammates::SharedOrg {
+                            org: org.clone(),
+                            name: String::new(),
+                            logo: None,
+                            paused: false,
+                        });
+                    }
                 }
                 for shared in (view.workspace.projects.iter_mut())
                     .filter_map(|project| project.shared.as_mut())
@@ -1243,6 +1258,10 @@ impl Director {
                     call.raised_at = now.saturating_sub(call.raised_at);
                 }
                 self.calls = calls;
+            }
+            "shared" => {
+                let share = (step.text(0)?.to_owned(), step.text(1)?.to_owned());
+                self.shares.push(share);
             }
             "servers" => {
                 self.servers = serde_json::from_slice(&read_beside(&self.scenes, step, 0)?)?;

@@ -107,6 +107,7 @@
 //!   calls FILE                  puts the calls FILE lists, as the core's view writes them, to
 //!                               the person: each asked by the agent of its asker's name, in the
 //!                               project of its project's name, raised its raisedAt ms ago
+//!   shared PROJECT ORG          shows a project as shared with an org of the scene's servers
 //!   servers FILE                shows the servers FILE lists, as the core lists them, in place of
 //!                               the core's own; an org's logo is a PNG beside the scene
 //!   server-card CARD FILE       opens the add-server card on what FILE says a server answered:
@@ -434,6 +435,7 @@ fn main() -> anyhow::Result<()> {
         calls: Vec::new(),
         servers: Vec::new(),
         logos: Vec::new(),
+        shares: Vec::new(),
         #[cfg(feature = "drive")]
         limits: None,
         scenes: (scene_dir, args.scenes_dir.clone()),
