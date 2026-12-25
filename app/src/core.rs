@@ -269,8 +269,8 @@ async fn run(
                                     let _ = updates.send(Update::View(Place::This, view));
                                 }
                             }
-                            Some(ClientEvent::Event(Event::Notice { title, body, agent_id, goal })) => {
-                                let _ = updates.send(Update::Notice { title, body, agent: agent_id, goal });
+                            Some(ClientEvent::Event(Event::Notice { title, body, agent_id, goal, call_id })) => {
+                                let _ = updates.send(Update::Notice { title, body, agent: agent_id, goal, ask: call_id });
                             }
                             Some(ClientEvent::Event(Event::FocusAgent { agent_id })) => {
                                 let _ = updates.send(Update::FocusAgent(agent_id));

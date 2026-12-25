@@ -623,8 +623,10 @@ fn dispatch_update(store: &Entity<AppStore>, update: Update, cx: &mut App) {
             body,
             agent,
             goal,
+            ask,
         } => {
-            crate::notifications::notice_in_store(store, title, body, agent, goal, cx);
+            let opens = crate::notifications::Opens::of(agent, ask);
+            crate::notifications::notice_in_store(store, title, body, opens, goal, cx);
         }
         Update::FocusAgent(agent) => {
             cx.activate(true);

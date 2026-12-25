@@ -38,6 +38,14 @@ const TEST: (&str, &str) = (
 #[derive(Serialize, Deserialize)]
 pub enum Opens {
     Agent(String),
+    Ask(String),
+}
+
+impl Opens {
+    /// The ask a notice is about, else the agent it speaks for.
+    pub(crate) fn of(agent: String, ask: Option<String>) -> Self {
+        ask.map_or(Self::Agent(agent), Self::Ask)
+    }
 }
 
 /// Posts a notification; clicking it brings Sikemux forward on what it is about.
@@ -75,24 +83,32 @@ pub(crate) fn follow_clicks(cx: &mut App) {
     });
     cx.spawn(async move |cx| {
         while let Some(opens) = clicked.recv().await {
-            let parsed = opens.and_then(|opens| {
+            let opens = opens.and_then(|opens| {
                 serde_json::from_str::<serde_json::Value>(&opens)
-                    .and_then(serde_json::from_value)
+                    .and_then(serde_json::from_value::<Opens>)
                     .ok()
             });
-            let agent = parsed.map(|Opens::Agent(agent)| agent);
             let target = cx.update(|cx| {
                 cx.activate(true);
-                let store = AppStore::current(cx)?;
-                store.read(cx).route_target(None, None, agent.as_deref())
+                let store = AppStore::current(cx)?.read(cx);
+                let agent = match &opens {
+                    Some(Opens::Agent(agent)) => Some(agent.as_str()),
+                    Some(Opens::Ask(ask)) => (store.this_view())
+                        .and_then(|view| view.calls.iter().find(|call| call.id == *ask))
+                        .map(|call| call.desk()),
+                    None => None,
+                };
+                store.route_target(None, None, agent)
             });
             let Some((_, handle, bench)) = target else {
                 continue;
             };
             let _ = handle.update(cx, |_, window, _| window.activate_window());
-            if let Some(agent) = agent {
-                let _ = bench.update(cx, |bench, cx| bench.open_notified(&agent, cx));
-            }
+            let _ = bench.update(cx, |bench, cx| match opens {
+                Some(Opens::Agent(agent)) => bench.open_agent(&agent, cx),
+                Some(Opens::Ask(ask)) => bench.open_ask(&ask, cx),
+                None => {}
+            });
         }
     })
     .detach();
@@ -257,7 +273,7 @@ pub(crate) fn notice_in_store(
     store: &Entity<AppStore>,
     title: String,
     body: String,
-    agent: String,
+    opens: Opens,
     goal: Option<NoticeGoal>,
     cx: &mut App,
 ) {
@@ -286,7 +302,7 @@ pub(crate) fn notice_in_store(
     if let Some(window) = cx.windows().first().copied() {
         let _ = window.update(cx, |_, window, _| window.request_attention());
     }
-    post(title, body, Some(Opens::Agent(agent)), cx);
+    post(title, body, Some(opens), cx);
 }
 
 /// Posts what the core said about an agent or a goal, while the person is away from Sikemux and
@@ -295,7 +311,7 @@ pub fn notice(
     bench: &Workbench,
     title: String,
     body: String,
-    agent: String,
+    opens: Opens,
     goal: Option<NoticeGoal>,
     cx: &mut Context<Workbench>,
 ) {
@@ -314,7 +330,7 @@ pub fn notice(
     if let Some(window) = cx.windows().first().copied() {
         let _ = window.update(cx, |_, window, _| window.request_attention());
     }
-    post(title, body, Some(Opens::Agent(agent)), cx);
+    post(title, body, Some(opens), cx);
 }
 
 pub fn test(cx: &mut Context<Workbench>) {

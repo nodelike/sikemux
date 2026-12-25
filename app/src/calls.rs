@@ -35,6 +35,7 @@ mod page;
 mod popover;
 mod prose;
 pub(crate) mod reply;
+pub(crate) use actions::AskWanted;
 use card::*;
 pub(crate) use page::{
     composer_column, next_deck_until, project_of, takes_files, waiting_on_desk, Foot, Page,

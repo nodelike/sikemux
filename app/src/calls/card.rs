@@ -616,23 +616,21 @@ pub(super) fn card(
         bench,
         Workbench::go_with,
     );
-    let open_chat = (!call.asker.agent_id.is_empty()).then(|| {
-        let (owner, bench_chat, agent) = (target.clone(), bench.clone(), call.desk().to_owned());
+    let open_ask = (!call.asker.agent_id.is_empty()).then(|| {
+        let (bench_ask, id) = (bench.clone(), call.id.clone());
         let dismiss = dismiss.clone();
         Button::new(
-            SharedString::from(format!("call-chat-{}", call.id)),
-            t!("Open chat"),
+            SharedString::from(format!("call-open-{}", call.id)),
+            t!("Open ask"),
             Variant::Ghost,
         )
-        .icon(Icon::Message)
+        .icon(Icon::Bell)
         .sized(26., 9., 12.)
         .on_click(move |_, window, cx| {
             cx.stop_propagation();
             dismiss(window, cx);
-            bench_chat
-                .update(cx, |bench, cx| {
-                    bench.open_agent_from(&agent, owner.clone(), cx)
-                })
+            bench_ask
+                .update(cx, |bench, cx| bench.open_ask(&id, cx))
                 .ok();
         })
     });
@@ -659,7 +657,7 @@ pub(super) fn card(
                 .flex()
                 .items_center()
                 .gap(SPACE_1)
-                .children(open_chat)
+                .children(open_ask)
                 .child(take_over)
         }
         (Some(tab), Some(TabTakeoverState::Projected)) => {
@@ -708,7 +706,7 @@ pub(super) fn card(
                 .flex()
                 .items_center()
                 .gap(SPACE_1)
-                .children(open_chat)
+                .children(open_ask)
                 .child(return_btn)
                 .child(done_btn)
         }
@@ -716,7 +714,7 @@ pub(super) fn card(
             .flex()
             .items_center()
             .gap(SPACE_1)
-            .children(open_chat)
+            .children(open_ask)
             .child(go),
     };
     let snooze = snooze_control(call, bench, "call-card", 26., cx);

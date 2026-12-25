@@ -131,7 +131,7 @@ pub(crate) fn chat_row(
             .gap(SPACE_1)
             .whitespace_nowrap()
             .text_size(theme::ui_text(12.))
-            .child(t!("Open in Asks"))
+            .child(t!("Open ask"))
             .child(ui::icon(Icon::Chevron, 10.))
     };
     let room_for_label = open_in_label().invisible();

@@ -53,6 +53,7 @@ pub enum Update {
         body: String,
         agent: String,
         goal: Option<NoticeGoal>,
+        ask: Option<String>,
     },
     AccountDevice {
         key: String,

@@ -481,7 +481,23 @@ impl Render for Page {
         let prose = Prose::new(&rendered, styles, self.select.clone(), self.focus.clone());
         let card = match work::card(&open, self.tight.get(), through, &prose, window, cx) {
             Some(card) => card,
-            None => story_card(&open, self.why_open, &this, through, &prose, window, cx),
+            None => {
+                let beside = bench.read(cx).chat_beside_desk(&self.agent);
+                let chat = story::Chat {
+                    of: &self.agent,
+                    beside,
+                };
+                story_card(
+                    &open,
+                    self.why_open,
+                    chat,
+                    &this,
+                    through,
+                    &prose,
+                    window,
+                    cx,
+                )
+            }
         };
         let answering = Answering::new(&open, &this, through, &self.tight, window, cx);
         let key_page = this.clone();
@@ -571,25 +587,14 @@ impl Workbench {
 
     pub(crate) fn open_in_asks(&mut self, id: &str, agent: &str, cx: &mut Context<Self>) {
         let elsewhere = (self.call_at(id))
-            .filter(|(_, call)| self.is_child_agent(agent) || !listed_in(call, agent))
-            .map(|(_, call)| call.desk().to_owned());
-        self.calls.update(cx, |cards, cx| cards.open(id, cx));
-        match elsewhere {
-            Some(desk) => {
-                let target = self.root_desk_of(&desk).unwrap_or(desk);
-                if !self.is_child_agent(&target) {
-                    self.open_agent(&target, cx);
-                    self.show_calls(&target, cx);
-                    let page = crate::desk::call_page(self, &target, cx);
-                    page.update(cx, |page, cx| page.open_detail(id, cx));
-                }
-            }
-            None => {
-                self.show_calls(agent, cx);
-                let page = crate::desk::call_page(self, agent, cx);
-                page.update(cx, |page, cx| page.open_detail(id, cx));
-            }
+            .is_some_and(|(_, call)| self.is_child_agent(agent) || !listed_in(call, agent));
+        if elsewhere {
+            return self.open_ask(id, cx);
         }
+        self.calls.update(cx, |cards, cx| cards.open(id, cx));
+        self.show_calls(agent, cx);
+        let page = crate::desk::call_page(self, agent, cx);
+        page.update(cx, |page, cx| page.open_detail(id, cx));
     }
 }
 

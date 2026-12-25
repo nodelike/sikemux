@@ -9,9 +9,18 @@ use super::opened::opened_by;
 use super::{kbd_chip, Page, HERO_PREVIEW_HEIGHT};
 use crate::ui::selectable;
 
+/// The chat whose desk holds the page, and whether it is drawn beside it.
+#[derive(Clone, Copy)]
+pub(super) struct Chat<'a> {
+    pub of: &'a str,
+    pub beside: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn story_card(
     call: &PersonCall,
     why_open: bool,
+    chat: Chat<'_>,
     page: &WeakEntity<Page>,
     through: Through,
     prose: &Prose<'_>,
@@ -27,8 +36,11 @@ pub(super) fn story_card(
             cards.effective_pick(call).cloned(),
         )
     };
-    let open_chat = (!call.asker.agent_id.is_empty()).then(|| {
-        let (bench, agent) = (through.bench.clone(), call.desk().to_owned());
+    let asker = &call.asker.agent_id;
+    let in_view = chat.beside && asker == chat.of;
+    let open_chat = (!asker.is_empty() && !in_view).then(|| {
+        let (bench, target) = (through.bench.clone(), through.target.clone());
+        let (id, asker) = (call.id.clone(), asker.clone());
         Button::new(
             SharedString::from(format!("call-page-chat-{}", call.id)),
             t!("Open chat"),
@@ -38,7 +50,14 @@ pub(super) fn story_card(
         .sized(24., 8., 12.)
         .on_click(move |_, _, cx| {
             bench
-                .update(cx, |bench, cx| bench.open_agent(&agent, cx))
+                .update(cx, |bench, cx| {
+                    // A child agent's desk never holds asks, so its chat opens alone.
+                    if bench.is_child_agent(&asker) {
+                        bench.open_agent_from(&asker, target.clone(), cx);
+                    } else {
+                        bench.open_ask(&id, cx);
+                    }
+                })
                 .ok();
         })
     });

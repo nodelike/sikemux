@@ -429,22 +429,22 @@ fn proof(item: &WorkItem, cx: &App) -> Div {
 }
 
 fn source_button(item: &WorkItem, id: &str, this: &WeakEntity<Page>) -> Option<ui::Button> {
-    let words = if item.call.is_some() {
-        t!("Open in Asks")
+    let (words, icon) = if item.call.is_some() {
+        (t!("Open ask"), Icon::Bell)
     } else if item.task.is_some()
         || item
             .external_url
             .as_deref()
             .is_some_and(|url| url.starts_with("https://") || url.starts_with("http://"))
     {
-        t!("Open")
+        (t!("Open"), Icon::Window)
     } else {
         return None;
     };
     let (this, work) = (this.clone(), item.clone());
     Some(
         button(&format!("{id}-source"), words, ui::Variant::Ghost)
-            .icon(Icon::Window)
+            .icon(icon)
             .on_click(move |_, _, cx| {
                 let _ = this.update(cx, |page, cx| page.open_source(&work, cx));
             }),

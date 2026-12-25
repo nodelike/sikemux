@@ -1399,6 +1399,7 @@ fn alert_all_with(core: &Core, draft: &Draft, now: u64, push_allowed: bool) {
             body: draft.body.clone(),
             agent_id: draft.agent_id.clone(),
             goal: None,
+            call_id: draft.call_id.clone(),
         });
         if told {
             sent(core, APP, draft, now);

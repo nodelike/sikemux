@@ -479,6 +479,11 @@ final class NotchStore {
         openLink("sikemux://artifact/", page.id, query: "?ask=\(call.id)")
     }
 
+    /// Opens a call in Sikemux, on the desk beside its chat.
+    func openAsk(_ call: PersonCall) {
+        openLink("sikemux://open-ask/", call.id)
+    }
+
     /// Brings the live browser tab a call hands over onto the person's desk in Sikemux, as its Take over does there.
     func takeOver(_ call: PersonCall) {
         openLink("sikemux://take-over/", call.id)

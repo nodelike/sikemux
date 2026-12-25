@@ -1263,6 +1263,30 @@ impl Workbench {
         }
     }
 
+    /// Whether `agent`'s chat is drawn beside its desk in the tab in front, not hidden by either
+    /// one filling the tab.
+    pub(crate) fn chat_beside_desk(&self, agent: &str) -> bool {
+        self.agent_in_front(agent)
+            && self.desk_in_front(agent)
+            && self.panes.zoomed.is_none()
+            && self.panes.widening.is_none()
+    }
+
+    /// Brings `agent`'s chat and desk back side by side when either fills the tab in front.
+    pub(crate) fn put_chat_beside_desk(&mut self, agent: &str, cx: &mut Context<Self>) {
+        let Some((tab, view)) = self
+            .tab()
+            .and_then(|tab| Some((tab.id.clone(), view_of(&tab.pane, PaneKind::Agent, agent)?)))
+        else {
+            return;
+        };
+        let narrowed =
+            (self.desk_of(&tab, agent)).is_some_and(|desk| self.narrow_desk(&desk, &view, cx));
+        if !narrowed && self.panes.zoomed.take().is_some() {
+            self.parts.redraw_stage(cx);
+        }
+    }
+
     fn toggle_alone(&mut self, tab: &str, view: &str, agent: &str, cx: &mut Context<Self>) {
         let Some(desk) = self.desk_of(tab, agent) else {
             return self.toggle_desk(tab, view, agent, cx);
