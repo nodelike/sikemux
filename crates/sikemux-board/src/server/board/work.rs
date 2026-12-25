@@ -9,8 +9,8 @@ use sikemux_view::calls::{CallState, PersonCall};
 use sikemux_view::proof::{ProofBadge, ProofState};
 use sikemux_view::task_list::{TaskFact, TaskHolder, TaskOf, TaskSection, TeammateTask};
 use sikemux_view::work::{
-    is_done_today, BatonHop, ExternalBlocker, RunOutcome, WorkQuickAction, WorkRule, WorkState,
-    WorkStreamItem, WorkStreamView, WorkTrustTier,
+    is_done_today, BatonHop, ExternalBlocker, InternalWait, InternalWaitKind, RunOutcome,
+    WorkQuickAction, WorkRule, WorkState, WorkStreamItem, WorkStreamView, WorkTrustTier,
 };
 use sikemux_view::workspace::PullChecks;
 
@@ -321,7 +321,7 @@ fn fold_card(
     }
 
     let matched_trigger = match_trigger_for_card(card, external_triggers, chiefs, open_card_counts);
-    let resolved_blocker = resolve_external_blocker(board, card, matched_trigger);
+    let resolved_wait = resolve_wait(board, card, matched_trigger);
 
     let requester_agent = card.asked.is_none() && card.created_by.is_some();
     let requester = match (&card.asked, &card.created_by) {
@@ -335,42 +335,82 @@ fn fold_card(
         ),
     };
 
+    let has_agent_owner = card.owner_id().is_some()
+        || card
+            .asked
+            .as_ref()
+            .is_some_and(|asked| !asked.owners.is_empty());
     let mut owner = card.owner_name(core).or_else(|| {
         card.asked
             .as_ref()
             .and_then(|asked| asked.owners.last())
-            .and_then(|holder| core.names().name(&holder.agent))
+            .map(|holder| {
+                core.names()
+                    .name(&holder.agent)
+                    .unwrap_or_else(|| "Agents".to_owned())
+            })
     });
+    let mut owner_agent = has_agent_owner;
 
     let mut ask_id = None;
     let mut quick_actions = Vec::new();
     let mut external_blocker = None;
+    let mut internal_wait = None;
 
     let state = if let Some(call) = matched_call {
         ask_id = Some(call.id.clone());
         if let Some(forwarded) = call.forwarded.as_ref() {
             owner = Some(forwarded.to.name.clone());
+            owner_agent = false;
             WorkState::WithOthers
         } else {
             quick_actions = call_quick_actions(call);
             WorkState::NeedsYou
         }
     } else if card.status == CardStatus::Done {
+        // Completed work has no active baton holder; completion attribution lives in baton_history.
+        owner = None;
+        owner_agent = false;
         WorkState::Done
     } else if card.status == CardStatus::Paused {
         WorkState::Paused
     } else if card.status == CardStatus::Watching {
         WorkState::Watching
-    } else if let Some(blocker) = resolved_blocker {
-        external_blocker = Some(blocker);
-        WorkState::BlockedExternal
+    } else if let Some(wait) = resolved_wait {
+        match wait {
+            ResolvedWait::BlockedExternal(blocker) => {
+                external_blocker = Some(blocker);
+                WorkState::BlockedExternal
+            }
+            ResolvedWait::WaitingExternal(blocker) => {
+                external_blocker = Some(blocker);
+                WorkState::WithOthers
+            }
+            ResolvedWait::InternalUnassigned(wait) => {
+                owner = None;
+                owner_agent = false;
+                internal_wait = Some(wait);
+                WorkState::BlockedExternal
+            }
+            ResolvedWait::InternalDependency(wait) => {
+                internal_wait = Some(wait);
+                WorkState::WithOthers
+            }
+        }
     } else {
         WorkState::Running
     };
 
+    let asked_done_at = card.asked.as_ref().map_or(0, |asked| {
+        asked
+            .landed_at
+            .unwrap_or(0)
+            .max(asked.completed_at.unwrap_or(0))
+    });
     let updated_at = matched_call
         .map(|call| call.raised_at.max(card.updated_at))
-        .unwrap_or(card.updated_at);
+        .unwrap_or(card.updated_at)
+        .max(asked_done_at);
     let done_today = is_done_today(state, updated_at, now_ms);
 
     let one_line_summary = card_one_line_summary(
@@ -378,6 +418,7 @@ fn fold_card(
         state,
         matched_call,
         external_blocker.as_ref(),
+        internal_wait.as_ref(),
         proof_summary.as_deref(),
         owner.as_deref(),
     );
@@ -409,6 +450,7 @@ fn fold_card(
         details: None,
         external_url: None,
         owner,
+        owner_agent,
         requester,
         requester_agent,
         trust_tier: matched_call.map_or(card.trust_tier, |call| call_trust(call, card.trust_tier)),
@@ -420,6 +462,7 @@ fn fold_card(
         grade,
         artifact_ids,
         external_blocker,
+        internal_wait,
         baton_history,
         updated_at,
         created_at: card.at,
@@ -461,11 +504,18 @@ fn rules_in_force(board: &Board, card: &Card) -> Vec<WorkRule> {
     rules
 }
 
-fn resolve_external_blocker(
+enum ResolvedWait {
+    BlockedExternal(ExternalBlocker),
+    WaitingExternal(ExternalBlocker),
+    InternalUnassigned(InternalWait),
+    InternalDependency(InternalWait),
+}
+
+fn resolve_wait(
     board: &Board,
     card: &Card,
     trigger: Option<&WorkExternalTrigger>,
-) -> Option<ExternalBlocker> {
+) -> Option<ResolvedWait> {
     if let Some(mut blocker) = card.external_blocker.clone() {
         if let Some(trigger) = trigger {
             if blocker.trigger_id.is_none() {
@@ -479,11 +529,11 @@ fn resolve_external_blocker(
             }
             blocker.can_check_now = blocker.can_check_now || trigger.can_check_now;
         }
-        return Some(blocker);
+        return Some(ResolvedWait::BlockedExternal(blocker));
     }
 
     if let Some(trigger) = trigger {
-        return Some(ExternalBlocker {
+        return Some(ResolvedWait::WaitingExternal(ExternalBlocker {
             label: trigger.label.clone(),
             since: trigger.since,
             can_check_now: trigger.can_check_now,
@@ -491,7 +541,7 @@ fn resolve_external_blocker(
             last_checked_at: None,
             trigger_id: Some(trigger.id),
             source_hint: trigger.source_hint.clone(),
-        });
+        }));
     }
 
     if let Some(pull) = card
@@ -500,7 +550,7 @@ fn resolve_external_blocker(
         .rev()
         .find(|pull| pull.state == PullState::Open && pull.checks == Some(PullChecks::Pending))
     {
-        return Some(ExternalBlocker {
+        return Some(ResolvedWait::WaitingExternal(ExternalBlocker {
             label: format!("Waiting on PR #{} checks", pull.number),
             since: card.updated_at,
             can_check_now: true,
@@ -508,7 +558,7 @@ fn resolve_external_blocker(
             last_checked_at: None,
             trigger_id: None,
             source_hint: Some("github".to_owned()),
-        });
+        }));
     }
 
     if let Some(since) = card
@@ -517,15 +567,12 @@ fn resolve_external_blocker(
         .filter(|asked| asked.owners.is_empty() && !asked.is_completed())
         .and_then(|asked| asked.nobody_since)
     {
-        return Some(ExternalBlocker {
+        return Some(ResolvedWait::InternalUnassigned(InternalWait {
+            kind: InternalWaitKind::Unassigned,
             label: "No owner — previous worker closed".to_owned(),
             since,
-            can_check_now: false,
-            next_check_at: None,
-            last_checked_at: None,
-            trigger_id: None,
-            source_hint: None,
-        });
+            depends_on: Vec::new(),
+        }));
     }
 
     let waiting_on = board.waits_on(card);
@@ -539,15 +586,12 @@ fn resolve_external_blocker(
             },
             _ => format!("Waiting on {} tasks", waiting_on.len()),
         };
-        return Some(ExternalBlocker {
+        return Some(ResolvedWait::InternalDependency(InternalWait {
+            kind: InternalWaitKind::Dependency,
             label,
             since: card.updated_at,
-            can_check_now: false,
-            next_check_at: None,
-            last_checked_at: None,
-            trigger_id: None,
-            source_hint: None,
-        });
+            depends_on: waiting_on,
+        }));
     }
 
     None
@@ -558,6 +602,7 @@ fn card_one_line_summary(
     state: WorkState,
     matched_call: Option<&PersonCall>,
     external_blocker: Option<&ExternalBlocker>,
+    internal_wait: Option<&InternalWait>,
     proof_summary: Option<&str>,
     owner: Option<&str>,
 ) -> String {
@@ -569,10 +614,27 @@ fn card_one_line_summary(
         WorkState::BlockedExternal => external_blocker
             .map(|blocker| one_line(&blocker.label))
             .filter(|text| !text.is_empty())
+            .or_else(|| {
+                internal_wait
+                    .map(|wait| one_line(&wait.label))
+                    .filter(|text| !text.is_empty())
+            })
             .unwrap_or_else(|| "Waiting on external dependency".to_owned()),
         WorkState::WithOthers => {
             if let Some(forwarded) = matched_call.and_then(|call| call.forwarded.as_ref()) {
                 return format!("Waiting on {}", forwarded.to.name);
+            }
+            if let Some(label) = external_blocker
+                .map(|blocker| one_line(&blocker.label))
+                .filter(|text| !text.is_empty())
+            {
+                return label;
+            }
+            if let Some(label) = internal_wait
+                .map(|wait| one_line(&wait.label))
+                .filter(|text| !text.is_empty())
+            {
+                return label;
             }
             owner
                 .map(|who| format!("With {who}"))
@@ -725,11 +787,7 @@ fn build_card_baton_history(
             .iter()
             .any(|hop| hop.at == updated_at && hop.summary == "Completed")
     {
-        let owner = card.owner_name(core);
-        let agent = owner.is_some() || requester_agent;
-        let actor = owner
-            .or_else(|| requester.map(str::to_owned))
-            .unwrap_or_else(|| "You".to_owned());
+        let (actor, agent) = resolve_completed_actor(core, card, requester, requester_agent);
         let summary = card
             .result
             .as_deref()
@@ -748,6 +806,68 @@ fn build_card_baton_history(
     }
 
     normalize_hops(hops)
+}
+
+fn resolve_completed_actor(
+    core: &Core,
+    card: &Card,
+    requester: Option<&str>,
+    requester_agent: bool,
+) -> (String, bool) {
+    if let Some(owner) = card.owner_name(core) {
+        return (owner, true);
+    }
+
+    if let Some(asked) = card.asked.as_ref() {
+        if let Some(by) = asked
+            .completed_by
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+        {
+            if let Some(agent_name) = core.names().name(by) {
+                return (agent_name, true);
+            }
+            let person_name = (core.board_above().person_name)(core);
+            if by == "You" || person_name.as_deref() == Some(by) {
+                return ("You".to_owned(), false);
+            }
+            return (by.to_owned(), true);
+        }
+        if let Some(landed_by) = asked.landed_by.as_deref() {
+            let actor = core
+                .names()
+                .name(landed_by)
+                .unwrap_or_else(|| "Agents".to_owned());
+            return (actor, true);
+        }
+        if let Some(holder) = asked.owners.last() {
+            let actor = core
+                .names()
+                .name(&holder.agent)
+                .unwrap_or_else(|| "Agents".to_owned());
+            return (actor, true);
+        }
+        if let Some(last_owner) = asked.last_owners.last() {
+            let actor = core
+                .names()
+                .name(last_owner)
+                .unwrap_or_else(|| "Agents".to_owned());
+            return (actor, true);
+        }
+        if asked.commit.is_some() {
+            let actor = core
+                .names()
+                .name(&asked.to)
+                .unwrap_or_else(|| "Agents".to_owned());
+            return (actor, true);
+        }
+    }
+
+    let actor = requester
+        .map(str::to_owned)
+        .unwrap_or_else(|| "You".to_owned());
+    (actor, requester_agent)
 }
 
 fn fold_standalone_call(call: &PersonCall) -> WorkStreamItem {
@@ -816,6 +936,7 @@ fn fold_standalone_call(call: &PersonCall) -> WorkStreamItem {
         details: None,
         external_url: None,
         owner,
+        owner_agent: false,
         requester,
         requester_agent: false,
         trust_tier: call_trust(call, WorkTrustTier::Internal),
@@ -827,6 +948,7 @@ fn fold_standalone_call(call: &PersonCall) -> WorkStreamItem {
         grade: None,
         artifact_ids,
         external_blocker: None,
+        internal_wait: None,
         baton_history: normalize_hops(hops),
         updated_at,
         created_at: call.raised_at,
@@ -931,7 +1053,8 @@ fn fold_teammate_task(task: &TeammateTask, now_ms: u64) -> WorkStreamItem {
         one_line_summary,
         details,
         external_url: row.external_url.clone(),
-        owner: Some(task.person.name.clone()),
+        owner: (!state.is_done()).then(|| task.person.name.clone()),
+        owner_agent: false,
         requester: Some(task.person.name.clone()),
         requester_agent: false,
         trust_tier: WorkTrustTier::Internal,
@@ -943,6 +1066,7 @@ fn fold_teammate_task(task: &TeammateTask, now_ms: u64) -> WorkStreamItem {
         grade: None,
         artifact_ids: Vec::new(),
         external_blocker: None,
+        internal_wait: None,
         baton_history,
         updated_at: row.since,
         created_at: row.since,
@@ -1414,18 +1538,20 @@ fn short_sha(sha: &str) -> &str {
 }
 
 fn normalize_hops(mut hops: Vec<BatonHop>) -> Vec<BatonHop> {
-    hops.sort_by(|left, right| {
-        left.at
-            .cmp(&right.at)
-            .then_with(|| left.actor.cmp(&right.actor))
-            .then_with(|| left.summary.cmp(&right.summary))
-    });
-    hops.dedup_by(|right, left| {
-        left.at == right.at
-            && left.actor == right.actor
-            && left.summary == right.summary
-            && left.from_group == right.from_group
-            && left.to_group == right.to_group
-    });
-    hops
+    // Preserve lifecycle ordering (Started -> Picked up -> Completed) when timestamps tie.
+    hops.sort_by_key(|hop| hop.at);
+    let mut unique: Vec<BatonHop> = Vec::with_capacity(hops.len());
+    for hop in hops {
+        let duplicate = unique.iter().any(|existing| {
+            existing.at == hop.at
+                && existing.actor == hop.actor
+                && existing.summary == hop.summary
+                && existing.from_group == hop.from_group
+                && existing.to_group == hop.to_group
+        });
+        if !duplicate {
+            unique.push(hop);
+        }
+    }
+    unique
 }

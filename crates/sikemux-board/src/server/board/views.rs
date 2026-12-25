@@ -484,20 +484,32 @@ const MAX_NAME_WORDS: usize = 7;
 /// The most of the first clause of what the person asked a goal shows while it waits for a name.
 const MAX_CLAUSE_CHARS: usize = 60;
 
+fn title_is_snippet_of_details(title: &str, details: &str) -> bool {
+    !details.is_empty()
+        && details.len() > title.len()
+        && details.starts_with(title.trim_end_matches('…'))
+}
+
 /// Whether a goal titled `title` wants a short name: its title is too long to read at a glance,
 /// or is only the start of what its details say, as one made from a long first message is.
 pub fn wants_name(title: &str, details: &str) -> bool {
-    title.split_whitespace().count() > MAX_NAME_WORDS
-        || (details.len() > title.len() && details.starts_with(title.trim_end_matches('…')))
+    title.split_whitespace().count() > MAX_NAME_WORDS || title_is_snippet_of_details(title, details)
 }
 
-/// What the person asked for goal `card` of `project`, when its title is too long to go by.
-pub fn asked_for_name(core: &Core, project: &str, card: u64) -> Option<String> {
+/// The card's current `title` and the source text to derive a short name from, when its title is
+/// too long to go by. Only reads `details` when `title` is empty or a truncated snippet of it.
+pub fn asked_for_name(core: &Core, project: &str, card: u64) -> Option<(String, String)> {
     let state = core.boards().state.locked();
     let goal = state.of(project)?.card(card).ok()?;
-    wants_name(&goal.title, &goal.details).then(|| match goal.details.as_str() {
-        "" => goal.title.clone(),
-        details => details.to_owned(),
+    wants_name(&goal.title, &goal.details).then(|| {
+        let source = if goal.title.trim().is_empty()
+            || title_is_snippet_of_details(&goal.title, &goal.details)
+        {
+            goal.details.clone()
+        } else {
+            goal.title.clone()
+        };
+        (goal.title.clone(), source)
     })
 }
 
@@ -510,7 +522,7 @@ pub fn unnamed_goals(core: &Core) -> Vec<(String, u64, String)> {
         .filter(|(board, card)| card.status != CardStatus::Done && board.is_goal(card))
         .filter(|(_, card)| wants_name(&card.title, &card.details))
         .filter(|(board, card)| {
-            (core.board_above().goal_title)(core, &board.folder, card.id).is_none()
+            (core.board_above().goal_title)(core, &board.folder, card.id, &card.title).is_none()
         })
         .filter_map(|(board, card)| {
             Some((board.folder.clone(), card.id, card.owner_id()?.to_owned()))
@@ -520,25 +532,27 @@ pub fn unnamed_goals(core: &Core) -> Vec<(String, u64, String)> {
     unnamed
 }
 
-/// The goals `agent` holds, by project and card, whose titles are too long to go by and which
-/// `title` is short enough to name.
-pub fn goals_to_name(core: &Core, agent: &str, title: &str) -> Vec<(String, u64)> {
+/// The goals `agent` holds, by project, card and current title, whose titles are too long to go
+/// by and which `title` is short enough to name.
+pub fn goals_to_name(core: &Core, agent: &str, title: &str) -> Vec<(String, u64, String)> {
     let state = core.boards().state.locked();
     (state.boards.values())
         .flat_map(|board| board.cards.iter().map(move |card| (board, card)))
         .filter(|(_, card)| card.parent.is_none() && card.owner_id() == Some(agent))
         .filter(|(_, card)| wants_name(&card.title, &card.details))
         .filter(|(_, card)| !wants_name(title, &card.details))
-        .map(|(board, card)| (board.folder.clone(), card.id))
+        .map(|(board, card)| (board.folder.clone(), card.id, card.title.clone()))
         .collect()
 }
 
 /// The first clause of what the person asked, shown until the goal has its short name.
 pub(super) fn first_clause(card: &Card) -> String {
-    let asked = if card.details.is_empty() {
-        &card.title
-    } else {
+    let asked = if card.title.trim().is_empty()
+        || title_is_snippet_of_details(&card.title, &card.details)
+    {
         &card.details
+    } else {
+        &card.title
     };
     let line = (asked.lines())
         .find(|line| !line.trim().is_empty())
@@ -836,7 +850,7 @@ pub(super) fn card_view(core: &Core, board: &Board, card: &Card) -> BoardCard {
 /// of what the person asked until that arrives.
 pub(super) fn display_title(core: &Core, board: &Board, card: &Card) -> Option<String> {
     (card.parent.is_none() && wants_name(&card.title, &card.details)).then(|| {
-        (core.board_above().goal_title)(core, &board.folder, card.id)
+        (core.board_above().goal_title)(core, &board.folder, card.id, &card.title)
             .unwrap_or_else(|| first_clause(card))
     })
 }

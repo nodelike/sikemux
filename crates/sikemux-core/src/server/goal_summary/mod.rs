@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sikemux_process::sync::Locked;
 
 use super::board;
@@ -20,9 +20,16 @@ const MAX_TITLE_CHARS: usize = 72;
 
 type Goal = (String, u64);
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CachedTitle {
+    title: String,
+    source_title: String,
+}
+
 pub(crate) struct Summaries {
     folder: Option<PathBuf>,
-    titles: Mutex<Vec<(Goal, String)>>,
+    titles: Mutex<Vec<(Goal, CachedTitle)>>,
 }
 
 impl Summaries {
@@ -38,20 +45,44 @@ impl Summaries {
         }
     }
 
-    pub(crate) fn title(&self, project: &str, card: u64) -> Option<String> {
+    pub(crate) fn title(&self, project: &str, card: u64, source_title: &str) -> Option<String> {
         (self.titles.locked().iter())
-            .find(|((known, id), _)| *id == card && known == project)
-            .map(|(_, title)| title.clone())
+            .find(|((known, id), entry)| {
+                *id == card && known == project && entry.source_title == source_title
+            })
+            .map(|(_, entry)| entry.title.clone())
     }
 
-    fn name(&self, goal: &Goal, title: String) -> bool {
+    pub(crate) fn forget(&self, project: &str, card: u64) {
         let mut titles = self.titles.locked();
-        if titles.iter().any(|(named, _)| named == goal) {
-            return false;
+        let before = titles.len();
+        titles.retain(|((known, id), _)| !(*id == card && known == project));
+        if titles.len() != before {
+            if let Some(folder) = &self.folder {
+                write_whole(&folder.join(TITLES), &*titles);
+            }
         }
-        titles.push((goal.clone(), title));
-        if titles.len() > MAX_FILES {
-            titles.remove(0);
+    }
+
+    fn name(&self, goal: &Goal, title: String, source_title: String) -> bool {
+        let mut titles = self.titles.locked();
+        if let Some((_, existing)) = titles.iter_mut().find(|(named, _)| named == goal) {
+            if existing.source_title == source_title {
+                return false;
+            }
+            existing.title = title;
+            existing.source_title = source_title;
+        } else {
+            titles.push((
+                goal.clone(),
+                CachedTitle {
+                    title,
+                    source_title,
+                },
+            ));
+            if titles.len() > MAX_FILES {
+                titles.remove(0);
+            }
         }
         if let Some(folder) = &self.folder {
             write_whole(&folder.join(TITLES), &*titles);
@@ -76,8 +107,8 @@ fn write_whole(path: &Path, value: &impl Serialize) {
     }
 }
 
-fn keep(core: &Core, goal: &Goal, name: String) {
-    if core.goal_summaries().name(goal, name) {
+fn keep(core: &Core, goal: &Goal, name: String, source_title: String) {
+    if core.goal_summaries().name(goal, name, source_title) {
         core.changed(What::ReadIn(Topic::Boards, Some(&goal.0), None));
     }
 }
@@ -88,10 +119,10 @@ pub(crate) fn name_new(core: &Arc<Core>, project: &str, card: u64, agent: &str) 
         chat_titled(core, agent, &title);
         return;
     }
-    if let Some(asked) = board::asked_for_name(core, project, card) {
+    if let Some((source_title, asked)) = board::asked_for_name(core, project, card) {
         let clause = first_clause(&asked);
         if !clause.is_empty() {
-            keep(core, &(project.to_owned(), card), clause);
+            keep(core, &(project.to_owned(), card), clause, source_title);
         }
     }
 }
@@ -104,8 +135,13 @@ pub(crate) fn name_unnamed(core: &Arc<Core>) {
 
 pub(crate) fn chat_titled(core: &Core, agent: &str, title: &str) {
     let title = one_line(title);
-    for goal in board::goals_to_name(core, agent, &title) {
-        keep(core, &goal, clipped(&title, MAX_TITLE_CHARS));
+    for (project, card, source_title) in board::goals_to_name(core, agent, &title) {
+        keep(
+            core,
+            &(project, card),
+            clipped(&title, MAX_TITLE_CHARS),
+            source_title,
+        );
     }
 }
 
