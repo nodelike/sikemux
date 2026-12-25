@@ -2,44 +2,58 @@
 # settings, and the New project sheet.
 stage 1440 900
 window 1440 900
-project warehouse line-shop
-project payments line-shop
+prefer paneImage null
 project storefront line-shop
-core attachProjectRepo {"projectId":"storefront","path":"$project/../warehouse"}
-core attachProjectRepo {"projectId":"storefront","path":"$project/../payments"}
-core removeProject {"path":"$project/../warehouse"}
-core removeProject {"path":"$project/../payments"}
-core newProject {"name":"Finance"}
-core activateProject {"project":"storefront"}
 chat Flint
 title "Fix the rounding in cart totals"
-open git
+project warehouse line-shop
+core attachProjectRepo {"projectId":"storefront","path":"$project"}
+core removeProject {"path":"$project"}
+project payments line-shop
+core attachProjectRepo {"projectId":"storefront","path":"$project"}
+core removeProject {"path":"$project"}
+core newProject {"name":"Finance"}
+core activateProject {"project":"storefront"}
 settle 6
+click 100,255
+settle 8
 snap project-repos-changes
-click "main"
+click 400,68
+move 700,700
 settle 2
 snap project-repos-switcher
 key escape
 settle 1
-settings General
+key cmd-alt-6
+settle 2
+click 751,69
+move 700,860
 settle 2
 snap project-repos-settings
-key escape
-settle 1
-click "Finance"
+click 74,393
 settle 3
+move 700,860
+settle 1
 snap project-repos-none
-settings General
+key cmd-alt-3
+settle 3
+snap project-repos-none-changes
+key cmd-alt-6
+settle 2
+click 673,69
+move 700,860
 settle 2
 snap project-repos-none-settings
-key escape
-settle 1
 key cmd-o
 settle 2
-snap project-repos-picker
 click "New project…"
 settle 2
+type "Hiring"
+settle 1
 snap project-repos-new
+click "None"
+settle 1
+snap project-repos-new-none
 click "Existing"
-settle 2
+settle 1
 snap project-repos-new-existing

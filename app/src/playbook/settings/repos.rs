@@ -7,11 +7,11 @@ use gpui_kit::Styled;
 use gpui_kit::{div, px, AnyElement, Context, Entity, IntoElement, ParentElement, SharedString};
 
 use super::general::short_path;
-use super::layout::{match_row, quiet_word_pill, setting_row, value_pill};
+use super::layout::{match_row, setting_row, value_pill};
 use crate::hosts::Place;
 use crate::icons::Icon;
 use crate::playbook::PlaybookTab;
-use crate::theme::{SPACE_1, TEXT_XS};
+use crate::theme::{Tokens, SPACE_1, TEXT_XS};
 use crate::ui::{Button, IconButton, Variant};
 use crate::workbench::Workbench;
 
@@ -61,14 +61,22 @@ pub(super) fn repos_group(
             .items_center()
             .gap(SPACE_1)
             .children(branch.map(|branch| value_pill(branch, true, cx).max_w(px(180.))))
-            .when(several && repo.primary, |row| {
-                row.child(quiet_word_pill(t!("main"), cx))
-            })
-            .when(!repo.primary, |row| {
+            .when(several, |row| {
+                let primary = repo.primary;
+                let (icon, tip) = if primary {
+                    (Icon::StarFill, t!("The main repository, opened first"))
+                } else {
+                    (Icon::Star, t!("Make main"))
+                };
                 row.child(
-                    IconButton::new(("home-set-repo-main", index), Icon::Star, t!("Make main"))
+                    IconButton::new(("home-set-repo-main", index), icon, tip)
                         .small()
-                        .on_click(move |_, _, cx| main(cx)),
+                        .when(primary, |star| star.tint(Tokens::get(cx).accent))
+                        .on_click(move |_, _, cx| {
+                            if !primary {
+                                main(cx);
+                            }
+                        }),
                 )
             })
             .child(
