@@ -2279,7 +2279,7 @@ fn done_today_survives_utc_midnight_and_orphaned_or_dep_blocked_cards_are_blocke
     assert!(dep_wait.label.contains(&format!("#{prereq_id}")));
 
     let orphan_item = view.find(&format!("task:{orphaned_ask_id}")).unwrap();
-    assert_eq!(orphan_item.state, WorkState::BlockedExternal);
+    assert_eq!(orphan_item.state, WorkState::WithOthers);
     assert!(orphan_item.external_blocker.is_none());
     assert!(orphan_item.owner.is_none());
     let orphan_wait = orphan_item.internal_wait.as_ref().unwrap();
@@ -2294,8 +2294,8 @@ fn done_today_survives_utc_midnight_and_orphaned_or_dep_blocked_cards_are_blocke
     assert!(done_item.is_done_today());
 
     assert_eq!(view.counts.running, 1);
-    assert_eq!(view.counts.blocked_external, 1);
-    assert_eq!(view.counts.with_others, 1);
+    assert_eq!(view.counts.blocked_external, 0);
+    assert_eq!(view.counts.with_others, 2);
     assert_eq!(view.counts.done_today, 1);
 }
 
@@ -3115,7 +3115,8 @@ fn unassigned_and_internal_deps_are_never_external_blockers() {
     );
 
     let orphan = view.find(&format!("task:{orphaned_id}")).unwrap();
-    assert_eq!(orphan.state, WorkState::BlockedExternal);
+    assert_eq!(orphan.state, WorkState::WithOthers);
+    assert_eq!(orphan.state.clean_label(), "Waiting");
     assert!(
         orphan.external_blocker.is_none(),
         "unassigned internal task must never carry ExternalBlocker"
@@ -3411,7 +3412,7 @@ fn work_stream_always_sorts_active_items_before_newer_done_items() {
     let core = Core::new(Default::default(), None).unwrap();
     let folder = "/tmp/work-sort-active-before-done";
 
-    let (blocked_id, running_id, done_id) = {
+    let (blocked_id, running_id, waiting_id, done_id) = {
         let mut state = core.boards().state.locked();
         let board = state.made(folder);
         let blocked = board.ask(
@@ -3420,7 +3421,6 @@ fn work_stream_always_sorts_active_items_before_newer_done_items() {
             Asked {
                 to: "agent-chief".into(),
                 name: Some("Older blocked task".into()),
-                nobody_since: Some(DAY_100 - 300_000),
                 ..Asked::default()
             },
         );
@@ -3437,6 +3437,16 @@ fn work_stream_always_sorts_active_items_before_newer_done_items() {
                 ..Asked::default()
             },
         );
+        let waiting = board.ask(
+            "Older unassigned task".into(),
+            DAY_100 - 150_000,
+            Asked {
+                to: "agent-chief".into(),
+                name: Some("Older unassigned task".into()),
+                nobody_since: Some(DAY_100 - 150_000),
+                ..Asked::default()
+            },
+        );
         let done = board.ask(
             "Brand new done task".into(),
             DAY_100 - 1_000,
@@ -3449,8 +3459,27 @@ fn work_stream_always_sorts_active_items_before_newer_done_items() {
                 ..Asked::default()
             },
         );
-        (blocked, running, done)
+        (blocked, running, waiting, done)
     };
+    change_card(
+        &core,
+        folder,
+        &By::Person,
+        blocked_id,
+        Changes {
+            external_blocker: Some(Some(ExternalBlocker {
+                label: "Waiting on Apple review".into(),
+                since: DAY_100 - 300_000,
+                can_check_now: false,
+                next_check_at: None,
+                last_checked_at: None,
+                trigger_id: None,
+                source_hint: None,
+            })),
+            ..Changes::default()
+        },
+    )
+    .unwrap();
 
     let view = work_stream(
         &core,
@@ -3471,6 +3500,7 @@ fn work_stream_always_sorts_active_items_before_newer_done_items() {
         vec![
             format!("task:{blocked_id}"),
             format!("task:{running_id}"),
+            format!("task:{waiting_id}"),
             format!("task:{done_id}"),
         ],
         "Done items must sort below active items even when updated more recently"
@@ -3555,4 +3585,394 @@ fn goal_title_cache_invalidates_on_rename_and_ignores_stale_legacy_entries() {
         "renamed goal card must invalidate cached summary, got {:?}",
         renamed_item.title
     );
+}
+
+#[test]
+fn closed_agent_unassigned_work_maps_to_waiting_instead_of_blocked() {
+    use sikemux_board::server::board::asked::Asked;
+    use sikemux_board::server::board_state::BoardParts;
+    use sikemux_view::work::InternalWaitKind;
+
+    let core = Core::new(Default::default(), None).unwrap();
+    let folder = "/tmp/work-closed-agent-not-blocked";
+
+    let (closed_id, real_blocked_id) = {
+        let mut state = core.boards().state.locked();
+        let board = state.made(folder);
+        let closed = board.ask(
+            "Refresh docs site search index".into(),
+            DAY_100 - 600_000,
+            Asked {
+                to: "agent-chief".into(),
+                name: Some("Refresh docs site search index".into()),
+                nobody_since: Some(DAY_100 - 180_000),
+                last_owners: vec!["agent-closed".into()],
+                ..Asked::default()
+            },
+        );
+        let blocked = board.ask(
+            "Wait on Play Console org verification".into(),
+            DAY_100 - 500_000,
+            Asked {
+                to: "agent-chief".into(),
+                name: Some("Wait on Play Console org verification".into()),
+                ..Asked::default()
+            },
+        );
+        (closed, blocked)
+    };
+    change_card(
+        &core,
+        folder,
+        &By::Person,
+        real_blocked_id,
+        Changes {
+            external_blocker: Some(Some(ExternalBlocker {
+                label: "Waiting on Google Play Console verification".into(),
+                since: DAY_100 - 500_000,
+                can_check_now: false,
+                next_check_at: None,
+                last_checked_at: None,
+                trigger_id: None,
+                source_hint: Some("google-play".into()),
+            })),
+            ..Changes::default()
+        },
+    )
+    .unwrap();
+
+    let view = work_stream(
+        &core,
+        folder,
+        WorkFoldContext {
+            now_ms: DAY_100,
+            ..WorkFoldContext::default()
+        },
+    );
+
+    let closed_item = view.find(&format!("task:{closed_id}")).unwrap();
+    assert_eq!(closed_item.state, WorkState::WithOthers);
+    assert_eq!(closed_item.state.clean_label(), "Waiting");
+    assert!(closed_item.external_blocker.is_none());
+    assert!(closed_item.owner.is_none() && !closed_item.owner_agent);
+    let wait = closed_item.internal_wait.as_ref().unwrap();
+    assert_eq!(wait.kind, InternalWaitKind::Unassigned);
+    assert_eq!(wait.since, DAY_100 - 180_000);
+    assert_eq!(
+        closed_item.one_line_summary,
+        "No owner — previous worker closed"
+    );
+
+    let blocked_item = view.find(&format!("task:{real_blocked_id}")).unwrap();
+    assert_eq!(blocked_item.state, WorkState::BlockedExternal);
+    assert_eq!(blocked_item.state.clean_label(), "Blocked");
+    assert_eq!(view.counts.blocked_external, 1);
+    assert_eq!(view.counts.with_others, 1);
+}
+
+#[tokio::test]
+async fn snoozed_ask_maps_work_to_waiting_with_you_baton_and_wake_time() {
+    use crate::cli::protocol::HarnessRequest;
+    use crate::server::access::Peer;
+    use crate::server::names::Adopted;
+    use crate::server::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
+    use crate::server::{person_calls, questions};
+    use sikemux_view::calls::SnoozeCallParams;
+
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let project_dir = dir.path().join("work-snoozed-ask-waiting");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&project_dir).unwrap();
+
+    let core = Core::new(Default::default(), Some(&data)).unwrap();
+    let project = add_project(&core, AddProjectParams::at(project_dir))
+        .await
+        .unwrap();
+    let folder = project.path.to_string_lossy().into_owned();
+    let draft = serde_json::from_value(json!({
+        "id": "agent-yuno",
+        "project": project.id,
+        "title": "Yuno",
+        "cwd": folder,
+        "provider": "claude",
+        "launcher": "claude",
+        "permissionMode": "auto",
+    }))
+    .unwrap();
+    core.workspaces().put_agent_draft(draft).unwrap();
+    core.names().adopt(
+        Adopted {
+            agent_id: "agent-yuno",
+            name: "Yuno",
+            project: folder.clone(),
+            parent: None,
+            provider: "claude",
+            reports: false,
+            task: None,
+        },
+        HashSet::from([
+            "agent-yuno".to_owned(),
+            "agent-kaguya".to_owned(),
+            "agent-solo".to_owned(),
+        ]),
+    );
+
+    let (snoozed_card_id, _) = add_card(
+        &core,
+        &folder,
+        &By::Agent("agent-yuno".into()),
+        Adding::from_params(&json!({
+            "title": "Refund wording for EU orders",
+            "group": "Support",
+            "claim": true
+        }))
+        .unwrap(),
+        Some("agent-yuno"),
+    )
+    .unwrap();
+
+    let (mixed_card_id, _) = add_card(
+        &core,
+        &folder,
+        &By::Agent("agent-kaguya".into()),
+        Adding::from_params(&json!({
+            "title": "Gift note copy for holiday boxes",
+            "group": "Marketing",
+            "claim": true
+        }))
+        .unwrap(),
+        Some("agent-kaguya"),
+    )
+    .unwrap();
+
+    let wake_at = DAY_100 + 2 * 60 * 60 * 1000;
+
+    let mut snoozed_call = sample_call(
+        "call-snoozed-refund",
+        "agent-yuno",
+        "Refund wording for EU orders",
+        DAY_100 - 60_000,
+    );
+    snoozed_call.project = folder.clone();
+    snoozed_call.task_id = Some(snoozed_card_id);
+    snoozed_call.snoozed_until = Some(wake_at);
+
+    // A card with both a snoozed ask and a live ask stays NeedsYou on the live ask.
+    let mut mixed_snoozed = sample_call(
+        "call-mixed-snoozed",
+        "agent-kaguya",
+        "Gift note copy",
+        DAY_100 - 90_000,
+    );
+    mixed_snoozed.project = folder.clone();
+    mixed_snoozed.task_id = Some(mixed_card_id);
+    mixed_snoozed.snoozed_until = Some(wake_at);
+
+    let mut mixed_live = sample_call(
+        "call-mixed-live",
+        "agent-kaguya",
+        "Gift note copy",
+        DAY_100 - 30_000,
+    );
+    mixed_live.project = folder.clone();
+    mixed_live.task_id = Some(mixed_card_id);
+
+    // An unlinked standalone snoozed call stays in the Needs you snoozed fold, not as a radar row.
+    let mut standalone_snoozed = sample_call(
+        "call-standalone-snoozed",
+        "agent-solo",
+        "Standalone question",
+        DAY_100 - 45_000,
+    );
+    standalone_snoozed.project = folder.clone();
+    standalone_snoozed.snoozed_until = Some(wake_at);
+
+    let view = work_stream(
+        &core,
+        &folder,
+        WorkFoldContext {
+            now_ms: DAY_100,
+            calls: vec![snoozed_call, mixed_snoozed, mixed_live, standalone_snoozed],
+            ..WorkFoldContext::default()
+        },
+    );
+
+    let snoozed_item = view.find(&format!("task:{snoozed_card_id}")).unwrap();
+    assert_eq!(snoozed_item.state, WorkState::WithOthers);
+    assert_eq!(snoozed_item.state.clean_label(), "Waiting");
+    assert_eq!(snoozed_item.owner.as_deref(), Some("You"));
+    assert!(!snoozed_item.owner_agent);
+    assert_eq!(snoozed_item.ask_id.as_deref(), Some("call-snoozed-refund"));
+    assert!(snoozed_item.quick_actions.is_empty());
+    assert!(snoozed_item.external_blocker.is_none());
+    assert!(
+        snoozed_item.one_line_summary.starts_with("Snoozed until "),
+        "expected snooze wake summary, got {:?}",
+        snoozed_item.one_line_summary
+    );
+    let last_hop = snoozed_item.baton_history.last().unwrap();
+    assert_eq!(last_hop.actor, "You");
+    assert!(!last_hop.agent);
+    assert!(last_hop.summary.starts_with("Snoozed until "));
+
+    let mixed_item = view.find(&format!("task:{mixed_card_id}")).unwrap();
+    assert_eq!(mixed_item.state, WorkState::NeedsYou);
+    assert_eq!(mixed_item.ask_id.as_deref(), Some("call-mixed-live"));
+
+    assert!(
+        view.find("call:call-standalone-snoozed").is_none(),
+        "unlinked snoozed standalone calls must not duplicate the Needs you snoozed fold"
+    );
+    assert_eq!(view.counts.running, 0);
+    assert_eq!(view.counts.with_others, 1);
+    assert_eq!(view.counts.needs_you, 1);
+
+    // Also verify the live core projection path (`server::work::of_folder_at`) keeps a snoozed
+    // ask in Waiting until its snooze expires, then restores NeedsYou.
+    let asked = questions::ask(
+        &core,
+        &HarnessRequest {
+            id: "ask-snooze-live".into(),
+            project: folder.clone(),
+            agent_id: Some("agent-yuno".into()),
+            method: "agent.ask".into(),
+            params: json!({
+                "title": "Refund wording for EU orders",
+                "question": "Short line or full paragraph?",
+                "choices": ["Short line", "Full paragraph"],
+                "task": snoozed_card_id,
+            }),
+        },
+    )
+    .await
+    .unwrap();
+    let ask_id = asked["questionId"].as_str().unwrap().to_owned();
+    questions::settle(&core);
+
+    let live_now = sikemux_process::clock::epoch_ms();
+    let live_wake = live_now + 3 * 60 * 60 * 1000;
+    person_calls::snooze(
+        &core,
+        &Peer::App,
+        SnoozeCallParams {
+            id: ask_id.clone(),
+            until: Some(live_wake),
+        },
+    )
+    .unwrap();
+
+    let live_view = work::of_folder_at(&core, &folder, live_now);
+    let live_item = live_view.find(&format!("task:{snoozed_card_id}")).unwrap();
+    assert_eq!(live_item.state, WorkState::WithOthers);
+    assert_eq!(live_item.owner.as_deref(), Some("You"));
+    assert!(!live_item.owner_agent);
+    assert_eq!(live_item.ask_id.as_deref(), Some(ask_id.as_str()));
+    assert!(live_item.one_line_summary.starts_with("Snoozed until "));
+
+    let (resurfaced, _) = person_calls::sweep_snoozes_at(&core, live_wake + 1);
+    assert!(resurfaced);
+    let awake_view = work::of_folder_at(&core, &folder, live_wake + 1);
+    let awake_item = awake_view.find(&format!("task:{snoozed_card_id}")).unwrap();
+    assert_eq!(awake_item.state, WorkState::NeedsYou);
+    assert_eq!(awake_item.ask_id.as_deref(), Some(ask_id.as_str()));
+}
+
+#[test]
+fn production_ask_work_keeps_explicit_task_title_instead_of_chat_title() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let folder = "/tmp/work-production-ask-keeps-task-title";
+    let summaries_dir = data.join("goal-summaries");
+    std::fs::create_dir_all(&summaries_dir).unwrap();
+
+    // Even if a pre-fix titles.json cached the chat's title against the explicit task title,
+    // Work must render the task's explicit title instead of the chat title.
+    std::fs::write(
+        summaries_dir.join("titles.json"),
+        serde_json::to_vec(&vec![(
+            (folder, 1u64),
+            json!({
+                "title": "Annual price",
+                "sourceTitle": "Annual plan price to $96 on the live store"
+            }),
+        )])
+        .unwrap(),
+    )
+    .unwrap();
+
+    let core = Core::new(Default::default(), Some(&data)).unwrap();
+    core.names().pin(HashSet::from([
+        "agent-nami".to_owned(),
+        "agent-prompt".to_owned(),
+    ]));
+
+    let (prod_card_id, _) = add_card(
+        &core,
+        folder,
+        &By::Agent("agent-nami".into()),
+        Adding::from_params(&json!({
+            "title": "Annual plan price to $96 on the live store",
+            "group": "Finance",
+            "trustTier": "production",
+            "claim": true
+        }))
+        .unwrap(),
+        Some("agent-nami"),
+    )
+    .unwrap();
+    assert_eq!(prod_card_id, 1);
+
+    // Simulate chat title updates (e.g. Nami's chat titled "Annual price") and goal naming.
+    crate::server::goal_summary::chat_titled(&core, "agent-nami", "Annual price");
+    crate::server::goal_summary::name_new(&core, folder, prod_card_id, "agent-nami");
+
+    let mut prod_call = sample_call(
+        "call-prod-annual",
+        "agent-nami",
+        "Annual plan price to $96",
+        DAY_100 - 30_000,
+    );
+    prod_call.project = folder.to_owned();
+    prod_call.headline = "Annual plan price to $96".to_owned();
+    prod_call.action = Some("Set annual plan to $96 on live store".to_owned());
+    prod_call.task_id = Some(prod_card_id);
+
+    // Contrast: a prompt-derived card whose title is a truncated snippet of details may still
+    // inherit its owning chat's short title.
+    let (prompt_card_id, _) = add_card(
+        &core,
+        folder,
+        &By::Agent("agent-prompt".into()),
+        Adding::from_params(&json!({
+            "title": "Can you please investigate why checkout fails on Safari…",
+            "details": "Can you please investigate why checkout fails on Safari with Apple Pay enabled today and fix the callback URL?",
+            "claim": true
+        }))
+        .unwrap(),
+        Some("agent-prompt"),
+    )
+    .unwrap();
+    crate::server::goal_summary::chat_titled(&core, "agent-prompt", "Safari Apple Pay");
+
+    let view = work_stream(
+        &core,
+        folder,
+        WorkFoldContext {
+            now_ms: DAY_100,
+            calls: vec![prod_call],
+            ..WorkFoldContext::default()
+        },
+    );
+
+    let prod_item = view.find(&format!("task:{prod_card_id}")).unwrap();
+    assert_eq!(prod_item.state, WorkState::NeedsYou);
+    assert_eq!(prod_item.trust_tier, WorkTrustTier::Production);
+    assert_eq!(
+        prod_item.title, "Annual plan price to $96 on the live store",
+        "Production ask Work row must keep its explicit task title instead of chat title"
+    );
+
+    let prompt_item = view.find(&format!("task:{prompt_card_id}")).unwrap();
+    assert_eq!(prompt_item.title, "Safari Apple Pay");
 }
