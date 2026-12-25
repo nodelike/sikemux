@@ -220,7 +220,7 @@ Read-only except approval-gated `aws route53_upsert`. Omit `profile` for the def
 ## connectors: Pull requests, CI logs and SigNoz logs
 
 - Missing/expired connector or harness auth (local or linked host): call `sign_in` (`connectors`, `harnesses`, optional `host`, `reauth: true`, `addAccount: true`, `why`) yourself and end your turn. Never send the person to Settings or another chat's card.
-- Images in GitHub PRs/issues must be pushed on a side branch (e.g., `pr-assets`) via temporary index and linked via raw/blob URL, never committed to the PR branch.
+- Images in GitHub PRs/issues must be pushed on a side branch (e.g., `pr-assets`) via temporary index and linked via raw/blob URL, never committed to the PR branch. Never run `git fetch --depth` in the repo or its worktrees (it writes `.git/shallow` into the shared git dir and breaks shared clones like `scripts/shots.mjs`); use `git fetch --no-tags origin pr-assets` or a throwaway temp clone.
 - Bitbucket defaults to the project remote (`repo: "owner/name"` overrides); `bitbucket pulls` omits descriptions (`bitbucket pull` reads full).
 - `bitbucket step_log`, `gitlab job_log`, `forgejo job_log` cap at 30,000 chars (default last 200 lines; use `grep`/`context` or `from`/`to`).
 - `signoz logs` caps at 30,000 chars (`offset: nextOffset`; bodies clip at 1,000 chars; `id` reads full).
