@@ -12,9 +12,51 @@ pub fn take_own_unit() {
     platform::take_own_unit();
 }
 
+/// Memory and OOM fencing bounds for a dedicated child cgroup (such as `sikemux-browserd`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BoundedLimits {
+    pub memory_high: Option<u64>,
+    pub memory_max: Option<u64>,
+    pub oom_score_adj_delta: i32,
+}
+
+/// Computes default cgroup v2 bounds for the headless Linux browser daemon.
+pub fn default_browser_limits(mem_total: u64, override_max_mb: Option<u64>) -> BoundedLimits {
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * MIB;
+    const PAGE_SIZE: u64 = 4096;
+    let align_page = |bytes: u64| bytes & !(PAGE_SIZE - 1);
+
+    let (high, max) = if let Some(max_mb) = override_max_mb {
+        let max_bytes = align_page(max_mb.max(256).saturating_mul(MIB));
+        let high_bytes = align_page(max_bytes / 100 * 80);
+        (high_bytes, max_bytes)
+    } else if mem_total <= 8 * GIB {
+        (align_page(800 * MIB), align_page(1024 * MIB))
+    } else {
+        (align_page(1228 * MIB), align_page(1536 * MIB))
+    };
+
+    BoundedLimits {
+        memory_high: Some(high),
+        memory_max: Some(max),
+        oom_score_adj_delta: 300,
+    }
+}
+
+/// Computes cgroup v2 bounds for the headless browser using this host's available memory.
+pub fn browser_limits(override_max_mb: Option<u64>) -> BoundedLimits {
+    platform::browser_limits(override_max_mb)
+}
+
 /// Starts `command`'s process in a cgroup of its own.
 pub fn give_own_cgroup(command: &mut Command) {
     platform::give_own_cgroup(command);
+}
+
+/// Starts `command`'s process in a dedicated cgroup with explicit memory and OOM bounds.
+pub fn give_bounded_cgroup(command: &mut Command, limits: BoundedLimits) {
+    platform::give_bounded_cgroup(command, limits);
 }
 
 /// Moves a process that was just started into a cgroup of its own, for spawns that offer no way
@@ -64,6 +106,10 @@ mod model {
 
     pub(super) fn target_worker_oom_score_adj(current: i32) -> i32 {
         current.saturating_add(300).clamp(500, 1000)
+    }
+
+    pub(super) fn target_bounded_oom_score_adj(current: i32, delta: i32) -> i32 {
+        current.saturating_add(delta).clamp(300, 1000)
     }
 
     pub(super) fn parse_oom_score_adj(text: &str) -> Option<i32> {
@@ -208,6 +254,32 @@ SwapFree:        7000000 kB
         }
 
         #[test]
+        fn bounded_browser_limits_scale_by_host_ram_and_override() {
+            let small = super::super::default_browser_limits(8 * GIB, None);
+            assert_eq!(small.memory_high, Some(800 * MIB));
+            assert_eq!(small.memory_max, Some(1024 * MIB));
+            assert_eq!(small.oom_score_adj_delta, 300);
+
+            let large = super::super::default_browser_limits(64 * GIB, None);
+            assert_eq!(large.memory_high, Some(1228 * MIB));
+            assert_eq!(large.memory_max, Some(1536 * MIB));
+
+            let overridden = super::super::default_browser_limits(8 * GIB, Some(2048));
+            assert_eq!(overridden.memory_max, Some(2048 * MIB));
+            assert_eq!(
+                overridden.memory_high,
+                Some((2048 * MIB / 100 * 80) & !(PAGE_SIZE - 1))
+            );
+
+            let clamped_low = super::super::default_browser_limits(8 * GIB, Some(64));
+            assert_eq!(clamped_low.memory_max, Some(256 * MIB));
+
+            assert_eq!(target_bounded_oom_score_adj(0, 300), 300);
+            assert_eq!(target_bounded_oom_score_adj(200, 300), 500);
+            assert_eq!(target_bounded_oom_score_adj(900, 300), 1000);
+        }
+
+        #[test]
         fn parses_v2_cgroup_path_and_validates_worker_leaves() {
             let content = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/sikemux.service/workers/child-927-4\n";
             let rel = parse_v2_cgroup_path(content).expect("v2 path parsed");
@@ -254,8 +326,10 @@ mod platform {
 
     use super::model::{
         compute_limits, is_worker_leaf, parse_meminfo, parse_oom_score_adj, parse_v2_cgroup_path,
-        target_worker_oom_score_adj, Limits, CGROUPS, CHILD_LEAF_PREFIX,
+        target_bounded_oom_score_adj, target_worker_oom_score_adj, Limits, CGROUPS,
+        CHILD_LEAF_PREFIX, GIB,
     };
+    use super::{default_browser_limits, BoundedLimits};
     use crate::sync::Locked;
 
     const OWN_SCOPE_PREFIX: &str = "sikemux-core-";
@@ -285,9 +359,48 @@ mod platform {
         });
     }
 
+    pub(super) fn browser_limits(override_max_mb: Option<u64>) -> BoundedLimits {
+        let mem_total = fs::read_to_string("/proc/meminfo")
+            .ok()
+            .and_then(|text| parse_meminfo(&text))
+            .map(|(mem, _)| mem)
+            .unwrap_or(8 * GIB);
+        default_browser_limits(mem_total, override_max_mb)
+    }
+
     pub(super) fn give_own_cgroup(command: &mut Command) {
         let oom_adj = worker_oom_score_adj_bytes();
         let cgroup_paths = new_child_cgroup().and_then(|cgroup| {
+            let procs = cgroup.join("cgroup.procs");
+            let oom_group = cgroup.join("memory.oom.group");
+            Some((
+                CString::new(cgroup.into_os_string().into_vec()).ok()?,
+                CString::new(procs.into_os_string().into_vec()).ok()?,
+                CString::new(oom_group.into_os_string().into_vec()).ok()?,
+            ))
+        });
+        // SAFETY: the hook runs in the forked child before exec and calls only mkdir, open, write
+        // and close, which are async-signal-safe; all paths and buffers were built before the fork.
+        unsafe {
+            command.pre_exec(move || {
+                if let Some((ref cgroup, ref procs, ref oom_group)) = cgroup_paths {
+                    join(cgroup, procs, oom_group);
+                }
+                write_raw(OOM_SCORE_ADJ_PATH, &oom_adj);
+                Ok(())
+            });
+        }
+    }
+
+    pub(super) fn give_bounded_cgroup(command: &mut Command, limits: BoundedLimits) {
+        let current_adj = fs::read_to_string("/proc/self/oom_score_adj")
+            .ok()
+            .and_then(|text| parse_oom_score_adj(&text))
+            .unwrap_or(0);
+        let oom_adj = target_bounded_oom_score_adj(current_adj, limits.oom_score_adj_delta)
+            .to_string()
+            .into_bytes();
+        let cgroup_paths = new_bounded_child_cgroup(limits).and_then(|cgroup| {
             let procs = cgroup.join("cgroup.procs");
             let oom_group = cgroup.join("memory.oom.group");
             Some((
@@ -368,6 +481,26 @@ mod platform {
     /// Makes an empty cgroup for one worker process and applies per-leaf OOM containment.
     fn new_child_cgroup() -> Option<PathBuf> {
         let layout = LAYOUT.get()?.as_ref()?;
+        let path = create_worker_leaf(&layout.workers)?;
+        apply_leaf_limits(&path, layout.limits);
+        Some(path)
+    }
+
+    fn new_bounded_child_cgroup(bounded: BoundedLimits) -> Option<PathBuf> {
+        let layout = LAYOUT.get()?.as_ref()?;
+        let path = create_worker_leaf(&layout.workers)?;
+        apply_leaf_limits(&path, layout.limits);
+        if let Some(high) = bounded.memory_high {
+            let _ = fs::write(path.join("memory.high"), high.to_string());
+        }
+        if let Some(max) = bounded.memory_max {
+            let effective_max = layout.limits.map_or(max, |host| max.min(host.leaf_max));
+            let _ = fs::write(path.join("memory.max"), effective_max.to_string());
+        }
+        Some(path)
+    }
+
+    fn create_worker_leaf(workers: &Path) -> Option<PathBuf> {
         let now = Instant::now();
         let mut made = MADE.locked();
         made.retain(|(path, at)| {
@@ -376,12 +509,11 @@ mod platform {
                     .is_err_and(|error| error.kind() != std::io::ErrorKind::NotFound)
         });
         let number = NEXT_CHILD.fetch_add(1, Ordering::Relaxed);
-        let path = layout.workers.join(format!(
+        let path = workers.join(format!(
             "{CHILD_LEAF_PREFIX}{}-{number}",
             std::process::id()
         ));
         fs::create_dir(&path).ok()?;
-        apply_leaf_limits(&path, layout.limits);
         made.push((path.clone(), now));
         Some(path)
     }
@@ -749,11 +881,18 @@ mod platform {
 mod platform {
     use std::path::{Path, PathBuf};
 
+    use super::{default_browser_limits, BoundedLimits};
     use crate::command::Command;
 
     pub(super) fn take_own_unit() {}
 
+    pub(super) fn browser_limits(override_max_mb: Option<u64>) -> BoundedLimits {
+        default_browser_limits(8 * 1024 * 1024 * 1024, override_max_mb)
+    }
+
     pub(super) fn give_own_cgroup(_command: &mut Command) {}
+
+    pub(super) fn give_bounded_cgroup(_command: &mut Command, _limits: BoundedLimits) {}
 
     pub(super) fn move_into_own_cgroup(_pid: u32) {}
 

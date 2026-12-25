@@ -50,6 +50,8 @@ pub use host::{BrowserResult, Error, Host};
 #[cfg(target_os = "linux")]
 pub use linux::choose_page_rendering;
 #[cfg(target_os = "linux")]
+pub use linux::create_headless_parent_window;
+#[cfg(target_os = "linux")]
 pub use linux::page::give_keyboard_back;
 pub use manager::{ArtifactOpen, ArtifactOutcome, BrowserManager};
 pub use quote::QuoteLook;

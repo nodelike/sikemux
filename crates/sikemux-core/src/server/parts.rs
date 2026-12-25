@@ -19,11 +19,11 @@ use super::{streams, themes, ServerConfig};
 
 use super::{
     agent_vault, auto_classifier, batons, bug_reports, chief, device_view, egress_proxy,
-    evidence_gate, finished, git, goal_summary, goals, harness, hooks, host_mode, host_stats,
-    hosts, inbox, intake, layout, lifecycle, line, mail, mcp_discovery, memory, mods, now,
-    org_catalog, outside, pictures, pins, project_cards, remote_image, session_watch, settling,
-    space, spare, stalls, swarm_safety, tailscale, tasks, tool_wal, tools, triggers, updates,
-    voice, Core,
+    evidence_gate, finished, git, goal_summary, goals, harness, headless_browser, hooks, host_mode,
+    host_stats, hosts, inbox, intake, layout, lifecycle, line, mail, mcp_discovery, memory, mods,
+    now, org_catalog, outside, pictures, pins, project_cards, remote_image, session_watch,
+    settling, space, spare, stalls, swarm_safety, tailscale, tasks, tool_wal, tools, triggers,
+    updates, voice, Core,
 };
 
 pub(crate) struct Fields {
@@ -37,6 +37,7 @@ pub(crate) struct Fields {
     pub(super) streams: streams::Streams,
     pub(super) look: themes::Look,
     pub(super) harness: harness::Harness,
+    pub(super) headless_browser: headless_browser::HeadlessBrowser,
     pub(super) tools: Mutex<Option<tools::ToolEndpoint>>,
     /// Programs Sikemux did not start that the person lets drive its chats.
     pub(super) outside: outside::Outside,
@@ -98,6 +99,7 @@ pub(crate) trait Parts {
     fn streams(&self) -> &streams::Streams;
     fn look(&self) -> &themes::Look;
     fn harness(&self) -> &harness::Harness;
+    fn headless_browser(&self) -> &headless_browser::HeadlessBrowser;
     fn tools(&self) -> &Mutex<Option<tools::ToolEndpoint>>;
     fn outside(&self) -> &outside::Outside;
     fn hooks(&self) -> &hooks::Hooks;
@@ -175,6 +177,10 @@ impl Parts for Core {
 
     fn harness(&self) -> &harness::Harness {
         &self.kept::<Fields>().harness
+    }
+
+    fn headless_browser(&self) -> &headless_browser::HeadlessBrowser {
+        &self.kept::<Fields>().headless_browser
     }
 
     fn tools(&self) -> &Mutex<Option<tools::ToolEndpoint>> {
@@ -372,7 +378,7 @@ impl Parts for Core {
 
 /// Walking every part of the core.
 pub(crate) trait PartCore {
-    fn parts(&self) -> [&dyn Part; 56];
+    fn parts(&self) -> [&dyn Part; 57];
 
     /// Every feature's tasks, to end when the core stops.
     fn start_parts(self: &Arc<Self>) -> Vec<JoinHandle<()>>;
@@ -388,9 +394,10 @@ pub(crate) trait PartCore {
 }
 
 impl PartCore for Core {
-    fn parts(&self) -> [&dyn Part; 56] {
+    fn parts(&self) -> [&dyn Part; 57] {
         [
             self.harness(),
+            self.headless_browser(),
             self.outside(),
             self.person_calls(),
             self.attention(),

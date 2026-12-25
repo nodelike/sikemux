@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use gtk::glib;
-use gtk::prelude::{Cast, WidgetExt};
+use gtk::prelude::{Cast, GtkWindowExt, WidgetExt};
 use raw_window_handle::{
     HandleError, HasWindowHandle, RawWindowHandle, WindowHandle, XlibWindowHandle,
 };
@@ -32,6 +32,41 @@ use crate::{PageLoad, TabEvents};
 thread_local! {
     static PROFILE_CONTEXTS: RefCell<HashMap<ProfileStore, wry::WebContext>> =
         RefCell::new(HashMap::new());
+    static HEADLESS_WINDOWS: RefCell<Vec<gtk::Window>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Creates a realized, mapped top-level GTK X11 window on the GTK thread for hosting
+/// headless browser tabs (for example inside a private `Xvfb` display) without an app UI.
+pub fn create_headless_parent_window(width: i32, height: i32) -> Result<ParentView, String> {
+    gtk_thread()?;
+    let width = width.max(1);
+    let height = height.max(1);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    on_gtk(move || {
+        let make = || -> Result<ParentView, String> {
+            let window = gtk::Window::new(gtk::WindowType::Toplevel);
+            window.set_decorated(false);
+            window.set_default_size(width, height);
+            window.set_size_request(width, height);
+            window.show_all();
+            let gdk_window = window
+                .window()
+                .ok_or_else(|| "GTK headless window has no GDK window".to_owned())?;
+            let x11_window = gdk_window
+                .downcast::<gdkx11::X11Window>()
+                .map_err(|_| "GTK headless window is not backed by X11".to_owned())?;
+            let xid = x11_window.xid();
+            if xid == 0 {
+                return Err("GTK headless window has X11 id 0".to_owned());
+            }
+            HEADLESS_WINDOWS.with(|windows| windows.borrow_mut().push(window));
+            Ok(ParentView::beneath(xid as usize as *mut std::ffi::c_void))
+        };
+        let _ = sender.send(make());
+    });
+    receiver
+        .recv()
+        .map_err(|_| "GTK thread exited before creating headless window".to_owned())?
 }
 
 fn profile_dir(profile: ProfileStore) -> PathBuf {

@@ -46,6 +46,7 @@ fn host_status(
         tools: tools.iter().map(|tool| (*tool).to_owned()).collect(),
         heaviest_agent: None,
         browser_home: false,
+        browser_headless: false,
         tailnet_id: None,
         addresses: Vec::new(),
     }

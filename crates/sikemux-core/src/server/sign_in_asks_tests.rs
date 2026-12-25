@@ -383,6 +383,7 @@ async fn emit_harness_card_and_harness_state_push_clear_expired_auth_and_wake_ag
             tools: Vec::new(),
             heaviest_agent: None,
             browser_home: false,
+            browser_headless: false,
             tailnet_id: None,
             addresses: Vec::new(),
         },

@@ -1,0 +1,482 @@
+//! Lazy on-demand supervisor for the Linux-only standalone headless browser daemon
+//! (`sikemux-browserd`).
+//!
+//! Keeps idle memory at `0 MiB` by spawning `sikemux-browserd` only when a `browser.*`
+//! tool call arrives on a headless Linux host without an active Browser Mesh home.
+
+#[cfg(target_os = "linux")]
+use std::collections::VecDeque;
+#[cfg(target_os = "linux")]
+use std::io::{BufRead, BufReader};
+#[cfg(any(target_os = "linux", test))]
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+#[cfg(target_os = "linux")]
+use std::sync::Mutex;
+use std::time::Duration;
+#[cfg(target_os = "linux")]
+use std::time::Instant;
+
+use serde_json::Value;
+#[cfg(any(target_os = "linux", test))]
+use sikemux_corekit::host_update;
+#[cfg(target_os = "linux")]
+use sikemux_process::cgroups;
+#[cfg(target_os = "linux")]
+use sikemux_process::command::{Child, Stdio};
+#[cfg(any(target_os = "linux", test))]
+use sikemux_process::names::BROWSERD_EXECUTABLE;
+#[cfg(target_os = "linux")]
+use sikemux_process::sync::Locked;
+#[cfg(target_os = "linux")]
+use sikemux_process::user_environment;
+use sikemux_wire::protocol::WindowCall;
+
+use crate::server::connection::ClientId;
+use crate::server::part::Part;
+#[cfg(target_os = "linux")]
+use crate::server::parts::Parts;
+use crate::server::serving::ServeParts;
+use crate::server::Core;
+
+#[cfg(any(target_os = "linux", test))]
+const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 15 * 60;
+#[cfg(any(target_os = "linux", test))]
+const MIN_IDLE_TIMEOUT_SECS: u64 = 30;
+#[cfg(any(target_os = "linux", test))]
+const MAX_IDLE_TIMEOUT_SECS: u64 = 24 * 60 * 60;
+#[cfg(target_os = "linux")]
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
+#[cfg(target_os = "linux")]
+const STARTUP_POLL: Duration = Duration::from_millis(100);
+#[cfg(target_os = "linux")]
+const SHUTDOWN_GRACE: Duration = Duration::from_millis(500);
+#[cfg(target_os = "linux")]
+const SHUTDOWN_POLL: Duration = Duration::from_millis(25);
+#[cfg(target_os = "linux")]
+const STDERR_TAIL_LINES: usize = 20;
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BrowserdConfig {
+    pub idle_timeout_secs: u64,
+    pub max_memory_mb: Option<u64>,
+    pub allow_container_no_userns: bool,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl BrowserdConfig {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn from_env() -> Self {
+        Self::parse(
+            std::env::var("SIKEMUX_BROWSER_IDLE_TIMEOUT_SECS")
+                .ok()
+                .as_deref(),
+            std::env::var("SIKEMUX_BROWSER_MAX_MEMORY_MB")
+                .ok()
+                .as_deref(),
+            std::env::var("SIKEMUX_BROWSER_ALLOW_CONTAINER_NO_USERNS")
+                .ok()
+                .as_deref(),
+        )
+    }
+
+    fn parse(
+        idle_secs: Option<&str>,
+        max_memory_mb: Option<&str>,
+        allow_no_userns: Option<&str>,
+    ) -> Self {
+        let idle_timeout_secs = idle_secs
+            .and_then(|raw| raw.trim().parse::<u64>().ok())
+            .map(|secs| secs.clamp(MIN_IDLE_TIMEOUT_SECS, MAX_IDLE_TIMEOUT_SECS))
+            .unwrap_or(DEFAULT_IDLE_TIMEOUT_SECS);
+        let max_memory_mb = max_memory_mb
+            .and_then(|raw| raw.trim().parse::<u64>().ok())
+            .filter(|mb| *mb > 0);
+        let allow_container_no_userns = allow_no_userns.is_some_and(parse_truthy);
+        Self {
+            idle_timeout_secs,
+            max_memory_mb,
+            allow_container_no_userns,
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_truthy(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+#[cfg(target_os = "linux")]
+struct TrackedChild {
+    child: Child,
+    pid: u32,
+    stderr_tail: Arc<Mutex<VecDeque<String>>>,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct ChildState {
+    child: Option<TrackedChild>,
+}
+
+#[derive(Default)]
+pub(crate) struct HeadlessBrowser {
+    start_gate: tokio::sync::Mutex<()>,
+    #[cfg(target_os = "linux")]
+    state: Mutex<ChildState>,
+}
+
+impl HeadlessBrowser {
+    /// True on Linux when both `sikemux-browserd` and `Xvfb` are installed and executable.
+    pub(crate) fn is_available(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            resolve_browserd_binary().is_some() && has_xvfb()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
+    /// Ensures `sikemux-browserd` is running and registered with `core.window()`.
+    pub(crate) async fn ensure_running(&self, core: &Core) -> Result<(), String> {
+        if core.window().has_headless_browser() {
+            return Ok(());
+        }
+        let _gate = self.start_gate.lock().await;
+        if core.window().has_headless_browser() {
+            return Ok(());
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = core;
+            return Err(
+                "standalone headless browser fallback is only supported on Linux hosts".into(),
+            );
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            self.reap_if_exited();
+            let binary = resolve_browserd_binary().ok_or_else(|| {
+                "standalone headless browser is unavailable: sikemux-browserd is not installed"
+                    .to_owned()
+            })?;
+            if !has_xvfb() {
+                return Err(
+                    "standalone headless browser is unavailable: Xvfb is not installed".into(),
+                );
+            }
+
+            let config = BrowserdConfig::from_env();
+            let socket = core.config().socket.clone();
+            if socket.as_os_str().is_empty() {
+                return Err(
+                    "standalone headless browser cannot start: core has no local socket".into(),
+                );
+            }
+
+            // Subscribe before spawning so a fast `registerHeadlessBrowser` cannot race us.
+            let ready = core.window().headless_ready().notified();
+            tokio::pin!(ready);
+            ready.as_mut().enable();
+
+            let mut cmd = user_environment::command(&binary);
+            cmd.arg("--socket")
+                .arg(&socket)
+                .arg("--idle-timeout")
+                .arg(config.idle_timeout_secs.to_string())
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .env_remove("SIKEMUX_AGENT_ID")
+                .env_remove("SIKEMUX_TOOL_ENDPOINT")
+                .env_remove("SIKEMUX_PROJECT");
+            if let Some(data_dir) = &core.config().data_dir {
+                cmd.arg("--data-dir").arg(data_dir);
+            }
+            if config.allow_container_no_userns {
+                cmd.arg("--allow-container-no-userns");
+            }
+            cgroups::give_bounded_cgroup(&mut cmd, cgroups::browser_limits(config.max_memory_mb));
+
+            let mut child = cmd.spawn().map_err(|error| {
+                format!(
+                    "failed to start sikemux-browserd ({}): {error}",
+                    binary.display()
+                )
+            })?;
+            let pid = child.id();
+            let stderr_tail = Arc::new(Mutex::new(VecDeque::with_capacity(STDERR_TAIL_LINES)));
+            if let Some(stderr) = child.stderr.take() {
+                let tail = stderr_tail.clone();
+                let _ = std::thread::Builder::new()
+                    .name("sikemux-browserd-log".into())
+                    .spawn(move || collect_stderr(stderr, tail));
+            }
+            self.state.locked().child = Some(TrackedChild {
+                child,
+                pid,
+                stderr_tail: stderr_tail.clone(),
+            });
+
+            let deadline = Instant::now() + STARTUP_TIMEOUT;
+            loop {
+                if core.window().has_headless_browser() {
+                    return Ok(());
+                }
+                if let Some(exit_message) = self.take_exited_message() {
+                    return Err(exit_message);
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    let tail = format_tail(&stderr_tail);
+                    self.shutdown();
+                    return Err(if tail.is_empty() {
+                        format!(
+                            "sikemux-browserd did not register within {}s",
+                            STARTUP_TIMEOUT.as_secs()
+                        )
+                    } else {
+                        format!(
+                            "sikemux-browserd did not register within {}s:\n{tail}",
+                            STARTUP_TIMEOUT.as_secs()
+                        )
+                    });
+                }
+                let wait = remaining.min(STARTUP_POLL);
+                tokio::select! {
+                    _ = &mut ready => {
+                        if core.window().has_headless_browser() {
+                            return Ok(());
+                        }
+                    }
+                    _ = tokio::time::sleep(wait) => {}
+                }
+            }
+        }
+    }
+
+    /// Lazily ensures `sikemux-browserd` is running, sends one call, and awaits its answer.
+    pub(crate) async fn call(
+        &self,
+        core: &Core,
+        request: WindowCall,
+        purpose: &str,
+        timeout: Duration,
+        late: String,
+    ) -> Result<Value, String> {
+        self.ensure_running(core).await?;
+        let pending = core.window().call_headless_browser(request, purpose)?;
+        let id = pending.id;
+        match tokio::time::timeout(timeout, pending.answer).await {
+            Ok(Ok(answer)) => answer,
+            Ok(Err(_)) => Err("the headless browser stopped before answering".into()),
+            Err(_) => {
+                core.window().forget(id);
+                Err(late)
+            }
+        }
+    }
+
+    /// Cleanly terminates a running `sikemux-browserd` child and its cgroup leaf on core stop.
+    pub(crate) fn shutdown(&self) {
+        #[cfg(target_os = "linux")]
+        {
+            let Some(mut tracked) = self.state.locked().child.take() else {
+                return;
+            };
+            if matches!(tracked.child.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            // SAFETY: `tracked.pid` is our own live child process id (not yet reaped).
+            unsafe {
+                libc::kill(tracked.pid as libc::pid_t, libc::SIGTERM);
+            }
+            let deadline = Instant::now() + SHUTDOWN_GRACE;
+            while Instant::now() < deadline {
+                if matches!(tracked.child.try_wait(), Ok(Some(_))) {
+                    return;
+                }
+                std::thread::sleep(SHUTDOWN_POLL);
+            }
+            cgroups::kill_leaf_of(tracked.pid);
+            let _ = tracked.child.kill();
+            let _ = tracked.child.wait();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn reap_if_exited(&self) {
+        let mut guard = self.state.locked();
+        let exited = guard
+            .child
+            .as_mut()
+            .is_some_and(|tracked| matches!(tracked.child.try_wait(), Ok(Some(_))));
+        if exited {
+            guard.child = None;
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn take_exited_message(&self) -> Option<String> {
+        let mut guard = self.state.locked();
+        let status = guard.child.as_mut()?.child.try_wait().ok()??;
+        let tracked = guard.child.take()?;
+        let tail = format_tail(&tracked.stderr_tail);
+        if tail.is_empty() {
+            Some(format!("sikemux-browserd exited before ready ({status})"))
+        } else {
+            Some(format!(
+                "sikemux-browserd exited before ready ({status}):\n{tail}"
+            ))
+        }
+    }
+}
+
+impl Part for HeadlessBrowser {
+    fn client_gone(&self, _core: &Arc<Core>, _client: ClientId) {
+        #[cfg(target_os = "linux")]
+        self.reap_if_exited();
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn collect_stderr(stderr: std::process::ChildStderr, tail: Arc<Mutex<VecDeque<String>>>) {
+    let reader = BufReader::new(stderr);
+    for line in reader.lines().map_while(Result::ok) {
+        eprintln!("sikemux-browserd: {line}");
+        let mut guard = tail.locked();
+        if guard.len() >= STDERR_TAIL_LINES {
+            guard.pop_front();
+        }
+        guard.push_back(line);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn format_tail(tail: &Mutex<VecDeque<String>>) -> String {
+    let guard = tail.locked();
+    guard.iter().cloned().collect::<Vec<_>>().join("\n")
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn resolve_browserd_binary() -> Option<PathBuf> {
+    let env_override = std::env::var_os("SIKEMUX_BROWSERD_PATH")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    let own = std::env::current_exe().ok();
+    resolve_browserd_binary_from(env_override.as_deref(), own.as_deref())
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn resolve_browserd_binary_from(
+    env_override: Option<&Path>,
+    own_exe: Option<&Path>,
+) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(path) = env_override {
+        candidates.push(path.to_path_buf());
+    }
+    if let Some(dir) = own_exe.and_then(Path::parent) {
+        candidates.push(dir.join(BROWSERD_EXECUTABLE));
+        if cfg!(debug_assertions) && dir.file_name().is_some_and(|name| name == "deps") {
+            if let Some(parent) = dir.parent() {
+                candidates.push(parent.join(BROWSERD_EXECUTABLE));
+            }
+        }
+    }
+    candidates.push(PathBuf::from(host_update::CURRENT_BROWSERD));
+    candidates.push(PathBuf::from(host_update::SYSTEM_BROWSERD));
+    candidates
+        .into_iter()
+        .find(|candidate| is_executable_file(candidate))
+}
+
+#[cfg(target_os = "linux")]
+fn has_xvfb() -> bool {
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|path| std::env::split_paths(&path).collect())
+        .unwrap_or_default();
+    for standard in [PathBuf::from("/usr/bin"), PathBuf::from("/usr/local/bin")] {
+        if !dirs.contains(&standard) {
+            dirs.push(standard);
+        }
+    }
+    dirs.iter().any(|dir| is_executable_file(&dir.join("Xvfb")))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_parses_defaults_clamps_and_flags() {
+        let default_cfg = BrowserdConfig::parse(None, None, None);
+        assert_eq!(default_cfg.idle_timeout_secs, 900);
+        assert_eq!(default_cfg.max_memory_mb, None);
+        assert!(!default_cfg.allow_container_no_userns);
+
+        let clamped_low = BrowserdConfig::parse(Some("5"), Some("0"), Some("true"));
+        assert_eq!(clamped_low.idle_timeout_secs, 30);
+        assert_eq!(clamped_low.max_memory_mb, None);
+        assert!(clamped_low.allow_container_no_userns);
+
+        let custom = BrowserdConfig::parse(Some("600"), Some("2048"), Some("1"));
+        assert_eq!(custom.idle_timeout_secs, 600);
+        assert_eq!(custom.max_memory_mb, Some(2048));
+        assert!(custom.allow_container_no_userns);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_binary_prefers_env_override_then_sibling() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let env_bin = dir.path().join("custom-browserd");
+        let sibling_dir = dir.path().join("bin");
+        std::fs::create_dir_all(&sibling_dir).expect("mkdir");
+        let sibling_bin = sibling_dir.join(BROWSERD_EXECUTABLE);
+        let fake_core = sibling_dir.join("sikemux-host");
+
+        for path in [&env_bin, &sibling_bin] {
+            std::fs::write(path, "#!/bin/sh\n").expect("write");
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
+
+        assert_eq!(
+            resolve_browserd_binary_from(Some(&env_bin), Some(&fake_core)),
+            Some(env_bin)
+        );
+        assert_eq!(
+            resolve_browserd_binary_from(None, Some(&fake_core)),
+            Some(sibling_bin)
+        );
+    }
+}
