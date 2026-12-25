@@ -108,7 +108,7 @@
 //!                               the person: each asked by the agent of its asker's name, in the
 //!                               project of its project's name, raised its raisedAt ms ago
 //!   servers FILE                shows the servers FILE lists, as the core lists them, in place of
-//!                               the core's own
+//!                               the core's own; an org's logo is a PNG beside the scene
 //!   server-card CARD FILE       opens the add-server card on what FILE says a server answered:
 //!                               found, trust or waiting; no browser opens
 //!   limits FILE                 shows the accounts FILE lists, with their plan limits and resets,
@@ -433,6 +433,7 @@ fn main() -> anyhow::Result<()> {
         stand_in,
         calls: Vec::new(),
         servers: Vec::new(),
+        logos: Vec::new(),
         #[cfg(feature = "drive")]
         limits: None,
         scenes: (scene_dir, args.scenes_dir.clone()),

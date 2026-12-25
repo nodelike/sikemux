@@ -560,6 +560,16 @@ impl OrgLogos {
         self.logos.insert(logo.to_owned(), LogoState::Ready(image));
         loaded
     }
+
+    /// Puts a scene's own picture in for `logo`, which its throwaway core does not hold.
+    #[cfg(feature = "drive")]
+    pub fn stage(&mut self, logo: &str, png: &[u8]) -> bool {
+        !matches!(self.logos.get(logo), Some(LogoState::Ready(Some(_))))
+            && self.finish(
+                logo,
+                Some(Arc::new(Image::from_bytes(ImageFormat::Png, png.to_vec()))),
+            )
+    }
 }
 
 /// A picture as its type and its bytes in base64.
