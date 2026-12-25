@@ -39,8 +39,26 @@ use sikemux_process::procs::lowest_priority;
 
 const MAKE_ROOM_EVERY: Duration = Duration::from_secs(60);
 const GB: u64 = 1_000_000_000;
-const FREE_FLOOR: u64 = 35 * GB;
-const FREE_ENOUGH: u64 = 50 * GB;
+const FREE_FLOOR: u64 = 60 * GB;
+const FREE_ENOUGH: u64 = 90 * GB;
+const STALE_DERIVED_DATA_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+const XCODE_BUILD_TOOLS: [&str; 15] = [
+    "xcodebuild",
+    "swift",
+    "swiftc",
+    "swift-frontend",
+    "swift-driver",
+    "swift-build",
+    "ibtool",
+    "actool",
+    "metal",
+    "metallib",
+    "dsymutil",
+    "codesign",
+    "lipo",
+    "xcodegen",
+    "xcrun",
+];
 const RECLAIMABLE_FOLDERS: [&str; 7] = [
     "node_modules",
     ".build",
@@ -390,7 +408,7 @@ fn trim_checkouts(core: &Core) -> bool {
     let Some(places) = procs::places() else {
         return false;
     };
-    let projects = core.workspaces().project_paths();
+    let projects = known_projects(core);
     let mut trimmed_any = false;
     let checkouts = internal_worktrees_of(&projects)
         .into_iter()
@@ -419,14 +437,35 @@ fn trim_checkouts(core: &Core) -> bool {
             );
         }
     }
+    for checkout in shots_checkout_dirs() {
+        if !checkout.is_dir() || shots_queue_active(&checkout) {
+            continue;
+        }
+        let busy_here = resolve_path(&checkout)
+            .as_deref()
+            .is_none_or(|real| running_in(&places, &[&checkout, real]).is_some());
+        if busy_here {
+            continue;
+        }
+        let freed = super::stale_builds::trim_hourly(&checkout);
+        if freed > 0 {
+            trimmed_any = true;
+            eprintln!(
+                "sikemux core: freed {:.1} GB of old builds from {}",
+                freed as f64 / 1e9,
+                checkout.display()
+            );
+        }
+    }
     trimmed_any
 }
 
 pub fn reclaim_idle_outputs(core: &Core) {
-    let projects = core.workspaces().project_paths();
+    let open = core.workspaces().project_paths();
+    let projects = known_projects(core);
     for tree in worktrees_of(&projects) {
         let real_tree = resolve_path(&tree);
-        if projects
+        if open
             .iter()
             .any(|project| path_within(project, &tree, real_tree.as_deref()))
             || live_agent_keeper(core, &tree, real_tree.as_deref()).is_some()
@@ -445,12 +484,24 @@ pub fn left(core: &Core) -> Vec<(PathBuf, PathBuf, Work)> {
     let Some(places) = procs::places() else {
         return Vec::new();
     };
-    let projects = core.workspaces().project_paths();
+    let open = core.workspaces().project_paths();
+    let all_projects = known_projects(core);
     let (resting, holding): (Vec<_>, Vec<_>) = (core.workspaces().agent_ids().into_iter())
         .filter_map(|id| core.workspaces().agent(&id))
         .partition(|agent| rests(core, agent));
-    let mut mains: Vec<PathBuf> = (projects.iter())
+    let mut open_mains: HashSet<PathBuf> = HashSet::new();
+    for project in &open {
+        if let Some(main) = main_checkout(project) {
+            if let Some(real) = resolve_path(&main) {
+                open_mains.insert(real);
+            }
+            open_mains.insert(main);
+        }
+    }
+    let mut mains: Vec<PathBuf> = all_projects
+        .iter()
         .filter_map(|project| main_checkout(project))
+        .map(|main| resolve_path(&main).unwrap_or(main))
         .collect();
     mains.sort();
     mains.dedup();
@@ -459,17 +510,35 @@ pub fn left(core: &Core) -> Vec<(PathBuf, PathBuf, Work)> {
         let Ok(base) = super::base_branch(&main) else {
             continue;
         };
+        let is_open = open_mains.contains(&main);
         for tree in worktrees_of(std::slice::from_ref(&main)) {
             if !own::made_here(&tree) {
                 continue;
             }
             let real_tree = resolve_path(&tree);
-            let in_use = projects
+            let process_busy = sikemux_process::files::real_path(&tree)
+                .map_or(true, |real| running_in(&places, &[&tree, &real]).is_some());
+            if !is_open {
+                let in_use = open
+                    .iter()
+                    .any(|project| path_within(project, &tree, real_tree.as_deref()))
+                    || live_agent_keeper(core, &tree, real_tree.as_deref()).is_some()
+                    || process_busy
+                    || cargo_locked(&tree);
+                if in_use || !untouched_for(&tree, LANDED_UNTOUCHED_FOR) {
+                    continue;
+                }
+                if on_base(&tree, &base) {
+                    left.push((main.clone(), tree, Work::Landed));
+                }
+                continue;
+            }
+            let in_use = open
                 .iter()
                 .any(|project| path_within(project, &tree, real_tree.as_deref()))
                 || holding.iter().any(|agent| works_in(agent, &tree))
-                || sikemux_process::files::real_path(&tree)
-                    .map_or(true, |real| running_in(&places, &[&tree, &real]).is_some());
+                || process_busy
+                || cargo_locked(&tree);
             let rested_in = resting.iter().any(|agent| works_in(agent, &tree));
             let landed_for = match rested_in {
                 true => LEFT_UNTOUCHED_FOR,
@@ -523,11 +592,19 @@ fn clear_once_stopped(core: &Core, mut trees: Vec<PathBuf>, reason: ClearedFor) 
     }
 }
 
+pub fn free_floor(total: u64) -> u64 {
+    FREE_FLOOR.min(total / 10)
+}
+
+pub fn free_enough(total: u64) -> u64 {
+    FREE_ENOUGH.min(total * 15 / 100)
+}
+
 pub fn make_room(core: &Core, free: u64, total: u64) {
     if keep_targets() {
         return;
     }
-    if free >= FREE_FLOOR.min(total / 10) {
+    if free >= free_floor(total) {
         core.build_outputs().stuck.store(false, Ordering::Release);
         return;
     }
@@ -612,7 +689,13 @@ fn pass_at_making_room(core: &Core) {
     let mut removed_any = reclaim_orphan_worktrees(core);
     removed_any |= sweep_orphaned_derived_data(core);
     removed_any |= trim_checkouts(core);
-    let projects = core.workspaces().project_paths();
+    if machine::disk(&home).is_some_and(|disk| disk.free() < free_enough(disk.total)) {
+        removed_any |= reclaim_shots_targets(core, &home);
+    }
+    if machine::disk(&home).is_some_and(|disk| disk.free() < free_enough(disk.total)) {
+        removed_any |= sweep_stale_sikemux_derived_data(core);
+    }
+    let projects = known_projects(core);
     let candidates: Vec<PathBuf> = worktrees_of(&projects)
         .into_iter()
         .chain(internal_worktrees_of(&projects))
@@ -625,7 +708,7 @@ fn pass_at_making_room(core: &Core) {
         let Some(disk) = machine::disk(&home) else {
             return;
         };
-        if disk.free() >= FREE_ENOUGH.min(disk.total * 15 / 100) {
+        if disk.free() >= free_enough(disk.total) {
             break;
         }
         match clear(core, &tree, ClearedFor::LowSpace, true) {
@@ -660,8 +743,14 @@ fn sweep(core: &Core, older_than: Duration) {
     if sweeping.swap(true, Ordering::AcqRel) {
         return;
     }
-    let mut folders: Vec<PathBuf> = (core.workspaces().project_paths().iter())
+    let mut folders: Vec<PathBuf> = known_projects(core)
+        .iter()
         .map(|path| worktrees_folder(path))
+        .chain(
+            shots_checkout_dirs()
+                .into_iter()
+                .filter_map(|checkout| checkout.parent().map(Path::to_path_buf)),
+        )
         .collect();
     folders.sort();
     folders.dedup();
@@ -761,6 +850,166 @@ pub(super) fn on_base(tree: &Path, base: &str) -> bool {
         .trimmed(&["status", "--porcelain"])
         .is_ok_and(|status| status.is_empty())
         && super::removal::all_commits_landed(tree, base, "HEAD")
+}
+
+fn known_projects(core: &Core) -> Vec<PathBuf> {
+    let open = core.workspaces().project_paths();
+    super::registry::record_many(core.data_dir().as_deref(), &open);
+    let mut all = open;
+    all.extend(super::registry::list(core.data_dir().as_deref()));
+    all.sort();
+    all.dedup();
+    all
+}
+
+fn cargo_locked(tree: &Path) -> bool {
+    outputs(tree)
+        .into_iter()
+        .filter(|output| is_cargo_output(output))
+        .any(|output| hold_builds(&output).is_none())
+}
+
+fn shots_checkout_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    #[cfg(target_os = "macos")]
+    if let Some(home) = sikemux_process::paths::home() {
+        dirs.push(home.join("Library/Caches/com.nodelike.sikemux/shots/checkout"));
+    }
+    if let Some(cache) = sikemux_process::paths::cache_dir() {
+        let candidate = cache.join("shots/checkout");
+        if !dirs.contains(&candidate) {
+            dirs.push(candidate);
+        }
+    }
+    dirs
+}
+
+fn shots_queue_active(checkout: &Path) -> bool {
+    let Some(queue) = checkout.parent().map(|parent| parent.join("queue")) else {
+        return false;
+    };
+    for entry in std::fs::read_dir(&queue).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let Some((_, pid_str)) = name.rsplit_once('-') else {
+            continue;
+        };
+        if let Ok(pid) = pid_str.parse::<u32>() {
+            if procs::started(pid).is_some() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn target_last_modified(target: &Path) -> Option<SystemTime> {
+    let modified = |path: &Path| {
+        path.symlink_metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+    };
+    let subfolders = |folder: &Path| -> Vec<PathBuf> {
+        (std::fs::read_dir(folder).into_iter().flatten().flatten())
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+            .map(|entry| entry.path())
+            .collect()
+    };
+    let depth1 = subfolders(target);
+    let depth2: Vec<PathBuf> = depth1.iter().flat_map(|dir| subfolders(dir)).collect();
+    let depth3: Vec<PathBuf> = depth2.iter().flat_map(|dir| subfolders(dir)).collect();
+    let locks: Vec<PathBuf> = std::iter::once(target.join(".cargo-lock"))
+        .chain(
+            depth1
+                .iter()
+                .chain(depth2.iter())
+                .map(|dir| dir.join(".cargo-lock")),
+        )
+        .collect();
+    std::iter::once(target.to_path_buf())
+        .chain(depth1)
+        .chain(depth2)
+        .chain(depth3)
+        .chain(locks)
+        .filter_map(|path| modified(&path))
+        .max()
+}
+
+pub fn reclaim_shots_target_in(
+    checkout: &Path,
+    places: &[Place],
+    older_than: Duration,
+) -> Option<u64> {
+    let target = checkout.join("target");
+    if !is_cargo_output(&target) && !is_partial_cargo_target(&target) {
+        return None;
+    }
+    if shots_queue_active(checkout) {
+        return None;
+    }
+    let real_checkout = sikemux_process::files::real_path(checkout).ok()?;
+    let real_target = sikemux_process::files::real_path(&target).ok()?;
+    if running_in(places, &[checkout, &real_checkout, &target, &real_target]).is_some() {
+        return None;
+    }
+    if !older_than.is_zero() && target_last_modified(&target).is_some_and(|at| !ago(at, older_than))
+    {
+        return None;
+    }
+    let free = || machine::disk(checkout).as_ref().map_or(0, Disk::free);
+    let before = free();
+    let aside = {
+        let _held = hold_builds(&target)?;
+        match checkout.parent() {
+            Some(parent) => {
+                let to = parent.join(format!("{SET_ASIDE}shots-target-{}-0", epoch_ms()));
+                match std::fs::rename(&target, &to) {
+                    Ok(()) => Some(to),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+                    Err(_) => None,
+                }
+            }
+            None => None,
+        }
+    };
+    match aside {
+        Some(aside) => delete(&aside),
+        None => delete(&target),
+    }
+    (!target.exists()).then(|| free().saturating_sub(before))
+}
+
+fn reclaim_shots_targets(core: &Core, home: &Path) -> bool {
+    let Some(places) = procs::places() else {
+        return false;
+    };
+    let mut removed_any = false;
+    for checkout in shots_checkout_dirs() {
+        if !checkout.is_dir() || !same_disk(&checkout, home) {
+            continue;
+        }
+        let Some(freed) = reclaim_shots_target_in(&checkout, &places, RECENT_BUILD_GRACE) else {
+            continue;
+        };
+        eprintln!(
+            "sikemux core: removed shots build cache {}, which freed {} MB",
+            checkout.join("target").display(),
+            freed / 1_000_000
+        );
+        (core.repo_above().host_note)(
+            core,
+            HostEventKind::BuildOutputCleared {
+                worktree: "shots/checkout".to_owned(),
+                bytes: freed,
+                reason: ClearedFor::LowSpace,
+            },
+        );
+        removed_any = true;
+    }
+    if removed_any {
+        core.changed(What::Read(Topic::HostStats));
+    }
+    removed_any
 }
 
 fn worktrees_folders(projects: &[PathBuf]) -> Vec<PathBuf> {
@@ -1069,6 +1318,160 @@ pub fn sweep_orphaned_derived_data_in(
     removed
 }
 
+fn xcode_build_active(places: &[Place]) -> bool {
+    let mut seen = HashSet::new();
+    for place in places {
+        if seen.insert(place.pid)
+            && procs::name(place.pid)
+                .as_deref()
+                .is_some_and(|name| XCODE_BUILD_TOOLS.contains(&name))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn derived_data_last_touched(folder: &Path) -> Option<SystemTime> {
+    let modified = |path: &Path| {
+        path.symlink_metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+    };
+    let mut paths = vec![
+        folder.to_path_buf(),
+        folder.join("info.plist"),
+        folder.join("Build"),
+        folder.join("Logs"),
+        folder.join("Index.noindex"),
+    ];
+    for sub in ["Build", "Logs"] {
+        for entry in std::fs::read_dir(folder.join(sub))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            paths.push(entry.path());
+        }
+    }
+    paths.into_iter().filter_map(|path| modified(&path)).max()
+}
+
+pub fn sweep_stale_sikemux_derived_data_in(
+    derived_root: &Path,
+    places: &[Place],
+    live_trees: &[PathBuf],
+    xcode_busy: bool,
+    older_than: Duration,
+) -> Vec<(PathBuf, u64)> {
+    if xcode_busy {
+        return Vec::new();
+    }
+    let resolved_live: Vec<(&Path, Option<PathBuf>)> = live_trees
+        .iter()
+        .map(|tree| (tree.as_path(), resolve_path(tree)))
+        .collect();
+    let free = || machine::disk(derived_root).as_ref().map_or(0, Disk::free);
+    let mut removed = Vec::new();
+    for entry in std::fs::read_dir(derived_root)
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let name = entry.file_name();
+        if !name.to_string_lossy().starts_with("Sikemux-") {
+            continue;
+        }
+        let path = entry.path();
+        if let Some(workspace) = workspace_path_from_plist(&path.join("info.plist")) {
+            if let Some(tree_root) = worktree_root_of(&workspace) {
+                let real_tree = resolve_path(&tree_root);
+                let held_by_live = resolved_live.iter().any(|(live, real_live)| {
+                    path_within(live, &tree_root, real_tree.as_deref())
+                        || path_within(&tree_root, live, real_live.as_deref())
+                });
+                if held_by_live {
+                    continue;
+                }
+            }
+        }
+        if !older_than.is_zero()
+            && derived_data_last_touched(&path).is_some_and(|at| !ago(at, older_than))
+        {
+            continue;
+        }
+        let Ok(real) = sikemux_process::files::real_path(&path) else {
+            continue;
+        };
+        if running_in(places, &[&path, &real]).is_some() {
+            continue;
+        }
+        let before = free();
+        delete(&path);
+        if !path.exists() {
+            removed.push((path, free().saturating_sub(before)));
+        }
+    }
+    removed
+}
+
+fn live_agent_trees(core: &Core) -> Vec<PathBuf> {
+    let mut trees = Vec::new();
+    for id in core.workspaces().agent_ids() {
+        if let Some(agent) = core.workspaces().agent(&id) {
+            trees.push(agent.cwd);
+            if let Some(tree) = agent.worktree {
+                trees.push(tree.path);
+            }
+        }
+    }
+    trees.extend(core.build_outputs().reopening.locked().iter().cloned());
+    trees
+}
+
+fn sweep_stale_sikemux_derived_data(core: &Core) -> bool {
+    let Some(derived_root) = xcode_derived_data_dir() else {
+        return false;
+    };
+    if !derived_root.is_dir() {
+        return false;
+    }
+    let Some(places) = procs::places() else {
+        return false;
+    };
+    let live_trees = live_agent_trees(core);
+    let removed = sweep_stale_sikemux_derived_data_in(
+        &derived_root,
+        &places,
+        &live_trees,
+        xcode_build_active(&places),
+        STALE_DERIVED_DATA_AGE,
+    );
+    if removed.is_empty() {
+        return false;
+    }
+    let freed: u64 = removed.iter().map(|(_, bytes)| *bytes).sum();
+    eprintln!(
+        "sikemux core: removed {} stale Sikemux DerivedData folder{}, which freed {} MB",
+        removed.len(),
+        if removed.len() == 1 { "" } else { "s" },
+        freed / 1_000_000
+    );
+    (core.repo_above().host_note)(
+        core,
+        HostEventKind::BuildOutputCleared {
+            worktree: "DerivedData/Sikemux".to_owned(),
+            bytes: freed,
+            reason: ClearedFor::LowSpace,
+        },
+    );
+    core.changed(What::Read(Topic::HostStats));
+    true
+}
+
 fn sweep_orphaned_derived_data(core: &Core) -> bool {
     let Some(derived_root) = xcode_derived_data_dir() else {
         return false;
@@ -1289,18 +1692,10 @@ fn reclaim_orphan_worktrees(core: &Core) -> bool {
     let Some(places) = procs::places() else {
         return false;
     };
-    let projects = core.workspaces().project_paths();
-    let folders = worktrees_folders(&projects);
-    let mut skip = projects;
-    for id in core.workspaces().agent_ids() {
-        if let Some(agent) = core.workspaces().agent(&id) {
-            skip.push(agent.cwd);
-            if let Some(tree) = agent.worktree {
-                skip.push(tree.path);
-            }
-        }
-    }
-    skip.extend(core.build_outputs().reopening.locked().iter().cloned());
+    let open = core.workspaces().project_paths();
+    let folders = worktrees_folders(&known_projects(core));
+    let mut skip = open;
+    skip.extend(live_agent_trees(core));
     let removed = reclaim_orphan_worktrees_in(&folders, &skip, &places, ORPHAN_GRACE);
     if removed.is_empty() {
         return false;

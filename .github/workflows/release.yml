@@ -845,6 +845,10 @@ jobs:
           if-no-files-found: error
           path: ${{ runner.temp }}/app.tar
 
+      - name: Prune stale local Cargo target artifacts
+        if: always()
+        run: "[[ -x scripts/prune-rust-caches.sh ]] && scripts/prune-rust-caches.sh --local-only --local-target target --max-age-hours 24 --max-gb 18 || true"
+
   verify:
     name: Sign, notarize, and verify (GitHub fallback)
     needs: [plan, sign-helpers, build]

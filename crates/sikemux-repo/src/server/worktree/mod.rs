@@ -16,6 +16,7 @@ pub mod cow;
 mod left;
 mod own;
 pub mod published;
+pub mod registry;
 pub mod removal;
 pub mod snapshot;
 pub mod stale_builds;
