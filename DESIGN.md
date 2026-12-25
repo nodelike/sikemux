@@ -16,7 +16,7 @@ made for other apps.
   hover is `--surface-hover`. Never a coloured stripe down the left edge.
 - Agent and provider marks keep their brand colour everywhere, whatever the
   agent's state.
-- Group labels are spaced capitals with a hairline after them (PROJECTS, LIMITS).
+- Group labels are spaced capitals with a hairline after them (PROJECTS).
 - The project tree stays a tree: spine, tick, bare icons, and the current page
   in the accent, not filled pills.
 - Picker rows stay one line.
@@ -42,6 +42,16 @@ made for other apps.
   the org's logo and name, no hairline, and rows keep their plain folder. A server that can't
   be reached stays in the list with a hollow ring, one line on what brings it back and its last
   sync dimmed, never an alarm colour. One org shows no headings.
+- Plan limits live behind the ring at the right end of the right rail's footer, never as a rail
+  section. The ring fills with the fullest window of the accounts new chats start on, amber
+  from 70% and red from 90%. Its popover lists one row per account: the agent, a masked email,
+  then Session and Week as a percent over the time to its refill, with no meters or bars. A
+  model's own limit shows there only as a red dot from 90%. Accounts without limits wait behind
+  a plain "N more accounts".
+- Pressing a row turns the popover to that account, with "All accounts" as the way back: its
+  plan and whether new chats start there, every limit with the hour it refills, then on a sunken
+  ground at the foot the resets it holds. Timed windows refill; a reset refills one now. A used
+  reset holds for five seconds beside its Undo before it is sent, even with the popover closed.
 - Terminals live on the right rail's Terminals page, its icon dotted red when something
   failed: New terminal, Connect…, then PROCESSES (failed first) and SHELLS as one-line rows.
   A machine reached over SSH is a terminal with its address, never a host. Connect… lists the

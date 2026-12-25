@@ -255,7 +255,7 @@ pub fn avatar(picture: Arc<Image>, size: f32) -> impl IntoElement {
         .flex_none()
 }
 
-/// An account's avatar with its agent's mark on its corner, as the limits list draws it. The mark
+/// An account's avatar with its agent's mark on its corner. The mark
 /// sits on a raised disc cut out of the avatar by a ring of the panel, so it reads on any marble.
 pub fn face(picture: Arc<Image>, provider: &str, size: f32, cx: &gpui_kit::App) -> gpui_kit::Div {
     let t = crate::theme::Tokens::get(cx);
@@ -814,6 +814,36 @@ fn launcher_of(bench: &Workbench, profile: &Profile) -> String {
         None if profile.id.starts_with(BUILT_IN) => profile.provider.clone(),
         _ => own,
     }
+}
+
+/// Accounts a film shows in place of the core's own, with resets and past-due plans no
+/// stand-in agent can report.
+#[cfg(feature = "drive")]
+#[derive(Clone)]
+pub struct Staged {
+    pub book: Book,
+    /// Who each of the book's accounts is signed in as, in its order.
+    pub statuses: Vec<AccountStatus>,
+    pub usage: Vec<AccountUsage>,
+}
+
+#[cfg(feature = "drive")]
+pub fn stage(bench: &mut Workbench, staged: &Staged, cx: &mut Context<Workbench>) {
+    let status: StatusMap = (staged.book.profiles.iter().map(key))
+        .zip(staged.statuses.iter().cloned().map(Ok))
+        .collect();
+    let host = &mut bench.accounts.this;
+    if host.book.as_ref() == Some(&staged.book)
+        && host.status == status
+        && bench.reads.usage == staged.usage
+    {
+        return;
+    }
+    host.book = Some(staged.book.clone());
+    host.status = status;
+    bench.reads.usage.clone_from(&staged.usage);
+    bench.accounts.forget_takers();
+    redraw(bench, cx);
 }
 
 /// The account's plan usage as the core last read it, or why it has none.

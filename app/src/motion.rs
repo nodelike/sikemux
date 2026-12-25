@@ -187,6 +187,8 @@ pub const TEXT_SWAP: Ease = Ease::new(140, Curve::OUT);
 /// A small control coming up over what it floats on, and going again, as the way back to a
 /// chat's latest message.
 pub const POP_UP: Ease = Ease::new(150, Curve::OUT);
+/// A popover turning from a list to one thing in it, and back.
+pub const PAGE_TURN: Ease = Ease::new(160, Curve::CSS_OUT);
 /// A new chat's welcome leaving once its first message is sent, at the rails' pace: the
 /// composer settling to the bottom, the welcome fading and the glow handing over to the pane field.
 pub const WELCOME_LEAVES: Ease = DRAWER_EASE;

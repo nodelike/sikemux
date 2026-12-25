@@ -100,6 +100,9 @@ pub(super) struct Director {
     /// whatever the core says.
     pub(super) calls: Vec<sikemux_view::calls::PersonCall>,
     pub(super) servers: Vec<sikemux_view::device::ServerAccountView>,
+    /// The accounts and plan limits a scene shows over whatever the core says.
+    #[cfg(feature = "drive")]
+    pub(super) limits: Option<sikemux_gpui::drive::StagedAccounts>,
     /// The folders a step's files are looked for in: the scene's own, then the shared one.
     pub(super) scenes: (PathBuf, Option<PathBuf>),
     pub(super) compositor: Compositor,
@@ -263,6 +266,18 @@ impl Director {
                     bench.reads.update = Some(update);
                     cx.notify();
                 }
+            })
+        });
+    }
+
+    #[cfg(feature = "drive")]
+    fn seed_limits(&mut self) {
+        let (Some(bench), Some(staged)) = (&self.bench, &self.limits) else {
+            return;
+        };
+        self.cx.update(|cx| {
+            bench.update(cx, |bench, cx| {
+                sikemux_gpui::drive::stage_accounts(bench, staged, cx)
             })
         });
     }
@@ -512,6 +527,8 @@ impl Director {
             self.seed_update();
             self.seed_calls();
             self.seed_servers();
+            #[cfg(feature = "drive")]
+            self.seed_limits();
             self.apply()?;
             self.cx.advance_clock(step);
             self.pump()?;
@@ -1205,6 +1222,13 @@ impl Director {
             }
             "servers" => {
                 self.servers = serde_json::from_slice(&read_beside(&self.scenes, step, 0)?)?
+            }
+            #[cfg(feature = "drive")]
+            "limits" => {
+                let read = serde_json::from_slice(&read_beside(&self.scenes, step, 0)?)?;
+                let staged =
+                    crate::limits::staged(&read).with_context(|| format!("line {}", step.line))?;
+                self.limits = Some(staged);
             }
             #[cfg(feature = "drive")]
             "server-card" => {

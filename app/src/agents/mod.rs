@@ -9,7 +9,6 @@ use sikemux_view::device::RecentInfo;
 use sikemux_view::prefs::TabRailPage;
 use sikemux_wire::protocol::SessionId;
 
-use crate::agents::limits::limits;
 use crate::agents::rows::AgentRow;
 use crate::agents::terminal_pages::terminals_page;
 use crate::hosts::Place;
@@ -376,7 +375,6 @@ fn agents_page(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
             .children(unseen.chip(true, cx))
             .children(unseen.chip(false, cx)),
         )
-        .children(limits(bench, cx))
         .into_any_element()
 }
 

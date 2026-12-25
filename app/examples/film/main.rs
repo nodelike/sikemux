@@ -107,8 +107,12 @@
 //!                               the core's own
 //!   server-card CARD FILE       opens the add-server card on what FILE says a server answered:
 //!                               found, trust or waiting; no browser opens
+//!   limits FILE                 shows the accounts FILE lists, with their plan limits and resets,
+//!                               in place of the core's own
 
 mod director;
+#[cfg(feature = "drive")]
+mod limits;
 mod linked;
 #[cfg(target_os = "macos")]
 mod native;
@@ -426,6 +430,8 @@ fn main() -> anyhow::Result<()> {
         stand_in,
         calls: Vec::new(),
         servers: Vec::new(),
+        #[cfg(feature = "drive")]
+        limits: None,
         scenes: (scene_dir, args.scenes_dir.clone()),
         update: None,
         signed_in: (world.account.is_none())
