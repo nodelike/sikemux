@@ -466,7 +466,7 @@ impl Workbench {
     }
 
     /// A desk opened on an agent with no pages starts on a blank one, ready for an address.
-    pub(super) fn open_first_page(&self, agent: &str, cx: &App) {
+    pub(super) fn open_first_page(&mut self, agent: &str, cx: &mut Context<Self>) {
         let Some(engine) = self.desks.read(cx).engine.clone() else {
             return;
         };
@@ -478,6 +478,12 @@ impl Workbench {
             .is_some_and(|strip| !strip.tabs.is_empty())
         {
             return;
+        }
+        if self.desk_kind(agent, cx) == DeskKind::Pages {
+            self.desks.update(cx, |desks, cx| {
+                desks.address_wanted = Some(agent.to_owned());
+                cx.notify();
+            });
         }
         let agent = agent.to_owned();
         let profile = self.default_tab_profile_for_agent(&agent);

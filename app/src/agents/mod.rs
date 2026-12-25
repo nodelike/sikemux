@@ -306,19 +306,6 @@ fn agents_page(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
                     .children(elsewhere_chip("new-chat-copy", bench, cx))
                     .on_click(cx.listener(|bench, _, window, cx| bench.new_chat(window, cx))),
                 )
-                .child(
-                    new_row(
-                        "new-browser",
-                        Icon::Globe,
-                        t!("New browser"),
-                        actions::NewPage::ID,
-                        cx,
-                    )
-                    .on_click(cx.listener(|bench, _, _, cx| {
-                        crate::keymap::count(actions::NewPage::ID.name(), cx);
-                        bench.new_front_page(cx);
-                    })),
-                )
                 .child(div().mt(SPACE_2).child(scope_switch(bench, cx))),
         )
         .child(
