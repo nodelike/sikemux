@@ -49,9 +49,12 @@ impl Recent {
             Strip::Project(id) => bench.project_on(&visit.place, id),
             Strip::Terminals => None,
         };
-        let agent =
-            (bench.chat_in(tab)).and_then(|id| bench.agent_at(&visit.place, &project?.id, id));
-        let (kind, target) = crate::tabs::first_view(&tab.pane)?;
+        let chat = bench.chat_in(tab);
+        let agent = chat.and_then(|id| bench.agent_at(&visit.place, &project?.id, id));
+        let (kind, target) = match chat {
+            Some(id) => (PaneKind::Agent, id),
+            None => crate::tabs::first_view(&tab.pane)?,
+        };
         Some(Self {
             mark: crate::tabs::view_mark(bench, kind, target, Tokens::get(cx)),
             title: match &agent {
