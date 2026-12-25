@@ -485,11 +485,21 @@ pub(super) async fn fire(core: Arc<Core>, mut firing: Firing) {
             trigger.id
         ),
     };
-    if let Err(error) = messages::from_trigger(
+    let coalesce = (matches!(trigger.when, TriggerWhen::Every { .. })
+        && firing.request.is_none()
+        && trigger.check.is_none()
+        && trigger.watch.is_none()
+        && trigger.mail.is_none()
+        && trigger.ci.is_none()
+        && trigger.park.is_none()
+        && trigger.rundeck.is_none())
+    .then(|| format!("trigger:{}", trigger.id));
+    if let Err(error) = messages::from_trigger_coalescing(
         &core,
         trigger.agent_id.clone(),
         text,
         note.trim().to_owned(),
+        coalesce,
     )
     .await
     {

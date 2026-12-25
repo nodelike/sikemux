@@ -39,6 +39,8 @@ pub(super) struct Letter {
     pub(super) consult_hop: Option<u8>,
     /// Optional completion-barrier group id carried into `Origin`.
     pub(super) group: Option<String>,
+    /// Optional key for coalescing repeated waiting deliveries (e.g. recurring `Every` triggers).
+    pub(super) coalesce: Option<String>,
 }
 
 /// A question the person answered, and the agent that asked it.
@@ -157,6 +159,7 @@ impl Letter {
             calm: None,
             consult_hop: None,
             group: None,
+            coalesce: None,
         }
     }
 
@@ -187,7 +190,7 @@ pub(super) use sikemux_fold::CALM_HEADING;
 /// Sikemux, so the message stays only letters and the chat reads it as such.
 pub(super) fn joined(queued: &[Queued]) -> String {
     let (calm, rest): (Vec<&Queued>, Vec<&Queued>) = queued.iter().partition(|q| q.is_calm());
-    let mut parts: Vec<String> = rest.iter().map(|queued| queued.text.clone()).collect();
+    let mut parts: Vec<String> = rest.iter().map(|queued| render_queued(queued)).collect();
     if !calm.is_empty() {
         let lines: Vec<&str> = calm.iter().map(|queued| queued.text.as_str()).collect();
         let reports = Letter::from_sender(
@@ -199,6 +202,60 @@ pub(super) fn joined(queued: &[Queued]) -> String {
         parts.push(wrapped(&reports));
     }
     parts.join("\n\n")
+}
+
+/// Renders a single waiting message, adding any delayed/coalesced note inside the
+/// `<agent-message>` envelope so transcript folding stays intact and deterministic.
+pub(super) fn render_queued(queued: &Queued) -> String {
+    let Some(note) = delayed_note(queued.delayed_since, queued.coalesced) else {
+        return queued.text.clone();
+    };
+    inject_agent_message_note(&queued.text, &note)
+}
+
+fn delayed_note(delayed_since: Option<u64>, coalesced: u32) -> Option<String> {
+    let runs = |count: u32| {
+        if count == 1 {
+            "1 earlier run was"
+        } else {
+            "earlier runs were"
+        }
+    };
+    match (delayed_since, coalesced) {
+        (Some(since), 0) => Some(format!(
+            "(Delayed since {} while this chat could not wake.)",
+            crate::server::chat::reset::when(since)
+        )),
+        (Some(since), 1) => Some(format!(
+            "(Delayed since {} while this chat could not wake; {} coalesced.)",
+            crate::server::chat::reset::when(since),
+            runs(1)
+        )),
+        (Some(since), count) => Some(format!(
+            "(Delayed since {} while this chat could not wake; {count} {} coalesced.)",
+            crate::server::chat::reset::when(since),
+            runs(count)
+        )),
+        (None, 0) => None,
+        (None, 1) => Some(format!("({} coalesced while this chat was busy.)", runs(1))),
+        (None, count) => Some(format!(
+            "({count} {} coalesced while this chat was busy.)",
+            runs(count)
+        )),
+    }
+}
+
+fn inject_agent_message_note(text: &str, note: &str) -> String {
+    const CLOSE: &str = "\n</agent-message>";
+    const WEBHOOK_OPEN: &str = "\n\n<webhook-request ";
+    if let Some(prefix) = text.strip_suffix(CLOSE) {
+        if let Some(at) = prefix.find(WEBHOOK_OPEN) {
+            let (before, after) = prefix.split_at(at);
+            return format!("{before}\n\n{note}{after}{CLOSE}");
+        }
+        return format!("{prefix}\n\n{note}{CLOSE}");
+    }
+    format!("{text}\n\n{note}")
 }
 
 pub(super) fn digest(text: &str) -> u64 {
@@ -334,6 +391,7 @@ pub(crate) fn task_with_tail(
         calm: None,
         consult_hop: None,
         group: None,
+        coalesce: None,
         note: Some(format!(
             "{lead_shown} (another Sikemux agent) started you; it is your lead, not the person: report to it. {answer}"
         )),
@@ -385,5 +443,6 @@ pub(super) fn letter_from(
         calm: None,
         consult_hop: None,
         group: None,
+        coalesce: None,
     }
 }

@@ -101,6 +101,8 @@ struct State {
     coarse: VecDeque<HostSample>,
     looks: usize,
     pressure: Option<Pressure>,
+    #[cfg(test)]
+    pressure_pinned: bool,
     /// Since when the pressure has been what it is now.
     pressure_since: u64,
     /// How bad the system's pressure has counted, apart from how much memory is used.
@@ -163,18 +165,22 @@ impl HostWatch {
     /// Whether the system says it is short of memory now.
     pub(crate) fn short_of_memory(&self) -> bool {
         matches!(
-            self.state.locked().pressure,
+            self.memory_pressure(),
             Some(Pressure::Warn | Pressure::Critical)
         )
     }
 
     pub(crate) fn memory_pressure(&self) -> Option<Pressure> {
-        self.state.locked().pressure
+        let mut state = self.state.locked();
+        state.reconcile_pressure(memory_pressure::current(), epoch_ms());
+        state.pressure
     }
 
     #[cfg(test)]
     pub(crate) fn set_memory_pressure_for_test(&self, pressure: Option<Pressure>) {
-        self.state.locked().pressure = pressure;
+        let mut state = self.state.locked();
+        state.pressure = pressure;
+        state.pressure_pinned = true;
     }
 
     pub(crate) fn latest_sample(&self) -> (HostSample, u64, u64) {
@@ -565,8 +571,10 @@ impl Looker {
             .and_then(machine::disk)
             .unwrap_or_default();
         let offline = core.hosts().out_of_reach(OFFLINE_AFTER_MS);
+        let live_pressure = memory_pressure::current();
         let at = epoch_ms();
         let mut state = core.host_watch().state.locked();
+        state.reconcile_pressure(live_pressure, at);
         let sample = HostSample {
             at,
             cpu: cpu.unwrap_or(state.now.cpu),
@@ -1000,6 +1008,23 @@ fn worse(one: Option<AlertLevel>, other: Option<AlertLevel>) -> Option<AlertLeve
 }
 
 impl State {
+    fn reconcile_pressure(&mut self, live: Option<Pressure>, at: u64) -> bool {
+        #[cfg(test)]
+        if self.pressure_pinned {
+            return false;
+        }
+        let Some(pressure) = live else {
+            return false;
+        };
+        if self.pressure != Some(pressure) {
+            self.pressure = Some(pressure);
+            self.pressure_since = at;
+            true
+        } else {
+            false
+        }
+    }
+
     fn alert(&self, kind: HostAlertKind) -> Option<&HostAlert> {
         self.alerts.iter().find(|alert| alert.kind == kind)
     }
@@ -1181,4 +1206,31 @@ pub(crate) fn size_of_folder(folder: &Path) -> u64 {
         }
     }
     total
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reconcile_pressure_clears_stale_critical_when_kernel_reports_warn() {
+        let mut state = State {
+            pressure: Some(Pressure::Critical),
+            pressure_since: 1_000,
+            ..State::default()
+        };
+
+        assert!(state.reconcile_pressure(Some(Pressure::Warn), 5_000));
+        assert_eq!(state.pressure, Some(Pressure::Warn));
+        assert_eq!(state.pressure_since, 5_000);
+
+        // No-op when kernel still reports Warn.
+        assert!(!state.reconcile_pressure(Some(Pressure::Warn), 9_000));
+        assert_eq!(state.pressure_since, 5_000);
+
+        // Test-pinned pressure is not overwritten by live kernel readings.
+        state.pressure_pinned = true;
+        assert!(!state.reconcile_pressure(Some(Pressure::Normal), 12_000));
+        assert_eq!(state.pressure, Some(Pressure::Warn));
+    }
 }

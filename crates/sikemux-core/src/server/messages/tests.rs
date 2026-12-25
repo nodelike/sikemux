@@ -257,6 +257,9 @@ fn persons_work_mark_survives_follow_up_restart_and_resume() {
                 }),
                 mark: None,
                 paths: Vec::new(),
+                coalesce: None,
+                delayed_since: None,
+                coalesced: 0,
                 after_turn: false,
             },
         );
@@ -583,6 +586,7 @@ async fn a_report_from_a_worker_a_call_is_open_about_still_reads_as_its_letter()
         calm: None,
         consult_hop: None,
         group: None,
+        coalesce: None,
     };
 
     let text = read_as(&core, "lead", &mut letter);
@@ -620,6 +624,9 @@ async fn a_report_still_waiting_is_kept_when_the_workers_next_turn_ends() {
         }),
         mark: None,
         paths: Vec::new(),
+        coalesce: None,
+        delayed_since: None,
+        coalesced: 0,
         after_turn: false,
     };
 
@@ -908,6 +915,9 @@ async fn sleeping_timer_and_done_workers_do_not_block_calm_report_wake() {
             }),
             mark: None,
             paths: Vec::new(),
+            coalesce: None,
+            delayed_since: None,
+            coalesced: 0,
             after_turn: false,
         },
     );
@@ -962,6 +972,9 @@ async fn sleeping_timer_and_done_workers_do_not_block_calm_report_wake() {
             }),
             mark: None,
             paths: Vec::new(),
+            coalesce: None,
+            delayed_since: None,
+            coalesced: 0,
             after_turn: false,
         },
     );
@@ -987,6 +1000,9 @@ async fn sleeping_timer_and_done_workers_do_not_block_calm_report_wake() {
             }),
             mark: None,
             paths: Vec::new(),
+            coalesce: None,
+            delayed_since: None,
+            coalesced: 0,
             after_turn: false,
         },
     );
@@ -1009,6 +1025,9 @@ fn pasted_for(core: &Core, agent_id: &str, texts: &[&str]) {
             }),
             mark: None,
             paths: Vec::new(),
+            coalesce: None,
+            delayed_since: None,
+            coalesced: 0,
             after_turn: false,
         })
         .collect();
@@ -1084,6 +1103,9 @@ async fn stopping_an_agent_between_turns_drops_what_waits_for_it() {
             }),
             mark: None,
             paths: Vec::new(),
+            coalesce: None,
+            delayed_since: None,
+            coalesced: 0,
             after_turn: false,
         },
     );
@@ -1236,6 +1258,9 @@ async fn mid_turn_land_waits_until_worker_finishes_before_waking_lead() {
             }),
             mark: None,
             paths: Vec::new(),
+            coalesce: None,
+            delayed_since: None,
+            coalesced: 0,
             after_turn: false,
         },
     );
@@ -1321,6 +1346,9 @@ fn worker_reports_person_work_and_lead_messages_wake_in_settle_ms_not_30s() {
         }),
         mark: None,
         paths: Vec::new(),
+        coalesce: None,
+        delayed_since: None,
+        coalesced: 0,
         after_turn: false,
     };
 
@@ -1448,6 +1476,9 @@ async fn agent_stop_allows_stopping_worker_after_person_answers_its_ask() {
             }),
             mark: None,
             paths: Vec::new(),
+            coalesce: None,
+            delayed_since: None,
+            coalesced: 0,
             after_turn: false,
         },
     );
@@ -2479,6 +2510,9 @@ async fn more_than_20_automatic_turns_keep_running_while_loop_and_pair_guards_ho
         }),
         mark: None,
         paths: Vec::new(),
+        coalesce: None,
+        delayed_since: None,
+        coalesced: 0,
         after_turn: false,
     };
     assert_eq!(settle_ms(&core, "chief", [&trigger_queued]), AUTO_SETTLE_MS);
@@ -2502,6 +2536,7 @@ async fn more_than_20_automatic_turns_keep_running_while_loop_and_pair_guards_ho
         calm: None,
         consult_hop: None,
         group: None,
+        coalesce: None,
     };
     for i in 0..LOOP_MESSAGES {
         let (from, to) = if i % 2 == 0 {
@@ -2620,6 +2655,9 @@ async fn waiting_background_triggers_do_not_hijack_or_steer_into_person_prompt()
             }),
             mark: None,
             paths: Vec::new(),
+            coalesce: None,
+            delayed_since: None,
+            coalesced: 0,
             after_turn: false,
         },
     );
@@ -2636,6 +2674,9 @@ async fn waiting_background_triggers_do_not_hijack_or_steer_into_person_prompt()
             }),
             mark: None,
             paths: Vec::new(),
+            coalesce: None,
+            delayed_since: None,
+            coalesced: 0,
             after_turn: false,
         },
     );
@@ -2744,6 +2785,9 @@ async fn waiting_background_triggers_do_not_hijack_or_steer_into_person_prompt()
             }),
             mark: None,
             paths: Vec::new(),
+            coalesce: None,
+            delayed_since: None,
+            coalesced: 0,
             after_turn: false,
         },
     );
@@ -2752,4 +2796,282 @@ async fn waiting_background_triggers_do_not_hijack_or_steer_into_person_prompt()
     let awaited_batch = mailbox.take_for_turn("chief");
     assert_eq!(awaited_batch.len(), 1);
     assert_eq!(awaited_batch[0].text, "Awaited answer");
+}
+
+#[tokio::test]
+async fn asleep_chat_trigger_under_critical_pressure_is_held_coalesced_and_delivered_on_recovery() {
+    use std::time::Duration;
+
+    use crate::server::names::Starting;
+    use crate::server::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
+    use sikemux_chat::server::chat::{ChatCommand, Origin as ChatOrigin};
+    use sikemux_fold::trigger as fired;
+    use sikemux_process::memory_pressure::Pressure;
+    use sikemux_remote::server::serving::ServeParts;
+    use sikemux_view::chat::{FiredRequest, TriggerFired};
+    use sikemux_wire::protocol::{ChatLaunch, ChatStart};
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("proj");
+    std::fs::create_dir_all(&repo).unwrap();
+
+    let core = Core::new(Default::default(), Some(dir.path())).unwrap();
+    let project = add_project(&core, AddProjectParams::at(repo.clone()))
+        .await
+        .unwrap();
+    let folder = project.path.to_string_lossy().into_owned();
+    let open =
+        |ids: &[&str]| -> HashSet<String> { ids.iter().map(|id| (*id).to_owned()).collect() };
+
+    core.workspaces()
+        .put_agent_draft(
+            json!({
+                "id": "worker",
+                "provider": "antigravity",
+                "project": project.id,
+                "cwd": folder,
+                "title": "worker",
+                "permissionMode": "auto",
+                "asleep": true,
+            })
+            .as_object()
+            .cloned()
+            .unwrap(),
+        )
+        .unwrap();
+    core.names().give(
+        Starting {
+            agent_id: "worker",
+            project: folder,
+            provider: Some("antigravity"),
+            resume_id: None,
+        },
+        open(&["worker"]),
+    );
+    core.names().settle(open(&[]));
+
+    assert!(!core.window().is_open());
+    assert!(core.chats().get("worker").is_none());
+    assert!(core.workspaces().agent("worker").unwrap().asleep);
+
+    core.host_watch()
+        .set_memory_pressure_for_test(Some(Pressure::Critical));
+    core.swarm_safety()
+        .set_spawn_queue_wait_for_test(Duration::from_millis(30));
+
+    // 1. Recurring `Every` trigger firing while asleep under critical memory pressure is held in
+    //    the mailbox (not dropped!) and records a throttled wake failure for retry.
+    let first = from_trigger_coalescing(
+        &core,
+        "worker".into(),
+        fired::text(&TriggerFired {
+            title: "Health check".into(),
+            prompt: "Run health check (run #1).".into(),
+            request: None,
+        }),
+        "Sent by trigger 2 that this chat set with trigger_add.".into(),
+        Some("trigger:2".into()),
+    )
+    .await
+    .expect("timed trigger under critical pressure must be held, not dropped");
+    assert_eq!(first["delivery"], json!("waiting"));
+
+    let mailbox = &core.harness().mailbox;
+    assert!(mailbox.has_trigger("worker"));
+    assert!(mailbox.has_throttled_wake_failed());
+    {
+        let state = mailbox.state.locked();
+        let failure = state
+            .wake_failed
+            .get("worker")
+            .expect("throttled wake failure recorded");
+        assert!(!failure.fatal);
+        assert!(failure.throttled);
+        assert_eq!(state.waiting["worker"].len(), 1);
+        assert!(state.waiting["worker"][0].delayed_since.is_some());
+        assert_eq!(state.waiting["worker"][0].coalesced, 0);
+    }
+
+    // 2. 14 more firings of the same `Every` trigger (> MAX_WAITING) coalesce in-place without
+    //    blocking on another throttle timeout or overflowing the mailbox.
+    for run in 2..=15 {
+        let res = from_trigger_coalescing(
+            &core,
+            "worker".into(),
+            fired::text(&TriggerFired {
+                title: "Health check".into(),
+                prompt: format!("Run health check (run #{run})."),
+                request: None,
+            }),
+            "Sent by trigger 2 that this chat set with trigger_add.".into(),
+            Some("trigger:2".into()),
+        )
+        .await
+        .unwrap_or_else(|err| panic!("coalesced every trigger run #{run} failed: {err}"));
+        assert_eq!(res["delivery"], json!("waiting"));
+    }
+
+    // 3. Distinct Daily, Once, and Webhook triggers fired during the same outage are NEVER
+    //    coalesced or dropped.
+    let daily = from_trigger_coalescing(
+        &core,
+        "worker".into(),
+        fired::text(&TriggerFired {
+            title: "Daily digest".into(),
+            prompt: "Prepare the daily digest.".into(),
+            request: None,
+        }),
+        "Sent by trigger 3 that the person set up for this chat.".into(),
+        None,
+    )
+    .await
+    .expect("daily trigger must be held");
+    assert_eq!(daily["delivery"], json!("waiting"));
+
+    let once = from_trigger_coalescing(
+        &core,
+        "worker".into(),
+        fired::text(&TriggerFired {
+            title: "One-shot reminder".into(),
+            prompt: "Follow up on the release.".into(),
+            request: None,
+        }),
+        "Sent by trigger 4 that this chat set with trigger_add. It will not fire again.".into(),
+        None,
+    )
+    .await
+    .expect("one-shot trigger must be held");
+    assert_eq!(once["delivery"], json!("waiting"));
+
+    let webhook = from_trigger_coalescing(
+        &core,
+        "worker".into(),
+        fired::text(&TriggerFired {
+            title: "Sentry prod alert".into(),
+            prompt: "Inspect alert payload.".into(),
+            request: Some(FiredRequest {
+                method: "POST".into(),
+                received: "2026-12-25 08:00".into(),
+                query: String::new(),
+                headers: Vec::new(),
+                body: "{\"event\":\"oom\"}".into(),
+                body_tree: None,
+                sender: Some("Sentry".into()),
+                summary: None,
+            }),
+        }),
+        "Sent by trigger 5 that the person set up for this chat.".into(),
+        None,
+    )
+    .await
+    .expect("webhook trigger must be held");
+    assert_eq!(webhook["delivery"], json!("waiting"));
+
+    {
+        let state = mailbox.state.locked();
+        let waiting = &state.waiting["worker"];
+        assert_eq!(
+            waiting.len(),
+            4,
+            "coalesced Every + Daily + Once + Webhook must all be held"
+        );
+        assert_eq!(waiting[0].coalesced, 14);
+        assert!(waiting[0].delayed_since.is_some());
+        assert!(waiting[1].delayed_since.is_some());
+        assert!(waiting[2].delayed_since.is_some());
+        assert!(waiting[3].delayed_since.is_some());
+    }
+
+    // 4. Once macOS memory pressure drops from Critical (4) to Warn (2), recheck clears the
+    //    throttled wake backoff immediately instead of waiting WAKE_RETRY_MS.
+    core.host_watch()
+        .set_memory_pressure_for_test(Some(Pressure::Warn));
+    crate::server::swarm_safety::recheck(&core);
+    assert!(
+        !mailbox.has_throttled_wake_failed(),
+        "pressure stepping down from Critical to Warn must clear throttled wake backoff"
+    );
+    assert!(!mailbox.state.locked().wake_failed.contains_key("worker"));
+
+    // 5. Once the chat wakes and becomes ready, settle delivers all held triggers cleanly and
+    //    every delayed/coalesced note folds cleanly inside `<agent-message>`.
+    core.workspaces().set_asleep("worker", false);
+    let launch = ChatLaunch {
+        agent_id: "worker".into(),
+        provider: "antigravity".into(),
+        cwd: repo,
+        program: "/bin/false".into(),
+        args: Vec::new(),
+        env: Default::default(),
+        mcp_servers: Vec::new(),
+        resume_id: None,
+        permission_mode: PermissionMode::Auto,
+        model: None,
+        model_provider: None,
+        effort: None,
+        account: None,
+        fallbacks: Vec::new(),
+    };
+    let mut running = core
+        .chats()
+        .insert(&core, launch, ChatOrigin::default(), None)
+        .unwrap();
+    running.chat.mark_ready(ChatStart {
+        session_id: "ses-worker".into(),
+        capabilities: json!({ "steering": true }),
+        setup: json!({}),
+    });
+
+    let delivered_text = tokio::spawn(async move {
+        while let Some(cmd) = running.queue.recv().await {
+            if let ChatCommand::Letter { text, reply, .. } = cmd {
+                let _ = reply.send(Delivery::NewTurn);
+                return text;
+            }
+        }
+        panic!("worker chat never received held triggers");
+    });
+
+    delivery::settle(&core);
+    let text = tokio::time::timeout(Duration::from_secs(2), delivered_text)
+        .await
+        .expect("settle delivers held triggers promptly after wake")
+        .unwrap();
+
+    assert!(!mailbox.has_waiting("worker"));
+
+    let mut fold = Fold::new(PermissionMode::Auto);
+    fold.apply(0, ChatEventKind::Prompt, &json!({ "text": text }), 2_000);
+    fold.flush();
+    let rows = fold.view(false).rows;
+    let letters = &rows.first().expect("folded prompt row").letters;
+    assert_eq!(letters.len(), 4);
+
+    assert_eq!(letters[0].kind, LetterKind::Trigger);
+    let every_trigger = letters[0].trigger.as_ref().unwrap();
+    assert_eq!(every_trigger.title, "Health check");
+    assert!(every_trigger.prompt.contains("run #15"));
+    assert!(every_trigger.prompt.contains("(Delayed since "));
+    assert!(every_trigger
+        .prompt
+        .contains("14 earlier runs were coalesced.)"));
+
+    assert_eq!(letters[1].kind, LetterKind::Trigger);
+    let daily_trigger = letters[1].trigger.as_ref().unwrap();
+    assert_eq!(daily_trigger.title, "Daily digest");
+    assert!(daily_trigger.prompt.contains("(Delayed since "));
+
+    assert_eq!(letters[2].kind, LetterKind::Trigger);
+    let once_trigger = letters[2].trigger.as_ref().unwrap();
+    assert_eq!(once_trigger.title, "One-shot reminder");
+    assert!(once_trigger.prompt.contains("(Delayed since "));
+
+    assert_eq!(letters[3].kind, LetterKind::Trigger);
+    let webhook_trigger = letters[3].trigger.as_ref().unwrap();
+    assert_eq!(webhook_trigger.title, "Sentry prod alert");
+    assert!(webhook_trigger.prompt.contains("(Delayed since "));
+    assert!(
+        webhook_trigger.request.is_some(),
+        "delayed note must be injected before <webhook-request> so payload stays intact"
+    );
 }
