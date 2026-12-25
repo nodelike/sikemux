@@ -196,6 +196,41 @@ fn same_offer(
     }
 }
 
+fn payment_call_copy(
+    label: &str,
+    count: &str,
+    them: &str,
+    provider: Option<&str>,
+    reason: Option<&str>,
+) -> (String, String, Option<(&'static str, &'static str)>) {
+    match reason {
+        Some(sikemux_view::agent_accounts::ACCOUNT_NEEDS_VERIFICATION) => (
+            format!("{label} needs verification, so {count} stopped"),
+            format!("{them} stopped because Google asked to verify {label}."),
+            Some((
+                "Verify account, then retry them",
+                "Confirm the account in your browser",
+            )),
+        ),
+        Some(sikemux_view::agent_accounts::LICENSE_REQUIRED) => (
+            format!("{label} has no valid license, so {count} stopped"),
+            format!("{them} stopped because {label} does not have a valid license."),
+            Some(("Sign in again, then retry them", "From Settings, Accounts")),
+        ),
+        _ => {
+            let retry_detail = match provider {
+                Some("claude") | None => "At claude.ai/settings/billing",
+                Some(_) => "Check the account's billing status",
+            };
+            (
+                format!("{label} is past due, so {count} stopped"),
+                format!("{them} stopped when the provider refused {label}'s unpaid plan."),
+                Some(("Pay, then retry them", retry_detail)),
+            )
+        }
+    }
+}
+
 fn call_for(
     core: &Core,
     project: String,
@@ -217,6 +252,17 @@ fn call_for(
         many => format!("{many} chats"),
     };
     let label = &account.label;
+    let book = core
+        .workspaces()
+        .accounts()
+        .unwrap_or_default()
+        .with_built_ins();
+    let profile = book.profile(&account.id);
+    let provider = profile.map(|profile| profile.provider.clone());
+    let refusal_reason = provider.as_deref().and_then(|provider| {
+        let config_path = profile.and_then(|profile| profile.config_path.as_deref());
+        crate::agent_accounts::unpaid::reason(provider, config_path)
+    });
     let resumes = (chats.iter()).all(|chat| core.chats().resets.resumes_at(chat).is_some());
     let (question, context, retry) = match why {
         Why::SignIn => (
@@ -229,20 +275,14 @@ fn call_for(
             format!("{them} stopped at {label}'s usage limit."),
             None,
         ),
-        _ => (
-            format!("{label} is past due, so {count} stopped"),
-            format!("{them} stopped when the provider refused {label}'s unpaid plan."),
-            Some(("Pay, then retry them", "At claude.ai/settings/billing")),
+        _ => payment_call_copy(
+            label,
+            &count,
+            &them,
+            provider.as_deref(),
+            refusal_reason.as_deref(),
         ),
     };
-    let book = core
-        .workspaces()
-        .accounts()
-        .unwrap_or_default()
-        .with_built_ins();
-    let provider = book
-        .profile(&account.id)
-        .map(|profile| profile.provider.clone());
     let models: BTreeSet<String> = chats
         .iter()
         .filter_map(|chat| {
@@ -598,6 +638,65 @@ mod tests {
         assert_eq!(
             pick_move_target(true, &readings, &candidates, None, NOW).as_deref(),
             Some("acct-1")
+        );
+    }
+
+    #[test]
+    fn payment_call_copy_matches_verification_license_and_unpaid_reasons() {
+        let (q, ctx, retry) = payment_call_copy(
+            "Kishore Ruby",
+            "2 chats",
+            "@Chief and @Denken",
+            Some("antigravity"),
+            Some(sikemux_view::agent_accounts::ACCOUNT_NEEDS_VERIFICATION),
+        );
+        assert_eq!(q, "Kishore Ruby needs verification, so 2 chats stopped");
+        assert!(ctx.contains("Google asked to verify Kishore Ruby"));
+        assert_eq!(
+            retry,
+            Some((
+                "Verify account, then retry them",
+                "Confirm the account in your browser"
+            ))
+        );
+
+        let (q, ctx, retry) = payment_call_copy(
+            "Kishore Ruby",
+            "1 chat",
+            "@Denken",
+            Some("antigravity"),
+            Some(sikemux_view::agent_accounts::LICENSE_REQUIRED),
+        );
+        assert_eq!(q, "Kishore Ruby has no valid license, so 1 chat stopped");
+        assert!(ctx.contains("does not have a valid license"));
+        assert_eq!(
+            retry,
+            Some(("Sign in again, then retry them", "From Settings, Accounts"))
+        );
+
+        let (q, _, retry) = payment_call_copy(
+            "Vikas",
+            "1 chat",
+            "@Chief",
+            Some("claude"),
+            Some(sikemux_view::agent_accounts::SUBSCRIPTION_PAST_DUE),
+        );
+        assert_eq!(q, "Vikas is past due, so 1 chat stopped");
+        assert_eq!(
+            retry,
+            Some(("Pay, then retry them", "At claude.ai/settings/billing"))
+        );
+
+        let (_, _, non_claude_retry) = payment_call_copy(
+            "Other",
+            "1 chat",
+            "@Chief",
+            Some("antigravity"),
+            Some(sikemux_view::agent_accounts::SUBSCRIPTION_PAST_DUE),
+        );
+        assert_eq!(
+            non_claude_retry,
+            Some(("Pay, then retry them", "Check the account's billing status"))
         );
     }
 }

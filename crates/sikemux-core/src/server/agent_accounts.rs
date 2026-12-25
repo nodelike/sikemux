@@ -404,14 +404,16 @@ pub(super) async fn set_in_project(core: &Arc<Core>, setting: InProject) -> Core
 }
 
 /// The person's accounts with `provider`'s agent that could take a new chat now: signed in,
-/// each with its last reading. Empty while smart is off or fewer than two could, so one account
-/// costs nothing.
+/// each with its last reading. Empty while smart is off, or when only the already-chosen account
+/// is available (so a single healthy account costs nothing). Still returns a single healthy
+/// sibling when the chosen account is currently unavailable.
 fn candidates(book: &Book, provider: &str) -> Vec<(Profile, Option<usage::Reading>)> {
     if !book.smart_for(provider) {
         return Vec::new();
     }
     let signed_in = signed_in(book, provider);
-    if signed_in.len() < 2 {
+    let chosen = book.chosen(provider);
+    if signed_in.is_empty() || (signed_in.len() == 1 && signed_in[0].id == chosen) {
         return Vec::new();
     }
     (signed_in.into_iter())
@@ -571,11 +573,19 @@ pub(crate) fn placement(
     let placed = allocate::place(&offered, placing, now);
     let chosen = book.chosen(provider);
     let chosen_allowed = (book.clone().with_built_ins().profile(&chosen)).is_some_and(allowed);
+    let chosen_available = candidates.iter().any(|(profile, _)| profile.id == chosen);
     placed.or_else(|| {
-        let first = candidates.first().filter(|_| !chosen_allowed)?;
+        let first = candidates
+            .first()
+            .filter(|_| !chosen_allowed || !chosen_available)?;
+        let why = if !chosen_allowed {
+            "It is an account this project uses"
+        } else {
+            "The chosen account is currently unavailable"
+        };
         Some(Placement {
             id: first.0.id.clone(),
-            why: "It is an account this project uses".into(),
+            why: why.into(),
         })
     })
 }
@@ -1050,15 +1060,43 @@ pub(super) fn mark_signed_out(core: &Core, account: Account) {
     signed_out(core, &account.provider, account.config_path.as_deref());
 }
 
+fn payment_refusal_reason(failure: &crate::acp::failure::Failure) -> (&'static str, u64) {
+    let text = format!(
+        "{}\n{}",
+        failure.title,
+        failure.details.as_deref().unwrap_or_default()
+    )
+    .to_lowercase();
+    if failure.verify_at.is_some()
+        || text.contains("validation_required")
+        || text.contains("verify your account")
+        || text.contains("confirm this account is yours")
+    {
+        return (
+            usage::ACCOUNT_NEEDS_VERIFICATION,
+            unpaid::VERIFICATION_HOLD_MS,
+        );
+    }
+    if text.contains("subscription_required")
+        || text.contains("do not have a valid license")
+        || text.contains("(#3501)")
+    {
+        return (usage::LICENSE_REQUIRED, unpaid::HOLD_MS);
+    }
+    (usage::SUBSCRIPTION_PAST_DUE, unpaid::HOLD_MS)
+}
+
 /// How a turn of a chat on `account`, one of the person's profiles or the default one when
-/// absent, ended: answered, which shows its plan is paid, or refused for its sign-in or plan.
+/// absent, ended: answered, which shows the account is usable, or refused for its sign-in,
+/// verification, license, or unpaid plan.
 pub(crate) fn turn_ended(
     core: &Arc<Core>,
     provider: &str,
     account: Option<&str>,
-    refused: Option<FailureKind>,
+    refused: Option<&crate::acp::failure::Failure>,
 ) {
-    let stopped = match refused {
+    let kind = refused.map(|failure| failure.kind);
+    let stopped = match kind {
         Some(FailureKind::SignIn | FailureKind::Payment) => true,
         Some(FailureKind::Limit) => by_hand(provider),
         _ => false,
@@ -1085,9 +1123,12 @@ pub(crate) fn turn_ended(
             core.changed(What::View);
             core.changed(What::Read(Topic::Usage));
         }
-        Some(FailureKind::SignIn) => signed_out(core, provider, config_path),
-        Some(FailureKind::Payment) => {
-            unpaid::mark(provider, config_path);
+        Some(failure) if failure.kind == FailureKind::SignIn => {
+            signed_out(core, provider, config_path);
+        }
+        Some(failure) if failure.kind == FailureKind::Payment => {
+            let (reason, hold_ms) = payment_refusal_reason(failure);
+            unpaid::mark_for(provider, config_path, reason, hold_ms);
             usage::forget_lookup(provider, config_path);
             core.changed(What::View);
             core.changed(What::Read(Topic::Usage));
@@ -1915,5 +1956,167 @@ mod tests {
         assert!(offered[1].usage.is_some());
         let picked = allocate::place(&offered, allocate::Chat::default(), now).expect("placed");
         assert_eq!(picked.id, "fresh");
+    }
+
+    #[test]
+    fn blocked_antigravity_account_is_skipped_for_new_spawns_without_mid_chat_auto_switch() {
+        let healthy_dir = tempfile::tempdir().expect("healthy dir");
+        let blocked_dir = tempfile::tempdir().expect("blocked dir");
+        for dir in [&healthy_dir, &blocked_dir] {
+            let tokens = dir.path().join("antigravity-cli");
+            std::fs::create_dir_all(&tokens).expect("tokens dir");
+            std::fs::write(dir.path().join(".sikemux-account"), "").expect("account marker");
+            std::fs::write(tokens.join("antigravity-oauth-token"), "tok").expect("oauth token");
+        }
+        let healthy_path = healthy_dir.path().to_string_lossy().into_owned();
+        let blocked_path = blocked_dir.path().to_string_lossy().into_owned();
+
+        status::remember(
+            "antigravity",
+            Some(&healthy_path),
+            status::AgentStatus::Ready { account: None },
+        );
+        status::remember(
+            "antigravity",
+            Some(&blocked_path),
+            status::AgentStatus::Ready { account: None },
+        );
+
+        let mut book = Book {
+            profiles: vec![
+                Profile {
+                    id: "builtin-antigravity".into(),
+                    name: "Antigravity".into(),
+                    provider: "antigravity".into(),
+                    accent: "#4285f4".into(),
+                    executable_path: None,
+                    config_path: Some(healthy_path.clone()),
+                    environment_keys: Vec::new(),
+                },
+                Profile {
+                    id: "profile-ruby".into(),
+                    name: "Kishore Ruby".into(),
+                    provider: "antigravity".into(),
+                    accent: "#ef4444".into(),
+                    executable_path: None,
+                    config_path: Some(blocked_path.clone()),
+                    environment_keys: Vec::new(),
+                },
+            ],
+            selected: BTreeMap::from([("antigravity".into(), "profile-ruby".into())]),
+            smart: true,
+            projects: BTreeMap::new(),
+        };
+
+        assert!(
+            !book.auto_switches("antigravity"),
+            "Antigravity must keep accounts_by_hand mid-chat protection"
+        );
+
+        let verify_failure = crate::acp::failure::Failure {
+            kind: FailureKind::Payment,
+            title: "Google wants to confirm this account is yours".into(),
+            details: Some("PERMISSION_DENIED (code 403): Verify your account to continue.".into()),
+            resets_at: None,
+            verify_at: Some("https://accounts.google.com/v3/signin/continue?plt=TOK".into()),
+        };
+        assert_eq!(
+            payment_refusal_reason(&verify_failure),
+            (
+                usage::ACCOUNT_NEEDS_VERIFICATION,
+                unpaid::VERIFICATION_HOLD_MS
+            )
+        );
+        let license_failure = crate::acp::failure::Failure {
+            kind: FailureKind::Payment,
+            title: "You do not have a valid license of this product. (#3501)".into(),
+            details: Some(
+                "PERMISSION_DENIED (code 403): You do not have a valid license of this product. (#3501)"
+                    .into(),
+            ),
+            resets_at: None,
+            verify_at: None,
+        };
+        assert_eq!(
+            payment_refusal_reason(&license_failure),
+            (usage::LICENSE_REQUIRED, unpaid::HOLD_MS)
+        );
+
+        for (reason, hold_ms) in [
+            (
+                usage::ACCOUNT_NEEDS_VERIFICATION,
+                unpaid::VERIFICATION_HOLD_MS,
+            ),
+            (usage::LICENSE_REQUIRED, unpaid::HOLD_MS),
+        ] {
+            unpaid::mark_for("antigravity", Some(&blocked_path), reason, hold_ms);
+            assert!(
+                !crate::agent_accounts::can_keep(
+                    &book,
+                    "antigravity",
+                    "profile-ruby",
+                    Path::new("/tmp"),
+                ),
+                "blocked profile must fail can_keep for {reason}"
+            );
+            assert!(crate::agent_accounts::can_keep(
+                &book,
+                "antigravity",
+                "builtin-antigravity",
+                Path::new("/tmp"),
+            ));
+
+            let placing = Placing {
+                model: Some("gemini-4-neon".into()),
+                person: false,
+                cwd: Some(PathBuf::from("/tmp")),
+            };
+            assert_eq!(
+                placement(&book, "antigravity", &placing, |_| true)
+                    .map(|p| p.id)
+                    .as_deref(),
+                Some("builtin-antigravity"),
+                "new spawns must skip blocked chosen account ({reason}) and pick healthy sibling"
+            );
+            assert_eq!(
+                with_quota(&book, "antigravity", &placing)
+                    .map(|p| p.id)
+                    .as_deref(),
+                Some("builtin-antigravity"),
+            );
+
+            let from_blocked =
+                crate::agent_accounts::takers(&book, "antigravity", Some("profile-ruby"), false);
+            assert_eq!(
+                from_blocked
+                    .others
+                    .iter()
+                    .map(|other| other.id.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["builtin-antigravity"]
+            );
+            let from_healthy = crate::agent_accounts::takers(
+                &book,
+                "antigravity",
+                Some("builtin-antigravity"),
+                false,
+            );
+            assert!(from_healthy.others.is_empty());
+            assert_eq!(
+                from_healthy.none_because.as_deref(),
+                Some("The other Antigravity accounts are currently unavailable")
+            );
+        }
+
+        // Manual mode (smart = false) still respects accounts_by_hand.
+        book.smart = false;
+        assert_eq!(
+            placement(&book, "antigravity", &Placing::default(), |_| true),
+            None
+        );
+
+        unpaid::clear("antigravity", Some(&blocked_path));
+        status::forget(Some("antigravity"), Some(&healthy_path));
+        status::forget(Some("antigravity"), Some(&blocked_path));
     }
 }

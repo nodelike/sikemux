@@ -115,6 +115,9 @@ const NON_NETWORK_WORDS: &[&str] = &[
     "permission_denied",
     "validation_required",
     "verify your account",
+    "subscription_required",
+    "do not have a valid license",
+    "#3501",
     "authentication_failed",
     "failed to authenticate",
     "invalid api key",
@@ -363,6 +366,8 @@ impl Failure {
 
     /// The chat's `error` event for it, naming the account it happened on.
     /// A lost connection says so plainly; the agent's own words stay in `details`.
+    /// Verification URLs stay only in structured `failure.verifyAt` so account-targeted
+    /// query parameters (such as `Email=`) never appear in rendered error text.
     pub fn payload(&self, account: Option<&str>) -> Value {
         let message = match &self.details {
             Some(details)
@@ -373,10 +378,6 @@ impl Failure {
                 format!("{}\n{}", self.title, details)
             }
             _ => self.title.clone(),
-        };
-        let message = match &self.verify_at {
-            Some(url) => format!("{message}\nVerify the account at {url}"),
-            None => message,
         };
         json!({
             "message": message,
@@ -485,6 +486,28 @@ mod tests {
         assert_eq!(payload["failure"]["kind"], "network");
         assert_eq!(payload["failure"]["title"], LOST_CONNECTION);
         assert_eq!(payload["failure"]["details"], raw);
+    }
+
+    #[test]
+    fn verify_url_stays_in_structured_failure_without_leaking_email_in_message() {
+        let url = "https://accounts.google.com/AccountChooser?Email=king.ruby1423%40gmail.com&continue=https%3A%2F%2Faccounts.google.com%2Fv3%2Fsignin%2Fcontinue%3Fplt%3DTOK";
+        let failure = Failure {
+            kind: FailureKind::Payment,
+            title: "Google wants to confirm this account is yours".into(),
+            details: Some("PERMISSION_DENIED (code 403): Verify your account to continue.".into()),
+            resets_at: None,
+            verify_at: Some(url.into()),
+        };
+        let payload = failure.payload(Some("profile-ruby"));
+        let message = payload["message"].as_str().expect("message string");
+        assert!(!message.contains("king.ruby1423"));
+        assert!(!message.contains("AccountChooser"));
+        assert_eq!(payload["failure"]["kind"], "payment");
+        assert_eq!(payload["failure"]["verifyAt"], url);
+
+        assert!(!sounds_offline(
+            "PERMISSION_DENIED (code 403): You do not have a valid license of this product. (#3501)"
+        ));
     }
 
     #[test]

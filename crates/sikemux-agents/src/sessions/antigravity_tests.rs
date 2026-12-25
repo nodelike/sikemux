@@ -454,3 +454,68 @@ fn a_400_after_google_streamed_the_answer_reads_as_a_dropped_answer() {
     assert!(mid_turn_404.had_response_id);
     assert!(mid_turn_404.ran_tools);
 }
+
+#[test]
+fn enrich_verify_url_routes_bare_authuser_through_account_chooser_for_account_email() {
+    let raw = "https://accounts.google.com/v3/signin/continue?plt=AKgnsTOKEN&continue=https://developers.google.com/gemini-code-assist/auth/auth_success_gemini&sarp=1&scc=1&flowName=GlifWebSignIn&authuser";
+    let enriched =
+        enrich_verify_url(raw, Some("king.ruby1423@gmail.com")).expect("enriched verify url");
+    let chooser = url::Url::parse(&enriched).expect("parse chooser");
+    assert_eq!(chooser.scheme(), "https");
+    assert_eq!(chooser.host_str(), Some("accounts.google.com"));
+    assert_eq!(chooser.path(), "/AccountChooser");
+
+    let chooser_params: std::collections::HashMap<String, String> =
+        chooser.query_pairs().into_owned().collect();
+    assert_eq!(
+        chooser_params.get("Email").map(String::as_str),
+        Some("king.ruby1423@gmail.com")
+    );
+    let inner = url::Url::parse(chooser_params.get("continue").expect("continue param"))
+        .expect("parse inner continue");
+    assert_eq!(inner.path(), "/v3/signin/continue");
+    let inner_params: std::collections::HashMap<String, String> =
+        inner.query_pairs().into_owned().collect();
+    assert_eq!(
+        inner_params.get("plt").map(String::as_str),
+        Some("AKgnsTOKEN")
+    );
+    assert_eq!(
+        inner_params.get("authuser").map(String::as_str),
+        Some("king.ruby1423@gmail.com")
+    );
+    assert_eq!(
+        inner_params.get("continue").map(String::as_str),
+        Some("https://developers.google.com/gemini-code-assist/auth/auth_success_gemini")
+    );
+
+    assert_eq!(enrich_verify_url(raw, None).as_deref(), Some(raw));
+    assert_eq!(
+        enrich_verify_url(raw, Some("not-an-email")).as_deref(),
+        Some(raw)
+    );
+    assert_eq!(
+        enrich_verify_url(
+            "https://evil.example/v3/signin/continue?plt=1",
+            Some("a@b.com")
+        ),
+        None
+    );
+
+    let already_chooser = "https://accounts.google.com/AccountChooser?continue=https%3A%2F%2Faccounts.google.com%2Fv3%2Fsignin%2Fcontinue%3Fplt%3D1";
+    let with_email =
+        enrich_verify_url(already_chooser, Some("king.ruby1423@gmail.com")).expect("chooser");
+    assert!(with_email.contains("Email=king.ruby1423%40gmail.com"));
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(dir.path().join("antigravity-cli")).expect("mkdir");
+    std::fs::write(
+        dir.path().join("antigravity-cli/antigravity-oauth-token"),
+        r#"{"token":{"access_token":"ya29.tok"},"id_token_email":"king.ruby1423@gmail.com"}"#,
+    )
+    .expect("write token");
+    assert_eq!(
+        oauth_account_email_in(dir.path()).as_deref(),
+        Some("king.ruby1423@gmail.com")
+    );
+}

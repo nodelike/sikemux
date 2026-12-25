@@ -77,9 +77,9 @@ pub struct ChatAbove {
     /// Reports whether the turn carrying `turn_digest` was delivered to the backend.
     pub turn_digest_result: fn(&Core, &str, bool),
     /// How a turn of a chat on `account` ended: answered, or refused for the account's sign-in
-    /// or unpaid plan, which keeps that account off new chats.
+    /// or plan/verification status, which keeps that account off new chats.
     pub agent_accounts_turn_ended:
-        fn(&Arc<Core>, &str, Option<&str>, Option<crate::acp::failure::FailureKind>),
+        fn(&Arc<Core>, &str, Option<&str>, Option<&crate::acp::failure::Failure>),
     /// Enriches a `sikemux://artifact/<id>` chat context item with version ordinal and status.
     pub artifact_context: fn(&Core, &str, &str, &str) -> Option<String>,
     /// Resolves a `TurnShown` picture id to its saved image file on disk, when still kept.

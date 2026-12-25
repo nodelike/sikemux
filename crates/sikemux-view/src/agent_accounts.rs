@@ -17,9 +17,11 @@ pub const NEEDS_SIGN_IN: &str = " and needs signing in first";
 /// The `account` of an agent that is ready only on its free models, with no sign-in or key.
 pub const FREE_MODELS: &str = "freeModels";
 
-/// Unavailable reasons for accounts whose subscription cannot currently be used.
+/// Unavailable reasons for accounts whose subscription or status cannot currently be used.
 pub const SUBSCRIPTION_PAST_DUE: &str = "Subscription payment is past due";
 pub const SUBSCRIPTION_EXPIRED: &str = "Subscription has ended";
+pub const ACCOUNT_NEEDS_VERIFICATION: &str = "Account needs Google verification";
+pub const LICENSE_REQUIRED: &str = "Account has no valid license";
 
 /// Whether only the person ever moves `provider`'s running chats between its accounts.
 pub fn by_hand(provider: &str) -> bool {
@@ -435,12 +437,17 @@ impl Usage {
         self.windows.iter()
     }
 
-    /// Whether this reading reports an expired or past-due subscription rather than active quota.
+    /// Whether this reading reports an inactive subscription or blocked account rather than active quota.
     pub fn is_subscription_inactive(&self) -> bool {
         self.windows.is_empty()
             && matches!(
                 self.unavailable_reason.as_deref(),
-                Some(SUBSCRIPTION_PAST_DUE | SUBSCRIPTION_EXPIRED)
+                Some(
+                    SUBSCRIPTION_PAST_DUE
+                        | SUBSCRIPTION_EXPIRED
+                        | ACCOUNT_NEEDS_VERIFICATION
+                        | LICENSE_REQUIRED
+                )
             )
     }
 

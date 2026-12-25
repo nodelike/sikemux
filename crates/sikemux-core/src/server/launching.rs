@@ -588,6 +588,11 @@ async fn place(core: &Arc<Core>, chosen: &mut Launch) -> Option<Value> {
         person: false,
         cwd: Some(chosen.cwd.clone()),
     };
+    let chosen_id = book.chosen(&kind);
+    let chosen_stuck = || {
+        !crate::agent_accounts::can_keep(&book, &kind, &chosen_id, &chosen.cwd)
+            || super::agent_accounts::is_full(&book, &kind, &chosen_id, model.as_deref())
+    };
     let placed = if book.smart {
         let freshening = super::agent_accounts::freshen(core.clone(), book.clone(), kind.clone());
         match chosen.waits_for_person {
@@ -595,16 +600,14 @@ async fn place(core: &Arc<Core>, chosen: &mut Launch) -> Option<Value> {
             false => freshening.await,
         }
         super::agent_accounts::placement(&book, &kind, &chat, |_| true).or_else(|| {
-            let chosen_id = book.chosen(&kind);
-            super::agent_accounts::is_full(&book, &kind, &chosen_id, model.as_deref())
+            chosen_stuck()
                 .then(|| super::agent_accounts::with_quota(&book, &kind, &chat))
                 .flatten()
         })
     } else if by_hand(&kind) {
         None
     } else {
-        let chosen_id = book.chosen(&kind);
-        super::agent_accounts::is_full(&book, &kind, &chosen_id, model.as_deref())
+        chosen_stuck()
             .then(|| super::agent_accounts::with_quota(&book, &kind, &chat))
             .flatten()
     }?;
