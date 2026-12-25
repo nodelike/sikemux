@@ -621,7 +621,7 @@ impl Page {
     /// else one to whoever holds or finished it, else one to the chief. None while a teammate
     /// has it, so words meant for them never land in an agent's chat.
     fn writes_to(&self, bench: &Workbench, item: &WorkItem) -> Option<(String, String)> {
-        if item.state == WorkState::WithOthers {
+        if item.with_teammate() {
             return None;
         }
         if let Some(id) = &item.call {

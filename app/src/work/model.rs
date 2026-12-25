@@ -251,6 +251,12 @@ impl WorkItem {
         (self.internal_wait.as_ref()).is_some_and(|wait| wait.kind == InternalWaitKind::Unassigned)
     }
 
+    /// Whether a teammate, or an agent of theirs, has it now.
+    pub(crate) fn with_teammate(&self) -> bool {
+        let owner = self.owner.as_ref().and_then(Holder::side);
+        owner.is_some() && !matches!(self.state, WorkState::NeedsYou | WorkState::Done)
+    }
+
     /// Who finished it, once it is done.
     pub(crate) fn finisher(&self) -> Option<(&Holder, Option<&str>)> {
         (self.trail.last())
