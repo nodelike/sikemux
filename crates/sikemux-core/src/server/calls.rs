@@ -618,6 +618,7 @@ calls! { core, client, method, params;
     "newTerminal" = NewTerminal: Full => super::spare::new_terminal(&core, params).await?,
     "runCommand" = RunCommand: Full => super::spare::run_command(&core, params).await?,
     "stopCommand" = StopCommand: Full => super::session::stop_command(&core, params).await?,
+    "terminalIdle" = TerminalIdle: Watch => super::session::terminal_idle(&core, params).await?,
     "showTerminals" = ShowTerminals: Full => super::spare::show_terminals(&core).await?,
     "stripShell" = StripShell: Full => super::spare::strip_shell(&core, params).await?,
     "openSshTerminal" = OpenSshTerminal: Full, counted => super::spare::open_ssh_terminal(&core, params).await?,

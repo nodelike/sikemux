@@ -2,12 +2,16 @@
 //! resume onto any account, model/provider, or linked host in one tap, and display
 //! compact local + teammate batons in the agents rail.
 
+use std::rc::Rc;
+
 use gpui_kit::component::button::{Button as KitButton, ButtonVariants};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
+use gpui_kit::component::Selectable;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, Anchor, AnyElement, Context, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, WeakEntity,
+    div, px, Anchor, AnyElement, App, Context, Div, FontWeight, InteractiveElement, IntoElement,
+    ParentElement, RenderOnce, SharedString, Stateful, StatefulInteractiveElement, Styled,
+    WeakEntity, Window,
 };
 use sikemux_calls::baton::{
     BatonPacket, BatonReason, CreateBatonParams, DeleteBatonParams, ListBatonsParams,
@@ -24,7 +28,7 @@ use crate::theme::{
     self, Tokens, SPACE_0, SPACE_1, SPACE_1H, SPACE_2, TEXT_2XS, TEXT_3XS, TEXT_XS,
 };
 use crate::toast;
-use crate::ui::{self, Clicks};
+use crate::ui;
 use crate::workbench::Workbench;
 
 #[derive(Clone, Debug, Default)]
@@ -388,6 +392,80 @@ fn short_age(created_at: u64) -> String {
     }
 }
 
+/// Where a saved handoff can be picked up, as its row's menu lists them.
+struct PickUp {
+    bench: WeakEntity<Workbench>,
+    id: String,
+    targets: Vec<ResumeTarget>,
+    removable: bool,
+}
+
+impl PickUp {
+    fn rows(&self, popup: PopupMenu) -> PopupMenu {
+        let resume = |label: String, icon: Icon, target: ResumeTarget| {
+            let (bench, id) = (self.bench.clone(), self.id.clone());
+            PopupMenuItem::new(label)
+                .icon(icon)
+                .on_click(move |_, _, cx| {
+                    let _ = bench.update(cx, |bench, cx| {
+                        bench.resume_baton(&id, target.clone(), cx);
+                    });
+                })
+        };
+        let mut popup = popup.item(resume(
+            t!("Pick up in fresh worktree").to_owned(),
+            Icon::Run,
+            ResumeTarget::default(),
+        ));
+        if !self.targets.is_empty() {
+            popup = popup.separator();
+        }
+        for target in &self.targets {
+            let icon = match target.host {
+                Some(_) => Icon::Server,
+                None => Icon::Run,
+            };
+            let label = t!("Pick up on {target}", target = target.label.as_str());
+            popup = popup.item(resume(label, icon, target.clone()));
+        }
+        if self.removable {
+            let (bench, id) = (self.bench.clone(), self.id.clone());
+            popup = popup.separator().item(
+                PopupMenuItem::new(t!("Remove baton"))
+                    .icon(Icon::Trash)
+                    .on_click(move |_, _, cx| {
+                        let _ = bench.update(cx, |bench, cx| bench.delete_baton(&id, cx));
+                    }),
+            );
+        }
+        popup
+    }
+}
+
+/// A handoff row's mark and words, which open its menu.
+#[derive(IntoElement)]
+struct RowBody {
+    body: Stateful<Div>,
+    open: bool,
+}
+
+impl Selectable for RowBody {
+    fn selected(mut self, open: bool) -> Self {
+        self.open = open;
+        self
+    }
+
+    fn is_selected(&self) -> bool {
+        self.open
+    }
+}
+
+impl RenderOnce for RowBody {
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        self.body
+    }
+}
+
 /// Compact Baton rows rendered inside the agents rail's "Batons" group.
 pub(crate) fn rail_rows(bench: &Workbench, cx: &mut Context<Workbench>) -> Vec<AnyElement> {
     let batons = bench.batons_in_front();
@@ -439,8 +517,13 @@ pub(crate) fn rail_rows(bench: &Workbench, cx: &mut Context<Workbench>) -> Vec<A
                 format!("{title}\n{}", baton.summary)
             };
 
-            let (weak_quick, id_quick) = (weak.clone(), id.clone());
-            let (weak_menu, id_menu, targets_menu) = (weak.clone(), id.clone(), targets.clone());
+            let pick_up = Rc::new(PickUp {
+                bench: weak.clone(),
+                id: id.clone(),
+                targets: targets.clone(),
+                removable: !is_teammate,
+            });
+            let from_row = pick_up.clone();
 
             let resume_menu = KitButton::new(SharedString::from(format!("baton-pick:{id}")))
                 .ghost()
@@ -451,54 +534,7 @@ pub(crate) fn rail_rows(bench: &Workbench, cx: &mut Context<Workbench>) -> Vec<A
                 .child(ui::icon(Icon::Run, 12.).text_color(t.text_secondary))
                 .dropdown_menu_with_anchor(
                     Anchor::TopRight,
-                    ui::menu(move |mut popup, _, _| {
-                        {
-                            let (weak, id) = (weak_menu.clone(), id_menu.clone());
-                            popup = popup.item(
-                                PopupMenuItem::new(t!("Pick up in fresh worktree"))
-                                    .icon(Icon::Run)
-                                    .on_click(move |_, _, cx| {
-                                        let _ = weak.update(cx, |bench, cx| {
-                                            bench.resume_baton(&id, ResumeTarget::default(), cx);
-                                        });
-                                    }),
-                            );
-                        }
-                        if !targets_menu.is_empty() {
-                            popup = popup.separator();
-                            for target in &targets_menu {
-                                let (weak, id, picked) =
-                                    (weak_menu.clone(), id_menu.clone(), target.clone());
-                                let icon = if target.host.is_some() {
-                                    Icon::Server
-                                } else {
-                                    Icon::Run
-                                };
-                                let label =
-                                    t!("Pick up on {target}", target = target.label.as_str());
-                                popup = popup.item(PopupMenuItem::new(label).icon(icon).on_click(
-                                    move |_, _, cx| {
-                                        let _ = weak.update(cx, |bench, cx| {
-                                            bench.resume_baton(&id, picked.clone(), cx);
-                                        });
-                                    },
-                                ));
-                            }
-                        }
-                        if !is_teammate {
-                            let (weak, id) = (weak_menu.clone(), id_menu.clone());
-                            popup = popup.separator().item(
-                                PopupMenuItem::new(t!("Remove baton"))
-                                    .icon(Icon::Trash)
-                                    .on_click(move |_, _, cx| {
-                                        let _ = weak.update(cx, |bench, cx| {
-                                            bench.delete_baton(&id, cx);
-                                        });
-                                    }),
-                            );
-                        }
-                        popup
-                    }),
+                    ui::menu(move |popup, _, _| pick_up.rows(popup)),
                 );
 
             div()
@@ -512,46 +548,48 @@ pub(crate) fn rail_rows(bench: &Workbench, cx: &mut Context<Workbench>) -> Vec<A
                 .rounded(theme::radius_2())
                 .hover(|row| row.bg(t.surface_hover))
                 .child(
-                    div()
-                        .id(SharedString::from(format!("baton-open:{id}")))
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .items_center()
-                        .gap(SPACE_2)
-                        .cursor_pointer()
-                        .tooltip(ui::tooltip(tip))
-                        .clicks(move |_, _, cx| {
-                            let _ = weak_quick.update(cx, |bench, cx| {
-                                bench.resume_baton(&id_quick, ResumeTarget::default(), cx);
-                            });
-                        })
-                        .child(ui::icon(Icon::HandOff, 13.).text_color(icon_color))
-                        .child(
-                            div()
-                                .flex_1()
+                    div().flex_1().min_w_0().child(ui::menu_button(
+                        SharedString::from(format!("baton-open:{id}")),
+                        Anchor::TopLeft,
+                        RowBody {
+                            open: false,
+                            body: div()
+                                .id(SharedString::from(format!("baton-body:{id}")))
+                                .w_full()
                                 .min_w_0()
                                 .flex()
-                                .flex_col()
-                                .gap(SPACE_0)
+                                .items_center()
+                                .gap(SPACE_2)
+                                .tooltip(ui::tooltip(tip))
+                                .child(ui::icon(Icon::HandOff, 13.).text_color(icon_color))
                                 .child(
                                     div()
+                                        .flex_1()
                                         .min_w_0()
-                                        .truncate()
-                                        .text_size(theme::ui_text(TEXT_XS))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(t.text_primary)
-                                        .child(title),
-                                )
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_size(theme::ui_text(TEXT_3XS))
-                                        .text_color(t.text_tertiary)
-                                        .child(meta),
+                                        .flex()
+                                        .flex_col()
+                                        .gap(SPACE_0)
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(theme::ui_text(TEXT_XS))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(t.text_primary)
+                                                .child(title),
+                                        )
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(theme::ui_text(TEXT_3XS))
+                                                .text_color(t.text_tertiary)
+                                                .child(meta),
+                                        ),
                                 ),
-                        ),
+                        },
+                        move |popup, _, _| from_row.rows(popup),
+                    )),
                 )
                 .when(baton.shared && !is_teammate, |row| {
                     row.child(

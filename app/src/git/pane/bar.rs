@@ -391,7 +391,10 @@ impl GitPane {
                 .child(ui::working(13., t.warn))
                 .into_any_element()
         } else {
-            let tip = t!("Fetched {ago} · fetch now", ago = self.fetched_label());
+            let tip = match self.fetched_label() {
+                Some(ago) => t!("Fetched {ago} · fetch now", ago = ago),
+                None => t!("Fetch now").to_owned(),
+            };
             ui::IconButton::new("git-fetch", Icon::Fetch, tip)
                 .glyph(13.)
                 .quiet(false)

@@ -113,6 +113,13 @@ impl AgentMenu {
                 .agents
                 .iter()
                 .filter(|other| other.project == agent.project && other.id != agent.id)
+                .filter(|other| !bench.agent_by_id(&other.id).is_some_and(|row| row.chief))
+                .filter(|other| {
+                    !workspace.pinned.iter().any(|kept| {
+                        kept.provider == other.provider
+                            && Some(&kept.session_id) == other.resume_id.as_ref()
+                    })
+                })
                 .map(|other| other.id.clone())
                 .collect(),
             can_move: agent.worktree.is_some()

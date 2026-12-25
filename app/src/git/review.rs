@@ -24,7 +24,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use super::pane::{decoration, DiffMode, GitPane};
+use super::pane::{decoration, DiffMode, Empty, GitPane};
 
 /// Cards past the first one showing whose diffs are read ahead of being scrolled to.
 const READ_AHEAD: usize = 12;
@@ -449,6 +449,21 @@ impl Review {
         self.lay_out();
     }
 
+    /// Puts what was asked about `line` of `card`, and the open ask box, under its row.
+    fn lay_out_asks(&self, items: &mut Vec<Item>, index: usize, card: &Card, line: Option<u32>) {
+        let Some(line) = line else {
+            return;
+        };
+        for (asked_ix, asked) in self.asked.iter().enumerate() {
+            if asked.path == card.path && asked.line == Some(line) {
+                items.push(Item::Asked(index, asked_ix));
+            }
+        }
+        if (self.ask.as_ref()).is_some_and(|ask| ask.path == card.path && ask.line == Some(line)) {
+            items.push(Item::AskBox(index, Some(line)));
+        }
+    }
+
     fn lay_out(&mut self) {
         let mut items = Vec::with_capacity(self.commits.len() + self.cards.len() * 3);
         let mut card_header = Vec::with_capacity(self.cards.len());
@@ -483,26 +498,18 @@ impl Review {
                     DiffMode::Unified => {
                         for row_ix in 0..diff.len() {
                             items.push(Item::Row(index, row_ix));
-                            if let Some(line) = diff
-                                .row_at(row_ix)
-                                .filter(|r| r.0 != sikemux_view::git::ROW_HIDDEN)
-                                .map(|r| r.1)
-                            {
-                                for (asked_ix, asked) in self.asked.iter().enumerate() {
-                                    if asked.path == card.path && asked.line == Some(line) {
-                                        items.push(Item::Asked(index, asked_ix));
-                                    }
-                                }
-                                if self.ask.as_ref().is_some_and(|ask| {
-                                    ask.path == card.path && ask.line == Some(line)
-                                }) {
-                                    items.push(Item::AskBox(index, Some(line)));
-                                }
-                            }
+                            self.lay_out_asks(&mut items, index, card, diff.line_at(row_ix));
                         }
                     }
                     DiffMode::Split => {
-                        items.extend((0..diff.split_len()).map(|row_ix| Item::Row(index, row_ix)));
+                        for row_ix in 0..diff.split_len() {
+                            items.push(Item::Row(index, row_ix));
+                            let [left, right] = diff.split_lines(row_ix);
+                            self.lay_out_asks(&mut items, index, card, left);
+                            if right != left {
+                                self.lay_out_asks(&mut items, index, card, right);
+                            }
+                        }
                     }
                 },
                 _ => items.push(Item::Note(index)),
@@ -673,7 +680,7 @@ fn change_of_letter(letter: &str) -> GitChange {
 pub fn review(pane: &mut GitPane, window: &mut Window, cx: &mut Context<GitPane>) -> AnyElement {
     let t = Tokens::get(cx).clone();
     if pane.review.cards.is_empty() {
-        return empty_state(pane, &t);
+        return empty_state(pane, &t, cx);
     }
     let core = pane.core.clone();
     pane.review.read(&core, cx);
@@ -729,8 +736,17 @@ pub(super) fn colour(pane: &mut GitPane, cx: &mut Context<GitPane>) {
     }
 }
 
-fn empty_state(pane: &GitPane, t: &Tokens) -> AnyElement {
-    let (title, subtitle) = pane.empty_copy();
+fn empty_state(pane: &GitPane, t: &Tokens, cx: &mut Context<GitPane>) -> AnyElement {
+    let (kind, title, subtitle) = pane.empty_copy();
+    let mark = match kind {
+        Empty::Clean => ui::icon(Icon::CheckCircle, 26.)
+            .text_color(t.live)
+            .into_any_element(),
+        Empty::Loading => ui::working(22., t.text_tertiary),
+        Empty::Failed => ui::icon(Icon::Warning, 26.)
+            .text_color(t.warn)
+            .into_any_element(),
+    };
     div()
         .size_full()
         .flex()
@@ -740,11 +756,7 @@ fn empty_state(pane: &GitPane, t: &Tokens) -> AnyElement {
         .gap(SPACE_1H)
         .px(SPACE_3)
         .font_family(crate::theme::ui_font())
-        .child(
-            div()
-                .mb(SPACE_1H)
-                .child(ui::icon(Icon::CheckCircle, 26.).text_color(t.live)),
-        )
+        .child(div().mb(SPACE_1H).child(mark))
         .child(
             div()
                 .text_size(crate::theme::ui_text(TEXT_SM))
@@ -758,6 +770,15 @@ fn empty_state(pane: &GitPane, t: &Tokens) -> AnyElement {
                 .text_color(t.text_tertiary)
                 .child(subtitle),
         )
+        .when(matches!(kind, Empty::Failed), |state| {
+            state.child(
+                div().mt(SPACE_1H).child(
+                    ui::Button::new("changes-retry", t!("Try again"), ui::Variant::Outline)
+                        .icon(Icon::Refresh)
+                        .on_click(cx.listener(|pane, _, _, cx| pane.read_again(cx))),
+                ),
+            )
+        })
         .into_any_element()
 }
 
@@ -925,7 +946,7 @@ pub(super) fn draw(
                         .child(
                             ui::Button::new(
                                 SharedString::from(format!("ask-send-{}", line.unwrap_or(0))),
-                                t!("Send"),
+                                t!("Add to draft"),
                                 ui::Variant::Primary,
                             )
                             .sized(22., 9., 12.)
@@ -961,8 +982,8 @@ pub(super) fn draw(
                 .font_family(crate::theme::ui_font())
                 .text_size(crate::theme::ui_text(TEXT_2XS))
                 .text_color(t.text_tertiary)
-                .child(ui::icon(Icon::Check, 11.).text_color(t.live))
-                .child(t!("Asked {agent}:", agent = asked.agent))
+                .child(ui::icon(Icon::Pencil, 11.).text_color(t.text_tertiary))
+                .child(t!("Drafted for {agent}:", agent = asked.agent))
                 .child(
                     div()
                         .min_w_0()

@@ -1040,7 +1040,7 @@ fn notice_bar(
             "editor-reload",
             t!("Reload disk"),
             ui::Variant::Outline,
-            Rc::new(move |bench, window, cx| reload(bench, key.clone(), window, cx)),
+            Rc::new(move |bench, window, cx| reload_asking(bench, key.clone(), window, cx)),
         )
     };
     let answers = match &notice {
@@ -1367,6 +1367,32 @@ fn reloaded(
         preview::refind(document, cx);
     }
     lsp::changed(document, asks, cx);
+}
+
+/// Reloads the file from disk, asking first while the editor holds unsaved edits.
+fn reload_asking(
+    bench: &mut Workbench,
+    key: FileKey,
+    window: &mut Window,
+    cx: &mut Context<Workbench>,
+) {
+    let unsaved = (bench.editors.read(cx).open.get(&key)).is_some_and(|document| document.dirty);
+    if !unsaved {
+        return reload(bench, key, window, cx);
+    }
+    let name = key.path.file_name().unwrap_or_default().to_string_lossy();
+    bench.confirm(
+        t!("Discard your edits to {name}?", name = name),
+        t!("The version on disk replaces what you typed here. This cannot be undone."),
+        t!("Discard and reload"),
+        true,
+        move |bench, yes, window, cx| {
+            if yes {
+                reload(bench, key.clone(), window, cx);
+            }
+        },
+        cx,
+    );
 }
 
 /// Takes the file's text from disk whatever it was last read as, over any unsaved edits.

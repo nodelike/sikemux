@@ -993,6 +993,14 @@ fn look_at_command(core: &Arc<Core>, session: &Session) {
     });
 }
 
+/// Whether nothing runs in a terminal: it has ended, or its shell waits at the prompt.
+pub async fn terminal_idle(core: &Core, params: SessionParams) -> CoreResult<bool> {
+    let Some(session) = core.session(params.id) else {
+        return Ok(true);
+    };
+    blocking(move || Ok(!session.is_running() || session.shell_at_prompt())).await
+}
+
 /// Ends the command a plain terminal runs and keeps its shell: Ctrl+C first, as a person would
 /// press, then harder while the same command goes on.
 pub async fn stop_command(core: &Arc<Core>, params: SessionParams) -> CoreResult<()> {

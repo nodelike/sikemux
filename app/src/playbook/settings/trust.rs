@@ -6,6 +6,7 @@ use sikemux_calls::call;
 use sikemux_calls::playbook::{DismissGraduationParams, GraduateRuleParams};
 use sikemux_view::playbook::{GraduationCandidate, Playbook};
 
+use super::super::memory::all_entries;
 use super::attention::{current_attention_policy, cycle_u32, save_attention_policy};
 use super::layout::{clickable_pill, match_row, setting_row};
 use crate::theme::{self, Tokens, SPACE_1H, SPACE_2, TEXT_2XS_H, TEXT_SM};
@@ -37,9 +38,7 @@ pub(super) fn trust_group(
             rows.push(graduation_offer_row(candidate, folder, this, cx));
         }
 
-        let delegated: Vec<&sikemux_view::playbook::Entry> = playbook
-            .rules
-            .iter()
+        let delegated: Vec<&sikemux_view::playbook::Entry> = all_entries(playbook)
             .filter(|entry| !entry.knowledge && !entry.stale)
             .take(5)
             .collect();

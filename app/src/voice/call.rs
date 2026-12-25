@@ -1,5 +1,5 @@
 //! Live two-way Voice Call state, floating right-docked Live Call card, the call bar a
-//! minimized call leaves under the chat's header, one-tap composer Live Call button, and agent
+//! minimized call leaves across the top of the stage, one-tap composer Live Call button, and agent
 //! rail `Live` badge.
 
 use std::rc::Rc;
@@ -223,6 +223,11 @@ impl LiveCall {
 
     pub fn is_active(&self) -> bool {
         self.active.is_some()
+    }
+
+    /// Whether a call is on and shown as its card rather than put away in the bar.
+    pub fn in_card(&self) -> bool {
+        self.active.as_ref().is_some_and(|call| !call.minimized)
     }
 
     pub fn stop_speech(&self) {
@@ -1111,8 +1116,8 @@ fn round_control(
         .child(ui::text(name, TEXT_2XS, FontWeight::MEDIUM).text_color(t.text_tertiary))
 }
 
-/// The bar a minimized call leaves under a chat's header, so the person can keep reading
-/// chats, diffs and pages while on it.
+/// The bar a minimized call leaves across the top of the stage, whatever is on it, so the
+/// person can keep reading chats, diffs and pages while on it.
 pub struct MinimizedCallBar {
     bench: WeakEntity<Workbench>,
     call: Entity<LiveCall>,
@@ -1315,16 +1320,11 @@ impl Workbench {
         self.live_call.read(cx).matches_agent(agent_id, is_chief)
     }
 
-    /// Toggles the live voice call via `⌥Space`: opens/starts a call with the active agent (or
-    /// `@Chief`), or restores a minimized call, or toggles mute/focus if already open.
+    /// `⌥Space` and the composer's call button: starts a call with the active agent (or `@Chief`),
+    /// and while one is on, shows its card or puts it away in the bar. Only End hangs up.
     pub fn toggle_live_call(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(active) = self.live_call.read(cx).active().cloned() {
-            if active.minimized {
-                self.minimize_live_call(false, cx);
-            } else {
-                self.end_live_call(window, cx);
-            }
-            return;
+            return self.minimize_live_call(!active.minimized, cx);
         }
         let target_agent = self.agent().map(|agent| {
             let handle = agent.handle().map(|h| format!("@{h}")).unwrap_or_else(|| {

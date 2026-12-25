@@ -20,7 +20,7 @@ use crate::icons::Icon;
 use crate::screens::experience;
 use crate::screens::whats_new::RELEASES;
 use crate::theme::{Tokens, SPACE_2, SPACE_2H, SPACE_3, TEXT_SM};
-use crate::workbench::Workbench;
+use crate::workbench::{PartSet, Workbench};
 use crate::{theme, ui};
 use sikemux_calls::call;
 use sikemux_calls::updates::UpdateInstallParams;
@@ -553,6 +553,22 @@ pub(crate) fn tell_put_back(bench: &mut Workbench, cx: &mut Context<Workbench>) 
 /// The rail's note that an update is out, or how its install is going, which opens this
 /// screen; with no update, the quiet note that a nightly's notes wait unread.
 pub fn rail_chip(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElement> {
+    if put_off(bench) {
+        let chip = ui::Button::new(
+            "rail-update-required",
+            t!("Remote is off · Update"),
+            ui::Variant::Outline,
+        )
+        .icon(Icon::Warning)
+        .tooltip(t!(
+            "This version is too old for remote access and your account. Everything on this computer still works."
+        ))
+        .on_click(cx.listener(|bench, _, _, cx| {
+            bench.required_put_off = None;
+            bench.redraw(PartSet::SIDE | PartSet::SHELL, cx);
+        }));
+        return Some(rail_slot(chip));
+    }
     let Some(update) = pending(bench) else {
         if let Some(version) = stale_window(bench) {
             let own = env!("CARGO_PKG_VERSION");
@@ -671,10 +687,21 @@ fn rail_slot(chip: impl IntoElement) -> AnyElement {
         .into_any_element()
 }
 
-/// Covers the window while the accounts server no longer works with this build, which keeps
-/// remote access and the account off; the ways on are updating and quitting.
+/// Whether the person put away the cover that asks for the update still needed.
+fn put_off(bench: &Workbench) -> bool {
+    (bench.remote.as_ref())
+        .and_then(|remote| remote.update_required.as_ref())
+        .is_some_and(|required| bench.required_put_off.as_ref() == Some(&required.minimum))
+}
+
+/// Covers the window once the accounts server no longer works with this build, which keeps
+/// remote access and the account off. The person updates, or puts it away and works on here.
 pub fn required(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElement> {
     let required = bench.remote.as_ref()?.update_required.as_ref()?;
+    if put_off(bench) {
+        return None;
+    }
+    let minimum = required.minimum.clone();
     let t = Tokens::get(cx).clone();
     let update = bench.reads.update.as_ref();
     let found = pending(bench);
@@ -785,7 +812,7 @@ pub fn required(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyEle
                             .child(t!("Update Sikemux")),
                     )
                     .child(note(t!(
-                        "This version, {current}, is older than Sikemux's servers work with now. Remote access and your account stay off until you update to {minimum} or later.",
+                        "This version, {current}, is older than Sikemux's servers work with now. Remote access and your account stay off until you update to {minimum} or later. Terminals and agents on this computer keep working.",
                         current = required.current,
                         minimum = required.minimum
                     )))
@@ -808,8 +835,15 @@ pub fn required(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyEle
                             .justify_end()
                             .gap(SPACE_2)
                             .child(
-                                ui::Button::new("required-quit", t!("Quit Sikemux"), ui::Variant::Outline)
+                                ui::Button::new("required-quit", t!("Quit Sikemux"), ui::Variant::Ghost)
                                     .on_click(|_, _, cx| cx.quit()),
+                            )
+                            .child(
+                                ui::Button::new("required-later", t!("Keep working here"), ui::Variant::Outline)
+                                    .on_click(cx.listener(move |bench, _, _, cx| {
+                                        bench.required_put_off = Some(minimum.clone());
+                                        bench.redraw(PartSet::SIDE | PartSet::SHELL, cx);
+                                    })),
                             )
                             .child(go_on),
                     ),

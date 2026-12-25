@@ -47,7 +47,7 @@ pub(super) struct DraftMemory {
 }
 
 pub(super) fn is_rule(entry: &Entry) -> bool {
-    !entry.knowledge && entry.learned.agent.is_none()
+    !entry.knowledge
 }
 
 pub(super) fn all_entries(playbook: &Playbook) -> impl Iterator<Item = &Entry> {
@@ -172,8 +172,13 @@ pub(super) fn page(
         .filter(|e| e.store == Store::Personal)
         .count();
     let all_count = entries.len();
-    let pinned_count = entries.iter().filter(|e| e.pinned).count();
-    let stale_count = entries.iter().filter(|e| e.stale).count();
+    let in_scope = |e: &&&Entry| scope_matches(e, settings.mem_scope, space_home);
+    let pinned_count = (entries.iter().filter(in_scope))
+        .filter(|e| e.pinned)
+        .count();
+    let stale_count = (entries.iter().filter(in_scope))
+        .filter(|e| e.stale)
+        .count();
 
     let bar = toolbar(
         settings,
