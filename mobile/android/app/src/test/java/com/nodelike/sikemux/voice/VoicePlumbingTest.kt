@@ -167,17 +167,23 @@ class VoicePlumbingTest {
         }
 
     @Test
-    fun `resolveDictationStop surfaces core errors and upload failures instead of no speech`() {
+    fun `resolveDictationStop surfaces distinct stop failure modes instead of collapsing to disconnect`() {
         val transcript =
             resolveDictationStop(
-                stopResult = Result.success("""{"rawText":"um ship it","polishedText":"Ship it."}"""),
+                input =
+                    DictationStopInput.Completed(
+                        Result.success("""{"rawText":"um ship it","polishedText":"Ship it."}"""),
+                    ),
                 uploadError = null,
             )
         assertEquals(DictationStopOutcome.Transcript("Ship it."), transcript)
 
         val coreErr =
             resolveDictationStop(
-                stopResult = Result.failure(IllegalStateException("Parakeet models are not installed on this Mac.")),
+                input =
+                    DictationStopInput.Completed(
+                        Result.failure(IllegalStateException("Parakeet models are not installed on this Mac.")),
+                    ),
                 uploadError = null,
             )
         assertEquals(
@@ -187,17 +193,34 @@ class VoicePlumbingTest {
 
         val uploadErr =
             resolveDictationStop(
-                stopResult = Result.success("""{"rawText":"","polishedText":""}"""),
+                input = DictationStopInput.Completed(Result.success("""{"rawText":"","polishedText":""}""")),
                 uploadError = IllegalStateException("audioBase64 missing"),
             )
         assertEquals(DictationStopOutcome.Notice("audioBase64 missing", unsupportedRpc = false), uploadErr)
 
         val silence =
             resolveDictationStop(
-                stopResult = Result.success("""{"rawText":"","polishedText":""}"""),
+                input = DictationStopInput.Completed(Result.success("""{"rawText":"","polishedText":""}""")),
                 uploadError = null,
             )
         assertEquals(DictationStopOutcome.Notice("No speech detected.", unsupportedRpc = false), silence)
+
+        assertEquals(
+            DictationStopOutcome.Notice("Dictation stopped before recording started.", unsupportedRpc = false),
+            resolveDictationStop(DictationStopInput.SessionNotReady, uploadError = null),
+        )
+        assertEquals(
+            DictationStopOutcome.Notice(WATCH_ONLY_DICTATION_NOTICE, unsupportedRpc = false),
+            resolveDictationStop(DictationStopInput.WatchOnly, uploadError = null),
+        )
+        assertEquals(
+            DictationStopOutcome.Notice("Dictation session lost host context.", unsupportedRpc = false),
+            resolveDictationStop(DictationStopInput.MissingCore, uploadError = null),
+        )
+        assertEquals(
+            DictationStopOutcome.Notice("Host disconnected before dictation finished.", unsupportedRpc = false),
+            resolveDictationStop(DictationStopInput.HostDisconnected, uploadError = null),
+        )
     }
 
     private fun pcm16Constant(
