@@ -600,6 +600,25 @@ function pruneOldShots() {
 function trimTarget() {
   const target = join(checkout, "target");
   if (!existsSync(target)) return;
+  const pruner = join(here, "scripts/prune-rust-caches.sh");
+  if (existsSync(pruner)) {
+    const result = spawnSync(
+      pruner,
+      [
+        "--local-only",
+        "--local-target",
+        target,
+        "--max-age-hours",
+        "24",
+        "--max-gb",
+        "12",
+      ],
+      { cwd: here, encoding: "utf8" },
+    );
+    const line = result.stdout?.trim();
+    if (line) say(line);
+    return;
+  }
   const host = [
     join(checkout, "target/debug/sikemux-host"),
     join(here, "target/debug/sikemux-host"),

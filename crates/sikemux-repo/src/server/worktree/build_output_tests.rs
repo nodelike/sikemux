@@ -161,3 +161,180 @@ fn orphan_worktree_sweep_reclaims_build_only_leftovers_and_keeps_source_or_busy_
         "must never touch orphan with locked Cargo target"
     );
 }
+
+fn age_path(path: &Path, age: Duration) {
+    let when = SystemTime::now().checked_sub(age).unwrap();
+    let times = std::fs::FileTimes::new()
+        .set_modified(when)
+        .set_accessed(when);
+    std::fs::OpenOptions::new()
+        .read(true)
+        .open(path)
+        .unwrap()
+        .set_times(times)
+        .unwrap();
+}
+
+#[test]
+fn free_thresholds_scale_cleanly_from_small_to_large_volumes() {
+    assert_eq!(free_floor(128 * GB), 12_800_000_000);
+    assert_eq!(free_enough(128 * GB), 19_200_000_000);
+    assert_eq!(free_floor(256 * GB), 25_600_000_000);
+    assert_eq!(free_enough(256 * GB), 38_400_000_000);
+    assert_eq!(free_floor(1_000 * GB), 60 * GB);
+    assert_eq!(free_enough(1_000 * GB), 90 * GB);
+    assert_eq!(free_floor(2_000 * GB), 60 * GB);
+    assert_eq!(free_enough(2_000 * GB), 90 * GB);
+}
+
+#[test]
+fn shots_target_reclamation_respects_active_queue_processes_and_cargo_lock() {
+    let root = tempfile::tempdir().unwrap();
+    let root_real = sikemux_process::files::real_path(root.path()).unwrap();
+    let shots = root_real.join("shots");
+    let checkout = shots.join("checkout");
+    let target = checkout.join("target");
+    std::fs::create_dir_all(target.join("debug/deps")).unwrap();
+    std::fs::write(target.join(".rustc_info.json"), "{}").unwrap();
+    std::fs::write(target.join("debug/deps/libfoo.rlib"), vec![0u8; 64]).unwrap();
+
+    // Recent build is spared when grace > 0.
+    assert!(reclaim_shots_target_in(&checkout, &[], RECENT_BUILD_GRACE).is_none());
+    assert!(target.exists());
+
+    // Live shots queue entry spares target.
+    let queue = shots.join("queue");
+    std::fs::create_dir_all(&queue).unwrap();
+    let live_turn = queue.join(format!("1-{}", std::process::id()));
+    std::fs::write(&live_turn, "").unwrap();
+    assert!(reclaim_shots_target_in(&checkout, &[], Duration::ZERO).is_none());
+    std::fs::remove_file(&live_turn).unwrap();
+
+    // Active process in checkout spares target.
+    let places = vec![Place {
+        pid: 99997,
+        kind: PlaceKind::WorkingDir,
+        path: checkout.clone(),
+    }];
+    assert!(reclaim_shots_target_in(&checkout, &places, Duration::ZERO).is_none());
+
+    // Held Cargo lock spares target.
+    let lock = File::create(target.join("debug/.cargo-lock")).unwrap();
+    lock.lock().unwrap();
+    assert!(reclaim_shots_target_in(&checkout, &[], Duration::ZERO).is_none());
+    drop(lock);
+
+    // Idle & unlocked target is reclaimed cleanly.
+    assert!(reclaim_shots_target_in(&checkout, &[], Duration::ZERO).is_some());
+    assert!(!target.exists());
+}
+
+#[test]
+fn stale_sikemux_derived_data_sweep_spares_xcode_live_agents_recent_and_other_projects() {
+    let root = tempfile::tempdir().unwrap();
+    let root_real = sikemux_process::files::real_path(root.path()).unwrap();
+    let live_tree = root_real.join("sikemux.worktrees/feat-live");
+    let closed_tree = root_real.join("sikemux.worktrees/feat-closed");
+    let main_repo = root_real.join("sikemux");
+    let other_repo = root_real.join("other-app");
+    for dir in [&live_tree, &closed_tree, &main_repo, &other_repo] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+
+    let derived = root_real.join("DerivedData");
+    let dd_stale_main = derived.join("Sikemux-main-stale");
+    let dd_stale_closed = derived.join("Sikemux-closed-stale");
+    let dd_live_agent = derived.join("Sikemux-live-agent");
+    let dd_recent = derived.join("Sikemux-recent");
+    let dd_busy = derived.join("Sikemux-busy");
+    let dd_other = derived.join("Other-stale");
+    let dd_cache = derived.join("ModuleCache.noindex");
+
+    write_plist(
+        &dd_stale_main,
+        &main_repo.join("mobile/ios/Sikemux.xcodeproj"),
+    );
+    write_plist(
+        &dd_stale_closed,
+        &closed_tree.join("mobile/ios/Sikemux.xcodeproj"),
+    );
+    write_plist(
+        &dd_live_agent,
+        &live_tree.join("mobile/ios/Sikemux.xcodeproj"),
+    );
+    write_plist(&dd_recent, &main_repo.join("mobile/ios/Sikemux.xcodeproj"));
+    write_plist(&dd_busy, &main_repo.join("mobile/ios/Sikemux.xcodeproj"));
+    write_plist(&dd_other, &other_repo.join("Other.xcodeproj"));
+    std::fs::create_dir_all(&dd_cache).unwrap();
+
+    let old = Duration::from_secs(48 * 60 * 60);
+    for dir in [
+        &dd_stale_main,
+        &dd_stale_closed,
+        &dd_live_agent,
+        &dd_busy,
+        &dd_other,
+    ] {
+        age_path(&dir.join("info.plist"), old);
+        age_path(dir, old);
+    }
+
+    let places = vec![Place {
+        pid: 99996,
+        kind: PlaceKind::WorkingDir,
+        path: dd_busy.clone(),
+    }];
+    let live = vec![live_tree.clone()];
+
+    // When an Xcode build tool is running anywhere, nothing is removed.
+    let skipped =
+        sweep_stale_sikemux_derived_data_in(&derived, &places, &live, true, STALE_DERIVED_DATA_AGE);
+    assert!(skipped.is_empty());
+    assert!(dd_stale_main.exists());
+    assert!(dd_stale_closed.exists());
+
+    // When Xcode is idle, only stale non-live Sikemux-* folders go.
+    let removed = sweep_stale_sikemux_derived_data_in(
+        &derived,
+        &places,
+        &live,
+        false,
+        STALE_DERIVED_DATA_AGE,
+    );
+    let removed_paths: HashSet<PathBuf> = removed.into_iter().map(|(path, _)| path).collect();
+    assert!(removed_paths.contains(&dd_stale_main));
+    assert!(removed_paths.contains(&dd_stale_closed));
+    assert!(!dd_stale_main.exists());
+    assert!(!dd_stale_closed.exists());
+    assert!(dd_live_agent.exists(), "must spare live agent worktree");
+    assert!(dd_recent.exists(), "must spare recently built DerivedData");
+    assert!(dd_busy.exists(), "must spare active process DerivedData");
+    assert!(dd_other.exists(), "must never touch non-Sikemux projects");
+    assert!(dd_cache.exists(), "must never touch ModuleCache");
+}
+
+#[test]
+fn worktree_registry_records_dedupes_and_prunes_missing_roots() {
+    let root = tempfile::tempdir().unwrap();
+    let root_real = sikemux_process::files::real_path(root.path()).unwrap();
+    let registry_file = root_real.join("worktree-roots.json");
+    let repo_a = root_real.join("repo-a");
+    let repo_b = root_real.join("repo-b");
+    std::fs::create_dir_all(&repo_a).unwrap();
+    std::fs::create_dir_all(&repo_b).unwrap();
+
+    super::super::registry::record_in(
+        &registry_file,
+        &[repo_a.clone(), repo_a.clone(), repo_b.clone()],
+    );
+    assert_eq!(
+        super::super::registry::list_in(&registry_file),
+        vec![repo_a.clone(), repo_b.clone()]
+    );
+
+    std::fs::remove_dir_all(&repo_b).unwrap();
+    assert_eq!(
+        super::super::registry::list_in(&registry_file),
+        vec![repo_a]
+    );
+}

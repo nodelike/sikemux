@@ -545,6 +545,7 @@ async fn clean_at(
     let (top, path, fresh) = blocking(move || moved_to(&repo, &commit, folder))
         .await
         .map_err(|error| error.to_string())?;
+    super::registry::record(core.data_dir().as_deref(), &top);
     if fresh {
         if let Some(error) = set_up(core, &top, &path).await {
             return Err(error);

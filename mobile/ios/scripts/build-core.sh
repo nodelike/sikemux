@@ -64,3 +64,8 @@ for target in "${targets[@]}"; do
 done
 xcrun xcodebuild -create-xcframework "${args[@]}" -output "$out/SikemuxCore.xcframework" >/dev/null
 echo "Built $out/SikemuxCore.xcframework ($profile_dir) and $bindings"
+if [[ "${GITHUB_ACTIONS:-}" == "true" || "${RUNNER_ENVIRONMENT:-}" == "self-hosted" ]]; then
+  if [[ -x "$repo/scripts/prune-rust-caches.sh" ]]; then
+    "$repo/scripts/prune-rust-caches.sh" --local-only --local-target "$target_dir" --max-age-hours 24 --max-gb 18 || true
+  fi
+fi

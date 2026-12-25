@@ -197,6 +197,7 @@ fn cut_by_core(cwd: &Path) -> Option<(PathBuf, PathBuf, String)> {
 
 /// Gives the agent checkout `tree` its name and ports, kept from before when it had them.
 pub fn claim(core: &Core, tree: &mut AgentWorktree) {
+    crate::server::worktree::registry::record(core.data_dir().as_deref(), &tree.repo);
     let claimed = reserve(core, &tree.repo, &tree.path, &tree.branch);
     match claimed {
         Ok(held) => {
