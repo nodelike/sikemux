@@ -1,8 +1,10 @@
-//! The canvas: the swarm as a map. Each host is a frame and each agent a node hung beside the one
-//! that spawned it, with the messages agents sent each other and the files two of them both
-//! changed drawn as lines between them. It draws only when the swarm or the view of it changes.
+//! The canvas: the swarm as a living graph. Each agent is a node tied to the one that spawned it,
+//! with the messages agents sent each other and the files two of them both changed as lines
+//! between them. Nodes push apart and lines pull, so it lays itself out; the person drags a node,
+//! pans, zooms and points to see who is tied to whom. It draws only while something moves.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Instant;
 
@@ -11,8 +13,7 @@ use gpui_kit::{
     canvas, div, point, px, size, AnyElement, App, Bounds, ContentMask, Context, CursorStyle,
     DispatchPhase, FontWeight, Hitbox, HitboxBehavior, Hsla, InteractiveElement, IntoElement,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, PathBuilder,
-    PinchEvent, Pixels, Point, ScrollEvent, SharedString, StatefulInteractiveElement, Styled,
-    WeakEntity, Window,
+    PinchEvent, Pixels, Point, ScrollEvent, Styled, WeakEntity, Window,
 };
 use sikemux_view::device::HostKind;
 use sikemux_view::swarm_safety::{
@@ -20,208 +21,657 @@ use sikemux_view::swarm_safety::{
 };
 
 use super::model;
+use super::physics::{Node, Physics, Pull};
+use crate::agents::rows::AgentRow;
 use crate::icons::Icon;
+use crate::motion;
 use crate::theme::{
-    self, inside_pane_radius, radius_1, radius_3, Tokens, SPACE_0, SPACE_1, SPACE_1H, SPACE_2,
-    SPACE_2H, SPACE_3, TEXT_2XS, TEXT_3XS, TEXT_3XS_H, TEXT_XS, TEXT_XS_H,
+    self, radius_1, radius_2, radius_3, Tokens, SPACE_1, SPACE_1H, SPACE_2, SPACE_2H, SPACE_3,
+    TEXT_2XS, TEXT_3XS, TEXT_3XS_H, TEXT_XS, TEXT_XS_H,
 };
-use crate::ui::{self, Button, Clicks, IconButton, Segmented, Variant};
+use crate::ui::{self, Button, IconButton, Variant};
 use crate::workbench::Workbench;
 
-/// How much each node says. The map zooms by saying more or less, never by scaling its text.
-#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Level {
-    Overview,
-    #[default]
-    Focus,
-    Detail,
-}
+type Pair = (f32, f32);
 
-impl Level {
-    const ALL: [Level; 3] = [Level::Overview, Level::Focus, Level::Detail];
-
-    /// A node's width and height.
-    fn node(self) -> (f32, f32) {
-        match self {
-            Level::Overview => (140., 30.),
-            Level::Focus => (204., 52.),
-            Level::Detail => (248., 76.),
-        }
-    }
-
-    /// The room between a lead and its workers across, and between two nodes down.
-    fn gap(self) -> (f32, f32) {
-        match self {
-            Level::Overview => (52., 6.),
-            Level::Focus => (56., 8.),
-            Level::Detail => (60., 10.),
-        }
-    }
-
-    fn step(self, by: i8) -> Level {
-        let at = Level::ALL
-            .iter()
-            .position(|level| *level == self)
-            .unwrap_or(1) as i8;
-        let to = (at + by).clamp(0, 2) as usize;
-        Level::ALL.get(to).copied().unwrap_or(self)
-    }
-}
-
+/// How far in and out the map goes, and how close Fit comes to a small swarm.
+const ZOOM: (f32, f32) = (0.25, 2.2);
+const FIT_CLOSEST: f32 = 1.2;
+const ZOOM_STEP: f32 = 1.25;
 /// The room kept clear around the map, and under it for the controls.
-const MARGIN: f32 = 24.;
+const MARGIN: f32 = 28.;
 const CONTROLS: f32 = 44.;
-/// A frame's head, the room around its nodes, and the room between two frames.
-const HEAD: f32 = 30.;
+/// How far a press may wander and still be a click.
+const SLIP: f32 = 4.;
+/// Half the room an agent takes with its name under it, and how far above the middle of that
+/// room its disc sits.
+const HALF_WIDE: f32 = 80.;
+const RISE: f32 = 16.;
+/// The room a host's frame keeps around its agents, and over them for its name.
 const PAD: f32 = 12.;
-const BETWEEN: f32 = 18.;
+const HEAD: f32 = 34.;
 /// How long a message that just arrived runs along its line, in seconds.
 const PULSE: f32 = 0.9;
+/// How long the view and the dimming take to get most of the way to where they are going.
+const GLIDE: f32 = 0.07;
+const FADE: f32 = 0.05;
+/// What is left of an agent and of a line with nothing to do with the one pointed at.
+const DIMMED: f32 = 0.24;
+const DIMMED_LINE: f32 = 0.18;
 const PEEK_WIDTH: f32 = 264.;
 
-/// What was last drawn, which the pointer's moves are measured against.
-#[derive(Clone, Copy, Default)]
-struct Drawn {
-    level: Level,
-    pan: (f32, f32),
-    wide: f32,
-    tall: f32,
+/// Where the map sits in its room, and how close it is.
+#[derive(Clone, Copy, PartialEq)]
+struct Camera {
+    pan: Pair,
+    zoom: f32,
 }
 
-/// How the map is looked at: what it is grouped by, how much each node says, and where it sits.
+impl Camera {
+    fn on(self, world: Pair) -> Pair {
+        (
+            world.0 * self.zoom + self.pan.0,
+            world.1 * self.zoom + self.pan.1,
+        )
+    }
+
+    fn world(self, at: Pair) -> Pair {
+        (
+            (at.0 - self.pan.0) / self.zoom,
+            (at.1 - self.pan.1) / self.zoom,
+        )
+    }
+
+    fn rect(self, world: Rect) -> Rect {
+        let (x, y) = self.on((world.x, world.y));
+        Rect {
+            x,
+            y,
+            w: world.w * self.zoom,
+            h: world.h * self.zoom,
+        }
+    }
+
+    /// `factor` closer, with what is under `at` staying there.
+    fn closer(self, factor: f32, at: Pair) -> Camera {
+        let zoom = (self.zoom * factor).clamp(ZOOM.0, ZOOM.1);
+        let under = self.world(at);
+        Camera {
+            pan: (at.0 - under.0 * zoom, at.1 - under.1 * zoom),
+            zoom,
+        }
+    }
+
+    /// A share of the way to `goal`. Pan and zoom go together, so what a zoom holds in place
+    /// stays there all the way.
+    fn towards(self, goal: Camera, share: f32) -> Camera {
+        let mix = |a: f32, b: f32| a + (b - a) * share;
+        let next = Camera {
+            pan: (mix(self.pan.0, goal.pan.0), mix(self.pan.1, goal.pan.1)),
+            zoom: mix(self.zoom, goal.zoom),
+        };
+        let near = (next.pan.0 - goal.pan.0).abs() < 0.3
+            && (next.pan.1 - goal.pan.1).abs() < 0.3
+            && (next.zoom / goal.zoom - 1.).abs() < 0.001;
+        match near {
+            true => goal,
+            false => next,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tie {
+    Spawned,
+    Message,
+    Clash,
+}
+
+/// A line between two agents, by their places on the map.
+struct Link {
+    tie: Tie,
+    ends: (usize, usize),
+    strength: f32,
+    label: String,
+    /// When the message that has just arrived set out along it.
+    pulse: Option<Instant>,
+    lit: f32,
+}
+
+/// An agent on the map, whose place in the physics is its place in the list.
+struct Dot {
+    id: String,
+    radius: f32,
+    lit: f32,
+}
+
+/// What the pressed pointer is doing.
+enum Press {
+    /// Moving the map: where the press began, and where the map sat then.
+    Ground(Pair, Pair),
+    /// On an agent: where the press began, how far that was from the agent, and whether it has
+    /// gone far enough to be a drag.
+    Agent {
+        at: usize,
+        from: Pair,
+        grip: Pair,
+        dragging: bool,
+    },
+}
+
+/// How the map stands and how it is looked at.
 pub struct Map {
     /// The agent whose card is up, by id.
     pub chosen: Option<String>,
-    /// One tree of who spawned whom, in place of a frame for each host.
+    /// Who spawned whom alone, without a frame for each host.
     pub by_lead: bool,
-    /// How much each node says; none while the map picks whatever fits.
-    level: Option<Level>,
-    pan: (f32, f32),
-    /// The map sits in the middle of its room until the person moves it.
+    physics: Physics,
+    dots: Vec<Dot>,
+    links: Vec<Link>,
+    /// Each host with agents here, in the order the physics knows them by.
+    hosts: Vec<String>,
+    camera: Camera,
+    goal: Camera,
+    /// The whole map stays in view until the person moves it.
     fitted: bool,
-    /// Where the press that drags the map began, and where the map sat then.
-    drag: Option<(Point<Pixels>, (f32, f32))>,
-    /// How far a pinch or a ⌘-scroll has got towards the next level.
-    carry: f32,
-    room: Rc<Cell<(f32, f32)>>,
+    room: Pair,
+    measured: bool,
     origin: Rc<Cell<Point<Pixels>>>,
-    /// Where each node was last painted, so a press on one does not drag the map.
-    rects: Rc<RefCell<Vec<Bounds<Pixels>>>>,
-    drawn: Cell<Drawn>,
-    /// When the newest message heard was sent, and when it was heard here.
-    newest: u64,
-    heard: bool,
-    pulse: Option<Instant>,
+    press: Option<Press>,
+    /// The agent the pointer is on, by its place.
+    pointed: Option<usize>,
+    /// When it last moved on, while it is moving.
+    last: Option<Instant>,
+    /// When the newest message heard was sent.
+    newest: Option<u64>,
+    /// The rail's row for each agent, read afresh on every draw but those that only move things.
+    rows: RefCell<Vec<Option<AgentRow>>>,
+    only_moved: Cell<bool>,
 }
 
 impl Default for Map {
     fn default() -> Self {
+        let camera = Camera {
+            pan: (0., 0.),
+            zoom: 1.,
+        };
         Self {
             chosen: None,
             by_lead: false,
-            level: None,
-            pan: (0., 0.),
+            physics: Physics::default(),
+            dots: Vec::new(),
+            links: Vec::new(),
+            hosts: Vec::new(),
+            camera,
+            goal: camera,
             fitted: true,
-            drag: None,
-            carry: 0.,
-            room: Rc::new(Cell::new((0., 0.))),
+            room: (1100., 640.),
+            measured: false,
             origin: Rc::default(),
-            rects: Rc::default(),
-            drawn: Cell::default(),
-            newest: 0,
-            heard: false,
-            pulse: None,
+            press: None,
+            pointed: None,
+            last: None,
+            newest: None,
+            rows: RefCell::default(),
+            only_moved: Cell::new(false),
         }
     }
 }
 
 impl Map {
-    pub fn regroup(&mut self, by_lead: bool) {
+    pub fn regroup(&mut self, by_lead: bool, view: &SwarmSafetyView) {
         self.by_lead = by_lead;
         self.chosen = None;
+        self.physics.group(!by_lead);
+        self.tie(view);
         self.fit();
     }
 
-    /// Takes in a fresh view: a message newer than any heard runs along its line once.
+    /// Whether the agents are on more than one host, which is what a frame for each is for.
+    pub fn many_hosts(&self) -> bool {
+        self.hosts.len() > 1
+    }
+
+    /// Takes in a fresh view. Everyone stays where they are but those who come and go, and a
+    /// message newer than any heard runs along its line once.
     pub fn heard(&mut self, view: &SwarmSafetyView) {
-        let newest = (view.recent_messages.iter())
-            .map(|message| message.at_ms)
-            .max()
-            .unwrap_or(0);
-        if self.heard && newest > self.newest {
-            self.pulse = Some(Instant::now());
+        let first = self.dots.is_empty();
+        let mut agents: Vec<&SwarmAgentView> = view.agents.iter().collect();
+        agents.sort_by(|a, b| {
+            (a.created_at.cmp(&b.created_at)).then_with(|| a.agent_id.cmp(&b.agent_id))
+        });
+        let place = |id: &str| agents.iter().position(|agent| agent.agent_id == id);
+        let pointed = (self.pointed.and_then(|at| self.dots.get(at))).map(|dot| dot.id.clone());
+        let pressed = match &self.press {
+            Some(Press::Agent { at, .. }) => self.dots.get(*at).map(|dot| dot.id.clone()),
+            _ => None,
+        };
+        self.dots = (agents.iter())
+            .map(|agent| {
+                let leads = (agents.iter())
+                    .any(|other| other.parent_agent_id.as_deref() == Some(&agent.agent_id));
+                Dot {
+                    id: agent.agent_id.clone(),
+                    radius: match (agent.is_chief, leads) {
+                        (true, _) => 25.,
+                        (_, true) => 21.,
+                        _ => 17.,
+                    },
+                    lit: (self.dots.iter())
+                        .find(|dot| dot.id == agent.agent_id)
+                        .map_or(1., |dot| dot.lit),
+                }
+            })
+            .collect();
+        self.rows.get_mut().clear();
+        self.pointed = pointed.and_then(|id| place(&id));
+        if let Some(Press::Agent { at, .. }) = &mut self.press {
+            match pressed.and_then(|id| place(&id)) {
+                Some(now) => *at = now,
+                None => self.press = None,
+            }
         }
-        self.newest = self.newest.max(newest);
-        self.heard = true;
-        let gone = (self.chosen.as_ref())
-            .is_some_and(|id| !view.agents.iter().any(|agent| &agent.agent_id == id));
-        if gone {
+        self.hosts = (model::groups(view, false).into_iter())
+            .filter(|group| !group.agents.is_empty())
+            .map(|group| group.key)
+            .collect();
+        self.tie(view);
+        self.newest = (view.recent_messages.iter())
+            .map(|message| message.at_ms)
+            .chain(self.newest)
+            .max()
+            .or(Some(0));
+        if (self.chosen.as_deref()).is_some_and(|id| place(id).is_none()) {
             self.chosen = None;
         }
+        if first {
+            self.physics.settle();
+            self.goal = self.fitting();
+            self.camera = self.goal;
+        }
+    }
+
+    /// Ties the agents together as `view` has them, and hands what pulls to the physics.
+    fn tie(&mut self, view: &SwarmSafetyView) {
+        let agents: HashMap<&str, &SwarmAgentView> = (view.agents.iter())
+            .map(|agent| (agent.agent_id.as_str(), agent))
+            .collect();
+        let places: HashMap<&str, usize> = (self.dots.iter().enumerate())
+            .map(|(at, dot)| (dot.id.as_str(), at))
+            .collect();
+        let place = |id: &str| places.get(id).copied();
+        let lead_of = |id: &str| place(agents.get(id)?.parent_agent_id.as_deref()?);
+        let mut links = Vec::new();
+        let mut link = |tie, ends, strength, label, pulse| {
+            let lit = (self.links.iter())
+                .find(|link| link.tie == tie && link.ends == ends)
+                .map_or(1., |link| link.lit);
+            links.push(Link {
+                tie,
+                ends,
+                strength,
+                label,
+                pulse,
+                lit,
+            });
+        };
+        for (at, dot) in self.dots.iter().enumerate() {
+            if let Some(lead) = lead_of(&dot.id).filter(|lead| *lead != at) {
+                link(Tie::Spawned, (lead, at), 1., String::new(), None);
+            }
+        }
+        // The newest message between each two agents, the eight newest of those.
+        let mut messages: Vec<_> = view.recent_messages.iter().collect();
+        messages.sort_by_key(|message| std::cmp::Reverse(message.at_ms));
+        let mut pairs: Vec<(usize, usize)> = Vec::new();
+        for message in messages {
+            let (Some(from), Some(to)) =
+                (place(&message.from_agent_id), place(&message.to_agent_id))
+            else {
+                continue;
+            };
+            if from == to || pairs.contains(&(from, to)) || pairs.len() == 8 {
+                continue;
+            }
+            let fresh = self.newest.is_some_and(|newest| message.at_ms > newest);
+            let running = (self.links.iter())
+                .find(|link| link.tie == Tie::Message && link.ends == (from, to))
+                .and_then(|link| link.pulse);
+            let strength = (1. - pairs.len() as f32 * 0.09).max(0.4);
+            let pulse = fresh.then(motion::now).or(running);
+            link(Tie::Message, (from, to), strength, String::new(), pulse);
+            pairs.push((from, to));
+        }
+        for clash in &view.clashes {
+            if let (Some(a), Some(b)) = (place(&clash.agent_a), place(&clash.agent_b)) {
+                link(Tie::Clash, (a, b), 1., model::clash_label(clash), None);
+            }
+        }
+
+        let host_of = |at: usize| {
+            (self.dots.get(at))
+                .and_then(|dot| agents.get(dot.id.as_str()))
+                .and_then(|agent| self.hosts.iter().position(|host| *host == agent.host_id))
+                .unwrap_or(0)
+        };
+        let leads = |at: usize| {
+            (links.iter())
+                .filter(|link| link.tie == Tie::Spawned && link.ends.0 == at)
+                .count()
+        };
+        let mut pulls: Vec<Pull> = Vec::new();
+        for link in &links {
+            let (a, b) = link.ends;
+            // Two agents tied more than once are pulled once, by the closest of their ties.
+            if (pulls.iter()).any(|pull| pull.ends == (a, b) || pull.ends == (b, a)) {
+                continue;
+            }
+            let apart = !self.by_lead && host_of(a) != host_of(b);
+            pulls.push(Pull {
+                ends: (a, b),
+                rest: match (link.tie, leads(b) > 0) {
+                    (Tie::Spawned, true) => 230.,
+                    (Tie::Spawned, false) => 170.,
+                    _ => 240.,
+                },
+                strength: match (link.tie, apart) {
+                    (Tie::Spawned, false) => 1.,
+                    (_, true) => 0.05,
+                    _ => 0.12,
+                },
+            });
+        }
+        let nodes = (self.dots.iter().enumerate())
+            .map(|(at, dot)| Node {
+                id: dot.id.clone(),
+                lead: lead_of(&dot.id).filter(|lead| *lead != at),
+                host: host_of(at),
+                half: (HALF_WIDE, dot.radius + 31.),
+                mass: 1. + leads(at) as f32 * 0.15,
+            })
+            .collect();
+        self.links = links;
+        self.physics.set(nodes, pulls, self.hosts.len());
     }
 
     fn fit(&mut self) {
-        self.level = None;
         self.fitted = true;
-        self.carry = 0.;
+        self.goal = self.fitting();
     }
 
-    /// The room the map was last painted in, or a likely one before its first paint.
-    fn room(&self) -> (f32, f32) {
-        match self.room.get() {
-            (wide, tall) if wide > 0. && tall > 0. => (wide, tall),
-            _ => (1100., 640.),
-        }
-    }
-
-    /// Shows `level`, keeping what is under `around` (or the middle of the room) where it is.
-    fn show(&mut self, level: Level, around: Option<Point<Pixels>>, view: &SwarmSafetyView) {
-        let drawn = self.drawn.get();
-        let room = self.room();
-        let origin = self.origin.get();
-        let around = match around {
-            Some(at) => (f32::from(at.x - origin.x), f32::from(at.y - origin.y)),
-            None => (room.0 / 2., (room.1 - CONTROLS) / 2.),
-        };
-        let next = lay(view, level, self.by_lead, room);
-        let share = |at: f32, pan: f32, size: f32| match size > 0. {
-            true => ((at - pan) / size).clamp(0., 1.),
-            false => 0.5,
-        };
-        self.pan = (
-            around.0 - share(around.0, drawn.pan.0, drawn.wide) * next.wide,
-            around.1 - share(around.1, drawn.pan.1, drawn.tall) * next.tall,
+    /// The view that shows the whole map in the middle of its room.
+    fn fitting(&self) -> Camera {
+        let all = self.extent();
+        let (wide, tall) = (
+            (self.room.0 - 2. * MARGIN).max(1.),
+            (self.room.1 - CONTROLS - 2. * MARGIN).max(1.),
         );
-        self.level = Some(level);
-        self.fitted = false;
+        let zoom = (wide / all.w.max(1.))
+            .min(tall / all.h.max(1.))
+            .clamp(ZOOM.0, FIT_CLOSEST);
+        Camera {
+            pan: (
+                self.room.0 / 2. - (all.x + all.w / 2.) * zoom,
+                (self.room.1 - CONTROLS) / 2. - (all.y + all.h / 2.) * zoom,
+            ),
+            zoom,
+        }
     }
 
-    /// Adds `amount` of a pinch towards the next level, and steps once it is enough.
-    fn zoom(&mut self, amount: f32, around: Point<Pixels>, view: &SwarmSafetyView) -> bool {
-        self.carry += amount;
-        let by = match self.carry {
-            carry if carry >= 0.3 => 1,
-            carry if carry <= -0.3 => -1,
-            _ => return false,
+    /// The box round everything on the map.
+    fn extent(&self) -> Rect {
+        let nodes = (self.dots.iter().enumerate()).map(|(at, dot)| {
+            let (x, y) = self.physics.at(at);
+            let half = dot.radius + 31.;
+            Rect {
+                x: x - HALF_WIDE,
+                y: y - half,
+                w: 2. * HALF_WIDE,
+                h: 2. * half,
+            }
+        });
+        let frames = (0..self.hosts.len()).filter_map(|host| self.frame(host));
+        (nodes.chain(frames)).reduce(Rect::with).unwrap_or_default()
+    }
+
+    /// The frame round host `host`'s agents, with room over them for its name.
+    fn frame(&self, host: usize) -> Option<Rect> {
+        let frame = (self.physics.framed())
+            .then(|| self.physics.frame(host))
+            .flatten()?;
+        Some(Rect {
+            x: frame.middle.0 - frame.half.0 - PAD,
+            y: frame.middle.1 - frame.half.1 - HEAD,
+            w: 2. * (frame.half.0 + PAD),
+            h: 2. * frame.half.1 + HEAD + PAD,
+        })
+    }
+
+    /// The middle of the disc of the agent at `at`, on the map.
+    fn disc(&self, at: usize) -> Pair {
+        let (x, y) = self.physics.at(at);
+        (x, y - RISE)
+    }
+
+    /// The agent under `at` in the room: on its disc, else on its name.
+    fn under(&self, at: Pair) -> Option<usize> {
+        let on_disc = (self.dots.iter().enumerate()).rev().find(|(place, dot)| {
+            let (x, y) = self.camera.on(self.disc(*place));
+            (at.0 - x).hypot(at.1 - y) <= (dot.radius * self.camera.zoom).max(7.) + 3.
+        });
+        let on_name = || {
+            (self.dots.iter().enumerate()).rev().find(|(place, dot)| {
+                let words = Words::at(self.camera.zoom, dot, false);
+                let (x, y) = self.camera.on(self.disc(*place));
+                let top = y + dot.radius * self.camera.zoom;
+                words.name
+                    && (at.0 - x).abs() <= words.wide * 0.4
+                    && (top..top + words.tall()).contains(&at.1)
+            })
         };
-        self.carry = 0.;
-        let now = self.drawn.get().level;
-        let next = now.step(by);
-        if next == now {
-            return false;
-        }
-        self.show(next, Some(around), view);
-        true
+        on_disc.or_else(on_name).map(|(place, _)| place)
     }
 
-    /// Lets go of the middle of the room: from here the map stays where the person put it.
-    fn hold(&mut self) {
-        let drawn = self.drawn.get();
-        if self.fitted {
-            self.pan = drawn.pan;
-            self.fitted = false;
+    /// The agent the rest of the map makes way for: the one in hand, else the one pointed at.
+    fn lens(&self) -> Option<usize> {
+        match &self.press {
+            Some(Press::Agent { at, .. }) => Some(*at),
+            Some(Press::Ground(..)) => None,
+            None => self.pointed,
         }
-        self.level.get_or_insert(drawn.level);
+    }
+
+    fn dot_goal(&self, at: usize) -> f32 {
+        let Some(lens) = self.lens() else {
+            return 1.;
+        };
+        let tied =
+            (self.links.iter()).any(|link| link.ends == (lens, at) || link.ends == (at, lens));
+        match lens == at || tied {
+            true => 1.,
+            false => 0.,
+        }
+    }
+
+    fn link_goal(&self, link: &Link) -> f32 {
+        match self.lens() {
+            Some(lens) if link.ends.0 != lens && link.ends.1 != lens => 0.,
+            _ => 1.,
+        }
+    }
+
+    /// Whether anything on the map is on its way somewhere.
+    fn moving(&self) -> bool {
+        self.physics.awake()
+            || self.camera != self.goal
+            || (self.dots.iter().enumerate()).any(|(at, dot)| dot.lit != self.dot_goal(at))
+            || (self.links.iter())
+                .any(|link| link.pulse.is_some() || link.lit != self.link_goal(link))
+    }
+
+    /// Moves everything on to `now`, or straight to where it is going while the person asked for
+    /// less motion.
+    fn tick(&mut self, now: Instant, still: bool) {
+        let seconds = (self.last).map_or(1. / 60., |last| {
+            now.saturating_duration_since(last).as_secs_f32().min(0.1)
+        });
+        let in_hand = matches!(self.press, Some(Press::Agent { dragging: true, .. }));
+        match still && !in_hand {
+            true => self.physics.settle(),
+            false => self.physics.advance(seconds),
+        }
+        if self.fitted {
+            self.goal = self.fitting();
+        }
+        let share = |over: f32| match still {
+            true => 1.,
+            false => 1. - (-seconds / over).exp(),
+        };
+        self.camera = self.camera.towards(self.goal, share(GLIDE));
+        let fade = |lit: f32, goal: f32| {
+            let next = lit + (goal - lit) * share(FADE);
+            match (next - goal).abs() < 0.02 {
+                true => goal,
+                false => next,
+            }
+        };
+        let lit: Vec<f32> = (self.dots.iter().enumerate())
+            .map(|(at, dot)| fade(dot.lit, self.dot_goal(at)))
+            .collect();
+        for (dot, lit) in self.dots.iter_mut().zip(lit) {
+            dot.lit = lit;
+        }
+        let lit: Vec<f32> = (self.links.iter())
+            .map(|link| fade(link.lit, self.link_goal(link)))
+            .collect();
+        for (link, lit) in self.links.iter_mut().zip(lit) {
+            link.lit = lit;
+            let running = |began: &Instant| {
+                !still && now.saturating_duration_since(*began).as_secs_f32() < PULSE
+            };
+            link.pulse = link.pulse.filter(running);
+        }
+        self.last = self.moving().then_some(now);
+        // The last draw of a move reads the rows afresh, in case one changed on the way.
+        self.only_moved.set(self.last.is_some());
+    }
+
+    /// Takes in the room the map has, once it is painted there.
+    fn fill(&mut self, room: Pair) {
+        let first = !self.measured;
+        self.measured = true;
+        let by = ((room.0 - self.room.0) / 2., (room.1 - self.room.1) / 2.);
+        self.room = room;
+        self.physics.spread(room.0 / room.1.max(1.));
+        if first {
+            self.physics.settle();
+        }
+        match self.fitted {
+            true => self.goal = self.fitting(),
+            false => {
+                self.goal.pan = (self.goal.pan.0 + by.0, self.goal.pan.1 + by.1);
+            }
+        }
+        self.camera = self.goal;
+    }
+
+    /// Lets go of the whole map: from here it stays where the person put it.
+    fn take_hold(&mut self) {
+        if self.fitted {
+            self.fitted = false;
+            self.goal = self.camera;
+        }
+    }
+
+    fn zoom(&mut self, factor: f32, at: Pair) {
+        self.take_hold();
+        self.goal = self.keep(self.goal.closer(factor, at));
+    }
+
+    /// `camera` with some of the map still in the room, however far it is moved.
+    fn keep(&self, mut camera: Camera) -> Camera {
+        let all = camera.rect(self.extent());
+        let (x, y) = (
+            all.x.clamp(80. - all.w, self.room.0 - 80.),
+            all.y.clamp(60. - all.h, self.room.1 - CONTROLS - 60.),
+        );
+        camera.pan = (camera.pan.0 + x - all.x, camera.pan.1 + y - all.y);
+        camera
+    }
+
+    fn pressed(&mut self, at: Pair) {
+        self.press = Some(match self.under(at) {
+            Some(place) => {
+                let (x, y) = self.physics.at(place);
+                let world = self.camera.world(at);
+                Press::Agent {
+                    at: place,
+                    from: at,
+                    grip: (world.0 - x, world.1 - y),
+                    dragging: false,
+                }
+            }
+            None => {
+                self.chosen = None;
+                // A pan starts from what is on screen, not from where a zoom was still going.
+                self.goal = self.camera;
+                Press::Ground(at, self.camera.pan)
+            }
+        });
+    }
+
+    /// Follows the pointer to `at`, and says whether that changed anything to draw.
+    fn moved(&mut self, at: Pair, down: bool, over: bool) -> bool {
+        if self.press.is_some() && !down {
+            self.released();
+            return true;
+        }
+        match &mut self.press {
+            None => {
+                let pointed = over.then(|| self.under(at)).flatten();
+                std::mem::replace(&mut self.pointed, pointed) != pointed
+            }
+            Some(Press::Ground(from, pan)) => {
+                let to = (pan.0 + at.0 - from.0, pan.1 + at.1 - from.1);
+                self.fitted = false;
+                self.goal = self.keep(Camera {
+                    pan: to,
+                    ..self.goal
+                });
+                self.camera = self.goal;
+                true
+            }
+            Some(Press::Agent {
+                at: place,
+                from,
+                grip,
+                dragging,
+            }) => {
+                if !*dragging && (at.0 - from.0).hypot(at.1 - from.1) < SLIP {
+                    return false;
+                }
+                *dragging = true;
+                let (place, grip) = (*place, *grip);
+                self.take_hold();
+                self.chosen = None;
+                let to = self.camera.world(at);
+                self.physics.hold(place, (to.0 - grip.0, to.1 - grip.1));
+                true
+            }
+        }
+    }
+
+    /// Lets go of what was pressed, and gives the agent that was clicked rather than dragged.
+    fn released(&mut self) -> Option<String> {
+        self.physics.let_go();
+        match self.press.take()? {
+            Press::Agent {
+                at,
+                dragging: false,
+                ..
+            } => self.dots.get(at).map(|dot| dot.id.clone()),
+            _ => None,
+        }
     }
 }
 
@@ -242,16 +692,21 @@ impl Rect {
         self.y + self.h
     }
 
-    fn mid_y(self) -> f32 {
-        self.y + self.h / 2.
+    fn with(self, other: Rect) -> Rect {
+        let (x, y) = (self.x.min(other.x), self.y.min(other.y));
+        Rect {
+            x,
+            y,
+            w: self.right().max(other.right()) - x,
+            h: self.bottom().max(other.bottom()) - y,
+        }
     }
 
-    fn moved(self, by: (f32, f32)) -> Rect {
-        Rect {
-            x: self.x + by.0,
-            y: self.y + by.1,
-            ..self
-        }
+    fn holds(self, other: Rect) -> bool {
+        self.x <= other.x
+            && self.y <= other.y
+            && self.right() >= other.right()
+            && self.bottom() >= other.bottom()
     }
 
     fn meets(self, other: Rect) -> bool {
@@ -269,236 +724,88 @@ impl Rect {
     }
 }
 
-struct Spot<'a> {
-    agent: &'a SwarmAgentView,
-    rect: Rect,
-}
-
-struct Frame<'a> {
-    name: String,
-    host: Option<&'a SwarmHostView>,
-    agents: usize,
-    rect: Rect,
-}
-
-#[derive(Default)]
-struct Laid<'a> {
-    spots: Vec<Spot<'a>>,
-    frames: Vec<Frame<'a>>,
+/// What is said under an agent's disc at one zoom. Names hold a size to be read at while the map
+/// shrinks, and say less rather than run into each other.
+#[derive(Clone, Copy)]
+struct Words {
+    name: bool,
+    title: bool,
+    line: bool,
+    /// The size of the name; what is under it is a little smaller.
+    size: f32,
     wide: f32,
-    tall: f32,
 }
 
-/// One lead with everyone under it: each agent's place in `agents`, how deep it hangs and how
-/// far down it sits.
-#[derive(Default)]
-struct Tree {
-    nodes: Vec<(usize, usize, f32)>,
-    deep: usize,
-    tall: f32,
-}
-
-fn place(
-    at: usize,
-    depth: usize,
-    kids: &[Vec<usize>],
-    placed: &mut [bool],
-    next: &mut f32,
-    row: f32,
-    tree: &mut Tree,
-) -> f32 {
-    if let Some(seen) = placed.get_mut(at) {
-        *seen = true;
-    }
-    let mut below = Vec::new();
-    for &kid in kids.get(at).into_iter().flatten() {
-        if placed.get(kid) == Some(&false) {
-            below.push(place(kid, depth + 1, kids, placed, next, row, tree));
+impl Words {
+    fn at(zoom: f32, dot: &Dot, lens: bool) -> Words {
+        // Half sizes only, so a zoom does not draw every letter afresh on every frame.
+        let size = ((TEXT_XS * zoom * 2.).round() / 2.).clamp(TEXT_3XS_H, 14.);
+        Words {
+            name: lens || zoom >= 0.5 || dot.radius > 17.,
+            title: lens || zoom >= 0.7,
+            line: lens || zoom >= 1.3,
+            size,
+            wide: (2. * HALF_WIDE * zoom - 8.).clamp(76., 260.),
         }
     }
-    let y = match (below.first(), below.last()) {
-        (Some(first), Some(last)) => (first + last) / 2.,
-        _ => {
-            let y = *next;
-            *next += row;
-            y
-        }
-    };
-    tree.deep = tree.deep.max(depth);
-    tree.nodes.push((at, depth, y));
-    y
-}
 
-/// `agents` as trees of who spawned whom. A lead outside `agents` leaves its worker a root.
-fn forest(agents: &[&SwarmAgentView], row: f32, gap: f32) -> Vec<Tree> {
-    let at_of = |id: &str| agents.iter().position(|agent| agent.agent_id == id);
-    let mut kids = vec![Vec::new(); agents.len()];
-    let mut roots = Vec::new();
-    for (at, agent) in agents.iter().enumerate() {
-        let lead = (agent.parent_agent_id.as_deref()).and_then(at_of);
-        match lead
-            .filter(|lead| *lead != at)
-            .and_then(|lead| kids.get_mut(lead))
-        {
-            Some(under) => under.push(at),
-            None => roots.push(at),
-        }
+    fn small(self) -> f32 {
+        (self.size - 1.).max(TEXT_3XS)
     }
-    let mut placed = vec![false; agents.len()];
-    let mut trees = Vec::new();
-    // Agents that lead each other in a ring have no root: each one left starts its own tree.
-    for root in roots.into_iter().chain(0..agents.len()) {
-        if placed.get(root) != Some(&false) {
-            continue;
-        }
-        let mut tree = Tree::default();
-        let mut next = 0.;
-        place(root, 0, &kids, &mut placed, &mut next, row + gap, &mut tree);
-        tree.tall = next - gap;
-        trees.push(tree);
+
+    fn tall(self) -> f32 {
+        let lines = [self.name, self.title, self.line];
+        6. + lines.iter().filter(|line| **line).count() as f32 * (self.size + 3.)
     }
-    trees
 }
 
-/// Where everything sits at `level`: trees in columns inside each host's frame, frames in rows
-/// as wide as `room`.
-fn lay(view: &SwarmSafetyView, level: Level, by_lead: bool, room: (f32, f32)) -> Laid<'_> {
-    let (node_w, node_h) = level.node();
-    let (gap_x, gap_y) = level.gap();
-    let bands: Vec<(String, Option<&SwarmHostView>, Vec<&SwarmAgentView>)> = match by_lead {
-        true => {
-            let mut all: Vec<&SwarmAgentView> = (model::groups(view, false).into_iter())
-                .flat_map(|group| group.agents)
-                .collect();
-            all.sort_by_key(|agent| (!agent.is_chief, agent.created_at));
-            vec![(String::new(), None, all)]
+/// What a line stops at: an agent's disc, or its name where the line would run through that.
+#[derive(Clone, Copy)]
+struct End {
+    centre: Pair,
+    radius: f32,
+    /// Half the width of the name under the disc, and how far down it reaches.
+    name: Pair,
+}
+
+impl End {
+    /// Where a line leaving for `to` starts.
+    fn edge(self, to: Pair) -> Pair {
+        let (dx, dy) = (to.0 - self.centre.0, to.1 - self.centre.1);
+        let far = dx.hypot(dy).max(0.01);
+        let (ux, uy) = (dx / far, dy / far);
+        let mut out = self.radius;
+        if uy > 0. && self.name.1 > self.radius {
+            let enters = self.radius / uy;
+            let leaves = (self.name.1 / uy).min(self.name.0 / ux.abs().max(0.001));
+            // A line that only grazes the name moves back a little, so none jumps in a drag.
+            let through = ((leaves - enters) / 12.).clamp(0., 1.);
+            out += (leaves - self.radius).max(0.) * through;
         }
-        false => (model::groups(view, false).into_iter())
-            .filter(|group| !group.agents.is_empty())
-            .map(|group| (group.name, group.host, group.agents))
-            .collect(),
-    };
-    let mut laid = Laid::default();
-    let (mut x, mut y, mut shelf) = (0f32, 0f32, 0f32);
-    let wide_room = (room.0 - 2. * MARGIN).max(node_w);
-    for (name, host, agents) in bands {
-        let trees = forest(&agents, node_h, gap_y);
-        let tallest = trees.iter().map(|tree| tree.tall).fold(0., f32::max);
-        let column = match by_lead {
-            true => (room.1 - CONTROLS - 2. * MARGIN).max(tallest),
-            false => (7. * (node_h + gap_y) - gap_y).max(tallest),
-        };
-        let (inset_x, inset_y) = match by_lead {
-            true => (0., 0.),
-            false => (PAD, HEAD),
-        };
-        let mut local: Vec<(usize, Rect)> = Vec::new();
-        let (mut left, mut top, mut column_wide, mut content_tall) = (0f32, 0f32, 0f32, 0f32);
-        for tree in &trees {
-            if top > 0. && top + tree.tall > column {
-                left += column_wide + gap_x;
-                top = 0.;
-                column_wide = 0.;
-            }
-            for &(at, depth, down) in &tree.nodes {
-                let rect = Rect {
-                    x: inset_x + left + depth as f32 * (node_w + gap_x),
-                    y: inset_y + top + down,
-                    w: node_w,
-                    h: node_h,
-                };
-                local.push((at, rect));
-            }
-            let tree_wide = (tree.deep + 1) as f32 * node_w + tree.deep as f32 * gap_x;
-            column_wide = column_wide.max(tree_wide);
-            content_tall = content_tall.max(top + tree.tall);
-            top += tree.tall + gap_y;
-        }
-        let content_wide = left + column_wide;
-        let (wide, tall) = match by_lead {
-            true => (content_wide, content_tall),
-            false => (content_wide + 2. * PAD, HEAD + content_tall + PAD),
-        };
-        if x > 0. && x + wide > wide_room {
-            x = 0.;
-            y += shelf + BETWEEN;
-            shelf = 0.;
-        }
-        if !by_lead {
-            laid.frames.push(Frame {
-                name,
-                host,
-                agents: agents.len(),
-                rect: Rect {
-                    x,
-                    y,
-                    w: wide,
-                    h: tall,
-                },
-            });
-        }
-        local.sort_by_key(|(at, _)| *at);
-        laid.spots
-            .extend(local.into_iter().filter_map(|(at, rect)| {
-                Some(Spot {
-                    agent: agents.get(at).copied()?,
-                    rect: rect.moved((x, y)),
-                })
-            }));
-        laid.wide = laid.wide.max(x + wide);
-        laid.tall = laid.tall.max(y + tall);
-        x += wide + BETWEEN;
-        shelf = shelf.max(tall);
+        let out = out.min(far);
+        (self.centre.0 + ux * out, self.centre.1 + uy * out)
     }
-    laid
 }
 
-/// The most a node can say with the whole map still in the room.
-fn fitting(view: &SwarmSafetyView, by_lead: bool, room: (f32, f32)) -> Level {
-    (Level::ALL.into_iter().rev())
-        .find(|level| {
-            let laid = lay(view, *level, by_lead, room);
-            laid.wide <= room.0 - 2. * MARGIN && laid.tall <= room.1 - CONTROLS - 2. * MARGIN
-        })
-        .unwrap_or(Level::Overview)
-}
-
-/// A line from one node to another: where it starts, the two points it bends by, where it ends.
+/// A line from one agent to another: where it starts, the two points it bends by, where it ends.
 #[derive(Clone, Copy)]
 struct Curve([(f32, f32); 4]);
 
 impl Curve {
-    /// From `a` to `b`, leaving and arriving `shift` under the middle of their sides so lines
-    /// of different kinds between the same two nodes do not hide each other. `gap` is the room
-    /// between two columns.
-    fn between(a: Rect, b: Rect, shift: f32, gap: f32) -> Curve {
-        let (from_y, to_y) = (a.mid_y() + shift, b.mid_y() + shift);
-        if b.x >= a.right() {
-            let reach = ((b.x - a.right()) / 2.).max(18.);
-            Curve([
-                (a.right(), from_y),
-                (a.right() + reach, from_y),
-                (b.x - reach, to_y),
-                (b.x, to_y),
-            ])
-        } else if a.x >= b.right() {
-            let reach = ((a.x - b.right()) / 2.).max(18.);
-            Curve([
-                (a.x, from_y),
-                (a.x - reach, from_y),
-                (b.right() + reach, to_y),
-                (b.right(), to_y),
-            ])
-        } else {
-            // One above the other: the line bows out to the middle of the room beside them.
-            let out = a.right().max(b.right()) + gap * 2. / 3.;
-            Curve([
-                (a.right(), from_y),
-                (out, from_y),
-                (out, to_y),
-                (b.right(), to_y),
-            ])
-        }
+    /// From the edge of `a` to the edge of `b`, bowed `bow` to its left so two lines between the
+    /// same two agents do not hide each other.
+    fn between(a: End, b: End, bow: f32) -> Curve {
+        let ((ax, ay), (bx, by)) = (a.centre, b.centre);
+        let far = (bx - ax).hypot(by - ay).max(0.01);
+        let (ux, uy) = ((bx - ax) / far, (by - ay) / far);
+        let bend = |along: f32| {
+            (
+                ax + (bx - ax) * along + uy * bow,
+                ay + (by - ay) * along - ux * bow,
+            )
+        };
+        let (one, two) = (bend(1. / 3.), bend(2. / 3.));
+        Curve([a.edge(one), one, two, b.edge(two)])
     }
 
     fn at(self, t: f32) -> (f32, f32) {
@@ -550,209 +857,285 @@ impl Curve {
     }
 }
 
-/// What the map paints under its nodes.
-struct Lines {
-    pan: (f32, f32),
-    spawned: Vec<Curve>,
-    /// Each message's line and how strongly it shows, the newest first.
-    said: Vec<(Curve, f32)>,
-    clashes: Vec<Curve>,
+/// One line as it is painted.
+struct Drawn {
+    curve: Curve,
+    width: f32,
+    dashes: Option<[f32; 2]>,
+    arrow: bool,
+    ink: Hsla,
     pulse: Option<Instant>,
-    dots: Hsla,
-    spawn_ink: Hsla,
-    said_ink: Hsla,
-    clash_ink: Hsla,
 }
 
-impl Lines {
-    fn paint(&self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
+/// What the map paints under its agents.
+struct Ground {
+    pan: Pair,
+    grid: f32,
+    dots: Hsla,
+    lines: Vec<Drawn>,
+}
+
+impl Ground {
+    fn paint(&self, bounds: Bounds<Pixels>, window: &mut Window) {
         let origin = bounds.origin;
         crate::diagram::paint_dot_grid(
             bounds,
             bounds,
             point(self.pan.0, self.pan.1),
-            24.,
+            self.grid,
             self.dots,
             window,
         );
-        for curve in &self.spawned {
-            curve.stroke(origin, 1.2, None, self.spawn_ink, window);
+        for line in &self.lines {
+            (line.curve).stroke(origin, line.width, line.dashes, line.ink, window);
+            if line.arrow {
+                line.curve.head(origin, line.ink, window);
+            }
         }
-        for curve in &self.clashes {
-            curve.stroke(origin, 1.5, Some([5., 5.]), self.clash_ink, window);
-        }
-        for (curve, strength) in self.said.iter().rev() {
-            let ink = self.said_ink.opacity(*strength);
-            curve.stroke(origin, 1.8, Some([3., 7.]), ink, window);
-            curve.head(origin, ink, window);
-        }
-        let running = (self.pulse)
-            .map(|began| began.elapsed().as_secs_f32() / PULSE)
-            .filter(|done| *done < 1. && !cx.reduce_motion());
-        if let Some((done, (curve, _))) = running.zip(self.said.first()) {
-            let eased = 1. - (1. - done).powi(3);
-            let (x, y) = curve.at(eased);
-            let dot = Bounds::new(origin + point(px(x - 4.), px(y - 4.)), size(px(8.), px(8.)));
-            window.paint_quad(gpui_kit::fill(dot, self.said_ink).corner_radii(px(4.)));
-            window.request_animation_frame();
+        for line in &self.lines {
+            let Some(began) = line.pulse else {
+                continue;
+            };
+            let since = motion::now().saturating_duration_since(began).as_secs_f32();
+            let done = 1. - (1. - (since / PULSE).min(1.)).powi(3);
+            for (behind, size_px, strength) in [(0.1, 4., 0.3), (0.05, 5.5, 0.55), (0., 7., 1.)] {
+                let (x, y) = line.curve.at((done - behind).max(0.));
+                let half = size_px / 2.;
+                let dot = Bounds::new(
+                    origin + point(px(x - half), px(y - half)),
+                    size(px(size_px), px(size_px)),
+                );
+                let ink = line.ink.opacity(strength);
+                window.paint_quad(gpui_kit::fill(dot, ink).corner_radii(px(half)));
+            }
         }
     }
+}
+
+/// How `map` draws each of its lines, with the ones under everything first.
+fn lines(map: &Map, agents: &[Option<&SwarmAgentView>], t: &Tokens) -> Vec<Drawn> {
+    let zoom = map.camera.zoom;
+    let lens = map.lens();
+    let end = |at: usize, gap: f32| {
+        let radius = map.dots.get(at).map_or(0., |dot| dot.radius) * zoom;
+        let name = (map.dots.get(at).zip(agents.get(at).copied().flatten()))
+            .map(|(dot, agent)| (Words::at(zoom, dot, false), agent))
+            .filter(|(words, _)| words.name)
+            .map_or((0., 0.), |(words, agent)| {
+                let half = |said: &str, size: f32| said.chars().count() as f32 * size * 0.29;
+                let title = model::title(agent);
+                let half = match model::handle(agent) {
+                    Some(name) if words.title => {
+                        half(&name, words.size).max(half(&title, words.small()))
+                    }
+                    Some(name) => half(&name, words.size),
+                    None => half(&title, words.size),
+                } + 5.;
+                (half.min(words.wide / 2.), radius + words.tall() + 6.)
+            });
+        End {
+            centre: map.camera.on(map.disc(at)),
+            radius: radius + gap,
+            name,
+        }
+    };
+    let mut lines: Vec<Drawn> = (map.links.iter())
+        .map(|link| {
+            let (a, b) = link.ends;
+            let shown = DIMMED_LINE + (1. - DIMMED_LINE) * link.lit;
+            let at_work = agents.get(b).copied().flatten().is_some_and(|agent| {
+                matches!(
+                    agent.state,
+                    SwarmAgentState::Working | SwarmAgentState::Starting
+                )
+            });
+            let near = lens.is_some() && link.lit > 0.5;
+            let (bow, width, dashes, ink) = match link.tie {
+                Tie::Spawned => (
+                    0.,
+                    if near { 1.8 } else { 1.2 },
+                    None,
+                    match (at_work, near) {
+                        (true, true) => t.live,
+                        (true, false) => t.live.opacity(0.55),
+                        (false, true) => t.text_secondary,
+                        (false, false) => theme::mix(t.border_strong, t.text_tertiary, 0.35),
+                    },
+                ),
+                Tie::Message => (
+                    26. * zoom,
+                    if near { 2. } else { 1.5 },
+                    None,
+                    t.accent.opacity(link.strength),
+                ),
+                Tie::Clash => (-26. * zoom, 1.5, Some([5., 5.]), t.danger),
+            };
+            let arrow = link.tie == Tie::Message;
+            Drawn {
+                curve: Curve::between(end(a, 3.), end(b, if arrow { 6. } else { 3. }), bow),
+                width,
+                dashes,
+                arrow,
+                ink: ink.opacity(shown),
+                pulse: link.pulse,
+            }
+        })
+        .collect();
+    lines.sort_by_key(|line| (line.arrow, line.dashes.is_some()));
+    lines
 }
 
 pub fn map(bench: &Workbench, view: &SwarmSafetyView, cx: &mut Context<Workbench>) -> AnyElement {
     let t = Tokens::get(cx).clone();
     let map = &bench.swarm.map;
-    let room = map.room();
-    let level = (map.level).unwrap_or_else(|| fitting(view, map.by_lead, room));
-    let laid = lay(view, level, map.by_lead, room);
-    let pan = match map.fitted {
-        true => (
-            ((room.0 - laid.wide) / 2.).max(MARGIN),
-            ((room.1 - CONTROLS - laid.tall) / 2.).max(MARGIN),
-        ),
-        // Some of the map always stays in the room, however far it is dragged.
-        false => (
-            map.pan.0.clamp(80. - laid.wide, room.0 - 80.),
-            map.pan.1.clamp(40. - laid.tall, room.1 - 40.),
-        ),
-    };
-    map.drawn.set(Drawn {
-        level,
-        pan,
-        wide: laid.wide,
-        tall: laid.tall,
-    });
-    let seen = Rect {
-        x: 0.,
-        y: 0.,
-        w: room.0,
-        h: room.1,
-    };
-    let rect_of = |id: &str| {
-        (laid.spots.iter())
-            .find(|spot| spot.agent.agent_id == id)
-            .map(|spot| spot.rect.moved(pan))
-    };
-
-    let gap = level.gap().0;
-    let spawned = (laid.spots.iter())
-        .filter_map(|spot| {
-            let lead = rect_of(spot.agent.parent_agent_id.as_deref()?)?;
-            Some(Curve::between(lead, spot.rect.moved(pan), 0., gap))
-        })
-        .collect();
-    // The newest message between each two agents, the eight newest of those.
-    let mut messages: Vec<_> = view.recent_messages.iter().collect();
-    messages.sort_by_key(|message| std::cmp::Reverse(message.at_ms));
-    let mut pairs: Vec<(&str, &str)> = Vec::new();
-    let mut said = Vec::new();
-    for message in messages {
-        let pair = (message.from_agent_id.as_str(), message.to_agent_id.as_str());
-        if pairs.contains(&pair) || pairs.len() == 8 {
-            continue;
-        }
-        let (Some(from), Some(to)) = (rect_of(pair.0), rect_of(pair.1)) else {
-            continue;
-        };
-        said.push((
-            Curve::between(from, to, 6., gap),
-            (1. - pairs.len() as f32 * 0.09).max(0.4),
-        ));
-        pairs.push(pair);
+    let (camera, room) = (map.camera, map.room);
+    if !map.only_moved.take() || map.rows.borrow().len() != map.dots.len() {
+        *map.rows.borrow_mut() = (map.dots.iter())
+            .map(|dot| bench.agent_by_id(&dot.id))
+            .collect();
     }
-    let clashes: Vec<(Curve, String)> = (view.clashes.iter())
-        .filter_map(|clash| {
-            let (a, b) = (rect_of(&clash.agent_a)?, rect_of(&clash.agent_b)?);
-            Some((Curve::between(a, b, -6., gap), model::clash_label(clash)))
-        })
+    let by_id: HashMap<&str, &SwarmAgentView> = (view.agents.iter())
+        .map(|agent| (agent.agent_id.as_str(), agent))
         .collect();
-    let lines = Lines {
-        pan,
-        spawned,
-        said,
-        clashes: clashes.iter().map(|(curve, _)| *curve).collect(),
-        pulse: map.pulse,
-        dots: t.line_soft,
-        spawn_ink: t.border_strong,
-        said_ink: t.accent,
-        clash_ink: t.danger,
-    };
+    let agents: Vec<Option<&SwarmAgentView>> = (map.dots.iter())
+        .map(|dot| by_id.get(dot.id.as_str()).copied())
+        .collect();
 
-    let node_rects: Vec<Rect> = laid.spots.iter().map(|spot| spot.rect.moved(pan)).collect();
-    let (room_cell, origin_cell, rects) = (map.room.clone(), map.origin.clone(), map.rects.clone());
-    let dragging = map.drag.is_some();
+    let ground = Ground {
+        pan: camera.pan,
+        grid: 26. * camera.zoom,
+        dots: t.line_soft,
+        lines: lines(map, &agents, &t),
+    };
+    let moving = map.moving();
+    let cursor = match (&map.press, map.pointed) {
+        (Some(Press::Ground(..)), _) | (Some(Press::Agent { dragging: true, .. }), _) => {
+            Some(CursorStyle::ClosedHand)
+        }
+        (Some(_), _) | (None, Some(_)) => Some(CursorStyle::PointingHand),
+        (None, None) => None,
+    };
+    let origin = map.origin.clone();
     let this = cx.entity().downgrade();
     let ground = canvas(
-        move |bounds, window, cx| {
-            let now = (f32::from(bounds.size.width), f32::from(bounds.size.height));
-            if room_cell.replace(now) != now {
-                ui::redraw_after_paint(window, cx);
+        {
+            let this = this.clone();
+            let measured = map.measured;
+            move |bounds, window, cx| {
+                let now = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+                origin.set(bounds.origin);
+                if !measured || now != room {
+                    window.defer(cx, move |_, cx| {
+                        let _ = this.update(cx, |bench, cx| {
+                            bench.swarm.map.fill(now);
+                            bench.parts.redraw_stage(cx);
+                        });
+                    });
+                }
+                window.insert_hitbox(bounds, HitboxBehavior::Normal)
             }
-            origin_cell.set(bounds.origin);
-            *rects.borrow_mut() = (node_rects.iter())
-                .map(|rect| rect.within(bounds.origin))
-                .collect();
-            window.insert_hitbox(bounds, HitboxBehavior::Normal)
         },
-        move |bounds, hitbox, window, cx| {
+        move |bounds, hitbox, window, _| {
             listen(&this, &hitbox, window);
-            if dragging {
-                window.set_cursor_style(CursorStyle::ClosedHand, &hitbox);
+            if let Some(cursor) = cursor {
+                window.set_cursor_style(cursor, &hitbox);
+            }
+            if moving {
+                window.on_next_frame(move |_, cx| {
+                    let still = cx.reduce_motion();
+                    let _ = this.update(cx, |bench, cx| {
+                        bench.swarm.map.tick(motion::now(), still);
+                        bench.parts.redraw_stage(cx);
+                    });
+                });
             }
             window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                lines.paint(bounds, window, cx)
+                ground.paint(bounds, window)
             });
         },
     )
     .absolute()
     .size_full();
 
-    let frames: Vec<AnyElement> = (laid.frames.iter())
-        .filter(|frame| frame.rect.moved(pan).meets(seen))
-        .map(|frame| self::frame(frame, frame.rect.moved(pan), level, &t, cx))
+    let seen = Rect {
+        x: 0.,
+        y: 0.,
+        w: room.0,
+        h: room.1,
+    };
+    let frames: Vec<AnyElement> = (map.hosts.iter().enumerate())
+        .filter_map(|(at, id)| {
+            let rect = camera.rect(map.frame(at)?);
+            let on: Vec<_> = (view.agents.iter())
+                .filter(|agent| agent.host_id == *id)
+                .collect();
+            let host = view.hosts.iter().find(|host| host.host_id == *id);
+            let name = (on.first()).map_or_else(String::new, |agent| agent.host_name.clone());
+            (rect.meets(seen)).then(|| frame(name, host, on.len(), rect, &t, cx))
+        })
         .collect();
-    let nodes: Vec<AnyElement> = (laid.spots.iter())
-        .filter(|spot| spot.rect.moved(pan).meets(seen))
-        .map(|spot| node(bench, view, spot.agent, spot.rect.moved(pan), level, &t, cx))
+    let lens = map.lens();
+    let rows = map.rows.borrow();
+    // The one the map makes way for is drawn last, so nothing covers what it says.
+    let mut order: Vec<usize> = (0..map.dots.len()).collect();
+    order.sort_by_key(|at| Some(*at) == lens);
+    let mut nodes: Vec<AnyElement> = Vec::new();
+    for at in order {
+        let (Some(dot), Some(agent)) = (map.dots.get(at), agents.get(at).copied().flatten()) else {
+            continue;
+        };
+        let (x, y) = camera.on(map.disc(at));
+        let near = Rect {
+            x: x - 140.,
+            y: y - 70.,
+            w: 280.,
+            h: 190.,
+        };
+        if near.meets(seen) {
+            let row = rows.get(at).and_then(Option::as_ref);
+            let words = Words::at(camera.zoom, dot, lens == Some(at));
+            let look = Look {
+                centre: (x, y),
+                radius: (dot.radius * camera.zoom).max(5.),
+                shown: DIMMED + (1. - DIMMED) * dot.lit,
+                lens: lens == Some(at),
+                chosen: map.chosen.as_deref() == Some(dot.id.as_str()),
+                clashing: model::clash_of(view, &dot.id).is_some(),
+                words,
+            };
+            nodes.extend(node(agent, row, look, &t, cx));
+        }
+    }
+    let labels: Vec<AnyElement> = (map.links.iter())
+        .filter(|link| link.tie == Tie::Clash && camera.zoom >= 0.5)
+        .map(|link| {
+            let (a, b) = link.ends;
+            let end = |at: usize| End {
+                centre: camera.on(map.disc(at)),
+                radius: 0.,
+                name: (0., 0.),
+            };
+            let middle = Curve::between(end(a), end(b), -26. * camera.zoom).at(0.5);
+            clash_label(&link.label, middle, DIMMED + (1. - DIMMED) * link.lit, &t)
+        })
         .collect();
-    // A label keeps to the room between two columns, so it never covers a node.
-    let label_room = gap - 4.;
-    let labels = clashes.iter().map(|(curve, label)| {
-        let (x, y) = curve.at(0.5);
-        div()
-            .absolute()
-            .left(px(x - label_room / 2.))
-            .top(px(y - 9.))
-            .w(px(label_room))
-            .h(px(18.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(
-                div()
-                    .h(px(16.))
-                    .max_w_full()
-                    .px(SPACE_1)
-                    .flex()
-                    .items_center()
-                    .rounded(radius_1())
-                    .bg(t.surface)
-                    .border(theme::border())
-                    .border_color(t.danger.opacity(0.45))
-                    .child(
-                        ui::text(label.clone(), TEXT_3XS, FontWeight::MEDIUM)
-                            .min_w_0()
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .text_color(t.danger),
-                    ),
-            )
-    });
     let peek = (map.chosen.as_deref())
-        .and_then(|id| laid.spots.iter().find(|spot| spot.agent.agent_id == id))
-        .map(|spot| peek(bench, view, spot.agent, spot.rect.moved(pan), room, &t, cx));
-    let overflows = laid.wide > room.0 - 2. * MARGIN || laid.tall > room.1 - CONTROLS - 2. * MARGIN;
-    let minimap = overflows.then(|| minimap(&laid, pan, room, &t));
+        .and_then(|id| map.dots.iter().position(|dot| dot.id == id))
+        .and_then(|at| {
+            let (dot, agent) = (map.dots.get(at)?, agents.get(at).copied().flatten()?);
+            let ((x, y), radius) = (camera.on(map.disc(at)), dot.radius * camera.zoom);
+            let rect = Rect {
+                x: x - radius,
+                y: y - radius,
+                w: 2. * radius,
+                h: 2. * radius,
+            };
+            Some(peek(bench, view, agent, rect, room, &t, cx))
+        });
+    let all = map.extent();
+    let whole = seen.holds(camera.rect(all));
+    let in_hand = matches!(map.press, Some(Press::Agent { dragging: true, .. }));
+    let minimap = (!whole && !in_hand).then(|| minimap(map, &agents, all, &t));
 
     div()
         .id("swarm-canvas")
@@ -762,58 +1145,97 @@ pub fn map(bench: &Workbench, view: &SwarmSafetyView, cx: &mut Context<Workbench
         .overflow_hidden()
         .child(ground)
         .children(frames)
-        .children(nodes)
         .children(labels)
+        .children(nodes)
         .children(peek)
-        .child(controls(level, map.fitted, &t, cx))
+        .child(controls(map, &t, cx))
         .children(minimap)
         .into_any_element()
 }
 
-/// Hears the pointer over the map: dragging its ground or scrolling moves it, pinching or
-/// scrolling with ⌘ steps how much each node says.
+/// The file two agents clash over, on the line between them.
+fn clash_label(label: &str, middle: Pair, shown: f32, t: &Tokens) -> AnyElement {
+    const WIDE: f32 = 110.;
+    div()
+        .absolute()
+        .left(px(middle.0 - WIDE / 2.))
+        .top(px(middle.1 - 9.))
+        .w(px(WIDE))
+        .h(px(18.))
+        .opacity(shown)
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            div()
+                .h(px(16.))
+                .max_w_full()
+                .px(SPACE_1)
+                .flex()
+                .items_center()
+                .rounded(radius_1())
+                .bg(t.surface)
+                .border(theme::border())
+                .border_color(t.danger.opacity(0.45))
+                .child(
+                    ui::text(label.to_owned(), TEXT_3XS, FontWeight::MEDIUM)
+                        .min_w_0()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .text_color(t.danger),
+                ),
+        )
+        .into_any_element()
+}
+
+/// Hears the pointer over the map: a drag moves an agent or the ground, a scroll or a pinch
+/// zooms where the pointer is, a click opens an agent's chat and a right click its card.
 fn listen(this: &WeakEntity<Workbench>, hitbox: &Hitbox, window: &mut Window) {
+    let within = {
+        let origin = hitbox.bounds.origin;
+        move |at: Point<Pixels>| (f32::from(at.x - origin.x), f32::from(at.y - origin.y))
+    };
     window.on_mouse_event({
         let (this, hitbox) = (this.clone(), hitbox.clone());
         move |event: &MouseDownEvent, phase, window, cx| {
-            if phase != DispatchPhase::Bubble
-                || event.button != MouseButton::Left
-                || !hitbox.is_hovered(window)
-            {
+            if phase != DispatchPhase::Bubble || !hitbox.is_hovered(window) {
                 return;
             }
             let _ = this.update(cx, |bench, cx| {
+                bench.swarm.focus.focus(window, cx);
                 let map = &mut bench.swarm.map;
-                let on_node =
-                    (map.rects.borrow().iter()).any(|rect| rect.contains(&event.position));
-                if on_node {
-                    return;
+                let at = within(event.position);
+                match event.button {
+                    MouseButton::Left => {
+                        map.pressed(at);
+                        let on_ground = matches!(map.press, Some(Press::Ground(..)));
+                        if on_ground && event.click_count == 2 {
+                            map.fit();
+                        }
+                    }
+                    MouseButton::Right => {
+                        let id = (map.under(at).and_then(|at| map.dots.get(at)))
+                            .map(|dot| dot.id.clone());
+                        map.chosen = id.filter(|id| map.chosen.as_ref() != Some(id));
+                    }
+                    _ => return,
                 }
-                map.chosen = None;
-                map.drag = Some((event.position, map.drawn.get().pan));
                 bench.parts.redraw_stage(cx);
             });
         }
     });
     window.on_mouse_event({
-        let this = this.clone();
-        move |event: &MouseMoveEvent, phase, _, cx| {
+        let (this, hitbox) = (this.clone(), hitbox.clone());
+        move |event: &MouseMoveEvent, phase, window, cx| {
             if phase != DispatchPhase::Bubble {
                 return;
             }
+            let over = hitbox.is_hovered(window);
             let _ = this.update(cx, |bench, cx| {
-                let map = &mut bench.swarm.map;
-                let Some((from, pan)) = map.drag else {
-                    return;
-                };
-                if event.pressed_button != Some(MouseButton::Left) {
-                    map.drag = None;
-                    return bench.parts.redraw_stage(cx);
+                let down = event.pressed_button == Some(MouseButton::Left);
+                if (bench.swarm.map).moved(within(event.position), down, over) {
+                    bench.parts.redraw_stage(cx);
                 }
-                let moved = event.position - from;
-                map.hold();
-                map.pan = (pan.0 + f32::from(moved.x), pan.1 + f32::from(moved.y));
-                bench.parts.redraw_stage(cx);
             });
         }
     });
@@ -824,8 +1246,13 @@ fn listen(this: &WeakEntity<Workbench>, hitbox: &Hitbox, window: &mut Window) {
                 return;
             }
             let _ = this.update(cx, |bench, cx| {
-                if bench.swarm.map.drag.take().is_some() {
-                    bench.parts.redraw_stage(cx);
+                if bench.swarm.map.press.is_none() {
+                    return;
+                }
+                let clicked = bench.swarm.map.released();
+                bench.parts.redraw_stage(cx);
+                if let Some(id) = clicked {
+                    bench.open_swarm_agent(&id, cx);
                 }
             });
         }
@@ -837,23 +1264,14 @@ fn listen(this: &WeakEntity<Workbench>, hitbox: &Hitbox, window: &mut Window) {
                 return;
             }
             cx.stop_propagation();
-            let delta = event.delta.pixel_delta(px(20.));
+            let up = f32::from(event.delta.pixel_delta(px(20.)).y);
+            if up == 0. {
+                return;
+            }
             let _ = this.update(cx, |bench, cx| {
-                let page = &mut bench.swarm;
-                let moved = match event.modifiers.platform || event.modifiers.control {
-                    true => (page.view.as_ref()).is_some_and(|view| {
-                        (page.map).zoom(-f32::from(delta.y) / 160., event.position, view)
-                    }),
-                    false => {
-                        page.map.hold();
-                        page.map.pan.0 += f32::from(delta.x);
-                        page.map.pan.1 += f32::from(delta.y);
-                        true
-                    }
-                };
-                if moved {
-                    bench.parts.redraw_stage(cx);
-                }
+                let factor = (up / 240.).clamp(-0.5, 0.5).exp();
+                bench.swarm.map.zoom(factor, within(event.position));
+                bench.parts.redraw_stage(cx);
             });
         }
     });
@@ -865,12 +1283,8 @@ fn listen(this: &WeakEntity<Workbench>, hitbox: &Hitbox, window: &mut Window) {
             }
             cx.stop_propagation();
             let _ = this.update(cx, |bench, cx| {
-                let page = &mut bench.swarm;
-                let stepped = (page.view.as_ref())
-                    .is_some_and(|view| page.map.zoom(event.delta, event.position, view));
-                if stepped {
-                    bench.parts.redraw_stage(cx);
-                }
+                (bench.swarm.map).zoom((1. + event.delta).max(0.1), within(event.position));
+                bench.parts.redraw_stage(cx);
             });
         }
     });
@@ -879,18 +1293,19 @@ fn listen(this: &WeakEntity<Workbench>, hitbox: &Hitbox, window: &mut Window) {
 /// A host's frame: its name and how many agents it holds, then how full it is where there is
 /// room to say so.
 fn frame(
-    frame: &Frame<'_>,
+    name: String,
+    host: Option<&SwarmHostView>,
+    agents: usize,
     rect: Rect,
-    level: Level,
     t: &Tokens,
     cx: &Context<Workbench>,
 ) -> AnyElement {
-    let (glyph, tint) = match frame.host {
+    let (glyph, tint) = match host {
         Some(host) if host.kind == HostKind::Server => (Icon::Server, t.ssh),
         _ => (Icon::Laptop, t.host),
     };
-    let facts = (frame.host)
-        .filter(|host| level != Level::Overview && rect.w >= 300. && host.memory_total_bytes > 0)
+    let facts = host
+        .filter(|host| rect.w >= 300. && host.memory_total_bytes > 0)
         .map(|host| {
             let tint = match host.memory_pressure {
                 MemoryPressureLevel::Normal => t.text_tertiary,
@@ -914,27 +1329,27 @@ fn frame(
         .top(px(rect.y))
         .w(px(rect.w))
         .h(px(rect.h))
-        .rounded(radius_3())
+        .rounded(px(18.))
         .bg(t.text_primary.opacity(0.018))
         .border(theme::border())
         .border_color(t.border.opacity(0.8))
         .child(
             div()
-                .h(px(HEAD))
+                .h(px(28.))
                 .px(px(PAD))
                 .flex()
                 .items_center()
                 .gap(SPACE_1H)
                 .child(ui::icon(glyph, 12.).text_color(tint))
                 .child(
-                    ui::text(frame.name.clone(), TEXT_2XS, FontWeight::SEMIBOLD)
+                    ui::text(name, TEXT_2XS, FontWeight::SEMIBOLD)
                         .min_w_0()
                         .overflow_hidden()
                         .text_ellipsis()
                         .text_color(t.text_primary),
                 )
                 .child(
-                    ui::text(frame.agents.to_string(), TEXT_2XS, FontWeight::NORMAL)
+                    ui::text(agents.to_string(), TEXT_2XS, FontWeight::NORMAL)
                         .flex_none()
                         .font_features(theme::tabular())
                         .text_color(t.text_tertiary),
@@ -945,6 +1360,208 @@ fn frame(
         .into_any_element()
 }
 
+/// How one agent is drawn: where, how big, how strongly and with how much said under it.
+#[derive(Clone, Copy)]
+struct Look {
+    centre: Pair,
+    radius: f32,
+    shown: f32,
+    lens: bool,
+    chosen: bool,
+    clashing: bool,
+    words: Words,
+}
+
+/// One agent: its mark on a disc ringed in the colour of its state, and its name under it.
+fn node(
+    agent: &SwarmAgentView,
+    row: Option<&AgentRow>,
+    look: Look,
+    t: &Tokens,
+    cx: &App,
+) -> [AnyElement; 2] {
+    let Look {
+        centre,
+        radius,
+        shown,
+        ..
+    } = look;
+    let quiet = matches!(
+        agent.state,
+        SwarmAgentState::Frozen | SwarmAgentState::Asleep | SwarmAgentState::Stopped
+    );
+    let tint = model::state_tint(agent.state, t);
+    let calls = matches!(
+        agent.state,
+        SwarmAgentState::Working | SwarmAgentState::Starting | SwarmAgentState::NeedsYou
+    );
+    let circle = |radius: f32| {
+        div()
+            .absolute()
+            .left(px(centre.0 - radius))
+            .top(px(centre.1 - radius))
+            .size(px(2. * radius))
+            .rounded_full()
+    };
+    let halo = (tint.filter(|_| calls || look.lens)).or(look.lens.then_some(t.text_tertiary));
+    let halo = halo.map(|tint| {
+        let (out, strength) = match look.lens {
+            true => (6., 0.24),
+            false => (4., 0.14),
+        };
+        circle(radius + out).bg(tint.opacity(strength))
+    });
+    let ring = match (look.chosen, tint) {
+        (true, _) => t.accent,
+        (_, Some(tint)) => tint,
+        (_, None) => t.border_strong,
+    };
+    let mark = (radius >= 7.).then(|| {
+        let mark = super::mark(agent, row, (radius * 1.3).round(), cx);
+        div().when(quiet, |mark| mark.opacity(0.55)).child(mark)
+    });
+    // A face does not say which CLI it is, so the CLI's own mark sits on its edge.
+    let cli = (row.is_some_and(|row| row.face.is_some()) && !agent.is_chief && radius >= 14.).then(
+        || {
+            let badge = (radius * 0.42).round();
+            circle(badge)
+                .left(px(centre.0 + radius * 0.72 - badge))
+                .top(px(centre.1 + radius * 0.72 - badge))
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(t.surface_raised)
+                .border(theme::border())
+                .border_color(t.border)
+                .child(ui::mark(&agent.cli, (badge * 1.3).round(), cx))
+        },
+    );
+    let disc = circle(radius)
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(match look.chosen || look.lens {
+            true => t.surface_overlay,
+            false => t.surface_raised,
+        })
+        .border(px(if tint.is_some() { 1.75 } else { 1.25 }))
+        .border_color(ring)
+        .when(radius >= 12., |disc| disc.shadow(theme::shadow_small()))
+        .children(mark);
+    let body = div()
+        .absolute()
+        .size_full()
+        .opacity(shown)
+        .children(halo)
+        .child(disc)
+        .children(cli)
+        .into_any_element();
+    [body, said(agent, row, look, t, cx)]
+}
+
+/// What is said under an agent's disc: its `@name`, what it is on, then how it stands.
+fn said(
+    agent: &SwarmAgentView,
+    row: Option<&AgentRow>,
+    look: Look,
+    t: &Tokens,
+    cx: &App,
+) -> AnyElement {
+    let words = look.words;
+    let handle = model::handle(agent);
+    let title = model::title(agent);
+    let said = |value: String, size: f32, weight: FontWeight, ink: Hsla| {
+        ui::text(value, size, weight)
+            .max_w_full()
+            .overflow_hidden()
+            .text_ellipsis()
+            .text_color(ink)
+    };
+    let quiet = matches!(
+        agent.state,
+        SwarmAgentState::Frozen | SwarmAgentState::Asleep | SwarmAgentState::Stopped
+    );
+    let name_ink = match quiet {
+        true => t.text_tertiary,
+        false => t.text_primary,
+    };
+    // An agent with no name goes by its title alone.
+    let (first, second) = match handle {
+        Some(handle) => (handle, Some(title)),
+        None => (title, None),
+    };
+    let line = words.line.then(|| {
+        let line = model::line(agent, row, cx);
+        let rate = (agent.burn_rate_usd_per_hour > 0.).then(|| {
+            ui::text(
+                model::rate(agent.burn_rate_usd_per_hour),
+                words.small(),
+                FontWeight::NORMAL,
+            )
+            .flex_none()
+            .font_features(theme::tabular())
+            .text_color(heat(agent.burn_rate_usd_per_hour, t).unwrap_or(t.text_tertiary))
+        });
+        div()
+            .max_w_full()
+            .flex()
+            .gap(SPACE_1H)
+            .child(
+                ui::text(line.word, words.small(), FontWeight::MEDIUM)
+                    .flex_none()
+                    .text_color(line.tint),
+            )
+            .children(rate)
+    });
+    // The one pointed at says everything in full, over whatever is beside it.
+    let wide = match look.lens {
+        true => words.wide.max(300.),
+        false => words.wide,
+    };
+    let out = match look.lens {
+        true => 9.,
+        false => 5.,
+    };
+    div()
+        .absolute()
+        .left(px(look.centre.0 - wide / 2.))
+        .top(px(look.centre.1 + look.radius + out))
+        .w(px(wide))
+        .flex()
+        .justify_center()
+        .opacity(look.shown)
+        .when(words.name, |slot| {
+            slot.child(
+                div()
+                    .max_w_full()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .when(look.lens, |label| {
+                        label
+                            .px(SPACE_2)
+                            .py(SPACE_1)
+                            .rounded(radius_2())
+                            .bg(t.surface_overlay)
+                            .border(theme::border())
+                            .border_color(t.border)
+                            .shadow(theme::shadow_small())
+                    })
+                    .child(
+                        said(first, words.size, FontWeight::MEDIUM, name_ink)
+                            .when(look.clashing && !look.lens, |name| {
+                                name.text_color(t.danger)
+                            }),
+                    )
+                    .children((second.filter(|_| words.title)).map(|title| {
+                        said(title, words.small(), FontWeight::NORMAL, t.text_tertiary)
+                    }))
+                    .children(line),
+            )
+        })
+        .into_any_element()
+}
+
 /// How hot an agent runs, by what it spends an hour: nothing under a dollar.
 fn heat(rate: f64, t: &Tokens) -> Option<Hsla> {
     match rate {
@@ -952,197 +1569,6 @@ fn heat(rate: f64, t: &Tokens) -> Option<Hsla> {
         rate if rate < 3. => Some(t.warn),
         _ => Some(t.danger),
     }
-}
-
-/// One agent on the map, saying as much as `level` has room for.
-fn node(
-    bench: &Workbench,
-    view: &SwarmSafetyView,
-    agent: &SwarmAgentView,
-    rect: Rect,
-    level: Level,
-    t: &Tokens,
-    cx: &mut Context<Workbench>,
-) -> AnyElement {
-    let row = bench.agent_by_id(&agent.agent_id);
-    let chosen = bench.swarm.map.chosen.as_deref() == Some(agent.agent_id.as_str());
-    let quiet = matches!(
-        agent.state,
-        SwarmAgentState::Frozen | SwarmAgentState::Asleep | SwarmAgentState::Stopped
-    );
-    let clashing = model::clash_of(view, &agent.agent_id).is_some();
-    let dot = div().flex_none().size(px(6.)).rounded_full();
-    let dot = match model::state_tint(agent.state, t) {
-        Some(tint) => dot.bg(tint),
-        None => dot.border(theme::border()).border_color(t.text_tertiary),
-    };
-    let title = |size: f32| {
-        ui::text(model::title(agent), size, FontWeight::MEDIUM)
-            .flex_1()
-            .min_w_0()
-            .overflow_hidden()
-            .text_ellipsis()
-            .text_color(match quiet {
-                true => t.text_tertiary,
-                false => t.text_primary,
-            })
-    };
-    let rate = (agent.burn_rate_usd_per_hour > 0.).then(|| {
-        ui::text(
-            model::rate(agent.burn_rate_usd_per_hour),
-            TEXT_3XS_H,
-            FontWeight::NORMAL,
-        )
-        .flex_none()
-        .font_features(theme::tabular())
-        .text_color(t.text_secondary)
-    });
-    let name = model::handle(agent).unwrap_or_else(|| model::project_name(agent));
-    let mark = || super::mark(agent, row.as_ref(), 14., cx);
-    let head = || {
-        div()
-            .h(px(16.))
-            .flex()
-            .items_center()
-            .gap(SPACE_1H)
-            .child(mark())
-            .child(title(TEXT_XS))
-            .child(ui::mark(&agent.cli, 11., cx))
-    };
-    let body = match level {
-        Level::Overview => div()
-            .size_full()
-            .px(SPACE_2)
-            .flex()
-            .items_center()
-            .gap(SPACE_1H)
-            .child(dot)
-            .child(mark())
-            .child(title(TEXT_2XS))
-            .children(
-                heat(agent.burn_rate_usd_per_hour, t)
-                    .map(|tint| div().flex_none().size(px(5.)).rounded_full().bg(tint)),
-            ),
-        Level::Focus => div()
-            .size_full()
-            .px(SPACE_2H)
-            .py(SPACE_1H)
-            .flex()
-            .flex_col()
-            .justify_between()
-            .child(head())
-            .child(
-                div()
-                    .h(px(14.))
-                    .flex()
-                    .items_center()
-                    .gap(SPACE_1H)
-                    .child(dot)
-                    .child(
-                        ui::text(name, TEXT_3XS_H, FontWeight::NORMAL)
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .text_color(t.text_tertiary),
-                    )
-                    .children(rate),
-            ),
-        Level::Detail => {
-            let line = model::line(agent, row.as_ref(), cx);
-            let memory = (agent.memory_rss_bytes).map(|bytes| {
-                ui::text(model::memory(bytes), TEXT_3XS_H, FontWeight::NORMAL)
-                    .flex_none()
-                    .font_features(theme::tabular())
-                    .text_color(match bytes >= model::HEAVY_BYTES {
-                        true => t.warn,
-                        false => t.text_tertiary,
-                    })
-            });
-            div()
-                .size_full()
-                .px(SPACE_2H)
-                .py(SPACE_2)
-                .flex()
-                .flex_col()
-                .justify_between()
-                .child(head())
-                .child(
-                    div()
-                        .h(px(15.))
-                        .flex()
-                        .items_center()
-                        .gap(SPACE_1H)
-                        .child(dot)
-                        .child(
-                            ui::mono(line.word, TEXT_3XS_H, cx)
-                                .flex_none()
-                                .text_color(line.tint),
-                        )
-                        .child(
-                            ui::mono(line.rest, TEXT_3XS_H, cx)
-                                .min_w_0()
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .text_color(t.text_secondary),
-                        ),
-                )
-                .child(
-                    div()
-                        .h(px(14.))
-                        .flex()
-                        .items_center()
-                        .gap(SPACE_2)
-                        .child(
-                            ui::text(name, TEXT_3XS_H, FontWeight::NORMAL)
-                                .flex_1()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .text_color(t.text_tertiary),
-                        )
-                        .children(memory)
-                        .children(rate),
-                )
-        }
-    };
-    let id = agent.agent_id.clone();
-    div()
-        .id(SharedString::from(format!("swarm-node-{id}")))
-        .absolute()
-        .left(px(rect.x))
-        .top(px(rect.y))
-        .w(px(rect.w))
-        .h(px(rect.h))
-        .rounded(inside_pane_radius())
-        .bg(match chosen {
-            true => t.surface_chosen,
-            false => t.surface_raised,
-        })
-        .border(theme::border())
-        .border_color(match (chosen, clashing) {
-            (true, _) => t.accent,
-            (_, true) => t.danger.opacity(0.6),
-            _ => t.border,
-        })
-        .hover(|node| node.bg(t.surface_hover))
-        .when(level == Level::Overview && !chosen, |node| {
-            node.tooltip(ui::tooltip(match model::handle(agent) {
-                Some(name) => format!("{name} · {}", model::title(agent)),
-                None => model::title(agent),
-            }))
-        })
-        .clicks(cx.listener(move |bench, _, window, cx| {
-            bench.swarm.focus.focus(window, cx);
-            let map = &mut bench.swarm.map;
-            map.chosen = match map.chosen.as_deref() == Some(id.as_str()) {
-                true => None,
-                false => Some(id.clone()),
-            };
-            bench.parts.redraw_stage(cx);
-        }))
-        .child(body)
-        .into_any_element()
 }
 
 /// The card beside the chosen node: who it is, what it is on, what it uses, and its chat.
@@ -1356,28 +1782,19 @@ fn peek(
         .into_any_element()
 }
 
-/// The map's controls at its foot: how much each node says, Fit, and what each line means.
-fn controls(level: Level, fitted: bool, t: &Tokens, cx: &mut Context<Workbench>) -> AnyElement {
-    let at = Level::ALL
-        .iter()
-        .position(|each| *each == level)
-        .unwrap_or(1);
-    let levels = Segmented::words(
-        "swarm-map-level",
-        vec![
-            (t!("Overview").into(), None),
-            (t!("Focus").into(), None),
-            (t!("Detail").into(), None),
-        ],
-        at,
-    )
-    .on_select(cx.listener(|bench, at: &usize, _, cx| {
-        let page = &mut bench.swarm;
-        if let (Some(view), Some(level)) = (page.view.as_ref(), Level::ALL.get(*at)) {
-            page.map.show(*level, None, view);
-        }
-        bench.parts.redraw_stage(cx);
-    }));
+/// The map's controls at its foot: how close it is, Fit, and what each line means.
+fn controls(map: &Map, t: &Tokens, cx: &mut Context<Workbench>) -> AnyElement {
+    let step = |factor: f32| {
+        cx.listener(
+            move |bench: &mut Workbench, _: &gpui_kit::ClickEvent, _, cx| {
+                let map = &mut bench.swarm.map;
+                let middle = (map.room.0 / 2., (map.room.1 - CONTROLS) / 2.);
+                map.zoom(factor, middle);
+                bench.parts.redraw_stage(cx);
+            },
+        )
+    };
+    let (closer, further) = (step(ZOOM_STEP), step(1. / ZOOM_STEP));
     let sample = |ink: Hsla, dashed: bool, label: &'static str| {
         let dash = || div().h(px(2.)).rounded_full().bg(ink);
         div()
@@ -1390,7 +1807,7 @@ fn controls(level: Level, fitted: bool, t: &Tokens, cx: &mut Context<Workbench>)
                     .items_center()
                     .gap(px(3.))
                     .children((0..3).map(|_| dash().w(px(4.)))),
-                false => div().child(dash().w(px(18.)).h(px(1.))),
+                false => div().child(dash().w(px(16.)).h(px(1.5))),
             })
             .child(ui::text(label, TEXT_2XS, FontWeight::NORMAL).text_color(t.text_tertiary))
     };
@@ -1399,7 +1816,7 @@ fn controls(level: Level, fitted: bool, t: &Tokens, cx: &mut Context<Workbench>)
         .left(SPACE_3)
         .bottom(SPACE_3)
         .h(px(32.))
-        .pl(px(3.))
+        .pl(px(4.))
         .pr(SPACE_3)
         .flex()
         .items_center()
@@ -1410,48 +1827,90 @@ fn controls(level: Level, fitted: bool, t: &Tokens, cx: &mut Context<Workbench>)
         .backdrop_blur(px(20.))
         .border(theme::border())
         .border_color(t.border)
-        .child(levels)
         .child(
-            IconButton::new("swarm-map-fit", Icon::Resize, t!("Fit the whole swarm"))
-                .compact()
-                .disabled(fitted)
-                .on_click(cx.listener(|bench, _, _, cx| {
-                    bench.swarm.map.fit();
-                    bench.parts.redraw_stage(cx);
-                })),
+            div()
+                .flex()
+                .items_center()
+                .child(
+                    IconButton::new("swarm-map-out", Icon::Minus, t!("Zoom out"))
+                        .compact()
+                        .on_click(further),
+                )
+                .child(
+                    ui::text(
+                        format!("{:.0}%", map.goal.zoom * 100.),
+                        TEXT_2XS,
+                        FontWeight::NORMAL,
+                    )
+                    .w(px(34.))
+                    .text_center()
+                    .font_features(theme::tabular())
+                    .text_color(t.text_secondary),
+                )
+                .child(
+                    IconButton::new("swarm-map-in", Icon::Plus, t!("Zoom in"))
+                        .compact()
+                        .on_click(closer),
+                )
+                .child(
+                    IconButton::new("swarm-map-fit", Icon::Resize, t!("Fit the whole swarm"))
+                        .compact()
+                        .disabled(map.fitted)
+                        .on_click(cx.listener(|bench, _, _, cx| {
+                            bench.swarm.map.fit();
+                            bench.parts.redraw_stage(cx);
+                        })),
+                ),
         )
         .child(div().w(theme::border()).h(px(14.)).bg(t.border))
-        .child(sample(t.border_strong, false, t!("Spawned")))
-        .child(sample(t.accent, true, t!("Message")))
+        .child(sample(t.text_tertiary, false, t!("Spawned")))
+        .child(sample(t.accent, false, t!("Message")))
         .child(sample(t.danger, true, t!("Clash")))
-        .child(div().w(SPACE_0))
         .into_any_element()
 }
 
 /// The whole map small, with the part of it in the room outlined, while it does not all fit.
-fn minimap(laid: &Laid<'_>, pan: (f32, f32), room: (f32, f32), t: &Tokens) -> AnyElement {
+fn minimap(map: &Map, agents: &[Option<&SwarmAgentView>], all: Rect, t: &Tokens) -> AnyElement {
     const WIDE: f32 = 156.;
     const TALL: f32 = 96.;
-    let scale = ((WIDE - 12.) / laid.wide.max(1.)).min((TALL - 12.) / laid.tall.max(1.));
+    let scale = ((WIDE - 12.) / all.w.max(1.)).min((TALL - 12.) / all.h.max(1.));
+    let (left, top) = ((WIDE - all.w * scale) / 2., (TALL - all.h * scale) / 2.);
     let small = move |rect: Rect| Rect {
-        x: 6. + rect.x * scale,
-        y: 6. + rect.y * scale,
+        x: left + (rect.x - all.x) * scale,
+        y: top + (rect.y - all.y) * scale,
         w: (rect.w * scale).max(2.),
         h: (rect.h * scale).max(1.5),
     };
-    let frames: Vec<Rect> = laid.frames.iter().map(|frame| small(frame.rect)).collect();
-    let nodes: Vec<(Rect, Hsla)> = (laid.spots.iter())
-        .map(|spot| {
-            let tint = model::state_tint(spot.agent.state, t).unwrap_or(t.text_tertiary);
-            (small(spot.rect), tint.opacity(0.85))
+    let frames: Vec<Rect> = (0..map.hosts.len())
+        .filter_map(|host| map.frame(host).map(small))
+        .collect();
+    let nodes: Vec<(Rect, Hsla)> = (map.dots.iter().zip(agents).enumerate())
+        .map(|(at, (dot, agent))| {
+            let tint = (agent.and_then(|agent| model::state_tint(agent.state, t)))
+                .unwrap_or(t.text_tertiary);
+            let (x, y) = map.disc(at);
+            let disc = small(Rect {
+                x: x - dot.radius,
+                y: y - dot.radius,
+                w: 2. * dot.radius,
+                h: 2. * dot.radius,
+            });
+            let side = disc.w.max(4.);
+            let round = Rect {
+                w: side,
+                h: side,
+                ..disc
+            };
+            (round, tint.opacity(0.85))
         })
         .collect();
     // What the room shows, kept inside the small map so it always reads as a box.
+    let corner = map.camera.world((0., 0.));
     let seen = small(Rect {
-        x: -pan.0,
-        y: -pan.1,
-        w: room.0,
-        h: room.1,
+        x: corner.0,
+        y: corner.1,
+        w: map.room.0 / map.camera.zoom,
+        h: map.room.1 / map.camera.zoom,
     });
     let (left, top) = (seen.x.max(3.), seen.y.max(3.));
     let window_rect = Rect {
@@ -1486,7 +1945,10 @@ fn minimap(laid: &Laid<'_>, pan: (f32, f32), room: (f32, f32), t: &Tokens) -> An
                             );
                         }
                         for (node, tint) in &nodes {
-                            window.paint_quad(gpui_kit::fill(node.within(bounds.origin), *tint));
+                            window.paint_quad(
+                                gpui_kit::fill(node.within(bounds.origin), *tint)
+                                    .corner_radii(px(node.w / 2.)),
+                            );
                         }
                         window.paint_quad(gpui_kit::outline(
                             window_rect.within(bounds.origin),

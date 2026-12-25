@@ -1,4 +1,4 @@
-# The Swarm page: the agents as a wall, then as a map, then its limits, a sync and a freeze.
+# The Swarm page: the agents as a map, then as a wall, then its limits, a sync and a freeze.
 stage 1440 900
 window 1440 900
 prefer themeId aura-noir
@@ -45,18 +45,11 @@ key cmd-shift-m
 settle 6
 move 680,70 0.2
 settle 2
-snap swarm-wall
-click "Canvas"
-settle 4
 snap swarm-canvas
-click 797,459
-settle 2
-snap swarm-canvas-peek
-click "Focus"
-settle 2
-snap swarm-canvas-focus
 click "Wall"
-settle 1
+move 680,70 0.2
+settle 4
+snap swarm-wall
 click "Limits"
 settle 2
 snap swarm-limits
