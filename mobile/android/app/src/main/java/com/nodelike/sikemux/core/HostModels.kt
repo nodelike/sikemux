@@ -9,6 +9,8 @@ data class ChatDelivery(
     val agentId: String,
     val seq: ULong,
     val changesJson: String,
+    val decodedChanges: List<ChatChange>? = null,
+    val decodeFailed: Boolean = false,
 )
 
 @Immutable

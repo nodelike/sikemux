@@ -7,12 +7,20 @@ import SikemuxCore
 final class Feed {
     enum Earlier { case idle, loading, failed }
 
+    enum Opened: Sendable {
+        case live(ChatRows, ChatMark, Int)
+        case resumed(UInt64, [ChatChange], ChatRows, Touched, ChatMark, Int)
+        case missing
+    }
+
     /// Turns of earlier rows asked for at a time.
     private static let pageTurns: UInt32 = 20
     /// Finished calls whose change and output are kept once read, so a row opened again shows them at once.
     private static let keptDetails = 40
 
     var chat = ChatRows.empty
+    /// Monotonic counter bumped on every mutation to `chat`, for O(1) staleness checks off-main.
+    private(set) var revision: UInt64 = 0
     /// The last change the chat holds; a reconnect asks only for what comes after it.
     var mark: ChatMark?
     var earlier = Earlier.idle
@@ -48,7 +56,7 @@ final class Feed {
     private var generation = 0
     private var details: [String: Task<ToolDetail, Error>] = [:]
     private var detailOrder: [String] = []
-    private var keptChat: ChatRows?
+    private var keptRevision: UInt64?
     private let store: KeptChat
 
     init(store: KeptChat) {
@@ -61,7 +69,8 @@ final class Feed {
     func restore() async -> Bool {
         guard let kept = await store.load(), mark == nil else { return false }
         chat = kept.chat
-        keptChat = kept.chat
+        revision += 1
+        keptRevision = revision
         mark = ChatMark(feed: kept.feed, seq: kept.seq)
         taken = kept.seq
         touched.all = true
@@ -70,8 +79,8 @@ final class Feed {
 
     /// Writes the chat down as drawn, unless it has not changed since it last was.
     func keep() {
-        guard let mark, chat != keptChat else { return }
-        keptChat = chat
+        guard let mark, revision != keptRevision else { return }
+        keptRevision = revision
         store.save(KeptChat.Kept(chat: chat, feed: mark.feed, seq: mark.seq))
     }
 
@@ -91,14 +100,39 @@ final class Feed {
     func apply(_ change: (inout ChatRows, inout Touched) -> Void) {
         let before = chat
         change(&chat, &touched)
+        revision += 1
         applied(before)
+    }
+
+    /// Reads what the attach answered off the main thread; a long chat's view is megabytes of JSON.
+    nonisolated static func decode(_ attachment: ChatAttachment, onto base: ChatRows, revision: UInt64) async throws
+        -> Opened
+    {
+        try await Task.detached(priority: .userInitiated) {
+            switch attachment {
+            case .live(let json, let mark):
+                let view = try JSONDecoder().decode(ChatView.self, from: Data(json.utf8))
+                return .live(ChatRows(view: view), mark, json.utf8.count)
+            case .resumed(let json, let mark):
+                let changes = try JSONDecoder().decode([ChatChange].self, from: Data(json.utf8))
+                var (next, delta) = (base, Touched())
+                next.apply(changes, touched: &delta)
+                return .resumed(revision, changes, next, delta, mark, json.utf8.count)
+            case .missing:
+                return .missing
+            }
+        }.value
     }
 
     /// Starts again from the host's whole view, as of `mark`.
     func open(at view: ChatView, _ mark: ChatMark) {
+        open(rows: ChatRows(view: view), mark)
+    }
+
+    func open(rows: ChatRows, _ mark: ChatMark) {
         pending = []
         apply { chat, touched in
-            chat = ChatRows(view: view)
+            chat = rows
             touched.all = true
             touched.head = true
         }
@@ -111,6 +145,14 @@ final class Feed {
         attached(at: mark)
     }
 
+    func applyResumed(rows: ChatRows, touched delta: Touched, _ mark: ChatMark) {
+        apply { chat, touched in
+            chat = rows
+            touched.formUnion(delta)
+        }
+        attached(at: mark)
+    }
+
     private func attached(at mark: ChatMark) {
         self.mark = mark
         taken = mark.seq
@@ -119,13 +161,21 @@ final class Feed {
     func take(_ deliveries: [ChatDelivery]) {
         for delivery in deliveries {
             if let taken, delivery.seq <= taken { continue }
-            let changes: [ChatChange]
-            do {
-                changes = try JSONDecoder().decode([ChatChange].self, from: Data(delivery.changesJson.utf8))
-            } catch {
-                print("sikemux: could not read a chat change: \(error)")
+            if delivery.decodeFailed {
                 fellBehind(true)
                 return
+            }
+            let changes: [ChatChange]
+            if let predecoded = delivery.changes {
+                changes = predecoded
+            } else {
+                do {
+                    changes = try JSONDecoder().decode([ChatChange].self, from: Data(delivery.changesJson.utf8))
+                } catch {
+                    print("sikemux: could not read a chat change: \(error)")
+                    fellBehind(true)
+                    return
+                }
             }
             if let taken, delivery.seq != taken + 1, !Self.follows(changes, taken) {
                 fellBehind(false)
@@ -175,6 +225,7 @@ final class Feed {
                 sanitized.olderBefore = page.olderBefore.flatMap { $0 < before ? $0 : nil }
                 let beforeCount = chat.messages.count
                 chat.addPage(sanitized)
+                revision += 1
                 touched.all = true
                 earlier = .idle
                 return chat.messages.count > beforeCount || sanitized.olderBefore != nil
@@ -216,6 +267,14 @@ final class Feed {
             details[toolCallId] = nil
             throw error
         }
+    }
+}
+
+extension ChatDelivery {
+    static func decoded(agentId: String, seq: UInt64, json: String, with decoder: JSONDecoder) -> ChatDelivery {
+        let parsed = try? decoder.decode([ChatChange].self, from: Data(json.utf8))
+        return ChatDelivery(
+            agentId: agentId, seq: seq, changesJson: json, changes: parsed, decodeFailed: parsed == nil)
     }
 }
 

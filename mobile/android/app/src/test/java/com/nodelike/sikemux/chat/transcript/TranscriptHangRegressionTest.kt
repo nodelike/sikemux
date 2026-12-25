@@ -1,6 +1,7 @@
 package com.nodelike.sikemux.chat.transcript
 
 import com.nodelike.sikemux.core.ChatCapabilities
+import com.nodelike.sikemux.core.ChatChange
 import com.nodelike.sikemux.core.ChatConnection
 import com.nodelike.sikemux.core.ChatHead
 import com.nodelike.sikemux.core.ChatMessage
@@ -9,13 +10,18 @@ import com.nodelike.sikemux.core.ChatPart
 import com.nodelike.sikemux.core.ChatRole
 import com.nodelike.sikemux.core.ChatView
 import com.nodelike.sikemux.core.PermissionMode
+import com.nodelike.sikemux.core.RowMeta
 import com.nodelike.sikemux.core.WireJson
+import com.nodelike.sikemux.core.WorkFold
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotEquals
@@ -180,5 +186,73 @@ class TranscriptHangRegressionTest {
 
         val newTail = transcriptTailFollowKey(listOf(tail, entry("m21", "Next")), running = false)
         assertNotEquals(beforePrepend, newTail)
+    }
+
+    @Test
+    fun `ChatRows apply handles multi-row batches and direct ChatChange Set patching`() {
+        val initialMessages =
+            (1..200).map { i ->
+                ChatMessage(
+                    id = "m$i",
+                    role = ChatRole.ASSISTANT,
+                    promptId = "p$i",
+                    parts = listOf(ChatPart.Text(id = "part-$i", text = "Body $i")),
+                )
+            }
+        val base = ChatRows.fromView(ChatView(head = testHead(), rows = initialMessages))
+
+        val workFold =
+            WorkFold(
+                id = "fold-1",
+                last = "m100",
+                from = 1L,
+                shown = listOf(1L),
+                calls = 3L,
+                thought = false,
+            )
+        val foldPatch =
+            buildJsonObject {
+                put("fold", WireJson.encodeToJsonElement(WorkFold.serializer(), workFold))
+                put("meta", WireJson.encodeToJsonElement(RowMeta.serializer(), RowMeta(from = "neon", took = 120L)))
+                put("endedAt", JsonPrimitive(999L))
+                put("promptId", JsonNull)
+            }
+        val changes =
+            buildList {
+                add(ChatChange.Set(row = "m100", set = foldPatch))
+                add(
+                    ChatChange.Text(
+                        row = "m200",
+                        part = "part-200",
+                        text = " appended",
+                    ),
+                )
+                for (i in 201..250) {
+                    add(
+                        ChatChange.Row(
+                            row =
+                                ChatMessage(
+                                    id = "m$i",
+                                    role = ChatRole.ASSISTANT,
+                                    parts = listOf(ChatPart.Text(id = "part-$i", text = "New $i")),
+                                ),
+                        ),
+                    )
+                }
+            }
+
+        val (updated, touched) = base.apply(changes)
+        assertEquals(250, updated.messages.size)
+        val patched = updated.messages[99]
+        assertEquals("fold-1", patched.fold?.id)
+        assertEquals(3L, patched.fold?.calls)
+        assertEquals("neon", patched.meta?.from)
+        assertEquals(999L, patched.endedAt)
+        assertNull(patched.promptId)
+        assertEquals("Body 100", (patched.parts.single() as ChatPart.Text).text)
+        assertEquals("Body 200 appended", (updated.messages[199].parts.single() as ChatPart.Text).text)
+        assertTrue("m100" in touched.rows)
+        assertTrue("m250" in touched.rows)
+        assertTrue(updated.stretchIds.isEmpty())
     }
 }

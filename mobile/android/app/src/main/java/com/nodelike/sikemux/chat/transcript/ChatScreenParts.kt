@@ -12,7 +12,6 @@ import androidx.compose.ui.platform.LocalContext
 import com.nodelike.sikemux.core.AgentFace
 import com.nodelike.sikemux.core.ChatInfo
 import com.nodelike.sikemux.core.ChatMessage
-import com.nodelike.sikemux.core.ChatPart
 import com.nodelike.sikemux.core.DeviceAccess
 import com.nodelike.sikemux.core.DeviceView
 import com.nodelike.sikemux.core.FaceStyle
@@ -262,13 +261,7 @@ internal fun ChatScreenSheets(
 internal fun findSubagentCard(
     rows: ChatRows,
     sessionId: String,
-): SubagentCard? =
-    (sequenceOf(rows.messages) + rows.subagentRows.values.asSequence())
-        .flatMap { it.asReversed().asSequence() }
-        .flatMap { it.parts.asSequence() }
-        .filterIsInstance<ChatPart.Subagent>()
-        .firstOrNull { it.subagent.sessionId == sessionId }
-        ?.subagent
+): SubagentCard? = rows.subagentCards[sessionId]
 
 @Composable
 internal fun rememberChatFindController(
