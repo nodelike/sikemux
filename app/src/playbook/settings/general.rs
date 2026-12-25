@@ -8,6 +8,7 @@ use gpui_kit::{
 };
 use sikemux_calls::call;
 use sikemux_calls::workspace::RemoveProjectParams;
+use sikemux_view::workspace::ProjectInfo;
 
 use super::layout::{match_row, setting_row, value_pill, value_row, GUTTER_GAP, GUTTER_WIDTH};
 use crate::core::Target;
@@ -16,7 +17,7 @@ use crate::icons::Icon;
 use crate::playbook::{inherited_profile, PlaybookTab};
 use crate::theme::{self, Tokens, SPACE_1, SPACE_1H, TEXT_XS};
 use crate::toast;
-use crate::ui::{Button, IconButton, Variant};
+use crate::ui::{Button, Field, IconButton, Variant};
 use crate::workbench::Workbench;
 
 pub(super) fn general_group(
@@ -31,7 +32,31 @@ pub(super) fn general_group(
     let mut rows = Vec::new();
     let project = bench.project_at(folder);
 
-    if match_row(query, &format!("folder path {folder}")) {
+    if let Some(held) = project.filter(|_| match_row(query, "name rename project")) {
+        let name = if crate::rename_project::can_rename(held) {
+            div()
+                .w(px(220.))
+                .child(Field::new(&settings.name).small())
+                .into_any_element()
+        } else {
+            value_pill(held.name.clone(), false, cx).into_any_element()
+        };
+        rows.push(setting_row(t!("Name"), None, false, narrow, name, cx));
+    }
+
+    let kept_by_sikemux = project.is_some_and(ProjectInfo::kept_by_sikemux);
+    if kept_by_sikemux && match_row(query, "folder path") {
+        rows.push(setting_row(
+            t!("Folder"),
+            Some(t!("Kept by Sikemux. You never need to open it.").into()),
+            true,
+            narrow,
+            div().into_any_element(),
+            cx,
+        ));
+    }
+
+    if !kept_by_sikemux && match_row(query, &format!("folder path {folder}")) {
         let copied = folder.to_owned();
         let copy_this = this.clone();
         let reveal_path = PathBuf::from(folder);
@@ -39,7 +64,7 @@ pub(super) fn general_group(
             .filter(|held| {
                 bench.place() == Place::This && !held.space_home && held.cloning.is_none()
             })
-            .map(|held| held.id.clone());
+            .map(|held| (held.id.clone(), held.path.is_dir()));
         let controls = div()
             .min_w_0()
             .max_w_full()
@@ -67,13 +92,21 @@ pub(super) fn general_group(
                         .on_click(move |_, _, cx| cx.reveal_path(&reveal_path)),
                 ),
             )
-            .children(renamed.map(|id| {
+            .children(renamed.map(|(id, there)| {
                 let this = this.clone();
+                let (icon, tip) = if there {
+                    (Icon::Pencil, t!("Rename folder on disk…"))
+                } else {
+                    (Icon::Search, t!("Relocate folder…"))
+                };
                 div().flex_none().child(
-                    IconButton::new("home-set-rename-folder", Icon::Pencil, t!("Rename folder…"))
+                    IconButton::new("home-set-rename-folder", icon, tip)
                         .small()
                         .on_click(move |_, window, cx| {
-                            this.update(cx, |bench, cx| bench.rename_folder(&id, window, cx))
+                            this.update(cx, |bench, cx| match there {
+                                true => bench.rename_folder(&id, window, cx),
+                                false => bench.relocate_folder(&id, cx),
+                            })
                         }),
                 )
             }))
@@ -92,6 +125,22 @@ pub(super) fn general_group(
             false,
             narrow,
             settings.space.view().into_any_element(),
+            cx,
+        ));
+    }
+
+    if let Some((_, org)) = (project.filter(|_| match_row(query, "shared with organization")))
+        .filter(|project| !crate::org_projects::Access::of(project).ended())
+        .and_then(|project| crate::org_projects::org_of(bench, project))
+    {
+        let org = org.to_owned();
+        let with = value_pill(org, false, cx).into_any_element();
+        rows.push(setting_row(
+            t!("Shared with"),
+            None,
+            false,
+            narrow,
+            with,
             cx,
         ));
     }
@@ -158,7 +207,8 @@ pub(super) fn general_group(
         ));
     }
 
-    if match_row(query, "language servers lsp") {
+    let has_code = !kept_by_sikemux || project.is_some_and(|held| held.has_local_repos());
+    if has_code && match_row(query, "language servers lsp") {
         let on = crate::editor::language_servers_allowed(bench, folder);
         let (this_lsp, folder_lsp) = (this.clone(), folder.to_owned());
         let sw = Switch::new("home-set-lsp")

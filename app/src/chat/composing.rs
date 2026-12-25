@@ -1082,9 +1082,11 @@ pub(super) fn strip(
         host,
         host_kind: bench.host_kind_at(&place),
         hosts,
-        project: match project.filter(|project| project.space_home) {
-            // A space's own folder is one Sikemux made, so it goes by the space's name.
-            Some(home) => home.name.clone().into(),
+        project: match project
+            .filter(|project| project.space_home || project.kept_by_sikemux())
+        {
+            // A folder Sikemux made has no name worth reading, so it goes by its project's.
+            Some(made) => made.name.clone().into(),
             None => folder
                 .file_name()
                 .map_or_else(|| folder.to_string_lossy(), |name| name.to_string_lossy())

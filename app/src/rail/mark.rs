@@ -1,11 +1,13 @@
 //! What a project or a workspace is marked with, wherever it is named.
 
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{AnyElement, App, IntoElement, SharedString, Styled};
 use sikemux_view::device::AccountOrg;
 use sikemux_view::workspace::{space_home_project_id, ProjectInfo, SpaceInfo};
 
 use crate::hosts::Place;
 use crate::icons::Icon;
+use crate::org_projects::{self, Access};
 use crate::theme::Tokens;
 use crate::ui;
 use crate::workbench::Workbench;
@@ -20,6 +22,8 @@ pub(crate) enum PlaceMark {
     Org {
         name: String,
         id: String,
+        /// Drawn faint, since the project it marks is over.
+        ended: bool,
     },
     /// A workspace's own icon.
     Icon(Option<Icon>),
@@ -28,17 +32,16 @@ pub(crate) enum PlaceMark {
 }
 
 impl PlaceMark {
-    pub(super) fn of_project(project: Option<&ProjectInfo>) -> Self {
-        match project
-            .and_then(|project| project.shared.as_ref())
-            .filter(|shared| !shared.name.is_empty())
-        {
-            Some(shared) => Self::Org {
-                name: shared.name.clone(),
-                id: shared.org.clone(),
-            },
-            None => Self::Folder,
-        }
+    pub(super) fn of_project(bench: &Workbench, project: Option<&ProjectInfo>) -> Self {
+        let org = project.and_then(|project| {
+            let (id, name) = org_projects::org_of(bench, project)?;
+            Some(Self::Org {
+                name: name.to_owned(),
+                id: id.to_owned(),
+                ended: Access::of(project).ended(),
+            })
+        });
+        org.unwrap_or(Self::Folder)
     }
 
     pub(super) fn of_space(space: &SpaceInfo, org: Option<&AccountOrg>) -> Self {
@@ -46,6 +49,7 @@ impl PlaceMark {
             Some(org) => Self::Org {
                 name: org.name.clone(),
                 id: org.id.clone(),
+                ended: false,
             },
             None => Self::Icon(Icon::named(&space.icon)),
         }
@@ -54,7 +58,9 @@ impl PlaceMark {
     /// Fills `size` with an org's mark; a line icon weighs more, so it draws a little smaller.
     pub(crate) fn draw(&self, size: f32, cx: &App) -> AnyElement {
         match self {
-            Self::Org { name, id } => ui::org_mark(name, id, size, cx).into_any_element(),
+            Self::Org { name, id, ended } => ui::org_mark(name, id, size, cx)
+                .when(*ended, |mark| mark.opacity(0.45))
+                .into_any_element(),
             Self::Icon(icon) => ui::icon(icon.unwrap_or(Icon::Folder), size - 2.)
                 .text_color(Tokens::get(cx).text_secondary)
                 .into_any_element(),
@@ -80,7 +86,7 @@ pub(crate) fn chief_of(
     let Some(space) = space else {
         return (
             project.name.clone().into(),
-            PlaceMark::of_project(Some(project)),
+            PlaceMark::of_project(bench, Some(project)),
         );
     };
     let orgs = crate::servers::orgs(bench);

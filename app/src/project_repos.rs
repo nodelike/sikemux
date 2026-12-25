@@ -25,7 +25,34 @@ fn attaching(project: &str, path: PathBuf, primary: bool) -> AttachProjectRepoPa
     }
 }
 
+/// The names of the other `projects` that have the folder at `path` too.
+pub(crate) fn also_in(projects: &[ProjectInfo], project: &str, path: &Path) -> Vec<String> {
+    (projects.iter())
+        .filter(|other| other.id != project)
+        .filter(|other| other.local_repos().any(|(_, held)| held == path))
+        .map(|other| other.name.clone())
+        .collect()
+}
+
+/// The names as a sentence lists them, "Infra and Studio", or the first and how many more.
+fn listed(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [only] => only.clone(),
+        [one, other] => t!("{one} and {other}", one = one, other = other),
+        [first, rest @ ..] => t!(
+            "{name} and {count} others",
+            name = first,
+            count = rest.len()
+        ),
+    }
+}
+
 impl Workbench {
+    fn projects_with(&self, place: &Place, project: &str, path: &Path) -> Vec<String> {
+        also_in(self.projects_at(place), project, path)
+    }
+
     /// Asks which folders on this computer to attach to its project `id`.
     pub(crate) fn choose_repos(&mut self, id: &str, cx: &mut Context<Self>) {
         let project = id.to_owned();
@@ -40,7 +67,11 @@ impl Workbench {
                 return;
             };
             let _ = bench.update(cx, |bench, cx| {
-                bench.attach_repos(Place::This, &project, paths, cx)
+                let asked = matches!(paths.as_slice(), [only]
+                    if bench.ask_attach_project(&Place::This, &project, only, cx));
+                if !asked {
+                    bench.attach_repos(Place::This, &project, paths, cx)
+                }
             });
         })
         .detach();
@@ -54,6 +85,10 @@ impl Workbench {
         paths: Vec<PathBuf>,
         cx: &mut Context<Self>,
     ) {
+        let shared = match paths.as_slice() {
+            [only] => self.projects_with(&place, project, only),
+            _ => Vec::new(),
+        };
         let target = Target::new(&self.asks, place);
         let project = project.to_owned();
         cx.spawn(async move |bench, cx| {
@@ -71,6 +106,14 @@ impl Workbench {
             let _ = bench.update(cx, |bench, cx| {
                 match attached.as_slice() {
                     [] => {}
+                    [only] if !shared.is_empty() => bench.notify(
+                        toast::success(t!(
+                            "Attached {name}. Same folder as in {projects}.",
+                            name = only,
+                            projects = listed(&shared)
+                        )),
+                        cx,
+                    ),
                     [only] => bench.notify(toast::success(t!("Attached {name}", name = only)), cx),
                     many => bench.notify(
                         toast::success(t!("Attached {count} repositories", count = many.len())),
@@ -106,6 +149,9 @@ impl Workbench {
             ..attaching(&project.id, path.clone(), repo.primary)
         });
         let name = repo.name.clone();
+        let shared = (repo.path.as_ref())
+            .map(|path| self.projects_with(&place, &project.id, path))
+            .unwrap_or_default();
         self.report(
             asked,
             t!("The repository was not detached"),
@@ -116,7 +162,19 @@ impl Workbench {
                     return;
                 };
                 let this = cx.weak_entity();
-                let said = t!("Detached {name}. Its folder stays on disk.", name = name);
+                let said = match shared.len() {
+                    0 => t!("Detached {name}. Its folder stays on disk.", name = name),
+                    1 => t!(
+                        "Detached {name}. {project} still uses it.",
+                        name = name,
+                        project = listed(&shared)
+                    ),
+                    _ => t!(
+                        "Detached {name}. {projects} still use it.",
+                        name = name,
+                        projects = listed(&shared)
+                    ),
+                };
                 let undo = toast::undoable(said, move |_, cx| {
                     let (place, back) = (place.clone(), back.clone());
                     let _ = this.update(cx, |bench, cx| {

@@ -17,7 +17,16 @@ pub fn none_yet(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
     let attach = (project.filter(|project| !project.space_home && !cloning))
         .filter(|_| bench.place() == Place::This)
         .map(|project| project.id.clone());
-    let (title, said) = if cloning {
+    let elsewhere = (project.filter(|_| attach.is_some()))
+        .filter(|project| crate::org_projects::elsewhere(project).next().is_some())
+        .cloned();
+    let attach = attach.filter(|_| elsewhere.is_none());
+    let (title, said) = if elsewhere.is_some() {
+        (
+            t!("The code isn't on this computer yet"),
+            t!("Get it to follow its changes, branches and worktrees here."),
+        )
+    } else if cloning {
         (
             t!("Cloning…"),
             t!("Changes show here once the repository is down."),
@@ -46,6 +55,13 @@ pub fn none_yet(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
                 )
                 .icon(Icon::Plus)
                 .on_click(cx.listener(move |bench, _, _, cx| bench.choose_repos(&id, cx))),
+            )
+        }))
+        .children(elsewhere.map(|project| {
+            div().pt(SPACE_2).child(
+                Button::new("git-get-code", t!("Get the code…"), Variant::Outline)
+                    .icon(Icon::Download)
+                    .on_click(cx.listener(move |bench, _, _, cx| bench.choose_code(&project, cx))),
             )
         }))
         .into_any_element()

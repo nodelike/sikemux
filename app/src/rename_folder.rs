@@ -18,7 +18,7 @@ use sikemux_view::workspace::Workspace;
 use crate::core::Target;
 use crate::hosts::Place;
 use crate::icons::Icon;
-use crate::theme::{self, Tokens, SPACE_1H, SPACE_2, SPACE_3, TEXT_2XS, TEXT_LG, TEXT_XS};
+use crate::theme::{self, Tokens, SPACE_2, SPACE_3, TEXT_LG, TEXT_XS};
 use crate::toast;
 use crate::ui::{self, dialog};
 use crate::workbench::Workbench;
@@ -30,6 +30,7 @@ const SHOWN_PATH: usize = 46;
 /// The folder being renamed, while its dialog is open.
 pub struct Renaming {
     project: String,
+    title: String,
     folder: PathBuf,
     name: Entity<InputState>,
     working: bool,
@@ -62,6 +63,7 @@ impl Workbench {
         else {
             return;
         };
+        let title = project.name.clone();
         let (project, folder) = (project.id.clone(), project.path.clone());
         let name = cx.new(|cx| {
             let mut state = InputState::new(window, cx);
@@ -81,6 +83,7 @@ impl Workbench {
         });
         self.overlays.renaming_folder = Some(Renaming {
             project,
+            title,
             folder,
             name,
             working: false,
@@ -105,7 +108,7 @@ impl Workbench {
         }
         renaming.working = true;
         renaming.refused = None;
-        let project = renaming.project.clone();
+        let (project, title) = (renaming.project.clone(), renaming.title.clone());
         let asked =
             Target::here(&self.asks).request_typed::<call::RenameProject>(RenameProjectParams {
                 project_id: Some(project.clone()),
@@ -119,12 +122,14 @@ impl Workbench {
                 let open = (bench.overlays.renaming_folder.as_mut())
                     .filter(|renaming| renaming.project == project);
                 match (answer, open) {
-                    (Ok(renamed), open) => {
+                    (Ok(_), open) => {
                         if open.is_some() {
                             bench.overlays.renaming_folder = None;
                         }
-                        let name = ui::path::file_name(&renamed.new_path);
-                        let done = t!("Renamed folder to {name}", name = name);
+                        let done = t!(
+                            "Renamed the folder. The project is still called {name}.",
+                            name = title
+                        );
                         bench.notify(toast::success(done), cx);
                     }
                     (Err(error), Some(renaming)) => {
@@ -253,29 +258,14 @@ pub fn view(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElement
     let renaming = bench.overlays.renaming_folder.as_ref()?;
     let t = Tokens::get(cx).clone();
     let name = renaming.typed(cx);
-    let parent = renaming.folder.parent().unwrap_or(&renaming.folder);
-    let becomes = div()
-        .min_w_0()
-        .flex()
-        .items_center()
-        .gap(SPACE_1H)
-        .text_color(t.text_tertiary)
-        .child(ui::icon(Icon::Folder, 12.))
-        .child(
-            div()
-                .min_w_0()
-                .truncate()
-                .font_family(theme::mono_font())
-                .text_size(theme::ui_text(TEXT_2XS))
-                .child(shown(&parent.join(&name))),
-        );
-    let note = div()
-        .text_size(theme::ui_text(TEXT_XS))
-        .line_height(theme::ui_text(TEXT_LG))
-        .text_color(t.text_tertiary)
-        .child(t!(
-            "Renames the folder on disk. Chats, memory, tasks and worktrees stay with it."
-        ));
+    let note = dialog::fine_print(
+        &t!(
+            "Changes **{path}**. The project keeps the name **{name}**.",
+            path = shown(&renaming.folder),
+            name = renaming.title
+        ),
+        cx,
+    );
     let refused = renaming.refused.clone().map(|why| {
         div()
             .text_size(theme::ui_text(TEXT_XS))
@@ -287,7 +277,6 @@ pub fn view(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElement
         .pt(SPACE_3)
         .gap(SPACE_2)
         .child(dialog::field(t!("Folder name"), &renaming.name, true, cx))
-        .child(becomes)
         .child(note)
         .children(refused)
         .into_any_element();
@@ -301,7 +290,7 @@ pub fn view(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElement
     let label = if renaming.working {
         t!("Renaming…")
     } else {
-        t!("Rename")
+        t!("Rename folder")
     };
     let foot = dialog::hinted_foot(dialog::escape(t!("cancel"), cx), cx)
         .child(dialog::button(
@@ -322,7 +311,7 @@ pub fn view(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElement
             .disabled(!renaming.renames(&name))
             .busy(renaming.working),
         );
-    let title = t!("Rename folder").into();
+    let title = t!("Rename folder on disk").into();
     Some(
         dialog::marked_sheet(Icon::Pencil, title, body, foot, rename, close, cx).into_any_element(),
     )

@@ -126,6 +126,7 @@ pub(crate) use composing::{drafting, mounted};
 pub(crate) use mention::{AGENT, FILE, TRACKED};
 pub(crate) use meta::clock;
 pub use pane::pane;
+pub(crate) use questions::radio;
 pub use questions::{question_keys, Answering, Question};
 pub use row_state::ChatRow;
 pub(crate) use rows::ROW_SIDE;

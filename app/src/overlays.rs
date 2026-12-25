@@ -85,7 +85,10 @@ overlays! {
     sending_teammate: crate::send_to::SendToTeammate => SendToTeammate, Dialog, true, crate::send_to::view;
     installing_mod: crate::mod_install::Installing => InstallingMod, Dialog, true, crate::mod_install::view;
     installing_theme: crate::theme_install::Installing => InstallingTheme, Dialog, true, crate::theme_install::view;
+    merging_projects: crate::merge_projects::Merging => MergingProjects, Dialog, true, crate::merge_projects::view;
     making_project: crate::new_project::Making => MakingProject, Dialog, true, crate::new_project::view;
+    connecting_project: crate::org_projects::Connecting => ConnectingProject, Dialog, true, crate::org_projects::connect_view;
+    getting_code: crate::org_projects::GettingCode => GettingCode, Dialog, true, crate::org_projects::view;
     renaming_folder: crate::rename_folder::Renaming => RenamingFolder, Dialog, true, crate::rename_folder::view;
     /// The bug report the person is writing, and then the issue it was filed as.
     reporting_bug: crate::screens::bug_report::Reporting => ReportingBug, Dialog, true, crate::screens::bug_report::view;
@@ -98,6 +101,8 @@ overlays! {
     command_popup: crate::command_popup::Popup => CommandPopup, Over, true;
     /// The agent whose title is being edited in place, in its header or its rail row.
     retitling: Retitling => Retitling, InPlace, true;
+    /// The project whose name is being edited in its rail row.
+    naming_project: crate::rename_project::Naming => NamingProject, InPlace, true;
 }
 
 impl Overlays {

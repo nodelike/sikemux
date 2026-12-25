@@ -131,6 +131,7 @@ impl Rails {
             slide: crate::track::Slide::default(),
             spaces: crate::track::Slide::default(),
             project_menu: Default::default(),
+            lit: Vec::new(),
             keyed,
         }
     }
@@ -223,6 +224,8 @@ pub struct Rails {
     pub(crate) spaces: crate::track::Slide<Option<String>>,
     /// The project whose right-click menu is open, so its row's tooltip stays off the menu.
     pub(crate) project_menu: Rc<RefCell<Option<String>>>,
+    /// The projects whose rows light up, by id, while the line offering to merge them is pointed at.
+    pub(crate) lit: Vec<String>,
 }
 
 pub const SIDE_RAIL: RailWidth = RailWidth {

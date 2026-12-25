@@ -22,6 +22,7 @@ use crate::agents::rows::AgentRow;
 use crate::copies::{CopyRows, Folded, HostCopy};
 use crate::hosts::Place;
 use crate::icons::Icon;
+use crate::org_projects::Access;
 use crate::store::WindowScope;
 use crate::theme::{
     radius_1, radius_2, Tokens, SPACE_0, SPACE_1, SPACE_1H, SPACE_2, TEXT_3XS, TEXT_SM, TEXT_XS,
@@ -204,7 +205,7 @@ pub(super) fn project_tree(
             ))
     });
     let project = (front.as_ref()).and_then(|copy| bench.project_on(&copy.place, &copy.project));
-    let mark = PlaceMark::of_project(project).draw(14., cx);
+    let mark = PlaceMark::of_project(bench, project).draw(14., cx);
     let offline = project
         .and_then(|project| crate::servers::offline_for(bench, project))
         .map(|server| crate::servers::offline_ring(&key, server, cx));
@@ -227,7 +228,7 @@ pub(super) fn project_tree(
         where_held.as_ref().map_or(0., |(_, width)| *width),
     ) - ring;
     let go = {
-        let (front, identity) = (front, folded.identity.clone());
+        let (front, identity) = (front.clone(), folded.identity.clone());
         cx.listener(move |bench, _, _, cx| {
             if let Some(front) = &front {
                 bench.go_to_copy(front, identity.as_deref(), cx)
@@ -240,12 +241,20 @@ pub(super) fn project_tree(
             bench.window_on(&scope, cx).is_some()
         })
         .then(|| crate::fronts::in_another_window(format!("project-window-{key}"), cx));
+    let lit = !bench.rails.lit.is_empty()
+        && (front.as_ref()).is_some_and(|front| bench.rails.lit.contains(&front.project));
     let name = folded.name.clone();
+    let naming = (bench.overlays.naming_project.as_ref())
+        .filter(|naming| {
+            (front.as_ref()).is_some_and(|front| naming.names(&front.place, &front.project))
+        })
+        .map(|naming| crate::rename_project::field(naming, cx));
     let row = Row::new(
         SharedString::from(format!("project-{key}")),
         folded.name.clone(),
     )
     .mark(16., mark)
+    .title_view(naming)
     .quiet()
     .bold(active)
     .chosen(active)
@@ -275,6 +284,11 @@ pub(super) fn project_tree(
         .id(SharedString::from(format!("project-menu-{key}")))
         .group(PROJECT_ROW)
         .relative()
+        .rounded(radius_1())
+        .when(lit, |row| {
+            let accent = Tokens::get(cx).accent;
+            row.bg(accent.opacity(0.13))
+        })
         .children(ui::spot(|| format!("project-row-{name}")))
         .context_menu(ui::menu(menu))
         .child(row)
@@ -336,9 +350,21 @@ fn project_menu(
         }
         _ => folded.own.as_ref(),
     };
-    let renamed = held
-        .filter(|held| !held.space_home && held.cloning.is_none())
+    let kept = held.is_some_and(ProjectInfo::kept_by_sikemux);
+    let steady = held.filter(|held| !held.space_home && held.cloning.is_none());
+    let attaches = steady
+        .filter(|held| Access::of(held) == Access::Open)
         .map(|held| held.id.clone());
+    let relocates = steady.filter(|_| !kept).map(|held| held.id.clone());
+    let named = (front.as_ref())
+        .filter(|front| {
+            (bench.project_on(&front.place, &front.project))
+                .is_some_and(crate::rename_project::can_rename)
+        })
+        .map(|front| (front.place.clone(), front.project.clone()));
+    let (joins, merge_into) = front.as_ref().map_or((None, None), |front| {
+        crate::merge_projects::merge_menus(bench, &front.place, &front.project, cx)
+    });
     let workspaces = workspace_menu(bench, folded, cx);
     let open_on = (folded.copies.len() > 1).then(|| crate::copies::open_on_menu(bench, folded, cx));
     let copy_to = (front.is_some() && !bench.copy_targets(folded).is_empty())
@@ -408,48 +434,44 @@ fn project_menu(
             group = true;
         }
         if let Some(path) = &path {
-            let (shown, copied) = (path.clone(), path.to_string_lossy().into_owned());
-            popup = popup
-                .item(
-                    ui::MenuRow::new(crate::i18n::tr(ui::REVEAL))
-                        .icon(Icon::Folder)
-                        .item(cx)
-                        .on_click(move |_, _, cx| cx.reveal_path(&shown)),
-                )
-                .item(
-                    ui::MenuRow::new(t!("Copy path"))
-                        .icon(Icon::Copy)
-                        .item(cx)
-                        .on_click(act(Rc::new(move |bench, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()));
-                            bench.notify(toast::success(t!("Path copied")), cx)
-                        }))),
-                );
-            if let Some(id) = renamed.clone() {
+            if !kept {
+                let (shown, copied) = (path.clone(), path.to_string_lossy().into_owned());
+                popup = popup
+                    .item(
+                        ui::MenuRow::new(crate::i18n::tr(ui::REVEAL))
+                            .icon(Icon::Folder)
+                            .item(cx)
+                            .on_click(move |_, _, cx| cx.reveal_path(&shown)),
+                    )
+                    .item(
+                        ui::MenuRow::new(t!("Copy path"))
+                            .icon(Icon::Copy)
+                            .item(cx)
+                            .on_click(act(Rc::new(move |bench, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()));
+                                bench.notify(toast::success(t!("Path copied")), cx)
+                            }))),
+                    );
+            }
+            if let Some(id) = attaches.clone() {
                 popup = popup.item(
                     ui::MenuRow::new(t!("Attach repositories…"))
                         .icon(Icon::Git)
                         .item(cx)
-                        .on_click(act(Rc::new({
-                            let id = id.clone();
-                            move |bench, _, cx| bench.choose_repos(&id, cx)
+                        .on_click(act(Rc::new(move |bench, _, cx| {
+                            bench.choose_repos(&id, cx)
                         }))),
                 );
-                popup = popup.item(if path.is_dir() {
-                    ui::MenuRow::new(t!("Rename folder…"))
-                        .icon(Icon::Pencil)
-                        .item(cx)
-                        .on_click(act(Rc::new(move |bench, window, cx| {
-                            bench.rename_folder(&id, window, cx)
-                        })))
-                } else {
+            }
+            if let Some(id) = relocates.clone().filter(|_| !path.is_dir()) {
+                popup = popup.item(
                     ui::MenuRow::new(t!("Relocate folder…"))
                         .icon(Icon::Search)
                         .item(cx)
                         .on_click(act(Rc::new(move |bench, _, cx| {
                             bench.relocate_folder(&id, cx)
-                        })))
-                });
+                        }))),
+                );
             }
             group = true;
         }
@@ -464,9 +486,35 @@ fn project_menu(
                 .clone()
                 .map(|items| (Icon::Laptop, t!("Copy to host"), items)),
         ];
-        let organize = submenus.iter().any(Option::is_some) || team.is_some();
+        let organize = named.is_some()
+            || joins.is_some()
+            || merge_into.is_some()
+            || submenus.iter().any(Option::is_some)
+            || team.is_some();
         if group && organize {
             popup = popup.separator();
+        }
+        if let Some(joins) = &joins {
+            popup = joins(popup, window, cx);
+        }
+        if let Some(items) = merge_into.clone() {
+            popup = popup.submenu_with_icon(
+                Some(Icon::Merge.into()),
+                t!("Merge into…"),
+                window,
+                cx,
+                ui::menu(move |popup, window, cx| items(popup, window, cx)),
+            );
+        }
+        if let Some((place, project)) = named.clone() {
+            popup = popup.item(
+                ui::MenuRow::new(t!("Rename project…"))
+                    .icon(Icon::Pencil)
+                    .item(cx)
+                    .on_click(act(Rc::new(move |bench, window, cx| {
+                        bench.rename_project(place.clone(), &project, window, cx)
+                    }))),
+            );
         }
         for (icon, label, items) in submenus.into_iter().flatten() {
             popup = popup.submenu_with_icon(
@@ -624,7 +672,7 @@ fn team_menu(
         .into_iter()
         .filter(|org| org.active)
         .collect();
-    if shared.is_none() && orgs.is_empty() {
+    if shared.is_none() && (orgs.is_empty() || project.org_project.is_some()) {
         return None;
     }
     let share = {
@@ -651,6 +699,8 @@ fn team_menu(
             }
         }
     };
+    let known = (project.org_match_hint.as_ref()).map(|hint| hint.org_id.clone());
+    let project = project.id.clone();
     Some(Rc::new(move |mut popup, window, cx| match &shared {
         Some(shared) => {
             let (share, pause, shared) = (share.clone(), pause.clone(), shared.clone());
@@ -684,12 +734,25 @@ fn team_menu(
         }
         None => {
             for org in &orgs {
-                popup = popup.item(
-                    ui::MenuRow::new(t!("Connect to {org}", org = org.name))
-                        .org_mark(org.name.clone(), org.id.clone())
-                        .item(cx)
-                        .on_click(share(Some(org.id.clone()))),
-                );
+                let known = known.as_ref() == Some(&org.id);
+                let label = match known {
+                    true => t!("Connect to {org}…", org = org.name),
+                    false => t!("Connect to {org}", org = org.name),
+                };
+                let row = ui::MenuRow::new(label)
+                    .org_mark(org.name.clone(), org.id.clone())
+                    .item(cx);
+                popup = popup.item(match known {
+                    true => {
+                        let (this, place, project) = (this.clone(), place.clone(), project.clone());
+                        row.on_click(move |_, _, cx| {
+                            let place = place.clone();
+                            let _ =
+                                this.update(cx, |bench, cx| bench.ask_connect(place, &project, cx));
+                        })
+                    }
+                    false => row.on_click(share(Some(org.id.clone()))),
+                });
             }
             popup
         }
@@ -865,7 +928,7 @@ fn surfaces(
     let bench = cx.entity().downgrade();
     let mut rows: Vec<AnyElement> = Vec::new();
     let has_repos = (workbench.project())
-        .is_none_or(|project| project.has_repos() || project.cloning.is_some());
+        .is_none_or(|project| project.has_local_repos() || project.cloning.is_some());
     for (index, surface) in crate::pane_kind::SURFACES.into_iter().enumerate() {
         let (kind, command) = (surface.kind, surface.command);
         if kind == PaneKind::Git && !has_repos && front != Some(kind) {
