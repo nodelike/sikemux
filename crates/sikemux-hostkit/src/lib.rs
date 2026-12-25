@@ -11,6 +11,7 @@ pub mod hang_reports;
 pub mod login_item;
 pub mod opened;
 pub mod panic_reports;
+pub mod stdio;
 
 // reqwest is built without a TLS crypto backend of its own, so every HTTP
 // client in the app, the core and their plugins uses the one installed here.

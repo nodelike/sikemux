@@ -42,12 +42,12 @@ pub fn red(text: &str) -> String {
 
 pub fn done(what: &str, detail: &str) {
     if detail.is_empty() {
-        println!("  {} {what}", accent("✓"));
+        sikemux_hostkit::outln!("  {} {what}", accent("✓"));
     } else {
-        println!("  {} {what:<32} {}", accent("✓"), dim(detail));
+        sikemux_hostkit::outln!("  {} {what:<32} {}", accent("✓"), dim(detail));
     }
 }
 
 pub fn note(text: &str) {
-    println!("  {}", dim(text));
+    sikemux_hostkit::outln!("  {}", dim(text));
 }

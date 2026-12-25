@@ -65,7 +65,7 @@ fn message(word: &str) -> Result<String, String> {
 
 pub(super) fn chat(args: &[String]) -> Result<i32, String> {
     let Some((command, rest)) = args.split_first() else {
-        print!("{}", command_help("chat").unwrap_or_default());
+        sikemux_hostkit::out!("{}", command_help("chat").unwrap_or_default());
         return Ok(0);
     };
     let options = options(rest)?;
@@ -85,7 +85,7 @@ pub(super) fn chat(args: &[String]) -> Result<i32, String> {
             let started = caller.start(&project, &text, &options)?;
             if !options.wait {
                 return print_answer(&started, options.json, |started| {
-                    println!("{}", label(started));
+                    sikemux_hostkit::outln!("{}", label(started));
                 });
             }
             let chat = started
@@ -128,7 +128,7 @@ pub(super) fn chat(args: &[String]) -> Result<i32, String> {
 
 fn print_answer(answer: &Value, json: bool, plain: impl Fn(&Value)) -> Result<i32, String> {
     if json {
-        println!(
+        sikemux_hostkit::outln!(
             "{}",
             serde_json::to_string_pretty(answer).unwrap_or_default()
         );
@@ -159,32 +159,32 @@ fn print_chats(chats: &[Value]) {
         if let Some(title) = chat["title"].as_str() {
             line.push_str(&format!(" {title}"));
         }
-        println!("{}", line.trim_end());
+        sikemux_hostkit::outln!("{}", line.trim_end());
     }
 }
 
 fn print_turns(answer: &Value) {
     for turn in answer["turns"].as_array().into_iter().flatten() {
         for asked in turn["asked"].as_array().into_iter().flatten() {
-            println!(
+            sikemux_hostkit::outln!(
                 "> {}: {}",
                 asked["from"].as_str().unwrap_or_default(),
                 asked["text"].as_str().unwrap_or_default()
             );
         }
         for said in turn["said"].as_array().into_iter().flatten() {
-            println!("{}", said.as_str().unwrap_or_default());
+            sikemux_hostkit::outln!("{}", said.as_str().unwrap_or_default());
         }
         if let Some(tools) = turn["tools"].as_str() {
-            println!("({tools})");
+            sikemux_hostkit::outln!("({tools})");
         }
         if let Some(answer) = turn["answer"].as_str() {
-            println!("{answer}");
+            sikemux_hostkit::outln!("{answer}");
         }
-        println!();
+        sikemux_hostkit::outln!();
     }
     if let Some(note) = answer["note"].as_str() {
-        eprintln!("{note}");
+        sikemux_hostkit::errln!("{note}");
     }
 }
 
@@ -359,7 +359,7 @@ fn sign_in() -> Result<String, String> {
         .get("id")
         .and_then(Value::as_str)
         .ok_or("Sikemux did not start the sign-in")?;
-    eprintln!(
+    sikemux_hostkit::errln!(
         "Allow this terminal in Sikemux: check that it shows {}, then choose what it may do.",
         asked
             .get("check")
@@ -378,7 +378,7 @@ fn sign_in() -> Result<String, String> {
             true,
         )
         .map_err(|error| format!("could not keep the sign-in in {}: {error}", path.display()))?;
-        eprintln!("Signed in. Remove it any time in Sikemux's settings.");
+        sikemux_hostkit::errln!("Signed in. Remove it any time in Sikemux's settings.");
         return Ok(token.to_owned());
     }
     Err("Nobody answered in Sikemux; run the command again".into())

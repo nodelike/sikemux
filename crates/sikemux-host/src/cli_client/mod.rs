@@ -43,7 +43,7 @@ pub fn run() -> i32 {
     match run_inner() {
         Ok(code) => code,
         Err(message) => {
-            eprintln!("sikemux: {message}");
+            sikemux_hostkit::errln!("sikemux: {message}");
             1
         }
     }
@@ -52,25 +52,27 @@ pub fn run() -> i32 {
 fn run_inner() -> Result<i32, String> {
     let mut args: Vec<String> = env::args().skip(1).collect();
     let Some((command, rest)) = args.split_first() else {
-        print!("{}", overview());
+        sikemux_hostkit::out!("{}", overview());
         return Ok(0);
     };
     let command = command.as_str();
     let wants_help = rest.iter().any(|arg| arg == "-h" || arg == "--help");
     match command {
         "--version" | "-V" | "version" => {
-            println!("sikemux {}", env!("CARGO_PKG_VERSION"));
+            sikemux_hostkit::outln!("sikemux {}", env!("CARGO_PKG_VERSION"));
             return Ok(0);
         }
         "--help" | "-h" | "help" => {
             match rest.first() {
-                Some(topic) => print!("{}", command_help(topic).ok_or_else(|| unknown(topic))?),
-                None => print!("{}", overview()),
+                Some(topic) => {
+                    sikemux_hostkit::out!("{}", command_help(topic).ok_or_else(|| unknown(topic))?);
+                }
+                None => sikemux_hostkit::out!("{}", overview()),
             }
             return Ok(0);
         }
         _ if wants_help && command_help(command).is_some() => {
-            print!("{}", command_help(command).unwrap_or_default());
+            sikemux_hostkit::out!("{}", command_help(command).unwrap_or_default());
             return Ok(0);
         }
         "tool" => return execute_tool(rest),
@@ -220,7 +222,7 @@ fn prune_target(args: &[String]) -> Result<i32, String> {
         return Ok(0);
     };
     let verb = if dry_run { "Would free" } else { "Freed" };
-    println!(
+    sikemux_hostkit::outln!(
         "{verb} {:.1} GB from {}",
         freed as f64 / (1024.0 * 1024.0 * 1024.0),
         target.display()
@@ -247,7 +249,7 @@ fn execute_tool(args: &[String]) -> Result<i32, String> {
         TOOLS_REPLY_TIMEOUT,
     )
     .map_err(|(Failure::NotSent(message) | Failure::Sent(message))| message)?;
-    println!("{value}");
+    sikemux_hostkit::outln!("{value}");
     Ok(0)
 }
 

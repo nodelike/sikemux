@@ -7,7 +7,7 @@ use super::command_help;
 
 pub(super) fn bug(args: &[String]) -> Result<i32, String> {
     let Some((sub, rest)) = args.split_first() else {
-        print!("{}", command_help("bug").unwrap_or_default());
+        sikemux_hostkit::out!("{}", command_help("bug").unwrap_or_default());
         return Ok(0);
     };
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -63,7 +63,7 @@ async fn run_async(sub: &str, args: &[String]) -> Result<i32, String> {
                 )
                 .await
                 .map_err(|error| error.to_string())?;
-            println!(
+            sikemux_hostkit::outln!(
                 "{}",
                 json!({ "status": "cancelled", "approvalId": approval_id })
             );
@@ -126,6 +126,6 @@ fn parse_submit_args(args: &[String]) -> Result<Value, String> {
 
 fn print_json(value: &Value) -> Result<(), String> {
     let text = serde_json::to_string_pretty(value).map_err(|error| error.to_string())?;
-    println!("{text}");
+    sikemux_hostkit::outln!("{text}");
     Ok(())
 }

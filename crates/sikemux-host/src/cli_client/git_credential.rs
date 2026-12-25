@@ -63,7 +63,7 @@ pub fn run_if_git_credential_helper() -> Option<i32> {
     Some(match git_credential(&args) {
         Ok(code) => code,
         Err(message) => {
-            eprintln!("git-credential-sikemux: {message}");
+            sikemux_hostkit::errln!("git-credential-sikemux: {message}");
             1
         }
     })

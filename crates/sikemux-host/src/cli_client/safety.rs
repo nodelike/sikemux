@@ -8,7 +8,7 @@ use super::command_help;
 
 pub(super) fn safety(args: &[String]) -> Result<i32, String> {
     let Some((sub, rest)) = args.split_first() else {
-        print!("{}", command_help("safety").unwrap_or_default());
+        sikemux_hostkit::out!("{}", command_help("safety").unwrap_or_default());
         return Ok(0);
     };
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -149,6 +149,6 @@ fn flag_f64(args: &[String], flag: &str) -> Result<Option<f64>, String> {
 
 fn print_json(value: &Value) -> Result<(), String> {
     let text = serde_json::to_string_pretty(value).map_err(|error| error.to_string())?;
-    println!("{text}");
+    sikemux_hostkit::outln!("{text}");
     Ok(())
 }

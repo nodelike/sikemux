@@ -49,7 +49,7 @@ pub(super) fn triage(args: &[String]) -> Result<i32, String> {
         folder.display()
     );
     if print {
-        println!("{}\n\n{prompt}", folder.display());
+        sikemux_hostkit::outln!("{}\n\n{prompt}", folder.display());
         return Ok(0);
     }
     let agent = match agent {
@@ -59,8 +59,8 @@ pub(super) fn triage(args: &[String]) -> Result<i32, String> {
             .find(|agent| on_path(agent))
             .ok_or("neither claude nor codex is on PATH; install one, or run `sikemux triage --print` and hand the folder to another agent")?,
     };
-    eprintln!("Logs gathered in {}", folder.display());
-    eprintln!("Starting {agent}. Describe what went wrong when it asks.");
+    sikemux_hostkit::errln!("Logs gathered in {}", folder.display());
+    sikemux_hostkit::errln!("Starting {agent}. Describe what went wrong when it asks.");
     let status = sikemux_process::user_environment::command(agent)
         .arg(&prompt)
         .current_dir(&folder)

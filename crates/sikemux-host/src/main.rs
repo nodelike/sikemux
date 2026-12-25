@@ -13,7 +13,7 @@ use sikemux_host::cli_client;
 fn main() {
     #[cfg(windows)]
     if let Err(error) = sikemux_trust::pin_library_search() {
-        eprintln!("Sikemux could not limit where it loads libraries from: {error}");
+        sikemux_hostkit::errln!("Sikemux could not limit where it loads libraries from: {error}");
         std::process::exit(1);
     }
     let first = std::env::args_os().nth(1);
