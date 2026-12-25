@@ -1,0 +1,64 @@
+# What an org project's rows open: folding its twins in the rail into it, a new name, and getting
+# the code this computer has no copy of.
+stage 1440 900
+window 1440 900
+prefer themeId aura-noir
+prefer starAsked true
+team acme https://acme.invalid/storefront.git
+project storefront shop-site
+chat Senku
+title "Invoice pay button"
+org-catalog org-projects.json vendor-reviews=viewer
+project warehouse line-shop https://acme.invalid/warehouse.git
+project payments line-shop https://acme.invalid/payments.git
+settle 4
+org-catalog org-projects.json vendor-reviews=viewer
+settle 5
+click 92,305
+settle 3
+click "Merge all 2…"
+settle 3
+snap org-projects-merge
+prefer themeId aura-day
+settle 1
+snap org-projects-merge-light
+prefer themeId aura-noir
+settle 1
+key escape
+settle 1
+rclick 90,176
+settle 1
+click "Rename project…"
+settle 2
+snap org-projects-rename
+prefer themeId aura-day
+settle 1
+snap org-projects-rename-light
+prefer themeId aura-noir
+settle 1
+key escape
+settle 1
+click "Mobile app"
+settle 2
+click 92,280
+settle 3
+click 692,69
+settle 3
+click "Get the code…"
+settle 3
+snap org-projects-get-code
+prefer themeId aura-day
+settle 1
+snap org-projects-get-code-light
+prefer themeId aura-noir
+settle 1
+key escape
+settle 1
+click "Show"
+settle 2
+snap org-projects-repos
+prefer themeId aura-day
+settle 1
+snap org-projects-repos-light
+prefer themeId aura-noir
+settle 1

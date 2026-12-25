@@ -493,6 +493,7 @@ impl Workbench {
         if repos_moved {
             self.follow_attached(cx);
         }
+        self.follow_merge(cx);
         if !moved.is_empty() {
             self.follow_folders(&place, &moved, cx);
         }

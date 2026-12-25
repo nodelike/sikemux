@@ -38,6 +38,7 @@ pub(super) fn filter_count(
     let mut hits = 0usize;
     let check_text = settings.check.read(cx).value().to_lowercase();
     let static_rows = [
+        "name rename project".to_owned(),
         format!("folder path {folder}"),
         "space".to_owned(),
         "repositories git attach detach main".to_owned(),
@@ -106,7 +107,7 @@ pub(super) fn page(
         groups.push(gutter_group(
             t!("General"),
             None,
-            t!("Where this project lives on this host."),
+            t!("What it's called and where it lives on this host."),
             None,
             general_rows,
             wide,

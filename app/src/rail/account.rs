@@ -41,7 +41,7 @@ pub(super) fn account(bench: &Workbench, cx: &mut Context<Workbench>) -> impl In
     let shown = bench.shown_space();
     let front = workspaces.iter().find(|workspace| workspace.id == shown);
     let mark = match front.map(|workspace| &workspace.mark) {
-        Some(PlaceMark::Org { name, id }) => ui::org_mark(name, id, 20., cx).into_any_element(),
+        Some(PlaceMark::Org { name, id, .. }) => ui::org_mark(name, id, 20., cx).into_any_element(),
         Some(PlaceMark::Icon(Some(icon))) if shown.is_some() => ui::icon(*icon, 16.)
             .text_color(t.text_secondary)
             .into_any_element(),

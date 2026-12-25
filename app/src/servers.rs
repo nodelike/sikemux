@@ -111,6 +111,19 @@ pub fn signed_in(server: &ServerAccountView) -> bool {
         )
 }
 
+/// What the org `id` is called, when this computer is signed in to it.
+pub(crate) fn org_name<'a>(bench: &'a Workbench, id: &str) -> Option<&'a str> {
+    let account = bench.this_view().and_then(|view| view.account.as_deref());
+    let elsewhere = (bench.servers.listed.iter()).flat_map(|server| &server.orgs);
+    (sikemux_accounts::shown_orgs(account).find(|org| org.id == id))
+        .map(|org| org.name.as_str())
+        .or_else(|| {
+            (elsewhere.into_iter())
+                .find(|org| org.id == id || org.org_id == id)
+                .map(|org| org.name.as_str())
+        })
+}
+
 /// The orgs shown in the app: the default server's as its account tells them, then every other
 /// server's. Two orgs of one name also carry their server's name.
 pub fn orgs(bench: &Workbench) -> Vec<AccountOrg> {

@@ -137,6 +137,16 @@ made for other apps.
 - New project asks for a name and offers no repository, a new one or existing ones, on one
   small sheet. Settings keeps a project's repositories as rows under General. Main is a star,
   as in Changes; detaching leaves the folder alone, so it asks nothing and offers Undo.
+- An org's projects sit in the one PROJECTS list with the person's own; a small quiet org mark is
+  the only difference. Code that isn't on this computer is a muted line with **Get the code…**,
+  never an error, and a project with none of it here opens like any other.
+- What the org allows is one 40px line atop the project: read only, put away, or no longer
+  shared. It is said once, in secondary ink, and nothing is taken off the computer for it.
+- Renaming a project changes its name, for everyone when an org holds it, and sits in its menu
+  and Settings. Renaming the folder is the pencil beside the path in Settings, nowhere else.
+- When repositories of a project are also projects in the rail, one 35px line under the tiles
+  says how many and offers to merge them; pointing at it lights their rows, and × keeps them
+  apart for good. Merging counts what comes along first, and its toast offers Undo.
 - Thoughts is a capture transcript, never an inbox: under each thought sits one quiet receipt
   line (`→`, the agent's mark, `@Chief · Project`, or `Saved`) that opens where it went. No
   standing buttons, filter chips or counts; what else can be done shows on hover. Every menu

@@ -147,6 +147,10 @@ pub(super) fn page(
                 .child(hero_text)
                 .into_any_element(),
         );
+        let project = bench.project_at(folder);
+        sections.extend(
+            project.and_then(|project| crate::org_projects::access_line(bench, project, this, cx)),
+        );
         let open_agents = agents.as_ref().map_or(&[][..], |agents| &agents.open);
         sections.push(stat_strip(
             open_agents,
@@ -156,6 +160,11 @@ pub(super) fn page(
             this,
             cx,
         ));
+        sections.extend(
+            project.and_then(|project| {
+                crate::merge_projects::duplicate_line(bench, project, this, cx)
+            }),
+        );
     }
 
     let show_asks = query.is_empty() || !active_asks.is_empty() || !snoozed_asks.is_empty();

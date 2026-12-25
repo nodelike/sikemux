@@ -98,6 +98,11 @@ pub struct PlaybookTab {
     space: rows::Choice,
     spaces: SpaceOffer,
     check: Entity<InputState>,
+    name: Entity<InputState>,
+    /// The project's name as the field was last filled in with.
+    name_was: String,
+    /// The repositories of a project with none here are listed one by one.
+    repos_shown: bool,
     new_trigger: Option<new_trigger::NewTrigger>,
     confirm_remove: bool,
     shared: shared::Shared,
@@ -486,7 +491,10 @@ impl Workbench {
             cx.new(|cx| InputState::new(window, cx).placeholder(t!("What should happen instead?")));
         let check = cx.new(|cx| InputState::new(window, cx).placeholder("pnpm check"));
 
-        let folder_check = folder.to_owned();
+        let name_was = (self.project_at(folder)).map_or_else(String::new, |held| held.name.clone());
+        let name = cx.new(|cx| InputState::new(window, cx).default_value(name_was.clone()));
+
+        let (folder_check, folder_name) = (folder.to_owned(), folder.to_owned());
         let subs = vec![
             cx.subscribe(&filter, |bench, _, event, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -501,6 +509,16 @@ impl Workbench {
             cx.subscribe(&check, move |bench, _, event, cx| {
                 if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
                     bench.save_check_command(&folder_check, cx);
+                }
+            }),
+            cx.subscribe(&name, move |bench, input, event, cx| {
+                if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
+                    let typed = input.read(cx).value().to_string();
+                    let Some(id) = bench.project_at(&folder_name).map(|held| held.id.clone())
+                    else {
+                        return;
+                    };
+                    bench.save_project_name(bench.place(), &id, &typed, cx);
                 }
             }),
         ];
@@ -535,6 +553,9 @@ impl Workbench {
                 space,
                 spaces,
                 check,
+                name,
+                name_was,
+                repos_shown: false,
                 new_trigger: None,
                 confirm_remove: false,
                 shared: shared::Shared::default(),
@@ -737,6 +758,19 @@ pub fn pane(
         });
     }
 
+    if let Some(name) = (bench.project_at(folder))
+        .map(|project| &project.name)
+        .filter(|name| **name != settings.name_was)
+    {
+        let (folder, name) = (folder.to_owned(), name.clone());
+        cx.defer_in(window, move |bench, window, cx| {
+            if let Some(settings) = bench.settings_of(&folder) {
+                settings.name_was.clone_from(&name);
+                (settings.name).update(cx, |input, cx| input.set_value(name, window, cx));
+            }
+        });
+    }
+
     let t = Tokens::get(cx).clone();
     let playbook = bench.playbook_of(folder);
     let query_raw = settings.filter.read(cx).value().to_string();
@@ -912,9 +946,15 @@ fn top_strip(
     let t = Tokens::get(cx).clone();
     let project = bench.project_at(folder);
     let project_name = project
-        .map(|p| p.name.clone())
+        .map(|project| {
+            (bench.overlays.naming_project.as_ref())
+                .filter(|naming| naming.names(&bench.place(), &project.id))
+                .map_or_else(|| project.name.clone(), |naming| naming.typed(cx).into())
+        })
         .unwrap_or_else(|| crate::ui::path::file_name(Path::new(folder)));
+    let access = project.and_then(|project| crate::org_projects::access_tag(project, cx));
     let branch_pill = project
+        .filter(|project| project.has_local_repos())
         .and_then(|p| p.git.as_ref())
         .filter(|g| !g.branch.is_empty())
         .map(|git| {
@@ -1031,6 +1071,7 @@ fn top_strip(
                         .whitespace_nowrap()
                         .child(project_name),
                 )
+                .children(access)
                 .children(branch_pill)
                 .child(
                     div()
