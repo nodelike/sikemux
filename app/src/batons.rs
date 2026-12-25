@@ -446,6 +446,7 @@ impl PickUp {
 #[derive(IntoElement)]
 struct RowBody {
     body: Stateful<Div>,
+    tip: SharedString,
     open: bool,
 }
 
@@ -463,6 +464,7 @@ impl Selectable for RowBody {
 impl RenderOnce for RowBody {
     fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
         self.body
+            .when(!self.open, |body| body.tooltip(ui::tooltip(self.tip)))
     }
 }
 
@@ -553,6 +555,7 @@ pub(crate) fn rail_rows(bench: &Workbench, cx: &mut Context<Workbench>) -> Vec<A
                         Anchor::TopLeft,
                         RowBody {
                             open: false,
+                            tip: tip.into(),
                             body: div()
                                 .id(SharedString::from(format!("baton-body:{id}")))
                                 .w_full()
@@ -560,7 +563,6 @@ pub(crate) fn rail_rows(bench: &Workbench, cx: &mut Context<Workbench>) -> Vec<A
                                 .flex()
                                 .items_center()
                                 .gap(SPACE_2)
-                                .tooltip(ui::tooltip(tip))
                                 .child(ui::icon(Icon::HandOff, 13.).text_color(icon_color))
                                 .child(
                                     div()

@@ -19,7 +19,7 @@ use crate::core::{Asks, Target};
 use crate::icons::Icon;
 use crate::screens::experience;
 use crate::screens::whats_new::RELEASES;
-use crate::theme::{Tokens, SPACE_2, SPACE_2H, SPACE_3, TEXT_SM};
+use crate::theme::{Tokens, SPACE_2, SPACE_2H, SPACE_3, SPACE_5, TEXT_SM};
 use crate::workbench::{PartSet, Workbench};
 use crate::{theme, ui};
 use sikemux_calls::call;
@@ -799,11 +799,12 @@ pub fn required(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyEle
             })
             .occlude()
             .child(
-                div()
-                    .w(px(420.))
-                    .flex()
-                    .flex_col()
+                ui::panel(cx)
+                    .w(px(460.))
+                    .p(SPACE_5)
                     .gap(SPACE_3)
+                    .bg(t.surface_overlay)
+                    .shadow(t.shadow_float())
                     .child(
                         div()
                             .text_size(theme::ui_text(18.))

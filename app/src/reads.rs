@@ -22,6 +22,7 @@ use sikemux_calls::ssh::SshHost;
 use sikemux_calls::stash::{ShownStash, ShownStashItem};
 use sikemux_view::catalog::CatalogAgent;
 use sikemux_view::changed::Topic;
+use sikemux_view::git::GitStatus;
 use sikemux_view::plugins::{Listed, TokenForm};
 use sikemux_view::prefs::Preferences;
 use sikemux_view::questions::AgentQuestion;
@@ -686,19 +687,8 @@ impl Workbench {
                 self.follow_git_repo(was, cx);
             }
             Read::GitStatus => {
-                let in_front = self.git_in_front();
-                let feed = self.feeds.at_mut(&place);
-                feed.git_status =
-                    Some(serde_json::from_value(value).map_err(|error| error.to_string()));
-                let status = feed.git_status.as_ref();
-                if let Some(Ok(status)) = status {
-                    self.files.mark(status);
-                }
-                if let Some(status) = status {
-                    self.git.status(status, in_front, cx);
-                }
-                self.parts
-                    .redraw_set(PartSet::SIDE | PartSet::BAR | PartSet::AGENTS, cx);
+                let status = serde_json::from_value(value).map_err(|error| error.to_string());
+                self.take_git_status(&place, status, cx);
             }
             Read::ProjectFiles => {
                 let answered = decoded(value, "project files")
@@ -1058,8 +1048,28 @@ impl Workbench {
                 self.parts.redraw_stage(cx);
             }
             Read::ActivityWeek => crate::settings::week_read(self, None, cx),
+            // A host out of reach keeps showing what it last said.
+            Read::GitStatus if self.feeds.reaches(&place) => {
+                self.take_git_status(&place, Err(error), cx);
+            }
             _ => {}
         }
+    }
+
+    fn take_git_status(
+        &mut self,
+        place: &Place,
+        status: Result<GitStatus, String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Ok(status) = &status {
+            self.files.mark(status);
+        }
+        let in_front = self.git_in_front();
+        self.git.status(&status, in_front, cx);
+        self.feeds.at_mut(place).git_status = Some(status);
+        self.parts
+            .redraw_set(PartSet::SIDE | PartSet::BAR | PartSet::AGENTS, cx);
     }
 }
 
