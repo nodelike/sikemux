@@ -33,6 +33,8 @@ pub enum Update {
     View(Place, Box<DeviceView>),
     Read(Place, Read, Value),
     Refused(Place, Read, String),
+    /// An answer for the one window that asked.
+    ForWindow(u64, Box<Update>),
     FocusAgent(String),
     Failed(String),
     Terminal(Place, SessionId, Screenful),
@@ -273,12 +275,68 @@ pub enum Detection {
     Explain(String),
 }
 
+/// One window's hold on a read. Each window watches its own projects, so two windows never
+/// replace each other's answers. Without a window, every window hears the answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Seat {
+    pub window: Option<u64>,
+    pub read: Read,
+}
+
+impl Seat {
+    pub(super) fn hand(self, update: Update) -> Update {
+        match self.window {
+            Some(window) => Update::ForWindow(window, Box::new(update)),
+            None => update,
+        }
+    }
+}
+
+/// The way into the core's loop, marked with the window that asks.
+#[derive(Clone)]
+pub struct Asks {
+    sender: mpsc::UnboundedSender<Ask>,
+    window: Option<u64>,
+}
+
+impl From<mpsc::UnboundedSender<Ask>> for Asks {
+    fn from(sender: mpsc::UnboundedSender<Ask>) -> Self {
+        Self {
+            sender,
+            window: None,
+        }
+    }
+}
+
+impl Asks {
+    pub fn of_window(&self, window: u64) -> Self {
+        Self {
+            sender: self.sender.clone(),
+            window: Some(window),
+        }
+    }
+
+    pub fn seat(&self, read: Read) -> Seat {
+        Seat {
+            window: self.window,
+            read,
+        }
+    }
+
+    #[allow(clippy::result_large_err)]
+    pub fn send(&self, ask: Ask) -> Result<(), mpsc::error::SendError<Ask>> {
+        self.sender.send(ask)
+    }
+}
+
 pub enum Ask {
-    Watch(Read, Watch),
-    Unwatch(Read),
+    Watch(Seat, Watch),
+    Unwatch(Seat),
+    /// Lets go of every read a closed window watched.
+    WindowClosed(u64),
     Call(Method),
     Answer {
-        read: Read,
+        seat: Seat,
         params: Value,
     },
     Request(Method, oneshot::Sender<Result<Value, CallError>>),
@@ -464,5 +522,5 @@ impl ChatAsk {
 
 pub struct Link {
     pub updates: mpsc::UnboundedReceiver<Update>,
-    pub asks: mpsc::UnboundedSender<Ask>,
+    pub asks: Asks,
 }

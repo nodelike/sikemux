@@ -36,6 +36,7 @@ use crate::core::Target;
 use crate::hosts::install_pane::Words;
 use crate::icons::Icon;
 use crate::reads::Drafts;
+use crate::store::{LocalFront, WindowScope};
 use crate::toast;
 use crate::workbench::{Strip, Workbench};
 use sikemux_calls::account::DeviceParams;
@@ -44,7 +45,6 @@ use sikemux_calls::hosts::OpenOnParams;
 use sikemux_calls::hosts::SendParams;
 use sikemux_calls::hosts::SessionSent;
 use sikemux_calls::layout::ActivateProjectParams;
-use sikemux_calls::layout::HostParams;
 use sikemux_calls::spare::NewTerminal;
 use sikemux_calls::updates::HostUpdatesParams;
 use sikemux_view::updates::{UpdateOutcomeState, UpdateState, UpdateStatus};
@@ -191,6 +191,17 @@ impl Feeds {
         match place {
             Place::This => &mut self.this,
             Place::Account(host) => self.host_mut(host),
+        }
+    }
+
+    /// Takes from `other`, another window's, how each account host is reached, which their
+    /// cores only say as it changes.
+    pub(crate) fn catch_up(&mut self, other: &Self) {
+        for (key, known) in &other.hosts {
+            let feed = self.host_mut(key);
+            feed.reached = known.reached;
+            feed.home.clone_from(&known.home);
+            feed.away_since = known.away_since;
         }
     }
 
@@ -412,8 +423,16 @@ impl Workbench {
     pub fn copy_to(&mut self, copying: Copying, cx: &mut Context<Self>) {
         let (from, label) = (&copying.from.host, &copying.label);
         let said = match copying.uncommitted {
-            true => t!("{label} makes a new checkout of it from its remote, or from {from} when it cannot reach the remote, with the uncommitted changes there as a commit on top.", label = label, from = from),
-            false => t!("{label} makes a new checkout of it from its remote, or from {from} when it cannot reach the remote. Only what is committed goes over; uncommitted changes stay there.", label = label, from = from),
+            true => t!(
+                "{label} makes a new checkout of it from its remote, or from {from} when it cannot reach the remote, with the uncommitted changes there as a commit on top.",
+                label = label,
+                from = from
+            ),
+            false => t!(
+                "{label} makes a new checkout of it from its remote, or from {from} when it cannot reach the remote. Only what is committed goes over; uncommitted changes stay there.",
+                label = label,
+                from = from
+            ),
         };
         self.confirm(
             t!(
@@ -1036,11 +1055,15 @@ impl Workbench {
 
     /// Puts the person on `choice`, which the rail and the tab list then follow.
     pub fn choose_host(&mut self, choice: HostChoice, cx: &mut Context<Self>) {
-        self.local_front.chosen_host = Some(choice.clone());
-        if self.scope == crate::store::WindowScope::All {
-            Target::here(&self.asks).call_typed::<call::ChooseHost>(HostParams {
-                host: choice.key().to_string(),
-            });
+        self.set_scope(WindowScope::All, cx);
+        self.local_front = LocalFront {
+            chosen_host: Some(choice.clone()),
+            ..LocalFront::default()
+        };
+        self.push_host(&choice, cx);
+        if self.store.read(cx).windows.len() > 1 {
+            self.show_front(cx);
+            self.redraw_all(cx);
         }
         self.parts.redraw(&self.parts.side, cx);
     }
@@ -1239,7 +1262,7 @@ pub(crate) fn failed_update(updates: &UpdateStatus) -> Option<(UpdateOutcomeStat
 pub fn updates_label(updates: &UpdateStatus) -> Option<String> {
     match failed_update(updates) {
         Some((UpdateOutcomeState::RolledBack, _)) => {
-            return Some(t!("update rolled back").to_owned())
+            return Some(t!("update rolled back").to_owned());
         }
         Some(_) => return Some(t!("update failed").to_owned()),
         None => {}

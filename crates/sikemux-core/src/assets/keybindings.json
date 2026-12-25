@@ -17,6 +17,38 @@
         "otherInTerminal": "Ctrl+Alt+KeyP"
     },
     {
+        "id": "window.new",
+        "label": "New window",
+        "detail": "Open another window over the same projects and agents",
+        "category": "Workspace",
+        "mac": "Meta+Alt+KeyN",
+        "other": "Ctrl+Alt+Shift+KeyN"
+    },
+    {
+        "id": "window.close",
+        "label": "Close window",
+        "detail": "Close this window; its agents and tabs keep running",
+        "category": "Workspace",
+        "mac": "Meta+Alt+KeyW",
+        "other": "Ctrl+Alt+Shift+KeyW"
+    },
+    {
+        "id": "window.openSpace",
+        "label": "Open workspace in new window…",
+        "detail": "A window that keeps to one workspace",
+        "category": "Workspace",
+        "mac": null,
+        "other": null
+    },
+    {
+        "id": "window.openProject",
+        "label": "Open project in new window…",
+        "detail": "A window that keeps to one project",
+        "category": "Workspace",
+        "mac": null,
+        "other": null
+    },
+    {
         "id": "settings.toggle",
         "label": "Open settings",
         "detail": "Open or close this preferences window",

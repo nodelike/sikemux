@@ -19,7 +19,7 @@ use gpui_kit::{
 };
 use sikemux_view::layout::{Pane, PaneKind};
 
-use crate::core::{Ask, CallError, Target};
+use crate::core::{Asks, CallError, Target};
 use crate::diagram;
 use crate::hosts::Place;
 use crate::keyboard::TakesKeys;
@@ -1356,7 +1356,7 @@ fn read(bench: &mut Workbench, key: FileKey, window: &mut Window, cx: &mut Conte
 fn reloaded(
     document: &mut Document,
     key: &FileKey,
-    asks: &tokio::sync::mpsc::UnboundedSender<Ask>,
+    asks: &Asks,
     bench: WeakEntity<Workbench>,
     window: &mut Window,
     cx: &mut App,
@@ -1763,7 +1763,7 @@ fn show_rendered(
     document: &mut Document,
     key: &FileKey,
     text: &str,
-    asks: &tokio::sync::mpsc::UnboundedSender<Ask>,
+    asks: &Asks,
     bench: WeakEntity<Workbench>,
     window: &mut Window,
     cx: &mut App,

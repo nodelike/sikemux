@@ -29,7 +29,7 @@ use sikemux_view::prefs::PreferenceChange;
 use sikemux_wire::protocol::{SessionId, TerminalSpawn};
 use tokio::sync::oneshot;
 
-use crate::core::{Ask, Target, TerminalAsk};
+use crate::core::{Ask, Asks, Target, TerminalAsk};
 use crate::hosts::Place;
 use crate::reads::Catalog;
 use crate::theme::{self, Tokens, SPACE_2};
@@ -450,7 +450,7 @@ fn redraw(bench: &mut Workbench, cx: &mut Context<Workbench>) {
 
 /// What the agent `kind` finds itself to be, on the account it runs on now.
 async fn availability(
-    asks: &tokio::sync::mpsc::UnboundedSender<Ask>,
+    asks: &Asks,
     kind: &str,
     config: Option<String>,
 ) -> (AgentStatus, Option<String>) {
@@ -542,12 +542,7 @@ pub fn read_host(bench: &Workbench, host: String, cx: &mut Context<Workbench>) {
     read_host_for(&bench.asks, host, generation, cx);
 }
 
-fn read_host_for(
-    asks: &tokio::sync::mpsc::UnboundedSender<Ask>,
-    host: String,
-    generation: u64,
-    cx: &mut Context<Workbench>,
-) {
+fn read_host_for(asks: &Asks, host: String, generation: u64, cx: &mut Context<Workbench>) {
     let asks = asks.clone();
     cx.spawn(async move |bench, cx| {
         let asked = Target::new(&asks, Place::Account(host.clone()))

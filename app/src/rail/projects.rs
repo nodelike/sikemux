@@ -21,6 +21,7 @@ use crate::agents::rows::AgentRow;
 use crate::copies::{CopyRows, Folded, HostCopy};
 use crate::hosts::Place;
 use crate::icons::Icon;
+use crate::store::WindowScope;
 use crate::theme::{
     radius_1, radius_2, Tokens, SPACE_0, SPACE_1, SPACE_1H, SPACE_2, TEXT_3XS, TEXT_SM, TEXT_XS,
     TEXT_XS_H,
@@ -241,6 +242,12 @@ pub(super) fn project_tree(
             }
         })
     };
+    let in_window = (folded.here())
+        .any(|held| {
+            let scope = WindowScope::Project(held.id.clone());
+            bench.window_on(&scope, cx).is_some()
+        })
+        .then(|| crate::fronts::in_another_window(format!("project-window-{key}"), cx));
     let name = folded.name.clone();
     let row = Row::new(
         SharedString::from(format!("project-{key}")),
@@ -254,6 +261,7 @@ pub(super) fn project_tree(
     .when(close.is_some(), |row| row.hover_padding(PROJECT_ROW, 28.))
     .tip(held_tip.filter(|_| menu_open.borrow().as_ref() != Some(&key)))
     .on_click(go)
+    .children(in_window)
     .children(faces(&agents, faces_budget, cx))
     .children(copy_note)
     .children(clone_note)
@@ -344,6 +352,11 @@ fn project_menu(
     let copy_to = (front.is_some() && !bench.copy_targets(folded).is_empty())
         .then(|| crate::copies::copy_to_menu(bench, folded, CopyRows::Host, cx));
     let team = team_menu(bench, front.as_ref(), cx);
+    let own_window = (front.as_ref())
+        .filter(|front| front.place == Place::This)
+        .map(|front| WindowScope::Project(front.project.clone()))
+        .filter(|scope| bench.scope != *scope)
+        .map(|scope| (bench.window_on(&scope, cx).is_some(), scope));
     move |mut popup, window, cx| {
         let act = |work: BenchWork| {
             let this = this.clone();
@@ -390,6 +403,16 @@ fn project_menu(
                             bench.open_copy_settings(&home)
                         }))),
                 );
+            if let Some((open, scope)) = own_window.clone() {
+                popup = popup.item(
+                    ui::MenuRow::new(crate::fronts::window_choice(open))
+                        .icon(Icon::Window)
+                        .item(cx)
+                        .on_click(act(Rc::new(move |bench, window, cx| {
+                            bench.open_scoped(scope.clone(), window, cx)
+                        }))),
+                );
+            }
             group = true;
         }
         if let Some(path) = &path {

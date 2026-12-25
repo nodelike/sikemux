@@ -22,9 +22,8 @@ use gpui_kit::{
 };
 
 use serde_json::{json, Value};
-use tokio::sync::mpsc::UnboundedSender;
 
-use crate::core::{self, Ask};
+use crate::core::{self, Asks};
 use crate::icons::Icon;
 use crate::theme::{self, Tokens, SPACE_0, SPACE_2, TEXT_2XS, TEXT_SM};
 use crate::ui::IconButton;
@@ -118,7 +117,7 @@ const LOAD_WAIT: Duration = Duration::from_millis(800);
 
 /// Where the core keeps a diagram's arrangement across restarts.
 pub(crate) struct Kept {
-    pub asks: UnboundedSender<Ask>,
+    pub asks: Asks,
     pub key: KeptKey,
 }
 

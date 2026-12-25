@@ -43,7 +43,7 @@ use sikemux_view::agent_accounts::Book;
 use sikemux_view::agent_accounts::Profile;
 use sikemux_view::agent_catalog::AgentKind;
 
-use crate::core::{typed_call, Ask, Target};
+use crate::core::{typed_call, Asks, Target};
 use crate::hosts::Place;
 use crate::theme;
 use crate::theme::{SPACE_2, TEXT_3XS_H};
@@ -1500,7 +1500,7 @@ struct LoopbackRelay {
     port: u16,
     ttl: Duration,
     stop_rx: tokio::sync::oneshot::Receiver<()>,
-    asks: tokio::sync::mpsc::UnboundedSender<Ask>,
+    asks: Asks,
     place: Place,
     sign_in_id: String,
     expected_path: String,
@@ -1549,7 +1549,7 @@ async fn run_single_use_relay(
     listener: tokio::net::TcpListener,
     ttl: Duration,
     mut stop_rx: tokio::sync::oneshot::Receiver<()>,
-    asks: tokio::sync::mpsc::UnboundedSender<Ask>,
+    asks: Asks,
     place: Place,
     sign_in_id: String,
     expected_path: String,
@@ -2141,7 +2141,7 @@ mod tests {
             port: 0,
             ttl: Duration::from_secs(5),
             stop_rx,
-            asks: asks_tx,
+            asks: asks_tx.into(),
             place: Place::Account("temple".to_owned()),
             sign_in_id: "sign-in-123".to_owned(),
             expected_path: "/oauth/callback".to_owned(),
@@ -2213,7 +2213,7 @@ mod tests {
             port: 0,
             ttl: Duration::from_secs(5),
             stop_rx,
-            asks: asks_tx,
+            asks: asks_tx.into(),
             place: Place::Account("temple".to_owned()),
             sign_in_id: "sign-in-cancel".to_owned(),
             expected_path: "/oauth/callback".to_owned(),

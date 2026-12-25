@@ -684,7 +684,7 @@ fn main() -> anyhow::Result<()> {
                     Workbench::new(
                         Link {
                             updates: updates_rx,
-                            asks: asks_tx,
+                            asks: asks_tx.into(),
                         },
                         window,
                         cx,

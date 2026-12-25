@@ -1657,7 +1657,7 @@ pub fn tiles(
     remove: impl Fn(usize, &mut Window, &mut App) + Clone + 'static,
     forget: impl Fn(usize, &mut Window, &mut App) + Clone + 'static,
     open: impl Fn(PathBuf, &mut Window, &mut App) + Clone + 'static,
-    asks: Option<&tokio::sync::mpsc::UnboundedSender<crate::core::Ask>>,
+    asks: Option<&crate::core::Asks>,
     cx: &App,
 ) -> Option<impl IntoElement> {
     if attachments.is_empty() && context.is_empty() {
@@ -1794,7 +1794,7 @@ pub(crate) fn context_chip(
     id: String,
     uri: &str,
     title: &str,
-    asks: Option<&tokio::sync::mpsc::UnboundedSender<crate::core::Ask>>,
+    asks: Option<&crate::core::Asks>,
     t: &Tokens,
 ) -> Attachment {
     let web = uri.starts_with("https://") || uri.starts_with("http://");
@@ -1846,7 +1846,7 @@ pub(crate) fn site_icon(
     uri: &str,
     web: bool,
     icon: Icon,
-    asks: Option<&tokio::sync::mpsc::UnboundedSender<crate::core::Ask>>,
+    asks: Option<&crate::core::Asks>,
     t: &Tokens,
 ) -> gpui_kit::AnyElement {
     let glyph = ui::icon(icon, 13.).text_color(t.text_tertiary);

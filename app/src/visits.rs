@@ -151,14 +151,7 @@ impl Workbench {
     }
 
     fn in_front(&self, visit: &Visit) -> bool {
-        let chosen = self
-            .this_view()
-            .and_then(|view| view.layout.chosen_host.as_deref());
-        let on_host = match &visit.place {
-            Place::This => chosen.is_none(),
-            Place::Account(host) => chosen == Some(host.as_str()),
-        };
-        on_host
+        self.place() == visit.place
             && self.strip_ref() == Some(visit.strip.borrowed())
             && self
                 .front_tab(&visit.strip)

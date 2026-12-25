@@ -965,6 +965,18 @@ impl Director {
                     std::thread::sleep(Duration::from_millis(20));
                 }
             }
+            "use-window" => {
+                let at: usize = step.text(0)?.parse()?;
+                let windows = self.cx.update(|cx| cx.windows());
+                self.window = *(windows.get(at.wrapping_sub(1))).with_context(|| {
+                    format!("line {}: {} windows are open", step.line, windows.len())
+                })?;
+                self.bench = self.cx.update_window(self.window, |root, window, cx| {
+                    window.activate_window();
+                    let root = root.downcast::<gpui_kit::base::Root>().ok()?;
+                    root.read(cx).view().clone().downcast().ok()
+                })?;
+            }
             "record" => self.recording = true,
             "wait" => self.wait(seconds(0).unwrap_or(1.))?,
             "cursor" => {

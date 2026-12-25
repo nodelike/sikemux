@@ -468,6 +468,9 @@ pub(super) fn agent_row(
     let live_badge = bench
         .is_agent_live_call(&agent.id, agent.chief, cx)
         .then(|| crate::voice::call::rail_live_badge(cx));
+    let in_window = (bench.window_showing(&agent.id, cx)).map(|_| {
+        crate::fronts::in_another_window(surface.id(format!("agent-window-{}", agent.id)), cx)
+    });
     let row = Row::new(
         surface.id(format!("agent-{}", agent.id)),
         agent.title.clone(),
@@ -513,6 +516,7 @@ pub(super) fn agent_row(
         }
     }))
     .children(live_badge)
+    .children(in_window)
     .children(place)
     .children(lead_apart)
     .children(name)

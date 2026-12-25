@@ -9,7 +9,7 @@ use sikemux_client::client::ClientError;
 use sikemux_wire::protocol::{ErrorKind, PermissionMode};
 use tokio::sync::{mpsc, oneshot};
 
-use super::types::{Ask, NewChat, Watch};
+use super::types::{Ask, Asks, NewChat, Watch};
 use crate::hosts::Place;
 use crate::reads::Read;
 
@@ -147,19 +147,19 @@ impl Drop for Streaming {
 
 #[derive(Clone)]
 pub struct Target {
-    asks: mpsc::UnboundedSender<Ask>,
+    asks: Asks,
     place: Place,
 }
 
 impl Target {
-    pub fn new(asks: &mpsc::UnboundedSender<Ask>, place: Place) -> Self {
+    pub fn new(asks: &Asks, place: Place) -> Self {
         Self {
             asks: asks.clone(),
             place,
         }
     }
 
-    pub fn here(asks: &mpsc::UnboundedSender<Ask>) -> Self {
+    pub fn here(asks: &Asks) -> Self {
         Self::new(asks, Place::This)
     }
 
@@ -167,7 +167,7 @@ impl Target {
         &self.place
     }
 
-    pub fn asks(&self) -> &mpsc::UnboundedSender<Ask> {
+    pub fn asks(&self) -> &Asks {
         &self.asks
     }
 
@@ -230,15 +230,18 @@ impl Target {
     {
         debug_assert_eq!(read.method(), C::METHOD);
         let params = Method::of::<C>(params).params;
-        self.ask(Ask::Watch(read, Watch::new(params, folder)));
+        self.ask(Ask::Watch(self.asks.seat(read), Watch::new(params, folder)));
     }
 
     pub fn watch_plain(&self, read: Read) {
-        self.ask(Ask::Watch(read, Watch::new(json!({}), None)));
+        self.ask(Ask::Watch(
+            self.asks.seat(read),
+            Watch::new(json!({}), None),
+        ));
     }
 
     pub fn unwatch(&self, read: Read) {
-        self.ask(Ask::Unwatch(read));
+        self.ask(Ask::Unwatch(self.asks.seat(read)));
     }
 
     pub fn call_typed<C: Call>(&self, params: C::Params)
@@ -304,7 +307,18 @@ impl Target {
     {
         debug_assert_eq!(read.method(), C::METHOD);
         let params = Method::of::<C>(params).params;
-        self.ask(Ask::Answer { read, params });
+        self.ask(Ask::Answer {
+            seat: self.asks.seat(read),
+            params,
+        });
+    }
+
+    /// Asks for `read` once for this window, which the core already watches for all of them.
+    pub(crate) fn answer_plain(&self, read: Read) {
+        self.ask(Ask::Answer {
+            seat: self.asks.seat(read),
+            params: json!({}),
+        });
     }
 
     pub fn stream<C: Call>(&self, params: impl FnOnce(u64) -> C::Params) -> Streaming

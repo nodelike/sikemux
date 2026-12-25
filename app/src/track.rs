@@ -513,6 +513,12 @@ pub fn stage(
         .into_iter()
         .filter_map(|(visit, place)| {
             let tab = bench.tab_at(&visit)?;
+            if let Some(holder) = bench.held_elsewhere(&visit, cx) {
+                if place == 0 {
+                    bench.panes.hide_drawn();
+                }
+                return Some((crate::fronts::card(bench, holder, cx), place));
+            }
             let drawn = DrawnTab {
                 place: &visit.place,
                 strip: &visit.strip,

@@ -13,6 +13,8 @@ use crate::store::WindowScope;
 use crate::workbench::Workbench;
 use crate::WINDOW_SIZE;
 
+/// How far a new window sits from the one it opened from.
+const BESIDE_STEP: f32 = 28.;
 pub const MIN_WINDOW_SIZE: (f32, f32) = (860., 540.);
 const MIN_CAPTURE_SIDE: f32 = 100.;
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
@@ -379,6 +381,22 @@ pub(crate) fn forget_window(window_id: WindowId, cx: &mut App) {
     persister.flush_now(snapshot);
 }
 
+/// Keeps `scope` as what the window shows, and whether it is the primary one, from now on.
+pub(crate) fn note_window(window_id: WindowId, scope: WindowScope, primary: bool, cx: &mut App) {
+    if !cx.has_global::<Tracker>() {
+        return;
+    }
+    let (persister, snapshot) = {
+        let tracker = cx.global_mut::<Tracker>();
+        if let Some(entry) = tracker.windows.get_mut(&window_id) {
+            entry.scope = scope;
+            entry.is_primary = primary;
+        }
+        (Arc::clone(&tracker.persister), tracker.snapshot())
+    };
+    persister.flush_now(snapshot);
+}
+
 pub(crate) fn flush_window(window: &Window, cx: &mut App) {
     if !cx.has_global::<Tracker>() {
         return;
@@ -479,6 +497,23 @@ fn capture_from_window(
         .and_then(|display| display.uuid().ok())
         .map(|uuid| uuid.to_string());
     capture_snapshot(window.window_bounds(), display_uuid, previous)
+}
+
+/// Where a window opened from `from` goes: as large, a step down and to the right.
+pub(crate) fn beside(from: &Window, scope: WindowScope, cx: &App) -> InitialWindow {
+    let display = from.display(cx);
+    let mut rect = from.window_bounds().get_bounds();
+    rect.origin += point(px(BESIDE_STEP), px(BESIDE_STEP));
+    if let Some(display) = &display {
+        rect = clamp_to_visible(rect, display.visible_bounds());
+    }
+    InitialWindow {
+        is_primary: false,
+        scope,
+        bounds: WindowBounds::Windowed(rect),
+        display_id: display.map(|display| display.id()),
+        saved: None,
+    }
 }
 
 fn legacy_storage_path() -> Option<PathBuf> {

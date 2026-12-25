@@ -11,9 +11,8 @@ use sikemux_view::device::DeviceView;
 use tokio::sync::mpsc;
 
 use super::target::CallError;
-use super::types::{Update, Watch};
+use super::types::{Seat, Update, Watch};
 use crate::hosts::Place;
-use crate::reads::Read;
 
 const DEVICE_KEY: &str = "sikemux-device";
 
@@ -24,8 +23,8 @@ pub const NAME: &str = if cfg!(debug_assertions) {
 };
 
 pub(super) type Reached = (Arc<Linked>, mpsc::UnboundedReceiver<Happened>);
-pub(super) type WatchGenerations = Arc<Mutex<HashMap<(Option<String>, Read), u64>>>;
-pub(super) type FailedWatches = Arc<Mutex<HashSet<Read>>>;
+pub(super) type WatchGenerations = Arc<Mutex<HashMap<(Option<String>, Seat), u64>>>;
+pub(super) type FailedWatches = Arc<Mutex<HashSet<Seat>>>;
 
 pub(super) fn read_device_view(view: &str) -> Option<Box<DeviceView>> {
     serde_json::from_str::<Value>(view)
@@ -135,40 +134,49 @@ pub(super) fn follow_links(linked: &Option<Arc<Linked>>, client: &Arc<CoreClient
 
 #[derive(Default)]
 pub(super) struct Watches {
-    pub(super) here: HashMap<Read, Watch>,
-    pub(super) hosts: HashMap<String, HashMap<Read, Watch>>,
+    pub(super) here: HashMap<Seat, Watch>,
+    pub(super) hosts: HashMap<String, HashMap<Seat, Watch>>,
     pub(super) generations: WatchGenerations,
 }
 
 impl Watches {
-    pub(super) fn set(&mut self, host: Option<&str>, read: Read, mut watch: Watch) -> &Watch {
-        watch.generation = self.next_generation(host, read);
+    pub(super) fn set(&mut self, host: Option<&str>, seat: Seat, mut watch: Watch) -> &Watch {
+        watch.generation = self.next_generation(host, seat);
         match host {
             Some(host) => self.hosts.entry(host.to_owned()).or_default(),
             None => &mut self.here,
         }
-        .entry(read)
+        .entry(seat)
         .insert_entry(watch)
         .into_mut()
     }
 
-    pub(super) fn remove(&mut self, host: Option<&str>, read: Read) {
-        self.next_generation(host, read);
+    pub(super) fn close_window(&mut self, window: u64) {
+        let kept = |seat: &Seat| seat.window != Some(window);
+        self.here.retain(|seat, _| kept(seat));
+        for table in self.hosts.values_mut() {
+            table.retain(|seat, _| kept(seat));
+        }
+        self.generations.locked().retain(|(_, seat), _| kept(seat));
+    }
+
+    pub(super) fn remove(&mut self, host: Option<&str>, seat: Seat) {
+        self.next_generation(host, seat);
         match host {
             Some(host) => {
                 if let Some(table) = self.hosts.get_mut(host) {
-                    table.remove(&read);
+                    table.remove(&seat);
                 }
             }
             None => {
-                self.here.remove(&read);
+                self.here.remove(&seat);
             }
         }
     }
 
-    fn next_generation(&self, host: Option<&str>, read: Read) -> u64 {
+    fn next_generation(&self, host: Option<&str>, seat: Seat) -> u64 {
         let mut current = self.generations.locked();
-        let key = (host.map(str::to_owned), read);
+        let key = (host.map(str::to_owned), seat);
         let next = current.get(&key).map_or(0, |generation| generation + 1);
         current.insert(key, next);
         next
@@ -190,7 +198,7 @@ pub(super) async fn call_linked(
 pub(super) fn read_on(
     linked: &Option<Arc<Linked>>,
     host: &str,
-    key: Read,
+    key: Seat,
     watch: &Watch,
     current: &WatchGenerations,
     updates: &mpsc::UnboundedSender<Update>,
@@ -203,7 +211,7 @@ pub(super) fn read_on(
         updates.clone(),
     );
     tokio::spawn(async move {
-        let answer = call_linked(&linked, &host, key.method(), watch.params).await;
+        let answer = call_linked(&linked, &host, key.read.method(), watch.params).await;
         send_read(
             Some(host),
             key,
@@ -226,7 +234,7 @@ pub(super) async fn heard_from(
 
 pub(super) fn read(
     client: &Arc<CoreClient>,
-    key: Read,
+    key: Seat,
     watch: &Watch,
     (current, failed): (&WatchGenerations, &FailedWatches),
     updates: &mpsc::UnboundedSender<Update>,
@@ -239,7 +247,7 @@ pub(super) fn read(
         failed.clone(),
     );
     tokio::spawn(async move {
-        let answer = client.call(key.method(), watch.params).await;
+        let answer = client.call(key.read.method(), watch.params).await;
         let answer = answer.map_err(|error| error.to_string());
         let mut failed = failed.locked();
         match answer.is_ok() {
@@ -253,7 +261,7 @@ pub(super) fn read(
 
 fn send_read(
     host: Option<String>,
-    key: Read,
+    key: Seat,
     generation: u64,
     answer: Result<Value, String>,
     current: &WatchGenerations,
@@ -266,9 +274,9 @@ fn send_read(
     let (host, key) = watched;
     let place = host.map_or(Place::This, Place::Account);
     #[cfg(feature = "drive")]
-    crate::drive::trace(format_args!("link read {key:?}"));
-    let _ = updates.send(match answer {
-        Ok(value) => Update::Read(place, key, value),
-        Err(error) => Update::Refused(place, key, error),
-    });
+    crate::drive::trace(format_args!("link read {:?}", key.read));
+    let _ = updates.send(key.hand(match answer {
+        Ok(value) => Update::Read(place, key.read, value),
+        Err(error) => Update::Refused(place, key.read, error),
+    }));
 }

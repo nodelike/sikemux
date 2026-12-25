@@ -73,7 +73,7 @@ impl Workbench {
 
     pub(crate) fn apply_connected(&mut self, version: String, first: bool, cx: &mut Context<Self>) {
         self.connection.connected(version);
-        if first {
+        if first && self.scope == crate::store::WindowScope::All {
             self.local_front.chosen_host = None;
         }
         if first || self.reads.usage.is_empty() {
@@ -273,6 +273,7 @@ impl Workbench {
                 self.parts.redraw_stage(cx);
             }
             Update::WindowCall(call_id, call) => self.answer_window_call(call_id, call, cx),
+            Update::ForWindow(_, inner) => self.apply(*inner, cx),
             Update::Changed {
                 place,
                 topic,
@@ -518,28 +519,9 @@ impl Workbench {
         }
         // This host's view says which host is in front, so it can move what the front shows.
         if here || self.place() == place {
-            self.watch_project();
-            self.chat_in_empty_project();
-            self.watch_worktree();
-            self.open_chats(cx);
-            self.rest_chats_later(cx);
-            self.look_for_older(false, crate::pickers::recent::PAGE, cx);
-            self.front_moved(cx);
-            self.keep_opened_task(cx);
-            self.keep_task_sheet(cx);
-            if calls_moved {
-                crate::task_list::reread(self);
-            }
-            self.files.reveal(self.front_file(), &self.target());
-            crate::settings::front_moved(self, cx);
-            self.screen_front_moved(cx);
+            self.front_shown(calls_moved, cx);
         }
-        self.sync_chat_views(cx);
-        self.note_visit();
-        self.note_front_copy();
-        self.watch_hosts_page();
-        self.watch_swarm();
-        self.publish_on_screen(cx);
+        self.settle_view(cx);
         if !dirty.is_empty() {
             self.redraw(dirty, cx);
         }
@@ -690,7 +672,7 @@ impl Workbench {
     /// Points the watches that follow the project in front at it.
     /// Opens a new chat in a project that comes to the front with nothing open, so it never
     /// lands on an empty stage. The chat's agent starts only once the person writes in it.
-    fn chat_in_empty_project(&mut self) {
+    pub(crate) fn chat_in_empty_project(&mut self) {
         let front = self.strip().map(|strip| (self.place(), strip));
         if front == self.watched.strip {
             return;
