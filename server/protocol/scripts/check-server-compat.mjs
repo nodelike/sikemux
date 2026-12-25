@@ -48,7 +48,11 @@ function resolveBaseRef() {
     const ref = process.argv[at + 1];
     if (!ref) throw new Error("--base requires a git ref");
     if (tryGit("rev-parse", "--verify", `${ref}^{commit}`)) return ref;
-    tryGit("fetch", "-q", "--depth=1", "origin", ref);
+    const depth =
+      tryGit("rev-parse", "--is-shallow-repository") === "true"
+        ? ["--depth=1"]
+        : [];
+    tryGit("fetch", "-q", "--no-tags", ...depth, "origin", ref);
     if (tryGit("rev-parse", "--verify", `${ref}^{commit}`)) return ref;
     return null;
   }
@@ -75,7 +79,11 @@ function resolveBaseRef() {
   if (remoteTags.length === 0) return null;
 
   const latest = remoteTags[0];
-  tryGit("fetch", "-q", "--depth=1", "origin", "tag", latest);
+  const depth =
+    tryGit("rev-parse", "--is-shallow-repository") === "true"
+      ? ["--depth=1"]
+      : [];
+  tryGit("fetch", "-q", ...depth, "origin", "tag", latest);
   return tryGit("rev-parse", "--verify", `refs/tags/${latest}^{commit}`)
     ? latest
     : null;

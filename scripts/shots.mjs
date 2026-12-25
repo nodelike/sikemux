@@ -35,7 +35,13 @@ import { basename, join, relative, resolve } from "node:path";
 import { parseArgs } from "node:util";
 
 import { stopProcessTree } from "./dev-process.mjs";
-import { guardCheckout, SAFE_SHOOTER } from "./lib/shots-checkout.mjs";
+import {
+  fetchCommitArgs,
+  guardCheckout,
+  hasCommit,
+  isShallowRepo,
+  SAFE_SHOOTER,
+} from "./lib/shots-checkout.mjs";
 
 const HELP = `Usage:
   node scripts/shots.mjs mac <commit> <scene>...            snap steps of film/scenes/<scene>.film on throwaway core
@@ -251,6 +257,11 @@ async function takeTurn() {
 }
 
 async function moveTo(rev) {
+  if (isShallowRepo(here)) {
+    say(
+      `warning: ${store} is shallow (.git/shallow exists), so git disables --shared alternates; fetching missing commits into ${checkout}. Run \`git fetch --unshallow origin\` in the main repo to restore shared clones.`,
+    );
+  }
   if (!existsSync(join(checkout, ".git"))) {
     say(
       `making the pictures checkout at ${checkout}; its first build is a cold one`,
@@ -262,6 +273,10 @@ async function moveTo(rev) {
     );
   }
   guardCheckout(checkout);
+  if (!hasCommit(checkout, rev)) {
+    say(`fetching ${rev.slice(0, 10)} into ${checkout}`);
+    await run("git", fetchCommitArgs(here, rev), checkout);
+  }
   await run(
     "git",
     ["checkout", "--quiet", "--force", "--detach", rev],
