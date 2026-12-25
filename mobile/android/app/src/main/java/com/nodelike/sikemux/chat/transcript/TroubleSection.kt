@@ -29,6 +29,8 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.nodelike.sikemux.core.AgentNames
+import com.nodelike.sikemux.core.AgentNeed
 import com.nodelike.sikemux.core.ChatAccounts
 import com.nodelike.sikemux.core.ChatConnection
 import com.nodelike.sikemux.core.ChatFailure
@@ -76,7 +78,7 @@ fun QueuedMessagesFooter(held: List<QueuedMessage>) {
 @Composable
 fun TroubleSection(
     rows: ChatRows,
-    provider: String,
+    agent: AgentNames,
     hostName: String,
     canAct: Boolean,
     loadAccounts: suspend () -> ChatAccounts?,
@@ -85,8 +87,6 @@ fun TroubleSection(
     onMoveAccount: (String) -> Unit,
     onHandOff: (String) -> Unit,
 ) {
-    val palette = SikemuxTheme.palette
-    val typography = SikemuxTheme.typography
     val head = rows.head
     val failure = head.failure
     val dropped = head.connection == ChatConnection.ERROR || head.connection == ChatConnection.STOPPED
@@ -103,7 +103,7 @@ fun TroubleSection(
         DroppedSessionTrouble(
             endedMessage = head.ended?.message,
             signedOut = signedOut,
-            provider = provider,
+            agentName = agent.label,
             hostName = hostName,
             canAct = canAct,
             onRetryAttach = onRetryAttach,
@@ -112,6 +112,8 @@ fun TroubleSection(
         ErrorTurnTrouble(
             errorText = head.error,
             failure = failure,
+            agentName = agent.on(accounts?.account),
+            hostName = hostName,
             accounts = accounts,
             canAct = canAct,
             onFailedTurn = onFailedTurn,
@@ -126,25 +128,21 @@ fun TroubleSection(
 private fun DroppedSessionTrouble(
     endedMessage: String?,
     signedOut: Boolean,
-    provider: String,
+    agentName: String,
     hostName: String,
     canAct: Boolean,
     onRetryAttach: () -> Unit,
 ) {
-    val palette = SikemuxTheme.palette
-    val typography = SikemuxTheme.typography
     Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 10.dp)) {
-        val msg = endedMessage?.let { "This session dropped: $it" } ?: "This session dropped."
-        TroubleLine(icon = PhoneIcons.Plug, text = msg)
         if (signedOut) {
-            val detail =
-                "$provider isn't signed in on $hostName. Sign in there, or pick another agent from the model menu."
-            Text(
-                text = detail,
-                style = typography.ui(13f),
-                color = palette.tertiary,
-                modifier = Modifier.padding(start = 22.dp),
+            SignInNeeded(
+                title = AgentNeed.SignIn.title(agentName, hostName),
+                hint = "Then reconnect here, or pick another agent from the model menu.".takeIf { canAct },
+                said = endedMessage,
             )
+        } else {
+            val msg = endedMessage?.let { "This session dropped: $it" } ?: "This session dropped."
+            TroubleLine(icon = PhoneIcons.Plug, text = msg)
         }
         if (canAct) {
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(start = 22.dp)) {
@@ -158,14 +156,14 @@ private fun DroppedSessionTrouble(
 private fun ErrorTurnTrouble(
     errorText: String,
     failure: ChatFailure?,
+    agentName: String,
+    hostName: String,
     accounts: ChatAccounts?,
     canAct: Boolean,
     onFailedTurn: (FailedTurnAction) -> Unit,
     onMoveAccount: (String) -> Unit,
     onHandOff: (String) -> Unit,
 ) {
-    val palette = SikemuxTheme.palette
-    val typography = SikemuxTheme.typography
     val isNet = failure?.kind == FailureKind.NETWORK
     val verifyUrl = failure?.verifyAt?.let(HostFileRules::openableUrl)
     Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 10.dp)) {
@@ -175,15 +173,16 @@ private fun ErrorTurnTrouble(
                 verifyUrl != null -> errorText.lineSequence().firstOrNull().orEmpty()
                 else -> errorText
             }
-        TroubleLine(icon = PhoneIcons.Warning, text = line)
-        if (isNet && failure?.details != null) {
-            Text(
-                text = failure.details,
-                style = typography.mono(11.5f),
-                color = palette.tertiary,
-                modifier = Modifier.padding(start = 22.dp),
+        if (failure?.kind == FailureKind.SIGN_IN && verifyUrl == null) {
+            SignInNeeded(
+                title = AgentNeed.SignIn.title(agentName, hostName),
+                hint = "Then retry here, or pick another agent from the model menu.".takeIf { canAct },
+                said = errorText,
             )
+        } else {
+            TroubleLine(icon = PhoneIcons.Warning, text = line)
         }
+        if (isNet && failure?.details != null) AgentWords(failure.details)
         if (canAct || verifyUrl != null) {
             ErrorTurnActions(
                 failure = failure,
@@ -286,6 +285,39 @@ private fun TroubleLine(
         BrandMark(vector = icon, size = 14.dp, tint = palette.danger, modifier = Modifier.padding(top = 3.dp))
         Text(text = text, style = SikemuxTheme.typography.ui(13.5f), color = palette.secondary)
     }
+}
+
+@Composable
+private fun SignInNeeded(
+    title: String,
+    hint: String?,
+    said: String?,
+) {
+    val palette = SikemuxTheme.palette
+    val typography = SikemuxTheme.typography
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.Top) {
+        BrandMark(PhoneIcons.Key, size = 14.dp, tint = palette.tertiary, modifier = Modifier.padding(top = 3.dp))
+        Text(text = title, style = typography.ui(13.5f, FontWeight.Medium), color = palette.ink)
+    }
+    hint?.let {
+        Text(
+            text = it,
+            style = typography.ui(13f),
+            color = palette.tertiary,
+            modifier = Modifier.padding(start = 22.dp),
+        )
+    }
+    said?.let { AgentWords(it) }
+}
+
+@Composable
+private fun AgentWords(words: String) {
+    Text(
+        text = words,
+        style = SikemuxTheme.typography.mono(11.5f),
+        color = SikemuxTheme.palette.tertiary,
+        modifier = Modifier.padding(start = 22.dp),
+    )
 }
 
 @Composable
