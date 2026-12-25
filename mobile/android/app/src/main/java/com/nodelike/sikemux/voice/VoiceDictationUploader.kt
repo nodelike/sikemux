@@ -1,11 +1,67 @@
 package com.nodelike.sikemux.voice
 
+import android.util.Log
+import com.nodelike.sikemux.core.DeviceAccess
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import uniffi.sikemux_mobile.ConnectionInterface
+
+internal const val VOICE_LOG_TAG = "SikemuxVoice"
+internal const val WATCH_ONLY_DICTATION_NOTICE = "This host is watch-only and does not allow dictation."
+internal const val WATCH_ONLY_CALL_NOTICE = "This host is watch-only and does not allow live voice calls."
+
+internal fun logVoiceWarning(
+    message: String,
+    err: Throwable? = null,
+) {
+    runCatching {
+        if (err != null) Log.w(VOICE_LOG_TAG, message, err) else Log.w(VOICE_LOG_TAG, message)
+    }
+}
+
+internal sealed interface WritableConnectionLookup {
+    data class Open(val connection: ConnectionInterface) : WritableConnectionLookup
+
+    data object WatchOnly : WritableConnectionLookup
+
+    data object Offline : WritableConnectionLookup
+}
+
+internal fun lookupWritableVoiceConnection(
+    core: String,
+    openConnections: () -> List<Pair<String, ConnectionInterface>>,
+    deviceAccess: (String) -> DeviceAccess?,
+): WritableConnectionLookup {
+    if (deviceAccess(core) == DeviceAccess.WATCH) return WritableConnectionLookup.WatchOnly
+    val conn = openConnections().firstOrNull { it.first == core }?.second?.takeIf { it.isOpen() }
+    return if (conn != null) WritableConnectionLookup.Open(conn) else WritableConnectionLookup.Offline
+}
+
+internal fun WritableConnectionLookup.openOrNotify(
+    core: String,
+    action: String,
+    offlineNotice: String,
+    watchOnlyNotice: String,
+    onNotice: (String) -> Unit,
+): ConnectionInterface? =
+    when (this) {
+        is WritableConnectionLookup.Open -> connection
+        WritableConnectionLookup.WatchOnly -> {
+            logVoiceWarning("Voice $action blocked: host is watch-only (core=$core)")
+            onNotice(watchOnlyNotice)
+            null
+        }
+        WritableConnectionLookup.Offline -> {
+            logVoiceWarning("Voice $action blocked: host is offline (core=$core)")
+            onNotice(offlineNotice)
+            null
+        }
+    }
 
 /**
  * Streams dictation audio chunks to the host in strict sequence order and lets
@@ -54,29 +110,92 @@ internal class VoiceDictationUploader(
     }
 }
 
+internal sealed interface DictationStopInput {
+    data class Completed(val result: Result<String>) : DictationStopInput
+
+    data object MissingCore : DictationStopInput
+
+    data object SessionNotReady : DictationStopInput
+
+    data object WatchOnly : DictationStopInput
+
+    data object HostDisconnected : DictationStopInput
+}
+
 internal sealed interface DictationStopOutcome {
     data class Transcript(val text: String) : DictationStopOutcome
 
     data class Notice(val message: String, val unsupportedRpc: Boolean = false) : DictationStopOutcome
 }
 
-internal fun resolveDictationStop(
-    stopResult: Result<String>?,
-    uploadError: Throwable?,
-): DictationStopOutcome {
-    if (stopResult == null) {
-        return DictationStopOutcome.Notice("Host disconnected before dictation finished.")
+internal suspend fun requestDictationStop(
+    core: String?,
+    sessionId: String?,
+    polish: Boolean,
+    ioDispatcher: CoroutineDispatcher,
+    lookupConnection: (String) -> WritableConnectionLookup,
+): DictationStopInput {
+    if (core == null) {
+        logVoiceWarning("Dictation stop aborted: missing core id (sessionId=$sessionId)")
+        return DictationStopInput.MissingCore
     }
-    return stopResult.fold(
+    if (sessionId == null) {
+        logVoiceWarning("Dictation stop aborted: sessionId not ready yet (core=$core)")
+        return DictationStopInput.SessionNotReady
+    }
+    return when (val lookup = lookupConnection(core)) {
+        WritableConnectionLookup.WatchOnly -> {
+            logVoiceWarning("Dictation stop aborted: host is watch-only (core=$core, sessionId=$sessionId)")
+            DictationStopInput.WatchOnly
+        }
+        WritableConnectionLookup.Offline -> {
+            logVoiceWarning("Dictation stop aborted: host disconnected (core=$core, sessionId=$sessionId)")
+            DictationStopInput.HostDisconnected
+        }
+        is WritableConnectionLookup.Open -> {
+            val params = VoiceWire.encodeDictationStop(sessionId, cancel = false, polish = polish)
+            val result =
+                withContext(ioDispatcher) { runCatching { lookup.connection.call("voiceDictationStop", params) } }
+            result.onFailure { err ->
+                logVoiceWarning("voiceDictationStop RPC failed (core=$core, sessionId=$sessionId)", err)
+            }
+            DictationStopInput.Completed(result)
+        }
+    }
+}
+
+internal fun resolveDictationStop(
+    input: DictationStopInput,
+    uploadError: Throwable?,
+): DictationStopOutcome =
+    when (input) {
+        DictationStopInput.MissingCore ->
+            DictationStopOutcome.Notice("Dictation session lost host context.")
+        DictationStopInput.SessionNotReady ->
+            DictationStopOutcome.Notice("Dictation stopped before recording started.")
+        DictationStopInput.WatchOnly ->
+            DictationStopOutcome.Notice(WATCH_ONLY_DICTATION_NOTICE)
+        DictationStopInput.HostDisconnected ->
+            DictationStopOutcome.Notice("Host disconnected before dictation finished.")
+        is DictationStopInput.Completed -> resolveCompletedDictationStop(input.result, uploadError)
+    }
+
+private fun resolveCompletedDictationStop(
+    stopResult: Result<String>,
+    uploadError: Throwable?,
+): DictationStopOutcome =
+    stopResult.fold(
         onSuccess = { raw ->
             val text = VoiceWire.parseDictationTranscript(raw).orEmpty()
             when {
                 text.isNotEmpty() -> DictationStopOutcome.Transcript(text)
-                uploadError != null ->
+                uploadError != null -> {
+                    logVoiceWarning("Dictation completed empty after audio upload failure", uploadError)
                     DictationStopOutcome.Notice(
                         message = VoiceWire.formatRpcError(uploadError, "Could not stream audio to the host."),
                         unsupportedRpc = VoiceWire.isUnsupportedRpc(uploadError),
                     )
+                }
                 else -> DictationStopOutcome.Notice("No speech detected.")
             }
         },
@@ -87,7 +206,6 @@ internal fun resolveDictationStop(
             )
         },
     )
-}
 
 internal fun VoiceUiState.withDictationLevel(
     level: Float,
