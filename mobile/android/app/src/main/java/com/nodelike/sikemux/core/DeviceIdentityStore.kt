@@ -9,7 +9,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -60,12 +62,17 @@ class DeviceIdentityStore(
     private val identityMutex = Mutex()
     private val mutex = Mutex()
     private var cachedIdentity: DeviceIdentity? = null
+
+    @Volatile
     private var online: Deferred<DeviceInterface>? = null
     private var ready: DeviceInterface? = null
     private var closing: Job? = null
     private var refreshing: Job? = null
     private var generation: Long = 0L
     private var joiningCount: Int = 0
+
+    internal val onlineAttempt: Job?
+        get() = online
 
     fun warmUpNativeCore() {
         scope.launch(ioDispatcher) {
@@ -100,17 +107,23 @@ class DeviceIdentityStore(
     suspend fun keyHex(): String = withContext(ioDispatcher) { loadOrCreateKeyBytes().toLowerHex() }
 
     suspend fun device(): DeviceInterface {
-        val existing =
+        val (deferred, refreshJob) =
             mutex.withLock {
-                val active = online
-                val refreshJob = refreshing
-                if (active != null) active to refreshJob else null
+                online?.let { it to refreshing }
+            } ?: run {
+                val identity = deviceIdentity()
+                mutex.withLock {
+                    online?.let { it to refreshing } ?: (startOnlineAttemptLocked(identity) to null)
+                }
             }
-        if (existing != null) {
-            existing.second?.join()
-            return existing.first.await()
+        refreshJob?.join()
+        currentCoroutineContext().ensureActive()
+        return try {
+            deferred.await()
+        } catch (error: Throwable) {
+            currentCoroutineContext().ensureActive()
+            throw error
         }
-        return bringDeviceOnline()
     }
 
     suspend fun <T> whileJoining(work: suspend (DeviceInterface) -> T): T {
@@ -202,44 +215,20 @@ class DeviceIdentityStore(
         goOffline()?.join()
     }
 
-    private sealed interface OnlineAttempt {
-        data class Existing(val deferred: Deferred<DeviceInterface>, val refreshJob: Job?) : OnlineAttempt
-
-        data class Created(val deferred: Deferred<DeviceInterface>, val completed: AtomicBoolean) : OnlineAttempt
-    }
-
-    private suspend fun bringDeviceOnline(): DeviceInterface {
-        val identity = deviceIdentity()
-        val attempt =
-            mutex.withLock {
-                val active = online
-                if (active != null) {
-                    OnlineAttempt.Existing(active, refreshing)
-                } else {
-                    val currentGen = generation
-                    val previousClose = closing
-                    val completed = AtomicBoolean(false)
-                    lateinit var deferred: Deferred<DeviceInterface>
-                    deferred =
-                        scope.async(ioDispatcher, start = CoroutineStart.LAZY) {
-                            runOnlineAttempt(identity, currentGen, previousClose, deferred, completed)
-                        }
-                    online = deferred
-                    deferred.start()
-                    OnlineAttempt.Created(deferred, completed)
-                }
+    private fun startOnlineAttemptLocked(identity: DeviceIdentity): Deferred<DeviceInterface> {
+        val currentGen = generation
+        val previousClose = closing
+        val completed = AtomicBoolean(false)
+        lateinit var created: Deferred<DeviceInterface>
+        created =
+            scope.async(ioDispatcher, start = CoroutineStart.LAZY) {
+                runOnlineAttempt(identity, currentGen, previousClose, created, completed)
             }
-        return when (attempt) {
-            is OnlineAttempt.Existing -> {
-                attempt.refreshJob?.join()
-                attempt.deferred.await()
-            }
-            is OnlineAttempt.Created -> {
-                val timeoutJob = scheduleOnlineTimeout(attempt.deferred, attempt.completed)
-                attempt.deferred.invokeOnCompletion { timeoutJob.cancel() }
-                attempt.deferred.await()
-            }
-        }
+        val timeoutJob = scheduleOnlineTimeout(created, completed)
+        created.invokeOnCompletion { timeoutJob.cancel() }
+        online = created
+        created.start()
+        return created
     }
 
     private suspend fun runOnlineAttempt(
