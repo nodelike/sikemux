@@ -145,11 +145,13 @@ pub(super) fn recent_row(
                         .icon(Icon::Message)
                         .on_click(on(|bench, chat, cx| bench.resume_chat(chat, cx))),
                 )
-                .item(
-                    PopupMenuItem::new(t!("Rename…"))
-                        .icon(Icon::Pencil)
-                        .on_click(on(rename_recent)),
-                )
+                .when(!chat.chief, |popup| {
+                    popup.item(
+                        PopupMenuItem::new(t!("Rename…"))
+                            .icon(Icon::Pencil)
+                            .on_click(on(rename_recent)),
+                    )
+                })
                 .item(pin);
             if !deletable {
                 return popup;

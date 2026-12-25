@@ -169,7 +169,8 @@ pub fn shown<'a>(
                 .iter()
                 .find(|project| project.path == chat.project)?;
             let agent_id = holder(chat);
-            let title = match agent_id.as_deref().is_some_and(|id| chiefs.contains(id)) {
+            let chief = agent_id.as_deref().is_some_and(|id| chiefs.contains(id));
+            let title = match chief {
                 true => sikemux_view::chat::CHIEF_ROLE.to_owned(),
                 false => chat.title.clone(),
             };
@@ -181,6 +182,7 @@ pub fn shown<'a>(
                 cwd: chat.cwd.clone(),
                 active_at: chat.active_at,
                 agent_id,
+                chief,
                 pinned: pinned(chat),
                 triggers: held
                     .iter()

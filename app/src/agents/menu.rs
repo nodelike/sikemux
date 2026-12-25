@@ -73,7 +73,7 @@ pub struct AgentMenu {
     in_front: bool,
     /// Agents wear faces, which it can have one of its own of.
     faces_on: bool,
-    /// It is its project's @Chief, which keeps its own seat.
+    /// It is the @Chief of its project or space, which keeps its own seat.
     chief: bool,
     snoozed: bool,
     settled: bool,
@@ -133,7 +133,7 @@ impl AgentMenu {
             link,
             in_front: bench.agent().is_some_and(|front| front.id == agent.id),
             faces_on: bench.shown().is_some_and(|view| view.face_style.on),
-            chief: project.is_some_and(|project| project.chief.as_deref() == Some(&agent.id)),
+            chief: row.as_ref().is_some_and(|row| row.chief),
             snoozed: row.as_ref().is_some_and(|row| row.snoozed_until.is_some()),
             settled: row.as_ref().is_some_and(|row| row.settled_at.is_some()),
             tags: (workspace.agents.iter())
@@ -177,7 +177,7 @@ impl AgentMenu {
             link: None,
             in_front: false,
             faces_on: false,
-            chief: false,
+            chief: row.chief,
             snoozed: row.snoozed_until.is_some(),
             settled: row.settled_at.is_some(),
             tags: in_use
@@ -280,87 +280,8 @@ impl AgentMenu {
         let id = self.id.clone();
         let record = self.record.as_ref();
         let asked = self.place.clone();
-        let (bench, renamed, name, place) = (
-            self.bench.clone(),
-            id.clone(),
-            self.name.clone().unwrap_or_default(),
-            asked.clone(),
-        );
-        popup = popup.item(
-            PopupMenuItem::new(t!("Rename…"))
-                .icon(Icon::Pencil)
-                .on_click(move |_, _, cx| {
-                    let (renamed, name, place) = (renamed.clone(), name.clone(), place.clone());
-                    let _ = bench.update(cx, |bench, cx| {
-                        bench.prompt(
-                            t!("Rename agent"),
-                            name.clone(),
-                            move |bench, typed, _, _| {
-                                if !typed.is_empty() && typed != name {
-                                    Target::new(&bench.asks, place.clone())
-                                        .call_typed::<call::RenameAgent>(RenameAgentParams {
-                                            agent_id: renamed.clone(),
-                                            name: typed,
-                                        });
-                                }
-                            },
-                            cx,
-                        )
-                    });
-                }),
-        );
-        let (bench, retitled, title, in_front, place) = (
-            self.bench.clone(),
-            id.clone(),
-            self.title.clone(),
-            self.in_front,
-            asked.clone(),
-        );
-        popup = popup.item(
-            PopupMenuItem::new(t!("Edit Title…"))
-                .icon(Icon::Pencil)
-                .on_click(move |_, window, cx| {
-                    let (bench, retitled, title) = (bench.clone(), retitled.clone(), title.clone());
-                    let place = place.clone();
-                    if in_front {
-                        window.defer(cx, move |window, cx| {
-                            let _ = bench.update(cx, |bench, cx| {
-                                bench.retitle(&retitled, false, window, cx)
-                            });
-                        });
-                        return;
-                    }
-                    let _ = bench.update(cx, |bench, cx| {
-                        bench.prompt(
-                            t!("Edit title"),
-                            title.clone(),
-                            move |bench, typed, _, _| {
-                                if !typed.is_empty() && typed != title {
-                                    Target::new(&bench.asks, place.clone())
-                                        .call_typed::<call::UpdateAgent>(UpdateAgentParams::new(
-                                            retitled.clone(),
-                                            AgentPatch {
-                                                title: Some(typed),
-                                                renamed: Some(true),
-                                                ..AgentPatch::default()
-                                            },
-                                        ));
-                                }
-                            },
-                            cx,
-                        )
-                    });
-                }),
-        );
-        if self.faces_on && record.is_some() {
-            let (bench, picked) = (self.bench.clone(), id.clone());
-            popup = popup.item(
-                PopupMenuItem::new(t!("Change Buddy…"))
-                    .icon(Icon::User)
-                    .on_click(move |_, _, cx| {
-                        let _ = bench.update(cx, |bench, cx| bench.open_buddy_picker(&picked, cx));
-                    }),
-            );
+        if !self.chief {
+            popup = self.identity_items(popup);
         }
         if record.is_some() && self.elsewhere.is_none() && asked == Place::This {
             let open = (cx.global::<SharedStore>().0.read(cx).windows)
@@ -577,6 +498,93 @@ impl AgentMenu {
                     }
                 }),
         )
+    }
+
+    /// What it is called and how it looks, which a chief takes from its seat instead.
+    fn identity_items(&self, mut popup: PopupMenu) -> PopupMenu {
+        let (bench, renamed, name, place) = (
+            self.bench.clone(),
+            self.id.clone(),
+            self.name.clone().unwrap_or_default(),
+            self.place.clone(),
+        );
+        popup = popup.item(
+            PopupMenuItem::new(t!("Rename…"))
+                .icon(Icon::Pencil)
+                .on_click(move |_, _, cx| {
+                    let (renamed, name, place) = (renamed.clone(), name.clone(), place.clone());
+                    let _ = bench.update(cx, |bench, cx| {
+                        bench.prompt(
+                            t!("Rename agent"),
+                            name.clone(),
+                            move |bench, typed, _, _| {
+                                if !typed.is_empty() && typed != name {
+                                    Target::new(&bench.asks, place.clone())
+                                        .call_typed::<call::RenameAgent>(RenameAgentParams {
+                                            agent_id: renamed.clone(),
+                                            name: typed,
+                                        });
+                                }
+                            },
+                            cx,
+                        )
+                    });
+                }),
+        );
+        let (bench, retitled, title, in_front, place) = (
+            self.bench.clone(),
+            self.id.clone(),
+            self.title.clone(),
+            self.in_front,
+            self.place.clone(),
+        );
+        popup = popup.item(
+            PopupMenuItem::new(t!("Edit Title…"))
+                .icon(Icon::Pencil)
+                .on_click(move |_, window, cx| {
+                    let (bench, retitled, title) = (bench.clone(), retitled.clone(), title.clone());
+                    let place = place.clone();
+                    if in_front {
+                        window.defer(cx, move |window, cx| {
+                            let _ = bench.update(cx, |bench, cx| {
+                                bench.retitle(&retitled, false, window, cx)
+                            });
+                        });
+                        return;
+                    }
+                    let _ = bench.update(cx, |bench, cx| {
+                        bench.prompt(
+                            t!("Edit title"),
+                            title.clone(),
+                            move |bench, typed, _, _| {
+                                if !typed.is_empty() && typed != title {
+                                    Target::new(&bench.asks, place.clone())
+                                        .call_typed::<call::UpdateAgent>(UpdateAgentParams::new(
+                                            retitled.clone(),
+                                            AgentPatch {
+                                                title: Some(typed),
+                                                renamed: Some(true),
+                                                ..AgentPatch::default()
+                                            },
+                                        ));
+                                }
+                            },
+                            cx,
+                        )
+                    });
+                }),
+        );
+        if self.faces_on && self.record.is_some() {
+            let (bench, picked) = (self.bench.clone(), self.id.clone());
+            popup = popup.item(
+                PopupMenuItem::new(t!("Change Buddy…"))
+                    .icon(Icon::User)
+                    .on_click(move |_, _, cx| {
+                        let _ = bench.update(cx, |bench, cx| bench.open_buddy_picker(&picked, cx));
+                    }),
+            );
+        }
+        popup
     }
 
     /// Pins the chat to the rail, or takes its pin away; none for a chat not started yet.

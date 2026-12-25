@@ -300,6 +300,9 @@ pub struct RecentInfo {
     pub active_at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_id: Option<String>,
+    /// It holds the chief of a project or space, open or closed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub chief: bool,
     #[serde(default)]
     pub pinned: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
