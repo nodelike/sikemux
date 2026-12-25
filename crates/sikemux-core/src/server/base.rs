@@ -492,6 +492,34 @@ pub(super) fn remote_above() -> RemoteAbove {
             core.attention().policy().mute_non_urgent_completion_pushes
         },
         attention_note_quiet_held: |core| core.attention().note_quiet_hours_held(None),
+        tailscale_bind_ips: |core| core.tailscale().bind_ips(),
+        tailscale_check_peer: |core, connection| {
+            Box::pin(async move {
+                let paths = connection.paths();
+                let selected = paths.iter().find(|path| path.is_selected());
+                let remote_addr = match selected {
+                    Some(path) if path.is_relay() => {
+                        return Err(
+                            "This host only accepts direct connections over Tailscale".to_owned()
+                        );
+                    }
+                    Some(path) => match path.remote_addr() {
+                        iroh::TransportAddr::Ip(addr) => Some(*addr),
+                        _ => None,
+                    },
+                    None => paths.iter().find_map(|path| match path.remote_addr() {
+                        iroh::TransportAddr::Ip(addr) => Some(*addr),
+                        _ => None,
+                    }),
+                };
+                let Some(remote_addr) = remote_addr else {
+                    return Err(
+                        "This host only accepts direct connections over Tailscale".to_owned()
+                    );
+                };
+                core.tailscale().verify_same_user(remote_addr).await
+            })
+        },
     }
 }
 

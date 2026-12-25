@@ -2,6 +2,7 @@
 //! Unknown fields are ignored and user logins or emails are never extracted.
 
 use std::collections::{HashMap, HashSet};
+use std::net::IpAddr;
 
 use serde::Deserialize;
 use sikemux_view::tailscale::{TailnetPeer, TailscaleState};
@@ -12,12 +13,31 @@ pub(crate) struct StatusSnapshot {
     pub(crate) state: TailscaleState,
     pub(crate) tailnet: Option<String>,
     pub(crate) own_node_id: Option<String>,
+    pub(crate) own_ips: Vec<IpAddr>,
+    /// Internal Tailscale numeric user ID for same-user `whois` verification. Never exposed in views or logs.
+    pub(crate) own_user_id: Option<i64>,
     pub(crate) peers: Vec<TailnetPeer>,
+    /// Tailscale node ID -> parsed tailnet IPs for all peers (including mobile devices).
+    pub(crate) peer_ips: HashMap<String, Vec<IpAddr>>,
 }
 
 impl StatusSnapshot {
     pub(crate) fn not_found() -> Self {
         Self::default()
+    }
+}
+
+/// Returns true when `ip` falls inside Tailscale's CGNAT (`100.64.0.0/10`) or ULA (`fd7a:115c:a1e0::/48`) ranges.
+pub(crate) fn is_tailnet_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            a == 100 && (b & 0b1100_0000) == 64
+        }
+        IpAddr::V6(v6) => {
+            let seg = v6.segments();
+            seg[0] == 0xfd7a && seg[1] == 0x115c && seg[2] == 0xa1e0
+        }
     }
 }
 
@@ -46,6 +66,8 @@ struct RawTailnet {
 struct RawPeer {
     #[serde(default, rename = "ID")]
     id: Option<String>,
+    #[serde(default, rename = "UserID")]
+    user_id: Option<i64>,
     #[serde(default)]
     host_name: Option<String>,
     #[serde(default, rename = "DNSName")]
@@ -56,6 +78,44 @@ struct RawPeer {
     os: Option<String>,
     #[serde(default)]
     online: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct RawWhois {
+    #[serde(default)]
+    node: Option<RawWhoisNode>,
+    #[serde(default)]
+    user_profile: Option<RawWhoisUserProfile>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct RawWhoisNode {
+    #[serde(default)]
+    user: Option<i64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct RawWhoisUserProfile {
+    #[serde(default, rename = "ID")]
+    id: Option<i64>,
+}
+
+/// Extracts only the numeric Tailscale user ID from a `/localapi/v0/whois` response.
+/// Login names, emails, and display names are intentionally ignored.
+pub(crate) fn parse_whois_user_id(bytes: &[u8]) -> Result<Option<i64>, serde_json::Error> {
+    let raw: RawWhois = serde_json::from_slice(bytes)?;
+    let Some(user_id) = raw.node.and_then(|node| node.user).filter(|id| *id > 0) else {
+        return Ok(None);
+    };
+    if let Some(profile_id) = raw.user_profile.and_then(|profile| profile.id) {
+        if profile_id != user_id {
+            return Ok(None);
+        }
+    }
+    Ok(Some(user_id))
 }
 
 /// Parses a `/localapi/v0/status` JSON body into a normalized snapshot.
@@ -74,7 +134,10 @@ pub(crate) fn parse_status(bytes: &[u8]) -> Result<StatusSnapshot, serde_json::E
             state,
             tailnet: None,
             own_node_id: None,
+            own_ips: Vec::new(),
+            own_user_id: None,
             peers: Vec::new(),
+            peer_ips: HashMap::new(),
         });
     }
 
@@ -82,6 +145,16 @@ pub(crate) fn parse_status(bytes: &[u8]) -> Result<StatusSnapshot, serde_json::E
         .self_node
         .as_ref()
         .and_then(|node| non_empty(node.id.as_deref()));
+    let own_ips = raw
+        .self_node
+        .as_ref()
+        .map(|node| parse_tailnet_ips(node.tailscale_ips.as_deref()))
+        .unwrap_or_default();
+    let own_user_id = raw
+        .self_node
+        .as_ref()
+        .and_then(|node| node.user_id)
+        .filter(|id| *id > 0);
     let self_dns = raw
         .self_node
         .as_ref()
@@ -95,6 +168,7 @@ pub(crate) fn parse_status(bytes: &[u8]) -> Result<StatusSnapshot, serde_json::E
 
     let mut seen_ids = HashSet::new();
     let mut peers = Vec::new();
+    let mut peer_ips = HashMap::new();
     if let Some(raw_peers) = raw.peer {
         for peer in raw_peers.into_values() {
             let Some(id) = non_empty(peer.id.as_deref()) else {
@@ -102,6 +176,10 @@ pub(crate) fn parse_status(bytes: &[u8]) -> Result<StatusSnapshot, serde_json::E
             };
             if own_node_id.as_deref() == Some(id.as_str()) {
                 continue;
+            }
+            let ips = parse_tailnet_ips(peer.tailscale_ips.as_deref());
+            if !ips.is_empty() {
+                peer_ips.entry(id.clone()).or_insert(ips);
             }
             let Some(os) = normalize_os(peer.os.as_deref()) else {
                 continue;
@@ -154,8 +232,29 @@ pub(crate) fn parse_status(bytes: &[u8]) -> Result<StatusSnapshot, serde_json::E
         state,
         tailnet,
         own_node_id,
+        own_ips,
+        own_user_id,
         peers,
+        peer_ips,
     })
+}
+
+fn parse_tailnet_ips(raw: Option<&[String]>) -> Vec<IpAddr> {
+    let mut out: Vec<IpAddr> = Vec::new();
+    for item in raw.unwrap_or_default() {
+        let Ok(ip) = item.trim().parse::<IpAddr>() else {
+            continue;
+        };
+        if !is_tailnet_ip(ip) || out.contains(&ip) {
+            continue;
+        }
+        out.push(ip);
+    }
+    out.sort_by_key(|ip| match ip {
+        IpAddr::V4(_) => 0u8,
+        IpAddr::V6(_) => 1u8,
+    });
+    out
 }
 
 fn non_empty(value: Option<&str>) -> Option<String> {

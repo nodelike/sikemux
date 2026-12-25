@@ -48,6 +48,7 @@ crate::calls! {
     "projectRoots" ProjectRoots (crate::project_roots::ScanParams) -> Vec<crate::project_roots::RootEntry>;
     "resolvePath" ResolvePath (crate::project_roots::ResolveParams) -> crate::project_roots::Resolved;
     "setRequireApproval" SetRequireApproval (crate::remote::ApprovalSetting) -> sikemux_wire::protocol::RemoteStatus;
+    "setTailnetOnly" SetTailnetOnly (crate::remote::TailnetOnlySetting) -> sikemux_wire::protocol::RemoteStatus;
     "remoteImage" RemoteImage (crate::remote_image::ImageParams) -> crate::remote_image::PictureData;
     "renameRecent" RenameRecent (crate::saved_sessions::RecentRenamed) -> ();
     "deleteRecent" DeleteRecent (crate::saved_sessions::RecentChat) -> ();
@@ -283,6 +284,7 @@ crate::calls! {
     "installHost" InstallHost (crate::hosts::InstallParams) -> serde_json::Value;
     "sendSession" SendSession (crate::hosts::SendParams) -> crate::hosts::SessionSent;
     "requireApproval" RequireApproval (crate::params::NoParams) -> crate::remote::ApprovalSetting;
+    "tailnetOnly" TailnetOnly (crate::params::NoParams) -> crate::remote::TailnetOnlySetting;
     "trustHeldRemote" TrustHeldRemote (crate::params::NoParams) -> sikemux_wire::protocol::RemoteStatus;
     "forgetHeldRemote" ForgetHeldRemote (crate::params::NoParams) -> sikemux_wire::protocol::RemoteStatus;
     "questions" Questions (crate::params::NoParams) -> Vec<sikemux_view::questions::AgentQuestion>;

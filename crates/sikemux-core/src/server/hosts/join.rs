@@ -219,6 +219,19 @@ pub(super) async fn answer(core: Arc<Core>, connection: Connection) {
         finish(incoming, &connection, refused).await;
         return;
     }
+    if core.remote().tailnet_only() {
+        if let Err(reason) =
+            (core.remote_above().tailscale_check_peer)(core.clone(), connection.clone()).await
+        {
+            eprintln!(
+                "sikemux core: refused a tailnet-only link from {}: {reason}",
+                host.get(..8).unwrap_or(&host)
+            );
+            let refused = json!({ "result": "refused", "reason": reason });
+            finish(incoming, &connection, refused).await;
+            return;
+        }
+    }
     let name = clean(&hello.name, NAME_LIMIT);
     let platform = clean(&hello.platform, PLATFORM_LIMIT);
     let addresses = addresses_of(&hello.addresses);

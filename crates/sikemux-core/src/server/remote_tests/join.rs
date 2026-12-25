@@ -6,6 +6,7 @@ use crate::server::serving::ServeCore;
 use crate::server::Core;
 use crate::server::{account, hosts};
 use sikemux_client::join::{self, JoinHello, JoinReply};
+use sikemux_process::sync::Locked;
 use sikemux_wire::protocol::PendingDevice;
 use std::sync::Arc;
 
@@ -457,6 +458,29 @@ async fn a_bad_ticket_is_refused_without_asking_anyone() {
             reason: "unreadable".into()
         }
     );
+    let status = host.status();
+    assert!(status.pending.is_empty());
+    assert!(status.devices.is_empty());
+    remote::stop(&host.core).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tailnet_only_host_refuses_valid_join_ticket_from_non_tailnet_peer() {
+    let vector = vector();
+    let host = host(&vector).await;
+    host.core.remote().inner.locked().stored.tailnet_only = true;
+
+    let key = SecretKey::generate();
+    let endpoint = phone(&key).await;
+    let hello = hello(ticket(&vector, &host, &key));
+
+    let reply = join::join(&endpoint, host.addr(), &hello).await.unwrap();
+    match reply {
+        JoinReply::Refused { reason } => {
+            assert!(!reason.is_empty());
+        }
+        other => panic!("expected Refused when tailnet_only is set, got {other:?}"),
+    }
     let status = host.status();
     assert!(status.pending.is_empty());
     assert!(status.devices.is_empty());

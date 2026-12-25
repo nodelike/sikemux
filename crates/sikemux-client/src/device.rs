@@ -843,7 +843,30 @@ pub fn remember_direct(host: PublicKey, addrs: impl IntoIterator<Item = SocketAd
     remember_direct_for(&ServerId::cloud(), host, addrs);
 }
 
+fn is_tailnet_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            a == 100 && (b & 0b1100_0000) == 64
+        }
+        std::net::IpAddr::V6(v6) => {
+            let seg = v6.segments();
+            seg[0] == 0xfd7a && seg[1] == 0x115c && seg[2] == 0xa1e0
+        }
+    }
+}
+
+fn direct_addr_tier(ip: std::net::IpAddr) -> u8 {
+    match ip {
+        std::net::IpAddr::V4(_) if is_tailnet_ip(ip) => 0,
+        std::net::IpAddr::V6(_) if is_tailnet_ip(ip) => 1,
+        _ => 2,
+    }
+}
+
 /// Remembers direct socket addresses for `host` strictly under `server_id`.
+/// Tailscale addresses are ranked ahead of transient LAN/STUN addresses so
+/// direct tailnet routes survive cache truncation when relays are unreachable.
 pub fn remember_direct_for(
     server_id: &ServerId,
     host: PublicKey,
@@ -861,9 +884,10 @@ pub fn remember_direct_for(
                 list.remove(pos);
             }
             list.insert(0, addr);
-            if list.len() > MAX_DIRECT_ADDRS {
-                list.truncate(MAX_DIRECT_ADDRS);
-            }
+        }
+        list.sort_by_key(|addr| direct_addr_tier(addr.ip()));
+        if list.len() > MAX_DIRECT_ADDRS {
+            list.truncate(MAX_DIRECT_ADDRS);
         }
         let updated = list.clone();
         if updated.is_empty() {
@@ -1085,5 +1109,25 @@ mod tests {
         assert!(remembered_direct_for(&server_a, host).is_empty());
         assert_eq!(remembered_direct_for(&server_b, host), vec![ip_b]);
         clear_direct_cache_for(&server_b);
+    }
+
+    #[test]
+    fn remember_direct_for_keeps_tailnet_addresses_ahead_of_lan_eviction() {
+        let host = SecretKey::generate().public();
+        let server = ServerId::from_origin("https://tailnet-pref.fernhill.example").unwrap();
+        let ts_v4: SocketAddr = "100.64.2.5:5000".parse().unwrap();
+        let ts_v6: SocketAddr = "[fd7a:115c:a1e0::2]:5000".parse().unwrap();
+
+        remember_direct_for(&server, host, [ts_v6, ts_v4]);
+        let flood: Vec<SocketAddr> = (1..=10)
+            .map(|i| format!("192.168.1.{i}:{}", 5000 + i).parse().unwrap())
+            .collect();
+        remember_direct_for(&server, host, flood);
+
+        let kept = remembered_direct_for(&server, host);
+        assert_eq!(kept.len(), MAX_DIRECT_ADDRS);
+        assert_eq!(kept[0], ts_v4);
+        assert_eq!(kept[1], ts_v6);
+        clear_direct_cache_for(&server);
     }
 }

@@ -634,3 +634,133 @@ async fn ipn_bus_stream_preserves_multiple_events_in_one_chunk() {
     assert!(!bus.next_event().await.expect("eof"));
     server.await.expect("server");
 }
+
+#[test]
+fn parse_whois_user_id_validates_user_and_rejects_mismatches() {
+    use super::status::parse_whois_user_id;
+
+    let matching = json!({
+        "Node": { "User": 12345 },
+        "UserProfile": { "ID": 12345, "LoginName": "secret@example.com", "DisplayName": "Secret" }
+    })
+    .to_string();
+    assert_eq!(
+        parse_whois_user_id(matching.as_bytes()).expect("matching"),
+        Some(12345)
+    );
+
+    let node_only = json!({ "Node": { "User": 777 } }).to_string();
+    assert_eq!(
+        parse_whois_user_id(node_only.as_bytes()).expect("node only"),
+        Some(777)
+    );
+
+    let mismatched = json!({
+        "Node": { "User": 12345 },
+        "UserProfile": { "ID": 99999 }
+    })
+    .to_string();
+    assert_eq!(
+        parse_whois_user_id(mismatched.as_bytes()).expect("mismatched"),
+        None
+    );
+
+    let zero_user = json!({ "Node": { "User": 0 } }).to_string();
+    assert_eq!(
+        parse_whois_user_id(zero_user.as_bytes()).expect("zero user"),
+        None
+    );
+
+    assert!(parse_whois_user_id(b"not json").is_err());
+}
+
+#[tokio::test]
+async fn verify_same_user_with_admits_same_user_and_rejects_others_without_pii() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+
+    let server = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let (read_half, mut write_half) = stream.into_split();
+                let mut reader = BufReader::new(read_half);
+                let (req_line, headers) = read_http_request_head(&mut reader).await;
+                assert!(headers.iter().any(|h| h == "Sec-Tailscale: localapi"));
+
+                let (status, body) = if req_line.contains("addr=100.64.0.2%3A41234") {
+                    (
+                        "200 OK",
+                        json!({
+                            "Node": { "User": 12345 },
+                            "UserProfile": { "ID": 12345, "LoginName": "person@example.com" }
+                        })
+                        .to_string(),
+                    )
+                } else if req_line.contains("addr=%5Bfd7a%3A115c%3Aa1e0%3A%3A2%5D%3A41234") {
+                    (
+                        "200 OK",
+                        json!({
+                            "Node": { "User": 99999 },
+                            "UserProfile": { "ID": 99999, "LoginName": "coworker@example.com" }
+                        })
+                        .to_string(),
+                    )
+                } else {
+                    ("404 Not Found", "not found".to_owned())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = write_half.write_all(resp.as_bytes()).await;
+                let _ = write_half.shutdown().await;
+            });
+        }
+    });
+
+    let endpoint = Endpoint::Tcp {
+        addr,
+        password: "proof-token".into(),
+    };
+    let core = Core::new(BuildIdentity::default(), None).expect("core");
+    let ts = core.tailscale();
+
+    // Disconnected state fails closed even for a valid tailnet IP.
+    assert!(ts
+        .verify_same_user_with(&endpoint, "100.64.0.2:41234".parse().unwrap())
+        .await
+        .is_err());
+
+    ts.apply_snapshot(&core, parse_status(&sample_status_json()).expect("parse"));
+
+    // Same user ID -> admitted.
+    ts.verify_same_user_with(&endpoint, "100.64.0.2:41234".parse().unwrap())
+        .await
+        .expect("same user admitted");
+
+    // Different user ID on IPv6 tailnet -> rejected without leaking LoginName.
+    let err = ts
+        .verify_same_user_with(&endpoint, "[fd7a:115c:a1e0::2]:41234".parse().unwrap())
+        .await
+        .unwrap_err();
+    assert!(!err.contains("coworker@example.com"));
+    assert!(!err.contains("person@example.com"));
+
+    // Unknown tailnet IP -> 404 -> fails closed.
+    assert!(ts
+        .verify_same_user_with(&endpoint, "100.64.0.99:41234".parse().unwrap())
+        .await
+        .is_err());
+
+    // Non-tailnet IPs -> rejected immediately.
+    assert!(ts
+        .verify_same_user_with(&endpoint, "127.0.0.1:41234".parse().unwrap())
+        .await
+        .is_err());
+    assert!(ts
+        .verify_same_user_with(&endpoint, "192.168.1.9:41234".parse().unwrap())
+        .await
+        .is_err());
+
+    server.abort();
+}

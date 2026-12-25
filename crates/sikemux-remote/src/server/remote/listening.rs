@@ -324,8 +324,11 @@ pub async fn apply_network_on(core: &Arc<Core>, server: &Arc<ServerContext>, fet
             .running
             .as_ref()
             .map(|running| running.endpoint.clone());
-        let should_start_listening =
-            was_empty && !inner.relays.is_empty() && inner.stored.enabled && endpoint.is_none();
+        let should_start_listening = was_empty
+            && !inner.relays.is_empty()
+            && inner.stored.enabled
+            && !inner.stored.tailnet_only
+            && endpoint.is_none();
         (
             moved,
             endpoint,
@@ -345,12 +348,14 @@ pub async fn apply_network_on(core: &Arc<Core>, server: &Arc<ServerContext>, fet
             eprintln!("sikemux core: could not save the network: {error}");
         }
     }
-    if let (Some((removed, added)), Some(endpoint)) = (moved, endpoint) {
-        for config in added {
-            endpoint.insert_relay(config.url.clone(), config).await;
-        }
-        for url in &removed {
-            endpoint.remove_relay(url).await;
+    if !server.remote.tailnet_only() {
+        if let (Some((removed, added)), Some(endpoint)) = (moved, endpoint) {
+            for config in added {
+                endpoint.insert_relay(config.url.clone(), config).await;
+            }
+            for url in &removed {
+                endpoint.remove_relay(url).await;
+            }
         }
     }
     if should_start_listening && required.is_none() {
@@ -406,9 +411,10 @@ pub async fn listen(core: &Arc<Core>) -> CoreResult<()> {
 
 /// Binds an isolated `iroh::Endpoint` exclusively for `server` using its own Ed25519 host key
 /// and `RelayMap`. For non-Cloud servers, refuses to bind with an empty relay set (zero fallback
-/// to `relay.sikemux.com`).
+/// to `relay.sikemux.com`). When `tailnet_only` is enabled, binds only the host's Tailscale
+/// interface addresses with relays and LAN discovery disabled.
 pub async fn listen_on(core: &Arc<Core>, server: &Arc<ServerContext>) -> CoreResult<()> {
-    let (secret, direct_only, relays) = {
+    let (secret, direct_only, tailnet_only, relays) = {
         let inner = server.remote.inner.locked();
         if let Some(required) = &inner.update_required {
             return Err(update_first(required));
@@ -420,9 +426,14 @@ pub async fn listen_on(core: &Arc<Core>, server: &Arc<ServerContext>) -> CoreRes
             .secret
             .clone()
             .ok_or_else(|| CoreError::from("remote access has no key"))?;
-        (secret, inner.direct_only, inner.relays.clone())
+        (
+            secret,
+            inner.direct_only,
+            inner.stored.tailnet_only,
+            inner.relays.clone(),
+        )
     };
-    if !direct_only && !server.is_cloud() && relays.is_empty() {
+    if !direct_only && !tailnet_only && !server.is_cloud() && relays.is_empty() {
         server.set_reach(
             ServerReach::Unreachable,
             Some("no private relay configured for self-hosted server".into()),
@@ -431,29 +442,42 @@ pub async fn listen_on(core: &Arc<Core>, server: &Arc<ServerContext>) -> CoreRes
             "no private relay configured for self-hosted server (refusing Cloud relay fallback)",
         ));
     }
-    let builder = if direct_only {
+    let alpns = vec![
+        CORE_ALPN.to_vec(),
+        JOIN_ALPN.to_vec(),
+        super::LINK_ALPN.to_vec(),
+        sikemux_wire::look::LOOK_ALPN.to_vec(),
+        sikemux_accounts::peer::PEER_ALPN.to_vec(),
+    ];
+    let endpoint = if direct_only {
         Endpoint::builder(presets::Minimal)
             .clear_ip_transports()
             .bind_addr("127.0.0.1:0")
             .map_err(|error| CoreError::from(error.to_string()))?
+            .secret_key(secret)
+            .alpns(alpns)
+            .bind()
+            .await
+            .map_err(|error| CoreError::from(format!("remote access did not start: {error}")))?
+    } else if tailnet_only {
+        let bind_ips = (core.remote_above().tailscale_bind_ips)(core);
+        if bind_ips.is_empty() {
+            return Err(CoreError::from(
+                "Tailscale must be connected to listen in Tailnet only mode",
+            ));
+        }
+        bind_tailnet_endpoint(secret, alpns, &bind_ips).await?
     } else {
         Endpoint::builder(presets::Minimal)
             .relay_mode(RelayMode::Custom(network::relay_map(&relays)))
+            .secret_key(secret)
+            .alpns(alpns)
+            .bind()
+            .await
+            .map_err(|error| CoreError::from(format!("remote access did not start: {error}")))?
     };
-    let endpoint = builder
-        .secret_key(secret)
-        .alpns(vec![
-            CORE_ALPN.to_vec(),
-            JOIN_ALPN.to_vec(),
-            super::LINK_ALPN.to_vec(),
-            sikemux_wire::look::LOOK_ALPN.to_vec(),
-            sikemux_accounts::peer::PEER_ALPN.to_vec(),
-        ])
-        .bind()
-        .await
-        .map_err(|error| CoreError::from(format!("remote access did not start: {error}")))?;
     let accept = tokio::spawn(accept_on(core.clone(), server.clone(), endpoint.clone()));
-    let lan_responder = (!direct_only)
+    let lan_responder = (!direct_only && !tailnet_only)
         .then(|| sikemux_client::lan::spawn_responder(endpoint.clone()))
         .flatten();
     let mut inner = server.remote.inner.locked();
@@ -474,6 +498,46 @@ pub async fn listen_on(core: &Arc<Core>, server: &Arc<ServerContext>) -> CoreRes
         (core.remote_above().hosts_wake)(core);
     }
     Ok(())
+}
+
+async fn bind_tailnet_endpoint(
+    secret: SecretKey,
+    alpns: Vec<Vec<u8>>,
+    bind_ips: &[std::net::IpAddr],
+) -> CoreResult<Endpoint> {
+    async fn bind_with(
+        ips: &[std::net::IpAddr],
+        secret: SecretKey,
+        alpns: Vec<Vec<u8>>,
+    ) -> CoreResult<Endpoint> {
+        let mut builder = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Disabled)
+            .clear_ip_transports();
+        for &ip in ips {
+            builder = builder
+                .bind_addr(std::net::SocketAddr::new(ip, 0))
+                .map_err(|error| CoreError::from(error.to_string()))?;
+        }
+        builder
+            .secret_key(secret)
+            .alpns(alpns)
+            .bind()
+            .await
+            .map_err(|error| CoreError::from(format!("remote access did not start: {error}")))
+    }
+
+    match bind_with(bind_ips, secret.clone(), alpns.clone()).await {
+        Ok(endpoint) => Ok(endpoint),
+        Err(first_error) => {
+            let v4_only: Vec<std::net::IpAddr> =
+                bind_ips.iter().copied().filter(|ip| ip.is_ipv4()).collect();
+            if !v4_only.is_empty() && v4_only.len() < bind_ips.len() {
+                bind_with(&v4_only, secret, alpns).await
+            } else {
+                Err(first_error)
+            }
+        }
+    }
 }
 
 /// Stops listening on `server` and drops its endpoint handle for the caller to close.
@@ -579,6 +643,102 @@ pub async fn set_enabled(core: &Arc<Core>, enabled: bool) -> CoreResult<RemoteSt
     Ok(announce(core))
 }
 
+/// Switches per-host `Tailnet only` mode on or off, rebinding the primary listener immediately
+/// when remote access is enabled.
+pub async fn set_tailnet_only(
+    core: &Arc<Core>,
+    setting: TailnetOnlySetting,
+) -> CoreResult<RemoteStatus> {
+    let server = core.servers().primary();
+    let (previous, enabled, direct_only) = {
+        let inner = server.remote.inner.locked();
+        (
+            inner.stored.tailnet_only,
+            inner.stored.enabled,
+            inner.direct_only,
+        )
+    };
+    if setting.tailnet_only && !direct_only {
+        let bind_ips = (core.remote_above().tailscale_bind_ips)(core);
+        if bind_ips.is_empty() {
+            return Err(CoreError::from(
+                "Connect Tailscale on this host before turning on Tailnet only",
+            ));
+        }
+    }
+    if previous == setting.tailnet_only {
+        return Ok(core.remote().status());
+    }
+    core.remote().change(|stored| {
+        stored.tailnet_only = setting.tailnet_only;
+        Ok(())
+    })?;
+    if enabled {
+        stop_on(core, &server).await;
+        if let Err(error) = listen_on(core, &server).await {
+            let _ = core.remote().change(|stored| {
+                stored.tailnet_only = previous;
+                Ok(())
+            });
+            let _ = listen_on(core, &server).await;
+            return Err(error);
+        }
+    }
+    Ok(announce(core))
+}
+
+/// Keeps the primary listener aligned with Tailscale's live state while `Tailnet only` is on.
+/// Fails closed (stops listening) if Tailscale disconnects, and rebinds if tailnet IPs appear or change.
+pub async fn sync_tailnet_listener(core: &Arc<Core>) {
+    let server = core.servers().primary();
+    let (tailnet_only, enabled, direct_only, bound_ips) = {
+        let inner = server.remote.inner.locked();
+        let bound_ips: Vec<std::net::IpAddr> = inner
+            .running
+            .as_ref()
+            .map(|running| {
+                running
+                    .endpoint
+                    .bound_sockets()
+                    .into_iter()
+                    .map(|addr| addr.ip())
+                    .collect()
+            })
+            .unwrap_or_default();
+        (
+            inner.stored.tailnet_only,
+            inner.stored.enabled,
+            inner.direct_only,
+            bound_ips,
+        )
+    };
+    if !tailnet_only || !enabled || direct_only {
+        return;
+    }
+    let desired = (core.remote_above().tailscale_bind_ips)(core);
+    if desired.is_empty() {
+        if !bound_ips.is_empty() {
+            stop_on(core, &server).await;
+            announce(core);
+        }
+        return;
+    }
+    let still_valid = !bound_ips.is_empty()
+        && bound_ips.iter().all(|ip| desired.contains(ip))
+        && desired
+            .iter()
+            .find(|ip| ip.is_ipv4())
+            .is_none_or(|v4| bound_ips.contains(v4));
+    if still_valid {
+        return;
+    }
+    stop_on(core, &server).await;
+    if let Err(error) = listen_on(core, &server).await {
+        eprintln!("sikemux core: tailnet-only listener did not rebind: {error}");
+    }
+    announce(core);
+}
+
 /// Boxed because a client it serves can turn remote access on, which starts
 /// this loop.
 pub fn accept(core: Arc<Core>, endpoint: Endpoint) -> Pin<Box<dyn Future<Output = ()> + Send>> {
@@ -629,16 +789,27 @@ pub async fn serve_device_on(core: Arc<Core>, server: Arc<ServerContext>, incomi
         crate::server::join::serve(core, connection).await;
         return;
     }
+    if connection.alpn() == super::LINK_ALPN {
+        (core.remote_above().serve_link)(core.clone(), connection).await;
+        return;
+    }
+    if server.remote.tailnet_only() {
+        if let Err(reason) =
+            (core.remote_above().tailscale_check_peer)(core.clone(), connection.clone()).await
+        {
+            let id = connection.remote_id().to_string();
+            let short_id = id.get(..8).unwrap_or(&id);
+            eprintln!("sikemux core: refused tailnet-only peer {short_id}: {reason}");
+            connection.close(sikemux_client::remote::NOT_PAIRED.into(), reason.as_bytes());
+            return;
+        }
+    }
     if connection.alpn() == sikemux_wire::look::LOOK_ALPN {
         crate::server::look::serve(core, connection).await;
         return;
     }
     if connection.alpn() == sikemux_accounts::peer::PEER_ALPN {
         (core.remote_above().serve_peer)(core.clone(), server.server_id.clone(), connection).await;
-        return;
-    }
-    if connection.alpn() == super::LINK_ALPN {
-        (core.remote_above().serve_link)(core.clone(), connection).await;
         return;
     }
     let id = connection.remote_id().to_string();
@@ -704,10 +875,10 @@ impl Remote {
     }
 
     /// The relays this host listens on, which a linked host listens on too.
-    /// None while it listens only on loopback.
+    /// None while it listens only on loopback or on its tailnet.
     pub fn relays(&self) -> Vec<Relay> {
         let inner = self.inner.locked();
-        if inner.direct_only {
+        if inner.direct_only || inner.stored.tailnet_only {
             return Vec::new();
         }
         inner.relays.clone()

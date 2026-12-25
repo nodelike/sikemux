@@ -239,7 +239,19 @@ pub struct DiagnosisStep {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<ConnectionPath>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<StepWhy>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ConnectionPath {
+    Direct,
+    Tailscale,
+    Relayed,
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
