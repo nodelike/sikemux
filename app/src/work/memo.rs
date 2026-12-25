@@ -107,10 +107,11 @@ pub(super) fn memo(
 /// who has it and for how long, everyone else who touched it, and how many hand-offs.
 fn head(item: &WorkItem, activity: &[Event], me: &Me, this: &WeakEntity<Page>, cx: &App) -> Div {
     let t = Tokens::get(cx);
-    let (with, since) = item.with();
+    let with = item.with();
     let besides = match &with {
-        With::Holder(holder) => Some(holder),
-        With::Outside { .. } => None,
+        Some((With::Holder(holder), _)) => Some(holder),
+        Some(_) => None,
+        None => item.finisher(),
     };
     let others = item.participants(besides);
     let handoffs = item.handoffs();
@@ -118,32 +119,42 @@ fn head(item: &WorkItem, activity: &[Event], me: &Me, this: &WeakEntity<Page>, c
         .into_iter()
         .flatten()
         .collect();
-    let holder = div()
-        .flex()
-        .items_center()
-        .gap(SPACE_1H)
-        .min_w_0()
-        .child(div().text_color(t.text_tertiary).child(t!("With")))
-        .child(parts::with_face(&with, 20., me, cx))
-        .child(
-            div()
-                .min_w_0()
-                .truncate()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(t.text_primary)
-                .child(parts::with_words(&with)),
-        )
-        .when(matches!(with, With::Outside { .. }), |it| {
-            it.child(parts::external_tag(cx))
-        })
-        .when(item.state != WorkState::Done, |it| {
-            it.child(
+    let holder = div().flex().items_center().gap(SPACE_1H).min_w_0();
+    let quiet = |words: String| {
+        div()
+            .text_color(t.text_tertiary)
+            .font_features(theme::tabular())
+            .child(words)
+    };
+    let holder = match (&with, item.finisher()) {
+        (Some((with, since)), _) => holder
+            .child(quiet(t!("With").to_owned()))
+            .child(parts::with_face(with, 20., me, cx))
+            .child(
                 div()
-                    .text_color(t.text_tertiary)
-                    .font_features(theme::tabular())
-                    .child(format!("· {}", ui::time::age(since))),
+                    .min_w_0()
+                    .truncate()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(t.text_primary)
+                    .child(parts::with_words(with)),
             )
-        });
+            .when(matches!(with, With::Outside { .. }), |it| {
+                it.child(parts::external_tag(cx))
+            })
+            .child(quiet(format!("· {}", ui::time::age(*since)))),
+        (None, Some(who)) => holder
+            .child(quiet(t!("Done by").to_owned()))
+            .child(parts::face(who, 20., me, cx))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(t.text_secondary)
+                    .child(parts::holder_words(who)),
+            )
+            .child(quiet(format!("· {}", parts::ago(item.since)))),
+        (None, None) => holder.child(quiet(parts::ago(item.since))),
+    };
     let divider = || div().w(px(1.)).h(px(14.)).bg(t.line);
     let pile = parts::facepile(&others, 20., me, cx);
     let jump = (handoffs > 0 && !activity.is_empty()).then(|| {
@@ -446,6 +457,7 @@ fn strip(page: &Page, item: &WorkItem, this: &WeakEntity<Page>, cx: &App) -> Div
     let t = Tokens::get(cx);
     let id = key_id(&item.key);
     let line = Some(item.line.clone()).filter(|line| !line.trim().is_empty());
+    let check = || (item.can_check).then(|| check_button(page, item, this).into_any_element());
     let (mark, words, note): (AnyElement, String, Option<AnyElement>) = match item.state {
         WorkState::NeedsYou => (
             ui::icon(Icon::Clock, 14.)
@@ -485,19 +497,14 @@ fn strip(page: &Page, item: &WorkItem, this: &WeakEntity<Page>, cx: &App) -> Div
             line.clone().unwrap_or_else(|| {
                 t!("Nothing is needed from you until it comes back.").to_owned()
             }),
-            None,
+            check(),
         ),
-        WorkState::BlockedExternal => {
-            let check = (item.blocker.as_ref())
-                .filter(|blocker| blocker.can_check_now)
-                .map(|_| check_button(page, item, this).into_any_element());
-            (
-                parts::state_mark(item.state, 14., cx),
-                line.clone()
-                    .unwrap_or_else(|| t!("Waiting outside").to_owned()),
-                check,
-            )
-        }
+        WorkState::BlockedExternal => (
+            parts::state_mark(item.state, 14., cx),
+            line.clone()
+                .unwrap_or_else(|| t!("Waiting outside").to_owned()),
+            check(),
+        ),
         WorkState::Watching => (
             parts::state_mark(item.state, 14., cx),
             (item.standing.as_ref())
@@ -576,10 +583,7 @@ fn strip(page: &Page, item: &WorkItem, this: &WeakEntity<Page>, cx: &App) -> Div
 
 /// When the core last looked outside, and when it looks next.
 fn blocker_note(item: &WorkItem, cx: &App) -> Option<Div> {
-    let blocker = item
-        .blocker
-        .as_ref()
-        .filter(|_| item.state == WorkState::BlockedExternal)?;
+    let blocker = item.blocker.as_ref()?;
     let words = match (blocker.last_checked_at, blocker.next_check_at) {
         (Some(last), _) => t!("Checked {when}", when = parts::ago(last)),
         (None, Some(next)) => t!("Next check {time}", time = ui::time::clock(next)),

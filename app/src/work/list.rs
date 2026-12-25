@@ -1,7 +1,7 @@
-//! The Work list: one unbroken feed, what needs the person first and then every other Work newest
-//! first, each row saying its state, who has it, and when it last moved. A filter strip, which stays put
-//! over the scroll, narrows it to one state, and the header's search to the Work holding the words
-//! typed. Only the rows in view are drawn, however many there are.
+//! The Work list: one unbroken feed by state, what needs the person first and finished Work last,
+//! newest first within each, each row saying its state, who has it, and when it last moved. A filter
+//! strip, which stays put over the scroll, narrows it to one state, and the header's search to the
+//! Work holding the words typed. Only the rows in view are drawn, however many there are.
 
 use std::rc::Rc;
 
@@ -27,9 +27,9 @@ const WITH_W: f32 = 220.;
 const WHEN_W: f32 = 64.;
 pub(super) const STATES: [WorkState; 7] = [
     WorkState::NeedsYou,
+    WorkState::BlockedExternal,
     WorkState::Running,
     WorkState::WithOthers,
-    WorkState::BlockedExternal,
     WorkState::Watching,
     WorkState::Paused,
     WorkState::Done,
@@ -121,13 +121,14 @@ pub(super) fn list(page: &mut Page, board: WorkBoard, cx: &mut Context<Page>) ->
 /// one run of rows with no headers between them.
 fn lines(page: &Page, board: &WorkBoard, teammates: bool) -> Vec<Line> {
     let wanted = |item: &&WorkItem| holds(page.filter, item);
-    let shows = |state| match page.filter {
-        None => true,
-        Some(only) => only == Filter::State(state),
-    };
+    let drops = matches!(page.filter, None | Some(Filter::State(WorkState::Done)));
     let work = |item: &WorkItem| Line::Work(item.key.clone());
     let mut lines = Vec::new();
-    if board.needs_you.is_empty() && shows(WorkState::NeedsYou) {
+    let clear = match page.filter {
+        None => board.radar.is_empty(),
+        Some(only) => only == Filter::State(WorkState::NeedsYou),
+    };
+    if clear && board.needs_you.is_empty() {
         lines.push(Line::AllClear);
     }
     lines.extend(board.needs_you.iter().filter(wanted).map(work));
@@ -138,7 +139,7 @@ fn lines(page: &Page, board: &WorkBoard, teammates: bool) -> Vec<Line> {
         lines.extend(open.map(|item| Line::Snoozed(item.key.clone())));
     }
     lines.extend(board.radar.iter().filter(wanted).map(work));
-    if !board.dropped.is_empty() && shows(WorkState::Done) {
+    if !board.dropped.is_empty() && drops {
         lines.push(Line::DroppedFold);
         let open = board.dropped.iter().filter(|_| page.dropped_open);
         lines.extend(open.map(|item| Line::Dropped(item.key.clone())));
@@ -205,9 +206,9 @@ pub(super) fn key_id(key: &str) -> String {
     key.replace(':', "-")
 }
 
-/// Filter chips: All, each state that holds anything, then Standing; the picked one lit. They wrap
-/// in a narrow pane, so none is ever cut off. A search keeps every chip in its place and counts
-/// what it `found` under each.
+/// Filter chips: All, Needs you even at none, each other state that holds anything, then Standing;
+/// the picked one lit. They wrap in a narrow pane, so none is ever cut off. A search keeps every
+/// chip in its place and counts what it `found` under each.
 fn filters(
     page: &Page,
     board: &WorkBoard,
@@ -224,6 +225,7 @@ fn filters(
             .filter(|item| holds(only, item))
             .count();
         let lit = page.filter == only;
+        let calls = count > 0 && only == Some(Filter::State(WorkState::NeedsYou));
         let this = this.clone();
         div()
             .id(SharedString::from(id))
@@ -258,7 +260,10 @@ fn filters(
             .child(words.to_owned())
             .child(
                 div()
-                    .text_color(t.text_tertiary)
+                    .text_color(match calls {
+                        true => t.warn,
+                        false => t.text_tertiary,
+                    })
                     .font_features(theme::tabular())
                     .child(count.to_string()),
             )
@@ -273,7 +278,7 @@ fn filters(
             })
     };
     let states = (STATES.iter())
-        .filter(|&&state| any(Filter::State(state)))
+        .filter(|&&state| state == WorkState::NeedsYou || any(Filter::State(state)))
         .map(|&state| {
             chip(
                 format!("work-filter-{state:?}"),
@@ -349,7 +354,8 @@ fn all_clear(narrow: bool, cx: &App) -> Div {
         )
 }
 
-/// One Work row: 2-line responsive card in split-pane view, or clean 4-column table row when wide.
+/// One Work row: two lines beside a chat, a four-column table row when wide. Finished Work is one
+/// quiet line, so it never outweighs what still moves.
 fn row(
     item: &WorkItem,
     narrow: bool,
@@ -359,113 +365,39 @@ fn row(
     cx: &App,
 ) -> AnyElement {
     let t = Tokens::get(cx);
-    let (this, key) = (this.clone(), item.key.clone());
-    let (with, _) = item.with();
-    let outside = matches!(with, With::Outside { .. });
-    let row_id = SharedString::from(format!("work-row-{}", key_id(&item.key)));
-
-    if narrow {
-        let badges = (item.production || item.lifecycle == Lifecycle::Standing).then(|| {
-            div()
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap(SPACE_1H)
-                .when(item.production, |it| {
-                    it.child(
-                        ui::icon(Icon::ShieldBolt, 12.)
-                            .flex_none()
-                            .text_color(t.warn),
-                    )
-                })
-                .when(item.lifecycle == Lifecycle::Standing, |it| {
-                    it.child(
-                        ui::icon(Icon::Refresh, 12.)
-                            .flex_none()
-                            .text_color(t.text_tertiary),
-                    )
-                })
-        });
-        let title_id = SharedString::from(format!("work-title-{}", key_id(&item.key)));
-        let line1 = div()
-            .flex()
-            .items_center()
-            .gap(SPACE_2)
-            .min_w_0()
-            .child(
-                div()
-                    .w(px(16.))
-                    .flex_none()
-                    .flex()
-                    .justify_center()
-                    .child(parts::state_mark(item.state, 14., cx)),
-            )
-            .child(
-                div().flex_1().min_w_0().flex().items_center().child(
-                    div()
-                        .id(title_id)
-                        .role(Role::Button)
-                        .aria_label(SharedString::from(item.title.clone()))
-                        .test_support()
-                        .min_w_0()
-                        .truncate()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_size(theme::ui_text(theme::TEXT_SM))
-                        .text_color(t.text_primary)
-                        .child(item.title.clone()),
-                ),
-            )
-            .children(badges);
-        let when_words = match item.snoozed_until {
-            Some(until) => format!("· {}", t!("until {time}", time = ui::time::clock(until))),
-            None => format!("· {}", parts::ago(item.since)),
-        };
-        let line2 = div()
-            .pl(px(24.))
-            .flex()
-            .items_center()
-            .gap(SPACE_1H)
-            .min_w_0()
-            .text_size(theme::ui_text(theme::TEXT_XS_H))
-            .child(
-                div()
-                    .flex_none()
-                    .text_color(t.text_tertiary)
-                    .child(t!("With")),
-            )
-            .child(parts::with_face(&with, 16., me, cx))
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_color(t.text_secondary)
-                    .child(parts::with_words(&with)),
-            )
-            .when(outside, |it| it.child(parts::external_tag(cx)))
-            .child(parts::stamp(when_words, cx))
-            .when_some(trailing, |it, action| {
-                it.child(div().flex_1())
-                    .child(div().flex_none().child(action))
-            });
-        return div()
-            .id(row_id)
-            .px(SPACE_4)
-            .py(px(10.))
-            .flex()
-            .flex_col()
-            .gap(px(5.))
-            .border_b_1()
-            .border_color(t.line_soft)
-            .cursor_pointer()
-            .hover(|it| it.bg(t.surface_hover))
-            .child(line1)
-            .child(line2)
-            .clicks(move |_, window, cx| {
+    let done = item.state == WorkState::Done;
+    let base = div()
+        .id(SharedString::from(format!(
+            "work-row-{}",
+            key_id(&item.key)
+        )))
+        .border_b_1()
+        .border_color(t.line_soft)
+        .whitespace_nowrap()
+        .cursor_pointer()
+        .hover(|it| it.bg(t.surface_hover))
+        .text_size(theme::ui_text(theme::TEXT_SM))
+        .clicks({
+            let (this, key) = (this.clone(), item.key.clone());
+            move |_, window, cx| {
                 let _ = this.update(cx, |page, cx| page.show(key.clone(), window, cx));
-            })
-            .into_any_element();
-    }
-
+            }
+        });
+    let mark = div()
+        .w(px(16.))
+        .flex_none()
+        .flex()
+        .justify_center()
+        .child(match done {
+            true => ui::icon(Icon::CheckCircle, 14.)
+                .text_color(t.text_tertiary)
+                .into_any_element(),
+            false => parts::state_mark(item.state, 14., cx),
+        });
+    let weight = match done {
+        true => FontWeight::NORMAL,
+        false => FontWeight::MEDIUM,
+    };
     let title = div()
         .flex_1()
         .min_w_0()
@@ -484,15 +416,21 @@ fn row(
                 .test_support()
                 .min_w_0()
                 .truncate()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(t.text_primary)
+                .font_weight(weight)
+                .text_color(match done {
+                    true => t.text_secondary,
+                    false => t.text_primary,
+                })
                 .child(item.title.clone()),
         )
         .when(item.production, |it| {
             it.child(
                 ui::icon(Icon::ShieldBolt, 12.)
                     .flex_none()
-                    .text_color(t.warn),
+                    .text_color(match done {
+                        true => t.text_tertiary,
+                        false => t.warn,
+                    }),
             )
         })
         .when(item.lifecycle == Lifecycle::Standing, |it| {
@@ -503,73 +441,125 @@ fn row(
             )
         });
     let state = div()
-        .w(px(STATE_W))
-        .flex_none()
-        .overflow_hidden()
-        .flex()
-        .items_center()
-        .child(match item.snoozed_until {
-            Some(until) => parts::stamp(t!("until {time}", time = ui::time::clock(until)), cx),
-            None => div()
-                .truncate()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(parts::state_text_color(item.state, t))
-                .child(parts::state_label(item)),
-        });
-    let holder = div()
-        .w(px(WITH_W))
-        .flex_none()
-        .min_w_0()
-        .overflow_hidden()
-        .flex()
-        .items_center()
-        .gap(SPACE_2)
-        .child(parts::with_face(&with, 20., me, cx))
-        .child(
+        .truncate()
+        .font_weight(weight)
+        .text_color(match item.snoozed_until {
+            Some(_) => t.text_tertiary,
+            None => parts::state_text_color(item.state, t),
+        })
+        .child(parts::state_label(item));
+    let until = item
+        .snoozed_until
+        .map(|until| t!("until {time}", time = ui::time::clock(until)));
+    let with = item.with().map(|(with, _)| with);
+    let holder = |face: f32, ink| {
+        with.as_ref().map(|with| {
             div()
                 .min_w_0()
-                .truncate()
-                .text_color(t.text_primary)
-                .child(parts::with_words(&with)),
-        )
-        .when(outside, |it| it.child(parts::external_tag(cx)));
-    let when = div()
-        .w(px(WHEN_W))
-        .flex_none()
-        .flex()
-        .justify_end()
-        .child(match trailing {
-            Some(trailing) => trailing,
-            None => parts::stamp(parts::ago(item.since), cx).into_any_element(),
+                .flex()
+                .items_center()
+                .gap(match narrow {
+                    true => SPACE_1H,
+                    false => SPACE_2,
+                })
+                .child(parts::with_face(with, face, me, cx))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(ink)
+                        .child(parts::with_words(with)),
+                )
+                .when(matches!(with, With::Outside { .. }), |it| {
+                    it.child(parts::external_tag(cx))
+                })
+        })
+    };
+
+    if narrow {
+        let (at_end, action) = match done {
+            true => (trailing, None),
+            false => (None, trailing),
+        };
+        let when = at_end.unwrap_or_else(|| {
+            parts::stamp(until.unwrap_or_else(|| parts::ago(item.since)), cx).into_any_element()
         });
-    div()
-        .id(row_id)
-        .h(px(44.))
+        let line = div()
+            .flex()
+            .items_center()
+            .gap(SPACE_2)
+            .min_w_0()
+            .child(mark)
+            .child(title)
+            .child(div().flex_none().child(when));
+        if done {
+            return base
+                .h(px(34.))
+                .px(SPACE_4)
+                .flex()
+                .flex_col()
+                .justify_center()
+                .child(line)
+                .into_any_element();
+        }
+        // Needs you already names its holder.
+        let holder = (item.state != WorkState::NeedsYou).then(|| holder(16., t.text_secondary));
+        let says = div()
+            .pl(px(24.))
+            .flex()
+            .items_center()
+            .gap(SPACE_2)
+            .min_w_0()
+            .text_size(theme::ui_text(theme::TEXT_XS_H))
+            .child(state.flex_none())
+            .children(holder.flatten())
+            .when_some(action, |it, action| {
+                it.child(div().flex_1())
+                    .child(div().flex_none().child(action))
+            });
+        return base
+            .px(SPACE_4)
+            .py(px(10.))
+            .flex()
+            .flex_col()
+            .gap(px(5.))
+            .child(line)
+            .child(says)
+            .into_any_element();
+    }
+
+    base.h(px(44.))
         .px(SPACE_3)
         .flex()
         .items_center()
         .gap(SPACE_3)
-        .border_b_1()
-        .border_color(t.line_soft)
-        .whitespace_nowrap()
-        .cursor_pointer()
-        .hover(|it| it.bg(t.surface_hover))
-        .text_size(theme::ui_text(theme::TEXT_SM))
+        .child(mark)
+        .child(title)
         .child(
             div()
-                .w(px(16.))
+                .w(px(STATE_W))
                 .flex_none()
+                .overflow_hidden()
                 .flex()
-                .justify_center()
-                .child(parts::state_mark(item.state, 14., cx)),
+                .items_center()
+                .child(match until {
+                    Some(until) => parts::stamp(until, cx),
+                    None => state,
+                }),
         )
-        .child(title)
-        .child(state)
-        .child(holder)
-        .child(when)
-        .clicks(move |_, window, cx| {
-            let _ = this.update(cx, |page, cx| page.show(key.clone(), window, cx));
-        })
+        .child(
+            div()
+                .w(px(WITH_W))
+                .flex_none()
+                .min_w_0()
+                .overflow_hidden()
+                .flex()
+                .items_center()
+                .children(holder(20., t.text_primary)),
+        )
+        .child(div().w(px(WHEN_W)).flex_none().flex().justify_end().child(
+            trailing.unwrap_or_else(|| parts::stamp(parts::ago(item.since), cx).into_any_element()),
+        ))
         .into_any_element()
 }
 

@@ -54,9 +54,11 @@ made for other apps.
   on this host stays usable.
 - Adding a server is one centred card that asks one thing at a time, starting with the work
   email. A Microsoft sign-in wears its own mark: a white button on dark, an outlined one on light.
-- Work's list is one unbroken feed: what needs the person first, then the rest newest first.
-  No headers, dividers or Show more: the filter chips and each row's state say the rest.
-  Snoozed calls show only under the Needs you chip.
+- Work's list is one unbroken feed: it runs by state, what needs the person first and Done last,
+  then newest first. No headers, dividers or Show more: the filter chips and each row's state
+  say the rest. The Needs you chip always shows, even at 0; snoozed calls show only under it.
+- Work that is done is one quiet, muted line that names no holder. Red is for Blocked alone;
+  a wait on CI, a check or other Work is Waiting, in secondary ink.
 - Work's search sits at the right of the header row, above its hairline, opposite the page's
   name. It gives way before the name does, and in the tightest pane rests as its glyph. The
   filter strip under it holds chips alone, which wrap in a split pane so none is ever cut off.
