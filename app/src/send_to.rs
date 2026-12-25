@@ -288,8 +288,6 @@ const NOTE_LINES: usize = 6;
 /// What the artifact's public link is doing from the modal's foot.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LinkWork {
-    /// Waiting for the person to say it may be public.
-    Asking,
     Making,
     Stopping,
     Copied,
@@ -872,8 +870,8 @@ fn foot_action(id: &'static str, t: &Tokens) -> BaseButton {
 pub(crate) const PUBLIC_LINK_BODY: &str =
     n!("Anyone with the link can open it, without signing in, until you stop sharing.");
 
-/// Public link controls on the modal's foot: one click copies the link there is, or asks before
-/// making the first one; while shared, offers a way to stop and shows on hover who can open it.
+/// The public link's row on the modal's foot: one click makes the link and copies it; once there
+/// is one, it can be copied again or stopped.
 fn public_link_buttons(
     shared: bool,
     work: Option<LinkWork>,
@@ -883,54 +881,42 @@ fn public_link_buttons(
     cx: &mut Context<Workbench>,
 ) -> Vec<AnyElement> {
     let busy = matches!(work, Some(LinkWork::Making | LinkWork::Stopping));
-    let (mark, label) = match work {
-        Some(LinkWork::Making) => (ui::working(12., t.text_tertiary), t!("Making link…")),
-        Some(LinkWork::Copied) => (
-            ui::icon(Icon::Check, 13.)
-                .text_color(t.live)
-                .into_any_element(),
-            t!("Copied"),
-        ),
-        _ => (
-            ui::icon(Icon::Link, 13.)
-                .text_color(t.text_tertiary)
-                .into_any_element(),
-            match shared {
-                true => t!("Copy public link"),
-                false => t!("Create public link…"),
-            },
+    let (mark, ink, says) = match (shared, work) {
+        (true, Some(LinkWork::Copied)) => (Icon::Check, t.live, t!("Copied")),
+        (true, _) => (Icon::Globe, t.text_tertiary, t!("Public link")),
+        (false, _) => (
+            Icon::Globe,
+            t.text_tertiary,
+            t!("Public · anyone with link"),
         ),
     };
-    if work == Some(LinkWork::Asking) {
-        return vec![
-            div()
-                .flex_1()
-                .min_w_0()
-                .pl(SPACE_2)
-                .text_size(ui_text(TEXT_XS))
-                .text_color(t.text_secondary)
-                .child(crate::i18n::tr(PUBLIC_LINK_BODY))
-                .into_any_element(),
-            ui::Button::new("send-tm-link-cancel", t!("Cancel"), ui::Variant::Ghost)
-                .on_click(cx.listener(|bench, _, _, cx| bench.set_link_work(None, cx)))
-                .into_any_element(),
-            ui::Button::new(
-                "send-tm-link-make",
-                t!("Create public link"),
-                ui::Variant::Primary,
-            )
-            .on_click(cx.listener(move |bench, _, window, cx| on_copy(bench, window, cx)))
-            .into_any_element(),
-        ];
-    }
+    let state = div()
+        .flex_1()
+        .min_w_0()
+        .pl(SPACE_2)
+        .flex()
+        .items_center()
+        .gap(SPACE_1H)
+        .text_size(ui_text(TEXT_XS))
+        .text_color(t.text_tertiary)
+        .child(ui::icon(mark, 13.).text_color(ink))
+        .child(div().min_w_0().truncate().child(says))
+        .into_any_element();
+    let copy_label = match (shared, work) {
+        (_, Some(LinkWork::Making)) => t!("Making link…"),
+        (true, _) => t!("Copy"),
+        (false, _) => t!("Copy public link"),
+    };
     let copy = foot_action("send-tm-copy-art-link", t)
-        .accessibility_label(label)
+        .accessibility_label(copy_label)
         .disabled(busy)
         .on_click(cx.listener(move |bench, _, window, cx| on_copy(bench, window, cx)))
-        .child(mark)
-        .child(label);
+        .when(work == Some(LinkWork::Making), |copy| {
+            copy.child(ui::working(12., t.text_tertiary))
+        })
+        .child(copy_label);
     if !shared {
-        return vec![copy.into_any_element()];
+        return vec![state, copy.into_any_element()];
     }
     let stop_label = match work {
         Some(LinkWork::Stopping) => t!("Stopping…"),
@@ -938,6 +924,7 @@ fn public_link_buttons(
     };
     let open_to = t!("Anyone with the link · title and name visible");
     vec![
+        state,
         copy.tooltip(ui::tooltip(open_to)).into_any_element(),
         foot_action("send-tm-stop-art-link", t)
             .accessibility_label(stop_label)
@@ -989,7 +976,7 @@ fn deck_link(
 }
 
 impl Workbench {
-    /// Copies page `id`'s public link; when it has none, asks before making it.
+    /// Copies page `id`'s public link, making it first when it has none.
     fn copy_public_link(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         if self.public_link_busy() {
             return;
@@ -997,9 +984,6 @@ impl Workbench {
         if let Some(url) = self.pages.share_of(id).map(|share| share.url.clone()) {
             self.public_link_copied(url, cx);
             return;
-        }
-        if self.link_work() != Some(LinkWork::Asking) {
-            return self.set_link_work(Some(LinkWork::Asking), cx);
         }
         let target = self
             .pages
@@ -1086,7 +1070,8 @@ impl Workbench {
         self.set_link_work(Some(LinkWork::Copied), cx);
     }
 
-    /// Copies a deck's public deliverable link; when it has none, asks before making it.
+    /// Copies a deck's public deliverable link, making it first when it has none. Outside the Send
+    /// modal nothing on screen says the link is public, so it asks there.
     pub(crate) fn copy_deck_public_link(
         &mut self,
         key: &FileKey,
@@ -1120,9 +1105,6 @@ impl Workbench {
                 },
                 cx,
             );
-        }
-        if self.link_work() != Some(LinkWork::Asking) {
-            return self.set_link_work(Some(LinkWork::Asking), cx);
         }
         self.make_deck_public_link(key, title, window, cx);
     }
