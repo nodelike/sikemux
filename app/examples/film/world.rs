@@ -452,19 +452,7 @@ impl World {
                 std::fs::write(path.join("README.md"), format!("# {name}\n"))?;
             }
         }
-        let git = |words: &[&str]| -> anyhow::Result<()> {
-            let done = sikemux_process::user_environment::command("git")
-                .args(["-c", "user.name=edon", "-c", "user.email=edon@acme.dev"])
-                .args(words)
-                .current_dir(&path)
-                .env("HOME", &self.home)
-                .stdout(Stdio::null())
-                .status()?;
-            if !done.success() {
-                bail!("git {} failed", words.join(" "));
-            }
-            Ok(())
-        };
+        let git = |words: &[&str]| self.git(&path, words);
         git(&["init", "-q", "-b", "main"])?;
         if let Some(remote) = remote {
             git(&["remote", "add", "origin", remote])?;
@@ -484,6 +472,20 @@ impl World {
             json!({ "id": name, "name": name, "path": path }),
         )?;
         Ok(path)
+    }
+
+    fn git(&self, path: &Path, words: &[&str]) -> anyhow::Result<()> {
+        let done = sikemux_process::user_environment::command("git")
+            .args(["-c", "user.name=edon", "-c", "user.email=edon@acme.dev"])
+            .args(words)
+            .current_dir(path)
+            .env("HOME", &self.home)
+            .stdout(Stdio::null())
+            .status()?;
+        if !done.success() {
+            bail!("git {} failed", words.join(" "));
+        }
+        Ok(())
     }
 
     /// Opens a terminal, the Git tab, or a file of the project.
@@ -783,6 +785,11 @@ impl World {
                 for (method, params) in setting(key, &value) {
                     self.call(method, params)?;
                 }
+            }
+            "git" => {
+                let (_, path) = self.project()?.clone();
+                let words: Vec<&str> = step.words.iter().map(|word| word.text.as_str()).collect();
+                self.git(&path, &words)?;
             }
             "patch" => {
                 let (_, path) = self.project()?.clone();
