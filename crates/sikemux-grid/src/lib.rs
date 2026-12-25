@@ -9,7 +9,7 @@
 //! earlier stays valid while output scrolls, until `epoch` changes.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -265,6 +265,18 @@ impl FrameWriter {
         Self::default()
     }
 
+    /// Clears all encoded ops and tables while keeping backing capacities for reuse.
+    pub fn reset(&mut self) {
+        self.body.clear();
+        self.styles.clear();
+        self.style_count = 0;
+        self.style_index.clear();
+        self.links.clear();
+        self.link_count = 0;
+        self.link_index.clear();
+        self.last_style = None;
+    }
+
     /// Rows `src..src + count` of the client's previous rows become rows
     /// `dst..dst + count`. Copies read the rows from before this frame.
     pub fn copy(&mut self, dst: u16, src: u16, count: u16) {
@@ -376,43 +388,57 @@ impl FrameWriter {
 
     pub fn finish_frame(self, header: &FrameHeader) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.body.len() + self.styles.len() + 64);
-        put_varint(&mut out, u64::from(header.frame));
+        self.finish_frame_into(header, &mut out);
+        out
+    }
+
+    /// Encodes the frame into `out`, reusing its capacity across warm frames.
+    pub fn finish_frame_into(&self, header: &FrameHeader, out: &mut Vec<u8>) {
+        out.clear();
+        out.reserve(self.body.len() + self.styles.len() + 64);
+        put_varint(out, u64::from(header.frame));
         let mut flags = header.flags & !FRAME_PALETTE;
         if !header.palette.is_empty() || header.flags & FRAME_PALETTE != 0 {
             flags |= FRAME_PALETTE;
         }
         out.push(flags);
-        put_varint(&mut out, u64::from(header.cols));
-        put_varint(&mut out, u64::from(header.rows));
-        put_varint(&mut out, u64::from(header.epoch));
-        put_varint(&mut out, header.history_end);
-        put_varint(&mut out, u64::from(header.history_len));
-        put_varint(&mut out, u64::from(header.cursor.row));
-        put_varint(&mut out, u64::from(header.cursor.col));
+        put_varint(out, u64::from(header.cols));
+        put_varint(out, u64::from(header.rows));
+        put_varint(out, u64::from(header.epoch));
+        put_varint(out, header.history_end);
+        put_varint(out, u64::from(header.history_len));
+        put_varint(out, u64::from(header.cursor.row));
+        put_varint(out, u64::from(header.cursor.col));
         out.push(header.cursor.shape);
-        put_varint(&mut out, u64::from(header.modes));
+        put_varint(out, u64::from(header.modes));
         if flags & FRAME_PALETTE != 0 {
-            put_varint(&mut out, header.palette.len() as u64);
+            put_varint(out, header.palette.len() as u64);
             for (index, rgb) in &header.palette {
-                put_varint(&mut out, u64::from(*index));
+                put_varint(out, u64::from(*index));
                 out.extend_from_slice(rgb);
             }
         }
-        self.tables(&mut out);
+        self.tables(out);
         out.extend_from_slice(&self.body);
         out.push(OP_END);
-        out
     }
 
     /// A page of `count` history lines starting at line `start`.
     pub fn finish_lines(self, epoch: u32, start: u64, count: u32) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.body.len() + self.styles.len() + 16);
-        put_varint(&mut out, u64::from(epoch));
-        put_varint(&mut out, start);
-        put_varint(&mut out, u64::from(count));
-        self.tables(&mut out);
-        out.extend_from_slice(&self.body);
+        self.finish_lines_into(epoch, start, count, &mut out);
         out
+    }
+
+    /// Encodes a history page into `out`, reusing its capacity.
+    pub fn finish_lines_into(&self, epoch: u32, start: u64, count: u32, out: &mut Vec<u8>) {
+        out.clear();
+        out.reserve(self.body.len() + self.styles.len() + 16);
+        put_varint(out, u64::from(epoch));
+        put_varint(out, start);
+        put_varint(out, u64::from(count));
+        self.tables(out);
+        out.extend_from_slice(&self.body);
     }
 }
 
@@ -693,20 +719,32 @@ pub struct Screen {
     pub rows: Vec<Arc<Row>>,
 }
 
+fn blank_row() -> Arc<Row> {
+    static BLANK: OnceLock<Arc<Row>> = OnceLock::new();
+    BLANK.get_or_init(|| Arc::new(Row::default())).clone()
+}
+
 impl Screen {
     pub fn apply(&mut self, frame: Frame) {
         let size = usize::from(frame.header.rows);
-        let previous = if frame.header.flags & FRAME_RESET != 0 {
-            Vec::new()
+        let reset = frame.header.flags & FRAME_RESET != 0;
+        let has_copy = !reset && frame.ops.iter().any(|op| matches!(op, Op::Copy { .. }));
+        let previous = if has_copy {
+            Some(self.rows.clone())
         } else {
-            std::mem::take(&mut self.rows)
+            None
         };
-        let mut rows = previous.clone();
-        rows.resize_with(size, Arc::default);
+        if reset {
+            self.rows.clear();
+        }
+        self.rows.resize_with(size, blank_row);
         let palette = std::mem::take(&mut self.header.palette);
         for op in frame.ops {
             match op {
                 Op::Copy { dst, src, count } => {
+                    let Some(previous) = previous.as_ref() else {
+                        continue;
+                    };
                     let (dst, src) = (usize::from(dst), usize::from(src));
                     for offset in 0..usize::from(count) {
                         let (Some(dst), Some(src)) =
@@ -714,22 +752,24 @@ impl Screen {
                         else {
                             break;
                         };
-                        if let (Some(row), Some(slot)) = (previous.get(src), rows.get_mut(dst)) {
+                        if let (Some(row), Some(slot)) = (previous.get(src), self.rows.get_mut(dst))
+                        {
                             *slot = row.clone();
                         }
                     }
                 }
                 Op::Clear { row, count } => {
-                    for slot in rows
+                    for slot in self
+                        .rows
                         .iter_mut()
                         .skip(usize::from(row))
                         .take(usize::from(count))
                     {
-                        *slot = Arc::default();
+                        *slot = blank_row();
                     }
                 }
                 Op::Row { index, row } => {
-                    if let Some(slot) = rows.get_mut(usize::from(index)) {
+                    if let Some(slot) = self.rows.get_mut(usize::from(index)) {
                         *slot = Arc::new(row);
                     }
                 }
@@ -740,7 +780,6 @@ impl Screen {
         if keeps_palette {
             self.header.palette = palette;
         }
-        self.rows = rows;
     }
 
     /// The screen's text, one line per row, without trailing blanks.
@@ -751,3 +790,24 @@ impl Screen {
         text
     }
 }
+
+// Compile-time hot-path layout pins: guard against accidental enum/padding bloat.
+const _: () = {
+    assert!(std::mem::size_of::<Color>() <= 4);
+    assert!(std::mem::size_of::<Cursor>() <= 6);
+    assert!(std::mem::size_of::<StyleKey>() <= 24);
+    assert!(std::mem::size_of::<TerminalColors>() <= 58);
+};
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<Style>() <= 32);
+    assert!(std::mem::size_of::<SpanStyle<'_>>() <= 32);
+    assert!(std::mem::size_of::<Span>() <= 40);
+    assert!(std::mem::size_of::<Row>() <= 32);
+    assert!(std::mem::size_of::<Op>() <= 40);
+    assert!(std::mem::size_of::<FrameHeader>() <= 64);
+    assert!(std::mem::size_of::<Frame>() <= 88);
+    assert!(std::mem::size_of::<Lines>() <= 40);
+    assert!(std::mem::size_of::<Screen>() <= 88);
+};

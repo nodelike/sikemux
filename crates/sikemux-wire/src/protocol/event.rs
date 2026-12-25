@@ -29,7 +29,7 @@ pub enum Event {
         id: SessionId,
         link: SshLink,
     },
-    AgentState(AgentStateEvent),
+    AgentState(Box<AgentStateEvent>),
     Chat {
         agent_id: String,
         seq: u64,
@@ -39,16 +39,16 @@ pub enum Event {
         view: Value,
     },
     Remote {
-        status: RemoteStatus,
+        status: Box<RemoteStatus>,
     },
     Network {
         change: NetworkChange,
     },
     Attention {
-        attention: Attention,
+        attention: Box<Attention>,
     },
     ChatBegun {
-        chat: ChatInfo,
+        chat: Box<ChatInfo>,
     },
     AttentionCleared {
         id: String,
@@ -95,3 +95,7 @@ pub enum Event {
         error: Option<Value>,
     },
 }
+
+// Keep hot wire events compact by boxing cold large variants.
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<Event>() <= 120);

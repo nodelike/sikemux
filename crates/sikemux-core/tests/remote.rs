@@ -223,7 +223,7 @@ async fn until_status(
             .expect("the app's connection closed");
         if let ClientEvent::Event(Event::Remote { status }) = event {
             if done(&status) {
-                return status;
+                return *status;
             }
         }
     }

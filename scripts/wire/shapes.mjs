@@ -7,11 +7,45 @@ const STD_TYPES = new Set(
   ),
 );
 
+/** Strips serde-transparent `Box<T>` wrappers from Rust source comparisons. */
+function stripBox(text) {
+  let out = "";
+  let i = 0;
+  while (i < text.length) {
+    const match = /\b(?:(?:std|alloc)::boxed::)?Box\s*</y;
+    match.lastIndex = i;
+    const hit = match.exec(text);
+    if (!hit) {
+      out += text[i++];
+      continue;
+    }
+    const open = i + hit[0].length - 1;
+    let depth = 0;
+    let close = -1;
+    for (let j = open; j < text.length; j++) {
+      if (text[j] === "<") depth++;
+      else if (text[j] === ">") {
+        depth--;
+        if (depth === 0) {
+          close = j;
+          break;
+        }
+      }
+    }
+    if (close < 0) {
+      out += text[i++];
+      continue;
+    }
+    out += stripBox(text.slice(open + 1, close).trim());
+    i = close + 1;
+  }
+  return out;
+}
+
 /** A declaration's Rust without comments, member by member, with the types it names. */
 function rustOf(ctx, item) {
   const plain = (text) =>
-    text
-      .replace(/\/\/.*$/gm, "")
+    stripBox(text.replace(/\/\/.*$/gm, ""))
       .replace(/\s+/g, " ")
       .trim();
   const braced = item.body.startsWith("{");

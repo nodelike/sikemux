@@ -136,10 +136,10 @@ impl Fold {
                 self.read_pickers();
             }
             ChatEventKind::SessionUpdate => {
-                let updates: Vec<&Value> = match payload.get("updates").and_then(Value::as_array) {
-                    Some(updates) => updates.iter().collect(),
-                    None => vec![payload],
-                };
+                let updates: &[Value] = payload
+                    .get("updates")
+                    .and_then(Value::as_array)
+                    .map_or_else(|| std::slice::from_ref(payload), Vec::as_slice);
                 for notification in updates {
                     let (Some(session), Some(update)) = (
                         text_of(notification.get("sessionId")),

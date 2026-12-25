@@ -523,7 +523,7 @@ pub(crate) async fn start(
     }
     let started = chat::begin_as(core, launch, by, Some(launcher_id), starting)?;
     core.changed(What::Event(&Event::ChatBegun {
-        chat: started.info(),
+        chat: Box::new(started.info()),
     }));
     Ok(started)
 }
@@ -678,7 +678,7 @@ pub(crate) async fn start_agent(
         };
         let started = chat::start(core, launch, origin, None, starting)?;
         core.changed(What::Event(&Event::ChatBegun {
-            chat: started.info(),
+            chat: Box::new(started.info()),
         }));
         core.changed(What::View);
         super::hosts::route::rows_moved(core);
@@ -786,7 +786,7 @@ pub(crate) async fn restart_untracked(
     };
     let started = chat::start(core, launch, origin, None, starting)?;
     core.changed(What::Event(&Event::ChatBegun {
-        chat: started.info(),
+        chat: Box::new(started.info()),
     }));
     core.changed(What::View);
     super::hosts::route::rows_moved(core);

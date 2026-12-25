@@ -34,6 +34,8 @@ pub(super) struct Outcome {
     pub palette: bool,
 }
 
+const _: () = assert!(std::mem::size_of::<Outcome>() <= 16);
+
 pub(super) struct Counting<'a> {
     term: &'a mut Term<Events>,
     history: &'a mut History,

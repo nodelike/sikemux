@@ -93,3 +93,17 @@ pub struct FindResult {
     pub matches: Vec<(GridPoint, GridPoint)>,
     pub more: bool,
 }
+
+const _: () = {
+    assert!(std::mem::size_of::<Mods>() <= 4);
+    assert!(std::mem::size_of::<MouseAction>() <= 1);
+    assert!(std::mem::size_of::<MouseButton>() <= 1);
+    assert!(std::mem::size_of::<GridPoint>() <= 16);
+    assert!(std::mem::size_of::<FindOptions>() <= 3);
+};
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<TerminalInput>() <= 32);
+    assert!(std::mem::size_of::<FindResult>() <= 48);
+};

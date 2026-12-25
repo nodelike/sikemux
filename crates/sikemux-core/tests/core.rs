@@ -174,7 +174,7 @@ impl Stream {
             ClientEvent::Event(event @ Event::Exited { id, .. }) => {
                 self.exits.insert(id, event);
             }
-            ClientEvent::Event(Event::AgentState(state)) => self.agent_states.push(state),
+            ClientEvent::Event(Event::AgentState(state)) => self.agent_states.push(*state),
             ClientEvent::Event(_) | ClientEvent::DeviceView(_) | ClientEvent::WindowCall { .. } => {
             }
         }

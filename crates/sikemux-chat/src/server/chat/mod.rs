@@ -1517,7 +1517,9 @@ impl Chat {
         if let Some(core) = self.core.upgrade() {
             (core.chat_above().note_activity)(&core, self.agent_id(), Activity::NeedsYou);
         }
-        self.announce(&Event::Attention { attention });
+        self.announce(&Event::Attention {
+            attention: Box::new(attention),
+        });
         self.publish_state();
         true
     }

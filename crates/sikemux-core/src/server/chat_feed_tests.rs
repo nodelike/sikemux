@@ -201,7 +201,7 @@ fn attached(
             ..
         }) = serde_json::from_slice(&frame.payload)
         {
-            return attachment;
+            return *attachment;
         }
     }
     panic!("the attach was not answered");

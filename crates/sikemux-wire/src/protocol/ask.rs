@@ -410,21 +410,36 @@ pub trait Ask: Into<Request> {
 }
 
 macro_rules! answers {
-    ($($request:ident -> $answer:ty { $value:tt => $response:ident { $($field:ident),* } })*) => {$(
+    (@one $request:ident -> $answer:ty { $value:tt => $response:ident { $($field:ident),* } { $($bind:tt)* } { $($build:tt)* } }) => {
         impl Ask for $request {
             type Answer = $answer;
 
             fn answer(response: Response) -> Option<$answer> {
                 match response {
-                    Response::$response { $($field),* } => Some($value),
+                    Response::$response { $($field),* } => {
+                        $($bind)*
+                        Some($value)
+                    }
                     _ => None,
                 }
             }
 
             fn reply($value: $answer) -> Response {
-                Response::$response { $($field),* }
+                Response::$response { $($build)* }
             }
         }
+    };
+    (@fields $request:ident -> $answer:ty { $value:tt => $response:ident } { $($fields:ident)* } { $($bind:tt)* } { $($build:tt)* } ) => {
+        answers!(@one $request -> $answer { $value => $response { $($fields),* } { $($bind)* } { $($build)* } });
+    };
+    (@fields $request:ident -> $answer:ty { $value:tt => $response:ident } { $($fields:ident)* } { $($bind:tt)* } { $($build:tt)* } * $field:ident $(, $($rest:tt)*)?) => {
+        answers!(@fields $request -> $answer { $value => $response } { $($fields)* $field } { $($bind)* let $field = *$field; } { $($build)* $field: Box::new($field), } $($($rest)*)?);
+    };
+    (@fields $request:ident -> $answer:ty { $value:tt => $response:ident } { $($fields:ident)* } { $($bind:tt)* } { $($build:tt)* } $field:ident $(, $($rest:tt)*)?) => {
+        answers!(@fields $request -> $answer { $value => $response } { $($fields)* $field } { $($bind)* } { $($build)* $field, } $($($rest)*)?);
+    };
+    ($($request:ident -> $answer:ty { $value:tt => $response:ident { $($fields:tt)* } })*) => {$(
+        answers!(@fields $request -> $answer { $value => $response } {} {} {} $($fields)*);
     )*};
 }
 
@@ -466,8 +481,8 @@ answers! {
     List -> Vec<SessionInfo> { sessions => Sessions { sessions } }
     TerminalText -> String { text => TerminalText { text } }
     TerminalFind -> FindResult { result => Found { result } }
-    AcpStart -> ChatStart { start => ChatStarted { start } }
-    AcpAttach -> ChatAttachment { attachment => ChatAttached { attachment } }
+    AcpStart -> ChatStart { start => ChatStarted { *start } }
+    AcpAttach -> ChatAttachment { attachment => ChatAttached { *attachment } }
     AcpHistory -> Value { page => ChatHistory { page } }
     AcpList -> Vec<ChatInfo> { chats => Chats { chats } }
     AcpSteer -> String { outcome => Steered { outcome } }
@@ -481,9 +496,9 @@ answers! {
     RevokeDevice -> Box<super::RemoteStatus> { status => Remote { status } }
     AnswerPairing -> Box<super::RemoteStatus> { status => Remote { status } }
     AllowDevices -> Box<super::RemoteStatus> { status => Remote { status } }
-    SignRegistration -> HostRegistration { registration => Registration { registration } }
+    SignRegistration -> HostRegistration { registration => Registration { *registration } }
     BackdropImage -> Option<String> { data_url => BackdropImage { data_url } }
     Host -> Value { host => Host { host } }
-    StartChat -> (String, ChatStart) { (agent_id, start) => ChatBegun { agent_id, start } }
-    ResumeChat -> (String, ChatStart) { (agent_id, start) => ChatBegun { agent_id, start } }
+    StartChat -> (String, ChatStart) { (agent_id, start) => ChatBegun { agent_id, *start } }
+    ResumeChat -> (String, ChatStart) { (agent_id, start) => ChatBegun { agent_id, *start } }
 }

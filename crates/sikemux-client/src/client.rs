@@ -177,7 +177,7 @@ pub fn hello_reply(message: ServerMessage) -> Result<CoreHello, ClientError> {
         } if protocol == PROTOCOL => Ok(CoreHello {
             pid,
             version,
-            build,
+            build: *build,
             compression: compress
                 .as_deref()
                 .and_then(FrameCompression::parse)
