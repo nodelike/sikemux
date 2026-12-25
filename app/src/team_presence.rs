@@ -707,14 +707,8 @@ fn disc(person: &Teammate, size: f32, read: &Workbench, cx: &App) -> AnyElement 
     }
     let hue = ui::hue_of(&person.member);
     let (ground, ink) = match Tokens::get(cx).dark {
-        true => (
-            gpui_kit::hsla(hue, 0.12, 0.18, 1.),
-            gpui_kit::hsla(hue, 0.26, 0.76, 1.),
-        ),
-        false => (
-            gpui_kit::hsla(hue, 0.5, 0.5, 0.2),
-            gpui_kit::hsla(hue, 0.6, 0.34, 1.),
-        ),
+        true => ((0.12, 0.18, 1.), (0.26, 0.76)),
+        false => ((0.5, 0.5, 0.2), (0.6, 0.34)),
     };
     let parts: Vec<&str> = person.name.split_whitespace().collect();
     let letters: String = match parts.as_slice() {
@@ -728,8 +722,8 @@ fn disc(person: &Teammate, size: f32, read: &Workbench, cx: &App) -> AnyElement 
         .items_center()
         .justify_center()
         .rounded_full()
-        .bg(ground)
-        .text_color(ink)
+        .bg(gpui_kit::hsla(hue, ground.0, ground.1, ground.2))
+        .text_color(gpui_kit::hsla(hue, ink.0, ink.1, 1.))
         .text_size(px((size * 0.44).round()))
         .font_weight(FontWeight::SEMIBOLD)
         .child(letters.to_uppercase())
