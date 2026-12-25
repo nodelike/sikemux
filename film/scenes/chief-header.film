@@ -11,6 +11,10 @@ shared payments-api srv_nodelike/org_2
 settle 3
 core setSpaces chief-header-spaces.json
 settle 2
+core openChief {"project":"infra"}
+front Chief infra
+settle 3
+snap chief-header-local-dark
 core openChief {"project":"storefront"}
 front Chief storefront
 settle 3
@@ -19,10 +23,6 @@ core openChief {"project":"payments-api"}
 front Chief payments-api
 settle 3
 snap chief-header-letter-dark
-core openChief {"project":"infra"}
-front Chief infra
-settle 3
-snap chief-header-local-dark
 core openSpaceChief {"space":"nodelike"}
 front Chief space-home:nodelike
 settle 3
@@ -40,6 +40,10 @@ snap chief-header-focus-dark
 key cmd-b
 settle 2
 prefer themeId aura-day
+core openChief {"project":"infra"}
+front Chief infra
+settle 3
+snap chief-header-local-light
 core openChief {"project":"storefront"}
 front Chief storefront
 settle 3
@@ -48,10 +52,6 @@ core openChief {"project":"payments-api"}
 front Chief payments-api
 settle 3
 snap chief-header-letter-light
-core openChief {"project":"infra"}
-front Chief infra
-settle 3
-snap chief-header-local-light
 core openSpaceChief {"space":"nodelike"}
 front Chief space-home:nodelike
 settle 3
