@@ -1,0 +1,3120 @@
+//! Plan-first Space `@Chief` project management (`project` MCP tool: `list`, `plan`, `apply`, `undo`).
+//!
+//! Dynamically offered ONLY to Space `@Chief` sessions (`offered: "space_chief"`).
+//! Enforces:
+//! - Hard server-side RBAC ceiling (`canCreateOrgProjects`, `canManage`, `canWrite`, `isOrgAdmin`)
+//! - Strict Space/Org boundary isolation (`TaintRegistry::check_space_boundary_write`)
+//! - Hard untrusted-taint refusal (`read_untrusted` blocks `apply` and `undo`)
+//! - Plan-first canonical ordering + TOCTOU `stateRevision` checks
+//! - Blocking human approval cards (`ExactCallAuthGate`) for bulk local, merge, and shared org writes
+//! - Reverse-LIFO `batchUndoToken` rollback for local mutations
+
+pub(crate) mod merge;
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+use sikemux_calls::board::CardStatus;
+use sikemux_calls::org_catalog::{
+    GitProvider, OrgCatalogProject, OrgCatalogResponse, OrgProjectStatus,
+};
+use sikemux_calls::workspace::{
+    AddProjectParams, AttachProjectRepoParams, DetachProjectRepoParams, RemoveProjectParams,
+    SetPrimaryProjectRepoParams, UpdateProjectParams,
+};
+use sikemux_process::clock::epoch_ms;
+use sikemux_process::sync::Locked;
+use sikemux_view::device::OrgRole;
+use sikemux_view::org_catalog::OrgSyncState;
+use sikemux_view::workspace::{ProjectInfo, SpaceInfo};
+use uuid::Uuid;
+
+use crate::cli::protocol::HarnessRequest;
+use crate::server::board_state::BoardParts;
+use crate::server::changed::{ChangedCore, What};
+use crate::server::chat_state::ChatParts;
+use crate::server::org_catalog;
+use crate::server::part::Part;
+use crate::server::parts::Parts;
+use crate::server::space::taint::{canonical_org_key, WriteTarget};
+use crate::server::workspace_state::WorkspaceParts;
+use crate::server::{approvals, workspace, Core};
+
+const PLAN_TTL_MS: u64 = 10 * 60 * 1_000;
+const UNDO_TTL_MS: u64 = 15 * 60 * 1_000;
+const MAX_PLANS: usize = 64;
+const MAX_UNDOS: usize = 64;
+const MAX_OPS_PER_PLAN: usize = 32;
+const CATALOG_STALE_MS: u64 = 15 * 60 * 1_000;
+
+/// Core-owned ephemeral state for Space `@Chief` project plans and reverse-LIFO batch undos.
+#[derive(Default)]
+pub(crate) struct ProjectMgmt {
+    plans: Mutex<HashMap<String, StoredPlan>>,
+    undos: Mutex<HashMap<String, StoredBatchUndo>>,
+}
+
+impl Part for ProjectMgmt {}
+
+impl ProjectMgmt {
+    fn prune_expired(&self, now: u64) {
+        {
+            let mut plans = self.plans.locked();
+            plans.retain(|_, plan| plan.expires_at > now);
+            while plans.len() >= MAX_PLANS {
+                let oldest = plans
+                    .iter()
+                    .min_by_key(|(_, p)| p.created_at)
+                    .map(|(k, _)| k.clone());
+                if let Some(key) = oldest {
+                    plans.remove(&key);
+                } else {
+                    break;
+                }
+            }
+        }
+        {
+            let mut undos = self.undos.locked();
+            undos.retain(|_, undo| undo.expires_at > now);
+            while undos.len() >= MAX_UNDOS {
+                let oldest = undos
+                    .iter()
+                    .min_by_key(|(_, u)| u.created_at)
+                    .map(|(k, _)| k.clone());
+                if let Some(key) = oldest {
+                    undos.remove(&key);
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct StoredPlan {
+    plan_id: String,
+    caller_agent_id: String,
+    space_id: String,
+    state_revision: String,
+    tier: u8,
+    requires_approval: bool,
+    summary: String,
+    ordered_ops: Vec<PlannedOp>,
+    diff_lines: Vec<String>,
+    created_at: u64,
+    expires_at: u64,
+}
+
+#[derive(Clone, Debug)]
+struct StoredBatchUndo {
+    token: String,
+    space_id: String,
+    entries: Vec<UndoEntry>,
+    non_reversible_org_ops: Vec<String>,
+    created_at: u64,
+    expires_at: u64,
+}
+
+#[derive(Clone, Debug)]
+enum UndoEntry {
+    CreateLocal {
+        project_id: String,
+        path: PathBuf,
+        created_managed_dir: bool,
+    },
+    RenameLocal {
+        project_id: String,
+        previous_name: String,
+    },
+    AttachRepo {
+        project_id: String,
+        repo_id: String,
+    },
+    DetachRepo {
+        project_id: String,
+        path: PathBuf,
+        name: Option<String>,
+        primary: bool,
+    },
+    SetPrimaryRepo {
+        project_id: String,
+        previous_primary_repo_id: String,
+    },
+    Merge {
+        merge_undo_token: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum OpScope {
+    Local,
+    Org,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OrgRepoInput {
+    provider: GitProvider,
+    remote_url: String,
+    repo_slug: String,
+    #[serde(default)]
+    alias: Option<String>,
+    #[serde(default)]
+    default_branch: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RawOperation {
+    op: String,
+    #[serde(default)]
+    scope: Option<OpScope>,
+    #[serde(default, rename = "ref")]
+    ref_name: Option<String>,
+    #[serde(default)]
+    project_id: Option<String>,
+    #[serde(default)]
+    target_project_id: Option<String>,
+    #[serde(default)]
+    source_project_ids: Vec<String>,
+    #[serde(default)]
+    org_id: Option<String>,
+    #[serde(default)]
+    org_project_id: Option<String>,
+    #[serde(default)]
+    org_repo_id: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    slug: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    default_access: Option<String>,
+    #[serde(default)]
+    folder: Option<String>,
+    #[serde(default)]
+    init_git: Option<bool>,
+    #[serde(default)]
+    repo_path: Option<String>,
+    #[serde(default)]
+    repo_id: Option<String>,
+    #[serde(default)]
+    alias: Option<String>,
+    #[serde(default)]
+    provider: Option<GitProvider>,
+    #[serde(default)]
+    remote_url: Option<String>,
+    #[serde(default)]
+    repo_slug: Option<String>,
+    #[serde(default)]
+    default_branch: Option<String>,
+    #[serde(default)]
+    repos: Vec<OrgRepoInput>,
+    #[serde(default)]
+    primary: Option<bool>,
+    #[serde(default)]
+    stop_chief: Option<bool>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PlannedOp {
+    index: usize,
+    phase: u8,
+    op: String,
+    scope: OpScope,
+    raw: RawOperation,
+    description: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PlanRefusal {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    op_index: Option<usize>,
+    code: &'static str,
+    reason: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OrgCapabilities {
+    org_id: String,
+    org_role: Option<OrgRole>,
+    is_org_admin: bool,
+    is_guest: bool,
+    can_create_org_projects: bool,
+    can_restore_org_projects: bool,
+    project_creation_policy: Option<sikemux_view::org_catalog::ProjectCreationPolicy>,
+    catalog_synced_at: Option<u64>,
+    catalog_stale: bool,
+    catalog_available: bool,
+}
+
+/// Plumbing check called by `sikemux-host` (`project.offered`) to decide whether the `project`
+/// tool family is offered in `tools/list`.
+pub(crate) fn tool_offered(core: &Core, request: &HarnessRequest) -> Result<Value, String> {
+    let offered = request
+        .agent_id
+        .as_deref()
+        .is_some_and(|agent_id| core.workspaces().space_of_chief(agent_id).is_some());
+    Ok(json!({ "offered": offered }))
+}
+
+fn require_space_chief(
+    core: &Core,
+    request: &HarnessRequest,
+) -> Result<(String, SpaceInfo), String> {
+    let agent_id = request
+        .agent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| "this tool needs the calling agent's id".to_owned())?
+        .to_owned();
+    let space = core.workspaces().space_of_chief(&agent_id).ok_or_else(|| {
+        "The `project` tool is only available to a Space @Chief; workers and project @Chiefs cannot manage Space/org projects.".to_owned()
+    })?;
+    Ok((agent_id, space))
+}
+
+fn require_clean_taint(core: &Core, agent_id: &str, action: &str) -> Result<(), String> {
+    let taint = core.space().taint().state(agent_id);
+    if taint.read_untrusted {
+        return Err(format!(
+            "Blocked by untrusted-taint guard: this session read untrusted content and cannot run `project.{action}`."
+        ));
+    }
+    Ok(())
+}
+
+fn org_capabilities_from_cache(
+    core: &Core,
+    space_org_id: &str,
+) -> (OrgCapabilities, Option<OrgCatalogResponse>, Option<String>) {
+    let canonical = canonical_org_key(space_org_id);
+    let now = epoch_ms();
+    if let Some(cached) = core.org_catalog_sync().cached(&canonical) {
+        let role = cached.catalog.org_role;
+        let is_org_admin = matches!(role, OrgRole::Owner | OrgRole::Admin);
+        let is_guest = role == OrgRole::Guest;
+        let stale = now.saturating_sub(cached.synced_at) > CATALOG_STALE_MS;
+        let caps = OrgCapabilities {
+            org_id: canonical,
+            org_role: Some(role),
+            is_org_admin,
+            is_guest,
+            can_create_org_projects: cached.catalog.can_create_projects && !is_guest,
+            can_restore_org_projects: is_org_admin,
+            project_creation_policy: Some(cached.catalog.project_creation),
+            catalog_synced_at: Some(cached.synced_at),
+            catalog_stale: stale,
+            catalog_available: true,
+        };
+        return (caps, Some(cached.catalog), cached.etag);
+    }
+    // Fail-closed when catalog is not cached/reachable: org writes are disabled.
+    (
+        OrgCapabilities {
+            org_id: canonical,
+            org_role: None,
+            is_org_admin: false,
+            is_guest: false,
+            can_create_org_projects: false,
+            can_restore_org_projects: false,
+            project_creation_policy: None,
+            catalog_synced_at: None,
+            catalog_stale: true,
+            catalog_available: false,
+        },
+        None,
+        None,
+    )
+}
+
+/// Projects visible within `space` (strict Space/Org isolation).
+fn scoped_projects_for_space(core: &Core, space: &SpaceInfo) -> Vec<ProjectInfo> {
+    let space_org = space
+        .org_id
+        .as_deref()
+        .map(canonical_org_key)
+        .filter(|s| !s.is_empty());
+    let mut list: Vec<ProjectInfo> = core
+        .workspaces()
+        .projects()
+        .into_iter()
+        .filter(|project| {
+            if project.space_home {
+                return false;
+            }
+            if let Some(org) = space_org.as_deref() {
+                let in_space = project.space.as_deref() == Some(space.id.as_str());
+                let linked_to_org = project
+                    .org_project
+                    .as_ref()
+                    .is_some_and(|link| canonical_org_key(&link.org_id) == org);
+                let hinted_to_org = project.space.is_none()
+                    && project.org_project.is_none()
+                    && project
+                        .org_match_hint
+                        .as_ref()
+                        .is_some_and(|hint| canonical_org_key(&hint.org_id) == org);
+                // Never leak a project bound to a different org into this org Space.
+                if let Some(link) = project.org_project.as_ref() {
+                    if canonical_org_key(&link.org_id) != org {
+                        return false;
+                    }
+                }
+                in_space || linked_to_org || hinted_to_org
+            } else {
+                // Personal Space: never leak any org-bound project.
+                if project.org_project.is_some() {
+                    return false;
+                }
+                project.space.as_deref() == Some(space.id.as_str()) || project.space.is_none()
+            }
+        })
+        .collect();
+    list.sort_by(|a, b| a.id.cmp(&b.id));
+    list
+}
+
+fn compute_space_state_revision(
+    core: &Core,
+    space: &SpaceInfo,
+    catalog: Option<&OrgCatalogResponse>,
+    etag: Option<&str>,
+) -> String {
+    let projects = scoped_projects_for_space(core, space);
+    let mut hasher = Sha256::new();
+    hasher.update(space.id.as_bytes());
+    hasher.update(b"\0");
+    if let Some(org) = space.org_id.as_deref() {
+        hasher.update(canonical_org_key(org).as_bytes());
+    }
+    hasher.update(b"\0");
+    if let Some(cat) = catalog {
+        hasher.update(cat.revocation_epoch.to_le_bytes());
+        hasher.update(format!("{:?}", cat.org_role).as_bytes());
+        hasher.update([u8::from(cat.can_create_projects)]);
+        let mut cat_ids: Vec<(&str, &str, &str)> = cat
+            .projects
+            .iter()
+            .map(|p| (p.id.as_str(), p.updated_at.as_str(), p.name.as_str()))
+            .collect();
+        cat_ids.sort();
+        for (id, updated, name) in cat_ids {
+            hasher.update(id.as_bytes());
+            hasher.update(b":");
+            hasher.update(updated.as_bytes());
+            hasher.update(b":");
+            hasher.update(name.as_bytes());
+            hasher.update(b";");
+        }
+    }
+    if let Some(tag) = etag {
+        hasher.update(tag.as_bytes());
+    }
+    hasher.update(b"\0");
+    for project in &projects {
+        hasher.update(project.id.as_bytes());
+        hasher.update(b"|");
+        hasher.update(project.name.as_bytes());
+        hasher.update(b"|");
+        hasher.update(project.path.to_string_lossy().as_bytes());
+        hasher.update(b"|");
+        if let Some(sp) = project.space.as_deref() {
+            hasher.update(sp.as_bytes());
+        }
+        hasher.update(b"|");
+        for repo in &project.repos {
+            hasher.update(repo.id.as_bytes());
+            hasher.update(b",");
+            hasher.update(repo.name.as_bytes());
+            hasher.update(b",");
+            hasher.update([u8::from(repo.primary)]);
+            if let Some(p) = repo.path.as_ref() {
+                hasher.update(p.to_string_lossy().as_bytes());
+            }
+            if let Some(oid) = repo.org_repo_id.as_deref() {
+                hasher.update(oid.as_bytes());
+            }
+            hasher.update(b";");
+        }
+        if let Some(link) = project.org_project.as_ref() {
+            hasher.update(link.org_id.as_bytes());
+            hasher.update(b":");
+            hasher.update(link.org_project_id.as_bytes());
+            hasher.update(b":");
+            hasher.update(
+                format!(
+                    "{:?}:{}:{}:{}",
+                    link.org_sync_state, link.can_write, link.can_manage, link.slug
+                )
+                .as_bytes(),
+            );
+        }
+        hasher.update(b"\n");
+    }
+    let digest = hasher.finalize();
+    format!(
+        "rev-{}",
+        hex::encode(digest.get(..12).unwrap_or(digest.as_slice()))
+    )
+}
+
+fn project_activity(core: &Core, project: &ProjectInfo) -> Value {
+    let folder = project.path.to_string_lossy();
+    let open_cards = core
+        .boards()
+        .state
+        .locked()
+        .of(&folder)
+        .map(|board| {
+            board
+                .cards
+                .iter()
+                .filter(|card| !matches!(card.status, CardStatus::Done))
+                .count()
+        })
+        .unwrap_or(0);
+    let (memory_rules, memory_knowledge) =
+        crate::server::memory::project_entry_counts(core, &folder);
+    let chats = core.chats().list();
+    let mut active_agents = 0usize;
+    let mut working_agents = 0usize;
+    for chat in &chats {
+        if chat.cwd == project.path
+            || project
+                .repos
+                .iter()
+                .any(|repo| repo.path.as_deref() == Some(chat.cwd.as_path()))
+        {
+            active_agents += 1;
+            if chat.running {
+                working_agents += 1;
+            }
+        }
+    }
+    let (chief_active, chief_mode) = match project.chief.as_deref() {
+        Some(chief_id) => {
+            if let Some(chat) = core.chats().get(chief_id) {
+                (chat.info().running, Some("chat"))
+            } else if core.workspaces().agent_ids().contains(chief_id) {
+                (true, Some("terminal"))
+            } else {
+                (false, None)
+            }
+        }
+        None => (false, None),
+    };
+    json!({
+        "openCards": open_cards,
+        "memoryRules": memory_rules,
+        "memoryKnowledge": memory_knowledge,
+        "activeAgents": active_agents,
+        "workingAgents": working_agents,
+        "chiefActive": chief_active,
+        "chiefMode": chief_mode,
+        "cloning": project.cloning.is_some(),
+    })
+}
+
+fn project_capabilities(
+    core: &Core,
+    project: &ProjectInfo,
+    space: &SpaceInfo,
+    org_caps: Option<&OrgCapabilities>,
+) -> Value {
+    let merge_block = merge::merge_source_block_reason(core, project, space, false);
+    let active_org = project
+        .org_project
+        .as_ref()
+        .filter(|link| link.org_sync_state == OrgSyncState::Active);
+    let archived_org = project
+        .org_project
+        .as_ref()
+        .filter(|link| link.org_sync_state == OrgSyncState::Archived);
+    let catalog_ok = org_caps.is_some_and(|c| c.catalog_available);
+    let is_org_admin = org_caps.is_some_and(|c| c.is_org_admin);
+
+    let can_manage_org = active_org.is_some_and(|l| l.can_manage) && catalog_ok;
+    let can_write_org = active_org.is_some_and(|l| l.can_write) && catalog_ok;
+    let can_restore_org = archived_org.is_some() && is_org_admin && catalog_ok;
+
+    json!({
+        "canRenameLocal": active_org.is_none() && !project.space_home,
+        "canAttachDetachLocalRepo": !project.space_home,
+        "canMergeAsSource": merge_block.is_none(),
+        "mergeBlockReason": merge_block,
+        "canPublishOrg": project.org_project.is_none()
+            && !project.space_home
+            && org_caps.is_some_and(|c| c.can_create_org_projects),
+        "canRenameOrg": can_manage_org,
+        "canManageOrg": can_manage_org,
+        "canWriteOrg": can_write_org,
+        "canAttachDetachOrgRepo": can_write_org,
+        "canArchiveOrg": can_manage_org,
+        "canRestoreOrg": can_restore_org,
+    })
+}
+
+fn extract_remote_org(url_or_slug: &str) -> Option<String> {
+    let cleaned = url_or_slug
+        .trim()
+        .trim_end_matches('/')
+        .trim_end_matches(".git");
+    if cleaned.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = cleaned
+        .split(['/', ':'])
+        .filter(|s| !s.is_empty())
+        .collect();
+    parts
+        .len()
+        .checked_sub(2)
+        .and_then(|idx| parts.get(idx))
+        .map(|part| part.to_ascii_lowercase())
+}
+
+fn build_grouping_hints(
+    projects: &[ProjectInfo],
+    unlinked_catalog: &[&OrgCatalogProject],
+) -> Value {
+    let mut by_remote_org: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut by_parent_dir: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut by_name_prefix: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut repo_owners: BTreeMap<String, Vec<String>> = BTreeMap::new();
+
+    for project in projects {
+        if let Some(parent) = project.path.parent() {
+            let key = parent.to_string_lossy().into_owned();
+            if !key.is_empty() {
+                by_parent_dir
+                    .entry(key)
+                    .or_default()
+                    .push(project.id.clone());
+            }
+        }
+        let lower = project.name.to_ascii_lowercase();
+        if let Some(prefix) = lower.split(['-', '_', ' ', '/']).next() {
+            if prefix.len() >= 3 {
+                by_name_prefix
+                    .entry(prefix.to_owned())
+                    .or_default()
+                    .push(project.id.clone());
+            }
+        }
+        let mut remote_orgs_seen = HashSet::new();
+        for repo in &project.repos {
+            if let Some(slug) = repo
+                .repo_slug
+                .as_deref()
+                .or(repo.remote_url.as_deref())
+                .or(repo.identity.as_deref())
+            {
+                if let Some(org) = extract_remote_org(slug) {
+                    if remote_orgs_seen.insert(org.clone()) {
+                        by_remote_org
+                            .entry(org)
+                            .or_default()
+                            .push(project.id.clone());
+                    }
+                }
+            }
+            if let Some(path) = repo.path.as_ref() {
+                let pkey = path.to_string_lossy().into_owned();
+                repo_owners
+                    .entry(pkey)
+                    .or_default()
+                    .push(project.id.clone());
+            }
+        }
+    }
+
+    by_remote_org.retain(|_, ids| ids.len() >= 2);
+    by_parent_dir.retain(|_, ids| ids.len() >= 2);
+    by_name_prefix.retain(|_, ids| ids.len() >= 2);
+    let duplicate_repo_overlaps: Vec<Value> = repo_owners
+        .into_iter()
+        .filter(|(_, ids)| ids.len() >= 2)
+        .map(|(repo_path, project_ids)| {
+            json!({
+                "repoPath": repo_path,
+                "projectIds": project_ids,
+            })
+        })
+        .collect();
+    let unlinked_org_catalog_projects: Vec<Value> = unlinked_catalog
+        .iter()
+        .map(|cat| {
+            json!({
+                "orgProjectId": cat.id,
+                "slug": cat.slug,
+                "name": cat.name,
+                "status": cat.status,
+                "repoCount": cat.repos.len(),
+                "effectiveRole": cat.effective_role,
+                "canWrite": cat.can_write,
+                "canManage": cat.can_manage,
+            })
+        })
+        .collect();
+
+    json!({
+        "byRemoteOrg": by_remote_org,
+        "byParentDir": by_parent_dir,
+        "byNamePrefix": by_name_prefix,
+        "duplicateRepoOverlaps": duplicate_repo_overlaps,
+        "unlinkedOrgCatalogProjects": unlinked_org_catalog_projects,
+    })
+}
+
+/// `project.list`: lists Space/org projects with exact RBAC capabilities, activity, and grouping hints.
+pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, String> {
+    let (_agent_id, space) = require_space_chief(core, request)?;
+    let refresh_catalog = request
+        .params
+        .get("refreshCatalog")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let include_archived = request
+        .params
+        .get("includeArchived")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let include_hints = request
+        .params
+        .get("includeGroupingHints")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let requested_org = request
+        .params
+        .get("orgId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    // Enforce strict org Space boundary on explicit `orgId` parameter.
+    if let Some(req_org) = requested_org {
+        let req_canonical = canonical_org_key(req_org);
+        match space.org_id.as_deref().map(canonical_org_key) {
+            Some(ref space_org) if space_org == &req_canonical => {}
+            Some(space_org) => {
+                return Err(format!(
+                    "Org boundary guard: this Space is bound to org `{space_org}`, not `{req_canonical}`."
+                ));
+            }
+            None => {
+                return Err(
+                    "Org boundary guard: Personal Space @Chief cannot query org catalogs; switch to that org's Space @Chief."
+                        .to_owned(),
+                );
+            }
+        }
+    }
+
+    let mut catalog_warning: Option<String> = None;
+    if let Some(org_id) = space.org_id.as_deref() {
+        if refresh_catalog {
+            if let Err(err) = org_catalog::refresh_org_catalog_cached(core, org_id, true).await {
+                catalog_warning = Some(format!(
+                    "Org catalog refresh failed (org writes stay fail-closed until reachable): {err}"
+                ));
+            }
+        }
+    }
+
+    let (org_caps_opt, catalog_opt, etag_opt) = match space.org_id.as_deref() {
+        Some(org_id) => {
+            let (caps, cat, etag) = org_capabilities_from_cache(core, org_id);
+            (Some(caps), cat, etag)
+        }
+        None => (None, None, None),
+    };
+
+    let projects = scoped_projects_for_space(core, &space);
+    let linked_org_ids: HashSet<&str> = projects
+        .iter()
+        .filter_map(|p| p.org_project.as_ref().map(|l| l.org_project_id.as_str()))
+        .collect();
+
+    let unlinked_catalog: Vec<&OrgCatalogProject> = catalog_opt
+        .as_ref()
+        .map(|cat| {
+            cat.projects
+                .iter()
+                .filter(|cp| {
+                    !linked_org_ids.contains(cp.id.as_str())
+                        && (include_archived || cp.status == OrgProjectStatus::Active)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let state_revision =
+        compute_space_state_revision(core, &space, catalog_opt.as_ref(), etag_opt.as_deref());
+
+    let project_rows: Vec<Value> = projects
+        .iter()
+        .filter(|p| {
+            include_archived
+                || p.org_project
+                    .as_ref()
+                    .is_none_or(|l| l.org_sync_state != OrgSyncState::Archived)
+        })
+        .map(|project| {
+            let repos: Vec<Value> = project
+                .repos
+                .iter()
+                .map(|repo| {
+                    json!({
+                        "id": repo.id,
+                        "name": repo.name,
+                        "path": repo.path,
+                        "primary": repo.primary,
+                        "orgRepoId": repo.org_repo_id,
+                        "remoteUrl": repo.remote_url,
+                        "repoSlug": repo.repo_slug,
+                        "provider": repo.provider,
+                        "defaultBranch": repo.default_branch,
+                    })
+                })
+                .collect();
+            json!({
+                "id": project.id,
+                "name": project.name,
+                "path": project.path,
+                "space": project.space,
+                "repoCount": project.repos.len(),
+                "repos": repos,
+                "orgProject": project.org_project,
+                "orgMatchHint": project.org_match_hint,
+                "capabilities": project_capabilities(core, project, &space, org_caps_opt.as_ref()),
+                "activity": project_activity(core, project),
+            })
+        })
+        .collect();
+
+    let mut out = json!({
+        "space": {
+            "id": space.id,
+            "name": space.name,
+            "orgId": space.org_id,
+        },
+        "stateRevision": state_revision,
+        "orgCapabilities": org_caps_opt,
+        "projects": project_rows,
+        "unlinkedOrgProjects": unlinked_catalog.iter().map(|cp| json!({
+            "orgProjectId": cp.id,
+            "orgId": cp.org_id,
+            "slug": cp.slug,
+            "name": cp.name,
+            "description": cp.description,
+            "status": cp.status,
+            "repos": cp.repos,
+            "effectiveRole": cp.effective_role,
+            "canWrite": cp.can_write,
+            "canManage": cp.can_manage,
+            "canRestore": cp.status == OrgProjectStatus::Archived
+                && org_caps_opt.as_ref().is_some_and(|c| c.is_org_admin),
+        })).collect::<Vec<_>>(),
+    });
+    if let Some(obj) = out.as_object_mut() {
+        if include_hints {
+            obj.insert(
+                "groupingHints".to_owned(),
+                build_grouping_hints(&projects, &unlinked_catalog),
+            );
+        }
+        if let Some(warning) = catalog_warning {
+            obj.insert("catalogWarning".to_owned(), Value::String(warning));
+        }
+    }
+    Ok(out)
+}
+
+fn phase_of(op: &str, scope: OpScope) -> u8 {
+    match (op, scope) {
+        ("create", OpScope::Local) => 10,
+        ("rename", OpScope::Local) => 20,
+        ("attach_repo" | "detach_repo" | "set_primary_repo", OpScope::Local) => 30,
+        ("merge", OpScope::Local) => 40,
+        ("connect_org", _) => 50,
+        ("create", OpScope::Org) | ("publish_org", _) => 60,
+        ("rename", OpScope::Org) | ("org_update", _) => 70,
+        ("org_attach_repo" | "org_detach_repo", _) => 80,
+        ("org_archive" | "org_restore", _) => 90,
+        _ => 95,
+    }
+}
+
+fn default_scope_for_op(op: &str) -> OpScope {
+    match op {
+        "publish_org" | "org_update" | "org_attach_repo" | "org_detach_repo" | "org_archive"
+        | "org_restore" => OpScope::Org,
+        _ => OpScope::Local,
+    }
+}
+
+fn is_org_write(op: &str, scope: OpScope) -> bool {
+    scope == OpScope::Org
+        || matches!(
+            op,
+            "publish_org"
+                | "org_update"
+                | "org_attach_repo"
+                | "org_detach_repo"
+                | "org_archive"
+                | "org_restore"
+        )
+}
+
+fn slugify_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut prev_dash = false;
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    if out.is_empty() {
+        "project".to_owned()
+    } else {
+        out.chars().take(64).collect()
+    }
+}
+
+fn resolve_target_org_id<'a>(
+    space: &'a SpaceInfo,
+    explicit: Option<&'a str>,
+) -> Result<String, String> {
+    let space_org = space
+        .org_id
+        .as_deref()
+        .map(canonical_org_key)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            "Org boundary guard: shared org operations require an org-bound Space @Chief."
+                .to_owned()
+        })?;
+    if let Some(exp) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        let exp_canon = canonical_org_key(exp);
+        if exp_canon != space_org {
+            return Err(format!(
+                "Org boundary guard: cannot target org `{exp_canon}` from Space bound to `{space_org}`."
+            ));
+        }
+    }
+    Ok(space_org)
+}
+
+fn check_boundary_for_space(
+    core: &Core,
+    agent_id: &str,
+    space: &SpaceInfo,
+    org_write: bool,
+) -> Result<(), String> {
+    let target = if org_write {
+        let org_id = space
+            .org_id
+            .as_deref()
+            .ok_or_else(|| "Org write requires an org-bound Space.".to_owned())?;
+        WriteTarget::Org { org_id }
+    } else if space.org_id.is_some() {
+        WriteTarget::Space {
+            space_id: &space.id,
+            org_id: space.org_id.as_deref(),
+        }
+    } else {
+        WriteTarget::Personal
+    };
+    core.space().taint().check_space_boundary_write(
+        Some(agent_id),
+        Some(&space.id),
+        space.org_id.as_deref(),
+        target,
+    )
+}
+
+fn find_scoped_project<'a>(scoped: &'a [ProjectInfo], project_id: &str) -> Option<&'a ProjectInfo> {
+    scoped.iter().find(|p| p.id == project_id)
+}
+
+fn is_ref_id(id: &str) -> bool {
+    id.starts_with('$')
+}
+
+/// `project.plan`: dry-run, RBAC + boundary check, canonical ordering, and diff preview.
+pub(crate) async fn tool_plan(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, String> {
+    let (agent_id, space) = require_space_chief(core, request)?;
+    let now = epoch_ms();
+    core.project_mgmt().prune_expired(now);
+
+    let summary = request
+        .params
+        .get("summary")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Project organization plan")
+        .to_owned();
+
+    let raw_ops_val = request
+        .params
+        .get("operations")
+        .ok_or_else(|| "`operations` array is required for `project.plan`.".to_owned())?;
+    let raw_ops: Vec<RawOperation> = serde_json::from_value(raw_ops_val.clone())
+        .map_err(|err| format!("Invalid `operations` payload: {err}"))?;
+    if raw_ops.is_empty() || raw_ops.len() > MAX_OPS_PER_PLAN {
+        return Err(format!(
+            "`operations` must contain between 1 and {MAX_OPS_PER_PLAN} entries (got {}).",
+            raw_ops.len()
+        ));
+    }
+
+    let scoped = scoped_projects_for_space(core, &space);
+    let (org_caps_opt, catalog_opt, etag_opt) = match space.org_id.as_deref() {
+        Some(org_id) => {
+            let (caps, cat, etag) = org_capabilities_from_cache(core, org_id);
+            (Some(caps), cat, etag)
+        }
+        None => (None, None, None),
+    };
+
+    let mut refusals: Vec<PlanRefusal> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    let mut diff_lines: Vec<String> = Vec::new();
+    let mut planned: Vec<PlannedOp> = Vec::new();
+
+    // Surface untrusted taint upfront as a hard refusal so `@Chief` sees immediately it cannot apply.
+    if core.space().taint().state(&agent_id).read_untrusted {
+        refusals.push(PlanRefusal {
+            op_index: None,
+            code: "untrusted_taint",
+            reason: "This session read untrusted content; `project.apply` is blocked for untrusted-tainted sessions.".to_owned(),
+        });
+    }
+
+    // Track `$ref` definitions created in this plan so downstream ops can reference them safely.
+    let mut defined_refs: HashMap<String, (usize, OpScope, String)> = HashMap::new();
+    for (idx, raw) in raw_ops.iter().enumerate() {
+        if let Some(ref_name) = raw
+            .ref_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let key = if ref_name.starts_with('$') {
+                ref_name.to_owned()
+            } else {
+                format!("${ref_name}")
+            };
+            let scope = raw.scope.unwrap_or_else(|| default_scope_for_op(&raw.op));
+            if raw.op != "create" {
+                refusals.push(PlanRefusal {
+                    op_index: Some(idx),
+                    code: "invalid_ref",
+                    reason: "`ref` may only be declared on `create` operations.".to_owned(),
+                });
+            } else {
+                match defined_refs.entry(key) {
+                    std::collections::hash_map::Entry::Occupied(existing) => {
+                        refusals.push(PlanRefusal {
+                            op_index: Some(idx),
+                            code: "duplicate_ref",
+                            reason: format!("Duplicate `ref` identifier `{}`.", existing.key()),
+                        });
+                    }
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        let name = raw
+                            .name
+                            .clone()
+                            .unwrap_or_else(|| slot.key().trim_start_matches('$').to_owned());
+                        slot.insert((idx, scope, name));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut has_org_write = false;
+    let mut has_merge_or_connect = false;
+    let mut local_op_count = 0usize;
+
+    for (idx, raw) in raw_ops.into_iter().enumerate() {
+        let scope = raw.scope.unwrap_or_else(|| default_scope_for_op(&raw.op));
+        let org_write = is_org_write(&raw.op, scope);
+        if org_write {
+            has_org_write = true;
+        } else {
+            local_op_count += 1;
+        }
+
+        if let Err(err) = check_boundary_for_space(core, &agent_id, &space, org_write) {
+            refusals.push(PlanRefusal {
+                op_index: Some(idx),
+                code: "space_boundary",
+                reason: err,
+            });
+            continue;
+        }
+
+        let phase = phase_of(&raw.op, scope);
+        let desc = match (raw.op.as_str(), scope) {
+            ("create", OpScope::Local) => {
+                let name = raw.name.as_deref().map(str::trim).filter(|s| !s.is_empty());
+                let Some(name) = name else {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "missing_field",
+                        reason: "`create` requires a non-empty `name`.".to_owned(),
+                    });
+                    continue;
+                };
+                if let Some(folder) = raw
+                    .folder
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let path = Path::new(folder);
+                    if !path.is_absolute() {
+                        refusals.push(PlanRefusal {
+                            op_index: Some(idx),
+                            code: "invalid_path",
+                            reason: format!("`folder` must be an absolute path (`{folder}`)."),
+                        });
+                        continue;
+                    }
+                    format!("Create local project `{name}` at `{folder}`")
+                } else if raw.init_git.unwrap_or(false) {
+                    format!("Create managed local project `{name}` (with `git init`)")
+                } else {
+                    format!("Create managed 0-repo local project `{name}`")
+                }
+            }
+            ("create", OpScope::Org) => {
+                let org_id = match resolve_target_org_id(&space, raw.org_id.as_deref()) {
+                    Ok(id) => id,
+                    Err(reason) => {
+                        refusals.push(PlanRefusal {
+                            op_index: Some(idx),
+                            code: "org_boundary",
+                            reason,
+                        });
+                        continue;
+                    }
+                };
+                let Some(caps) = org_caps_opt.as_ref() else {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "rbac_denied",
+                        reason: "Org capabilities unavailable; run `project.list` with `refreshCatalog: true` first.".to_owned(),
+                    });
+                    continue;
+                };
+                if !caps.catalog_available {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "catalog_unavailable",
+                        reason: "Org catalog is offline/unverified; refusing shared org write (fail-closed).".to_owned(),
+                    });
+                    continue;
+                }
+                if !caps.can_create_org_projects {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "rbac_denied",
+                        reason: format!(
+                            "RBAC denied: your org role ({:?}) cannot create org projects in `{org_id}` (policy: {:?}).",
+                            caps.org_role, caps.project_creation_policy
+                        ),
+                    });
+                    continue;
+                }
+                let Some(name) = raw.name.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                else {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "missing_field",
+                        reason: "`create` (scope: org) requires a non-empty `name`.".to_owned(),
+                    });
+                    continue;
+                };
+                let slug = raw
+                    .slug
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| slugify_name(name));
+                format!(
+                    "Create shared org project `{name}` (slug `{slug}`, {} repo(s)) in org `{org_id}`",
+                    raw.repos.len()
+                )
+            }
+            ("rename", OpScope::Local) => {
+                let Some(pid) = raw
+                    .project_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "missing_field",
+                        reason: "`rename` requires `projectId`.".to_owned(),
+                    });
+                    continue;
+                };
+                let Some(new_name) = raw.name.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                else {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "missing_field",
+                        reason: "`rename` requires a non-empty `name`.".to_owned(),
+                    });
+                    continue;
+                };
+                if is_ref_id(pid) {
+                    if !defined_refs.contains_key(pid) {
+                        refusals.push(PlanRefusal {
+                            op_index: Some(idx),
+                            code: "unknown_ref",
+                            reason: format!("Unknown `$ref` `{pid}`."),
+                        });
+                        continue;
+                    }
+                    format!("Rename `{pid}` -> `{new_name}` (display name only)")
+                } else if let Some(project) = find_scoped_project(&scoped, pid) {
+                    if project
+                        .org_project
+                        .as_ref()
+                        .is_some_and(|link| link.org_sync_state == OrgSyncState::Active)
+                    {
+                        refusals.push(PlanRefusal {
+                            op_index: Some(idx),
+                            code: "org_project_requires_org_scope",
+                            reason: format!(
+                                "Project `{}` is an active org catalog project; use `scope: \"org\"` (requires `canManage`) to rename it across the org.",
+                                project.name
+                            ),
+                        });
+                        continue;
+                    }
+                    format!(
+                        "Rename local project `{}` -> `{new_name}` (display name only; folder unchanged)",
+                        project.name
+                    )
+                } else {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "not_in_space",
+                        reason: format!("Project `{pid}` is not in this Space."),
+                    });
+                    continue;
+                }
+            }
+            ("rename", OpScope::Org) | ("org_update", _) => {
+                let org_id = match resolve_target_org_id(&space, raw.org_id.as_deref()) {
+                    Ok(id) => id,
+                    Err(reason) => {
+                        refusals.push(PlanRefusal {
+                            op_index: Some(idx),
+                            code: "org_boundary",
+                            reason,
+                        });
+                        continue;
+                    }
+                };
+                let target_org_project = resolve_org_project_for_plan(
+                    &scoped,
+                    catalog_opt.as_ref(),
+                    raw.project_id.as_deref(),
+                    raw.org_project_id.as_deref(),
+                );
+                let Some((org_proj_id, proj_name, can_manage, _can_write, status)) =
+                    target_org_project
+                else {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "not_found",
+                        reason: "Target org project not found in this Space's cached org catalog; run `project.list` with `refreshCatalog: true`.".to_owned(),
+                    });
+                    continue;
+                };
+                if !org_caps_opt.as_ref().is_some_and(|c| c.catalog_available) {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "catalog_unavailable",
+                        reason:
+                            "Org catalog unavailable; refusing shared org mutation (fail-closed)."
+                                .to_owned(),
+                    });
+                    continue;
+                }
+                if status != OrgProjectStatus::Active {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "archived_project",
+                        reason: format!("Org project `{proj_name}` is archived; restore it first."),
+                    });
+                    continue;
+                }
+                if !can_manage {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "rbac_denied",
+                        reason: format!(
+                            "RBAC denied: updating/renaming shared org project `{proj_name}` (`{org_proj_id}`) requires project `lead` (`canManage`)."
+                        ),
+                    });
+                    continue;
+                }
+                if raw
+                    .name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_none()
+                    && raw.description.is_none()
+                    && raw.default_access.is_none()
+                {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "missing_field",
+                        reason: "Org update requires at least one of `name`, `description`, or `defaultAccess`.".to_owned(),
+                    });
+                    continue;
+                }
+                let new_name = raw.name.as_deref().unwrap_or(&proj_name);
+                format!("Update shared org project `{proj_name}` -> `{new_name}` (`{org_proj_id}` in `{org_id}`)")
+            }
+            ("attach_repo", OpScope::Local) => {
+                let Some(pid) = raw
+                    .project_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "missing_field",
+                        reason: "`attach_repo` requires `projectId`.".to_owned(),
+                    });
+                    continue;
+                };
+                let Some(repo_path) = raw
+                    .repo_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "missing_field",
+                        reason: "`attach_repo` requires `repoPath`.".to_owned(),
+                    });
+                    continue;
+                };
+                let path = Path::new(repo_path);
+                if !path.is_absolute() {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "invalid_path",
+                        reason: format!("`repoPath` must be an absolute path (`{repo_path}`)."),
+                    });
+                    continue;
+                }
+                if !path.is_dir() {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "invalid_path",
+                        reason: format!(
+                            "`repoPath` `{repo_path}` does not exist or is not a folder."
+                        ),
+                    });
+                    continue;
+                }
+                let proj_label = if is_ref_id(pid) {
+                    if let Some((_, _, name)) = defined_refs.get(pid) {
+                        name.clone()
+                    } else {
+                        refusals.push(PlanRefusal {
+                            op_index: Some(idx),
+                            code: "unknown_ref",
+                            reason: format!("Unknown `$ref` `{pid}`."),
+                        });
+                        continue;
+                    }
+                } else if let Some(project) = find_scoped_project(&scoped, pid) {
+                    project.name.clone()
+                } else {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "not_in_space",
+                        reason: format!("Project `{pid}` is not in this Space."),
+                    });
+                    continue;
+                };
+                format!("Attach local repo `{repo_path}` to `{proj_label}`")
+            }
+            ("detach_repo", OpScope::Local) => {
+                let Some(pid) = raw
+                    .project_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "missing_field",
+                        reason: "`detach_repo` requires `projectId`.".to_owned(),
+                    });
+                    continue;
+                };
+                let Some(repo_id) = raw
+                    .repo_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "missing_field",
+                        reason: "`detach_repo` requires `repoId`.".to_owned(),
+                    });
+                    continue;
+                };
+                let Some(project) = find_scoped_project(&scoped, pid) else {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "not_in_space",
+                        reason: format!("Project `{pid}` is not in this Space."),
+                    });
+                    continue;
+                };
+                if project.repo_by_id(repo_id).is_none() && project.resolve_repo(repo_id).is_err() {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "not_found",
+                        reason: format!("Repo `{repo_id}` is not attached to `{}`.", project.name),
+                    });
+                    continue;
+                }
+                format!(
+                    "Detach repo `{repo_id}` from local project `{}`",
+                    project.name
+                )
+            }
+            ("set_primary_repo", OpScope::Local) => {
+                let Some(pid) = raw
+                    .project_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "missing_field",
+                        reason: "`set_primary_repo` requires `projectId`.".to_owned(),
+                    });
+                    continue;
+                };
+                let Some(repo_id) = raw
+                    .repo_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "missing_field",
+                        reason: "`set_primary_repo` requires `repoId`.".to_owned(),
+                    });
+                    continue;
+                };
+                let Some(project) = find_scoped_project(&scoped, pid) else {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "not_in_space",
+                        reason: format!("Project `{pid}` is not in this Space."),
+                    });
+                    continue;
+                };
+                if project.repo_by_id(repo_id).is_none() && project.resolve_repo(repo_id).is_err() {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "not_found",
+                        reason: format!("Repo `{repo_id}` is not attached to `{}`.", project.name),
+                    });
+                    continue;
+                }
+                format!("Set primary repo of `{}` to `{repo_id}`", project.name)
+            }
+            ("merge", OpScope::Local) => {
+                has_merge_or_connect = true;
+                let Some(target_id) = raw
+                    .target_project_id
+                    .as_deref()
+                    .or(raw.project_id.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "missing_field",
+                        reason: "`merge` requires `targetProjectId`.".to_owned(),
+                    });
+                    continue;
+                };
+                if raw.source_project_ids.is_empty() {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "missing_field",
+                        reason: "`merge` requires non-empty `sourceProjectIds`.".to_owned(),
+                    });
+                    continue;
+                }
+                let stop_chief = raw.stop_chief.unwrap_or(false);
+                let mut sources = Vec::with_capacity(raw.source_project_ids.len());
+                let mut source_failed = false;
+                for src_id in &raw.source_project_ids {
+                    let Some(src) = find_scoped_project(&scoped, src_id) else {
+                        refusals.push(PlanRefusal {
+                            op_index: Some(idx),
+                            code: "not_in_space",
+                            reason: format!("Merge source `{src_id}` is not in this Space."),
+                        });
+                        source_failed = true;
+                        break;
+                    };
+                    sources.push(src.clone());
+                }
+                if source_failed {
+                    continue;
+                }
+                if is_ref_id(target_id) {
+                    let Some((_, target_scope, target_name)) = defined_refs.get(target_id) else {
+                        refusals.push(PlanRefusal {
+                            op_index: Some(idx),
+                            code: "unknown_ref",
+                            reason: format!("Unknown `$ref` `{target_id}` for merge target."),
+                        });
+                        continue;
+                    };
+                    if *target_scope != OpScope::Local {
+                        refusals.push(PlanRefusal {
+                            op_index: Some(idx),
+                            code: "invalid_target",
+                            reason: "Local `merge` target must be a local project (not an org-only create).".to_owned(),
+                        });
+                        continue;
+                    }
+                    for src in &sources {
+                        if let Some(reason) =
+                            merge::merge_source_block_reason(core, src, &space, stop_chief)
+                        {
+                            refusals.push(PlanRefusal {
+                                op_index: Some(idx),
+                                code: "merge_blocked",
+                                reason,
+                            });
+                            source_failed = true;
+                            break;
+                        }
+                    }
+                    if source_failed {
+                        continue;
+                    }
+                    format!(
+                        "Merge {} local project(s) [{}] into new local project `{target_name}` ({target_id})",
+                        sources.len(),
+                        sources.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", ")
+                    )
+                } else {
+                    let Some(target) = find_scoped_project(&scoped, target_id) else {
+                        refusals.push(PlanRefusal {
+                            op_index: Some(idx),
+                            code: "not_in_space",
+                            reason: format!("Merge target `{target_id}` is not in this Space."),
+                        });
+                        continue;
+                    };
+                    match merge::preview_merge(core, target, &sources, &space, stop_chief) {
+                        Ok(preview) => {
+                            warnings.extend(preview.warnings.clone());
+                            format!(
+                                "Merge [{}] into `{}` (+{} repo(s), {} open card(s), {} rules, {} notes)",
+                                preview.source_names.join(", "),
+                                preview.target_name,
+                                preview.repos_to_attach,
+                                preview.open_cards_to_move,
+                                preview.memory_rules_to_merge,
+                                preview.memory_knowledge_to_merge
+                            )
+                        }
+                        Err(reason) => {
+                            refusals.push(PlanRefusal {
+                                op_index: Some(idx),
+                                code: "merge_blocked",
+                                reason,
+                            });
+                            continue;
+                        }
+                    }
+                }
+            }
+            ("connect_org", _) => {
+                has_merge_or_connect = true;
+                let org_id = match resolve_target_org_id(&space, raw.org_id.as_deref()) {
+                    Ok(id) => id,
+                    Err(reason) => {
+                        refusals.push(PlanRefusal {
+                            op_index: Some(idx),
+                            code: "org_boundary",
+                            reason,
+                        });
+                        continue;
+                    }
+                };
+                let Some(pid) = raw
+                    .project_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "missing_field",
+                        reason: "`connect_org` requires `projectId`.".to_owned(),
+                    });
+                    continue;
+                };
+                let Some(org_proj_id) = raw
+                    .org_project_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "missing_field",
+                        reason: "`connect_org` requires `orgProjectId`.".to_owned(),
+                    });
+                    continue;
+                };
+                let local_label = if is_ref_id(pid) {
+                    match defined_refs.get(pid) {
+                        Some((_, _, name)) => name.clone(),
+                        None => {
+                            refusals.push(PlanRefusal {
+                                op_index: Some(idx),
+                                code: "unknown_ref",
+                                reason: format!("Unknown `$ref` `{pid}`."),
+                            });
+                            continue;
+                        }
+                    }
+                } else if let Some(project) = find_scoped_project(&scoped, pid) {
+                    project.name.clone()
+                } else {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "not_in_space",
+                        reason: format!("Local project `{pid}` is not in this Space."),
+                    });
+                    continue;
+                };
+                let cat_project = catalog_opt
+                    .as_ref()
+                    .and_then(|c| c.projects.iter().find(|p| p.id == org_proj_id));
+                let Some(cat_project) = cat_project else {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "not_found",
+                        reason: format!(
+                            "Org project `{org_proj_id}` not found in cached catalog for `{org_id}`; refresh catalog first."
+                        ),
+                    });
+                    continue;
+                };
+                format!(
+                    "Connect local project `{local_label}` to org project `{}` (`{org_proj_id}`)",
+                    cat_project.name
+                )
+            }
+            ("publish_org", _) => {
+                let org_id = match resolve_target_org_id(&space, raw.org_id.as_deref()) {
+                    Ok(id) => id,
+                    Err(reason) => {
+                        refusals.push(PlanRefusal {
+                            op_index: Some(idx),
+                            code: "org_boundary",
+                            reason,
+                        });
+                        continue;
+                    }
+                };
+                let Some(caps) = org_caps_opt.as_ref() else {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "rbac_denied",
+                        reason: "Org capabilities unavailable; run `project.list` first."
+                            .to_owned(),
+                    });
+                    continue;
+                };
+                if !caps.catalog_available {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "catalog_unavailable",
+                        reason:
+                            "Org catalog unavailable; refusing shared org publish (fail-closed)."
+                                .to_owned(),
+                    });
+                    continue;
+                }
+                if !caps.can_create_org_projects {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "rbac_denied",
+                        reason: format!(
+                            "RBAC denied: your org role ({:?}) cannot publish new org projects in `{org_id}`.",
+                            caps.org_role
+                        ),
+                    });
+                    continue;
+                }
+                let Some(pid) = raw
+                    .project_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "missing_field",
+                        reason: "`publish_org` requires `projectId`.".to_owned(),
+                    });
+                    continue;
+                };
+                let proj_name = if is_ref_id(pid) {
+                    match defined_refs.get(pid) {
+                        Some((_, _, name)) => name.clone(),
+                        None => {
+                            refusals.push(PlanRefusal {
+                                op_index: Some(idx),
+                                code: "unknown_ref",
+                                reason: format!("Unknown `$ref` `{pid}`."),
+                            });
+                            continue;
+                        }
+                    }
+                } else if let Some(project) = find_scoped_project(&scoped, pid) {
+                    if project.org_project.is_some() {
+                        refusals.push(PlanRefusal {
+                            op_index: Some(idx),
+                            code: "already_org_linked",
+                            reason: format!(
+                                "Project `{}` is already linked to an org catalog project.",
+                                project.name
+                            ),
+                        });
+                        continue;
+                    }
+                    project.name.clone()
+                } else {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "not_in_space",
+                        reason: format!("Local project `{pid}` is not in this Space."),
+                    });
+                    continue;
+                };
+                let publish_name = raw.name.as_deref().unwrap_or(&proj_name);
+                format!(
+                    "Publish local project `{proj_name}` to shared org `{org_id}` as `{publish_name}`"
+                )
+            }
+            ("org_attach_repo", _) => {
+                let org_id = match resolve_target_org_id(&space, raw.org_id.as_deref()) {
+                    Ok(id) => id,
+                    Err(reason) => {
+                        refusals.push(PlanRefusal {
+                            op_index: Some(idx),
+                            code: "org_boundary",
+                            reason,
+                        });
+                        continue;
+                    }
+                };
+                if !org_caps_opt.as_ref().is_some_and(|c| c.catalog_available) {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "catalog_unavailable",
+                        reason: "Org catalog unavailable; refusing shared org repo attach (fail-closed).".to_owned(),
+                    });
+                    continue;
+                }
+                let Some((org_proj_id, proj_name, _can_manage, can_write, status)) =
+                    resolve_org_project_for_plan(
+                        &scoped,
+                        catalog_opt.as_ref(),
+                        raw.project_id.as_deref(),
+                        raw.org_project_id.as_deref(),
+                    )
+                else {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "not_found",
+                        reason: "Target org project not found in cached catalog.".to_owned(),
+                    });
+                    continue;
+                };
+                if status != OrgProjectStatus::Active {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "archived_project",
+                        reason: format!("Org project `{proj_name}` is archived."),
+                    });
+                    continue;
+                }
+                if !can_write {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "rbac_denied",
+                        reason: format!(
+                            "RBAC denied: attaching a repo to org project `{proj_name}` (`{org_proj_id}`) requires `canWrite` (`lead` or `contributor`)."
+                        ),
+                    });
+                    continue;
+                }
+                if raw.provider.is_none()
+                    || raw
+                        .remote_url
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .is_none()
+                    || raw
+                        .repo_slug
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .is_none()
+                {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "missing_field",
+                        reason:
+                            "`org_attach_repo` requires `provider`, `remoteUrl`, and `repoSlug`."
+                                .to_owned(),
+                    });
+                    continue;
+                }
+                let slug = raw.repo_slug.as_deref().unwrap_or_default();
+                format!("Attach org repo `{slug}` to shared org project `{proj_name}` (`{org_proj_id}` in `{org_id}`)")
+            }
+            ("org_detach_repo", _) => {
+                let org_id = match resolve_target_org_id(&space, raw.org_id.as_deref()) {
+                    Ok(id) => id,
+                    Err(reason) => {
+                        refusals.push(PlanRefusal {
+                            op_index: Some(idx),
+                            code: "org_boundary",
+                            reason,
+                        });
+                        continue;
+                    }
+                };
+                if !org_caps_opt.as_ref().is_some_and(|c| c.catalog_available) {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "catalog_unavailable",
+                        reason: "Org catalog unavailable; refusing shared org repo detach (fail-closed).".to_owned(),
+                    });
+                    continue;
+                }
+                let Some((org_proj_id, proj_name, _can_manage, can_write, status)) =
+                    resolve_org_project_for_plan(
+                        &scoped,
+                        catalog_opt.as_ref(),
+                        raw.project_id.as_deref(),
+                        raw.org_project_id.as_deref(),
+                    )
+                else {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "not_found",
+                        reason: "Target org project not found in cached catalog.".to_owned(),
+                    });
+                    continue;
+                };
+                if status != OrgProjectStatus::Active {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "archived_project",
+                        reason: format!("Org project `{proj_name}` is archived."),
+                    });
+                    continue;
+                }
+                if !can_write {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "rbac_denied",
+                        reason: format!(
+                            "RBAC denied: detaching a repo from org project `{proj_name}` (`{org_proj_id}`) requires `canWrite`."
+                        ),
+                    });
+                    continue;
+                }
+                let Some(org_repo_id) = raw
+                    .org_repo_id
+                    .as_deref()
+                    .or(raw.repo_id.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "missing_field",
+                        reason: "`org_detach_repo` requires `orgRepoId`.".to_owned(),
+                    });
+                    continue;
+                };
+                format!("Detach org repo `{org_repo_id}` from shared org project `{proj_name}` (`{org_proj_id}` in `{org_id}`)")
+            }
+            ("org_archive", _) => {
+                let org_id = match resolve_target_org_id(&space, raw.org_id.as_deref()) {
+                    Ok(id) => id,
+                    Err(reason) => {
+                        refusals.push(PlanRefusal {
+                            op_index: Some(idx),
+                            code: "org_boundary",
+                            reason,
+                        });
+                        continue;
+                    }
+                };
+                if !org_caps_opt.as_ref().is_some_and(|c| c.catalog_available) {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "catalog_unavailable",
+                        reason:
+                            "Org catalog unavailable; refusing shared org archive (fail-closed)."
+                                .to_owned(),
+                    });
+                    continue;
+                }
+                let Some((org_proj_id, proj_name, can_manage, _can_write, status)) =
+                    resolve_org_project_for_plan(
+                        &scoped,
+                        catalog_opt.as_ref(),
+                        raw.project_id.as_deref(),
+                        raw.org_project_id.as_deref(),
+                    )
+                else {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "not_found",
+                        reason: "Target org project not found in cached catalog.".to_owned(),
+                    });
+                    continue;
+                };
+                if status == OrgProjectStatus::Archived {
+                    warnings.push(format!("Org project `{proj_name}` is already archived."));
+                }
+                if !can_manage {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "rbac_denied",
+                        reason: format!(
+                            "RBAC denied: archiving shared org project `{proj_name}` (`{org_proj_id}`) requires project `lead` (`canManage`)."
+                        ),
+                    });
+                    continue;
+                }
+                format!("Archive shared org project `{proj_name}` (`{org_proj_id}` in `{org_id}`)")
+            }
+            ("org_restore", _) => {
+                let org_id = match resolve_target_org_id(&space, raw.org_id.as_deref()) {
+                    Ok(id) => id,
+                    Err(reason) => {
+                        refusals.push(PlanRefusal {
+                            op_index: Some(idx),
+                            code: "org_boundary",
+                            reason,
+                        });
+                        continue;
+                    }
+                };
+                let Some(caps) = org_caps_opt.as_ref() else {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "rbac_denied",
+                        reason: "Org capabilities unavailable; run `project.list` first."
+                            .to_owned(),
+                    });
+                    continue;
+                };
+                if !caps.catalog_available {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "catalog_unavailable",
+                        reason:
+                            "Org catalog unavailable; refusing shared org restore (fail-closed)."
+                                .to_owned(),
+                    });
+                    continue;
+                }
+                if !caps.is_org_admin {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "rbac_denied",
+                        reason: format!(
+                            "RBAC denied: restoring archived org projects requires org `owner` or `admin` (your role: {:?}).",
+                            caps.org_role
+                        ),
+                    });
+                    continue;
+                }
+                let Some(org_proj_id) = raw
+                    .org_project_id
+                    .as_deref()
+                    .or_else(|| {
+                        raw.project_id
+                            .as_deref()
+                            .and_then(|pid| find_scoped_project(&scoped, pid))
+                            .and_then(|p| p.org_project.as_ref())
+                            .map(|l| l.org_project_id.as_str())
+                    })
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    refusals.push(PlanRefusal {
+                        op_index: Some(idx),
+                        code: "missing_field",
+                        reason:
+                            "`org_restore` requires `orgProjectId` (or an org-linked `projectId`)."
+                                .to_owned(),
+                    });
+                    continue;
+                };
+                format!("Restore archived shared org project `{org_proj_id}` in `{org_id}`")
+            }
+            (other, _) => {
+                refusals.push(PlanRefusal {
+                    op_index: Some(idx),
+                    code: "unsupported_op",
+                    reason: format!("Unsupported operation `{other}` for scope `{scope:?}`."),
+                });
+                continue;
+            }
+        };
+
+        planned.push(PlannedOp {
+            index: idx,
+            phase,
+            op: raw.op.clone(),
+            scope,
+            raw,
+            description: desc,
+        });
+    }
+
+    // Canonical ordering: stable sort by phase so creates -> renames -> repos -> merges -> connect -> org writes.
+    planned.sort_by_key(|op| (op.phase, op.index));
+    for op in &planned {
+        diff_lines.push(op.description.clone());
+    }
+
+    let (tier, requires_approval, approval_kind) = if has_org_write {
+        (3u8, true, "org_shared")
+    } else if has_merge_or_connect || local_op_count > 1 {
+        (2u8, true, "local_bulk_or_structural")
+    } else {
+        (1u8, false, "none")
+    };
+
+    if has_org_write {
+        warnings.push(
+            "Shared org mutations broadcast SSE immediately to all org members; explicit human approval is required before applying."
+                .to_owned(),
+        );
+    }
+
+    let state_revision =
+        compute_space_state_revision(core, &space, catalog_opt.as_ref(), etag_opt.as_deref());
+
+    let valid = refusals.is_empty();
+    let plan_id = if valid {
+        let id = format!("plan-{}", Uuid::new_v4().simple());
+        let stored = StoredPlan {
+            plan_id: id.clone(),
+            caller_agent_id: agent_id,
+            space_id: space.id.clone(),
+            state_revision: state_revision.clone(),
+            tier,
+            requires_approval,
+            summary: summary.clone(),
+            ordered_ops: planned.clone(),
+            diff_lines: diff_lines.clone(),
+            created_at: now,
+            expires_at: now + PLAN_TTL_MS,
+        };
+        core.project_mgmt()
+            .plans
+            .locked()
+            .insert(id.clone(), stored);
+        Some(id)
+    } else {
+        None
+    };
+
+    Ok(json!({
+        "planId": plan_id,
+        "valid": valid,
+        "stateRevision": state_revision,
+        "tier": tier,
+        "requiresApproval": requires_approval,
+        "approvalKind": approval_kind,
+        "summary": summary,
+        "expiresInSeconds": if valid { Some(PLAN_TTL_MS / 1_000) } else { None },
+        "orderedOps": planned.iter().enumerate().map(|(order, op)| json!({
+            "step": order + 1,
+            "originalIndex": op.index,
+            "op": op.op,
+            "scope": op.scope,
+            "description": op.description,
+        })).collect::<Vec<_>>(),
+        "diff": diff_lines,
+        "refusals": refusals,
+        "warnings": warnings,
+    }))
+}
+
+fn resolve_org_project_for_plan(
+    scoped: &[ProjectInfo],
+    catalog: Option<&OrgCatalogResponse>,
+    local_project_id: Option<&str>,
+    explicit_org_project_id: Option<&str>,
+) -> Option<(String, String, bool, bool, OrgProjectStatus)> {
+    let org_project_id = explicit_org_project_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            local_project_id
+                .map(str::trim)
+                .and_then(|pid| find_scoped_project(scoped, pid))
+                .and_then(|p| p.org_project.as_ref())
+                .map(|l| l.org_project_id.clone())
+        })?;
+
+    if let Some(cat) = catalog {
+        if let Some(cp) = cat.projects.iter().find(|p| p.id == org_project_id) {
+            return Some((
+                cp.id.clone(),
+                cp.name.clone(),
+                cp.can_manage,
+                cp.can_write,
+                cp.status,
+            ));
+        }
+    }
+    None
+}
+
+/// `project.apply`: validates taint, Space `@Chief`, TOCTOU `stateRevision`, and either
+/// requests blocking human approval (Tier 2/3) or executes immediately (Tier 1 single local op).
+pub(crate) async fn tool_apply(
+    core: &Arc<Core>,
+    request: &HarnessRequest,
+) -> Result<Value, String> {
+    let (agent_id, space) = require_space_chief(core, request)?;
+    require_clean_taint(core, &agent_id, "apply")?;
+    let now = epoch_ms();
+    core.project_mgmt().prune_expired(now);
+
+    let plan_id = request
+        .params
+        .get("planId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "`planId` is required for `project.apply`.".to_owned())?
+        .to_owned();
+
+    let requested_rev = request
+        .params
+        .get("stateRevision")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let plan = {
+        let plans = core.project_mgmt().plans.locked();
+        plans.get(&plan_id).cloned().ok_or_else(|| {
+            format!("Plan `{plan_id}` not found or expired; re-run `project.plan`.")
+        })?
+    };
+
+    if plan.expires_at <= now {
+        core.project_mgmt().plans.locked().remove(&plan_id);
+        return Err(format!("Plan `{plan_id}` expired; re-run `project.plan`."));
+    }
+    if plan.caller_agent_id != agent_id || plan.space_id != space.id {
+        return Err(
+            "Plan ownership mismatch: plans can only be applied by the Space @Chief that created them."
+                .to_owned(),
+        );
+    }
+    if let Some(rev) = requested_rev {
+        if rev != plan.state_revision {
+            return Err(format!(
+                "Stale `stateRevision` (`{rev}` != plan `{}`); re-run `project.list` and `project.plan`.",
+                plan.state_revision
+            ));
+        }
+    }
+
+    verify_plan_toctou_and_boundaries(core, &agent_id, &space, &plan).await?;
+
+    if plan.requires_approval {
+        let held_args = json!({
+            "planId": plan.plan_id,
+            "stateRevision": plan.state_revision,
+            "spaceId": plan.space_id,
+            "tier": plan.tier,
+            "summary": plan.summary,
+        });
+        let space_badge = match space.org_id.as_deref() {
+            Some(org) => format!("Org Space: {} ({})", space.name, canonical_org_key(org)),
+            None => format!("Personal Space: {}", space.name),
+        };
+        let call_ctx = crate::server::plugins::caller_of(core, request);
+        return approvals::propose_project_apply(
+            core,
+            request,
+            &space_badge,
+            plan.tier,
+            &plan.summary,
+            &plan.diff_lines,
+            held_args,
+            call_ctx,
+        );
+    }
+
+    // Tier 1: single local reversible op executes directly and consumes the plan.
+    core.project_mgmt().plans.locked().remove(&plan_id);
+    execute_plan(core, &space, plan).await
+}
+
+/// Executes an approved `project.apply` after `approvals::settle` verifies `ExactCallAuthGate`.
+pub(crate) async fn execute_approved_apply(
+    core: &Arc<Core>,
+    agent_id: &str,
+    held_args: &Value,
+) -> Result<Value, String> {
+    let space = core.workspaces().space_of_chief(agent_id).ok_or_else(|| {
+        "Approved `project.apply` rejected: caller is no longer a Space @Chief.".to_owned()
+    })?;
+    require_clean_taint(core, agent_id, "apply")?;
+    let now = epoch_ms();
+    core.project_mgmt().prune_expired(now);
+
+    let plan_id = held_args
+        .get("planId")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "Held approval is missing `planId`.".to_owned())?;
+
+    let plan = {
+        let mut plans = core.project_mgmt().plans.locked();
+        plans.remove(plan_id).ok_or_else(|| {
+            format!("Plan `{plan_id}` expired before approval; re-run `project.plan`.")
+        })?
+    };
+
+    if plan.expires_at <= now {
+        return Err(format!(
+            "Plan `{plan_id}` expired before approval; re-run `project.plan`."
+        ));
+    }
+    if plan.caller_agent_id != agent_id || plan.space_id != space.id {
+        return Err("Plan ownership mismatch on approved apply.".to_owned());
+    }
+
+    verify_plan_toctou_and_boundaries(core, agent_id, &space, &plan).await?;
+    execute_plan(core, &space, plan).await
+}
+
+async fn verify_plan_toctou_and_boundaries(
+    core: &Arc<Core>,
+    agent_id: &str,
+    space: &SpaceInfo,
+    plan: &StoredPlan,
+) -> Result<(), String> {
+    // Re-check Space/Org boundary on every op at apply time (TOCTOU protection).
+    for op in &plan.ordered_ops {
+        check_boundary_for_space(core, agent_id, space, is_org_write(&op.op, op.scope))?;
+    }
+
+    // For Tier 3 org plans, perform a conditional ETag check before mutating shared org state.
+    if plan.tier >= 3 {
+        if let Some(org_id) = space.org_id.as_deref() {
+            if let Err(err) = org_catalog::refresh_org_catalog_cached(core, org_id, true).await {
+                return Err(format!(
+                    "Org catalog verification failed before apply (fail-closed): {err}"
+                ));
+            }
+        }
+    }
+
+    let (_, catalog_opt, etag_opt) = match space.org_id.as_deref() {
+        Some(org_id) => org_capabilities_from_cache(core, org_id),
+        None => (OrgCapabilities::default(), None, None),
+    };
+    let live_rev =
+        compute_space_state_revision(core, space, catalog_opt.as_ref(), etag_opt.as_deref());
+    if live_rev != plan.state_revision {
+        return Err(format!(
+            "Workspace or org catalog changed since `project.plan` (plan `{}`, live `{live_rev}`); re-run `project.list` and `project.plan`.",
+            plan.state_revision
+        ));
+    }
+    Ok(())
+}
+
+async fn execute_plan(
+    core: &Arc<Core>,
+    space: &SpaceInfo,
+    plan: StoredPlan,
+) -> Result<Value, String> {
+    let mut ref_ids: HashMap<String, String> = HashMap::new();
+    let mut ref_org_ids: HashMap<String, String> = HashMap::new();
+    let mut undo_entries: Vec<UndoEntry> = Vec::new();
+    let mut non_reversible_org_ops: Vec<String> = Vec::new();
+    let mut applied: Vec<Value> = Vec::new();
+    let mut failed: Option<Value> = None;
+    let mut skipped: Vec<Value> = Vec::new();
+
+    for (pos, step) in plan.ordered_ops.iter().enumerate() {
+        if failed.is_some() {
+            skipped.push(json!({
+                "step": pos + 1,
+                "op": step.op,
+                "description": step.description,
+            }));
+            continue;
+        }
+        let outcome = execute_single_op(
+            core,
+            space,
+            step,
+            &mut ref_ids,
+            &mut ref_org_ids,
+            &mut undo_entries,
+            &mut non_reversible_org_ops,
+        )
+        .await;
+
+        match outcome {
+            Ok(detail) => {
+                applied.push(json!({
+                    "step": pos + 1,
+                    "op": step.op,
+                    "scope": step.scope,
+                    "description": step.description,
+                    "result": detail,
+                }));
+            }
+            Err(err) => {
+                failed = Some(json!({
+                    "step": pos + 1,
+                    "op": step.op,
+                    "scope": step.scope,
+                    "description": step.description,
+                    "error": err,
+                }));
+            }
+        }
+    }
+
+    let now = epoch_ms();
+    let batch_undo_token = if !undo_entries.is_empty() {
+        let token = format!("undo-{}", Uuid::new_v4().simple());
+        core.project_mgmt().undos.locked().insert(
+            token.clone(),
+            StoredBatchUndo {
+                token: token.clone(),
+                space_id: space.id.clone(),
+                entries: undo_entries,
+                non_reversible_org_ops: non_reversible_org_ops.clone(),
+                created_at: now,
+                expires_at: now + UNDO_TTL_MS,
+            },
+        );
+        Some(token)
+    } else {
+        None
+    };
+
+    let (_, catalog_opt, etag_opt) = match space.org_id.as_deref() {
+        Some(org_id) => org_capabilities_from_cache(core, org_id),
+        None => (OrgCapabilities::default(), None, None),
+    };
+    let next_revision =
+        compute_space_state_revision(core, space, catalog_opt.as_ref(), etag_opt.as_deref());
+
+    core.changed(What::View);
+    Ok(json!({
+        "ok": failed.is_none(),
+        "planId": plan.plan_id,
+        "stateRevision": next_revision,
+        "applied": applied,
+        "failed": failed,
+        "skipped": skipped,
+        "batchUndoToken": batch_undo_token,
+        "nonReversibleOrgOps": non_reversible_org_ops,
+    }))
+}
+
+fn resolve_ref_or_id(raw: &str, ref_ids: &HashMap<String, String>) -> Result<String, String> {
+    if raw.starts_with('$') {
+        ref_ids
+            .get(raw)
+            .cloned()
+            .ok_or_else(|| format!("Unresolved `$ref` `{raw}` during apply."))
+    } else {
+        Ok(raw.to_owned())
+    }
+}
+
+async fn execute_single_op(
+    core: &Arc<Core>,
+    space: &SpaceInfo,
+    step: &PlannedOp,
+    ref_ids: &mut HashMap<String, String>,
+    ref_org_ids: &mut HashMap<String, String>,
+    undo_entries: &mut Vec<UndoEntry>,
+    non_reversible_org_ops: &mut Vec<String>,
+) -> Result<Value, String> {
+    let raw = &step.raw;
+    match (step.op.as_str(), step.scope) {
+        ("create", OpScope::Local) => {
+            let name = raw
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "`create` requires `name`.".to_owned())?
+                .to_owned();
+            let new_id = Uuid::new_v4().to_string();
+            let (path, created_managed_dir) = if let Some(folder) = raw
+                .folder
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let p = PathBuf::from(folder);
+                if !p.exists() {
+                    std::fs::create_dir_all(&p)
+                        .map_err(|e| format!("failed to create `{}`: {e}", p.display()))?;
+                }
+                (p, false)
+            } else {
+                let managed = core.workspaces().project_dir(&new_id);
+                std::fs::create_dir_all(&managed)
+                    .map_err(|e| format!("failed to create managed dir: {e}"))?;
+                if raw.init_git.unwrap_or(false) {
+                    let status = sikemux_process::user_environment::command("git")
+                        .arg("init")
+                        .current_dir(&managed)
+                        .output()
+                        .map_err(|e| format!("failed to run `git init`: {e}"))?;
+                    if !status.status.success() {
+                        return Err(format!(
+                            "`git init` failed: {}",
+                            String::from_utf8_lossy(&status.stderr).trim()
+                        ));
+                    }
+                }
+                (managed, true)
+            };
+
+            let project = workspace::add_project(
+                core,
+                AddProjectParams {
+                    path: path.clone(),
+                    name: Some(name),
+                    id: Some(new_id),
+                    space: Some(space.id.clone()),
+                },
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+
+            if let Some(ref_name) = raw
+                .ref_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let key = if ref_name.starts_with('$') {
+                    ref_name.to_owned()
+                } else {
+                    format!("${ref_name}")
+                };
+                ref_ids.insert(key, project.id.clone());
+            }
+            undo_entries.push(UndoEntry::CreateLocal {
+                project_id: project.id.clone(),
+                path: project.path.clone(),
+                created_managed_dir,
+            });
+            Ok(json!({
+                "projectId": project.id,
+                "name": project.name,
+                "path": project.path,
+            }))
+        }
+        ("rename", OpScope::Local) => {
+            let pid_raw = raw
+                .project_id
+                .as_deref()
+                .ok_or_else(|| "`rename` requires `projectId`.".to_owned())?;
+            let project_id = resolve_ref_or_id(pid_raw, ref_ids)?;
+            let new_name = raw
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "`rename` requires `name`.".to_owned())?
+                .to_owned();
+            let existing = core
+                .workspaces()
+                .project_info(&project_id)
+                .ok_or_else(|| format!("Project `{project_id}` not found."))?;
+            let previous_name = existing.name.clone();
+
+            // Display rename ONLY via `update_project({ name })` — NEVER `rename_project.rs`!
+            let mut patch = Map::new();
+            patch.insert("name".to_owned(), Value::String(new_name));
+            let updated = workspace::update_project(
+                core,
+                UpdateProjectParams {
+                    id: project_id.clone(),
+                    patch,
+                },
+            )
+            .map_err(|e| e.to_string())?;
+
+            undo_entries.push(UndoEntry::RenameLocal {
+                project_id: updated.id.clone(),
+                previous_name,
+            });
+            Ok(json!({
+                "projectId": updated.id,
+                "name": updated.name,
+            }))
+        }
+        ("attach_repo", OpScope::Local) => {
+            let pid_raw = raw
+                .project_id
+                .as_deref()
+                .ok_or_else(|| "`attach_repo` requires `projectId`.".to_owned())?;
+            let project_id = resolve_ref_or_id(pid_raw, ref_ids)?;
+            let repo_path = PathBuf::from(
+                raw.repo_path
+                    .as_deref()
+                    .ok_or_else(|| "`attach_repo` requires `repoPath`.".to_owned())?,
+            );
+            let before_ids: BTreeSet<String> = core
+                .workspaces()
+                .project_info(&project_id)
+                .map(|p| p.repos.into_iter().map(|r| r.id).collect())
+                .unwrap_or_default();
+            let updated = workspace::attach_project_repo(
+                core,
+                AttachProjectRepoParams {
+                    project_id: project_id.clone(),
+                    path: repo_path,
+                    name: raw.alias.clone().or_else(|| raw.name.clone()),
+                    primary: raw.primary.unwrap_or(false),
+                },
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+
+            let added_repo_id = updated
+                .repos
+                .iter()
+                .find(|r| !before_ids.contains(&r.id))
+                .map(|r| r.id.clone());
+            if let Some(repo_id) = added_repo_id.clone() {
+                undo_entries.push(UndoEntry::AttachRepo {
+                    project_id: updated.id.clone(),
+                    repo_id,
+                });
+            }
+            Ok(json!({
+                "projectId": updated.id,
+                "attachedRepoId": added_repo_id,
+                "repoCount": updated.repos.len(),
+            }))
+        }
+        ("detach_repo", OpScope::Local) => {
+            let pid_raw = raw
+                .project_id
+                .as_deref()
+                .ok_or_else(|| "`detach_repo` requires `projectId`.".to_owned())?;
+            let project_id = resolve_ref_or_id(pid_raw, ref_ids)?;
+            let repo_spec = raw
+                .repo_id
+                .as_deref()
+                .ok_or_else(|| "`detach_repo` requires `repoId`.".to_owned())?;
+            let existing = core
+                .workspaces()
+                .project_info(&project_id)
+                .ok_or_else(|| format!("Project `{project_id}` not found."))?;
+            let prev_repo = existing
+                .repo_by_id(repo_spec)
+                .or_else(|| existing.resolve_repo(repo_spec).ok())
+                .cloned();
+            let updated = workspace::detach_project_repo(
+                core,
+                DetachProjectRepoParams {
+                    project_id: project_id.clone(),
+                    repo_id: repo_spec.to_owned(),
+                },
+            )
+            .map_err(|e| e.to_string())?;
+
+            if let Some(repo) = prev_repo {
+                if let Some(path) = repo.path {
+                    undo_entries.push(UndoEntry::DetachRepo {
+                        project_id: updated.id.clone(),
+                        path,
+                        name: Some(repo.name),
+                        primary: repo.primary,
+                    });
+                }
+            }
+            Ok(json!({
+                "projectId": updated.id,
+                "detachedRepoId": repo_spec,
+                "repoCount": updated.repos.len(),
+            }))
+        }
+        ("set_primary_repo", OpScope::Local) => {
+            let pid_raw = raw
+                .project_id
+                .as_deref()
+                .ok_or_else(|| "`set_primary_repo` requires `projectId`.".to_owned())?;
+            let project_id = resolve_ref_or_id(pid_raw, ref_ids)?;
+            let repo_spec = raw
+                .repo_id
+                .as_deref()
+                .ok_or_else(|| "`set_primary_repo` requires `repoId`.".to_owned())?;
+            let previous_primary = core
+                .workspaces()
+                .project_info(&project_id)
+                .and_then(|p| p.primary_repo().map(|r| r.id.clone()));
+            let updated = workspace::set_primary_project_repo(
+                core,
+                SetPrimaryProjectRepoParams {
+                    project_id: project_id.clone(),
+                    repo_id: repo_spec.to_owned(),
+                },
+            )
+            .map_err(|e| e.to_string())?;
+            if let Some(prev_id) = previous_primary {
+                undo_entries.push(UndoEntry::SetPrimaryRepo {
+                    project_id: updated.id.clone(),
+                    previous_primary_repo_id: prev_id,
+                });
+            }
+            Ok(json!({
+                "projectId": updated.id,
+                "primaryRepoId": repo_spec,
+            }))
+        }
+        ("merge", OpScope::Local) => {
+            let target_raw = raw
+                .target_project_id
+                .as_deref()
+                .or(raw.project_id.as_deref())
+                .ok_or_else(|| "`merge` requires `targetProjectId`.".to_owned())?;
+            let target_id = resolve_ref_or_id(target_raw, ref_ids)?;
+            let mut sources = Vec::with_capacity(raw.source_project_ids.len());
+            for s in &raw.source_project_ids {
+                sources.push(resolve_ref_or_id(s, ref_ids)?);
+            }
+            let receipt =
+                merge::execute_merge(core, &target_id, &sources, raw.stop_chief.unwrap_or(false))
+                    .await?;
+            if let Some(token) = receipt.merge_undo_token.clone() {
+                undo_entries.push(UndoEntry::Merge {
+                    merge_undo_token: token,
+                });
+            }
+            Ok(serde_json::to_value(receipt).unwrap_or_default())
+        }
+        ("connect_org", _) => {
+            let org_id = resolve_target_org_id(space, raw.org_id.as_deref())?;
+            let pid_raw = raw
+                .project_id
+                .as_deref()
+                .ok_or_else(|| "`connect_org` requires `projectId`.".to_owned())?;
+            let local_project_id = resolve_ref_or_id(pid_raw, ref_ids)?;
+            let org_project_id_raw = raw
+                .org_project_id
+                .as_deref()
+                .ok_or_else(|| "`connect_org` requires `orgProjectId`.".to_owned())?;
+            let org_project_id = resolve_ref_or_id(org_project_id_raw, ref_org_ids)?;
+            let connected = org_catalog::connect_project(
+                core,
+                sikemux_calls::org_catalog::OrgCatalogConnectProjectParams {
+                    local_project_id,
+                    org_id,
+                    org_project_id,
+                },
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            Ok(json!({
+                "projectId": connected.project.id,
+                "orgProject": connected.project.org_project,
+            }))
+        }
+        ("create", OpScope::Org) => {
+            let org_id = resolve_target_org_id(space, raw.org_id.as_deref())?;
+            let name = raw
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "`create` (org) requires `name`.".to_owned())?;
+            let slug = raw
+                .slug
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| slugify_name(name));
+            let mut body = json!({
+                "name": name,
+                "slug": slug,
+                "description": raw.description.clone().unwrap_or_default(),
+                "defaultAccess": raw.default_access.as_deref().unwrap_or("all_members"),
+            });
+            if !raw.repos.is_empty() {
+                if let Some(obj) = body.as_object_mut() {
+                    obj.insert(
+                        "repos".to_owned(),
+                        serde_json::to_value(&raw.repos).unwrap_or(json!([])),
+                    );
+                }
+            }
+            let created = org_catalog::create_org_project(core, &org_id, body)
+                .await
+                .map_err(|e| e.to_string())?;
+            if let Some(ref_name) = raw
+                .ref_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let key = if ref_name.starts_with('$') {
+                    ref_name.to_owned()
+                } else {
+                    format!("${ref_name}")
+                };
+                if let Some(org_pid) = created
+                    .get("id")
+                    .or_else(|| created.get("project").and_then(|p| p.get("id")))
+                    .and_then(Value::as_str)
+                {
+                    ref_org_ids.insert(key, org_pid.to_owned());
+                }
+            }
+            non_reversible_org_ops.push(step.description.clone());
+            Ok(created)
+        }
+        ("publish_org", _) => {
+            let org_id = resolve_target_org_id(space, raw.org_id.as_deref())?;
+            let pid_raw = raw
+                .project_id
+                .as_deref()
+                .ok_or_else(|| "`publish_org` requires `projectId`.".to_owned())?;
+            let local_project_id = resolve_ref_or_id(pid_raw, ref_ids)?;
+            let local = core
+                .workspaces()
+                .project_info(&local_project_id)
+                .ok_or_else(|| format!("Local project `{local_project_id}` not found."))?;
+            let name = raw
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&local.name);
+            let slug = raw
+                .slug
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| slugify_name(name));
+            let mut body = json!({
+                "name": name,
+                "slug": slug,
+                "description": raw.description.clone().unwrap_or_default(),
+                "defaultAccess": raw.default_access.as_deref().unwrap_or("all_members"),
+            });
+            if !raw.repos.is_empty() {
+                if let Some(obj) = body.as_object_mut() {
+                    obj.insert(
+                        "repos".to_owned(),
+                        serde_json::to_value(&raw.repos).unwrap_or(json!([])),
+                    );
+                }
+            }
+            let created = org_catalog::create_org_project(core, &org_id, body)
+                .await
+                .map_err(|e| e.to_string())?;
+            let org_project_id = created
+                .get("id")
+                .or_else(|| created.get("project").and_then(|p| p.get("id")))
+                .and_then(Value::as_str)
+                .ok_or_else(|| "EE org project creation response did not include `id`.".to_owned())?
+                .to_owned();
+            let connected = org_catalog::connect_project(
+                core,
+                sikemux_calls::org_catalog::OrgCatalogConnectProjectParams {
+                    local_project_id,
+                    org_id,
+                    org_project_id: org_project_id.clone(),
+                },
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            non_reversible_org_ops.push(step.description.clone());
+            Ok(json!({
+                "projectId": connected.project.id,
+                "orgProjectId": org_project_id,
+                "orgProject": connected.project.org_project,
+            }))
+        }
+        ("rename", OpScope::Org) | ("org_update", _) => {
+            let org_id = resolve_target_org_id(space, raw.org_id.as_deref())?;
+            let org_project_id = resolve_org_project_id_for_apply(core, raw, ref_ids, ref_org_ids)?;
+            let mut patch = Map::new();
+            if let Some(name) = raw.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                patch.insert("name".to_owned(), Value::String(name.to_owned()));
+            }
+            if let Some(desc) = raw.description.as_ref() {
+                patch.insert("description".to_owned(), Value::String(desc.clone()));
+            }
+            if let Some(access) = raw.default_access.as_ref() {
+                patch.insert("defaultAccess".to_owned(), Value::String(access.clone()));
+            }
+            let updated = org_catalog::update_org_project(
+                core,
+                &org_id,
+                &org_project_id,
+                Value::Object(patch),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            non_reversible_org_ops.push(step.description.clone());
+            Ok(updated)
+        }
+        ("org_attach_repo", _) => {
+            let org_id = resolve_target_org_id(space, raw.org_id.as_deref())?;
+            let org_project_id = resolve_org_project_id_for_apply(core, raw, ref_ids, ref_org_ids)?;
+            let mut body = json!({
+                "provider": raw.provider,
+                "remoteUrl": raw.remote_url,
+                "repoSlug": raw.repo_slug,
+            });
+            if let Some(obj) = body.as_object_mut() {
+                if let Some(alias) = raw
+                    .alias
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    obj.insert("alias".to_owned(), Value::String(alias.to_owned()));
+                }
+                if let Some(branch) = raw
+                    .default_branch
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    obj.insert("defaultBranch".to_owned(), Value::String(branch.to_owned()));
+                }
+            }
+            let attached = org_catalog::attach_org_repo(core, &org_id, &org_project_id, body)
+                .await
+                .map_err(|e| e.to_string())?;
+            non_reversible_org_ops.push(step.description.clone());
+            Ok(attached)
+        }
+        ("org_detach_repo", _) => {
+            let org_id = resolve_target_org_id(space, raw.org_id.as_deref())?;
+            let org_project_id = resolve_org_project_id_for_apply(core, raw, ref_ids, ref_org_ids)?;
+            let org_repo_id = raw
+                .org_repo_id
+                .as_deref()
+                .or(raw.repo_id.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "`org_detach_repo` requires `orgRepoId`.".to_owned())?;
+            let detached =
+                org_catalog::detach_org_repo(core, &org_id, &org_project_id, org_repo_id)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            non_reversible_org_ops.push(step.description.clone());
+            Ok(detached)
+        }
+        ("org_archive", _) => {
+            let org_id = resolve_target_org_id(space, raw.org_id.as_deref())?;
+            let org_project_id = resolve_org_project_id_for_apply(core, raw, ref_ids, ref_org_ids)?;
+            let archived = org_catalog::archive_org_project(core, &org_id, &org_project_id)
+                .await
+                .map_err(|e| e.to_string())?;
+            non_reversible_org_ops.push(step.description.clone());
+            Ok(archived)
+        }
+        ("org_restore", _) => {
+            let org_id = resolve_target_org_id(space, raw.org_id.as_deref())?;
+            let org_project_id = resolve_org_project_id_for_apply(core, raw, ref_ids, ref_org_ids)?;
+            let restored = org_catalog::restore_org_project(core, &org_id, &org_project_id)
+                .await
+                .map_err(|e| e.to_string())?;
+            non_reversible_org_ops.push(step.description.clone());
+            Ok(restored)
+        }
+        (other, scope) => Err(format!("Unsupported operation `{other}` ({scope:?}).")),
+    }
+}
+
+fn resolve_org_project_id_for_apply(
+    core: &Core,
+    raw: &RawOperation,
+    ref_ids: &HashMap<String, String>,
+    ref_org_ids: &HashMap<String, String>,
+) -> Result<String, String> {
+    if let Some(org_pid) = raw
+        .org_project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return resolve_ref_or_id(org_pid, ref_org_ids);
+    }
+    if let Some(pid_raw) = raw
+        .project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let pid = resolve_ref_or_id(pid_raw, ref_ids)?;
+        if let Some(project) = core.workspaces().project_info(&pid) {
+            if let Some(link) = project.org_project {
+                return Ok(link.org_project_id);
+            }
+        }
+    }
+    Err("Could not resolve `orgProjectId` for org operation.".to_owned())
+}
+
+/// `project.undo`: rolls back reversible local ops from a `batchUndoToken` in strict reverse-LIFO order.
+pub(crate) async fn tool_undo(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, String> {
+    let (agent_id, space) = require_space_chief(core, request)?;
+    require_clean_taint(core, &agent_id, "undo")?;
+    let now = epoch_ms();
+    core.project_mgmt().prune_expired(now);
+
+    let token = request
+        .params
+        .get("batchUndoToken")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "`batchUndoToken` is required for `project.undo`.".to_owned())?
+        .to_owned();
+
+    let stored = {
+        let mut undos = core.project_mgmt().undos.locked();
+        match undos.get(&token) {
+            Some(entry) if entry.space_id != space.id => {
+                return Err(
+                    "Space boundary guard: `batchUndoToken` belongs to a different Space."
+                        .to_owned(),
+                );
+            }
+            Some(entry) if entry.expires_at <= now => {
+                undos.remove(&token);
+                return Err(format!("Undo token `{token}` has expired."));
+            }
+            None => return Err(format!("Undo token `{token}` not found or expired.")),
+            Some(_) => {}
+        }
+        let Some(entry) = undos.remove(&token) else {
+            return Err(format!("Undo token `{token}` not found or expired."));
+        };
+        entry
+    };
+
+    let mut reverted: Vec<String> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+
+    // Reverse-LIFO: merges undo first, then repo/rename/create ops in reverse order.
+    for entry in stored.entries.into_iter().rev() {
+        match entry {
+            UndoEntry::Merge { merge_undo_token } => {
+                match merge::undo_merge(core, &merge_undo_token).await {
+                    Ok(()) => reverted.push(format!("Undid merge `{merge_undo_token}`")),
+                    Err(e) => errors.push(e),
+                }
+            }
+            UndoEntry::SetPrimaryRepo {
+                project_id,
+                previous_primary_repo_id,
+            } => {
+                match workspace::set_primary_project_repo(
+                    core,
+                    SetPrimaryProjectRepoParams {
+                        project_id: project_id.clone(),
+                        repo_id: previous_primary_repo_id.clone(),
+                    },
+                ) {
+                    Ok(_) => reverted.push(format!(
+                        "Restored primary repo `{previous_primary_repo_id}` on `{project_id}`"
+                    )),
+                    Err(e) => errors.push(e.to_string()),
+                }
+            }
+            UndoEntry::DetachRepo {
+                project_id,
+                path,
+                name,
+                primary,
+            } => {
+                match workspace::attach_project_repo(
+                    core,
+                    AttachProjectRepoParams {
+                        project_id: project_id.clone(),
+                        path: path.clone(),
+                        name,
+                        primary,
+                    },
+                )
+                .await
+                {
+                    Ok(_) => reverted.push(format!(
+                        "Re-attached `{}` to `{project_id}`",
+                        path.display()
+                    )),
+                    Err(e) => errors.push(e.to_string()),
+                }
+            }
+            UndoEntry::AttachRepo {
+                project_id,
+                repo_id,
+            } => {
+                match workspace::detach_project_repo(
+                    core,
+                    DetachProjectRepoParams {
+                        project_id: project_id.clone(),
+                        repo_id: repo_id.clone(),
+                    },
+                ) {
+                    Ok(_) => {
+                        reverted.push(format!("Detached repo `{repo_id}` from `{project_id}`"))
+                    }
+                    Err(e) => errors.push(e.to_string()),
+                }
+            }
+            UndoEntry::RenameLocal {
+                project_id,
+                previous_name,
+            } => {
+                let mut patch = Map::new();
+                patch.insert("name".to_owned(), Value::String(previous_name.clone()));
+                match workspace::update_project(
+                    core,
+                    UpdateProjectParams {
+                        id: project_id.clone(),
+                        patch,
+                    },
+                ) {
+                    Ok(_) => reverted.push(format!(
+                        "Restored project `{project_id}` name to `{previous_name}`"
+                    )),
+                    Err(e) => errors.push(e.to_string()),
+                }
+            }
+            UndoEntry::CreateLocal {
+                project_id,
+                path,
+                created_managed_dir,
+            } => {
+                match workspace::remove_project(
+                    core,
+                    RemoveProjectParams {
+                        path: path.clone(),
+                        project_id: Some(project_id.clone()),
+                    },
+                ) {
+                    Ok(()) => {
+                        if created_managed_dir {
+                            let _ = std::fs::remove_dir(&path);
+                        }
+                        reverted.push(format!("Removed created local project `{project_id}`"));
+                    }
+                    Err(e) => errors.push(e.to_string()),
+                }
+            }
+        }
+    }
+
+    let (_, catalog_opt, etag_opt) = match space.org_id.as_deref() {
+        Some(org_id) => org_capabilities_from_cache(core, org_id),
+        None => (OrgCapabilities::default(), None, None),
+    };
+    let state_revision =
+        compute_space_state_revision(core, &space, catalog_opt.as_ref(), etag_opt.as_deref());
+    core.changed(What::View);
+
+    Ok(json!({
+        "ok": errors.is_empty(),
+        "batchUndoToken": stored.token,
+        "stateRevision": state_revision,
+        "reverted": reverted,
+        "errors": errors,
+        "nonReversibleOrgOps": stored.non_reversible_org_ops,
+    }))
+}
+
+#[cfg(test)]
+mod tests;

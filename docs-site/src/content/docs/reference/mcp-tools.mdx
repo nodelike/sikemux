@@ -263,3 +263,12 @@ Every agent Sikemux starts gets these tools through the `sikemux-tools` MCP serv
 | Tool | What it does |
 |---|---|
 | `consult` | Ask a frontier advisor for one short turn of strategic guidance (no tools; \<=3 uses/task). |
+
+## project
+
+| Tool | What it does |
+|---|---|
+| `project list` | List Space/org projects with RBAC capabilities, activity, and grouping hints. |
+| `project plan` | Dry-run, validate RBAC/boundaries, order operations, and preview diffs. |
+| `project apply` | Apply a validated planId (blocks on human approval for bulk, merge, or org writes). |
+| `project undo` | Roll back reversible local ops from a batchUndoToken in reverse order. |

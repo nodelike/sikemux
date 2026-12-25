@@ -1196,6 +1196,25 @@ fn tell_clients(core: &Core, stale_moved: bool) {
     }
 }
 
+/// Counts active (non-superseded) project-scoped rules and knowledge entries for `project`.
+pub(crate) fn project_entry_counts(core: &Core, project: &str) -> (usize, usize) {
+    let state = core.memory().state.locked();
+    let Some(held) = state.own(project) else {
+        return (0, 0);
+    };
+    let rules = held
+        .rules
+        .iter()
+        .filter(|rule| rule.superseded_by.is_none())
+        .count();
+    let knowledge = held
+        .knowledge
+        .iter()
+        .filter(|known| known.superseded_by.is_none())
+        .count();
+    (rules, knowledge)
+}
+
 /// What applies to `project`, with sensitive entries left out unless Sikemux's
 /// own window reads it.
 fn view(core: &Core, project: &str, peer: &Peer) -> MemoryView {

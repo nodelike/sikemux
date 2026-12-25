@@ -10,7 +10,7 @@ use sikemux_core::cli::manifest::{
     compact_family_action_signature, compact_tool_signature, format_tool_line_with_signature,
     gateway_instructions_with_list, is_tool_offered, GATEWAY_CALL, GUIDE, TOOLS,
 };
-use sikemux_core::cli::protocol::{ADVISOR_OFFER, GIT_OFFER, RESOURCES_OFFER};
+use sikemux_core::cli::protocol::{ADVISOR_OFFER, GIT_OFFER, RESOURCES_OFFER, SPACE_CHIEF_OFFER};
 
 use super::family::{self, Chosen, Family};
 
@@ -176,6 +176,20 @@ impl Manifest {
                 true
             }
             Some(ADVISOR_OFFER) => false,
+            _ => true,
+        });
+        self
+    }
+
+    /// Offers Space `@Chief`-only tools (folded `project` workspace management) only to Space
+    /// `@Chief` sessions so workers and Project `@Chief` never pay for the schema.
+    pub fn with_space_chief(mut self, space_chief: bool) -> Self {
+        self.tools.retain_mut(|tool| match tool.offered.as_deref() {
+            Some(SPACE_CHIEF_OFFER) if space_chief => {
+                tool.offered = None;
+                true
+            }
+            Some(SPACE_CHIEF_OFFER) => false,
             _ => true,
         });
         self

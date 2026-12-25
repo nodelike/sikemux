@@ -620,6 +620,9 @@ pub(crate) fn is_side_effecting_tool(core: Option<&Core>, method: &str, params: 
         | "mail.search"
         | "mail.thread"
         | "mail.message"
+        | "project.offered"
+        | "project.list"
+        | "project.plan"
         | "plugins.tools"
         | "plugins.changed"
         | "tools.manifest"
@@ -637,6 +640,10 @@ pub(crate) fn is_side_effecting_tool(core: Option<&Core>, method: &str, params: 
             Some("read" | "list" | "blob_get")
         ),
         "task" => !matches!(params.get("action").and_then(Value::as_str), Some("list")),
+        "project" => !matches!(
+            params.get("action").and_then(Value::as_str),
+            Some("list" | "plan")
+        ),
         "agent" => !matches!(
             params.get("action").and_then(Value::as_str),
             Some("list" | "sessions" | "read" | "wait")

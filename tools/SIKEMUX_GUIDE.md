@@ -41,7 +41,7 @@ Call `guide` with one of these as `topic`:
 - `skills`: workspace skills shared across agents
 - `agents`: naming, `@`, messaging, spawning, hosts, `ask`, `decide`, `git_commit`, `who_wrote`, `why`, standing hires
 - `tasks`: project tasks and `memory`
-- `space`: Shared Space KV, blobs, and fencing-token leases
+- `space`: Shared Space KV, blobs, fencing-token leases, and Space `@Chief` `project` management
 - `triggers`: delayed, recurring, CI, process, agent, and webhook triggers
 - `shell`: unified `sikemux_drive` Code Mode and `sikemux tool` CLI
 
@@ -285,6 +285,15 @@ Use `space` for structured cross-agent state, research maps, blobs, and leases w
 - **KV:** `list` (omit `collection` for counts/leases), `read`, `write` (optional `patch: true`, `leaseToken`), `delete`.
 - **Blobs:** `blob_put` (`path` or `content`), `blob_get` (`id`, optional `inline: true`).
 - **Leases:** `lease_acquire` (`resource`, optional `ttlMs`) -> monotonic `fencingToken`; `lease_renew`; `lease_release`. Pass `leaseToken` on `write` (`resource` = `collection/id`) to fence stale writers.
+
+### Projects (`project`, Space `@Chief` only)
+
+Offered only to Space `@Chief`. Always inspect before mutating:
+
+1. `project(action: "list")` — refreshes the org catalog (conditional ETag) and returns every Space/org project with exact per-org and per-project RBAC `capabilities`, activity counts, `groupingHints`, and `stateRevision`.
+2. `project(action: "plan", operations: [...])` — validates RBAC ceilings, Space/org boundaries, and untrusted taint; orders ops canonically (`create` -> `rename` -> `attach_repo`/`detach_repo`/`set_primary_repo` -> `merge` -> `connect_org`/`publish_org`/`org_*`); returns `planId`, `stateRevision`, `diff`, `refusals`, and `warnings`. Use `ref: "new_x"` on `create` and reference `"$new_x"` in later ops.
+3. `project(action: "apply", planId, stateRevision)` — applies the plan. Single local reversible ops run directly; bulk (>=2 ops), local merges, `connect_org`, and ANY shared org write open a blocking human approval card. Hard-blocked when tainted by untrusted web/mail content.
+4. `project(action: "undo", batchUndoToken)` — rolls back reversible local ops in strict reverse LIFO order within 15 minutes. Active org projects cannot be locally merged; use `org_attach_repo` + `org_archive` (requires `canManage`).
 
 ## triggers: Prompts your chat gets later
 

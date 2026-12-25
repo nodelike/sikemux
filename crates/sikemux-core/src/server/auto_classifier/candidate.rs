@@ -577,6 +577,38 @@ impl ActionCandidate {
                     auth_snapshot,
                 })
             }
+            "project.apply" => Some(Self {
+                agent_id: agent_id.to_owned(),
+                work_id,
+                surface: ActionSurface::Cloud,
+                action: "project.apply".to_owned(),
+                scope: ActionScope::Production,
+                target: params
+                    .get("planId")
+                    .and_then(Value::as_str)
+                    .map(|s| clip_chars(&redact_text(s), MAX_TARGET_CHARS))
+                    .unwrap_or_else(|| "project.plan".to_owned()),
+                reversible: Reversibility::HardToReverse,
+                summary: redact_summary(params),
+                taint: TaintSnapshot::from_state(taint),
+                auth_snapshot,
+            }),
+            "project.undo" => Some(Self {
+                agent_id: agent_id.to_owned(),
+                work_id,
+                surface: ActionSurface::Cloud,
+                action: "project.undo".to_owned(),
+                scope: ActionScope::Internal,
+                target: params
+                    .get("batchUndoToken")
+                    .and_then(Value::as_str)
+                    .map(|s| clip_chars(&redact_text(s), MAX_TARGET_CHARS))
+                    .unwrap_or_else(|| "project.undo".to_owned()),
+                reversible: Reversibility::Reversible,
+                summary: redact_summary(params),
+                taint: TaintSnapshot::from_state(taint),
+                auth_snapshot,
+            }),
             "agent.spawn" => Some(Self {
                 agent_id: agent_id.to_owned(),
                 work_id,

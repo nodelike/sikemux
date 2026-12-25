@@ -28,12 +28,22 @@ use crate::server::{Core, CoreError, CoreResult};
 
 const SYNC_DEBOUNCE: Duration = Duration::from_millis(150);
 
+/// Cached catalog snapshot + ETag for a canonical org so conditional `304 Not Modified`
+/// checks retain org-level RBAC capabilities and unlinked catalog entries.
+#[derive(Clone, Debug)]
+pub(crate) struct CachedOrgCatalog {
+    pub catalog: OrgCatalogResponse,
+    pub synced_at: u64,
+    pub etag: Option<String>,
+}
+
 /// Core Part that coalesces catalog sync triggers from boot, account updates, and
 /// `"catalog.changed"` SSE events.
 pub(crate) struct CatalogSync {
     wake: Arc<Notify>,
     run_lock: Arc<Mutex<()>>,
     etags: std::sync::Mutex<HashMap<String, String>>,
+    catalogs: std::sync::Mutex<HashMap<String, CachedOrgCatalog>>,
 }
 
 impl Default for CatalogSync {
@@ -42,6 +52,41 @@ impl Default for CatalogSync {
             wake: Arc::new(Notify::new()),
             run_lock: Arc::new(Mutex::new(())),
             etags: std::sync::Mutex::new(HashMap::new()),
+            catalogs: std::sync::Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+impl CatalogSync {
+    pub(crate) fn cached(&self, canonical_org: &str) -> Option<CachedOrgCatalog> {
+        self.catalogs.locked().get(canonical_org).cloned()
+    }
+
+    pub(crate) fn store_cached(
+        &self,
+        canonical_org: String,
+        catalog: OrgCatalogResponse,
+        etag: Option<String>,
+        synced_at: u64,
+    ) {
+        if let Some(tag) = etag.as_ref() {
+            self.etags
+                .locked()
+                .insert(canonical_org.clone(), tag.clone());
+        }
+        self.catalogs.locked().insert(
+            canonical_org,
+            CachedOrgCatalog {
+                catalog,
+                synced_at,
+                etag,
+            },
+        );
+    }
+
+    fn touch_synced_at(&self, canonical_org: &str, synced_at: u64) {
+        if let Some(entry) = self.catalogs.locked().get_mut(canonical_org) {
+            entry.synced_at = synced_at;
         }
     }
 }
@@ -888,6 +933,8 @@ pub(crate) async fn sync_all(
         let (catalog, etag) =
             match super::fetch_catalog_if_modified(core, org_id, cached_etag.as_deref()).await {
                 Ok(super::CatalogFetch::NotModified) => {
+                    core.org_catalog_sync()
+                        .touch_synced_at(&canonical_org, now_ms);
                     summary.synced_orgs += 1;
                     continue;
                 }
@@ -914,9 +961,8 @@ pub(crate) async fn sync_all(
             Err(error) if only_org.is_some() => return Err(error),
             Err(_) => continue,
         };
-        if let Some(tag) = etag {
-            (core.org_catalog_sync().etags.locked()).insert(canonical_org.clone(), tag);
-        }
+        core.org_catalog_sync()
+            .store_cached(canonical_org.clone(), catalog.clone(), etag, now_ms);
         let outcome = workspaces.mutate_projects(|projects, _, _| {
             Ok(reconcile_org_catalog(
                 projects,

@@ -485,6 +485,13 @@ fn match_always_human_gate(candidate: &ActionCandidate) -> Option<(&'static str,
             "Sending external email always requires human approval.".to_owned(),
         ));
     }
+    // Space @Chief project mutations route through project.apply's built-in tier/approval gate.
+    if candidate.action == "project.apply" {
+        return Some((
+            "project_plan_apply",
+            "Space/org project plan application requires human confirmation.".to_owned(),
+        ));
+    }
     let publish_markers = [
         "page.share",
         "git.push.force",

@@ -554,7 +554,7 @@ pub(crate) async fn gate_harness_call(
 }
 
 fn has_builtin_human_approval(core: &Core, request: &HarnessRequest) -> bool {
-    if request.method == "mail.send" {
+    if request.method == "mail.send" || request.method == "project.apply" {
         return true;
     }
     if request.method == "plugins.call" {
