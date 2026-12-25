@@ -66,7 +66,9 @@ export type AccountEventType =
   | "plan.changed"
   | "orgs.changed"
   | "shares.changed"
-  | "catalog.changed";
+  | "catalog.changed"
+  | "federation.changed"
+  | "dead_drop.ready";
 export const accountEventTypeValues: readonly AccountEventType[] = [
   "device.added",
   "device.changed",
@@ -82,6 +84,8 @@ export const accountEventTypeValues: readonly AccountEventType[] = [
   "orgs.changed",
   "shares.changed",
   "catalog.changed",
+  "federation.changed",
+  "dead_drop.ready",
 ];
 
 /** The name, email and picture the account signed in with, for a host to show who it belongs to. */

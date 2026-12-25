@@ -319,7 +319,10 @@ pub(crate) fn agents_gone(core: &Core, gone: &[&String]) {
 pub(super) fn chat_above() -> ChatAbove {
     ChatAbove {
         note_activity: |core, agent_id, activity| core.note_activity(agent_id, activity),
-        note_ending: |core, agent_id, ending| core.note_ending(agent_id, ending),
+        note_ending: |core, agent_id, ending| {
+            super::peer_a2a::on_agent_turn_ended(core, agent_id, &ending);
+            core.note_ending(agent_id, ending);
+        },
         note_agent_gone: |core, agent_id| core.note_agent_gone(agent_id),
         spend_reported: swarm_safety::record_reported_cost,
         chat_infos: |core| core.chat_infos(),
@@ -478,6 +481,8 @@ pub(super) fn remote_above() -> RemoteAbove {
         },
         vault_left: super::agent_vault::personal::left,
         shares_heard: shares::heard,
+        federations_heard: super::peer_a2a::federations_heard,
+        dead_drop_ready: super::peer_a2a::dead_drop_ready,
         presence_heard: super::peer::note_member_online,
         account_catch_up: |core| {
             stash::catch_up(core);
@@ -1048,6 +1053,7 @@ fn agent_moved(
             true => Ending::Stopped { by_person: false },
             false => Ending::Finished,
         };
+        super::peer_a2a::on_agent_turn_ended(core, agent_id, &ending);
         spawn::terminal_turn_ended(core, agent_id, ending);
     }
 }

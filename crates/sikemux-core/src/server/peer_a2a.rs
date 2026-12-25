@@ -4,7 +4,7 @@
 //! independent receiver-side hop/turn/loop/hourly-wake/concurrency caps, `SwarmSafety` backpressure,
 //! outbound DLP + Rule #15 PII/path scrubbing, and the mechanical `ExternalChatTaint` sandbox.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -15,17 +15,23 @@ use sikemux_accounts::peer::{
     PeerThreadControlKind, PeerTicketV2, ProjectBinding, CAP_A2A, MAX_AGENT_MESSAGE_BYTES,
     MAX_DEAD_DROP_TTL_SECS,
 };
+use sikemux_calls::messages::{MessageKind, MessageOutcome};
 use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;
 
+use crate::accounts::ServerId;
+use crate::server::account::federations::{self, FederationHost, FederationList, FederationRecord};
 use crate::server::changed::{ChangedCore, Topic, What};
 use crate::server::kept::Kept;
+use crate::server::messages::log::MessageEntry;
 use crate::server::messages::{self, wrap_external_agent_message, ExternalMessageFrame};
 use crate::server::parts::Parts;
 use crate::server::peer;
+use crate::server::remote_state::RemoteParts;
 use crate::server::roster::{self, Listed, Reach};
 use crate::server::shares;
 use crate::server::space::taint::{ExternalChatTaint, ExternalTaintScope};
+use crate::server::spawn::Ending;
 use crate::server::swarm_safety;
 use crate::server::teammate_asks::{self, A2ATargetScope, A2ATrustState};
 use crate::server::workspace_state::WorkspaceParts;
@@ -34,12 +40,15 @@ use crate::sessions::asked::may_hold_secret;
 
 const FILE: &str = "peer-threads.json";
 const HOUR_MS: u64 = 60 * 60 * 1000;
+const DAY_MS: u64 = 24 * HOUR_MS;
 const LOOP_WINDOW_MS: u64 = 2 * 60 * 1000;
 const ACTIVE_TURN_STALE_MS: u64 = 5 * 60 * 1000;
 const MAX_SEEN_IDS_PER_THREAD: usize = 64;
 const MAX_RECENT_HASHES_PER_THREAD: usize = 16;
 const MAX_PULL_QUEUE_ITEMS: usize = 128;
 const LOOP_RAPID_MESSAGES: usize = 4;
+const MAX_DEAD_DROP_PAGES: usize = 10;
+const DEAD_DROP_PAGE_LIMIT: usize = 50;
 
 pub(crate) const DEFAULT_MAX_HOPS: u8 = 2;
 pub(crate) const HARD_MAX_HOPS: u8 = 3;
@@ -72,6 +81,8 @@ pub(crate) struct PeerThreadRecord {
     pub(crate) bound_folder: String,
     #[serde(default)]
     pub(crate) turns_seen: u8,
+    #[serde(default)]
+    pub(crate) last_hop: u8,
     pub(crate) max_turns: u8,
     pub(crate) max_hops: u8,
     #[serde(default)]
@@ -90,10 +101,28 @@ pub(crate) struct PendingPullMessage {
     pub(crate) message_id: String,
     pub(crate) thread_id: String,
     pub(crate) scope_id: String,
+    #[serde(default)]
+    pub(crate) org_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) federation_id: Option<String>,
+    #[serde(default)]
+    pub(crate) project_scope: String,
+    #[serde(default)]
+    pub(crate) is_cross_org: bool,
     pub(crate) peer_member: String,
+    #[serde(default)]
+    pub(crate) from_member_name: String,
+    #[serde(default)]
+    pub(crate) from_agent: String,
     pub(crate) bound_folder: String,
     pub(crate) wrapped_xml: String,
     pub(crate) received_at: u64,
+}
+
+#[derive(Default)]
+struct PullGuardState {
+    running: bool,
+    rerun: bool,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -115,8 +144,13 @@ struct StoredPeerA2A {
 pub(crate) struct PeerA2A {
     file: Kept,
     stored: Mutex<StoredPeerA2A>,
+    federations: Mutex<Vec<FederationRecord>>,
     hourly_wakes: Mutex<HashMap<(String, String), VecDeque<u64>>>,
+    daily_wakes: Mutex<HashMap<(String, String), VecDeque<u64>>>,
     active_external_turns: Mutex<HashMap<String, u64>>,
+    agent_turns: Mutex<HashMap<String, String>>,
+    pulling: Mutex<HashMap<ServerId, PullGuardState>>,
+    pull_drain_armed: Mutex<HashSet<String>>,
 }
 
 impl PeerA2A {
@@ -125,8 +159,13 @@ impl PeerA2A {
         Self {
             stored: Mutex::new(file.load()),
             file,
+            federations: Mutex::default(),
             hourly_wakes: Mutex::default(),
+            daily_wakes: Mutex::default(),
             active_external_turns: Mutex::default(),
+            agent_turns: Mutex::default(),
+            pulling: Mutex::default(),
+            pull_drain_armed: Mutex::default(),
         }
     }
 
@@ -134,12 +173,33 @@ impl PeerA2A {
         self.file.flush();
     }
 
-    #[allow(dead_code)]
+    pub(crate) fn federations(&self) -> Vec<FederationRecord> {
+        self.federations.locked().clone()
+    }
+
+    pub(crate) fn federation(&self, federation_id: &str) -> Option<FederationRecord> {
+        self.federations
+            .locked()
+            .iter()
+            .find(|fed| fed.federation_id == federation_id)
+            .cloned()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_federations_for_test(&self, federations: Vec<FederationRecord>) {
+        for fed in &federations {
+            self.set_min_revocation_epoch(&fed.federation_id, fed.revocation_epoch);
+        }
+        *self.federations.locked() = federations;
+    }
+
     pub(crate) fn bind_project_uid(&self, scope_id: &str, project_uid: &str, local_folder: &str) {
         let mut stored = self.stored.locked();
-        stored
-            .project_bindings
-            .insert(format!("{scope_id}|{project_uid}"), local_folder.to_owned());
+        let key = format!("{scope_id}|{project_uid}");
+        if stored.project_bindings.get(&key).map(String::as_str) == Some(local_folder) {
+            return;
+        }
+        stored.project_bindings.insert(key, local_folder.to_owned());
         self.file.save_soon(&*stored);
     }
 
@@ -160,7 +220,6 @@ impl PeerA2A {
             .unwrap_or(0)
     }
 
-    #[allow(dead_code)]
     pub(crate) fn set_min_revocation_epoch(&self, scope_id: &str, epoch: u64) {
         let mut stored = self.stored.locked();
         let entry = stored
@@ -187,6 +246,26 @@ impl PeerA2A {
             .filter(|item| item.bound_folder == folder)
             .cloned()
             .collect()
+    }
+
+    pub(crate) fn pop_pull_message_for(&self, folder: &str) -> Option<PendingPullMessage> {
+        let mut stored = self.stored.locked();
+        let pos = stored
+            .pull_queue
+            .iter()
+            .position(|item| item.bound_folder == folder)?;
+        let item = stored.pull_queue.remove(pos);
+        self.file.save_soon(&*stored);
+        Some(item)
+    }
+
+    fn requeue_pull_front(&self, item: PendingPullMessage) {
+        let mut stored = self.stored.locked();
+        stored.pull_queue.insert(0, item);
+        if stored.pull_queue.len() > MAX_PULL_QUEUE_ITEMS {
+            stored.pull_queue.truncate(MAX_PULL_QUEUE_ITEMS);
+        }
+        self.file.save_soon(&*stored);
     }
 
     #[allow(dead_code)]
@@ -236,6 +315,34 @@ impl PeerA2A {
         Ok(())
     }
 
+    fn check_and_record_daily_wake(
+        &self,
+        scope_id: &str,
+        member: &str,
+        max_daily: u32,
+        now_ms: u64,
+    ) -> Result<(), u64> {
+        if max_daily == 0 {
+            return Err(3600);
+        }
+        let limit = usize::try_from(max_daily).unwrap_or(usize::MAX);
+        let cutoff = now_ms.saturating_sub(DAY_MS);
+        let mut wakes = self.daily_wakes.locked();
+        let bucket = wakes
+            .entry((scope_id.to_owned(), member.to_owned()))
+            .or_default();
+        while bucket.front().is_some_and(|&ts| ts < cutoff) {
+            bucket.pop_front();
+        }
+        if bucket.len() >= limit {
+            let oldest = bucket.front().copied().unwrap_or(now_ms);
+            let retry_ms = oldest.saturating_add(DAY_MS).saturating_sub(now_ms);
+            return Err((retry_ms / 1000).max(60));
+        }
+        bucket.push_back(now_ms);
+        Ok(())
+    }
+
     fn try_reserve_external_turn(&self, thread_id: &str, now_ms: u64) -> bool {
         let mut active = self.active_external_turns.locked();
         active.retain(|_, &mut ts| now_ms.saturating_sub(ts) < ACTIVE_TURN_STALE_MS);
@@ -246,8 +353,704 @@ impl PeerA2A {
         true
     }
 
+    fn note_agent_external_turn(&self, agent_id: &str, thread_id: &str) {
+        self.agent_turns
+            .locked()
+            .insert(agent_id.to_owned(), thread_id.to_owned());
+    }
+
+    fn take_agent_external_turn(&self, agent_id: &str) -> Option<String> {
+        self.agent_turns.locked().remove(agent_id)
+    }
+
     pub(crate) fn release_external_turn(&self, thread_id: &str) {
         self.active_external_turns.locked().remove(thread_id);
+        self.agent_turns
+            .locked()
+            .retain(|_, active| active != thread_id);
+    }
+
+    fn arm_pull_drain_for(&self, agent_id: &str) {
+        self.pull_drain_armed.locked().insert(agent_id.to_owned());
+    }
+
+    fn take_pull_drain_armed(&self, agent_id: &str) -> bool {
+        self.pull_drain_armed.locked().remove(agent_id)
+    }
+}
+
+/// Normalizes an organization name or identifier into a clean lowercase slug for A2A handles.
+pub(crate) fn org_slug(name_or_id: &str) -> String {
+    let mut out = String::new();
+    let mut last_dash = false;
+    for ch in name_or_id.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if !out.is_empty() && !last_dash {
+            out.push('-');
+            last_dash = true;
+        }
+    }
+    let trimmed = out.trim_end_matches('-');
+    if trimmed.is_empty() {
+        "org".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn find_local_folder_for_federation(core: &Core, fed: &FederationRecord) -> Option<String> {
+    if !fed.local_project_binding.is_empty() {
+        if let Some(folder) = core
+            .peer()
+            .a2a
+            .bound_project_uid(&fed.federation_id, &fed.local_project_binding)
+        {
+            return Some(folder);
+        }
+    }
+    if !fed.peer_project_scope.is_empty() {
+        if let Some(folder) = core
+            .peer()
+            .a2a
+            .bound_project_uid(&fed.federation_id, &fed.peer_project_scope)
+        {
+            return Some(folder);
+        }
+    }
+    for known in core.workspaces().projects() {
+        if core.hosts().copies.home_of(core, &known).is_some() {
+            continue;
+        }
+        let folder = known.path.to_string_lossy().into_owned();
+        if let Some(local_id) = fed.local_project_id.as_deref().filter(|s| !s.is_empty()) {
+            if known.id == local_id || known.identity.as_deref() == Some(local_id) {
+                return Some(folder);
+            }
+        }
+        if !fed.local_project_binding.is_empty() {
+            let binding = fed.local_project_binding.as_str();
+            let stripped = binding
+                .strip_prefix("proj:")
+                .or_else(|| binding.strip_prefix("repo:"))
+                .unwrap_or(binding);
+            if known.id == binding
+                || known.id == stripped
+                || known.identity.as_deref() == Some(binding)
+                || known.identity.as_deref() == Some(stripped)
+                || shares::match_share_key(core, &known.path, binding).is_some()
+                || shares::match_share_key(core, &known.path, stripped).is_some()
+            {
+                return Some(folder);
+            }
+        }
+        if !fed.peer_project_scope.is_empty() {
+            let scope = fed.peer_project_scope.as_str();
+            let stripped = scope
+                .strip_prefix("proj:")
+                .or_else(|| scope.strip_prefix("repo:"))
+                .unwrap_or(scope);
+            if known.id == scope
+                || known.id == stripped
+                || known.identity.as_deref() == Some(scope)
+                || known.identity.as_deref() == Some(stripped)
+                || shares::match_share_key(core, &known.path, scope).is_some()
+                || shares::match_share_key(core, &known.path, stripped).is_some()
+            {
+                return Some(folder);
+            }
+        }
+    }
+    None
+}
+
+/// Syncs the host's federation cache, raises revocation floors, and binds matching local projects.
+pub(crate) fn sync_federations(core: &Core, list: Option<FederationList>) -> bool {
+    let incoming = list.map(|l| l.federations).unwrap_or_default();
+    for fed in &incoming {
+        core.peer()
+            .a2a
+            .set_min_revocation_epoch(&fed.federation_id, fed.revocation_epoch);
+        if fed.is_active() {
+            if let Some(folder) = find_local_folder_for_federation(core, fed) {
+                if !fed.local_project_binding.is_empty() {
+                    core.peer().a2a.bind_project_uid(
+                        &fed.federation_id,
+                        &fed.local_project_binding,
+                        &folder,
+                    );
+                }
+                if !fed.peer_project_scope.is_empty() {
+                    core.peer().a2a.bind_project_uid(
+                        &fed.federation_id,
+                        &fed.peer_project_scope,
+                        &folder,
+                    );
+                }
+            }
+        }
+    }
+    let mut cached = core.peer().a2a.federations.locked();
+    if *cached == incoming {
+        return false;
+    }
+    *cached = incoming;
+    true
+}
+
+/// Hook called by `sikemux-remote` whenever `/v1/account/federations` is refreshed or
+/// `federation.changed` arrives over `/v1/live`.
+pub(crate) fn federations_heard(core: &Arc<Core>, list: Option<FederationList>) {
+    if sync_federations(core, list) {
+        peer::changed(core);
+        core.changed(What::Read(Topic::Boards));
+    }
+}
+
+/// Fail-closed verification of a `PeerTicketV2` against the cached federation state.
+pub(crate) fn verify_ticket_federation(
+    core: &Core,
+    ticket: &PeerTicketV2,
+) -> Result<Option<FederationRecord>, String> {
+    if !ticket.has_cap(CAP_A2A) {
+        return Err("peer ticket does not grant `a2a` capability".into());
+    }
+    let min_epoch = core.peer().a2a.min_revocation_epoch(ticket.scope_id());
+    if ticket.revocation_epoch < min_epoch {
+        return Err("the federation or peer ticket has been revoked".into());
+    }
+    if !ticket.is_cross_org() {
+        return Ok(None);
+    }
+    let fed_id = ticket
+        .federation_id
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "cross-org ticket is missing federationId".to_owned())?;
+    let fed =
+        core.peer().a2a.federation(fed_id).ok_or_else(|| {
+            format!("federation `{fed_id}` is unknown or not synced on this host")
+        })?;
+    if !fed.is_active() {
+        return Err(format!(
+            "federation `{fed_id}` is {} (not active)",
+            fed.status
+        ));
+    }
+    if !fed.allows_cap(CAP_A2A) {
+        return Err(format!(
+            "federation `{fed_id}` does not allow `a2a` capability"
+        ));
+    }
+    if ticket.revocation_epoch < fed.revocation_epoch {
+        return Err("federation ticket revocation epoch is stale".into());
+    }
+    if fed.local_org_id != ticket.to_org || fed.peer_org_id != ticket.from_org {
+        return Err("ticket org pair does not match cached federation".into());
+    }
+    let allowed_scopes: Vec<&str> = [
+        fed.peer_project_scope.as_str(),
+        fed.local_project_binding.as_str(),
+        fed.peer_project_binding.as_str(),
+    ]
+    .into_iter()
+    .filter(|s| !s.is_empty())
+    .collect();
+    if !allowed_scopes.is_empty() {
+        let scope = ticket
+            .project_scope
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "cross-org ticket is missing projectScope".to_owned())?;
+        if !allowed_scopes.contains(&scope) {
+            return Err(format!(
+                "ticket projectScope `{scope}` does not match federation scope"
+            ));
+        }
+    }
+    Ok(Some(fed))
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct FederatedPeer {
+    pub(crate) federation: FederationRecord,
+    pub(crate) org_slug: String,
+    pub(crate) host: FederationHost,
+    pub(crate) hosts: Vec<String>,
+    pub(crate) person_handle: String,
+    pub(crate) handle: String,
+    pub(crate) bound_folder: String,
+    pub(crate) project_binding: ProjectBinding,
+}
+
+fn project_binding_for_federation(
+    core: &Core,
+    fed: &FederationRecord,
+    folder: &str,
+) -> ProjectBinding {
+    if !fed.peer_project_scope.is_empty() {
+        if let Some(hash) = fed.peer_project_scope.strip_prefix("repo:") {
+            return ProjectBinding::RepoHash(hash.to_owned());
+        }
+        if shares::match_share_key(core, Path::new(folder), &fed.peer_project_scope).is_some() {
+            return ProjectBinding::RepoHash(fed.peer_project_scope.clone());
+        }
+        return ProjectBinding::ProjectUid(fed.peer_project_scope.clone());
+    }
+    if !fed.local_project_binding.is_empty() {
+        if let Some(hash) = fed.local_project_binding.strip_prefix("repo:") {
+            return ProjectBinding::RepoHash(hash.to_owned());
+        }
+        if shares::match_share_key(core, Path::new(folder), &fed.local_project_binding).is_some() {
+            return ProjectBinding::RepoHash(fed.local_project_binding.clone());
+        }
+        return ProjectBinding::ProjectUid(fed.local_project_binding.clone());
+    }
+    if let Some(key) = shares::share_keys(core, Path::new(folder))
+        .into_iter()
+        .next()
+    {
+        return ProjectBinding::RepoHash(key);
+    }
+    ProjectBinding::ProjectUid(
+        fed.local_project_id
+            .clone()
+            .unwrap_or_else(|| fed.federation_id.clone()),
+    )
+}
+
+fn peer_first_name(name: &str) -> &str {
+    name.split_whitespace()
+        .next()
+        .filter(|part| !part.is_empty())
+        .unwrap_or(name)
+}
+
+fn preferred_peer_handle(hosts: &[FederationHost], host: &FederationHost) -> String {
+    let name = if host.member_name.trim().is_empty() {
+        host.member_id.as_str()
+    } else {
+        host.member_name.trim()
+    };
+    let first = peer_first_name(name);
+    let same_first = hosts.iter().any(|other| {
+        other.member_id != host.member_id
+            && peer_first_name(other.member_name.trim()).eq_ignore_ascii_case(first)
+    });
+    if !same_first {
+        return first.to_owned();
+    }
+    let same_full = hosts.iter().any(|other| {
+        other.member_id != host.member_id && other.member_name.trim().eq_ignore_ascii_case(name)
+    });
+    if !same_full {
+        return name.to_owned();
+    }
+    host.member_id.clone()
+}
+
+/// Lists active cross-org federations bound to `folder` (or across all folders when `None`).
+pub(crate) fn federated_peers_for_folder(core: &Core, folder: Option<&str>) -> Vec<FederatedPeer> {
+    let federations = core.peer().a2a.federations();
+    let mut out = Vec::new();
+    for fed in federations {
+        if !fed.is_active() || !fed.allows_cap(CAP_A2A) {
+            continue;
+        }
+        let Some(bound_folder) = find_local_folder_for_federation(core, &fed) else {
+            continue;
+        };
+        if folder.is_some_and(|want| want != bound_folder) {
+            continue;
+        }
+        if shares::paused(core, &bound_folder) {
+            continue;
+        }
+        let slug = org_slug(if fed.peer_org_name.trim().is_empty() {
+            &fed.peer_org_id
+        } else {
+            &fed.peer_org_name
+        });
+        let binding = project_binding_for_federation(core, &fed, &bound_folder);
+
+        // Group peer hosts by memberId, ordering online hosts first.
+        let mut by_member: BTreeMap<String, Vec<FederationHost>> = BTreeMap::new();
+        for host in &fed.peer_hosts {
+            if host.host_key.trim().is_empty() || host.member_id.trim().is_empty() {
+                continue;
+            }
+            by_member
+                .entry(host.member_id.clone())
+                .or_default()
+                .push(host.clone());
+        }
+        let distinct_hosts: Vec<FederationHost> = by_member
+            .values()
+            .filter_map(|list| {
+                list.iter()
+                    .find(|h| h.online)
+                    .or_else(|| list.first())
+                    .cloned()
+            })
+            .collect();
+        for (member_id, mut list) in by_member {
+            list.sort_by(|a, b| b.online.cmp(&a.online).then(a.host_key.cmp(&b.host_key)));
+            let Some(primary) = list.first().cloned() else {
+                continue;
+            };
+            let host_keys: Vec<String> = list.into_iter().map(|h| h.host_key).collect();
+            let person_handle = preferred_peer_handle(&distinct_hosts, &primary);
+            let handle = format!("{slug}/{person_handle}#@Chief");
+            let _ = member_id;
+            out.push(FederatedPeer {
+                federation: fed.clone(),
+                org_slug: slug.clone(),
+                host: primary,
+                hosts: host_keys,
+                person_handle,
+                handle,
+                bound_folder: bound_folder.clone(),
+                project_binding: binding.clone(),
+            });
+        }
+    }
+    out.sort_by(|a, b| {
+        b.host
+            .online
+            .cmp(&a.host.online)
+            .then_with(|| a.handle.to_lowercase().cmp(&b.handle.to_lowercase()))
+    });
+    out
+}
+
+/// Human-visible audit log entry recorded in the project's `agent-messages` JSONL log (no body/PII).
+pub(crate) fn record_audit_log(
+    core: &Core,
+    project: &str,
+    from: Option<String>,
+    from_name: Option<String>,
+    to: String,
+    to_name: Option<String>,
+    outcome: MessageOutcome,
+) {
+    let at = epoch_ms();
+    core.harness().mailbox.log.append(
+        project,
+        at,
+        &MessageEntry {
+            at,
+            from,
+            from_name,
+            kind: Some(MessageKind::Message),
+            to,
+            to_name,
+            outcome,
+        },
+    );
+    core.changed(What::View);
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OutboundThreadContext {
+    pub(crate) thread_id: String,
+    pub(crate) hop: u8,
+    pub(crate) turn: u8,
+    pub(crate) max_hops: u8,
+    pub(crate) max_turns: u8,
+}
+
+/// Computes `(thread_id, hop, turn)` for an outbound A2A send and enforces the non-transitive
+/// `ExternalChatTaint` reply-only guard so tainted turns can NEVER forward across orgs or peers.
+pub(crate) fn prepare_outbound_thread(
+    core: &Core,
+    caller_agent_id: &str,
+    scope_id: &str,
+    peer_member: &str,
+    is_cross_org: bool,
+    requested_thread_id: Option<&str>,
+) -> Result<OutboundThreadContext, String> {
+    let max_hops_ceiling = if is_cross_org {
+        DEFAULT_MAX_HOPS
+    } else {
+        HARD_MAX_HOPS
+    };
+    if let Some(taint) = core.space().taint().external_chat(caller_agent_id) {
+        let taint_scope = taint
+            .federation_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(taint.org_id.as_str());
+        if taint_scope != scope_id || taint.peer_member != peer_member {
+            return Err(
+                "ExternalChatTaint blocks forwarding to another peer or organization; you may only reply to the originating peer on the active thread."
+                    .into(),
+            );
+        }
+        if let Some(req) = requested_thread_id.filter(|s| !s.trim().is_empty()) {
+            if req != taint.thread_id {
+                return Err(format!(
+                    "ExternalChatTaint restricts replies to the active thread `{}`.",
+                    taint.thread_id
+                ));
+            }
+        }
+        let stored = core.peer().a2a.stored.locked();
+        let (last_hop, turns_seen, max_hops, max_turns) = stored
+            .threads
+            .get(&taint.thread_id)
+            .map(|thread| {
+                if thread.state != ThreadState::Active {
+                    return Err(format!(
+                        "A2A thread `{}` is {:?}",
+                        thread.thread_id, thread.state
+                    ));
+                }
+                Ok((
+                    thread.last_hop.max(1),
+                    thread.turns_seen,
+                    thread.max_hops.clamp(1, max_hops_ceiling),
+                    thread.max_turns.clamp(1, HARD_MAX_TURNS),
+                ))
+            })
+            .transpose()?
+            .unwrap_or((1, 1, max_hops_ceiling, DEFAULT_MAX_TURNS));
+        let next_hop = last_hop.saturating_add(1);
+        if next_hop > max_hops {
+            return Err(format!(
+                "A2A hop cap reached ({next_hop} > {max_hops}); escalate to the person instead of replying again."
+            ));
+        }
+        let next_turn = turns_seen.saturating_add(1);
+        if next_turn > max_turns {
+            return Err(format!(
+                "A2A turn cap reached ({next_turn} > {max_turns}); escalate to the person instead of replying again."
+            ));
+        }
+        return Ok(OutboundThreadContext {
+            thread_id: taint.thread_id,
+            hop: next_hop,
+            turn: next_turn,
+            max_hops,
+            max_turns,
+        });
+    }
+
+    let thread_id = requested_thread_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("a2a-{}", uuid::Uuid::now_v7()));
+    let stored = core.peer().a2a.stored.locked();
+    if let Some(thread) = stored.threads.get(&thread_id) {
+        if thread.scope_id != scope_id || thread.peer_member != peer_member {
+            return Err("thread belongs to a different peer or scope".into());
+        }
+        if thread.state != ThreadState::Active {
+            return Err(format!(
+                "A2A thread `{thread_id}` is {:?}; start a new thread or ask the person.",
+                thread.state
+            ));
+        }
+        let next_turn = thread.turns_seen.saturating_add(1);
+        if next_turn > thread.max_turns {
+            return Err(format!(
+                "A2A turn cap reached ({next_turn} > {}); escalate to the person.",
+                thread.max_turns
+            ));
+        }
+        return Ok(OutboundThreadContext {
+            thread_id,
+            hop: 1,
+            turn: next_turn,
+            max_hops: thread.max_hops.clamp(1, max_hops_ceiling),
+            max_turns: thread.max_turns.clamp(1, HARD_MAX_TURNS),
+        });
+    }
+    Ok(OutboundThreadContext {
+        thread_id,
+        hop: 1,
+        turn: 1,
+        max_hops: max_hops_ceiling,
+        max_turns: DEFAULT_MAX_TURNS,
+    })
+}
+
+/// Records a completed outbound A2A send into thread state and the human-visible audit log.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_outbound_sent(
+    core: &Core,
+    bound_folder: &str,
+    scope_id: &str,
+    to_org: &str,
+    federation_id: Option<&str>,
+    peer_member: &str,
+    peer_label: &str,
+    msg: &PeerAgentMessage,
+    from_agent_id: &str,
+    from_agent_name: Option<String>,
+    outcome: MessageOutcome,
+) {
+    let now = epoch_ms();
+    {
+        let mut stored = core.peer().a2a.stored.locked();
+        let entry = stored
+            .threads
+            .entry(msg.thread_id.clone())
+            .or_insert_with(|| PeerThreadRecord {
+                thread_id: msg.thread_id.clone(),
+                scope_id: scope_id.to_owned(),
+                org_id: to_org.to_owned(),
+                federation_id: federation_id.map(str::to_owned),
+                peer_member: peer_member.to_owned(),
+                project_scope: msg.project.scope_key().to_owned(),
+                bound_folder: bound_folder.to_owned(),
+                turns_seen: 0,
+                last_hop: 0,
+                max_turns: msg.max_turns.unwrap_or(DEFAULT_MAX_TURNS),
+                max_hops: msg.max_hops.unwrap_or(DEFAULT_MAX_HOPS),
+                state: ThreadState::Active,
+                seen_message_ids: VecDeque::new(),
+                recent_hashes: VecDeque::new(),
+                updated_at: now,
+            });
+        entry.turns_seen = entry.turns_seen.max(msg.turn);
+        entry.last_hop = msg.hop;
+        entry.updated_at = now;
+        core.peer().a2a.file.save_soon(&*stored);
+    }
+    record_audit_log(
+        core,
+        bound_folder,
+        Some(from_agent_id.to_owned()),
+        from_agent_name,
+        format!("a2a:{scope_id}:{peer_member}"),
+        Some(peer_label.to_owned()),
+        outcome,
+    );
+}
+
+/// Arms pull-only queue draining when the local person writes to `@Chief`.
+pub(crate) fn arm_pull_drain(core: &Core, agent_id: &str) {
+    if crate::server::chief::is_chief(core, agent_id)
+        || core
+            .names()
+            .name(agent_id)
+            .is_some_and(|name| name.eq_ignore_ascii_case("chief"))
+    {
+        core.peer().a2a.arm_pull_drain_for(agent_id);
+    }
+}
+
+/// Releases active external A2A turn slots and drains one queued pull-only message after a
+/// human-driven `@Chief` turn finishes cleanly.
+pub(crate) fn on_agent_turn_ended(core: &Core, agent_id: &str, ending: &Ending) {
+    if let Some(thread_id) = core.peer().a2a.take_agent_external_turn(agent_id) {
+        core.peer().a2a.release_external_turn(&thread_id);
+    }
+    if matches!(ending, Ending::Finished) && core.peer().a2a.take_pull_drain_armed(agent_id) {
+        if let Some(core_arc) = core.arc() {
+            let agent_id = agent_id.to_owned();
+            tokio::spawn(async move {
+                let _ = drain_next_pull_message(&core_arc, &agent_id).await;
+            });
+        }
+    }
+}
+
+/// Delivers the next queued `pull_only` message for `agent_id`'s project, strictly without waking
+/// an asleep agent and always attaching `ExternalChatTaint` before delivery.
+pub(crate) async fn drain_next_pull_message(
+    core: &Arc<Core>,
+    agent_id: &str,
+) -> Result<bool, String> {
+    if swarm_safety::is_a2a_blocked(core) {
+        return Ok(false);
+    }
+    let Some(target) = roster::listed(core).into_iter().find(|agent| {
+        agent.agent_id == agent_id && matches!(agent.reach, Reach::Chat | Reach::Terminal)
+    }) else {
+        return Ok(false);
+    };
+    let now = epoch_ms();
+    loop {
+        let Some(item) = core.peer().a2a.pop_pull_message_for(&target.project) else {
+            return Ok(false);
+        };
+        // Re-check trust & federation status before delivering a queued pull-only message.
+        let allowed = matches!(
+            core.harness()
+                .mailbox
+                .asks
+                .teammates
+                .a2a_trust(&item.scope_id, &item.peer_member),
+            A2ATrustState::Allowed { .. }
+        );
+        if !allowed {
+            continue;
+        }
+        if item.is_cross_org {
+            let fed_ok = item
+                .federation_id
+                .as_deref()
+                .and_then(|id| core.peer().a2a.federation(id))
+                .is_some_and(|fed| fed.is_active() && fed.allows_cap(CAP_A2A));
+            if !fed_ok {
+                continue;
+            }
+        }
+        if !core
+            .peer()
+            .a2a
+            .try_reserve_external_turn(&item.thread_id, now)
+        {
+            core.peer().a2a.requeue_pull_front(item);
+            return Ok(false);
+        }
+        core.peer()
+            .a2a
+            .note_agent_external_turn(&target.agent_id, &item.thread_id);
+        core.space().taint().mark_external_chat(
+            &target.agent_id,
+            ExternalChatTaint {
+                scope: if item.is_cross_org {
+                    ExternalTaintScope::Federated
+                } else {
+                    ExternalTaintScope::SameOrg
+                },
+                org_id: item.org_id.clone(),
+                federation_id: item.federation_id.clone(),
+                project_scope: item.project_scope.clone(),
+                bound_folder: item.bound_folder.clone(),
+                thread_id: item.thread_id.clone(),
+                peer_member: item.peer_member.clone(),
+                marked_at: now,
+            },
+        );
+        match messages::deliver_external_a2a(core, &target, item.wrapped_xml.clone()).await {
+            Ok(_) => {
+                let peer_name = if item.from_member_name.is_empty() {
+                    item.peer_member.clone()
+                } else {
+                    format!("@{} ({})", item.from_agent, item.from_member_name)
+                };
+                record_audit_log(
+                    core,
+                    &item.bound_folder,
+                    Some(format!("a2a:{}:{}", item.scope_id, item.peer_member)),
+                    Some(peer_name),
+                    target.agent_id.clone(),
+                    target.name.clone(),
+                    MessageOutcome::Delivered,
+                );
+                return Ok(true);
+            }
+            Err(reason) => {
+                core.peer().a2a.release_external_turn(&item.thread_id);
+                core.peer().a2a.requeue_pull_front(item);
+                return Err(reason);
+            }
+        }
     }
 }
 
@@ -433,8 +1236,17 @@ fn ack(
 fn resolve_bound_folder(
     core: &Core,
     ticket: &PeerTicketV2,
+    federation: Option<&FederationRecord>,
     binding: &ProjectBinding,
 ) -> Result<String, String> {
+    if let Some(fed) = federation {
+        if let Some(folder) = find_local_folder_for_federation(core, fed) {
+            if shares::paused(core, &folder) {
+                return Err("sharing is paused for this project".into());
+            }
+            return Ok(folder);
+        }
+    }
     let scope_id = ticket.scope_id();
     match binding {
         ProjectBinding::RepoHash(hash) => {
@@ -573,15 +1385,17 @@ pub(crate) async fn handle_agent_message(
             Some(60),
         );
     }
-    if !ticket.has_cap(CAP_A2A) {
-        return ack(
-            id,
-            message_id,
-            AgentDeliveryStatus::Rejected,
-            Some("peer ticket does not grant `a2a` capability".into()),
-            None,
-        );
-    }
+    let federation = match verify_ticket_federation(core, ticket) {
+        Ok(fed) => fed,
+        Err(reason) => {
+            let status = if reason.contains("revoked") || reason.contains("stale") {
+                AgentDeliveryStatus::Revoked
+            } else {
+                AgentDeliveryStatus::Rejected
+            };
+            return ack(id, message_id, status, Some(reason), None);
+        }
+    };
     if msg.from_org != ticket.from_org
         || msg.from_member != ticket.member
         || msg.federation_id != ticket.federation_id
@@ -606,7 +1420,13 @@ pub(crate) async fn handle_agent_message(
         );
     }
     if let Some(scope) = ticket.project_scope.as_deref().filter(|s| !s.is_empty()) {
-        if scope != msg.project.scope_key() {
+        let msg_scope = msg.project.scope_key();
+        let matches_scope = scope == msg_scope
+            || scope
+                .strip_prefix("repo:")
+                .or_else(|| scope.strip_prefix("proj:"))
+                .is_some_and(|stripped| stripped == msg_scope);
+        if !matches_scope {
             return ack(
                 id,
                 message_id,
@@ -617,7 +1437,7 @@ pub(crate) async fn handle_agent_message(
         }
     }
 
-    let bound_folder = match resolve_bound_folder(core, ticket, &msg.project) {
+    let bound_folder = match resolve_bound_folder(core, ticket, federation.as_ref(), &msg.project) {
         Ok(folder) => folder,
         Err(reason) => {
             return ack(
@@ -760,6 +1580,7 @@ pub(crate) async fn handle_agent_message(
                 project_scope: msg.project.scope_key().to_owned(),
                 bound_folder: bound_folder.clone(),
                 turns_seen: 0,
+                last_hop: 0,
                 max_turns: effective_max_turns,
                 max_hops: effective_max_hops,
                 state: ThreadState::Active,
@@ -900,19 +1721,28 @@ pub(crate) async fn handle_agent_message(
         }
     };
 
+    let peer_display = format!("@{} ({})", msg.from_agent, ticket.member_name);
+
     if pull_only {
         let mut stored = core.peer().a2a.stored.locked();
         if let Some(thread) = stored.threads.get_mut(&msg.thread_id) {
             thread.turns_seen = next_turn;
+            thread.last_hop = claimed_hop;
             thread.updated_at = now;
             record_seen(thread, &message_id, now, fingerprint);
         }
         stored.pull_queue.push(PendingPullMessage {
             message_id: message_id.clone(),
             thread_id: msg.thread_id.clone(),
-            scope_id,
+            scope_id: scope_id.clone(),
+            org_id: ticket.from_org.clone(),
+            federation_id: ticket.federation_id.clone(),
+            project_scope: msg.project.scope_key().to_owned(),
+            is_cross_org,
             peer_member: ticket.member.clone(),
-            bound_folder,
+            from_member_name: ticket.member_name.clone(),
+            from_agent: msg.from_agent.clone(),
+            bound_folder: bound_folder.clone(),
             wrapped_xml,
             received_at: now,
         });
@@ -921,6 +1751,16 @@ pub(crate) async fn handle_agent_message(
             stored.pull_queue.drain(..extra);
         }
         core.peer().a2a.file.save_soon(&*stored);
+        drop(stored);
+        record_audit_log(
+            core,
+            &bound_folder,
+            Some(format!("a2a:{scope_id}:{}", ticket.member)),
+            Some(peer_display),
+            "pull-queue".to_owned(),
+            Some("@Chief (pull-only)".to_owned()),
+            MessageOutcome::Waiting,
+        );
         return ack(
             id,
             message_id,
@@ -942,6 +1782,21 @@ pub(crate) async fn handle_agent_message(
             Some("hourly A2A wake limit reached for this peer".into()),
             Some(retry_after),
         );
+    }
+    if let Some(max_daily) = federation.as_ref().and_then(|fed| fed.max_daily_wakes) {
+        if let Err(retry_after) =
+            core.peer()
+                .a2a
+                .check_and_record_daily_wake(&scope_id, &ticket.member, max_daily, now)
+        {
+            return ack(
+                id,
+                message_id,
+                AgentDeliveryStatus::RateLimited,
+                Some("federation daily A2A wake limit reached".into()),
+                Some(retry_after),
+            );
+        }
     }
     if !core
         .peer()
@@ -969,6 +1824,9 @@ pub(crate) async fn handle_agent_message(
             None,
         );
     };
+    core.peer()
+        .a2a
+        .note_agent_external_turn(&target.agent_id, &msg.thread_id);
     // Attach mechanical ExternalChatTaint BEFORE delivering text so the receiving turn cannot
     // execute any Vault, personal memory, cross-project, or Production/external tool call.
     core.space().taint().mark_external_chat(
@@ -994,10 +1852,21 @@ pub(crate) async fn handle_agent_message(
             let mut stored = core.peer().a2a.stored.locked();
             if let Some(thread) = stored.threads.get_mut(&msg.thread_id) {
                 thread.turns_seen = next_turn;
+                thread.last_hop = claimed_hop;
                 thread.updated_at = now;
                 record_seen(thread, &message_id, now, fingerprint);
             }
             core.peer().a2a.file.save_soon(&*stored);
+            drop(stored);
+            record_audit_log(
+                core,
+                &bound_folder,
+                Some(format!("a2a:{scope_id}:{}", ticket.member)),
+                Some(peer_display),
+                target.agent_id.clone(),
+                target.name.clone(),
+                MessageOutcome::Delivered,
+            );
             ack(id, message_id, AgentDeliveryStatus::Delivered, None, None)
         }
         Err(reason) => {
@@ -1031,11 +1900,11 @@ pub(crate) fn handle_agent_thread_control(
     id: u64,
     control: PeerThreadControl,
 ) -> PeerHear {
-    if !ticket.has_cap(CAP_A2A) {
+    if let Err(reason) = verify_ticket_federation(core, ticket) {
         return PeerHear::Ack {
             id,
             ok: false,
-            reason: Some("peer ticket does not grant `a2a` capability".into()),
+            reason: Some(reason),
         };
     }
     let scope_id = ticket.scope_id();
@@ -1075,7 +1944,6 @@ pub(crate) fn handle_agent_thread_control(
 /// Unseals an offline E2EE 72h dead-drop envelope fetched from `sikemux-ee`, verifies its
 /// embedded `PeerTicketV2` with offline grace + revocation floor, and routes it through the
 /// same 3-gate + `ChatTaint` pipeline as live P2P frames.
-#[allow(dead_code)]
 pub(crate) async fn ingest_dead_drop_envelope(
     core: &Arc<Core>,
     server: &crate::server::registry::ServerContext,
@@ -1086,7 +1954,16 @@ pub(crate) async fn ingest_dead_drop_envelope(
         .remote
         .host_key()
         .ok_or_else(|| "host key unavailable for dead-drop decryption".to_owned())?;
-    let payload = sikemux_remote::server::dead_drop::open_dead_drop(&host_key, envelope, now_ms)?;
+    let mut payload =
+        sikemux_remote::server::dead_drop::open_dead_drop(&host_key, envelope, now_ms)?;
+    if payload.ticket.scope_id() != envelope.scope_id {
+        return Err("dead-drop envelope scopeId does not match signed ticket".into());
+    }
+    if payload.message.message_id != envelope.message_id
+        || payload.message.thread_id != envelope.thread_id
+    {
+        return Err("dead-drop envelope metadata does not match decrypted payload".into());
+    }
     let min_epoch = core.peer().a2a.min_revocation_epoch(&envelope.scope_id);
     server
         .remote
@@ -1097,6 +1974,11 @@ pub(crate) async fn ingest_dead_drop_envelope(
             MAX_DEAD_DROP_TTL_SECS,
         )
         .map_err(|refusal| format!("dead-drop ticket refused: {}", refusal.reason()))?;
+    payload.ticket.to_org = server.canonical_org_id(&payload.ticket.to_org);
+    if !payload.ticket.is_cross_org() {
+        payload.ticket.from_org = server.canonical_org_id(&payload.ticket.from_org);
+        payload.message.from_org = payload.ticket.from_org.clone();
+    }
     Ok(handle_agent_message(
         core,
         &payload.ticket,
@@ -1105,6 +1987,106 @@ pub(crate) async fn ingest_dead_drop_envelope(
         payload.message,
     )
     .await)
+}
+
+/// Signal hook called by `sikemux-remote` when `dead_drop.ready` arrives on `/v1/live` or on
+/// `Link::Live` reconnect. Serializes pulls per server and reruns once if woken mid-pull.
+pub(crate) fn dead_drop_ready(core: &Arc<Core>, server_id: ServerId) {
+    {
+        let mut pulling = core.peer().a2a.pulling.locked();
+        let entry = pulling.entry(server_id.clone()).or_default();
+        if entry.running {
+            entry.rerun = true;
+            return;
+        }
+        entry.running = true;
+        entry.rerun = false;
+    }
+    let core = core.clone();
+    tokio::spawn(async move {
+        loop {
+            pull_dead_drops_once(&core, &server_id).await;
+            let mut pulling = core.peer().a2a.pulling.locked();
+            if let Some(entry) = pulling.get_mut(&server_id) {
+                if entry.rerun {
+                    entry.rerun = false;
+                    continue;
+                }
+                entry.running = false;
+            }
+            break;
+        }
+    });
+}
+
+/// Pulls pending E2EE dead-drops across every signed-in server (periodic fallback & post-trust).
+pub(crate) async fn pull_dead_drops_all(core: &Arc<Core>) {
+    for server in core.servers().list() {
+        if server.remote.owner().is_some() {
+            dead_drop_ready(core, server.server_id.clone());
+        }
+    }
+}
+
+async fn pull_dead_drops_once(core: &Arc<Core>, server_id: &ServerId) {
+    let Some(server) = core.servers().get(server_id) else {
+        return;
+    };
+    if server.remote.owner().is_none() {
+        return;
+    }
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut refreshed_federations = false;
+    for _ in 0..MAX_DEAD_DROP_PAGES {
+        let Ok(page) = federations::list_dead_drops_on(&server, DEAD_DROP_PAGE_LIMIT, None).await
+        else {
+            return;
+        };
+        if page.envelopes.is_empty() {
+            return;
+        }
+        let mut new_on_page = 0usize;
+        for envelope in page.envelopes {
+            if !seen.insert(envelope.message_id.clone()) {
+                continue;
+            }
+            new_on_page += 1;
+            let mut result = ingest_dead_drop_envelope(core, &server, &envelope, epoch_ms()).await;
+            let uncached_federation = matches!(
+                &result,
+                Ok(PeerHear::AgentMessageAck {
+                    status: AgentDeliveryStatus::Rejected,
+                    reason: Some(reason),
+                    ..
+                }) if reason.contains("not synced on this host")
+            );
+            if uncached_federation && !refreshed_federations {
+                refreshed_federations = true;
+                if let Some(fresh) = federations::refresh_all(core).await {
+                    federations_heard(core, Some(fresh));
+                    result = ingest_dead_drop_envelope(core, &server, &envelope, epoch_ms()).await;
+                }
+            }
+            let should_ack = match result {
+                Ok(PeerHear::AgentMessageAck { status, .. }) => matches!(
+                    status,
+                    AgentDeliveryStatus::Delivered
+                        | AgentDeliveryStatus::QueuedPullOnly
+                        | AgentDeliveryStatus::CapReached
+                        | AgentDeliveryStatus::Revoked
+                        | AgentDeliveryStatus::Rejected
+                ),
+                Ok(_) => false,
+                Err(reason) => !reason.contains("host key unavailable"),
+            };
+            if should_ack {
+                let _ = federations::ack_dead_drop_on(&server, &envelope.message_id).await;
+            }
+        }
+        if !page.has_more || new_on_page == 0 {
+            return;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1202,6 +2184,42 @@ mod tests {
             max_turns,
             created_at_ms: epoch_ms(),
         }
+    }
+
+    fn seed_active_federation(
+        core: &Core,
+        federation_id: &str,
+        local_org_id: &str,
+        peer_org_id: &str,
+        project_scope: &str,
+        revocation_epoch: u64,
+    ) {
+        core.peer()
+            .a2a
+            .set_federations_for_test(vec![FederationRecord {
+                federation_id: federation_id.into(),
+                status: "active".into(),
+                allowed_caps: vec![CAP_A2A.into()],
+                revocation_epoch,
+                max_daily_wakes: None,
+                local_org_id: local_org_id.into(),
+                local_org_name: "Nodelike".into(),
+                local_project_binding: project_scope.into(),
+                local_project_id: Some(project_scope.into()),
+                local_label: "Launch Ops".into(),
+                peer_org_id: peer_org_id.into(),
+                peer_org_name: "Partner Org".into(),
+                peer_project_binding: project_scope.into(),
+                peer_project_scope: project_scope.into(),
+                peer_label: "Shared Launch".into(),
+                peer_hosts: vec![FederationHost {
+                    member_id: "member-vikas".into(),
+                    member_name: "Vikas".into(),
+                    host_key: "host-a".into(),
+                    online: true,
+                }],
+                server_id: None,
+            }]);
     }
 
     async fn setup_core_with_repo_free_project() -> (Arc<Core>, tempfile::TempDir, String, String) {
@@ -1370,6 +2388,7 @@ mod tests {
         let signing = SecretKey::from_bytes(&[7u8; 32]);
         let scope_id = "fed-launch-1";
         let project_uid = "proj:01LAUNCHOPS";
+        seed_active_federation(&core, scope_id, &to_org, "org-partner", project_uid, 1);
         core.peer()
             .a2a
             .bind_project_uid(scope_id, project_uid, &folder);
@@ -1509,6 +2528,7 @@ mod tests {
         let signing = SecretKey::from_bytes(&[9u8; 32]);
         let scope_id = "fed-caps-1";
         let project_uid = "proj:01CAPS";
+        seed_active_federation(&core, scope_id, &to_org, "org-partner", project_uid, 1);
         core.peer()
             .a2a
             .bind_project_uid(scope_id, project_uid, &folder);
@@ -1771,6 +2791,7 @@ mod tests {
         let to_host_id = recipient_host.public().to_string();
         let scope_id = "fed-deaddrop-1";
         let project_uid = "proj:01DEADDROP";
+        seed_active_federation(&core, scope_id, &to_org, "org-partner", project_uid, 3);
         core.peer()
             .a2a
             .bind_project_uid(scope_id, project_uid, &folder);
@@ -1859,5 +2880,141 @@ mod tests {
             }
         ));
         assert_eq!(core.peer().a2a.pull_queue_for(&folder).len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn verify_ticket_federation_fails_closed_on_paused_revoked_stale_epoch_and_scope() {
+        let (core, _dir, _folder, to_org) = setup_core_with_repo_free_project().await;
+        let signing = SecretKey::from_bytes(&[13u8; 32]);
+        let scope_id = "fed-verify-1";
+        let project_uid = "proj:01VERIFY";
+        let ticket = signed_v2_ticket(
+            &signing,
+            "org-partner",
+            &to_org,
+            Some(scope_id),
+            Some(project_uid),
+            "member-vikas",
+            "host-a",
+            "host-b",
+            2,
+        );
+
+        // 1. Uncached federation fails closed.
+        assert!(verify_ticket_federation(&core, &ticket).is_err());
+
+        // 2. Active federation with matching epoch/cap/scope passes.
+        seed_active_federation(&core, scope_id, &to_org, "org-partner", project_uid, 2);
+        assert!(verify_ticket_federation(&core, &ticket).is_ok());
+
+        // 3. Paused or revoked federation fails closed.
+        for bad_status in ["paused", "revoked", "pending"] {
+            let mut rec = core.peer().a2a.federation(scope_id).unwrap();
+            rec.status = bad_status.into();
+            core.peer().a2a.set_federations_for_test(vec![rec]);
+            assert!(
+                verify_ticket_federation(&core, &ticket).is_err(),
+                "expected status `{bad_status}` to fail closed"
+            );
+        }
+
+        // 4. Stale revocation_epoch fails closed.
+        seed_active_federation(&core, scope_id, &to_org, "org-partner", project_uid, 3);
+        assert!(verify_ticket_federation(&core, &ticket).is_err());
+
+        // 5. Missing `a2a` cap fails closed.
+        let mut no_a2a = core.peer().a2a.federation(scope_id).unwrap();
+        no_a2a.revocation_epoch = 2;
+        no_a2a.allowed_caps = vec!["read".into()];
+        core.peer().a2a.set_federations_for_test(vec![no_a2a]);
+        assert!(verify_ticket_federation(&core, &ticket).is_err());
+
+        // 6. Mismatched project scope fails closed.
+        seed_active_federation(&core, scope_id, &to_org, "org-partner", "proj:01OTHER", 2);
+        assert!(verify_ticket_federation(&core, &ticket).is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn prepare_outbound_thread_enforces_non_transitive_taint_and_hop_cap() {
+        let (core, _dir, folder, _to_org) = setup_core_with_repo_free_project().await;
+        let caller = "agent-chief";
+        core.space().taint().mark_external_chat(
+            caller,
+            ExternalChatTaint {
+                scope: ExternalTaintScope::Federated,
+                org_id: "org-partner".into(),
+                federation_id: Some("fed-1".into()),
+                project_scope: "proj:01LAUNCH".into(),
+                bound_folder: folder.clone(),
+                thread_id: "thread-taint-1".into(),
+                peer_member: "member-vikas".into(),
+                marked_at: epoch_ms(),
+            },
+        );
+
+        // Forwarding to another org/federation or peer is hard-blocked.
+        assert!(
+            prepare_outbound_thread(&core, caller, "fed-other", "member-vikas", true, None)
+                .is_err()
+        );
+        assert!(
+            prepare_outbound_thread(&core, caller, "fed-1", "member-other", true, None).is_err()
+        );
+
+        // Replying to the originating peer on the active thread succeeds at hop 2.
+        let reply =
+            prepare_outbound_thread(&core, caller, "fed-1", "member-vikas", true, None).unwrap();
+        assert_eq!(reply.thread_id, "thread-taint-1");
+        assert_eq!(reply.hop, 2);
+        assert_eq!(reply.max_hops, DEFAULT_MAX_HOPS);
+
+        // Once thread records last_hop = 2, another reply hits the cross-org hop cap (3 > 2).
+        {
+            let mut stored = core.peer().a2a.stored.locked();
+            stored.threads.insert(
+                "thread-taint-1".into(),
+                PeerThreadRecord {
+                    thread_id: "thread-taint-1".into(),
+                    scope_id: "fed-1".into(),
+                    org_id: "org-partner".into(),
+                    federation_id: Some("fed-1".into()),
+                    peer_member: "member-vikas".into(),
+                    project_scope: "proj:01LAUNCH".into(),
+                    bound_folder: folder.clone(),
+                    turns_seen: 2,
+                    last_hop: 2,
+                    max_turns: DEFAULT_MAX_TURNS,
+                    max_hops: DEFAULT_MAX_HOPS,
+                    state: ThreadState::Active,
+                    seen_message_ids: VecDeque::new(),
+                    recent_hashes: VecDeque::new(),
+                    updated_at: epoch_ms(),
+                },
+            );
+        }
+        assert!(
+            prepare_outbound_thread(&core, caller, "fed-1", "member-vikas", true, None).is_err()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn federated_peers_discovery_exposes_a2a_handles_without_emails() {
+        let (core, _dir, folder, to_org) = setup_core_with_repo_free_project().await;
+        let scope_id = "fed-disc-1";
+        let project_uid = "proj:01DISC";
+        seed_active_federation(&core, scope_id, &to_org, "org-partner", project_uid, 1);
+        core.peer()
+            .a2a
+            .bind_project_uid(scope_id, project_uid, &folder);
+
+        let peers = federated_peers_for_folder(&core, Some(&folder));
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].handle, "partner-org/Vikas#@Chief");
+
+        let (compact, hint) =
+            crate::server::peer::federated_peers_summary(&core, Some(&folder), false).unwrap();
+        let line = compact.as_array().unwrap()[0].as_str().unwrap();
+        assert!(line.contains("partner-org/Vikas#@Chief"), "{line}");
+        assert!(hint.contains("partner-org/Vikas#@Chief"), "{hint}");
     }
 }
