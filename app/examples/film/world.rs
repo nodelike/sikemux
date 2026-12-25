@@ -88,7 +88,7 @@ impl World {
         stand_in(
             "agy",
             format!(
-                "#!/bin/sh\n[ \"$1\" = models ] && exec printf '{listed}'\n[ \"$2\" = /usage ] && exec cat '{}'\n[ -e '{}' ] && sleep \"$(cat '{}')\"\nFAKE_ACP_MODELS='{offered}' exec '{}' \"$@\"\n",
+                "#!/bin/sh\n{AGY_FILE_STORE}[ \"$1\" = models ] && exec printf '{listed}'\n[ \"$2\" = /usage ] && exec cat '{}'\n[ -e '{}' ] && sleep \"$(cat '{}')\"\nFAKE_ACP_MODELS='{offered}' exec '{}' \"$@\"\n",
                 agy_usage.display(),
                 slow.display(),
                 slow.display(),
@@ -539,6 +539,30 @@ impl World {
         Ok(())
     }
 
+    /// Signs in one more Antigravity account, `name`, in the folder the core makes for it.
+    fn add_antigravity_account(&self, name: &str) -> anyhow::Result<()> {
+        let folder = self.call(
+            "addAgentAccount",
+            json!({ "provider": "antigravity", "name": name }),
+        )?;
+        let folder = folder
+            .as_str()
+            .ok_or_else(|| anyhow!("the core named no folder for {name}"))?;
+        let at = self.home.join(folder.trim_start_matches("~/"));
+        std::fs::write(
+            at.join("antigravity-cli/antigravity-oauth-token"),
+            "stand-in",
+        )?;
+        let profile = json!({
+            "id": format!("film-{}", name.to_lowercase().replace(' ', "-")),
+            "provider": "antigravity", "accent": "#e0663a", "name": name,
+            "executablePath": self.work.join("bin/agy"), "configPath": folder,
+        });
+        self.call("saveAgentAccount", json!({ "profile": profile }))?;
+        self.call("readAgentUsages", json!({}))?;
+        Ok(())
+    }
+
     pub(super) fn call(&self, method: &str, params: Value) -> anyhow::Result<Value> {
         Ok(self.runtime.block_on(self.client.call(method, params))?)
     }
@@ -672,6 +696,7 @@ impl World {
                 step.text(1)?.parse()?,
                 step.text(2)?.parse()?,
             )?,
+            "antigravity-account" => self.add_antigravity_account(step.text(0)?)?,
             "lead" => {
                 let chat = (self.chat.clone()).ok_or_else(|| anyhow!("open a chat first"))?;
                 let lead = (self.named.get(step.text(0)?).cloned())
@@ -1148,6 +1173,13 @@ fn stand_in(bin: &Path, name: &str, script: &str) -> anyhow::Result<()> {
     std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
     Ok(())
 }
+
+/// Says in agy's own log, as it does for an added account, that the sign-in is kept as a file.
+const AGY_FILE_STORE: &str = r#"if [ -n "$AGY_CLI_FORCE_FILE_TOKEN_STORAGE" ]; then
+  mkdir -p "$HOME/.gemini/antigravity-cli/log"
+  echo 'Using file-based token storage' > "$HOME/.gemini/antigravity-cli/log/film-$$.log"
+fi
+"#;
 
 /// The command that starts one of the world's cores, which finds the stand-ins in `bin` first.
 /// Folders in the person's own home leave its PATH, so the agents they installed for
