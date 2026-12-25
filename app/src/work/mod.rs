@@ -494,8 +494,7 @@ impl Page {
         );
         self.with_bench(cx, |bench, cx| {
             if let Some(id) = call {
-                bench.open_in_asks(&id, &agent, cx);
-                return bench.put_chat_beside_desk(&agent, cx);
+                return bench.open_ask(&id, cx);
             }
             if let Some(id) = task {
                 let row = (crate::task_list::of_desk(bench, &agent)).and_then(|list| {
