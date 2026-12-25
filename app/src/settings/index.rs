@@ -209,6 +209,11 @@ impl Page {
             .chain([Account, Servers, Team])
             .chain(FOOT)
     }
+
+    /// The page called `name`, as the list on the left shows it.
+    pub fn named(name: &str) -> Option<Page> {
+        Page::all().find(|page| page.name().eq_ignore_ascii_case(name))
+    }
 }
 
 /// One place in settings a search can take the person to: a section, or a
