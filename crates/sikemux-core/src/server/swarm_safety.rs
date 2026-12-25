@@ -57,6 +57,8 @@ const ROLLING_WINDOW_MS: u64 = 15 * 60 * 1000;
 const ROLLING_WINDOW_SECS: u64 = ROLLING_WINDOW_MS / 1000;
 /// Damping floor so a tiny burst over 1-2 seconds doesn't spike $/hr to absurd values.
 const MIN_BURN_ELAPSED_MS: u64 = 60 * 1000;
+/// Quantize summary burn-rate evaluation so DeviceView byte deduplication isn't busted every tick.
+const SUMMARY_BURN_BUCKET_MS: u64 = 15 * 1000;
 const MAX_SPEND_EVENTS: usize = 4096;
 const MAX_QUEUED_SPAWNS: usize = 64;
 const MAX_RECENT_MESSAGES: usize = 32;
@@ -2157,7 +2159,8 @@ fn normalize_relative_path(raw: &str, checkout_root: Option<&str>, project: &str
 
 fn build_summary_locked(core: &Core, state: &mut State, now: u64) -> SwarmSafetySummary {
     let eval = evaluate(core, state);
-    let (_, _, burn_rate_usd_per_hour) = spend_window_rate_locked(state, now);
+    let bucket_now = (now / SUMMARY_BURN_BUCKET_MS) * SUMMARY_BURN_BUCKET_MS;
+    let (_, _, burn_rate_usd_per_hour) = spend_window_rate_locked(state, bucket_now);
     SwarmSafetySummary {
         frozen: state.frozen,
         freeze_reason: state.freeze_reason,

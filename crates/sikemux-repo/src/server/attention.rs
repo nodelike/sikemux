@@ -697,8 +697,9 @@ pub fn next_deck_window_ms(
     let mut windows: Vec<u16> = policy.deck_windows_min.iter().map(|&m| m % 1440).collect();
     windows.sort_unstable();
     windows.dedup();
-    let (cur_min, sec_into_day) = local_day_offset(from_ms);
-    let midnight_ms = from_ms.saturating_sub(sec_into_day.saturating_mul(1000));
+    let from_sec_ms = (from_ms / 1000) * 1000;
+    let (cur_min, sec_into_day) = local_day_offset(from_sec_ms);
+    let midnight_ms = from_sec_ms.saturating_sub(sec_into_day.saturating_mul(1000));
     if !force_tomorrow {
         if let Some(&next) = windows.iter().find(|&&w| w > cur_min) {
             return Some(midnight_ms.saturating_add(u64::from(next) * 60_000));
@@ -709,8 +710,9 @@ pub fn next_deck_window_ms(
 }
 
 pub fn local_midnight_ms(now_ms: u64) -> u64 {
-    let (_, sec_into_day) = local_day_offset(now_ms);
-    now_ms.saturating_sub(sec_into_day.saturating_mul(1000))
+    let now_sec_ms = (now_ms / 1000) * 1000;
+    let (_, sec_into_day) = local_day_offset(now_sec_ms);
+    now_sec_ms.saturating_sub(sec_into_day.saturating_mul(1000))
 }
 
 fn local_day_offset(epoch_ms: u64) -> (u16, u64) {

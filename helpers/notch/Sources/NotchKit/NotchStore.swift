@@ -11,8 +11,18 @@ final class NotchStore {
         let count: Int
     }
 
+    struct ClosedFace: Identifiable, Equatable {
+        let id: String
+        let face: AgentFace?
+        let provider: String
+        let mark: Mark
+    }
+
     @ObservationIgnored private(set) var view = DeviceView.empty
     private(set) var entries: [Entry] = []
+    /// Narrow slice for the closed left wing so streaming updates to other rows skip re-rendering it.
+    private(set) var closedFaces: [ClosedFace] = []
+    private(set) var entryCount = 0
     private(set) var rollups: [RollupCount] = []
     private(set) var faceMotion = true
     private(set) var busy: String?
@@ -61,6 +71,9 @@ final class NotchStore {
     @ObservationIgnored var onPeek: ((Peek) -> Void)?
     @ObservationIgnored var onSettings: (() -> Void)?
     @ObservationIgnored var onView: (() -> Void)?
+    @ObservationIgnored var onEntriesChanged: (([Entry]) -> Void)?
+    @ObservationIgnored var onCallsChanged: (([String]) -> Void)?
+    @ObservationIgnored var onDevicesChanged: (([PendingDevice]) -> Void)?
 
     enum Peek: Equatable {
         case ask(String)
@@ -200,7 +213,7 @@ final class NotchStore {
     }
 
     func apply(_ view: DeviceView) {
-        if heard && Self.sameContent(view, self.view) {
+        if heard && DeviceView.sameNotchContent(view, self.view) {
             self.view = view
             return
         }
@@ -210,10 +223,14 @@ final class NotchStore {
         Theme.worn.wear(view.workspace.palette)
 
         let nextEntries = view.entries(questions)
+        let nextClosedFaces = Self.computeClosedFaces(nextEntries)
+        let nextEntryCount = nextEntries.count
         let nextCalls = Self.openCalls(view)
         let nextRollups = Self.computeRollups(entries: nextEntries, calls: nextCalls, view: view)
         let openIds = Set(nextCalls.map(\.id))
         let entriesChanged = nextEntries != entries
+        let closedFacesChanged = nextClosedFaces != closedFaces
+        let entryCountChanged = nextEntryCount != entryCount
         let callsChanged = nextCalls != calls
         let rollupsChanged = nextRollups != rollups
         let draftsChanged = openIds != Set(drafts.keys)
@@ -221,6 +238,8 @@ final class NotchStore {
         if entriesChanged || callsChanged || rollupsChanged || draftsChanged || voiceCallChanged {
             withAnimation(Motion.open) {
                 if entriesChanged { entries = nextEntries }
+                if closedFacesChanged { closedFaces = nextClosedFaces }
+                if entryCountChanged { entryCount = nextEntryCount }
                 if callsChanged { calls = nextCalls }
                 if rollupsChanged { rollups = nextRollups }
                 if draftsChanged {
@@ -235,6 +254,8 @@ final class NotchStore {
         if launchers != view.workspace.launchers { launchers = view.workspace.launchers }
 
         syncSeenCalls(openIds: openIds)
+        if entriesChanged { onEntriesChanged?(entries) }
+        if callsChanged { onCallsChanged?(calls.map(\.id)) }
         if entriesChanged || callsChanged || voiceCallChanged { onView?() }
         if !Set(view.inbox.items.compactMap(\.questionId)).isSubset(of: questions.map(\.id)) { readQuestions() }
         defer { heard = true }
@@ -244,14 +265,8 @@ final class NotchStore {
         }
     }
 
-    private static func sameContent(_ lhs: DeviceView, _ rhs: DeviceView) -> Bool {
-        lhs.workspace == rhs.workspace
-            && lhs.attentions == rhs.attentions
-            && lhs.inbox == rhs.inbox
-            && lhs.calls == rhs.calls
-            && lhs.faceStyle == rhs.faceStyle
-            && lhs.load == rhs.load
-            && lhs.voiceCall == rhs.voiceCall
+    private static func computeClosedFaces(_ entries: [Entry]) -> [ClosedFace] {
+        entries.prefix(3).map { ClosedFace(id: $0.id, face: $0.agent?.face, provider: $0.provider, mark: $0.mark) }
     }
 
     /// What arrived to peek at: a new call, else a new request, else a turn that ended. Only items
@@ -306,14 +321,21 @@ final class NotchStore {
         guard questions != self.questions else { return }
         self.questions = questions
         let nextEntries = view.entries(questions)
+        let nextClosedFaces = Self.computeClosedFaces(nextEntries)
+        let nextEntryCount = nextEntries.count
         let nextRollups = Self.computeRollups(entries: nextEntries, calls: calls, view: view)
         let entriesChanged = nextEntries != entries
+        let closedFacesChanged = nextClosedFaces != closedFaces
+        let entryCountChanged = nextEntryCount != entryCount
         let rollupsChanged = nextRollups != rollups
         guard entriesChanged || rollupsChanged else { return }
         withAnimation(Motion.open) {
             if entriesChanged { entries = nextEntries }
+            if closedFacesChanged { closedFaces = nextClosedFaces }
+            if entryCountChanged { entryCount = nextEntryCount }
             if rollupsChanged { rollups = nextRollups }
         }
+        if entriesChanged { onEntriesChanged?(entries) }
     }
 
     /// Unlike an agent's request, a device already waiting when the notch connects still opens the island.
@@ -322,6 +344,7 @@ final class NotchStore {
         deviceAsked = Dictionary(pending.map { ($0.id, deviceAsked[$0.id] ?? now) }, uniquingKeysWith: { first, _ in first })
         if pending != devices {
             devices = pending
+            onDevicesChanged?(devices)
             onView?()
         }
         if !fresh.isEmpty, let oldest = pending.first { onPeek?(.connect(oldest.id)) }
@@ -333,10 +356,15 @@ final class NotchStore {
         heard = false
         view = .empty
         questions = []
-        if !entries.isEmpty || !calls.isEmpty || !rollups.isEmpty || voiceCall != nil {
+        let hadEntries = !entries.isEmpty
+        let hadCalls = !calls.isEmpty
+        let hadDevices = !devices.isEmpty
+        if hadEntries || hadCalls || !rollups.isEmpty || voiceCall != nil {
             withAnimation(Motion.open) {
-                if !entries.isEmpty { entries = [] }
-                if !calls.isEmpty { calls = [] }
+                if hadEntries { entries = [] }
+                if !closedFaces.isEmpty { closedFaces = [] }
+                if entryCount != 0 { entryCount = 0 }
+                if hadCalls { calls = [] }
                 if !rollups.isEmpty { rollups = [] }
                 if voiceCall != nil { voiceCall = nil }
             }
@@ -351,8 +379,11 @@ final class NotchStore {
         inFlightSeen = []
         seenTimers.values.forEach { $0.cancel() }
         seenTimers = [:]
-        if !devices.isEmpty { devices = [] }
+        if hadDevices { devices = [] }
         if !deviceAsked.isEmpty { deviceAsked = [:] }
+        if hadEntries { onEntriesChanged?([]) }
+        if hadCalls { onCallsChanged?([]) }
+        if hadDevices { onDevicesChanged?([]) }
         onView?()
     }
 

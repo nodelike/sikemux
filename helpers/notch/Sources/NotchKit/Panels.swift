@@ -39,6 +39,7 @@ final class Panels {
     private struct PanelEntry {
         let panel: NotchPanel
         let island: IslandModel
+        var screenFrame: CGRect
         var swipe: SwipeTracker?
         let observers: [NSObjectProtocol]
     }
@@ -70,6 +71,15 @@ final class Panels {
         self.lastDisplays = store.settings.displays
         store.onPeek = { [weak self] peek in self?.peek(peek) }
         store.onView = { [weak self] in self?.applyVisibility() }
+        store.onEntriesChanged = { [weak self] entries in
+            self?.panels.values.forEach { $0.island.entriesChanged(entries) }
+        }
+        store.onCallsChanged = { [weak self] ids in
+            self?.panels.values.forEach { $0.island.callsChanged(ids) }
+        }
+        store.onDevicesChanged = { [weak self] devices in
+            self?.panels.values.forEach { $0.island.devicesChanged(devices) }
+        }
         NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
         ) { [weak self] _ in self?.scheduleRebuild() }
@@ -290,6 +300,7 @@ final class Panels {
             // An island whose screen has just gone moves first, so a draft follows the screen that shows it.
             let own = parked.count > before ? nil : parked.firstIndex { $0.id == id }
             let moved = parked.remove(at: own ?? parked.count - 1)
+            moved.entry.island.callsChanged(store.calls.map(\.id))
             panels[id] = moved.entry
             unparked.append(moved.entry.panel)
         }
@@ -300,7 +311,9 @@ final class Panels {
         for (id, screen) in wanted {
             let geometry = NotchGeometry.of(screen)
             let frame = Self.panelFrame(for: screen.frame, geometry: geometry)
-            if let entry = panels[id] {
+            if var entry = panels[id] {
+                entry.screenFrame = screen.frame
+                panels[id] = entry
                 entry.island.canvas = frame
                 if entry.island.geometry != geometry { entry.island.geometry = geometry }
                 if entry.panel.frame != frame { entry.panel.setFrame(frame, display: false) }
@@ -337,7 +350,7 @@ final class Panels {
             swipe.onPull = { [weak island] direction, travelled in island?.swipe(direction, travelled: travelled) }
             swipe.onSwipe = { [weak island] direction in island?.swiped(direction) }
             swipe.onEnd = { [weak island] in island?.swipeEnded() }
-            panels[id] = PanelEntry(panel: panel, island: island, swipe: swipe, observers: [becomeKey, resignKey])
+            panels[id] = PanelEntry(panel: panel, island: island, screenFrame: screen.frame, swipe: swipe, observers: [becomeKey, resignKey])
         }
         unparked.filter { !$0.isVisible }.forEach { $0.orderFrontRegardless() }
         pointerScreen = screens.first.flatMap(Self.displayId)
@@ -451,8 +464,8 @@ final class Panels {
     private func nearDropTargets(for mouse: NSPoint) -> [IslandModel] {
         panels.values.compactMap { entry in
             let island = entry.island
-            guard let screen = entry.panel.screen, !island.hidden, island.mode != .drop else { return nil }
-            let frame = screen.frame
+            guard !island.hidden, island.mode != .drop else { return nil }
+            let frame = entry.screenFrame
             let onScreen = mouse.x >= frame.minX && mouse.x < frame.maxX && mouse.y >= frame.minY && mouse.y <= frame.maxY
             let near = onScreen && mouse.y > frame.maxY - 140 && abs(mouse.x - island.geometry.centerX) < 420
             return near ? island : nil
@@ -485,6 +498,7 @@ final class Panels {
         case .leftMouseUp:
             dragIsFile = nil
             lastDragCheck = 0
+            guard panels.values.contains(where: { $0.island.mode == .drop }) else { return }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
                 self?.panels.values.forEach { entry in
                     if entry.island.mode == .drop {

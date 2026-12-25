@@ -21,7 +21,7 @@ struct OpenHeader: View {
             } label: {
                 HStack(spacing: 6) {
                     Text("Agents").foregroundStyle(island.tab == .inbox ? Theme.ink : Theme.inkDim)
-                    Text(verbatim: "\(store.entries.count)").foregroundStyle(island.tab == .inbox ? Theme.inkDim : Theme.inkFaint).monospacedDigit()
+                    Text(verbatim: "\(store.entryCount)").foregroundStyle(island.tab == .inbox ? Theme.inkDim : Theme.inkFaint).monospacedDigit()
                 }
                 .font(Theme.ui(12, .semibold))
                 .padding(.horizontal, 11)
@@ -75,6 +75,8 @@ struct OpenBody: View {
     let store: NotchStore
     @Bindable var island: IslandModel
     let marks: Namespace.ID
+    @Environment(\.stillMarks) private var still
+    @State private var clock = LiveClock()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -91,6 +93,9 @@ struct OpenBody: View {
             }
         }
         .padding(.top, 6)
+        .environment(\.liveClock, still ? nil : clock)
+        .onAppear { if !still { clock.start() } }
+        .onDisappear { clock.stop() }
     }
 }
 
@@ -226,28 +231,42 @@ struct BusyRow: View {
 struct CalledWave: ViewModifier {
     let calledAt: Int?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var active = false
     @State private var through: CGFloat = 1
+    @State private var clearWork: DispatchWorkItem?
 
     func body(content: Content) -> some View {
         content.overlay {
-            GeometryReader { proxy in
-                LinearGradient(
-                    colors: [Theme.ink.opacity(0), Theme.ink.opacity(0.09), Theme.ink.opacity(0)],
-                    startPoint: .leading,
-                    endPoint: .trailing
-                )
-                .frame(width: proxy.size.width * 0.6)
-                .offset(x: proxy.size.width * (through * 1.6 - 0.6))
+            if active {
+                GeometryReader { proxy in
+                    LinearGradient(
+                        colors: [Theme.ink.opacity(0), Theme.ink.opacity(0.09), Theme.ink.opacity(0)],
+                        startPoint: .leading,
+                        endPoint: .trailing
+                    )
+                    .frame(width: proxy.size.width * 0.6)
+                    .offset(x: proxy.size.width * (through * 1.6 - 0.6))
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 12))
+                .allowsHitTesting(false)
             }
-            .clipShape(RoundedRectangle(cornerRadius: 12))
-            .allowsHitTesting(false)
         }
         .onChange(of: calledAt) { _, _ in
             guard !reduceMotion else { return }
+            clearWork?.cancel()
+            active = true
             through = 0
             DispatchQueue.main.async {
                 withAnimation(.timingCurve(0.3, 0, 0.2, 1, duration: 0.7)) { through = 1 }
             }
+            let work = DispatchWorkItem { active = false }
+            clearWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.75, execute: work)
+        }
+        .onDisappear {
+            clearWork?.cancel()
+            clearWork = nil
+            active = false
         }
     }
 }

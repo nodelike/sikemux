@@ -3,9 +3,20 @@ import Foundation
 extension DeviceView {
     static let empty = DeviceView(
         workspace: Workspace(projects: [], launchers: [], palette: [:]), attentions: [],
-        inbox: Inbox(items: [], working: 0, remoteAgents: [], agents: [], rollup: nil, teamNeedsYou: nil), calls: [], now: nil,
+        inbox: Inbox(items: [], working: 0, remoteAgents: [], agents: [], rollup: nil, teamNeedsYou: nil), calls: [],
         faceStyle: FaceStyle(motion: true), load: nil, voiceCall: nil
     )
+
+    /// Compares only the fields the notch renders so raw host load jitter does not wake the UI.
+    static func sameNotchContent(_ lhs: DeviceView, _ rhs: DeviceView) -> Bool {
+        lhs.workspace == rhs.workspace
+            && lhs.attentions == rhs.attentions
+            && lhs.inbox == rhs.inbox
+            && lhs.calls == rhs.calls
+            && lhs.faceStyle == rhs.faceStyle
+            && lhs.busy == rhs.busy
+            && lhs.voiceCall == rhs.voiceCall
+    }
 }
 
 enum Mark: Hashable {
@@ -227,9 +238,16 @@ extension DeviceView {
             .filter { !listed.contains($0) && !hidden.contains($0) && seen.insert($0).inserted }
         let teamNeeds = Set(inbox.teamNeedsYou ?? [])
         let projectsById = Dictionary(workspace.projects.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let itemsByAgentId = Dictionary(
+            inbox.items.compactMap { item in item.agentId.map { ($0, item) } },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let agentsById = Dictionary(agents.map { ($0.agentId, $0) }, uniquingKeysWith: { first, _ in first })
+        let attentionsById = Dictionary(attentions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let questionsById = Dictionary(questions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let entries = (agents.map(\.agentId) + others).map { agentId in
-            let item = inbox.items.first { $0.agentId == agentId }
-            let agent = agents.first { $0.agentId == agentId }
+            let item = itemsByAgentId[agentId]
+            let agent = agentsById[agentId]
             let remote = remoteById[agentId]
             let projectId = agent?.project ?? item?.project
             let chiefHome = (agent?.chief == true) ? projectId.flatMap { projectsById[$0]?.chiefHome } : nil
@@ -239,8 +257,8 @@ extension DeviceView {
             return Entry(
                 item: item,
                 agent: agent,
-                ask: attentions.first { $0.id == item?.requestId }.map(Ask.init),
-                question: questions.first { $0.id == item?.questionId },
+                ask: item?.requestId.flatMap { attentionsById[$0] }.map(Ask.init),
+                question: item?.questionId.flatMap { questionsById[$0] },
                 host: host,
                 reachable: reachable,
                 teamNeedsYou: needsTeam
@@ -306,11 +324,13 @@ extension DeviceView {
         for (ix, lead) in parent.enumerated() {
             if let lead { children[lead].append(ix) }
         }
+        let ownUrgency = rows.map(urgencyRank)
+        let ownActivity = rows.map(activityAt)
         var rollups: [(Int, Int)?] = Array(repeating: nil, count: rows.count)
         var visiting = Array(repeating: false, count: rows.count)
         func computeRollup(_ ix: Int) -> (Int, Int) {
             if let cached = rollups[ix] { return cached }
-            let own = (urgencyRank(rows[ix]), activityAt(rows[ix]))
+            let own = (ownUrgency[ix], ownActivity[ix])
             if visiting[ix] { return own }
             visiting[ix] = true
             var best = own
@@ -329,8 +349,8 @@ extension DeviceView {
             let b = rollups[rhs] ?? (3, 0)
             if a.1 != b.1 { return a.1 > b.1 }
             if a.0 != b.0 { return a.0 < b.0 }
-            let ownA = activityAt(rows[lhs])
-            let ownB = activityAt(rows[rhs])
+            let ownA = ownActivity[lhs]
+            let ownB = ownActivity[rhs]
             if ownA != ownB { return ownA > ownB }
             return lhs < rhs
         }
