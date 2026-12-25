@@ -195,11 +195,10 @@ pub fn shown<'a>(
 }
 
 pub fn recent_projects(saved: &Saved) -> Vec<String> {
-    saved
-        .projects
-        .iter()
+    (saved.projects.iter().map(|project| &project.path))
+        .chain(saved.merged.iter().map(|merged| &merged.from))
         .take(saved_chats::MAX_PROJECTS)
-        .map(|project| project.path.to_string_lossy().into_owned())
+        .map(|folder| folder.to_string_lossy().into_owned())
         .collect()
 }
 
@@ -286,7 +285,7 @@ pub async fn recents(core: Arc<Core>) {
         let requests = core.workspaces().recent_requests();
         crate::sessions::said::heed(core.workspaces().chat_accounts());
         let pins = core.workspaces().pinned_away();
-        let projects = core.workspaces().project_paths();
+        let projects = core.workspaces().chat_folders();
         let found = blocking(move || {
             let homes = pins
                 .into_iter()
@@ -503,12 +502,15 @@ impl Workspaces {
         let published = self.published.locked();
         let saved = &published.saved;
         let projects = match &asked.project {
-            Some(id) => vec![saved
-                .project(id)
-                .ok_or("that project is not on this host")?
-                .path
-                .to_string_lossy()
-                .into_owned()],
+            Some(id) => {
+                let project = saved
+                    .project(id)
+                    .ok_or("that project is not on this host")?;
+                std::iter::once(project.path.as_path())
+                    .chain(saved.merged_folders(id))
+                    .map(|folder| folder.to_string_lossy().into_owned())
+                    .collect()
+            }
             None => recent_projects(saved),
         };
         let (launchers, providers) = recent_providers(published.every_launcher(), &published.saved)
@@ -530,11 +532,14 @@ impl Workspaces {
     /// and answers them as the device shows them.
     pub fn note_found(
         &self,
-        found: Vec<Recent>,
+        mut found: Vec<Recent>,
         open: &[ChatInfo],
         held: &Held,
     ) -> Vec<RecentInfo> {
         let mut published = self.published.locked();
+        for chat in &mut found {
+            chat.project = published.saved.merged_home(&chat.project);
+        }
         published
             .found
             .retain(|kept| !found.iter().any(|chat| recent_id(chat) == recent_id(kept)));
@@ -576,11 +581,18 @@ impl Workspaces {
 
     pub fn set_recent(
         &self,
-        recent: Vec<Recent>,
+        mut recent: Vec<Recent>,
         saved_chats: HashMap<PathBuf, Vec<String>>,
-        pin_homes: HashMap<PathBuf, PathBuf>,
+        mut pin_homes: HashMap<PathBuf, PathBuf>,
     ) -> bool {
         let mut published = self.published.locked();
+        for chat in &mut recent {
+            chat.project = published.saved.merged_home(&chat.project);
+        }
+        for home in pin_homes.values_mut() {
+            *home = published.saved.merged_home(home);
+        }
+        let saved_chats = merging::homed_chats(&published.saved, saved_chats);
         let changed = published.recent != recent
             || published.saved_chats != saved_chats
             || published.pin_homes != pin_homes;
@@ -638,7 +650,7 @@ impl Workspaces {
             session_id: session.session_id,
             title: session.title.unwrap_or_default(),
             cwd: session.cwd.unwrap_or_else(|| session.project.clone()),
-            project: session.project,
+            project: published.saved.merged_home(&session.project),
             active_at: 0,
         });
         let choice = ResumeChoice {
@@ -659,6 +671,9 @@ impl Workspaces {
         let projects: Vec<(String, PathBuf)> = (self.published.locked().saved.projects.iter())
             .map(|project| (project.id.clone(), project.path.clone()))
             .collect();
+        let wanted = (self.merged_homes().into_iter())
+            .find(|(from, _)| canonical(from) == wanted)
+            .map_or(wanted, |(_, home)| canonical(&home));
         projects
             .into_iter()
             .find(|(_, path)| canonical(path) == wanted)

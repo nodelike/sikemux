@@ -36,6 +36,9 @@ crate::calls! {
     "newProject" NewProject (crate::new_project::NewProjectParams) -> sikemux_view::workspace::ProjectInfo;
     "cloneProject" CloneProject (crate::new_project::CloneProjectParams) -> sikemux_view::workspace::ProjectInfo;
     "renameProject" RenameProject (crate::workspace::RenameProjectParams) -> crate::workspace::RenameProjectResult;
+    "previewMergeProjects" PreviewMergeProjects (crate::merge_projects::MergeProjectsParams) -> crate::merge_projects::MergePreview;
+    "mergeProjects" MergeProjects (crate::merge_projects::MergeProjectsParams) -> crate::merge_projects::MergeProjectsResult;
+    "undoProjectMerge" UndoProjectMerge (crate::merge_projects::UndoProjectMergeParams) -> ();
     "liveActivity" LiveActivity (crate::notify::ActivityParams) -> ();
     "showFiles" ShowFiles (crate::open_files::ShowFiles) -> ();
     "turnPicture" TurnPicture (crate::pictures::TurnPictureParams) -> crate::pictures::TurnPictureData;
@@ -268,6 +271,7 @@ crate::calls! {
     "org_catalog.sync" OrgCatalogSync (crate::org_catalog::OrgCatalogSyncParams) -> crate::org_catalog::OrgCatalogSyncResult;
     "org_catalog.link_repo" OrgCatalogLinkRepo (crate::org_catalog::OrgCatalogLinkRepoParams) -> crate::org_catalog::OrgCatalogLinkRepoResult;
     "org_catalog.connect_project" OrgCatalogConnectProject (crate::org_catalog::OrgCatalogConnectProjectParams) -> crate::org_catalog::OrgCatalogConnectProjectResult;
+    "org_catalog.keep_local" OrgCatalogKeepLocal (crate::org_catalog::OrgCatalogKeepLocalParams) -> sikemux_view::workspace::ProjectInfo;
     "vaultRecoverySaved" VaultRecoverySaved (crate::params::NoParams) -> ();
     "vaultShowRecovery" VaultShowRecovery (crate::params::NoParams) -> ();
     "vaultList" VaultList (Option<crate::vault::VaultListParams>) -> Vec<crate::vault::VaultEntrySummary>;

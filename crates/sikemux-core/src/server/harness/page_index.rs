@@ -21,6 +21,8 @@ use crate::server::parts::Parts;
 
 #[path = "page_index_assets.rs"]
 mod assets;
+#[path = "page_index_merging.rs"]
+mod merging;
 pub use assets::{AssetQuery, GeneratedAssetInput, NewAnchorNote, NewAnchorThread};
 
 const DATABASE: &str = "pages.sqlite3";

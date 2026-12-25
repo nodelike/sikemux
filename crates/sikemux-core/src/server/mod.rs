@@ -106,6 +106,7 @@ pub(crate) mod intake;
 pub(crate) use sikemux_remote::server::join;
 pub use sikemux_repo::server::landing;
 pub(crate) use sikemux_serve::server::kept;
+pub(crate) use sikemux_serve::server::project_move;
 pub mod launching;
 pub mod layout;
 mod left_behind;
@@ -123,6 +124,7 @@ pub mod memory;
 pub mod messages;
 pub(crate) use sikemux_chat::server::model_proxy;
 pub use sikemux_workspace::server::model_providers;
+pub(crate) mod merge_projects;
 pub mod mods;
 pub mod move_agent;
 pub mod rename_project;
@@ -669,6 +671,7 @@ impl ServerCore for Core {
             ]
         });
         from_app::carry(&core, data_dir);
+        merge_projects::recover(&core);
         board::rekey(&core);
         board::reconcile_orphans(&core);
         let weak_core = Arc::downgrade(&core);
@@ -1100,6 +1103,7 @@ pub(crate) async fn run_core(
             tokio::spawn(harness::page_index::serve(core.clone(), data_dir.clone())),
             tokio::spawn(harness::pages::serve_uploads(core.clone(), data_dir)),
         ]);
+        merge_projects::watch_expiry(&core);
     }
     background.extend([
         tokio::spawn(poll_sessions(core.clone())),

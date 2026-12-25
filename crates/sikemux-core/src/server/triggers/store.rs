@@ -6,6 +6,7 @@ use sikemux_view::chat::{ChatTrigger, TriggerWhen};
 use sikemux_view::turn::{TurnWait, TurnWaitKind};
 
 use super::super::kept::Kept;
+use super::super::project_move::{Items, ProjectMove};
 use super::super::wake::Wake;
 use super::super::workspace::{Held, HeldChat};
 use super::super::Core;
@@ -102,6 +103,48 @@ impl Triggers {
             if changed {
                 self.mirrored_kept.save(&*mirrored);
             }
+        }
+    }
+
+    /// Moves what a merging project's triggers belong to; the folders they look at stay.
+    pub(crate) fn move_project(&self, moving: &ProjectMove, items: &mut Items) {
+        let follow = |saved: &mut Saved, items: &mut Items| {
+            for trigger in &mut saved.triggers {
+                let id = trigger.id;
+                let mut ours = false;
+                if let Some(board) = &mut trigger.board {
+                    if moving.takes(items, board, &format!("{id}/board")) {
+                        board.clone_from(&moving.into.folder);
+                        ours = true;
+                    }
+                }
+                if let Some(project) = &mut trigger.work_project {
+                    if moving.takes(items, project, &format!("{id}/work")) {
+                        project.clone_from(&moving.into.folder);
+                        trigger.work_id = trigger.work_id.map(|work| moving.card(work));
+                        ours = true;
+                    }
+                }
+                if let Some(paused) = &mut trigger.paused {
+                    let project = paused.project.to_string_lossy().into_owned();
+                    if moving.takes(items, &project, &format!("{id}/paused")) {
+                        paused.project = moving.into.folder.clone().into();
+                        ours = true;
+                    }
+                }
+                if ours || items.looking() || moving.back {
+                    if let Some(chief) =
+                        moving.answers_to(items, &trigger.agent_id, &id.to_string())
+                    {
+                        chief.clone_into(&mut trigger.agent_id);
+                    }
+                }
+            }
+        };
+        if items.looking() {
+            follow(&mut self.state.locked(), items);
+        } else {
+            self.change(|saved| follow(saved, items));
         }
     }
 

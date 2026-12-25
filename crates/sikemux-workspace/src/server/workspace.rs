@@ -55,6 +55,7 @@ pub use place::{ListPlace, Settled, Snooze};
 
 mod agents;
 mod launchers;
+mod merging;
 mod migrate;
 mod place;
 mod policy;
@@ -68,6 +69,8 @@ pub use agents::{
     close, close_agent, close_agents, close_gone, create_agent, new_agent, restore, retitle,
     update_agent, AgentPatchExt, CreateAgentParams,
 };
+pub use merging::{MergedFolder, ProjectsAdded, ProjectsBefore};
+pub(crate) use projects::drop_project;
 use projects::*;
 pub use projects::{
     add_project, attach_project_repo, detach_project_repo, is_managed_host_mirror,
@@ -191,6 +194,8 @@ pub struct Saved {
     /// puts back what its session does not keep: its lead, checkout branch, mode and labels.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     closed: Vec<WorkspaceAgent>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    merged: Vec<MergedFolder>,
 }
 
 /// How the last ask of a launcher's agent for what it offers went.
@@ -335,6 +340,8 @@ pub struct Workspaces {
     pub local_models: super::local_models::LocalModelWatcher,
     /// How far the person's project folders carry a space.
     pub reaches: Reaches,
+    /// Written by what renames, merges or takes projects apart, for as long as that takes.
+    pub moves: tokio::sync::RwLock<()>,
     /// The data folder, which holds the skills library.
     data_dir: Option<PathBuf>,
     /// Counts the looks over the agents, so one that took longer never replaces a newer one.
@@ -430,6 +437,7 @@ impl Workspaces {
             model_checks: Checks::new(data_dir),
             local_models: super::local_models::LocalModelWatcher::new(),
             reaches: Reaches::with_data_dir(data_dir),
+            moves: tokio::sync::RwLock::default(),
             data_dir: data_dir.map(Path::to_path_buf),
             asked: AtomicU64::new(0),
             applied: AtomicU64::new(0),
@@ -443,6 +451,13 @@ impl Workspaces {
             workspaces.file.save(&workspaces.published.locked().saved);
         }
         workspaces
+    }
+
+    /// Keeps projects from being renamed or merged while the guard lives. Refused at once when
+    /// one already is.
+    pub fn standing_still(&self) -> CoreResult<tokio::sync::RwLockReadGuard<'_, ()>> {
+        (self.moves.try_read())
+            .map_err(|_| "Projects are being merged or renamed. Try again in a moment.".into())
     }
 
     /// Changes what is saved, keeps it, and tells the core when anything

@@ -220,7 +220,7 @@ pub async fn create(core: &Arc<Core>, params: NewProjectParams) -> CoreResult<Pr
         {
             Ok(updated) => project = updated,
             Err(error) => {
-                let _ = super::workspace::remove_project(
+                let _ = super::workspace::drop_project(
                     core,
                     super::workspace::RemoveProjectParams {
                         path: project.path,

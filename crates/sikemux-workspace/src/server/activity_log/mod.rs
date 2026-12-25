@@ -24,6 +24,7 @@ pub use features::Counted;
 
 use super::changed::Topic;
 use super::connection::blocking;
+use super::project_move::ProjectMove;
 use super::CoreResult;
 use crate::server::activity_log::pricing::ModelRateExt;
 use crate::server::changed::ChangedCore;
@@ -60,6 +61,17 @@ pub use report::{
 use super::Core;
 use crate::sessions::tokens::{ReadState, TokenCount};
 use crate::sessions::transcript;
+
+/// The tables whose rows say which project they are of.
+const BY_PROJECT: [&str; 7] = [
+    "launches",
+    "turns",
+    "commits",
+    "tokens",
+    "model_calls",
+    "compactions",
+    "session_days",
+];
 
 const DAY_MS: i64 = 86_400_000;
 const HEATMAP_DAYS: i64 = 371;
@@ -246,6 +258,58 @@ impl ActivityLog {
         result.ok()
     }
 
+    /// Moves what a merging project's agents did into the other project, noting the rows so the
+    /// merge can be undone.
+    pub fn move_project(&self, moving: &ProjectMove) -> Result<(), String> {
+        let (from, into) = (&moving.from.folder, &moving.into.folder);
+        if self.path.is_none() {
+            return Ok(());
+        }
+        self.with_database_write(|db| {
+            let tx = db.unchecked_transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS merged_rows (
+                     project TEXT NOT NULL, kind TEXT NOT NULL, row INTEGER NOT NULL
+                 );",
+            )?;
+            for table in BY_PROJECT {
+                if moving.back {
+                    tx.execute(
+                        &format!(
+                            "UPDATE {table} SET project = ?1 WHERE project = ?2 AND rowid IN
+                             (SELECT row FROM merged_rows WHERE project = ?1 AND kind = ?3)"
+                        ),
+                        params![into, from, table],
+                    )?;
+                } else {
+                    tx.execute(
+                        &format!(
+                            "INSERT INTO merged_rows
+                             SELECT project, ?2, rowid FROM {table} WHERE project = ?1"
+                        ),
+                        params![from, table],
+                    )?;
+                    tx.execute(
+                        &format!("UPDATE {table} SET project = ?2 WHERE project = ?1"),
+                        params![from, into],
+                    )?;
+                }
+            }
+            if moving.back {
+                tx.execute("DELETE FROM merged_rows WHERE project = ?1", [into])?;
+            }
+            tx.commit()
+        })
+        .ok_or_else(|| "What its agents did could not be moved".to_owned())
+    }
+
+    /// Lets go of which rows came with `project`, once its merge can no longer be undone.
+    pub fn forget_merge(&self, project: &str) {
+        self.with_database_write(|db| {
+            db.execute("DELETE FROM merged_rows WHERE project = ?1", [project])
+        });
+    }
+
     fn with_database_write<T>(
         &self,
         work: impl FnOnce(&Connection) -> rusqlite::Result<T>,
@@ -341,16 +405,7 @@ impl ActivityLog {
         let new_wt_str = new_worktrees.to_string_lossy().into_owned();
         self.with_database_write(|db| {
             let tx = db.unchecked_transaction()?;
-            let tables = [
-                "launches",
-                "turns",
-                "commits",
-                "tokens",
-                "model_calls",
-                "compactions",
-                "session_days",
-            ];
-            for table in tables {
+            for table in BY_PROJECT {
                 tx.execute(
                     &format!("UPDATE {table} SET project = ?2 WHERE project = ?1"),
                     params![old_str, new_str],

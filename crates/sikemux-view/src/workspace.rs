@@ -72,6 +72,9 @@ pub struct ProjectInfo {
     pub org_project: Option<crate::org_catalog::OrgProjectLink>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub org_match_hint: Option<crate::org_catalog::OrgMatchHint>,
+    /// Projects the person chose not to merge into this one, by id.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept_separate: Vec<String>,
 }
 
 /// Surfaced on an `AttachedRepo` when its local checkout path is also an open standalone project
@@ -128,6 +131,13 @@ impl AttachedRepo {
 }
 
 impl ProjectInfo {
+    /// Whether the project has no folder of the person's: Sikemux made one, named by its id.
+    pub fn kept_by_sikemux(&self) -> bool {
+        self.path
+            .file_name()
+            .is_some_and(|name| name == self.id.as_str())
+    }
+
     /// Iterates only attached repositories that are cloned/linked locally on disk.
     pub fn local_repos(&self) -> impl Iterator<Item = (&AttachedRepo, &std::path::Path)> {
         self.repos

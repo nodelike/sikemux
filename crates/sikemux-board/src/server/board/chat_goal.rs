@@ -20,10 +20,11 @@ use super::{holder, state_of, waits_on_person, Board, Card, CardStatus};
 use crate::server::chat::feed::Feed;
 use crate::server::chat::Chat;
 use crate::server::kept::Kept;
+use crate::server::project_move::{Items, ProjectMove};
 use crate::server::Core;
 use sikemux_fold::update::goal_notice;
 use sikemux_fold::ChatEventKind;
-use sikemux_wire::protocol::ChatContext;
+use sikemux_wire::protocol::{ChatContext, FOR_AGENT_URI};
 
 /// Chats kept, past which those touched longest ago go.
 const MAX_CHATS: usize = 512;
@@ -133,6 +134,55 @@ pub fn take_note(core: &Core, agent: &str) -> Option<ChatContext> {
     let note = chats.get_mut(agent)?.note.take()?;
     goals.save(&mut chats);
     Some(note)
+}
+
+/// The chats on a card move with it as two projects merge.
+pub fn move_project(core: &Core, moving: &ProjectMove, items: &mut Items) {
+    let goals = &core.boards().chat_goals;
+    let mut chats = goals.chats.locked();
+    for (agent, record) in chats.iter_mut() {
+        let Some(goal) = &mut record.goal else {
+            continue;
+        };
+        if !moving.takes(items, &goal.project, agent) {
+            continue;
+        }
+        if moving.shares_record() {
+            moving.repoint(&mut goal.project);
+        } else if let Some(card) = moving.moved_card(goal.card) {
+            moving.repoint(&mut goal.project);
+            goal.card = card;
+        }
+    }
+    if items.looking() {
+        return;
+    }
+    goals.save(&mut chats);
+    goals.kept.flush();
+}
+
+/// Tells each agent something with the person's next message, after what it is told already.
+pub fn note(core: &Core, agents: &[String], title: &str, text: &str) {
+    let goals = &core.boards().chat_goals;
+    let mut chats = goals.chats.locked();
+    for agent in agents {
+        let record = chats.entry(agent.clone()).or_default();
+        record.at = epoch_ms();
+        match &mut record.note {
+            Some(note) => {
+                note.text.push('\n');
+                note.text.push_str(text);
+            }
+            None => {
+                record.note = Some(ChatContext {
+                    uri: format!("{FOR_AGENT_URI}merge"),
+                    title: title.to_owned(),
+                    text: text.to_owned(),
+                });
+            }
+        }
+    }
+    goals.save(&mut chats);
 }
 
 fn say(chat: &Chat, title: String, marker: GoalMarker) {

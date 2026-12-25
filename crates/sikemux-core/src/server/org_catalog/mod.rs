@@ -900,6 +900,7 @@ pub async fn connect_project(
         .map(|space| space.id);
     let known = sync::collect_in_memory_identities(core);
 
+    let still = core.workspaces().standing_still()?;
     let updated = core.workspaces().mutate_projects(|projects, _, _| {
         sync::connect_local_project(
             projects,
@@ -911,11 +912,32 @@ pub async fn connect_project(
             catalog.revocation_epoch,
         )
     })?;
+    drop(still);
 
     super::git::follow_projects(core);
     super::memory::shares_changed(core);
     core.changed(What::View);
     Ok(OrgCatalogConnectProjectResult { project: updated })
+}
+
+/// Keeps a project its org archived, or closed to the person, as a project of this computer.
+pub fn keep_local(core: &Arc<Core>, project_id: &str) -> CoreResult<ProjectInfo> {
+    let still = core.workspaces().standing_still()?;
+    let before = core
+        .workspaces()
+        .project_info(project_id)
+        .and_then(|project| project.identity);
+    let project = core
+        .workspaces()
+        .mutate_projects(|projects, _, _| sync::keep_project_local(projects, project_id))?;
+    let renamed: Vec<(String, String)> = before.zip(project.identity.clone()).into_iter().collect();
+    super::board::rekey(core);
+    super::memory::rekey(core, &renamed);
+    drop(still);
+    super::git::follow_projects(core);
+    super::memory::shares_changed(core);
+    core.changed(What::View);
+    Ok(project)
 }
 
 fn resolve_sikemux_binary() -> String {

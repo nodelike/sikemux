@@ -12,6 +12,7 @@ pub mod log_times;
 pub mod older_phones;
 pub mod part;
 pub mod prepare;
+pub mod project_move;
 pub mod prompt_draft;
 #[cfg(unix)]
 pub mod reaper;

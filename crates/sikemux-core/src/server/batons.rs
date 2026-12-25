@@ -38,6 +38,7 @@ use crate::server::launching;
 use crate::server::layout;
 use crate::server::parts::Parts;
 use crate::server::peer;
+use crate::server::project_move::{Items, ProjectMove};
 use crate::server::remote_state::RemoteParts;
 use crate::server::workspace::{self, ChatChoice};
 use crate::server::workspace_state::WorkspaceParts;
@@ -85,6 +86,31 @@ impl Batons {
                 kept.batons.truncate(MAX_BATONS);
             }
             self.file.prepare(&*kept)
+        };
+        if let Some(save) = save {
+            save.write_blocking();
+        }
+    }
+
+    /// Moves a merging project's handoffs; the folder each picks up from stays.
+    pub(crate) fn move_project(
+        &self,
+        moving: &ProjectMove,
+        items: &mut Items,
+        identity: Option<&str>,
+    ) {
+        let save = {
+            let mut kept = self.kept.locked();
+            let mut changed = false;
+            for baton in &mut kept.batons {
+                if moving.takes(items, &baton.project, &baton.id) {
+                    baton.project.clone_from(&moving.into.folder);
+                    baton.project_name.clone_from(&moving.into.name);
+                    baton.workspace_identity = identity.map(str::to_owned);
+                    changed = true;
+                }
+            }
+            changed.then(|| self.file.prepare(&*kept)).flatten()
         };
         if let Some(save) = save {
             save.write_blocking();

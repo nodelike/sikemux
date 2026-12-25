@@ -28,8 +28,21 @@ pub struct UpdateProjectParams {
 
 impl UpdateProjectParams {
     pub fn space(id: impl Into<String>, space: Option<String>) -> Self {
+        Self::one(id, "space", Value::from(space))
+    }
+
+    pub fn name(id: impl Into<String>, name: String) -> Self {
+        Self::one(id, "name", Value::from(name))
+    }
+
+    /// The projects this one's repositories are also, that the person wants kept apart.
+    pub fn kept_separate(id: impl Into<String>, projects: Vec<String>) -> Self {
+        Self::one(id, "keptSeparate", Value::from(projects))
+    }
+
+    fn one(id: impl Into<String>, key: &str, value: Value) -> Self {
         let mut patch = Map::new();
-        patch.insert("space".to_owned(), Value::from(space));
+        patch.insert(key.to_owned(), value);
         Self {
             id: id.into(),
             patch,

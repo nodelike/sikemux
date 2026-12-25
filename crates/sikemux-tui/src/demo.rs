@@ -228,6 +228,7 @@ fn sample_device_view() -> DeviceView {
             work_badge: None,
             org_project: None,
             org_match_hint: None,
+            kept_separate: Vec::new(),
         },
         ProjectInfo {
             id: "proj-front".into(),
@@ -270,6 +271,7 @@ fn sample_device_view() -> DeviceView {
             work_badge: None,
             org_project: None,
             org_match_hint: None,
+            kept_separate: Vec::new(),
         },
         ProjectInfo {
             id: "proj-bench".into(),
@@ -312,6 +314,7 @@ fn sample_device_view() -> DeviceView {
             work_badge: None,
             org_project: None,
             org_match_hint: None,
+            kept_separate: Vec::new(),
         },
     ];
 

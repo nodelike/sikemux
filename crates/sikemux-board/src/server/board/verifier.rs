@@ -9,6 +9,7 @@ use sikemux_view::proof::{
 
 use crate::server::board_state::BoardParts;
 use crate::server::changed::{ChangedCore, What};
+use crate::server::project_move::Span;
 use crate::server::Core;
 use crate::text::clipped;
 
@@ -236,6 +237,14 @@ impl VerifierReceipt {
         self.kind.default_label()
     }
 
+    /// The same check of the same card, whichever number the receipt has.
+    fn same_run(&self, other: &Self) -> bool {
+        self.ran_at == other.ran_at
+            && self.card_id == other.card_id
+            && self.agent_id == other.agent_id
+            && self.display_subject() == other.display_subject()
+    }
+
     pub fn verify_signature(&self) -> bool {
         let exit_consistent = self.exit_code.is_none_or(|code| self.passed == (code == 0));
         exit_consistent && self.signature == receipt_signature(self)
@@ -375,6 +384,40 @@ impl ProjectReceipts {
                 self.push(receipt);
             }
         }
+    }
+
+    /// The checks that move with a merge, or with the cards numbered in `span` as it is undone.
+    /// Copies stay behind a merge, which is how an undo knows those that name no card.
+    pub(super) fn leaving(&mut self, span: Option<Span>) -> Vec<VerifierReceipt> {
+        let Some(span) = span else {
+            return self.receipts.clone();
+        };
+        let (gone, kept) = std::mem::take(&mut self.receipts)
+            .into_iter()
+            .partition(|receipt| receipt.card_id.is_some_and(|card| span.took(card)));
+        self.receipts = kept;
+        gone
+    }
+
+    /// Drops the checks naming no card that `other` has too.
+    pub(super) fn forget_copies(&mut self, other: &Self) {
+        (self.receipts).retain(|receipt| {
+            receipt.card_id.is_some() || !other.receipts.iter().any(|own| own.same_run(receipt))
+        });
+    }
+
+    pub(super) fn take(&mut self, receipts: Vec<VerifierReceipt>, card: impl Fn(u64) -> u64) {
+        for mut receipt in receipts {
+            receipt.card_id = receipt.card_id.map(&card);
+            if self.receipts.iter().any(|own| own.same_run(&receipt)) {
+                continue;
+            }
+            self.next_receipt += 1;
+            receipt.id = self.next_receipt;
+            receipt.signature = receipt_signature(&receipt);
+            self.receipts.push(receipt);
+        }
+        self.receipts.sort_by_key(|receipt| receipt.ran_at);
     }
 
     pub(super) fn merge(&mut self, other: ProjectReceipts, card: impl Fn(u64) -> u64) {

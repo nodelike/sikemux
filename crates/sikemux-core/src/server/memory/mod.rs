@@ -38,6 +38,7 @@ mod db;
 pub mod dream;
 mod hygiene;
 pub(crate) mod index;
+pub(crate) mod merging;
 pub(crate) mod moving;
 mod now_check;
 mod offer_match;

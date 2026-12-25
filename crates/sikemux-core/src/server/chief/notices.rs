@@ -12,6 +12,7 @@ use crate::server::chat::feed::Feed;
 use crate::server::chat::Chat;
 use crate::server::chat_state::ChatParts;
 use crate::server::parts::Parts;
+use crate::server::project_move::ProjectMove;
 use crate::server::workspace_state::WorkspaceParts;
 use crate::server::Core;
 use crate::sessions::asked::may_hold_secret;
@@ -412,6 +413,53 @@ fn overrule_key(project: &str, goal: Option<u64>, decision: u64) -> String {
         "{project}|{}|{decision}",
         goal.map_or_else(String::new, |goal| goal.to_string())
     )
+}
+
+/// The key a line or ruling has once its project moved, if it is one of that project's.
+pub(super) fn moved_key(moving: &ProjectMove, key: &str) -> Option<String> {
+    let (kind, rest) = ["closed|", "decided|", "overrule|", ""]
+        .iter()
+        .find_map(|kind| Some((*kind, key.strip_prefix(kind)?)))?;
+    let rest = rest.strip_prefix(moving.from.folder.as_str())?;
+    let mut numbers = rest.strip_prefix('|')?.split('|');
+    let (first, second) = (numbers.next()?, numbers.next());
+    let project = &moving.into.folder;
+    if kind == "closed|" {
+        return Some(closed_key(project, moving.moved_card(first.parse().ok()?)?));
+    }
+    let id: u64 = second?.parse().ok()?;
+    let key = match first {
+        "" => overrule_key(project, None, moving.moved_decision(id)?),
+        goal => overrule_key(project, Some(moving.moved_card(goal.parse().ok()?)?), id),
+    };
+    Some(format!("{kind}{key}"))
+}
+
+/// Gives a moved line's own words the project and numbers its key now has.
+pub(super) fn follow_line(moving: &ProjectMove, line: &mut Value) {
+    match line {
+        Value::Object(fields) => {
+            if fields.get("project").and_then(Value::as_str) == Some(&moving.from.folder) {
+                fields.insert("project".into(), json!(moving.into.folder));
+                let goal = fields.get("goal").and_then(Value::as_u64);
+                for name in ["card", "goal"] {
+                    if let Some(card) = fields.get(name).and_then(Value::as_u64) {
+                        fields.insert(name.into(), json!(moving.card(card)));
+                    }
+                }
+                if let (None, Some(id)) = (goal, fields.get("decision").and_then(Value::as_u64)) {
+                    fields.insert("decision".into(), json!(moving.decision(id)));
+                }
+            }
+            fields
+                .values_mut()
+                .for_each(|value| follow_line(moving, value));
+        }
+        Value::Array(values) => values
+            .iter_mut()
+            .for_each(|value| follow_line(moving, value)),
+        _ => {}
+    }
 }
 
 pub(crate) fn kept_by_overrule(core: &Core, project: &str, id: u64) -> bool {

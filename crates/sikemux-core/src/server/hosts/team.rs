@@ -14,6 +14,7 @@ use sikemux_view::inbox::{AgentShown, InboxItem};
 use sikemux_wire::protocol::{AgentStatus, Attention};
 
 use super::super::kept::Kept;
+use super::super::project_move::{Items, ProjectMove};
 
 const FILE: &str = "host-team.json";
 /// How many closed workers on linked hosts are kept, so their leads can reopen them there.
@@ -149,6 +150,36 @@ impl Team {
             save.write_blocking();
         }
         changed
+    }
+
+    /// Moves the agents a merging project's team has on other hosts. A project is said by its
+    /// id or its folder.
+    pub(crate) fn move_project(&self, moving: &ProjectMove, items: &mut Items) {
+        let moves = |foreign: &Foreign, items: &mut Items| {
+            let folder = match foreign.project == moving.from.id {
+                true => &moving.from.folder,
+                false => &foreign.project,
+            };
+            moving.takes(items, folder, &foreign.agent_id)
+        };
+        if items.looking() {
+            let record = self.record.locked();
+            for foreign in record.agents.iter().chain(&record.closed) {
+                moves(foreign, items);
+            }
+            return;
+        }
+        self.change(|record| {
+            for foreign in record.agents.iter_mut().chain(&mut record.closed) {
+                if moves(foreign, items) {
+                    let into = match foreign.project == moving.from.id {
+                        true => &moving.into.id,
+                        false => &moving.into.folder,
+                    };
+                    foreign.project.clone_from(into);
+                }
+            }
+        });
     }
 
     pub(crate) fn rename_project(
