@@ -50,7 +50,6 @@ const COARSE_KEPT: usize = 288;
 const EVENTS_KEPT: usize = 64;
 const TOP_KEPT: usize = 8;
 const REST_NAMED: usize = 3;
-const MAX_COMMAND_CHARS: usize = 160;
 /// A process busier than this share of one core, in thousandths, counts as running something.
 const COMMAND_BUSY: u64 = 20;
 const SHELLS: [&str; 6] = ["sh", "bash", "zsh", "dash", "fish", "env"];
@@ -699,7 +698,8 @@ impl Looker {
             if agent.command.is_some() {
                 continue;
             }
-            agent.command = Some(command_line(usage));
+            agent.command =
+                Some(procs::command_text(usage.pid).unwrap_or_else(|| usage.name.clone()));
             agent.command_since = Some(usage.started_ms);
             let key = (usage.pid, usage.started_ms);
             if self.commands.get(agent_id) != Some(&key) {
@@ -931,29 +931,6 @@ impl<'a> Tree<'a> {
             }
         }
         (!self.is_shell(command)).then_some(command)
-    }
-}
-
-/// `cargo test --workspace`, from the arguments a process was started with.
-fn command_line(usage: &Usage) -> String {
-    let arguments = procs::command_line(usage.pid).unwrap_or_default();
-    let Some((program, rest)) = arguments.split_first() else {
-        return usage.name.clone();
-    };
-    let mut line = Path::new(program).file_name().map_or_else(
-        || program.clone(),
-        |name| name.to_string_lossy().into_owned(),
-    );
-    for argument in rest {
-        if line.chars().count() >= MAX_COMMAND_CHARS {
-            break;
-        }
-        line.push(' ');
-        line.push_str(argument);
-    }
-    match line.char_indices().nth(MAX_COMMAND_CHARS) {
-        Some((cut, _)) => format!("{}…", line.get(..cut).unwrap_or(&line)),
-        None => line,
     }
 }
 

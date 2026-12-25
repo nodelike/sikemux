@@ -98,7 +98,7 @@ impl Drop for SpawnedChildGuard {
     }
 }
 
-/// The terminal a shell runs in, as [`shell_at_prompt`] reads it.
+/// The terminal a shell runs in, as [`shell_at_prompt`] and [`foreground_command`] read it.
 #[derive(Clone, Copy, Debug)]
 pub struct Terminal {
     #[cfg(unix)]
@@ -127,7 +127,7 @@ pub fn shell_at_prompt(terminal: Terminal, shell: u32) -> bool {
     let foreground = unsafe { libc::tcgetpgrp(terminal.fd) };
     foreground > 0
         && foreground as u32 == shell
-        && process_group_members(shell).is_some_and(|members| members == 1)
+        && process_group_members(shell).is_some_and(|members| members.len() == 1)
 }
 
 /// Whether `shell` has started nothing that still runs, so it is waiting at its prompt
@@ -137,8 +137,59 @@ pub fn shell_at_prompt(_terminal: Terminal, shell: u32) -> bool {
     sikemux_process::procs::descendants(shell).is_empty()
 }
 
+/// The process of the command `shell` runs in front, or none while it waits at its prompt.
+#[cfg(unix)]
+pub fn foreground_command(terminal: Terminal, shell: u32) -> Option<u32> {
+    // SAFETY: tcgetpgrp only reads the terminal's foreground process group.
+    let group = u32::try_from(unsafe { libc::tcgetpgrp(terminal.fd) }).ok()?;
+    if group == 0 || group == shell {
+        return None;
+    }
+    // The first program of a pipeline leads the group and may end before the rest.
+    let members = process_group_members(group)?;
+    if members.contains(&group) {
+        return Some(group);
+    }
+    members.into_iter().min()
+}
+
+/// Signals the command `shell` runs in front with everything started with it, never the shell:
+/// asks it to end, or makes it when `force`.
+#[cfg(unix)]
+pub fn end_foreground_command(terminal: Terminal, shell: u32, force: bool) {
+    if foreground_command(terminal, shell).is_none() {
+        return;
+    }
+    let signal = if force { libc::SIGKILL } else { libc::SIGTERM };
+    // SAFETY: both calls take only integers, and a group of 1 or less is never signalled.
+    unsafe {
+        let group = libc::tcgetpgrp(terminal.fd);
+        if group > 1 && u32::try_from(group) != Ok(shell) {
+            libc::killpg(group, signal);
+        }
+    }
+}
+
+/// Stops the command `shell` runs in front with everything it started, never the shell: asks
+/// it to end, or makes it when `force`.
+#[cfg(windows)]
+pub fn end_foreground_command(terminal: Terminal, shell: u32, force: bool) {
+    if let Some(command) = foreground_command(terminal, shell) {
+        sikemux_process::terminate_tree(command, force);
+    }
+}
+
+/// The process of the command `shell` runs in front, or none while it waits at its prompt.
+#[cfg(windows)]
+pub fn foreground_command(_terminal: Terminal, shell: u32) -> Option<u32> {
+    (sikemux_process::procs::descendants(shell).into_iter())
+        .filter(|&(_, parent)| parent == shell)
+        .map(|(pid, _)| pid)
+        .max_by_key(|&pid| sikemux_process::procs::started(pid))
+}
+
 #[cfg(target_os = "macos")]
-fn process_group_members(group: u32) -> Option<usize> {
+fn process_group_members(group: u32) -> Option<Vec<u32>> {
     const PROC_PGRP_ONLY: u32 = 2;
     let mut pids = [0 as libc::pid_t; 64];
     // SAFETY: the buffer is valid for its full byte length.
@@ -154,12 +205,17 @@ fn process_group_members(group: u32) -> Option<usize> {
         return None;
     }
     let listed = bytes as usize / std::mem::size_of::<libc::pid_t>();
-    Some(pids.iter().take(listed).filter(|&&pid| pid > 0).count())
+    Some(
+        (pids.iter().take(listed))
+            .filter_map(|&pid| u32::try_from(pid).ok())
+            .filter(|&pid| pid > 0)
+            .collect(),
+    )
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-fn process_group_members(group: u32) -> Option<usize> {
-    let mut members = 0;
+fn process_group_members(group: u32) -> Option<Vec<u32>> {
+    let mut members = Vec::new();
     for entry in std::fs::read_dir("/proc").ok()?.flatten() {
         let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
             continue;
@@ -170,7 +226,12 @@ fn process_group_members(group: u32) -> Option<usize> {
             .and_then(|(_, rest)| rest.split_whitespace().nth(2))
             .and_then(|field| field.parse::<u32>().ok());
         if pgrp == Some(group) {
-            members += 1;
+            members.extend(
+                entry
+                    .file_name()
+                    .to_str()
+                    .and_then(|pid| pid.parse::<u32>().ok()),
+            );
         }
     }
     Some(members)

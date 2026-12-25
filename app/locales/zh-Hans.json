@@ -126,7 +126,6 @@
   "A short title": "简短标题",
   "A snapshot of a folder outside Git": "Git 之外文件夹的快照",
   "A step this version does not know": "此版本不认识的步骤",
-  "A terminal tab in this project, another login on this host, or a new terminal under Terminals": "此项目中的终端标签页、此主机上的另一个登录会话，或“终端”下的新终端",
   "A tick as the pointer reaches the island.": "指针到达岛时轻触一下。",
   "A trigger wakes it in {time}": "触发器将在 {time} 后唤醒它",
   "A window that keeps to one project": "只用于一个项目的窗口",

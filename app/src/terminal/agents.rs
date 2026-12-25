@@ -43,6 +43,13 @@ pub(crate) fn name_of(session: &SessionInfo) -> String {
         .unwrap_or_else(|| t!("Terminal").to_owned())
 }
 
+/// What a terminal on a chat's desk is called: the command it runs now, else its shell.
+pub(crate) fn desk_name_of(session: &SessionInfo) -> String {
+    (session.command.clone())
+        .or_else(|| session.shell.clone())
+        .unwrap_or_else(|| name_of(session))
+}
+
 /// Whether the process a terminal ran ended badly, and not because it was stopped.
 pub(crate) fn process_failed(session: &SessionInfo) -> bool {
     let exit = session.exit.as_ref();

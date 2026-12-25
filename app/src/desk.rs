@@ -117,6 +117,8 @@ pub struct Desks {
     page_wanted: Option<(String, Instant)>,
     /// The agent whose desk should open with a blank browser page once its tab appears.
     new_page_wanted: Option<(String, Instant)>,
+    /// The chat whose desk comes out once its tab appears, and when the person asked.
+    desk_wanted: Option<(String, Instant)>,
     pub(crate) floating: Option<address::Floating>,
     pub(crate) finding: Option<find::PageFind>,
     pub(crate) dialog_prompts: HashMap<String, dialog::PromptField>,
@@ -323,6 +325,9 @@ const DESKS_SETTLE: std::time::Duration = std::time::Duration::from_millis(200);
 /// How long Open waits for its desk to come out before giving up on focusing the page.
 const PAGE_WANTED_FOR: Duration = Duration::from_secs(3);
 
+/// How long a desk waits for its chat's tab, which another host may take a while to open.
+const DESK_WANTED_FOR: Duration = Duration::from_secs(5);
+
 /// What a desk shows, as its switch names it: its pages, its files, its task terminals, its
 /// mods, its simulator, or the calls of its project. Only the pages, the simulator and the calls
 /// are kept; files, terminals and mods are shown by bringing one to the front.
@@ -511,6 +516,7 @@ impl Desks {
             address_wanted: None,
             page_wanted: None,
             new_page_wanted: None,
+            desk_wanted: None,
             floating: None,
             finding: None,
             dialog_prompts: HashMap::new(),

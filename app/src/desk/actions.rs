@@ -16,7 +16,7 @@ use sikemux_view::device::DeviceView;
 use sikemux_view::layout::PaneKind;
 use sikemux_view::runs::RunStatus;
 use sikemux_view::turn::TurnPhase;
-use sikemux_wire::protocol::AgentStatus;
+use sikemux_wire::protocol::{AgentStatus, SessionId};
 
 use super::dialog;
 use super::downloads::downloaded;
@@ -24,10 +24,12 @@ use super::engine::DeskPage;
 use super::render::{idle_blank, shown_address, view_of};
 use super::{
     listen, BlindFillBadge, DeskEars, DeskItem, DeskKind, Desks, Heard, Page, PlacedAgent,
-    WantedMod, BLIND_FILL_BADGE_TTL, DESKS_SETTLE, SIM_TAB,
+    WantedMod, BLIND_FILL_BADGE_TTL, DESKS_SETTLE, DESK_WANTED_FOR, SIM_TAB,
 };
 use crate::agents::rows::AgentRow;
 use crate::core::Target;
+use crate::hosts::Place;
+use crate::keyboard::TakesKeys;
 use crate::toast;
 use crate::workbench::{PartSet, Strip, Workbench};
 
@@ -858,6 +860,7 @@ impl Workbench {
 
     /// Opens a shell in the agent's checkout on its execution host, on the agent's desk in front.
     pub(crate) fn open_desk_shell(&mut self, agent: &str, cx: &mut Context<Self>) {
+        self.take_keys_when_shown(TakesKeys::Terminal, cx);
         let core = self.chat_target(agent);
         let place = core.place().clone();
         let agent = agent.to_owned();
@@ -870,7 +873,12 @@ impl Workbench {
             {
                 Ok(session) => session,
                 Err(error) => {
-                    eprintln!("sikemux: no shell for the desk: {error}");
+                    let note =
+                        toast::error(t!("The terminal did not open: {error}", error = error));
+                    let _ = bench.update(cx, |bench, cx| {
+                        bench.claims_keys(TakesKeys::Terminal);
+                        bench.notify(note, cx)
+                    });
                     return;
                 }
             };
@@ -888,7 +896,7 @@ impl Workbench {
                 });
                 let title = bench
                     .session_at(&place, session)
-                    .map_or_else(|| t!("Terminal").to_owned(), crate::terminal::name_of);
+                    .map_or_else(|| t!("Terminal").to_owned(), crate::terminal::desk_name_of);
                 bench.put_on_desk(
                     &agent,
                     DeskItem::Terminal {
@@ -904,6 +912,69 @@ impl Workbench {
             });
         })
         .detach();
+    }
+
+    /// Brings the chat `agent` of the host at `place` to the front, its desk out with the
+    /// terminal `session` in front.
+    pub(crate) fn open_chat_terminal(
+        &mut self,
+        agent: &str,
+        place: Place,
+        session: SessionId,
+        cx: &mut Context<Self>,
+    ) {
+        let title = self
+            .session_at(&place, session)
+            .map_or_else(|| t!("Terminal").to_owned(), crate::terminal::desk_name_of);
+        self.open_agent_at(agent, place.clone(), cx);
+        let item = DeskItem::Terminal {
+            place,
+            session,
+            title,
+        };
+        self.put_on_desk(agent, item, true, cx);
+        if self.agent_place(agent).is_none() {
+            self.desks.update(cx, |desks, _| {
+                desks.desk_wanted = Some((agent.to_owned(), Instant::now()));
+            });
+        }
+        self.parts.redraw_stage(cx);
+        self.parts.redraw(&self.parts.agents, cx);
+    }
+
+    /// Brings out the desk of a chat that had no tab yet when the person asked for it, once it
+    /// has one.
+    pub(crate) fn bring_out_wanted_desk(&mut self, cx: &mut Context<Self>) {
+        let Some((agent, at)) = self.desks.read(cx).desk_wanted.clone() else {
+            return;
+        };
+        let late = at.elapsed() > DESK_WANTED_FOR;
+        if !late && self.agent_place(&agent).is_none() {
+            return;
+        }
+        self.desks.update(cx, |desks, _| desks.desk_wanted = None);
+        if !late {
+            self.ensure_desk_open(&agent, cx);
+        }
+    }
+
+    /// Whether `agent`'s desk is out in the tab in front with the terminal `session` of `place`
+    /// showing on it.
+    pub(crate) fn desk_shows_terminal(
+        &self,
+        agent: &str,
+        place: &Place,
+        session: SessionId,
+        cx: &App,
+    ) -> bool {
+        self.stage_elsewhere.is_none()
+            && self.desk_in_front(agent)
+            && self.desk_kind(agent, cx) == DeskKind::Terminals
+            && matches!(
+                self.desks.read(cx).front_item(agent),
+                Some(DeskItem::Terminal { place: held, session: shown, .. })
+                    if held == place && *shown == session
+            )
     }
 
     /// Whether `agent` is a spawned child agent (has a lead/parent), rather than a root agent
@@ -1074,7 +1145,7 @@ impl Workbench {
     }
 
     /// Takes an item off the agent's desk, asking first when that loses a file's unsaved edits.
-    pub(super) fn close_desk_item(&mut self, agent: &str, item: DeskItem, cx: &mut Context<Self>) {
+    pub(crate) fn close_desk_item(&mut self, agent: &str, item: DeskItem, cx: &mut Context<Self>) {
         let closing = match &item {
             DeskItem::File(path) => vec![crate::editor::FileKey::new(self.place(), path)],
             DeskItem::Terminal { .. } => Vec::new(),

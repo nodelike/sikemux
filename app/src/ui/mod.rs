@@ -65,7 +65,7 @@ pub use gpui_clicks::Clicks;
 pub(crate) use lists::relist;
 pub use lists::{
     close_button, gives_way, hover_actions, tab_height, with_buttons, with_menu, Group, Row, Tab,
-    ROW,
+    MENU_ROW, ROW,
 };
 pub use model_name::model_name;
 pub use pane::{floating_panel, notice_bar, pane, pane_frame, pane_title, PaneHeader, AGENT_INSET};

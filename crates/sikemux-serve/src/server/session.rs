@@ -9,7 +9,7 @@ pub use sikemux_calls::session::{
 };
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -117,6 +117,9 @@ pub struct Session {
     shell_integration: Option<ShellLaunchIntegration>,
     /// A title change waits to be sent, with any that follow it soon after.
     title_pending: AtomicBool,
+    /// The command it was last seen running, and how many looks at it are still to come.
+    seen_command: Mutex<Option<String>>,
+    command_looks: AtomicUsize,
     /// Callers waiting for a line containing some text to show on the screen.
     line_waiters: Mutex<Vec<LineWaiter>>,
     /// A draft to type once the shell shows its prompt, and who typed it.
@@ -149,6 +152,13 @@ pub const SETUP_LOCKED: &str =
 /// Programs that animate their title, such as a spinner, send at most one
 /// change per this long.
 const TITLE_GAP: Duration = Duration::from_millis(200);
+
+/// After output, how long until a terminal's command is looked at, then looked at once more: a
+/// busy host takes a while to start what was typed.
+const COMMAND_LOOKS: [Duration; 2] = [Duration::from_millis(250), Duration::from_millis(750)];
+
+/// How long a command asked to stop has before it is asked harder.
+const STOP_GRACE: Duration = Duration::from_secs(4);
 
 /// Everything a session is made of besides its process handle and terminal,
 /// for a session spawned here or adopted from an earlier core.
@@ -223,6 +233,8 @@ impl Session {
             reader_frozen: AtomicBool::new(false),
             shell_integration: parts.shell_integration,
             title_pending: AtomicBool::new(false),
+            seen_command: Mutex::default(),
+            command_looks: AtomicUsize::new(0),
             line_waiters: Mutex::new(Vec::new()),
             typed_at_prompt: Mutex::new(None),
             setup: AtomicBool::new(parts.setup),
@@ -320,6 +332,27 @@ impl Session {
                 .is_some_and(|pid| sikemux_pty::process::shell_at_prompt(self.io.terminal(), pid))
     }
 
+    /// The shell of a terminal that is no task, agent or SSH connection, while it runs.
+    fn plain_shell(&self) -> Option<u32> {
+        self.pid.filter(|_| {
+            self.kind == SessionKind::Terminal
+                && self.agent.is_none()
+                && self.owner.task.is_none()
+                && self.owner.ssh_host.is_none()
+                && self.is_running()
+        })
+    }
+
+    /// The process of the command a plain terminal runs now.
+    fn command_pid(&self) -> Option<u32> {
+        sikemux_pty::process::foreground_command(self.io.terminal(), self.plain_shell()?)
+    }
+
+    fn command(&self) -> Option<String> {
+        let pid = self.command_pid()?;
+        sikemux_process::procs::command_text(pid).or_else(|| sikemux_process::procs::name(pid))
+    }
+
     pub fn has_subscribers(&self) -> bool {
         !self.subscribers.locked().is_empty()
     }
@@ -355,13 +388,7 @@ impl Session {
     }
 
     pub fn info(&self) -> SessionInfo {
-        let plain = self.pid.filter(|_| {
-            self.kind == SessionKind::Terminal
-                && self.agent.is_none()
-                && self.owner.task.is_none()
-                && self.owner.ssh_host.is_none()
-                && self.is_running()
-        });
+        let plain = self.plain_shell();
         let ((rows, cols), ssh, window_title, reported) = {
             let screen = self.screen.locked();
             let reported = (screen.shell.as_ref()).and_then(|shell| shell.cwd().map(str::to_owned));
@@ -401,6 +428,7 @@ impl Session {
             ssh_alias: self.owner.ssh_host.clone(),
             rail_name: self.owner.rail_number.map(|number| number.to_string()),
             shell: plain.and_then(sikemux_process::procs::name),
+            command: self.command(),
             folder: plain.and_then(|pid| {
                 reported.or_else(|| {
                     let folder = sikemux_process::procs::folder(pid)?;
@@ -917,6 +945,7 @@ fn broadcast_output(core: &Arc<Core>, session: &Session, bytes: &[u8]) {
             core.changed(What::Event(&Event::TerminalTitle { id, title }));
         });
     }
+    look_at_command(core, session);
     if let Some(update) = shell_output.ready {
         core.changed(What::Event(&Event::ShellMetadata(
             update.into_event(session.id),
@@ -931,6 +960,65 @@ fn broadcast_output(core: &Arc<Core>, session: &Session, bytes: &[u8]) {
             (core.above().ssh_moved)(core);
         }
     }
+}
+
+/// Sends the view out again once a plain terminal starts or ends a command. Both print, the
+/// line being typed and the prompt coming back, so output is what sets off a look.
+fn look_at_command(core: &Arc<Core>, session: &Session) {
+    let looks = COMMAND_LOOKS.len();
+    if session.plain_shell().is_none() || session.command_looks.swap(looks, Ordering::AcqRel) > 0 {
+        return;
+    }
+    let (core, id) = (core.clone(), session.id);
+    tokio::spawn(async move {
+        let mut left = looks;
+        while let Some(wait) = COMMAND_LOOKS.get(looks - left) {
+            tokio::time::sleep(*wait).await;
+            let Some(session) = core.session(id) else {
+                return;
+            };
+            // Output during the last wait has put the count back up.
+            left = (session.command_looks)
+                .compare_exchange(left, left - 1, Ordering::AcqRel, Ordering::Acquire)
+                .map_or_else(|now| now, |before| before - 1);
+            let mut seen = session.seen_command.locked();
+            let command = session.command();
+            if *seen != command {
+                *seen = command;
+                drop(seen);
+                core.changed(What::View);
+                (core.above().ports_changed)(&core);
+            }
+        }
+    });
+}
+
+/// Ends the command a plain terminal runs and keeps its shell: Ctrl+C first, as a person would
+/// press, then harder while the same command goes on.
+pub async fn stop_command(core: &Arc<Core>, params: SessionParams) -> CoreResult<()> {
+    let id = params.id;
+    let session = core.session(id).ok_or(NOT_HERE)?;
+    let Some(command) = session.command_pid() else {
+        return Ok(());
+    };
+    queue_input(&session, vec![0x03], Typist::Other, Box::new(|_| ()));
+    let core = core.clone();
+    tokio::spawn(async move {
+        for force in [false, true] {
+            tokio::time::sleep(STOP_GRACE).await;
+            let Some(session) = core.session(id) else {
+                return;
+            };
+            let (Some(shell), true) = (
+                session.plain_shell(),
+                session.command_pid() == Some(command),
+            ) else {
+                return;
+            };
+            sikemux_pty::process::end_foreground_command(session.io.terminal(), shell, force);
+        }
+    });
+    Ok(())
 }
 
 /// What the terminal answers a program's queries with goes back to it after

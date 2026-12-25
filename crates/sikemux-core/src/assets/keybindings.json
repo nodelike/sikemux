@@ -200,7 +200,7 @@
     {
         "id": "terminal.new",
         "label": "New terminal",
-        "detail": "A terminal tab in this project, another login on this host, or a new terminal under Terminals",
+        "detail": "A terminal on the Desk of the chat in front, else a tab in this project, another login on this host, or a new terminal under Terminals",
         "category": "Panes",
         "mac": "Meta+KeyT",
         "other": "Ctrl+KeyT",

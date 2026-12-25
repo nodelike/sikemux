@@ -50,6 +50,8 @@ pub(crate) struct Watched {
     /// The strip in front when a view last arrived, and where, so a newly shown empty project
     /// opens on a new chat once.
     pub strip: Option<(Place, Strip)>,
+    /// The hosts whose terminals' listening ports the window reads.
+    pub ports: Vec<Place>,
 }
 
 impl Workbench {
@@ -352,6 +354,14 @@ impl Workbench {
                 dirty |= PartSet::OVER;
             }
         }
+        // The rail lists the terminals on the desks of chats on other hosts too.
+        let desk_terminals = &next.layout.desk_terminals;
+        if !in_front
+            && (prev.layout.desk_terminals != *desk_terminals
+                || !desk_terminals.is_empty() && prev.sessions != next.sessions)
+        {
+            dirty |= PartSet::AGENTS;
+        }
         if prev.chats != next.chats && in_front {
             dirty |= PartSet::BAR | PartSet::AGENTS | PartSet::STAGE;
         }
@@ -504,6 +514,7 @@ impl Workbench {
         self.keep_desk_terminals(&place, cx);
         self.fulfill_new_page(cx);
         self.fulfill_ask(cx);
+        self.bring_out_wanted_desk(cx);
         self.keep_cards(cx);
         self.settle_closing();
         self.keep_terminals();
@@ -735,12 +746,6 @@ impl Workbench {
                 crate::batons::watch(&target, path);
                 target.watch_plain(Read::Runs);
                 target.watch::<call::ProjectConfig>(Read::ProjectConfig, of_project());
-                target.watch::<call::Ports>(
-                    Read::Ports,
-                    PortsParams {
-                        project: Some(path.clone()),
-                    },
-                );
                 target.watch_folder::<git_call::ProjectRepo>(
                     Read::GitProjectRepo,
                     git_call::ProjectRepo {
@@ -757,7 +762,6 @@ impl Workbench {
                     Read::Batons,
                     Read::Runs,
                     Read::ProjectConfig,
-                    Read::Ports,
                     Read::GitProjectRepo,
                 ] {
                     target.unwatch(read);
@@ -768,13 +772,45 @@ impl Workbench {
                 feed.sharing = None;
                 feed.batons.clear();
                 feed.runs.clear();
-                feed.ports.clear();
             }
         }
         self.files.show(path.clone().map(PathBuf::from), &target);
         self.watched.project = path;
         self.watched.place = place;
         self.watch_drafts();
+    }
+
+    /// Reads the listening ports of the host in front, and of every host with a terminal on a
+    /// chat's Desk, which the Terminals page lists wherever the chat is.
+    pub(crate) fn watch_ports(&mut self) {
+        let front = (self.project().is_some()).then(|| self.place());
+        let with_desk_terminals = std::iter::once((Place::This, &self.feeds.this))
+            .chain((self.feeds.hosts()).map(|(key, feed)| (Place::Account(key.clone()), feed)))
+            .filter(|(place, feed)| {
+                self.feeds.reaches(place)
+                    && (feed.view.as_deref())
+                        .is_some_and(|view| !view.layout.desk_terminals.is_empty())
+            })
+            .map(|(place, _)| place);
+        let mut wanted: Vec<Place> = front.into_iter().collect();
+        for place in with_desk_terminals {
+            if !wanted.contains(&place) {
+                wanted.push(place);
+            }
+        }
+        for place in &wanted {
+            if !self.watched.ports.contains(place) {
+                Target::new(&self.asks, place.clone())
+                    .watch::<call::Ports>(Read::Ports, PortsParams { project: None });
+            }
+        }
+        for place in std::mem::take(&mut self.watched.ports) {
+            if !wanted.contains(&place) {
+                Target::new(&self.asks, place.clone()).unwatch(Read::Ports);
+                self.feeds.at_mut(&place).ports.clear();
+            }
+        }
+        self.watched.ports = wanted;
     }
 
     /// Stops the core the window watched for the project in front, as `place` takes over, and

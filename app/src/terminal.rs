@@ -48,7 +48,7 @@ use crate::workbench::Workbench;
 
 mod agents;
 
-pub(crate) use agents::{name_of, process_failed, Suggested, Suggestion, Used};
+pub(crate) use agents::{desk_name_of, name_of, process_failed, Suggested, Suggestion, Used};
 
 const PAGE: u64 = 256;
 const LINES_RETRY_COOLDOWN: Duration = Duration::from_millis(500);
@@ -2259,6 +2259,22 @@ pub fn keep_blinking(bench: &mut Workbench, cx: &mut Context<Workbench>) {
 }
 
 impl Workbench {
+    /// Opens a terminal on the desk of the chat in front, else as [`Self::new_terminal`].
+    pub(crate) fn new_terminal_here(&mut self, cx: &mut Context<Self>) {
+        match self.chat_for_new_terminal() {
+            Some(agent) => self.open_desk_shell(&agent, cx),
+            None => self.new_terminal(cx),
+        }
+    }
+
+    /// The chat in front, unless it is live in another window, where its desk is too.
+    pub(crate) fn chat_for_new_terminal(&self) -> Option<String> {
+        if self.stage_elsewhere.is_some() {
+            return None;
+        }
+        self.front_agent().map(|(.., agent)| agent)
+    }
+
     /// Opens a terminal in the project in front, or among the terminals of no project while
     /// those are in front.
     pub fn new_terminal(&self, cx: &mut App) {

@@ -875,5 +875,5 @@ pub fn with_menu(
         .into_any_element()
 }
 
-/// The hover group of such a row, whose ⋯ shows on hover.
-const MENU_ROW: &str = "menu-row";
+/// The hover group of a row with buttons or a ⋯ that show on hover.
+pub const MENU_ROW: &str = "menu-row";

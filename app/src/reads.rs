@@ -136,7 +136,7 @@ impl Read {
 
     /// What the core in front is watched for while its project is in front. A feed's `leave`
     /// lets go of what they answered.
-    pub const OF_THE_PROJECT_IN_FRONT: [Read; 12] = [
+    pub const OF_THE_PROJECT_IN_FRONT: [Read; 11] = [
         Read::Activity,
         Read::Mods,
         Read::Tasks,
@@ -144,7 +144,6 @@ impl Read {
         Read::Sharing,
         Read::Batons,
         Read::Runs,
-        Read::Ports,
         Read::ProjectConfig,
         Read::GitProjectRepo,
         Read::GitStatus,
@@ -924,7 +923,7 @@ impl Workbench {
             }
             Read::Ports => {
                 if keep_decoded(&mut self.feeds.at_mut(&place).ports, value, "ports") {
-                    self.parts.redraw(&self.parts.agents, cx);
+                    self.parts.redraw_set(PartSet::AGENTS | PartSet::STAGE, cx);
                 }
             }
             Read::WhatsNew => {

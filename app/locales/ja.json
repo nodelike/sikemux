@@ -126,7 +126,6 @@
   "A short title": "短いタイトル",
   "A snapshot of a folder outside Git": "Git 管理外フォルダのスナップショット",
   "A step this version does not know": "このバージョンでは不明なステップ",
-  "A terminal tab in this project, another login on this host, or a new terminal under Terminals": "このプロジェクトのターミナルタブ、このホストの別のログイン、または「ターミナル」の下の新しいターミナル",
   "A tick as the pointer reaches the island.": "ポインタがアイランドに届くと軽く振動します。",
   "A trigger wakes it in {time}": "{time}後にトリガーで起動します",
   "A window that keeps to one project": "1つのプロジェクト専用のウィンドウ",
