@@ -79,7 +79,7 @@ pub struct Desks {
     /// The agents mid-turn or waiting on background work or triggers, which keep their simulator claim.
     sim_active: HashSet<String>,
     /// The terminals of runs that finished, which leave their desk once its agent's turn ends.
-    finished_runs: HashSet<u64>,
+    finished_runs: HashSet<(crate::hosts::Place, u64)>,
     pub(crate) page_files: Arc<PageFiles>,
     /// The files and task terminals on each agent's desk, beside its pages, in the order they came.
     pub(crate) items: HashMap<String, Vec<DeskItem>>,
@@ -91,16 +91,20 @@ pub struct Desks {
     order: HashMap<String, Vec<String>>,
     /// The desks with a simulator tab, which stays until the person closes it.
     sim_tabs: HashSet<String>,
-    /// The shells opened from a desk's +, which end when their tab closes.
-    shells: HashSet<u64>,
+    /// The shells persisted in a core's layout for a desk, which end when their tab closes.
+    shells: HashSet<(crate::hosts::Place, u64)>,
+    /// Newly opened desk shells waiting for their first core view listing them.
+    pending_shells: HashMap<(crate::hosts::Place, u64), Instant>,
     /// The file and the terminal each desk last showed, which its switch brings back.
     last_front: HashMap<(String, DeskKind), DeskItem>,
     /// Pages' site icons, decoded once from the inline image each page sends.
     favicons: std::cell::RefCell<FaviconCache>,
-    /// The runs whose terminals have been put on a desk, keyed by execution id -> agent id.
-    placed_runs: HashMap<String, String>,
-    /// Whether the runs have been read once; runs going by then join their desks behind.
+    /// The runs whose terminals have been put on a desk, keyed by (host, execution id) -> agent id.
+    placed_runs: HashMap<(crate::hosts::Place, String), String>,
+    /// Whether the runs have been read once on this host; runs going by then join their desks behind.
     pub(crate) runs_read: bool,
+    /// Hosts whose runs have been read once.
+    pub(crate) runs_read_at: HashSet<crate::hosts::Place>,
     /// The agents whose desks the layout held when the app started, each shut once looked at
     /// if it came back with nothing on it.
     restored: Option<HashSet<String>>,
@@ -198,6 +202,7 @@ pub fn listen(desks: &Entity<Desks>, window: &mut Window, cx: &mut Context<Workb
 pub enum DeskItem {
     File(PathBuf),
     Terminal {
+        place: crate::hosts::Place,
         session: u64,
         title: String,
     },
@@ -227,7 +232,10 @@ impl DeskItem {
     fn key(&self) -> String {
         match self {
             DeskItem::File(path) => format!("{FILE_TAB}{}", path.display()),
-            DeskItem::Terminal { session, .. } => format!("{TERMINAL_TAB}{session}"),
+            DeskItem::Terminal { place, session, .. } => match place {
+                crate::hosts::Place::This => format!("{TERMINAL_TAB}{session}"),
+                crate::hosts::Place::Account(host) => format!("{TERMINAL_TAB}{host}:{session}"),
+            },
             DeskItem::Mod(id) => format!("{MOD_TAB}{id}"),
         }
     }
@@ -236,9 +244,17 @@ impl DeskItem {
         match (self, other) {
             (DeskItem::File(one), DeskItem::File(other)) => one == other,
             (
-                DeskItem::Terminal { session: one, .. },
-                DeskItem::Terminal { session: other, .. },
-            ) => one == other,
+                DeskItem::Terminal {
+                    place: one_place,
+                    session: one,
+                    ..
+                },
+                DeskItem::Terminal {
+                    place: other_place,
+                    session: other,
+                    ..
+                },
+            ) => one_place == other_place && one == other,
             (DeskItem::Mod(one), DeskItem::Mod(other)) => one == other,
             _ => false,
         }
@@ -482,10 +498,12 @@ impl Desks {
             order: HashMap::new(),
             sim_tabs: HashSet::new(),
             shells: HashSet::new(),
+            pending_shells: HashMap::new(),
             last_front: HashMap::new(),
             favicons: Default::default(),
             placed_runs: HashMap::new(),
             runs_read: false,
+            runs_read_at: HashSet::new(),
             restored: None,
             address_wanted: None,
             page_wanted: None,
@@ -581,8 +599,10 @@ impl Desks {
         self.task_views.remove(agent);
         if let Some(items) = self.items.remove(agent) {
             for item in items {
-                if let DeskItem::Terminal { session, .. } = item {
-                    self.shells.remove(&session);
+                if let DeskItem::Terminal { place, session, .. } = item {
+                    let key = (place, session);
+                    self.shells.remove(&key);
+                    self.pending_shells.remove(&key);
                 }
             }
         }
@@ -842,6 +862,18 @@ impl Desks {
         })
     }
 
+    /// The terminals on the agent's desk.
+    fn terminals_on<'a>(
+        &'a self,
+        agent: &str,
+    ) -> impl Iterator<Item = (&'a crate::hosts::Place, u64)> {
+        let items = self.items.get(agent).into_iter().flatten();
+        items.filter_map(|item| match item {
+            DeskItem::Terminal { place, session, .. } => Some((place, *session)),
+            _ => None,
+        })
+    }
+
     /// The mod the agent's desk shows now.
     pub(crate) fn mod_shown(&self, agent: &str) -> Option<&str> {
         match self.front_item(agent)? {
@@ -905,8 +937,11 @@ impl Desks {
         let front = self.front.get(agent);
         let done: Vec<DeskItem> = (self.items.get(agent).into_iter().flatten())
             .filter(|item| {
-                matches!(item, DeskItem::Terminal { session, .. } if self.finished_runs.contains(session))
-                    && front.is_none_or(|front| !front.same(item))
+                matches!(
+                    item,
+                    DeskItem::Terminal { place, session, .. }
+                        if self.finished_runs.contains(&(place.clone(), *session))
+                ) && front.is_none_or(|front| !front.same(item))
             })
             .cloned()
             .collect();
@@ -987,11 +1022,13 @@ impl Desks {
             for item in items {
                 match item {
                     DeskItem::File(path) => desk.files.push(path.to_string_lossy().into_owned()),
-                    DeskItem::Terminal { session, title } => desk.terminals.push(DeskTerminal {
-                        session: *session,
-                        title: title.clone(),
-                        running: false,
-                    }),
+                    DeskItem::Terminal { session, title, .. } => {
+                        desk.terminals.push(DeskTerminal {
+                            session: *session,
+                            title: title.clone(),
+                            running: false,
+                        })
+                    }
                     DeskItem::Mod(_) => {}
                 }
             }
@@ -1123,6 +1160,7 @@ mod tests {
         let window = cx.add_empty_window();
         let desks = window.update(|window, cx| cx.new(|cx| Desks::new(window, cx)));
         let terminal = DeskItem::Terminal {
+            place: crate::hosts::Place::This,
             session: 7,
             title: "zsh".into(),
         };
@@ -1257,5 +1295,28 @@ mod tests {
             active_tab_id: Some("ext-1".into()),
         };
         assert_eq!(front_browser_tab(&strip), Some("ext-1".into()));
+    }
+
+    #[test]
+    fn desk_terminal_items_are_distinguished_by_host_place() {
+        let local = DeskItem::Terminal {
+            place: crate::hosts::Place::This,
+            session: 42,
+            title: "zsh".into(),
+        };
+        let remote = DeskItem::Terminal {
+            place: crate::hosts::Place::Account("temple".into()),
+            session: 42,
+            title: "zsh".into(),
+        };
+        let remote_same = DeskItem::Terminal {
+            place: crate::hosts::Place::Account("temple".into()),
+            session: 42,
+            title: "bash".into(),
+        };
+        assert!(!local.same(&remote));
+        assert_ne!(local.key(), remote.key());
+        assert!(remote.same(&remote_same));
+        assert_eq!(remote.key(), remote_same.key());
     }
 }

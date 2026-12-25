@@ -187,6 +187,8 @@ crate::calls! {
     "movePane" MovePane (crate::layout::MovePane) -> ();
     "openDeskMod" OpenDeskMod (crate::layout::DeskModParams) -> ();
     "closeDeskMod" CloseDeskMod (crate::layout::DeskModParams) -> ();
+    "openDeskTerminal" OpenDeskTerminal (crate::layout::OpenDeskTerminalParams) -> sikemux_wire::protocol::SessionId;
+    "closeDeskTerminal" CloseDeskTerminal (crate::layout::DeskTerminalParams) -> ();
     "resizeSplit" ResizeSplit (crate::layout::ResizeSplit) -> ();
     "accountSignInByCode" AccountSignInByCode (crate::params::NoParams) -> crate::account::SignInCode;
     "accountSignInFinish" AccountSignInFinish (crate::params::NoParams) -> sikemux_view::device::AccountInfo;

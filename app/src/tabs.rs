@@ -286,6 +286,23 @@ fn window_grip() -> impl IntoElement {
         })
 }
 
+/// A terminal's icon and colour on `place`: SSH terminals show a server, failed ones are red.
+pub(crate) fn terminal_mark(
+    bench: &Workbench,
+    place: &crate::hosts::Place,
+    session: sikemux_wire::protocol::SessionId,
+    t: &Tokens,
+) -> (Icon, Hsla) {
+    match bench.session_at(place, session) {
+        Some(session) if session.ssh_alias.is_some() => (Icon::Server, t.ssh),
+        Some(session) if crate::terminal::process_failed(session) => (Icon::Terminal, t.danger),
+        _ => (
+            crate::pane_kind::of(PaneKind::Terminal).icon,
+            crate::pane_kind::tint(PaneKind::Terminal, t),
+        ),
+    }
+}
+
 /// A view's icon and its colour: a terminal over SSH shows a server, and one whose process
 /// failed is red.
 pub(crate) fn view_mark(
