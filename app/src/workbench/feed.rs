@@ -188,7 +188,9 @@ impl Workbench {
                     .is_some_and(Chat::take_head_moved);
                 if head_moved {
                     self.redraw_composer(&agent, cx);
-                    if self.agent().is_some_and(|front| front.id == agent) {
+                    if (self.tab())
+                        .is_some_and(|tab| crate::tabs::chats(tab).any(|shown| *shown == agent))
+                    {
                         self.parts.redraw_stage(cx);
                     }
                 }
@@ -496,7 +498,7 @@ impl Workbench {
             self.watch_project();
             self.chat_in_empty_project();
             self.watch_worktree();
-            self.open_chat(cx);
+            self.open_chats(cx);
             self.rest_chats_later(cx);
             self.look_for_older(false, crate::pickers::recent::PAGE, cx);
             self.front_moved(cx);

@@ -9,7 +9,6 @@ use gpui_kit::{
 };
 use sikemux_calls::call;
 use sikemux_calls::params::NoParams;
-use sikemux_view::layout::PaneKind;
 use sikemux_view::teammates::{
     OrgOnline, PresenceState, TeamPresence, TeamPresenceParams, Teammate, TeammatePresence,
 };
@@ -731,9 +730,7 @@ fn disc(person: &Teammate, size: f32, read: &Workbench) -> AnyElement {
 fn front_chat(read: &Workbench) -> Option<(String, Option<String>)> {
     let project = read.project()?;
     let strip = Strip::Project(project.id.clone());
-    let agent = read
-        .front_tab(&strip)
-        .and_then(|tab| crate::tabs::shows(tab, PaneKind::Agent))?;
+    let agent = read.chat_in(read.front_tab(&strip)?)?;
     Some((
         agent.clone(),
         Some(project.path.to_string_lossy().into_owned()),

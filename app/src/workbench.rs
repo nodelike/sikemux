@@ -856,7 +856,7 @@ impl Workbench {
     /// lose their unread mark.
     fn publish_on_screen(&mut self) {
         let agent_ids = match self.place() {
-            Place::This => self.agent().map(|agent| agent.id).into_iter().collect(),
+            Place::This => self.ids_on_stage(),
             Place::Account(_) => Vec::new(),
         };
         let shown = (agent_ids, self.window_active);

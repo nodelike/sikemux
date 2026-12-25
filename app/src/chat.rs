@@ -235,7 +235,7 @@ pub struct Chats {
     pub(crate) held_files: HashMap<String, (Vec<PathBuf>, Vec<ChatContext>)>,
     pub(crate) replies: HashMap<String, Composing>,
     pub(crate) pictures_for_new_chat: Option<Vec<attach::Made>>,
-    pub(crate) resting: Option<(Option<String>, gpui_kit::Task<()>)>,
+    pub(crate) resting: Option<(Vec<String>, gpui_kit::Task<()>)>,
 }
 
 pub struct Chat {

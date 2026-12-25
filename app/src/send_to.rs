@@ -26,7 +26,6 @@ use sikemux_calls::send_teammate::{
     SendTargetsParams, SendTeammateTarget,
 };
 use sikemux_view::chat::TERMINAL_FENCE;
-use sikemux_view::layout::PaneKind;
 use sikemux_view::teammates::Teammate;
 use sikemux_view::workspace::LauncherInfo;
 use tokio::sync::oneshot;
@@ -37,7 +36,7 @@ use crate::editor::deck::Deck;
 use crate::editor::FileKey;
 use crate::icons::Icon;
 use crate::picture::Picture;
-use crate::tabs::shows;
+use crate::tabs::chats;
 use crate::theme::{
     self, radius_2, radius_4, ui_text, Tokens, SPACE_1, SPACE_1H, SPACE_2, SPACE_2H, SPACE_3,
     SPACE_4, TEXT_2XS, TEXT_SM, TEXT_XS,
@@ -68,13 +67,11 @@ pub fn choices(bench: &Workbench) -> Vec<Choice> {
         return Vec::new();
     };
     let strip = Strip::Project(project.id.clone());
-    let front = bench
-        .front_tab(&strip)
-        .and_then(|tab| shows(tab, PaneKind::Agent));
+    let front = bench.front_tab(&strip).and_then(|tab| bench.chat_in(tab));
     let tabbed = bench
         .tabs(&strip)
         .iter()
-        .filter_map(|tab| shows(tab, PaneKind::Agent))
+        .flat_map(chats)
         .filter(|id| Some(*id) != front);
     let mut agents = bench.agents_of(&project.id);
     let open = front.into_iter().chain(tabbed).filter_map(|id| {
@@ -111,7 +108,7 @@ pub fn nearest(bench: &Workbench) -> Option<Recipient> {
     let tabs = bench.tabs(&strip);
     let last = (bench.shown()?.layout.recent.iter())
         .filter_map(|recent| tabs.iter().find(|tab| tab.id == *recent))
-        .find_map(|tab| shows(tab, PaneKind::Agent));
+        .find_map(|tab| bench.chat_in(tab));
     match last {
         Some(agent) => Some(Recipient::Agent(agent.clone())),
         None => Some(choices(bench).into_iter().next()?.to),
