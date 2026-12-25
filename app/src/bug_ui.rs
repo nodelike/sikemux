@@ -226,6 +226,14 @@ impl Form {
         self.title.read(cx).value().trim().to_owned()
     }
 
+    pub(crate) fn draft_fields(&self, cx: &App) -> (String, String, BugReportArea) {
+        (
+            self.title.read(cx).value().to_string(),
+            self.body.read(cx).value().to_string(),
+            self.area,
+        )
+    }
+
     fn body(&self, cx: &App) -> String {
         self.body.read(cx).value().trim().to_owned()
     }

@@ -51,12 +51,20 @@ pub(super) fn work_landing_group(
             .on_change(move |checked, _, cx| {
                 let (folder, map) = (folder_wt.clone(), map_wt.clone());
                 let val = *checked;
-                this_wt.update(cx, |bench, _| {
+                this_wt.update(cx, |bench, cx| {
                     bench.set_project_map(
                         PreferenceChange::AgentWorktreeDefaults,
                         map,
                         &folder,
                         val.then_some(true),
+                    );
+                    bench.notify(
+                        toast::success(if val {
+                            t!("New chats will start in a worktree")
+                        } else {
+                            t!("New chats will start on the current branch")
+                        }),
+                        cx,
                     );
                 });
             })

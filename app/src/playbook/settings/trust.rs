@@ -91,7 +91,7 @@ pub(super) fn trust_group(
                     save_attention_policy(
                         bench,
                         next,
-                        t!("Graduation threshold set to {count} picks", count = n),
+                        t!("Auto-rule threshold set to {count} picks", count = n),
                         cx,
                     );
                 });
@@ -143,7 +143,7 @@ fn graduation_offer_row(
                 });
             bench.report(
                 asked,
-                t!("Could not dismiss graduation offer"),
+                t!("Could not dismiss rule suggestion"),
                 move |bench, playbook, cx| {
                     bench.apply_playbook(&folder, playbook, cx);
                     bench.notify(toast::info(t!("Kept with you")), cx);
@@ -173,10 +173,10 @@ fn graduation_offer_row(
                     });
             bench.report(
                 asked,
-                t!("Could not graduate rule"),
+                t!("Could not add rule"),
                 move |bench, playbook, cx| {
                     bench.apply_playbook(&folder, playbook, cx);
-                    bench.notify(toast::success(t!("Graduated to Playbook")), cx);
+                    bench.notify(toast::success(t!("Added to Home rules")), cx);
                 },
                 cx,
             );

@@ -400,23 +400,7 @@ impl GitPane {
                 .into_any_element()
         };
 
-        let sync_badge: Option<AnyElement> = if busy == Some(BusyOp::Sync) {
-            Some(
-                div()
-                    .h(px(26.))
-                    .px(SPACE_2)
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap(SPACE_1H)
-                    .text_size(theme::ui_text(TEXT_XS))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(t.warn)
-                    .child(ui::working(12., t.warn))
-                    .child(t!("Syncing…"))
-                    .into_any_element(),
-            )
-        } else if ahead == 0 && behind == 0 && has_upstream {
+        let sync_badge: Option<AnyElement> = if ahead == 0 && behind == 0 && has_upstream {
             Some(
                 div()
                     .id("git-in-sync")

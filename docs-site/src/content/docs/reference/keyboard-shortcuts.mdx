@@ -14,15 +14,15 @@ On Linux a terminal keeps Ctrl with a letter, `[` or `]` for its shell while you
 | Action | Mac | Linux | What it does |
 |---|---|---|---|
 | Open command deck | `⌘⇧P` | `Ctrl+Shift+P` | Search every action, shortcut, and custom command |
-| Open file or request palette | `⌘P` | `Ctrl+P` or `Ctrl+Alt+P` | Files in projects, or what the plugin in front offers |
+| Open file | `⌘P` | `Ctrl+P` or `Ctrl+Alt+P` | Files in the current project |
 | New window | `⌘⌥N` | `Ctrl+Alt+Shift+N` | Open another window over the same projects and agents |
 | Close window | `⌘⌥W` | `Ctrl+Alt+Shift+W` | Close this window; its agents and tabs keep running |
 | Open settings | `⌘,` | `Ctrl+,` | Open or close this preferences window |
 | Focus mode | `⌘B` | `Ctrl+B` or `Ctrl+Alt+F` | Hide both rails |
 | Open project | `⌘O` | `Ctrl+O` or `Ctrl+Shift+O` | Open the project picker |
-| Open project, host or plugin | `⌘⇧O` | `Ctrl+Alt+O` | Pick from projects, SSH hosts and plugins in one list |
+| Open project or host | `⌘⇧O` | `Ctrl+Alt+O` | Pick from projects and SSH hosts in one list |
 | Connect to SSH host | `⌘⇧S` | `Ctrl+Alt+S` | Open the SSH host picker |
-| Close session | `⌘⇧W` | `Ctrl+Shift+Q` | Close the project, host or terminal session in front, asking first if agents would stop |
+| Close project | `⌘⇧W` | `Ctrl+Shift+Q` | Close the project, host or terminal in front, asking first if agents would stop |
 | Increase text size | `⌘=` | `Ctrl+=` | Larger text in the focused editor or chat, or in every terminal |
 | Decrease text size | `⌘-` | `Ctrl+-` | Smaller text in the focused editor or chat, or in every terminal |
 | Reset text size | `⌘0` | `Ctrl+0` | Return the focused editor or chat, or every terminal, to its default size |
@@ -31,7 +31,7 @@ On Linux a terminal keeps Ctrl with a letter, `[` or `]` for its shell while you
 
 | Action | Mac | Linux | What it does |
 |---|---|---|---|
-| New agent | `⌘N` | `Ctrl+N` or `Ctrl+Shift+N` | Start the agent you launched last in this project, ready to type to |
+| New chat | `⌘N` | `Ctrl+N` or `Ctrl+Shift+N` | Start a new chat with the current agent, ready to type to |
 | Choose agent | `⌘⇧N` | `Ctrl+Alt+N` | Start any installed agent, or resume an earlier conversation |
 | Show or hide desk | `⌘J` | `Ctrl+J` or `Ctrl+Shift+J` | The agent's pages, files and terminals, beside it |
 | Show desk alone | `⌘K` | `Ctrl+K` or `Ctrl+Shift+K` | Hide the agent beside its desk, or bring it back |
@@ -44,7 +44,7 @@ On Linux a terminal keeps Ctrl with a letter, `[` or `]` for its shell while you
 | Action | Mac | Linux | What it does |
 |---|---|---|---|
 | New terminal | `⌘T` | `Ctrl+T` or `Ctrl+Shift+T` | A terminal on the Desk of the chat in front, else a tab in this project, another login on this host, or a new terminal under Terminals |
-| Focus Terminals | `⌘⌃T` | `Ctrl+Alt+1` | Jump to the terminal under Terminals |
+| Focus standalone terminals | `⌘⌃T` | `Ctrl+Alt+1` | Switch to the standalone terminals strip |
 | Split pane right | `⌘D` | `Ctrl+D` or `Ctrl+Shift+D` | Create a side-by-side pane |
 | Split pane down | `⌘⇧D` | `Ctrl+Shift+E` | Create a pane below |
 | Split pane into tabs | `⌘⌥⇧D` | `Ctrl+Alt+Shift+D` | Create a pane in the same place, reached by tab |
@@ -63,7 +63,7 @@ On Linux a terminal keeps Ctrl with a letter, `[` or `]` for its shell while you
 
 | Action | Mac | Linux | What it does |
 |---|---|---|---|
-| Next area | `F6` | `F6` | Move the keys to the next area: the side rail, the view in front, the tab rail |
+| Next area | `F6` | `F6` | Move the keys to the next area: the left rail, the view in front, the right rail |
 | Previous area | `⇧F6` | `Shift+F6` | Move the keys back to the area before |
 | Previous page or tab | `⌘⇧[` | `Ctrl+PageUp` | The desk's previous page when the desk is in front, else the project's previous tab |
 | Next page or tab | `⌘⇧]` | `Ctrl+PageDown` | The desk's next page when the desk is in front, else the project's next tab |
@@ -78,29 +78,29 @@ On Linux a terminal keeps Ctrl with a letter, `[` or `]` for its shell while you
 | Chat 7 in the rail | `⌘7` | `Ctrl+7` | Open the seventh chat in the agent rail |
 | Chat 8 in the rail | `⌘8` | `Ctrl+8` | Open the eighth chat in the agent rail |
 | Chat 9 in the rail | `⌘9` | `Ctrl+9` | Open the ninth chat in the agent rail |
-| Workspace 1 | `⌃1` | `Ctrl+Shift+1` | Show workspace 1 in the side rail |
-| Workspace 2 | `⌃2` | `Ctrl+Shift+2` | Show workspace 2 in the side rail |
-| Workspace 3 | `⌃3` | `Ctrl+Shift+3` | Show workspace 3 in the side rail |
-| Workspace 4 | `⌃4` | `Ctrl+Shift+4` | Show workspace 4 in the side rail |
-| Workspace 5 | `⌃5` | `Ctrl+Shift+5` | Show workspace 5 in the side rail |
-| Workspace 6 | `⌃6` | `Ctrl+Shift+6` | Show workspace 6 in the side rail |
-| Workspace 7 | `⌃7` | `Ctrl+Shift+7` | Show workspace 7 in the side rail |
-| Workspace 8 | `⌃8` | `Ctrl+Shift+8` | Show workspace 8 in the side rail |
-| Workspace 9 | `⌃9` | `Ctrl+Shift+9` | Show workspace 9 in the side rail |
-| Switch to last-used session | `⌘⌥U` | `Ctrl+Alt+U` | Toggle back to the session you used immediately before this one |
+| All workspaces | `⌃1` | `Ctrl+Shift+1` | Show every project across all workspaces in the left rail |
+| Workspace 2 | `⌃2` | `Ctrl+Shift+2` | Show workspace 2 in the left rail |
+| Workspace 3 | `⌃3` | `Ctrl+Shift+3` | Show workspace 3 in the left rail |
+| Workspace 4 | `⌃4` | `Ctrl+Shift+4` | Show workspace 4 in the left rail |
+| Workspace 5 | `⌃5` | `Ctrl+Shift+5` | Show workspace 5 in the left rail |
+| Workspace 6 | `⌃6` | `Ctrl+Shift+6` | Show workspace 6 in the left rail |
+| Workspace 7 | `⌃7` | `Ctrl+Shift+7` | Show workspace 7 in the left rail |
+| Workspace 8 | `⌃8` | `Ctrl+Shift+8` | Show workspace 8 in the left rail |
+| Workspace 9 | `⌃9` | `Ctrl+Shift+9` | Show workspace 9 in the left rail |
+| Switch to last-used project | `⌘⌥U` | `Ctrl+Alt+U` | Toggle back to the project you used immediately before this one |
 | Go back | `⌘[` | `Ctrl+[` or `Ctrl+Shift+[` | Go back to the tab you had in front before this one, in any project or host; on a browser page, go back in the page |
 | Go forward | `⌘]` | `Ctrl+]` or `Ctrl+Shift+]` | Go forward again through the tabs you went back from; on a browser page, go forward in the page |
-| Next session | `⌃`` | `Ctrl+`` | Cycle forward through sessions; hold Control to keep choosing |
-| Previous session | `⌃⇧`` | `Ctrl+Shift+`` | Cycle backward through sessions |
-| Next session group | `⌃⌥`` | `Ctrl+Alt+`` | Cycle through project, SSH, cloud and command groups |
-| Focus files | `⌘E` | `Ctrl+E` or `Ctrl+Alt+E` | Jump to the files window |
-| Focus terminal | `⌘⌥2` | `Ctrl+Alt+2` | Jump to the terminal window |
-| Focus Git | `⌘⌥3` | `Ctrl+Alt+3` | Jump to the Git window |
+| Next project | `⌃`` | `Ctrl+`` | Cycle forward through projects; hold Control to keep choosing |
+| Previous project | `⌃⇧`` | `Ctrl+Shift+`` | Cycle backward through projects |
+| Switch between projects and terminals | `⌃⌥`` | `Ctrl+Alt+`` | Switch between the project list and standalone terminals |
+| Focus files | `⌘E` | `Ctrl+E` or `Ctrl+Alt+E` | Jump to the files view |
+| Focus project terminal | `⌘⌥2` | `Ctrl+Alt+2` | Bring the project's terminal forward, or open one |
+| Show Changes | `⌘⌥3` | `Ctrl+Alt+3` | Jump to the Changes view |
 | Focus agents | `⌘⌥4` | `Ctrl+Alt+4` | Jump to the agents view |
-| Playbook | `⌘⌥6` | `Ctrl+Alt+6` | Open the project's Playbook: its rules, landing and what runs with nobody asking |
+| Home | `⌘⌥6` | `Ctrl+Alt+6` | Open the project's Home: its rules, landing and what runs with nobody asking |
 | Artifacts | `⌘⌥8` | `Ctrl+Alt+8` | Open the artifacts agents showed in the project, to find one, read it again or keep it |
-| Mods | `⌘⌥9` | `Ctrl+Alt+9` | Open the mods that show in the project on the tab rail, to open one or ask an agent for a new one |
-| Tasks | `⌘⌥7` | `Ctrl+Alt+7` | Open the project's tasks on the nearest agent's desk: what waits on you, what finished and what is moving |
+| Mods | `⌘⌥9` | `Ctrl+Alt+9` | Open the mods that show in the project on the right rail, to open one or ask an agent for a new one |
+| Work | `⌘⌥7` | `Ctrl+Alt+7` | Open the project's Work on the nearest agent's desk: what waits on you, what finished and what is moving |
 | Devices | `⌘⇧H` | `Ctrl+Shift+H` | Open the Devices page: how busy each host is, what needs you, and the phones paired here |
 | Swarm | `⌘⇧M` | `Ctrl+Shift+M` | Open the Swarm page: your agents as a wall or a map, with what they spend and the limits that hold them |
 | Freeze or resume all agents | `⌘⇧.` | `Ctrl+Shift+.` | Stop every agent on every host and hold new spawns, or lift the freeze |

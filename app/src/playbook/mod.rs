@@ -124,12 +124,12 @@ impl PlaybookTab {
 }
 
 impl Workbench {
-    pub(crate) fn open_rules(&mut self) {
-        let folder = self
+    pub(crate) fn open_rules(&mut self, cx: &mut Context<Self>) {
+        if let Some(folder) = self
             .project()
-            .map(|project| project.path.to_string_lossy().into_owned());
-        if let Some(tab) = folder.and_then(|folder| self.project_settings.get_mut(&folder)) {
-            tab.tab = Tab::Memory;
+            .map(|project| project.path.to_string_lossy().into_owned())
+        {
+            self.land_on_memory(&folder, cx);
         }
         self.open_playbook();
     }
@@ -263,8 +263,20 @@ impl Workbench {
             });
         let folder = folder.to_owned();
         cx.spawn(async move |bench, cx| {
-            let Ok(playbook) = asked.await else {
-                return;
+            let playbook = match asked.await {
+                Ok(playbook) => playbook,
+                Err(error) => {
+                    let _ = bench.update(cx, |bench, cx| {
+                        bench.notify(
+                            toast::error(t!(
+                                "Could not load project settings: {error}",
+                                error = error
+                            )),
+                            cx,
+                        );
+                    });
+                    return;
+                }
             };
             let _ = bench.update(cx, |bench, cx| {
                 bench.playbooks.insert(folder.clone(), Some(playbook));

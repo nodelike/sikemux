@@ -1481,7 +1481,7 @@ fn open_why(bench: &mut Workbench, open: WhyOpen, cx: &mut Context<Workbench>) {
             crate::playbook::said::open_moment(bench, moment, cx);
         }
         WhyOpen::Commit { sha } => bench.open_commit(sha, cx),
-        WhyOpen::Rule { .. } => bench.open_rules(),
+        WhyOpen::Rule { .. } => bench.open_rules(cx),
         WhyOpen::Call { id } => {
             let desk = bench.call_at(&id).map(|(_, call)| call.desk().to_owned());
             if let Some(desk) = desk {

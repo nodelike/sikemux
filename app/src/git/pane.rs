@@ -67,7 +67,6 @@ pub(super) enum BusyOp {
     Pull,
     Push,
     Pr,
-    Sync,
 }
 
 pub(super) struct AskDraft {
@@ -103,7 +102,7 @@ impl Trouble {
             _ if self.behind && self.said.is_empty() => t!("Pull first"),
             _ if self.behind => t!("Rejected"),
             BusyOp::Fetch => t!("Fetch failed"),
-            BusyOp::Pull | BusyOp::Sync => t!("Pull failed"),
+            BusyOp::Pull => t!("Pull failed"),
             BusyOp::Push => t!("Push failed"),
             BusyOp::Pr => t!("Pull request failed"),
         }
@@ -1004,7 +1003,7 @@ impl GitPane {
             BusyOp::Push => pane.send(cx),
             BusyOp::Pr => pane.send_and_open_pr(cx),
             BusyOp::Fetch => pane.fetch(cx),
-            BusyOp::Pull | BusyOp::Sync => pane.pull(cx),
+            BusyOp::Pull => pane.pull(cx),
         };
         if !trouble.behind {
             again(self, cx);

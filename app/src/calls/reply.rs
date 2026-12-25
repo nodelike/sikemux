@@ -364,7 +364,7 @@ fn composer_binding(
 fn call_context(call: &PersonCall) -> ChatContext {
     let about = super::prose::plain_name(call).replace(['\r', '\n'], " ");
     let about = if about.trim().is_empty() {
-        "Call".to_owned()
+        "Ask".to_owned()
     } else {
         about
     };

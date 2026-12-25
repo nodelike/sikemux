@@ -145,16 +145,19 @@ fn remove(client: &OutsideClient, this: &Entity<Workbench>) -> AnyElement {
         let id = id.clone();
         let name = name.clone();
         removing.update(cx, |bench, cx| {
-            remove_app(bench, id);
-            bench.notify(crate::toast::success(t!("{name} removed", name = name)), cx);
+            let asked = crate::core::Target::here(&bench.asks)
+                .request_typed::<call::ChangeOutside>(OutsideChange { id, access: None });
+            bench.report(
+                asked,
+                t!("Could not remove app"),
+                move |bench, _, cx| {
+                    bench.notify(crate::toast::success(t!("{name} removed", name = name)), cx);
+                },
+                cx,
+            );
         })
     })
     .into_any_element()
-}
-
-fn remove_app(bench: &Workbench, id: String) {
-    crate::core::Target::here(&bench.asks)
-        .call_typed::<call::ChangeOutside>(OutsideChange { id, access: None });
 }
 
 pub fn render(

@@ -714,6 +714,8 @@ impl Workbench {
         if drafts.is_empty() {
             return;
         }
+        let backup = drafts.clone();
+        let restore_owner = agent.to_owned();
         let pin_count = drafts.len();
         let first_url = drafts.first().map(|d| d.url.clone()).unwrap_or_default();
         let first_title = drafts.first().map(|d| d.title.clone()).unwrap_or_default();
@@ -760,7 +762,11 @@ impl Workbench {
                         p => toast::success(t!("Sent {p} pins to {to}", p = p, to = to)),
                     },
                     Err(error) => {
-                        toast::error(t!("Review batch did not go: {error}", error = error))
+                        restore_drafts(&bench, &restore_owner, backup, cx);
+                        toast::error(t!(
+                            "Review batch did not go — your pins were kept: {error}",
+                            error = error
+                        ))
                     }
                 };
                 toast::show(&bench, note, cx);
@@ -837,6 +843,8 @@ impl Workbench {
             });
             self.show_pins(cx);
             self.parts.redraw_stage(cx);
+            let mut backup = drafts.clone();
+            let restore_owner = owner.clone();
             let mut all_pins: Vec<PlacePinParams> = drafts
                 .into_iter()
                 .map(|d| PlacePinParams {
@@ -861,6 +869,7 @@ impl Workbench {
                     .await
                     .flatten();
                 params.before = taken.map(|jpeg| encoded(&jpeg));
+                backup.push(draft_from_params(&params));
                 let fallback_url = params.url.clone();
                 let fallback_title = params.title.clone();
                 let fallback_group = params.artifact_group.clone();
@@ -886,7 +895,11 @@ impl Workbench {
                             toast::success(t!("Sent {p} pins to {to}", p = pin_count, to = to))
                         }
                         Err(error) => {
-                            toast::error(t!("The pin did not go: {error}", error = error))
+                            restore_drafts(&bench, &restore_owner, backup, cx);
+                            toast::error(t!(
+                                "Review batch did not go — your pins were kept: {error}",
+                                error = error
+                            ))
                         }
                     };
                     toast::show(&bench, note, cx);
@@ -895,17 +908,25 @@ impl Workbench {
             .detach();
             return;
         }
+        let restore_owner = owner.clone();
         cx.spawn(async move |_, cx| {
             let taken =
                 super::run(async move { pins::spot(&engine, &owner, tab_id, &area).await.ok() })
                     .await
                     .flatten();
             params.before = taken.map(|jpeg| encoded(&jpeg));
+            let backup = draft_from_params(&params);
             let placed = target.request_typed::<call::PlacePin>(params).await;
             cx.update(|cx| {
                 let note = match placed {
                     Ok(_) => toast::success(t!("Pin sent to {to}", to = to)),
-                    Err(error) => toast::error(t!("The pin did not go: {error}", error = error)),
+                    Err(error) => {
+                        restore_drafts(&bench, &restore_owner, vec![backup], cx);
+                        toast::error(t!(
+                            "The pin did not go — kept as a draft: {error}",
+                            error = error
+                        ))
+                    }
                 };
                 toast::show(&bench, note, cx);
             })
@@ -981,4 +1002,39 @@ impl Workbench {
         })
         .detach();
     }
+}
+
+fn draft_from_params(params: &PlacePinParams) -> DraftPin {
+    DraftPin {
+        id: format!("draft-{}", uuid::Uuid::new_v4().simple()),
+        url: params.url.clone(),
+        title: params.title.clone(),
+        artifact_group: params.artifact_group.clone(),
+        width: params.width,
+        height: params.height,
+        label: params.label.clone(),
+        selector: params.selector.clone(),
+        html: params.html.clone(),
+        note: params.note.clone(),
+        before: params.before.clone(),
+    }
+}
+
+fn restore_drafts(
+    bench: &gpui_kit::WeakEntity<Workbench>,
+    agent: &str,
+    restored: Vec<DraftPin>,
+    cx: &mut App,
+) {
+    let _ = bench.update(cx, |bench, cx| {
+        bench.desks.update(cx, |desks, cx| {
+            let list = desks.pins_shown.drafts.entry(agent.to_owned()).or_default();
+            let existing = std::mem::take(list);
+            *list = restored;
+            list.extend(existing);
+            cx.notify();
+        });
+        bench.show_pins(cx);
+        bench.parts.redraw_stage(cx);
+    });
 }

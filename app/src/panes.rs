@@ -767,7 +767,15 @@ impl Workbench {
             let session = match core.request_typed::<call::StripShell>(strip.at()).await {
                 Ok(session) => session,
                 Err(error) => {
-                    eprintln!("sikemux: no shell for the split: {error}");
+                    let _ = bench.update(cx, |bench, cx| {
+                        bench.notify(
+                            crate::toast::error(t!(
+                                "Could not open split terminal: {error}",
+                                error = error
+                            )),
+                            cx,
+                        );
+                    });
                     return;
                 }
             };
@@ -785,8 +793,12 @@ impl Workbench {
                 .await;
             let _ = bench.update(cx, |bench, cx| {
                 bench.panes.zoomed = None;
-                if let Ok(added) = added {
-                    bench.focus_pane(added, cx);
+                match added {
+                    Ok(added) => bench.focus_pane(added, cx),
+                    Err(error) => bench.notify(
+                        crate::toast::error(t!("Could not split pane: {error}", error = error)),
+                        cx,
+                    ),
                 }
                 bench.parts.redraw_stage(cx);
             });

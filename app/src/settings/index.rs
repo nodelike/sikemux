@@ -209,22 +209,6 @@ impl Page {
             .chain([Account, Servers, Team])
             .chain(FOOT)
     }
-
-    /// The page called `name`, as the list on the left shows it.
-    pub fn named(name: &str) -> Option<Page> {
-        Page::all().find(|page| page.name().eq_ignore_ascii_case(name))
-    }
-
-    /// The page after or before this one in the list, wrapping around.
-    pub fn step(self, forward: bool) -> Page {
-        let all: Vec<Page> = Page::all().collect();
-        let at = all.iter().position(|page| *page == self).unwrap_or(0);
-        let next = match forward {
-            true => (at + 1) % all.len(),
-            false => (at + all.len() - 1) % all.len(),
-        };
-        all.get(next).copied().unwrap_or(self)
-    }
 }
 
 /// One place in settings a search can take the person to: a section, or a

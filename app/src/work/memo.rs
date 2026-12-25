@@ -1268,7 +1268,7 @@ fn files(page: &Page, item: &WorkItem, this: &WeakEntity<Page>, cx: &App) -> Opt
     };
     let rows = (item.outputs.iter().take(shown).enumerate()).map(|(at, output)| {
         let (this, page_id, work) = (this.clone(), output.page.clone(), item.clone());
-        let title = (output.title.clone()).unwrap_or_else(|| t!("Page").to_owned());
+        let title = (output.title.clone()).unwrap_or_else(|| t!("Artifact").to_owned());
         div()
             .id(SharedString::from(format!("work-output-{at}")))
             .role(Role::Button)

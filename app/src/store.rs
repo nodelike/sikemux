@@ -926,6 +926,7 @@ fn clone_update(update: &Update) -> Option<Update> {
         Update::RestartFailed(pid, reason) => Some(Update::RestartFailed(*pid, reason.clone())),
         Update::TerminalExited(session, code) => Some(Update::TerminalExited(*session, *code)),
         Update::Remote(status) => Some(Update::Remote(status.clone())),
+        Update::RemoteError(error) => Some(Update::RemoteError(error.clone())),
         Update::Changed {
             place,
             topic,
