@@ -563,6 +563,7 @@ impl Director {
             self.sign_in();
             self.seed_update();
             self.seed_calls();
+            self.seed_servers();
             #[cfg(feature = "drive")]
             self.seed_limits();
             self.apply()?;
@@ -574,7 +575,7 @@ impl Director {
                 })
                 .map_err(|error| anyhow!("{error}"))?;
             self.pump()?;
-            // Last, since what the core says in between puts its own back.
+            // Again, since what the core says in between puts its own back.
             self.seed_servers();
             self.cx
                 .update_window(self.window, |_, window, cx| window.draw(cx).clear(cx))
