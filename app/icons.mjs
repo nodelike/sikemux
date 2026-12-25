@@ -33,7 +33,6 @@ const DRAWN = {
   globe: [ICONS, "IconGlobe"],
   stack: [ICONS, "IconStack"],
   agent: [ICONS, "IconAgent"],
-  agents: [ICONS, "IconAgents"],
   file: [ICONS, "IconFile"],
   table: [ICONS, "IconTable"],
   editor: [ICONS, "IconEditor"],

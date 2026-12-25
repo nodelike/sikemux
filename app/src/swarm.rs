@@ -188,7 +188,7 @@ fn header(bench: &Workbench, t: &Tokens, cx: &mut Context<Workbench>) -> AnyElem
         .flex()
         .items_center()
         .gap(SPACE_3)
-        .child(ui::icon(Icon::Agents, 15.).text_color(t.accent))
+        .child(ui::icon(Icon::Agent, 15.).text_color(t.accent))
         .child(shows)
         .children((page.view.as_ref()).map(|view| counts(view, t)))
         .child(div().flex_1())
