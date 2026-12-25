@@ -619,15 +619,15 @@ impl GitPane {
                         .as_ref()
                         .is_some_and(|wt| wt.path == Path::new(&self.repo))
                 }) {
-                    let name = format!("@{}", agent.title);
-                    return (name.into(), Some(Recipient::Agent(agent.id.clone())));
+                    let name = handle_or_title(bench, &agent.id, &agent.title);
+                    return (name, Some(Recipient::Agent(agent.id.clone())));
                 }
             }
         }
         let choices = send_to::choices(bench);
         if let Some(first) = choices.into_iter().next() {
             let label = match &first.to {
-                Recipient::Agent(_) => format!("@{}", first.label).into(),
+                Recipient::Agent(id) => handle_or_title(bench, id, &first.label),
                 Recipient::NewChat { .. } => first.label,
             };
             return (label, Some(first.to));
@@ -1350,6 +1350,13 @@ impl Render for GitPane {
                     .children(away)
                     .child(div().flex_1().min_h_0().child(stream)),
             )
+    }
+}
+
+fn handle_or_title(bench: &Workbench, id: &str, title: &str) -> SharedString {
+    match bench.agent_handle(id) {
+        Some(handle) => format!("@{handle}").into(),
+        None => title.to_owned().into(),
     }
 }
 
