@@ -11,6 +11,7 @@ use super::Workbench;
 use crate::core::{Ask, Asks};
 use crate::keymap::{Minimize, RunProjectAction, ToggleFullScreen, Zoom};
 use crate::panes::Towards;
+use crate::rail::Rail;
 use crate::store::WindowScope;
 use crate::windows::Start;
 use sikemux_calls::params::NoParams;
@@ -238,6 +239,9 @@ commands! {
     CloseTab = "pane.close" (ClosesSettings) acts |bench, window, cx| bench.close_front(window, cx);
     /// Hides both rails.
     FocusMode = "view.focusMode" acts |bench, _, cx| bench.toggle_focus_mode(cx);
+    /// Keeps a rail open, or closes it, from the View menu.
+    ToggleSideRail = "view.sideRail" acts |bench, _, cx| bench.toggle_rail(Rail::Side, cx);
+    ToggleAgentsRail = "view.agentsRail" acts |bench, _, cx| bench.toggle_rail(Rail::Agents, cx);
     /// A new shell beside the view in focus, to its right or below it, or behind it as a tab.
     SplitRow = "pane.splitRow" acts |bench, _, cx| bench.split_front(SplitDir::Row, cx);
     SplitColumn = "pane.splitColumn" acts |bench, _, cx| bench.split_front(SplitDir::Column, cx);
@@ -263,6 +267,10 @@ commands! {
     /// Stops every agent and terminal the core runs, then quits.
     QuitAndStopEverything = "app.quitAndStopEverything" acts |bench, _, _| {
         let _ = bench.asks.send(Ask::Shutdown);
+    };
+    /// Asks for a newer version and says in a toast how that went.
+    CheckForUpdates = "app.checkForUpdates" acts |bench, _, cx| {
+        crate::settings::check_now(bench, cx)
     };
     /// The sheet a bug report is written in, before it is filed on the public tracker.
     ReportBug = "support.reportBug" opens |bench, window, cx| {

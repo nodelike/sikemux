@@ -572,7 +572,7 @@ fn face(
         .relative()
         .size(px(size))
         .flex_none()
-        .child(round_disc(teammate, size, read))
+        .child(round_disc(teammate, size, read, cx))
         .child(hairline(size, cx).left(px(-HAIRLINE)).top(px(-HAIRLINE)))
         .children(
             dot(teammate, size, ring, hover_ring, cx).map(|dot| dot.left(px(inset)).top(px(inset))),
@@ -591,7 +591,7 @@ fn dot_measure(size: f32) -> (f32, f32) {
     (outer, size + DOT_SPILL - outer)
 }
 
-fn round_disc(teammate: &TeammatePresence, size: f32, read: &Workbench) -> AnyElement {
+fn round_disc(teammate: &TeammatePresence, size: f32, read: &Workbench, cx: &App) -> AnyElement {
     div()
         .size(px(size))
         .flex_none()
@@ -600,7 +600,7 @@ fn round_disc(teammate: &TeammatePresence, size: f32, read: &Workbench) -> AnyEl
         .when(teammate.state == PresenceState::Away, |disc| {
             disc.opacity(0.55)
         })
-        .child(disc(&teammate.person, size, read))
+        .child(disc(&teammate.person, size, read, cx))
         .into_any_element()
 }
 
@@ -671,7 +671,7 @@ fn stack(people: &[TeammatePresence], look: Stack, read: &Workbench, cx: &App) -
             .rounded_full()
             .bg(look.ring_color)
             .group_hover("team-pile", move |style| style.bg(hover_ring))
-            .child(round_disc(teammate, look.size, read))
+            .child(round_disc(teammate, look.size, read, cx))
             .child(
                 hairline(look.size, cx)
                     .left(px(look.ring - HAIRLINE))
@@ -697,7 +697,7 @@ fn stack(people: &[TeammatePresence], look: Stack, read: &Workbench, cx: &App) -
         .into_any_element()
 }
 
-fn disc(person: &Teammate, size: f32, read: &Workbench) -> AnyElement {
+fn disc(person: &Teammate, size: f32, read: &Workbench, cx: &App) -> AnyElement {
     if let Some(url) = &person.picture {
         return ui::photo(
             Picture::Remote(Remote::new(url.clone(), read.asks.clone())).source_at(px(size)),
@@ -706,6 +706,16 @@ fn disc(person: &Teammate, size: f32, read: &Workbench) -> AnyElement {
         .into_any_element();
     }
     let hue = ui::hue_of(&person.member);
+    let (ground, ink) = match Tokens::get(cx).dark {
+        true => (
+            gpui_kit::hsla(hue, 0.12, 0.18, 1.),
+            gpui_kit::hsla(hue, 0.26, 0.76, 1.),
+        ),
+        false => (
+            gpui_kit::hsla(hue, 0.5, 0.5, 0.2),
+            gpui_kit::hsla(hue, 0.6, 0.34, 1.),
+        ),
+    };
     let parts: Vec<&str> = person.name.split_whitespace().collect();
     let letters: String = match parts.as_slice() {
         [] => "?".into(),
@@ -718,8 +728,8 @@ fn disc(person: &Teammate, size: f32, read: &Workbench) -> AnyElement {
         .items_center()
         .justify_center()
         .rounded_full()
-        .bg(gpui_kit::hsla(hue, 0.12, 0.18, 1.))
-        .text_color(gpui_kit::hsla(hue, 0.26, 0.76, 1.))
+        .bg(ground)
+        .text_color(ink)
         .text_size(px((size * 0.44).round()))
         .font_weight(FontWeight::SEMIBOLD)
         .child(letters.to_uppercase())

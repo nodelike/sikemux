@@ -10,7 +10,8 @@ use sikemux_calls::tasks::ProjectConfigRead;
 use sikemux_calls::tasks::ProjectParams;
 use sikemux_tasks::config::ConfigLoad;
 use sikemux_tasks::config::Stated;
-use sikemux_view::layout::PaneKind;
+use sikemux_tasks::config::CONFIG_FILE;
+use sikemux_view::layout::{Pane, PaneKind};
 use tokio::sync::oneshot;
 
 use sikemux_calls::git::call as git_call;
@@ -24,6 +25,8 @@ use crate::workbench::{Strip, Workbench};
 use sikemux_calls::custom_command::RunCustomParams;
 
 const REMEMBERED: usize = 20;
+/// How many of those the deck lists on top of its groups.
+const RECENT_SHOWN: usize = 6;
 
 macro_rules! picks {
     ($($kind:ident = $prefix:literal,)*) => {
@@ -249,36 +252,33 @@ fn action_rows(config: &ProjectConfigRead, cx: &App) -> Vec<Row> {
         .collect()
 }
 
-/// The deck's rows for each worktree of the project's repository: open it as a project, and
-/// remove it unless it is the main checkout or the one in front.
+/// The deck's rows for each other worktree of the project's repository: open it as a project,
+/// and remove it unless it is the main checkout.
 fn worktree_rows(worktrees: &Vec<GitWorktree>) -> Vec<Row> {
     let mut rows = Vec::new();
     for worktree in worktrees {
         let path = worktree.path.as_str();
-        if worktree.bare {
+        if worktree.bare || worktree.current {
             continue;
         }
-        let current = worktree.current;
         let branch = worktree.branch.as_deref().unwrap_or(t!("detached"));
-        let title = if current {
-            t!("Open current worktree").to_owned()
-        } else {
-            t!("Open worktree: {branch}", branch = branch)
-        };
         rows.push(
-            Row::new(Pick::OpenWorktree(path).key(), title)
-                .meta(t!("worktrees"))
-                .also(path),
+            Row::new(
+                Pick::OpenWorktree(path).key(),
+                t!("Open worktree: {branch}", branch = branch),
+            )
+            .meta(t!("worktrees"))
+            .also(path),
         );
-        if !current && !worktree.is_main {
+        if !worktree.is_main {
             rows.push(
                 Row::new(
                     Pick::RemoveWorktree(path).key(),
                     t!("Remove worktree: {branch}", branch = branch),
                 )
                 .meta(t!("worktrees"))
-                .also(path)
-                .also(branch),
+                .about(branch)
+                .also(path),
             );
         }
     }
@@ -326,39 +326,112 @@ impl Workbench {
             );
         }
         let tasks = &read.tasks;
-        rows.extend(tasks.iter().map(|task| {
+        let running = self.person_runs().0.map(|running| &running.run);
+        let idle =
+            (tasks.iter()).filter(|task| running.is_none_or(|running| running.task_id != task.id));
+        rows.extend(idle.map(|task| {
             Row::new(Pick::RunTask(&task.id).key(), task.label.clone())
                 .meta(t!("Processes"))
                 .also(&t!("Run process from {cwd}", cwd = task.cwd))
                 .also("Processes")
         }));
-        let Some(running) = self.person_runs().0 else {
+        let Some(running) = running else {
             return rows;
         };
-        let task = &running.run.task_id;
-        if tasks.iter().any(|listed| listed.id == *task) {
+        let listed = tasks.iter().find(|task| task.id == running.task_id);
+        let label = (listed.map(|task| task.label.as_str()))
+            .or(running.label.as_deref())
+            .unwrap_or(&running.task_id);
+        if listed.is_some() {
             rows.push(
-                Row::new(Pick::RestartTask(task).key(), t!("Restart active process"))
-                    .meta(t!("Processes"))
-                    .also(
-                        "Stop the current project process and start its current trusted definition",
-                    ),
+                Row::new(
+                    Pick::RestartTask(&running.task_id).key(),
+                    t!("Restart {label}", label = label),
+                )
+                .meta(t!("Processes"))
+                .also("Processes"),
             );
         }
         rows.push(
             Row::new(
-                Pick::StopTask(&running.run.execution_id).key(),
-                t!("Stop active process"),
+                Pick::StopTask(&running.execution_id).key(),
+                t!("Stop {label}", label = label),
             )
             .meta(t!("Processes"))
-            .also("Stop only the exact terminal owned by the current project process"),
+            .also("Processes"),
         );
         rows
+    }
+
+    /// Whether the deck lists command `id`: not a numbered or directional one, which only its
+    /// keys make sense for, nor one with nothing to act on now.
+    fn offered(&self, id: &str, cx: &App) -> bool {
+        const KEYS_ONLY: [&str; 4] = ["tab.goto", "space.goto", "pane.focus", "pane.resize"];
+        if KEYS_ONLY.iter().any(|family| id.starts_with(family)) {
+            return false;
+        }
+        match id {
+            "palette.commands" => false,
+            "session.close" => self.strip().is_some(),
+            "session.next" | "session.previous" => self.strips_in_order().len() > 1,
+            "session.lastUsed" => {
+                (self.last_place.as_ref()).is_some_and(|last| self.strips_in_order().contains(last))
+            }
+            "session.nextGroup" => {
+                let terminals = self.strip() == Some(Strip::Terminals);
+                (self.strips_in_order().iter())
+                    .any(|strip| (*strip == Strip::Terminals) != terminals)
+            }
+            "window.playbook" | "window.git" => self.project().is_some(),
+            "window.openProject" => self.projects().iter().any(|project| !project.space_home),
+            "window.tasks" | "desk.toggle" | "desk.alone" | "browser.address" => {
+                self.front_agent().is_some() || self.latest_here().is_some()
+            }
+            "browser.tabReopen" => self.front_agent().is_some(),
+            "browser.reload" | "browser.back" | "browser.forward" | "browser.snip" => {
+                self.front_pages(cx).is_some()
+            }
+            "pane.splitRow" | "pane.splitColumn" | "pane.splitStack" => {
+                self.focused_view().is_some()
+            }
+            "pane.zoom" => {
+                self.filling_view().is_some()
+                    || (self.tab()).is_some_and(|tab| matches!(tab.pane, Pane::Split { .. }))
+            }
+            "navigation.back" => self.visits.can_go_back,
+            "navigation.forward" => self.visits.can_go_forward,
+            _ => true,
+        }
+    }
+
+    /// The deck's rows under their headings: the few run last, then each category's together.
+    fn grouped(&self, rows: Vec<Row>) -> Vec<Row> {
+        let mut categories: Vec<SharedString> = Vec::new();
+        let mut placed: Vec<(usize, Row)> = (rows.into_iter())
+            .map(|row| {
+                let recent = (self.recent_commands.iter())
+                    .take(RECENT_SHOWN)
+                    .position(|key| *key == row.key);
+                if let Some(at) = recent {
+                    return (at, row.group(t!("Recent")));
+                }
+                let known = categories.iter().position(|known| *known == row.meta);
+                let at = known.unwrap_or_else(|| {
+                    categories.push(row.meta.clone());
+                    categories.len() - 1
+                });
+                let category = row.meta.clone();
+                (RECENT_SHOWN + at, row.group(category))
+            })
+            .collect();
+        placed.sort_by_key(|(at, _)| *at);
+        placed.into_iter().map(|(_, row)| row).collect()
     }
 
     pub fn toggle_commands(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut rows: Vec<Row> = keymap::shortcuts()
             .iter()
+            .filter(|shortcut| self.offered(shortcut.id, cx))
             .filter(|shortcut| cx.build_action(shortcut.id, None).is_ok())
             .map(|shortcut| {
                 Row::new(Pick::Builtin(shortcut.id).key(), tr(shortcut.label))
@@ -405,14 +478,8 @@ impl Workbench {
                     .also(&command.command)
             }));
         }
-        let recent = |row: &Row| {
-            self.recent_commands
-                .iter()
-                .position(|key| *key == row.key)
-                .unwrap_or(usize::MAX)
-        };
-        rows.sort_by_key(recent);
         let base = rows.clone();
+        let rows = self.grouped(rows);
         let spec = Spec::new(
             "palette.commands",
             t!("type a command…"),
@@ -448,10 +515,14 @@ impl Workbench {
                             toast::error(format!("sikemux.json: {errors}")).autohide(false),
                             cx,
                         );
+                        if let Some(project) = bench.project() {
+                            let file = project.path.join(CONFIG_FILE);
+                            bench.open_file(&file, cx);
+                        }
                     }
                     Some(Pick::RemoveWorktree(path)) => {
-                        let branch = row.search.rsplit(' ').next().unwrap_or_default();
-                        bench.remove_worktree_at(path.to_owned(), branch.to_owned(), cx)
+                        let branch = row.about.clone().unwrap_or_default().to_string();
+                        bench.remove_worktree_at(path.to_owned(), branch, cx)
                     }
                     None => {}
                 }
@@ -489,6 +560,7 @@ impl Workbench {
                 rows.extend(config.iter().flat_map(|config| preview_rows(config, &id)));
                 rows.extend(config.iter().flat_map(|config| action_rows(config, cx)));
                 rows.extend(worktrees.iter().flat_map(worktree_rows));
+                let rows = bench.grouped(rows);
                 if let Some(palette) = bench
                     .overlays
                     .palette
@@ -641,12 +713,15 @@ impl Workbench {
                     };
                     let output = result.output.trim();
                     let code = result.code;
-                    let said = if output.is_empty() {
-                        t!("exit {code}", code = code)
-                    } else {
-                        output.to_owned()
+                    let said = match (output.is_empty(), code) {
+                        (true, 0) => t!("{title} finished", title = title),
+                        (true, _) => t!(
+                            "{title}: {said}",
+                            title = title,
+                            said = t!("exit {code}", code = code)
+                        ),
+                        (false, _) => t!("{title}: {said}", title = title, said = output),
                     };
-                    let said = t!("{title}: {said}", title = title, said = said);
                     let note = if code == 0 {
                         toast::success(said)
                     } else {

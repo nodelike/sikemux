@@ -18,7 +18,7 @@ use crate::stage_screen::Screen;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     actions, div, px, AnyElement, App, Context, FocusHandle, FontWeight, InteractiveElement,
-    IntoElement, KeyBinding, ParentElement, Styled, Window,
+    IntoElement, KeyBinding, ParentElement, StatefulInteractiveElement, Styled, Window,
 };
 use sikemux_calls::call;
 use sikemux_calls::params::NoParams;
@@ -101,6 +101,11 @@ pub fn pane(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
             )),
             &t,
         ),
+        Some(view) if page.canvas && view.agents.is_empty() => said(
+            t!("Nothing running"),
+            Some(t!("What waits in line starts when there is room.")),
+            &t,
+        ),
         Some(view) if page.canvas => canvas::map(bench, view, cx),
         Some(view) => wall::wall(bench, view, cx),
     };
@@ -117,9 +122,42 @@ pub fn pane(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
                 .flex_col()
                 .child(header(bench, &t, cx))
                 .children((page.view.as_ref()).map(|view| slot::slot(bench, view, cx)))
+                .children((page.view.as_ref()).and_then(|view| notices(bench, view, &t, cx)))
                 .child(body),
         )
         .into_any_element()
+}
+
+/// What both views need said over them: clashes, how Sync all went and, over the map, what waits
+/// in line, which the wall keeps under each band.
+fn notices(
+    bench: &Workbench,
+    view: &SwarmSafetyView,
+    t: &Tokens,
+    cx: &mut Context<Workbench>,
+) -> Option<AnyElement> {
+    let mut lines = wall::callouts(bench, view, t, cx);
+    let queued: Vec<_> = view.governor.queued_spawns.iter().collect();
+    if bench.swarm.canvas && !queued.is_empty() {
+        lines.push(wall::queue(view, &queued, t, cx));
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    Some(
+        div()
+            .id("swarm-notices")
+            .flex_none()
+            .max_h(px(168.))
+            .overflow_y_scroll()
+            .px(SPACE_3H)
+            .pb(SPACE_3)
+            .flex()
+            .flex_col()
+            .gap(SPACE_2)
+            .children(lines)
+            .into_any_element(),
+    )
 }
 
 /// An agent's mark as the rail draws it: the chief's, else its face, else the mark of its CLI.

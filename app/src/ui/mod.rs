@@ -304,12 +304,13 @@ pub fn initials(name: &str, key: &str, size: f32, cx: &App) -> Div {
 }
 
 /// A person's initials on a quiet tint of their own hue, as [`org_mark`] draws an org's letter.
-pub fn quiet_initials(name: &str, key: &str, size: f32) -> Div {
+pub fn quiet_initials(name: &str, key: &str, size: f32, cx: &App) -> Div {
     let hue = hue_of(if key.is_empty() { name } else { key });
+    let lightness = if Tokens::get(cx).dark { 0.68 } else { 0.34 };
     initials_disc(name, size)
         .rounded_full()
         .bg(gpui_kit::hsla(hue, 0.5, 0.5, 0.2))
-        .text_color(gpui_kit::hsla(hue, 0.6, 0.68, 1.))
+        .text_color(gpui_kit::hsla(hue, 0.6, lightness, 1.))
 }
 
 fn initials_disc(name: &str, size: f32) -> Div {

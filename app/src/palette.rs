@@ -91,6 +91,8 @@ pub struct Row {
     /// What the row can do besides being picked, in the menu of a right-click and of the ⋯ that
     /// takes its meta's place while it is highlighted.
     pub also_does: Option<AlsoDoes>,
+    /// What the chooser needs besides the key, such as the branch of a worktree's path.
+    pub about: Option<SharedString>,
     /// Everything typing matches against.
     pub search: String,
 }
@@ -123,7 +125,13 @@ impl Row {
             after_whole: false,
             tone: None,
             also_does: None,
+            about: None,
         }
+    }
+
+    pub fn about(mut self, about: impl Into<SharedString>) -> Self {
+        self.about = Some(about.into());
+        self
     }
 
     pub fn tone(mut self, tone: ui::Tone) -> Self {
@@ -1002,10 +1010,16 @@ fn line_of(bench: &Workbench, line: usize, cx: &mut Context<Workbench>) -> AnyEl
         None => return div().into_any_element(),
     };
     let armed = palette.spec.choice.as_ref().is_some_and(Choice::armed_now);
+    let headed = matches!(palette.lines.first(), Some(Line::Heading(_)));
     let meta: SharedString = match row.unarmed && armed {
         true => t!("opens safe").into(),
+        // Under a heading that already says it.
+        false if palette.spec.deck && headed && row.group.as_ref() == Some(&row.meta) => {
+            SharedString::default()
+        }
         false => row.meta.clone(),
     };
+
     let selected = palette.selected == Some(line);
     let ink = if row.disabled {
         t.text_tertiary

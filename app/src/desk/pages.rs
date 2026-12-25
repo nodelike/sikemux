@@ -138,7 +138,7 @@ impl Workbench {
     }
 
     /// The front agent, while its desk is open on its pages.
-    pub(super) fn front_pages(&self, cx: &App) -> Option<String> {
+    pub(crate) fn front_pages(&self, cx: &App) -> Option<String> {
         let (tab, _, agent) = self.front_agent()?;
         self.desk_of(&tab, &agent)?;
         (self.stored_desk_kind(&agent, cx) == DeskKind::Pages).then_some(agent)

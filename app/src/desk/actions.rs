@@ -1505,7 +1505,7 @@ impl Workbench {
         self.bring_latest(latest, cx)
     }
 
-    pub(super) fn latest_here(&self) -> Option<PlacedAgent> {
+    pub(crate) fn latest_here(&self) -> Option<PlacedAgent> {
         self.latest_agent(self.agents_of(&self.project()?.id))
     }
 

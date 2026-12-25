@@ -46,8 +46,8 @@ pub struct Visits {
     /// The ask Back closed, which Forward opens again while its agent's tab stays in front.
     pub(crate) ask_forward: Option<u64>,
     /// Whether going back, and forward, would reach a tab still open.
-    can_go_back: bool,
-    can_go_forward: bool,
+    pub(crate) can_go_back: bool,
+    pub(crate) can_go_forward: bool,
 }
 
 impl Visits {

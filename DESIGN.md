@@ -99,6 +99,7 @@ made for other apps.
   only when the map is too far out to read, and lines break off round words. It opens already
   settled, moves only for a change or a drag, and draws nothing at rest. Pointing at a node keeps
   it and what it is tied to and dims the rest. A click opens the chat, a right click its card.
+  What waits in line and the last Sync result sit in a strip above it.
 - Freeze all, the one control that stops everyone's work, is pressed and held; it
   fills while it is held.
 - Settings pages are one sheet, not stacked cards: each section is a spaced-capital

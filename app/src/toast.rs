@@ -7,6 +7,7 @@ use std::rc::Rc;
 
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{h_flex, WindowExt};
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     div, px, relative, App, EntityId, FontWeight, Global, InteractiveElement, IntoElement,
     ParentElement, Pixels, SharedString, StyleRefinement, Styled, WeakEntity, Window, WindowId,
@@ -147,10 +148,12 @@ fn toast(kind: Kind, text: SharedString, action: Option<Action>) -> Notification
                 div()
                     .flex_1()
                     .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .group_hover(ROW, |this| this.whitespace_normal())
+                    .when(!matches!(kind, Kind::Error), |said| {
+                        said.overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .group_hover(ROW, |this| this.whitespace_normal())
+                    })
                     .text_size(theme::ui_text(TEXT).to_pixels(rem))
                     .line_height(relative(1.4))
                     .child(text.clone()),
@@ -159,7 +162,6 @@ fn toast(kind: Kind, text: SharedString, action: Option<Action>) -> Notification
                 let act = action.act.clone();
                 Button::new("act", action.label, action.variant)
                     .sized(BUTTON_HEIGHT, BUTTON_PADDING, TEXT_XS)
-                    .mouse_only(true)
                     .on_click(cx.listener(move |note, _, window, cx| {
                         act(window, cx);
                         note.dismiss(window, cx);

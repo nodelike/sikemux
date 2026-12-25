@@ -81,6 +81,8 @@ pub(super) fn space_chief_row(
         let rolled = view.inbox.projects.get(&home_id)?;
         if rolled.working {
             ui::status_mark(&key, AgentStatus::Working, cx)
+        } else if rolled.group == AgentGroup::Blocked {
+            ui::status_mark(&key, AgentStatus::Blocked, cx)
         } else if rolled.group == AgentGroup::Done {
             ui::status_mark(&key, AgentStatus::Done, cx)
         } else {
