@@ -1165,12 +1165,25 @@ impl Collisions {
 }
 
 fn in_project(core: &Core, project: &str, agent: &str) -> bool {
-    if core
-        .names()
-        .get(agent)
-        .is_some_and(|named| named.project == project)
-    {
-        return true;
+    if let Some(named) = core.names().get(agent) {
+        if named.project == project {
+            return true;
+        }
+        if !named.project.is_empty() {
+            let project_path = real(Path::new(project));
+            let named_path = real(Path::new(&named.project));
+            if project_path.starts_with(&named_path) {
+                return true;
+            }
+            if let Some(info) = core.workspaces().project_by_path_or_id(&named.project) {
+                if info
+                    .local_repos()
+                    .any(|(_, repo_path)| real(repo_path) == project_path)
+                {
+                    return true;
+                }
+            }
+        }
     }
     // Cross-project collision support: when two projects share the same canonical repository
     // checkout, match agents working in that same canonical checkout root.

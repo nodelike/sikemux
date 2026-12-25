@@ -388,7 +388,10 @@ impl Outside {
                 && matches!(agent.status, AgentStatus::Working)
                 && match self.top_of(core, &agent.agent_id) {
                     Some(at) => at == top,
-                    None => agent.project == project,
+                    None => {
+                        agent.project == project
+                            || (!agent.project.is_empty() && top.starts_with(&agent.project))
+                    }
                 }
         });
         let mut candidates: Vec<(PathBuf, Written, bool)> = seen
@@ -882,6 +885,20 @@ fn record(
     }
     if !edits.is_empty() {
         store.append(project, &edits);
+        let mut mirrors: HashMap<String, Vec<Edit>> = HashMap::new();
+        for edit in &edits {
+            if edit.agent_id.is_empty() {
+                continue;
+            }
+            if let Some(named) = core.names().get(&edit.agent_id) {
+                if !named.project.is_empty() && named.project != project {
+                    mirrors.entry(named.project).or_default().push(edit.clone());
+                }
+            }
+        }
+        for (mirror_project, mirror_edits) in mirrors {
+            store.append(&mirror_project, &mirror_edits);
+        }
     }
     for agent_id in writers {
         (core.repo_above().turn_state_wrote)(core, &agent_id);
