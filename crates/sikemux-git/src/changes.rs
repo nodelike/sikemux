@@ -29,7 +29,9 @@ fn write_diff_to_string(diff: &git2::Diff) -> Result<String, String> {
 fn git_diff_sync(repo: String, path: String, staged: bool) -> Result<String, String> {
     let r = open_repo(&repo)?;
     let mut opts = DiffOptions::new();
-    opts.pathspec(&path).context_lines(3);
+    opts.pathspec(&path)
+        .map_err(|e| e.message().to_string())?
+        .context_lines(3);
 
     if staged {
         let head_tree = r.head().ok().and_then(|h| h.peel_to_tree().ok());
@@ -50,6 +52,7 @@ fn git_diff_sync(repo: String, path: String, staged: bool) -> Result<String, Str
     let mut untracked = DiffOptions::new();
     untracked
         .pathspec(&path)
+        .map_err(|e| e.message().to_string())?
         .context_lines(3)
         .include_untracked(true)
         .recurse_untracked_dirs(true)

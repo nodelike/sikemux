@@ -68,7 +68,7 @@ fn read_head(repo: &Repository) -> GitStatus {
         }
         if let Ok(branch) = repo.find_branch(&status.branch, BranchType::Local) {
             if let Ok(up) = branch.upstream() {
-                if let Some(n) = up.name().ok().flatten() {
+                if let Ok(n) = up.name() {
                     status.upstream = Some(n.to_string());
                 }
                 if let (Some(local_oid), Some(up_oid)) = (head.target(), up.get().target()) {
@@ -107,7 +107,7 @@ fn read_files(repo: &Repository, paths: &[String]) -> Result<Vec<GitFile>, Strin
     if !paths.is_empty() {
         opts.disable_pathspec_match(true);
         for path in paths {
-            opts.pathspec(path);
+            opts.pathspec(path).map_err(|e| e.message().to_string())?;
         }
     }
     let mut files = Vec::new();

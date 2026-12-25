@@ -8,7 +8,7 @@ description = "Cross-platform desktop automation engine and desktop_drive Code M
 [dependencies]
 base64.workspace = true
 hex = "0.4"
-rquickjs = { version = "0.14", default-features = false, features = ["std", "futures", "disable-assertions"] }
+rquickjs = { version = "0.15", default-features = false, features = ["std", "futures", "disable-assertions"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.11"
