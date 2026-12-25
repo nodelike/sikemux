@@ -379,12 +379,12 @@ async fn run(
                                 let _ = updates.send(Update::HostReach(host, true));
                             }
                             Some(Happened::Lost(host)) => {
+                                let _ = updates.send(Update::HostReach(host.clone(), false));
                                 for &key in watches.hosts.get(&host).into_iter().flat_map(HashMap::keys) {
                                     let _ = updates.send(key.hand(Update::Refused(Place::Account(host.clone()), key.read, format!("{host} is out of reach"))));
                                 }
                                 host_streams.remove(&host);
                                 waiting_terminals.remove(&host);
-                                let _ = updates.send(Update::HostReach(host, false));
                             }
                             Some(Happened::Event(host, event)) => match *event {
                                 ClientEvent::Grid { stream, frame } => {
