@@ -135,6 +135,7 @@ const NEVER_STOOD_IN: &[&str] = &[
 const CACHES: &[&str] = &["kache", "sccache"];
 const KACHE_INCREMENTAL: &str = "KACHE_ADAPTIVE_INCREMENTAL";
 const KACHE_EXECUTABLES: &str = "KACHE_CACHE_EXECUTABLES";
+const CARGO_INCREMENTAL: &str = "CARGO_INCREMENTAL";
 
 /// The programs of the built-in list, which the shim always stands in for.
 pub(crate) fn built_in_programs() -> impl Iterator<Item = &'static str> {
@@ -316,14 +317,20 @@ pub(crate) fn rustc_cache() -> Vec<(String, String)> {
         })
         .into_iter()
         .collect();
-    let kache = Path::new(&wrapper)
-        .file_name()
-        .is_some_and(|name| name == "kache");
+    let wrapper_name = Path::new(&wrapper).file_name();
+    let kache = wrapper_name.is_some_and(|name| name == "kache");
+    let sccache = wrapper_name.is_some_and(|name| name == "sccache");
     if kache && std::env::var_os(KACHE_INCREMENTAL).is_none() {
         env.push((KACHE_INCREMENTAL.to_owned(), "0".to_owned()));
     }
     if kache && std::env::var_os(KACHE_EXECUTABLES).is_none() {
         env.push((KACHE_EXECUTABLES.to_owned(), "0".to_owned()));
+    }
+    if sccache
+        && std::env::var_os(CARGO_INCREMENTAL).is_none()
+        && sikemux_process::user_environment::var(CARGO_INCREMENTAL).is_none()
+    {
+        env.push((CARGO_INCREMENTAL.to_owned(), "0".to_owned()));
     }
     env
 }
