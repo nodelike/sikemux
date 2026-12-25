@@ -212,7 +212,7 @@ private fun UnpairedHostPrompt(
                 scope.launch {
                     try {
                         hub.forget(entry.core)
-                        hostJoins?.forgotHost(entry.core)
+                        hostJoins?.forgotHost(entry.core, entry.device.owningServerId)
                     } catch (error: Throwable) {
                         haptics.errorReject()
                         problem = problemOf(error)

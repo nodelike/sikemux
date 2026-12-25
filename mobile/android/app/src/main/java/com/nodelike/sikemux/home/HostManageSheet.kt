@@ -117,7 +117,7 @@ internal fun HostManageBody(
                 scope.launch {
                     try {
                         hub.forget(entry.core)
-                        hostJoins?.forgotHost(entry.core)
+                        hostJoins?.forgotHost(entry.core, entry.device.owningServerId)
                         onDismiss()
                     } catch (error: Throwable) {
                         haptics.errorReject()
