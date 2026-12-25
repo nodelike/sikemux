@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::chat::FailureKind;
 use crate::goals::DeskPage;
-use crate::turn::{ChecksStand, TurnWaitKind};
+use crate::turn::{AccountHold, ChecksStand, TurnWaitKind};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -112,6 +112,8 @@ pub enum NowFact {
     },
     Failed {
         why: FailureKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hold: Option<AccountHold>,
     },
     Stopped,
     Working {

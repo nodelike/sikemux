@@ -801,7 +801,8 @@ pub(super) fn trouble(
     {
         buttons.push(report_this(&agent.id, &parts.join(": "), None, &this));
     }
-    if matches!(kind, Some(FailureKind::Limit | FailureKind::Payment)) {
+    let held = matches!(kind, Some(FailureKind::Limit | FailureKind::Payment));
+    if held {
         let can = (head.turn.as_ref())
             .and_then(|turn| turn.failed.as_ref())
             .map(|failed| failed.can.as_slice())
@@ -832,7 +833,20 @@ pub(super) fn trouble(
                 });
             buttons.push(button.into_any_element());
         }
+    }
+    let verify = verify_at.is_some();
+    if let Some(url) = verify_at {
+        let verify = Button::new(
+            "chat-verify-account",
+            t!("Verify account"),
+            Variant::Outline,
+        )
+        .on_click(move |_, _, cx| cx.open_url(&url));
+        buttons.push(verify.into_any_element());
+    } else if held {
         buttons.push(crate::batons::quota_banner_button(&agent.id, &this));
+    }
+    if held || verify {
         buttons.push(match chat.resumes_at() {
             Some(at) => quiet(
                 &this,
@@ -849,18 +863,6 @@ pub(super) fn trouble(
             })
             .into_any_element(),
         });
-    }
-    if let Some(url) = verify_at {
-        let verify = Button::new(
-            "chat-verify-account",
-            t!("Verify account"),
-            Variant::Outline,
-        )
-        .on_click(move |_, _, cx| cx.open_url(&url));
-        buttons.push(verify.into_any_element());
-        buttons.push(act(t!("Retry"), "chat-retry", |bench, agent| {
-            bench.account_call::<call::RetryFailed>(agent)
-        }));
     }
     if kind == Some(FailureKind::SignIn) {
         buttons.extend(

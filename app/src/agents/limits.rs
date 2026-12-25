@@ -22,8 +22,8 @@ use sikemux_calls::agent_accounts::UsingReset;
 use sikemux_calls::call;
 use sikemux_calls::params::NoParams;
 use sikemux_view::agent_accounts::{
-    Profile, ResetKind, ResetOutcome, Usage, UsageWindow, SUBSCRIPTION_EXPIRED,
-    SUBSCRIPTION_PAST_DUE,
+    Profile, ResetKind, ResetOutcome, Usage, UsageWindow, ACCOUNT_NEEDS_VERIFICATION,
+    LICENSE_REQUIRED, SUBSCRIPTION_EXPIRED, SUBSCRIPTION_PAST_DUE,
 };
 use sikemux_view::workspace::LauncherInfo;
 
@@ -204,6 +204,8 @@ impl Shown<'_> {
         ) {
             (_, Some(SUBSCRIPTION_PAST_DUE), _) => t!("Payment past due").into(),
             (_, Some(SUBSCRIPTION_EXPIRED), _) => t!("Subscription ended").into(),
+            (_, Some(ACCOUNT_NEEDS_VERIFICATION), _) => t!("Account needs verification").into(),
+            (_, Some(LICENSE_REQUIRED), _) => t!("No valid license").into(),
             (Some(_), _, _) => t!("Could not read").into(),
             (None, _, Some(_)) => t!("No plan limits").into(),
             (None, _, None) => t!("Not read yet").into(),
@@ -729,6 +731,8 @@ fn rest_row(view: &View, agent: &Agent, shown: &Shown, numbers: f32, cx: &App) -
     if shown.is_subscription_inactive() {
         let label = match shown.no_limits_reason().as_deref() {
             Some(SUBSCRIPTION_EXPIRED) => t!("Ended"),
+            Some(ACCOUNT_NEEDS_VERIFICATION) => t!("Unverified"),
+            Some(LICENSE_REQUIRED) => t!("No license"),
             _ => t!("Past due"),
         };
         return row
