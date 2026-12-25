@@ -10,7 +10,6 @@ use sikemux_view::layout::Layout;
 use sikemux_view::layout::OpenTab;
 use sikemux_view::layout::ProjectLayout;
 use sikemux_view::prefs::TabRailPage;
-use std::cell::Cell;
 use std::path::Path;
 use std::time::Duration;
 
@@ -71,7 +70,7 @@ pub fn window_buttons_at() -> Point<Pixels> {
 
 #[cfg(target_os = "macos")]
 thread_local! {
-    static WINDOW_BUTTONS: Cell<Option<Point<Pixels>>> = const { Cell::new(None) };
+    static WINDOW_BUTTONS: std::cell::Cell<Option<Point<Pixels>>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(target_os = "macos")]
