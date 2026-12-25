@@ -27,7 +27,7 @@ pub(super) struct World {
     pub(super) origin: Option<String>,
     /// The team's other hosts, in a scene where they ask about its tasks.
     teammates: Option<Teammates>,
-    _recorded_api: Option<teammates::RecordedApi>,
+    recorded_api: Option<teammates::RecordedApi>,
     pub(super) claude: PathBuf,
     pub(super) world: Value,
     pub(super) core_program: PathBuf,
@@ -237,7 +237,7 @@ impl World {
             checkout: None,
             origin: team.map(|(_, origin)| origin),
             teammates,
-            _recorded_api: recorded_api,
+            recorded_api,
             claude,
             world: args.world.clone(),
             core_program: args.core.clone(),
@@ -640,6 +640,19 @@ impl World {
                 self.project = Some((name, path));
             }
             "signed-in" => self.sign_in()?,
+            "org-catalog" => {
+                let catalog = std::fs::read(self.scene_path(step.text(0)?))?;
+                let changes = (step.words.iter().skip(1))
+                    .map(|word| {
+                        (word.text.split_once('='))
+                            .ok_or_else(|| anyhow!("write a change as slug=change"))
+                    })
+                    .collect::<anyhow::Result<Vec<_>>>()?;
+                let org = (self.recorded_api.as_ref())
+                    .context("only a scene on a recorded team has an org's catalog")?
+                    .serve_catalog(serde_json::from_slice(&catalog)?, &changes)?;
+                self.call("org_catalog.sync", json!({ "orgId": org }))?;
+            }
             "slow" => std::fs::write(self.work.join("bin").join(SLOW), step.text(0)?)?,
             "pick" => {
                 let agent_id = self.chat.clone();

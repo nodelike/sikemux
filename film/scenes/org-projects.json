@@ -1,0 +1,168 @@
+{
+  "orgId": "org_acme",
+  "orgRole": "user",
+  "projectCreation": "every_member",
+  "canCreateProjects": true,
+  "revocationEpoch": 1,
+  "bitbucketLocalMode": "proxy",
+  "projects": [
+    {
+      "id": "proj_storefront",
+      "orgId": "org_acme",
+      "slug": "storefront",
+      "name": "Storefront",
+      "description": "",
+      "defaultAccess": "all_members",
+      "defaultProjectRole": "contributor",
+      "executionPolicy": "any",
+      "productionApprovalQuorum": 1,
+      "status": "active",
+      "createdBy": "mem_maya",
+      "createdAt": "2026-12-01T09:00:00Z",
+      "updatedAt": "2026-12-20T09:00:00Z",
+      "repos": [
+        {
+          "id": "repo_storefront",
+          "alias": "storefront",
+          "provider": "github",
+          "remoteUrl": "https://acme.invalid/storefront.git",
+          "repoSlug": "acme/storefront",
+          "defaultBranch": "main",
+          "createdAt": "2026-12-01T09:00:00Z"
+        },
+        {
+          "id": "repo_warehouse",
+          "alias": "warehouse",
+          "provider": "github",
+          "remoteUrl": "https://acme.invalid/warehouse.git",
+          "repoSlug": "acme/warehouse",
+          "defaultBranch": "main",
+          "createdAt": "2026-12-01T09:00:00Z"
+        },
+        {
+          "id": "repo_payments",
+          "alias": "payments",
+          "provider": "github",
+          "remoteUrl": "https://acme.invalid/payments.git",
+          "repoSlug": "acme/payments",
+          "defaultBranch": "main",
+          "createdAt": "2026-12-01T09:00:00Z"
+        },
+        {
+          "id": "repo_design-tokens",
+          "alias": "design-tokens",
+          "provider": "github",
+          "remoteUrl": "https://acme.invalid/design-tokens.git",
+          "repoSlug": "acme/design-tokens",
+          "defaultBranch": "main",
+          "createdAt": "2026-12-01T09:00:00Z"
+        }
+      ],
+      "effectiveRole": "lead",
+      "canWrite": true,
+      "canManage": true,
+      "canApproveProduction": true,
+      "gitPermission": "write",
+      "accessSource": "default_access",
+      "vaultEpoch": 1
+    },
+    {
+      "id": "proj_brand-refresh",
+      "orgId": "org_acme",
+      "slug": "brand-refresh",
+      "name": "Brand refresh",
+      "description": "",
+      "defaultAccess": "all_members",
+      "defaultProjectRole": "contributor",
+      "executionPolicy": "any",
+      "productionApprovalQuorum": 1,
+      "status": "active",
+      "createdBy": "mem_maya",
+      "createdAt": "2026-12-01T09:00:00Z",
+      "updatedAt": "2026-12-20T09:00:00Z",
+      "repos": [],
+      "effectiveRole": "contributor",
+      "canWrite": true,
+      "canManage": false,
+      "canApproveProduction": false,
+      "gitPermission": "write",
+      "accessSource": "default_access",
+      "vaultEpoch": 1
+    },
+    {
+      "id": "proj_mobile-app",
+      "orgId": "org_acme",
+      "slug": "mobile-app",
+      "name": "Mobile app",
+      "description": "",
+      "defaultAccess": "all_members",
+      "defaultProjectRole": "contributor",
+      "executionPolicy": "any",
+      "productionApprovalQuorum": 1,
+      "status": "active",
+      "createdBy": "mem_maya",
+      "createdAt": "2026-12-01T09:00:00Z",
+      "updatedAt": "2026-12-20T09:00:00Z",
+      "repos": [
+        {
+          "id": "repo_mobile-ios",
+          "alias": "mobile-ios",
+          "provider": "github",
+          "remoteUrl": "https://acme.invalid/mobile-ios.git",
+          "repoSlug": "acme/mobile-ios",
+          "defaultBranch": "main",
+          "createdAt": "2026-12-01T09:00:00Z"
+        },
+        {
+          "id": "repo_mobile-android",
+          "alias": "mobile-android",
+          "provider": "github",
+          "remoteUrl": "https://acme.invalid/mobile-android.git",
+          "repoSlug": "acme/mobile-android",
+          "defaultBranch": "main",
+          "createdAt": "2026-12-01T09:00:00Z"
+        }
+      ],
+      "effectiveRole": "contributor",
+      "canWrite": true,
+      "canManage": false,
+      "canApproveProduction": false,
+      "gitPermission": "write",
+      "accessSource": "default_access",
+      "vaultEpoch": 1
+    },
+    {
+      "id": "proj_vendor-reviews",
+      "orgId": "org_acme",
+      "slug": "vendor-reviews",
+      "name": "Vendor reviews",
+      "description": "",
+      "defaultAccess": "all_members",
+      "defaultProjectRole": "contributor",
+      "executionPolicy": "any",
+      "productionApprovalQuorum": 1,
+      "status": "active",
+      "createdBy": "mem_maya",
+      "createdAt": "2026-12-01T09:00:00Z",
+      "updatedAt": "2026-12-20T09:00:00Z",
+      "repos": [
+        {
+          "id": "repo_vendor-portal",
+          "alias": "vendor-portal",
+          "provider": "github",
+          "remoteUrl": "https://acme.invalid/vendor-portal.git",
+          "repoSlug": "acme/vendor-portal",
+          "defaultBranch": "main",
+          "createdAt": "2026-12-01T09:00:00Z"
+        }
+      ],
+      "effectiveRole": "contributor",
+      "canWrite": true,
+      "canManage": false,
+      "canApproveProduction": false,
+      "gitPermission": "write",
+      "accessSource": "default_access",
+      "vaultEpoch": 1
+    }
+  ]
+}

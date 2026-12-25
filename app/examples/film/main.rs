@@ -19,6 +19,9 @@
 //!                               its orgs, what teammates share and its copies of their boards;
 //!                               each project step without its own REMOTE gets ORIGIN
 //!   project NAME FOLDER [REMOTE] copies FOLDER, beside the scene, into a new git project
+//!   org-catalog FILE [SLUG=CHANGE]... has the team's org list the projects in FILE, beside the
+//!                               scene, and the core sync with it. A CHANGE is archived, gone
+//!                               or viewer
 //!   signed-in                   signs the film's core in to a local accounts API, as the
 //!                               person and host the world's sikemuxAccount names; a
 //!                               scene with a host step and none of these signs in first
