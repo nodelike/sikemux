@@ -1,5 +1,5 @@
 # A page shared from its header on a desk, on a local accounts API: the Send modal, its public link
-# copied in one click, then, its tab closed, the page in the tab rail's Shared section.
+# made once confirmed, then, its tab closed, the page in the tab rail's Shared section.
 stage 1440 900
 window 1440 900
 signed-in
@@ -22,8 +22,10 @@ click 1007,98
 move 900,60
 settle 1
 snap pages-share-dialog
-move "Copy public link"
-click "Copy public link"
+click "Create public link…"
+settle 1
+snap pages-share-asked
+click "Create public link"
 hold 3
 settle 1
 snap pages-share-link

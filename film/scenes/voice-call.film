@@ -1,5 +1,5 @@
 # A live call with the chat in front: the card's orb while it listens, thinks, speaks and is
-# interrupted, with captions, then the call bar under the pane's header once the card is minimized.
+# interrupted, with captions, then the call bar across the top of the stage once the card is minimized.
 stage 1440 900
 window 1440 900
 prefer themeId aura-noir

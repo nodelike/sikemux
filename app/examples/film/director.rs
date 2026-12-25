@@ -96,6 +96,8 @@ pub(super) struct Director {
     pub(super) signed_in: Option<sikemux_view::device::AccountInfo>,
     /// How updating stands, as Settings → About shows it, kept over whatever the core says.
     pub(super) update: Option<sikemux_view::updates::UpdateStatus>,
+    /// The least version the accounts server is said to take, kept over whatever the core says.
+    pub(super) least: Option<String>,
     /// Calls the scene put to the person that no agent asked, kept in this host's view over
     /// whatever the core says.
     pub(super) calls: Vec<sikemux_view::calls::PersonCall>,
@@ -269,6 +271,26 @@ impl Director {
                 if bench.reads.update.as_ref() != Some(&update) {
                     bench.reads.update = Some(update);
                     cx.notify();
+                }
+            })
+        });
+    }
+
+    /// Shows this build as one the accounts server no longer takes.
+    fn seed_least(&mut self) {
+        let (Some(minimum), Some(bench)) = (self.least.clone(), self.bench.clone()) else {
+            return;
+        };
+        let required = Some(sikemux_wire::protocol::UpdateRequired {
+            current: env!("CARGO_PKG_VERSION").into(),
+            minimum,
+        });
+        self.cx.update(|cx| {
+            bench.update(cx, |bench, cx| {
+                let stale = (bench.remote.as_mut()).filter(|told| told.update_required != required);
+                if let Some(told) = stale {
+                    told.update_required = required;
+                    bench.redraw_all(cx);
                 }
             })
         });
@@ -562,6 +584,7 @@ impl Director {
             self.write_clock();
             self.sign_in();
             self.seed_update();
+            self.seed_least();
             self.seed_calls();
             self.seed_servers();
             #[cfg(feature = "drive")]
@@ -1217,6 +1240,7 @@ impl Director {
                     ..Default::default()
                 });
             }
+            "retired" => self.least = Some(step.text(0)?.to_owned()),
             "settings" => {
                 let name = step.text(0)?;
                 let page = sikemux_gpui::settings::Page::named(name)
