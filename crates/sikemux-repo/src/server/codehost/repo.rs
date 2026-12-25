@@ -14,7 +14,7 @@ use crate::server::plugged::{self, manifest::CodeHostSpec, Provided};
 use crate::server::workspace::project_of;
 use crate::server::Core;
 use sikemux_calls::plugins::PluginFailure;
-use sikemux_plugin_api::codehost::{Repo as RemoteRepo, Resolved};
+use sikemux_plugin_api::codehost::{answers::valid_name, Repo as RemoteRepo, Resolved};
 use sikemux_plugin_api::FailureCategory;
 use sikemux_view::workspace::{CodeHostChoice, ProjectCodeHost, ProjectPull, PullChecks};
 
@@ -144,20 +144,13 @@ async fn locate(
     None
 }
 
-/// The code host the remote `url` is on, with an account signed in to it,
-/// or the repository and account in `picks` for it.
-pub async fn find(
+async fn resolve_account(
     core: &Core,
-    url: &str,
+    host: Host,
+    owner: String,
+    name: String,
     picks: &BTreeMap<String, CodeHostChoice>,
 ) -> Result<Repo, String> {
-    let Some((host, owner, name)) = locate(core, url, picks).await else {
-        let labels: Vec<&str> = hosts(core).map(|host| host.spec.label.as_str()).collect();
-        return Err(format!(
-            "this project's origin is on none of {}",
-            labels.join(", ")
-        ));
-    };
     let pick = picks.get(host.plugin()).cloned().unwrap_or_default();
     let account = match pick.account {
         Some(account) => Some(account),
@@ -189,6 +182,52 @@ pub async fn find(
         owner,
         name,
         account,
+    })
+}
+
+/// The code host the remote `url` is on, with an account signed in to it,
+/// or the repository and account in `picks` for it.
+pub async fn find(
+    core: &Core,
+    url: &str,
+    picks: &BTreeMap<String, CodeHostChoice>,
+) -> Result<Repo, String> {
+    let Some((host, owner, name)) = locate(core, url, picks).await else {
+        let labels: Vec<&str> = hosts(core).map(|host| host.spec.label.as_str()).collect();
+        return Err(format!(
+            "this project's origin is on none of {}",
+            labels.join(", ")
+        ));
+    };
+    resolve_account(core, host, owner, name, picks).await
+}
+
+/// The code host an explicit repository address `url` is on, with a signed-in account that can
+/// reach it. Does not consult project `picks` so cross-repo URLs never inherit another repo's pin.
+pub async fn of_url(core: &Core, url: &str) -> Result<Repo, String> {
+    let none = BTreeMap::new();
+    let Some((host, owner, name)) = locate(core, url, &none).await else {
+        let labels: Vec<&str> = hosts(core).map(|host| host.spec.label.as_str()).collect();
+        return Err(if labels.is_empty() {
+            format!("{url} is on no code host Sikemux knows")
+        } else {
+            format!("{url} is on none of {}", labels.join(", "))
+        });
+    };
+    resolve_account(core, host, owner, name, &none).await
+}
+
+/// The repository a saved CI watch already resolved, using its recorded host and account.
+pub fn of_shown(core: &Core, shown: &super::ci::Shown) -> Result<Repo, String> {
+    let Some(host) = hosts(core).find(|host| host.plugin() == shown.id.provider) else {
+        return Err(format!("{} is on no code host Sikemux knows", shown.id));
+    };
+    Ok(Repo {
+        plugins: plugged::provided(core),
+        host,
+        owner: shown.id.owner.clone(),
+        name: shown.id.name.clone(),
+        account: shown.account.clone(),
     })
 }
 
@@ -744,6 +783,76 @@ pub async fn log_tail(
         .flatten()
         .filter_map(|line| line["text"].as_str().map(str::to_owned))
         .collect())
+}
+
+/// A CI run address broken into its repository URL and its numeric run id.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedRunUrl {
+    pub repo_url: String,
+    pub run_id: Value,
+}
+
+/// Parses an explicit full code-host CI run URL (such as
+/// `https://github.com/<owner>/<repo>/actions/runs/<id>`) into its repository URL and run id.
+pub fn parse_run_url(core: &Core, address: &str) -> Option<ParsedRunUrl> {
+    parse_run_url_with_paths(address, hosts(core).map(|host| host.spec.run_path.as_str()))
+}
+
+fn parse_run_url_with_paths<'a>(
+    address: &str,
+    run_paths: impl IntoIterator<Item = &'a str>,
+) -> Option<ParsedRunUrl> {
+    let trimmed = address.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .bytes()
+            .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace())
+    {
+        return None;
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    if !matches!(parsed.scheme(), "https" | "http")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return None;
+    }
+    let host = parsed.host_str().filter(|host| !host.is_empty())?;
+    let after_scheme = trimmed.split_once("://")?.1;
+    let path_start = after_scheme.find('/')?;
+    let raw_path = after_scheme.get(path_start..)?.split(['?', '#']).next()?;
+    if raw_path.contains('\\') || raw_path.contains('%') || raw_path != parsed.path() {
+        return None;
+    }
+    let authority = match parsed.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_owned(),
+    };
+    for run_path in run_paths {
+        let Some((repo_path, rest)) = raw_path.split_once(run_path) else {
+            continue;
+        };
+        let Some(repo_segments) = repo_path.strip_prefix('/') else {
+            continue;
+        };
+        let segments: Vec<&str> = repo_segments.split('/').collect();
+        if segments.len() < 2
+            || segments
+                .iter()
+                .any(|segment| segment.starts_with('-') || !valid_name(segment, 100))
+        {
+            continue;
+        }
+        let id_segment = rest.split('/').next().unwrap_or_default();
+        if id_segment.is_empty() || !id_segment.bytes().all(|byte| byte.is_ascii_digit()) {
+            continue;
+        }
+        return Some(ParsedRunUrl {
+            repo_url: format!("{}://{authority}{repo_path}", parsed.scheme()),
+            run_id: Value::String(id_segment.to_owned()),
+        });
+    }
+    None
 }
 
 /// A run's id as its code host takes it from an address on it, such as

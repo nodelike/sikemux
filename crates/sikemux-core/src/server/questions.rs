@@ -1338,27 +1338,63 @@ pub(crate) fn ask_from_cli(core: &Arc<Core>, agent_id: &str, input: &Value) -> S
     )
 }
 
+/// Local agents whose open browser tabs `caller` may attach to a takeover `ask`: `caller` itself
+/// plus any local worker started by `caller` directly or transitively.
+fn allowed_tab_owners(core: &Core, caller: &str) -> Vec<String> {
+    let mut allowed = vec![caller.to_owned()];
+    let mut seen = HashSet::from([caller.to_owned()]);
+    let workspace_leads = core.workspaces().agent_leads_including_closed();
+    let chat_leads: HashMap<String, String> = core
+        .chats()
+        .all()
+        .into_iter()
+        .filter_map(|chat| Some((chat.agent_id().to_owned(), chat.origin.started_by.clone()?)))
+        .collect();
+    let mut candidates = core.names().session_team(caller);
+    candidates.extend(workspace_leads.keys().cloned());
+    candidates.extend(chat_leads.keys().cloned());
+
+    for candidate in candidates {
+        if !seen.insert(candidate.clone()) || core.hosts().team.get(&candidate).is_some() {
+            continue;
+        }
+        let mut chain_seen = HashSet::from([candidate.clone()]);
+        let mut at = candidate.clone();
+        while let Some(parent) = core
+            .names()
+            .leads_of(&at)
+            .into_iter()
+            .next()
+            .or_else(|| workspace_leads.get(&at).cloned())
+            .or_else(|| chat_leads.get(&at).cloned())
+        {
+            if parent == caller {
+                allowed.push(candidate);
+                break;
+            }
+            if !chain_seen.insert(parent.clone()) {
+                break;
+            }
+            at = parent;
+        }
+    }
+    allowed
+}
+
 /// Resolves and pins `requested_tab_id` (or the calling agent's active open browser tab when
-/// omitted) in the host window's `BrowserManager`. Leads may pass a teammate's live `tabId`
-/// from the same project so the person takes over that worker's tab without reload.
+/// omitted) in the host window's `BrowserManager`. Leads may pass a live `tabId` owned by a
+/// local worker they started (directly or transitively) so the person takes over that worker's
+/// tab without reload.
 async fn resolve_and_pin_tab(
     core: &Arc<Core>,
     agent_id: &str,
     requested_tab_id: Option<&str>,
 ) -> Result<Option<CallTab>, String> {
-    let mut allowed_agents = vec![agent_id.to_owned()];
-    if requested_tab_id.is_some() {
-        let project = core.workspaces().agent(agent_id).map(|a| a.project);
-        let roster = super::roster::listed(core);
-        for agent in roster {
-            if agent.reach != super::roster::Reach::Remote
-                && agent.agent_id != agent_id
-                && project.as_deref().is_some_and(|p| p == agent.project)
-            {
-                allowed_agents.push(agent.agent_id);
-            }
-        }
-    }
+    let allowed_agents = if requested_tab_id.is_some() {
+        allowed_tab_owners(core, agent_id)
+    } else {
+        vec![agent_id.to_owned()]
+    };
     if core.window().is_open() {
         let request = json!({
             "id": format!("takeover-pin-{}", uuid::Uuid::new_v4().simple()),

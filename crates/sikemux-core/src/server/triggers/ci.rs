@@ -149,11 +149,15 @@ enum CiOn {
 
 /// What `on` names in the checkout `dir`, or else in another repository of its project: a run
 /// by its address or id, or else a commit, a branch or `HEAD`; and how the trigger shows it.
+/// Explicit full code-host run URLs resolve directly against the repository named in the URL.
 pub(super) async fn watch(
     core: &Arc<Core>,
     dir: &str,
     on: &str,
 ) -> Result<(CiWatch, String), String> {
+    if on.contains("://") {
+        return watch_run_url(core, dir, on).await;
+    }
     let mut first = None;
     for checkout in checkouts(core, dir) {
         match watch_in(core, &checkout, on).await {
@@ -162,6 +166,28 @@ pub(super) async fn watch(
         }
     }
     Err(first.unwrap_or_default())
+}
+
+async fn watch_run_url(core: &Arc<Core>, dir: &str, on: &str) -> Result<(CiWatch, String), String> {
+    let parsed = codehost::parse_run_url(core, on).ok_or_else(|| {
+        format!(
+            "ci must be a commit, a branch or a CI run's address or id; {on} is not a valid CI run URL"
+        )
+    })?;
+    let repo = codehost::of_url(core, &parsed.repo_url).await?;
+    let id = repo.id();
+    let shown = format!("run {}", id_text(&parsed.run_id));
+    let watch = CiWatch {
+        dir: dir.to_owned(),
+        fed: crate::server::codehost::ci::is_fed(core, &id),
+        repo: repo.watched(),
+        on: CiOn::Run(parsed.run_id),
+        since: epoch_ms(),
+        running_since: None,
+        unread: 0,
+        pushed_by: Vec::new(),
+    };
+    Ok((watch, shown))
 }
 
 /// `dir` first, then the repositories beside it in a project that is a folder of them.
@@ -261,7 +287,7 @@ const BLAME: &str =
 
 /// How the CI it waits on stands.
 pub(super) async fn ended(core: &Arc<Core>, watch: &CiWatch, fresh: bool) -> Result<Ci, String> {
-    let repo = codehost::of_project(core, &watch.dir).await?;
+    let repo = codehost::of_shown(core, &watch.repo)?;
     match &watch.on {
         CiOn::Run(id) => run_ended(&repo, id, fresh).await,
         CiOn::Commit(sha) => commit_ended(&repo, sha, watch.since, fresh).await,
@@ -794,5 +820,224 @@ mod tests {
                 if said.contains("CI on 1d19d1440 failed:")
                     && said.contains(final_failure)
         ));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cross_repo_run_url_watches_and_polls_target_repo_while_rejecting_malformed_urls() {
+        use crate::server::plugins::{
+            manifest::Manifest, Answer, Gated, Listing, Plugins, Provided, Sink,
+        };
+        use crate::server::{socket, ServerConfig, ServerCore};
+        use sikemux_calls::plugins::PluginFailure;
+        use sikemux_plugin_api::FailureCategory;
+        use std::collections::BTreeMap;
+        use std::path::PathBuf;
+        use std::sync::Mutex;
+
+        struct FakeGithub {
+            manifest: Manifest,
+            run_calls: Mutex<Vec<(String, String, String)>>,
+        }
+
+        impl Plugins for FakeGithub {
+            fn manifests(&self) -> Vec<&Manifest> {
+                vec![&self.manifest]
+            }
+            fn set_disabled(&self, _ids: Vec<String>) {}
+            fn disabled(&self) -> Vec<String> {
+                Vec::new()
+            }
+            fn relay_sign_in(&self, _landed: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn offers_agent_tools(&self, _plugin: &str) -> bool {
+                false
+            }
+            fn agent_environment(&self, _project: &Path) -> BTreeMap<String, String> {
+                BTreeMap::new()
+            }
+            fn call<'a>(
+                &'a self,
+                plugin: &'a str,
+                method: &'a str,
+                params: Value,
+            ) -> Answer<'a, Value> {
+                let result = match (plugin, method) {
+                    ("sikemux.github", "resolveRemote") => {
+                        let url = params["url"].as_str().unwrap_or_default();
+                        let stripped = url
+                            .strip_prefix("https://github.com/")
+                            .map(|rest| rest.trim_end_matches(".git"));
+                        let parts: Vec<&str> = stripped
+                            .map(|rest| rest.split('/').collect())
+                            .unwrap_or_default();
+                        if parts.len() == 2 && !parts[0].is_empty() && !parts[1].is_empty() {
+                            Ok(json!({
+                                "sameHost": true,
+                                "repo": {
+                                    "host": "github.com",
+                                    "owner": parts[0],
+                                    "name": parts[1],
+                                }
+                            }))
+                        } else {
+                            Ok(json!({ "sameHost": false, "repo": null }))
+                        }
+                    }
+                    ("sikemux.github", "accountFor") => Ok(json!("acct-nodelike")),
+                    ("sikemux.github", "run") => {
+                        let owner = params["owner"].as_str().unwrap_or_default().to_owned();
+                        let name = params["name"].as_str().unwrap_or_default().to_owned();
+                        let run_id = params["runId"].as_str().unwrap_or_default().to_owned();
+                        self.run_calls.lock().unwrap().push((
+                            owner.clone(),
+                            name.clone(),
+                            run_id.clone(),
+                        ));
+                        if owner == "nodelike" && name == "sikemux-ee" && run_id == "51698652689" {
+                            Ok(json!({
+                                "run": {
+                                    "id": run_id,
+                                    "status": "completed",
+                                    "conclusion": "success",
+                                    "url": "https://github.com/nodelike/sikemux-ee/actions/runs/51698652689",
+                                },
+                                "jobs": [{ "name": "ci", "status": "completed", "conclusion": "success" }],
+                            }))
+                        } else {
+                            Err(PluginFailure::new(
+                                plugin,
+                                FailureCategory::NotFound,
+                                format!("run {run_id} not found in {owner}/{name}"),
+                            ))
+                        }
+                    }
+                    _ => Err(PluginFailure::new(
+                        plugin,
+                        FailureCategory::Unsupported,
+                        format!("unexpected {plugin}.{method}"),
+                    )),
+                };
+                Box::pin(async move { result })
+            }
+            fn stream<'a>(
+                &'a self,
+                plugin: &'a str,
+                _method: &'a str,
+                _params: Value,
+                _sink: Sink,
+            ) -> Answer<'a, ()> {
+                let plugin = plugin.to_owned();
+                Box::pin(async move {
+                    Err(PluginFailure::new(
+                        &plugin,
+                        FailureCategory::Unsupported,
+                        "unused",
+                    ))
+                })
+            }
+            fn agent_tools<'a>(&'a self, _remotes: &'a [String]) -> Listing<'a> {
+                Box::pin(async { Vec::new() })
+            }
+            fn gated(&self, _name: &str) -> Option<Gated> {
+                None
+            }
+            fn call_agent_tool<'a>(
+                &'a self,
+                name: &'a str,
+                _arguments: Value,
+            ) -> Answer<'a, Value> {
+                let name = name.to_owned();
+                Box::pin(async move {
+                    Err(PluginFailure::new(
+                        &name,
+                        FailureCategory::Unsupported,
+                        "unused",
+                    ))
+                })
+            }
+        }
+
+        let manifest =
+            Manifest::from_json(include_str!("../../../../../plugins/github/manifest.json"))
+                .expect("github manifest");
+        let fake: &'static FakeGithub = Box::leak(Box::new(FakeGithub {
+            manifest,
+            run_calls: Mutex::new(Vec::new()),
+        }));
+        let core = Core::built(
+            ServerConfig {
+                plugins: Some(Provided(fake)),
+                ..ServerConfig::new(PathBuf::new())
+            },
+            socket::not_listening(),
+            0,
+        )
+        .expect("core");
+
+        let repo_dir = tempfile::tempdir().unwrap();
+        assert!(sikemux_process::user_environment::command("git")
+            .args(["init", "-q"])
+            .current_dir(repo_dir.path())
+            .status()
+            .unwrap()
+            .success());
+        assert!(sikemux_process::user_environment::command("git")
+            .args([
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/nodelike/sikemux.git",
+            ])
+            .current_dir(repo_dir.path())
+            .status()
+            .unwrap()
+            .success());
+        let dir = repo_dir.path().to_string_lossy().into_owned();
+
+        // Explicit cross-repo GitHub Actions run URL resolves and polls nodelike/sikemux-ee.
+        let cross_url = "https://github.com/nodelike/sikemux-ee/actions/runs/51698652689";
+        let (watched, shown) = watch(&core, &dir, cross_url)
+            .await
+            .expect("cross-repo run URL must be accepted");
+        assert_eq!(shown, "run 51698652689");
+        assert_eq!(watched.repo.id.owner, "nodelike");
+        assert_eq!(watched.repo.id.name, "sikemux-ee");
+
+        let outcome = ended(&core, &watched, true)
+            .await
+            .expect("ended must poll watch.repo instead of watch.dir");
+        assert!(
+            matches!(outcome, Ci::Ended(ref said, CiEnded::Passed) if said.contains("51698652689"))
+        );
+        assert_eq!(
+            *fake.run_calls.lock().unwrap(),
+            vec![(
+                "nodelike".to_owned(),
+                "sikemux-ee".to_owned(),
+                "51698652689".to_owned()
+            )]
+        );
+
+        // Bare numeric run ID remains scoped to the project's own repository.
+        let (local_watch, local_shown) = watch(&core, &dir, "51698652689")
+            .await
+            .expect("bare run ID should resolve against project repo");
+        assert_eq!(local_shown, "run 51698652689");
+        assert_eq!(local_watch.repo.id.owner, "nodelike");
+        assert_eq!(local_watch.repo.id.name, "sikemux");
+
+        // Malformed or unknown-host URLs are rejected.
+        for bad in [
+            "https://github.com/nodelike/../evil/actions/runs/51698652689",
+            "https://github.com/nodelike/sikemux-ee/actions/runs/not-a-number",
+            "https://github.com/nodelike/sikemux-ee/pull/12",
+            "https://evil.example.com/nodelike/sikemux-ee/actions/runs/51698652689",
+        ] {
+            assert!(
+                watch(&core, &dir, bad).await.is_err(),
+                "expected error for malformed/unsupported URL: {bad}"
+            );
+        }
     }
 }

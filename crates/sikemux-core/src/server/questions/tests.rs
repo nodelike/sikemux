@@ -2541,3 +2541,213 @@ async fn joined_call_answers_remaining_open_questions_when_sibling_already_answe
         Some(CallResult::Withdrawn)
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lead_can_ask_with_direct_worker_tab_id_but_not_unrelated_agent_tab() {
+    use crate::cli::protocol::HarnessRequest;
+    use crate::server::goals::set_desks;
+    use crate::server::names::Adopted;
+    use crate::server::parts::Parts;
+    use crate::server::workspace::{AddProjectParams, AddProjectParamsExt};
+    use crate::server::workspace_state::WorkspaceParts;
+    use crate::server::{Core, ServerCore};
+    use sikemux_view::goals::{AgentDesk, DeskPage, DesksParams};
+    use std::collections::HashSet;
+
+    let data = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let core = Core::new(Default::default(), Some(data.path())).unwrap();
+    let project =
+        crate::server::workspace::add_project(&core, AddProjectParams::at(dir.path().to_owned()))
+            .await
+            .expect("project");
+    let path = project.path.to_string_lossy().into_owned();
+
+    let live: HashSet<String> = [
+        "chief".to_owned(),
+        "smiley".to_owned(),
+        "subworker".to_owned(),
+        "stranger".to_owned(),
+    ]
+    .into();
+
+    for (agent_id, name, parent) in [
+        ("chief", "Chief", None),
+        ("smiley", "Smiley", Some("chief")),
+        ("subworker", "Subworker", Some("smiley")),
+        ("stranger", "Stranger", None),
+    ] {
+        let mut draft: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_value(serde_json::json!({
+                "id": agent_id,
+                "provider": "antigravity",
+                "project": project.id,
+                "cwd": project.path,
+                "title": name,
+                "permissionMode": "auto",
+                "asleep": false,
+            }))
+            .expect("draft");
+        if let Some(parent_id) = parent {
+            draft.insert("parent".into(), serde_json::json!(parent_id));
+        }
+        core.workspaces().put_agent_draft(draft).expect("agent");
+        core.names().adopt(
+            Adopted {
+                agent_id,
+                name,
+                project: path.clone(),
+                parent,
+                provider: "antigravity",
+                reports: parent.is_some(),
+                task: None,
+            },
+            live.clone(),
+        );
+    }
+
+    let desk = |tab_id: &str, url: &str| AgentDesk {
+        pages: vec![DeskPage {
+            id: tab_id.into(),
+            title: "Console".into(),
+            url: url.into(),
+            artifact: false,
+        }],
+        front: Some(tab_id.into()),
+        ..Default::default()
+    };
+    set_desks(
+        &core,
+        1,
+        DesksParams {
+            desks: [
+                (
+                    "chief".to_owned(),
+                    desk("tab-chief", "https://chief.example.com"),
+                ),
+                (
+                    "smiley".to_owned(),
+                    desk("tab-smiley", "https://console.example.com/setup"),
+                ),
+                (
+                    "subworker".to_owned(),
+                    desk("tab-sub", "https://sub.example.com/form"),
+                ),
+                (
+                    "stranger".to_owned(),
+                    desk("tab-stranger", "https://other.example.com/private"),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+        },
+    );
+
+    // Direct worker's tab succeeds when passed by its lead.
+    let direct = super::ask(
+        &core,
+        &HarnessRequest {
+            id: "req-direct".into(),
+            project: path.clone(),
+            agent_id: Some("chief".into()),
+            method: "agent.ask".into(),
+            params: serde_json::json!({
+                "about": "@Smiley",
+                "question": "Complete 2FA on @Smiley's tab.",
+                "tabId": "tab-smiley",
+            }),
+        },
+    )
+    .await
+    .expect("lead should be able to attach direct worker's tabId");
+    assert_eq!(direct["tabId"].as_str(), Some("tab-smiley"));
+    let direct_qid = direct["questionId"].as_str().expect("questionId");
+    let direct_tab = core
+        .harness()
+        .questions
+        .state
+        .locked()
+        .open
+        .iter()
+        .find(|q| q.id == direct_qid)
+        .and_then(|q| q.tab.clone())
+        .expect("attached CallTab");
+    assert_eq!(direct_tab.agent_id, "smiley");
+    assert_eq!(direct_tab.tab_id, "tab-smiley");
+    assert_eq!(direct_tab.url, "https://console.example.com/setup");
+
+    // Transitive worker's tab also succeeds for the ancestor lead.
+    let transitive = super::ask(
+        &core,
+        &HarnessRequest {
+            id: "req-sub".into(),
+            project: path.clone(),
+            agent_id: Some("chief".into()),
+            method: "agent.ask".into(),
+            params: serde_json::json!({
+                "question": "Confirm on @Subworker's tab.",
+                "tabId": "tab-sub",
+            }),
+        },
+    )
+    .await
+    .expect("lead should be able to attach transitive worker's tabId");
+    assert_eq!(transitive["tabId"].as_str(), Some("tab-sub"));
+
+    // Unrelated agent's tab in the same project is rejected (with or without `about`).
+    for (req_id, params) in [
+        (
+            "req-stranger",
+            serde_json::json!({
+                "question": "Take over unrelated tab.",
+                "tabId": "tab-stranger",
+            }),
+        ),
+        (
+            "req-stranger-about",
+            serde_json::json!({
+                "about": "@Stranger",
+                "question": "Take over unrelated tab with about.",
+                "tabId": "tab-stranger",
+            }),
+        ),
+    ] {
+        let err = super::ask(
+            &core,
+            &HarnessRequest {
+                id: req_id.into(),
+                project: path.clone(),
+                agent_id: Some("chief".into()),
+                method: "agent.ask".into(),
+                params,
+            },
+        )
+        .await
+        .expect_err("unrelated agent's tabId must be rejected");
+        assert!(
+            err.contains("not one of your open browser tabs"),
+            "unexpected error for {req_id}: {err}"
+        );
+    }
+
+    // A worker cannot attach its lead's tab.
+    let worker_err = super::ask(
+        &core,
+        &HarnessRequest {
+            id: "req-upward".into(),
+            project: path,
+            agent_id: Some("smiley".into()),
+            method: "agent.ask".into(),
+            params: serde_json::json!({
+                "question": "Take over lead's tab.",
+                "tabId": "tab-chief",
+            }),
+        },
+    )
+    .await
+    .expect_err("worker must not attach lead's tabId");
+    assert!(
+        worker_err.contains("not one of your open browser tabs"),
+        "unexpected error: {worker_err}"
+    );
+}
