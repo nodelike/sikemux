@@ -242,7 +242,7 @@ const codeHostSource = await readFile(
 );
 const codeHostMethods = [
   ...codeHostSource.matchAll(/^\s+[a-z_]+ "(\w+)"(?: read)? \(/gmu),
-  ...codeHostSource.matchAll(/^\s+"(\w+)"\s*=>\s*reply\(host\./gmu),
+  ...codeHostSource.matchAll(/^\s+"(\w+)"\s*=>\s*finish\(host\./gmu),
 ].map(([, method]) => method);
 const signinSource = await readFile(
   resolve(root, "crates/sikemux-plugin-api/src/signin.rs"),

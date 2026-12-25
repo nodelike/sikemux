@@ -921,10 +921,12 @@ async fn dispatch(
         "trigger.remove" => {
             DispatchOutcome::Ready(super::triggers::remove_by_agent(core, &request))
         }
-        "mail.accounts" | "mail.search" | "mail.thread" | "mail.message" | "mail.draft"
-        | "mail.label" | "mail.send" => DispatchOutcome::Pending(Box::pin(async move {
-            super::mail::dispatch_tool(core, &request).await
-        })),
+        "mail.accounts" | "mail.search" | "mail.thread" | "mail.message" => {
+            DispatchOutcome::Pending(Box::pin(mail_dispatch(core, request)))
+        }
+        "mail.draft" | "mail.label" | "mail.send" => {
+            DispatchOutcome::Pending(Box::pin(mail_dispatch(core, request)))
+        }
         "line.hold" => DispatchOutcome::Ready(super::line::hold_tool(core, &request)),
         "git.commit" => DispatchOutcome::Pending(Box::pin(async move {
             super::edits::commit::call(core, &request).await
@@ -1734,6 +1736,10 @@ pub(super) fn is_quiet_page_agent(core: &Core, agent_id: &str) -> bool {
     core.chats()
         .get(agent_id)
         .is_some_and(|chat| !chat.feed.has_person_prompt())
+}
+
+async fn mail_dispatch(core: &Arc<Core>, request: HarnessRequest) -> Result<Value, String> {
+    super::mail::dispatch_tool(core, &request).await
 }
 
 /// Opens what the tool names on the agent's desk, each kind with what the window needs of it.
