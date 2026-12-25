@@ -362,6 +362,23 @@ impl Diff {
         self.rows.get(index)
     }
 
+    /// The line number `row` shows; none for lines left out.
+    pub fn line_at(&self, row: usize) -> Option<u32> {
+        self.row_at(row)
+            .filter(|row| row.0 != ROW_HIDDEN)
+            .map(|row| row.1)
+    }
+
+    /// The line numbers the two sides of split row `index` show.
+    pub fn split_lines(&self, index: usize) -> [Option<u32>; 2] {
+        match self.split_at(index) {
+            Some(SplitRow::Pair(left, right)) => {
+                [left, right].map(|side| side.and_then(|row| self.line_at(row)))
+            }
+            _ => [None, None],
+        }
+    }
+
     pub fn split_at(&self, index: usize) -> Option<SplitRow> {
         self.split.get(index).copied()
     }

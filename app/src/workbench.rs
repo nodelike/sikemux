@@ -119,6 +119,8 @@ pub struct Workbench {
     pub(crate) adding_account: Option<crate::pairing::AddAccount>,
     /// Where remote access stands, once the core has said.
     pub remote: Option<RemoteStatus>,
+    /// The least version asked for by the update cover the person put away.
+    pub(crate) required_put_off: Option<String>,
     pub accounts: crate::accounts::Accounts,
     /// A pinned chat being dragged among the others, and where it would land.
     pub pin_move: Option<crate::drag::PinMove>,
@@ -506,6 +508,7 @@ impl Workbench {
             servers: crate::servers::Servers::default(),
             adding_account: None,
             remote: None,
+            required_put_off: None,
             accounts: Default::default(),
             pin_move: None,
             chat_drag: None,
@@ -1061,7 +1064,31 @@ impl Parts {
                                 .absolute()
                                 .size_full(),
                         )
-                        .child(home::stage(bench, window, cx))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .child(bench.minimized_call_bar.clone())
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_h_0()
+                                        .flex()
+                                        .child(home::stage(bench, window, cx)),
+                                ),
+                        )
+                        // Deferred, as a web page on the stage covers what is not.
+                        .when(bench.live_call.read(cx).in_card(), |stage| {
+                            stage.child(deferred(
+                                div()
+                                    .absolute()
+                                    .right(px(22.))
+                                    .bottom(px(164.))
+                                    .child(bench.live_call_overlay.clone()),
+                            ))
+                        })
                         .into_any_element()
                 },
                 false,

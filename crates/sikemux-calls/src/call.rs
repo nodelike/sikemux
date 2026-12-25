@@ -290,6 +290,7 @@ crate::calls! {
     "newTerminal" NewTerminal (crate::spare::NewTerminal) -> String;
     "runCommand" RunCommand (crate::spare::RunCommandParams) -> sikemux_wire::protocol::SessionId;
     "stopCommand" StopCommand (crate::session::SessionParams) -> ();
+    "terminalIdle" TerminalIdle (crate::session::SessionParams) -> bool;
     "showTerminals" ShowTerminals (crate::params::NoParams) -> ();
     "stripShell" StripShell (sikemux_view::layout::At) -> sikemux_wire::protocol::SessionId;
     "openSshTerminal" OpenSshTerminal (crate::spare::SshParams) -> String;

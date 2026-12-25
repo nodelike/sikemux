@@ -343,17 +343,15 @@ fn entry_row(
     };
 
     let mut meta: Vec<AnyElement> = Vec::new();
-    if !rule {
-        if let Some(name) = entry.learned.name.as_deref() {
-            meta.push(
-                div()
-                    .flex_none()
-                    .text_size(theme::ui_text(TEXT_2XS))
-                    .text_color(t.text_tertiary)
-                    .child(format!("@{name}"))
-                    .into_any_element(),
-            );
-        }
+    if let Some(name) = entry.learned.name.as_deref() {
+        meta.push(
+            div()
+                .flex_none()
+                .text_size(theme::ui_text(TEXT_2XS))
+                .text_color(t.text_tertiary)
+                .child(format!("@{name}"))
+                .into_any_element(),
+        );
     }
     if checking {
         meta.push(small_tag(t!("Checking"), t.text_secondary, t.surface_hover));

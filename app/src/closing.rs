@@ -99,8 +99,8 @@ impl Workbench {
     }
 
     /// Runs `close` with the workers to stop too. When these agents started others, one
-    /// question asks whether those stop or keep running; otherwise it asks only when one of
-    /// them is at work.
+    /// question asks whether those stop or keep running; otherwise it asks when one of them is
+    /// at work, or when several would end.
     pub fn ask_to_stop(
         &mut self,
         agents: Vec<String>,
@@ -120,7 +120,7 @@ impl Workbench {
             .collect();
         let workers = self.workers_of(&agents);
         if workers.is_empty() {
-            if busy.is_empty() {
+            if busy.is_empty() && agents.len() < 2 {
                 return close(self, Vec::new(), cx);
             }
             if let [one] = agents.as_slice() {
@@ -133,6 +133,7 @@ impl Workbench {
             }
             let shown: Vec<String> = busy.iter().map(|id| self.label_of(id)).collect();
             let body = match busy.len() {
+                0 => t!("Their chats stay in Recent, so you can pick them up later.").to_owned(),
                 1 => t!("{names} stops with it.", names = listed(&shown)),
                 _ => t!("{names} stop with it.", names = listed(&shown)),
             };

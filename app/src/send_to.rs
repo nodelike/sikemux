@@ -288,6 +288,8 @@ const NOTE_LINES: usize = 6;
 /// What the artifact's public link is doing from the modal's foot.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LinkWork {
+    /// Waiting for the person to say it may be public.
+    Asking,
     Making,
     Stopping,
     Copied,
@@ -866,8 +868,12 @@ fn foot_action(id: &'static str, t: &Tokens) -> BaseButton {
         .hover(move |s| s.bg(hover).text_color(ink))
 }
 
-/// Public link controls on the modal's foot: one click makes the link if needed and copies it;
-/// while shared, offers a way to stop and shows on hover who can open it.
+/// What making a public link means, said before one is made. Such links do not expire.
+pub(crate) const PUBLIC_LINK_BODY: &str =
+    n!("Anyone with the link can open it, without signing in, until you stop sharing.");
+
+/// Public link controls on the modal's foot: one click copies the link there is, or asks before
+/// making the first one; while shared, offers a way to stop and shows on hover who can open it.
 fn public_link_buttons(
     shared: bool,
     work: Option<LinkWork>,
@@ -889,9 +895,34 @@ fn public_link_buttons(
             ui::icon(Icon::Link, 13.)
                 .text_color(t.text_tertiary)
                 .into_any_element(),
-            t!("Copy public link"),
+            match shared {
+                true => t!("Copy public link"),
+                false => t!("Create public link…"),
+            },
         ),
     };
+    if work == Some(LinkWork::Asking) {
+        return vec![
+            div()
+                .flex_1()
+                .min_w_0()
+                .pl(SPACE_2)
+                .text_size(ui_text(TEXT_XS))
+                .text_color(t.text_secondary)
+                .child(crate::i18n::tr(PUBLIC_LINK_BODY))
+                .into_any_element(),
+            ui::Button::new("send-tm-link-cancel", t!("Cancel"), ui::Variant::Ghost)
+                .on_click(cx.listener(|bench, _, _, cx| bench.set_link_work(None, cx)))
+                .into_any_element(),
+            ui::Button::new(
+                "send-tm-link-make",
+                t!("Create public link"),
+                ui::Variant::Primary,
+            )
+            .on_click(cx.listener(move |bench, _, window, cx| on_copy(bench, window, cx)))
+            .into_any_element(),
+        ];
+    }
     let copy = foot_action("send-tm-copy-art-link", t)
         .accessibility_label(label)
         .disabled(busy)
@@ -958,7 +989,7 @@ fn deck_link(
 }
 
 impl Workbench {
-    /// Copies page `id`'s public link, making it first when the page is not shared yet.
+    /// Copies page `id`'s public link; when it has none, asks before making it.
     fn copy_public_link(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         if self.public_link_busy() {
             return;
@@ -966,6 +997,9 @@ impl Workbench {
         if let Some(url) = self.pages.share_of(id).map(|share| share.url.clone()) {
             self.public_link_copied(url, cx);
             return;
+        }
+        if self.link_work() != Some(LinkWork::Asking) {
+            return self.set_link_work(Some(LinkWork::Asking), cx);
         }
         let target = self
             .pages
@@ -1027,9 +1061,15 @@ impl Workbench {
         .detach();
     }
 
+    fn link_work(&self) -> Option<LinkWork> {
+        self.overlays.sending_teammate.as_ref()?.link
+    }
+
     fn public_link_busy(&self) -> bool {
-        (self.overlays.sending_teammate.as_ref())
-            .is_some_and(|state| matches!(state.link, Some(LinkWork::Making | LinkWork::Stopping)))
+        matches!(
+            self.link_work(),
+            Some(LinkWork::Making | LinkWork::Stopping)
+        )
     }
 
     fn set_link_work(&mut self, work: Option<LinkWork>, cx: &mut Context<Self>) {
@@ -1046,7 +1086,7 @@ impl Workbench {
         self.set_link_work(Some(LinkWork::Copied), cx);
     }
 
-    /// Copies a deck's public deliverable link, creating it first if the deck is not shared yet.
+    /// Copies a deck's public deliverable link; when it has none, asks before making it.
     pub(crate) fn copy_deck_public_link(
         &mut self,
         key: &FileKey,
@@ -1066,6 +1106,34 @@ impl Workbench {
             self.public_link_copied(url, cx);
             return;
         }
+        if self.overlays.sending_teammate.is_none() {
+            let (key, title) = (key.clone(), title.to_owned());
+            return self.confirm(
+                t!("Create a public link to {title}?", title = title),
+                crate::i18n::tr(PUBLIC_LINK_BODY),
+                t!("Create public link"),
+                false,
+                move |bench, yes, window, cx| {
+                    if yes {
+                        bench.make_deck_public_link(&key, &title, window, cx);
+                    }
+                },
+                cx,
+            );
+        }
+        if self.link_work() != Some(LinkWork::Asking) {
+            return self.set_link_work(Some(LinkWork::Asking), cx);
+        }
+        self.make_deck_public_link(key, title, window, cx);
+    }
+
+    fn make_deck_public_link(
+        &mut self,
+        key: &FileKey,
+        title: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let target = Target::new(&self.asks, key.place.clone());
         let path = key.path.to_string_lossy().into_owned();
         let asked = target.share_deliverable(ShareDeliverableParams {

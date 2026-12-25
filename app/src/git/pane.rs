@@ -110,6 +110,13 @@ impl Trouble {
     }
 }
 
+/// What the stream says while it has no diff to show.
+pub(super) enum Empty {
+    Clean,
+    Loading,
+    Failed,
+}
+
 /// How long a repository says what its last pull or push did.
 const OUTCOME_SHOWS: Duration = Duration::from_secs(6);
 
@@ -121,7 +128,7 @@ pub(super) fn decoration(
     Some(match change {
         GitChange::Unchanged => return None,
         GitChange::Untracked => ("U", Mark::Untracked.colour(t), t!("New file")),
-        GitChange::Unmerged => ("U", Mark::Conflicted.colour(t), t!("Conflicted")),
+        GitChange::Unmerged => ("!", Mark::Conflicted.colour(t), t!("Conflicted")),
         GitChange::Added => ("A", Mark::Added.colour(t), t!("Added")),
         GitChange::Deleted => ("D", Mark::Deleted.colour(t), t!("Deleted")),
         GitChange::Renamed => ("R", Mark::Renamed.colour(t), t!("Renamed")),
@@ -142,6 +149,8 @@ pub struct GitPane {
     pub(super) scope: Scope,
     to_push: Option<GitCompare>,
     to_push_loading: bool,
+    /// Why the commits to push, or the commit in front, could not be read.
+    scope_error: Option<String>,
     pub(super) busy: Option<BusyOp>,
     fetched_at: Option<Instant>,
     pub(super) review: Review,
@@ -206,6 +215,7 @@ impl GitPane {
             scope: Scope::Changes,
             to_push: None,
             to_push_loading: false,
+            scope_error: None,
             busy: None,
             fetched_at: None,
             review: Review::default(),
@@ -336,6 +346,7 @@ impl GitPane {
 
     fn ask_commit(&mut self, hash: String, cx: &mut Context<Self>) {
         self.asked_commit = Some(hash.clone());
+        self.scope_error = None;
         self.read_commit_lines(&hash, cx);
         let answer = self
             .core
@@ -344,13 +355,19 @@ impl GitPane {
                 rev: hash.clone(),
             });
         cx.spawn(async move |pane, cx| {
-            let paths = answer.await.unwrap_or_default();
+            let paths = answer.await;
             pane.update(cx, |pane, cx| {
-                if pane.asked_commit.as_deref() == Some(hash.as_str()) {
-                    let repo = pane.repo.clone();
-                    pane.review.show_commit(&repo, &hash, &paths);
-                    cx.notify();
+                if pane.asked_commit.as_deref() != Some(hash.as_str()) {
+                    return;
                 }
+                match paths {
+                    Ok(paths) => {
+                        let repo = pane.repo.clone();
+                        pane.review.show_commit(&repo, &hash, &paths);
+                    }
+                    Err(error) => pane.scope_error = Some(error),
+                }
+                cx.notify();
             })
             .ok();
         })
@@ -427,6 +444,7 @@ impl GitPane {
         self.scope = Scope::Changes;
         self.to_push = None;
         self.to_push_loading = false;
+        self.scope_error = None;
         self.ask = None;
         self.asked.clear();
         self.review.sync_ask(None, Vec::new());
@@ -473,6 +491,7 @@ impl GitPane {
             return;
         }
         self.to_push_loading = true;
+        self.scope_error = None;
         let repo = self.repo.clone();
         let answer = self
             .core
@@ -495,7 +514,10 @@ impl GitPane {
                             pane.sync_review(cx);
                         }
                     }
-                    Err(error) => pane.fail(&error, cx),
+                    Err(error) => {
+                        pane.fail(&error, cx);
+                        pane.scope_error = Some(error);
+                    }
                 }
                 cx.notify();
             })
@@ -504,11 +526,27 @@ impl GitPane {
         .detach();
     }
 
+    /// Reads again what the empty state said could not be read.
+    pub(super) fn read_again(&mut self, cx: &mut Context<Self>) {
+        self.scope_error = None;
+        self.asked_commit = None;
+        match &self.status {
+            Some(Err(_)) => {
+                self.status = None;
+                self.refresh_status(cx);
+            }
+            _ => self.sync_review(cx),
+        }
+        cx.notify();
+    }
+
     pub(super) fn set_scope(&mut self, scope: Scope, cx: &mut Context<Self>) {
         if self.scope == scope {
             return;
         }
         self.scope = scope;
+        self.scope_error = None;
+        self.asked_commit = None;
         self.ask = None;
         self.review.sync_ask(None, self.asked_anchors());
         self.sync_review(cx);
@@ -646,7 +684,25 @@ impl GitPane {
         }
     }
 
+    /// Puts the question in the agent's draft, where the person sends it from. With no agent to
+    /// take it, the box stays open with what was typed.
     pub(super) fn send_ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ask) = &self.ask else {
+            return;
+        };
+        let (agent, recipient) = match &ask.recipient {
+            Some(recipient) => (ask.agent_label.clone(), Some(recipient.clone())),
+            None => self.default_recipient(cx),
+        };
+        let Some(recipient) = recipient else {
+            self.say(
+                toast::error(t!(
+                    "No agent to ask. Open an agent chat in this project; your question stays here."
+                )),
+                cx,
+            );
+            return;
+        };
         let Some(ask) = self.ask.take() else {
             return;
         };
@@ -665,34 +721,26 @@ impl GitPane {
             None => reference,
         };
         let message = format!("In `{reference}`: {text}");
-        if let Some(recipient) = ask.recipient {
-            let _ = self.bench.update(cx, |bench, cx| {
-                send_to::send(
-                    bench,
-                    recipient,
-                    std::future::ready(Some(message)),
-                    window,
-                    cx,
-                );
-            });
-            self.say(
-                toast::success(t!(
-                    "Sent to {agent} with {reference}",
-                    agent = ask.agent_label,
-                    reference = reference
-                )),
+        let _ = self.bench.update(cx, |bench, cx| {
+            send_to::send(
+                bench,
+                recipient,
+                std::future::ready(Some(message)),
+                window,
                 cx,
             );
-        } else {
-            self.fail(
-                t!("Open an agent chat in this project to ask about changes."),
-                cx,
-            );
-        }
+        });
+        self.say(
+            toast::info(t!(
+                "Added to {agent}'s draft. Send it from the chat.",
+                agent = agent
+            )),
+            cx,
+        );
         self.asked.push(AskedNote {
             path: ask.path,
             line: ask.line,
-            agent: ask.agent_label,
+            agent,
             text: text.into(),
         });
         self.review.sync_ask(None, self.asked_anchors());
@@ -709,69 +757,90 @@ impl GitPane {
             .collect()
     }
 
-    /// Copy shown in the clean-tree empty state.
-    pub(super) fn empty_copy(&self) -> (SharedString, SharedString) {
+    /// What the empty stream says: its mark, title and the line under it.
+    pub(super) fn empty_copy(&self) -> (Empty, SharedString, SharedString) {
         if let Some(Err(error)) = &self.status {
             return (
+                Empty::Failed,
                 t!("Could not read repository").into(),
                 first_line(error).into(),
             );
         }
-        let fetched = self.fetched_label();
+        if let Some(error) = &self.scope_error {
+            let title = match self.scope {
+                Scope::Commit(_) => t!("Could not read this commit"),
+                _ => t!("Could not read the commits to push"),
+            };
+            return (Empty::Failed, title.into(), first_line(error).into());
+        }
         let Some(status) = self.status_ok() else {
-            return (t!("Loading changes…").into(), String::new().into());
+            return (
+                Empty::Loading,
+                t!("Loading changes…").into(),
+                SharedString::default(),
+            );
         };
+        let reading = match &self.scope {
+            Scope::Changes => false,
+            Scope::ToPush => self.to_push_loading,
+            Scope::Commit(hash) => self.review.commit() != Some(hash.as_str()),
+        };
+        if reading {
+            let title = match self.scope {
+                Scope::Commit(_) => t!("Loading this commit…"),
+                _ => t!("Loading the commits to push…"),
+            };
+            return (Empty::Loading, title.into(), SharedString::default());
+        }
         let remote = status
             .upstream
             .clone()
             .unwrap_or_else(|| format!("origin/{}", status.branch));
         let subtitle = match (status.ahead, status.behind, status.upstream.is_some()) {
-            (0, 0, true) => t!(
-                "up to date with {remote} · fetched {fetched}",
-                remote = remote,
-                fetched = fetched
-            ),
+            (0, 0, true) => t!("up to date with {remote}", remote = remote),
             (a, 0, true) if a > 0 => t!(
-                "{a} to push to {remote} · fetched {fetched}",
+                "{a} to push to {remote}",
                 a = plural(a as usize, "commit"),
-                remote = remote,
-                fetched = fetched
+                remote = remote
             ),
             (0, b, true) if b > 0 => t!(
-                "{b} to pull from {remote} · fetched {fetched}",
+                "{b} to pull from {remote}",
                 b = plural(b as usize, "commit"),
-                remote = remote,
-                fetched = fetched
+                remote = remote
             ),
             (a, b, true) => t!(
-                "{a} ahead, {b} behind {remote} · fetched {fetched}",
+                "{a} ahead, {b} behind {remote}",
                 a = a,
                 b = b,
-                remote = remote,
-                fetched = fetched
+                remote = remote
             ),
             (_, _, false) => t!("local branch {branch}", branch = status.branch),
+        };
+        let subtitle = match self.fetched_label().filter(|_| status.upstream.is_some()) {
+            Some(fetched) => format!(
+                "{subtitle} · {}",
+                t!("fetched {fetched}", fetched = fetched)
+            ),
+            None => subtitle,
         };
         let title = match self.scope {
             Scope::ToPush => t!("Nothing to push").into(),
             Scope::Commit(_) => t!("No file changes in this commit").into(),
             Scope::Changes => t!("Working tree clean").into(),
         };
-        (title, subtitle.into())
+        (Empty::Clean, title, subtitle.into())
     }
 
-    pub(super) fn fetched_label(&self) -> String {
-        let Some(at) = self.fetched_at else {
-            return t!("recently").to_owned();
-        };
-        let secs = at.elapsed().as_secs();
-        if secs < 45 {
+    /// How long ago this window last fetched; none while it has not.
+    pub(super) fn fetched_label(&self) -> Option<String> {
+        let secs = self.fetched_at?.elapsed().as_secs();
+        Some(if secs < 45 {
             t!("just now").to_owned()
         } else if secs < 3600 {
             format!("{}m ago", secs / 60)
         } else {
             format!("{}h ago", secs / 3600)
-        }
+        })
     }
 
     pub(super) fn open_pull(&self, cx: &App) -> Option<ProjectPull> {

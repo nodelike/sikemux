@@ -269,6 +269,7 @@ impl Workbench {
                 let was_required = self.remote.as_ref().map(|remote| &remote.update_required);
                 if was_required != Some(&status.update_required) {
                     cx.notify();
+                    self.parts.redraw_set(PartSet::SIDE, cx);
                 }
                 self.remote = Some(*status);
                 crate::pairing::remote_moved(self, cx);
