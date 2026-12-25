@@ -4,7 +4,8 @@
 # the latest stable one; a nightly install hands over to that nightly's own.
 # On Linux it asks whether to install the desktop app or just the core, which
 # runs agents on a server; `| sh -s -- --host` or `--app` picks without asking,
-# and `--yes` takes every default. Set SIKEMUX_CHANNEL=nightly for the nightly build, and
+# `--tune` opts in to benign always-on Linux tuning (sysctl + sleep targets) after
+# `--host` installs, and `--yes` takes every default. Set SIKEMUX_CHANNEL=nightly for the nightly build, and
 # SIKEMUX_SIGN_IN=later to leave signing in to whoever runs it, as Sikemux does over SSH.
 set -eu
 
@@ -16,10 +17,12 @@ CHANNEL="${SIKEMUX_CHANNEL:-stable}"
 SIGN_IN="${SIKEMUX_SIGN_IN:-now}"
 MODE=ask
 YES=false
+TUNE=false
 for arg in "$@"; do
   case "$arg" in
     --host) MODE=host ;;
     --app) MODE=app ;;
+    --tune) TUNE=true ;;
     -y | --yes) YES=true ;;
     *) printf 'sikemux install: unknown option %s\n' "$arg" >&2; exit 2 ;;
   esac
@@ -467,6 +470,42 @@ app_unavailable() {
   esac
 }
 
+# Runs the non-fatal live smoke verification table after host installation so any
+# missing CLI, sandbox, Tailscale, or Browser Mesh follow-up shows up right away
+# without breaking unattended installs.
+run_host_smoke() {
+  "$1" host doctor --smoke || true
+}
+
+maybe_sign_in_host() {
+  if "$1" status --json 2>/dev/null | grep -q '"account": "'; then
+    say ""
+    say "  This host is signed in: your Mac and phone reach it from Sikemux now."
+    return 0
+  fi
+  if [ "$SIGN_IN" = later ]; then
+    return 0
+  fi
+  say ""
+  say "  Next, sign this host in to your Sikemux account. Your Mac and phone"
+  say "  reach it from Sikemux as soon as it is."
+  if ! (: </dev/tty) 2>/dev/null; then
+    say ""
+    note "Sign in with: sikemux login"
+    return 0
+  fi
+  if ! $YES; then
+    case "$(ask "Sign in now? [Y/n]" y)" in
+      [Nn]*)
+        say ""
+        note "Sign in later with: sikemux login"
+        return 0
+        ;;
+    esac
+  fi
+  "$1" login </dev/tty >/dev/tty 2>&1 || true
+}
+
 install_host() {
   [ -n "$ARCH" ] || fail "a Sikemux host needs an x86_64 or arm64 machine"
   need_glibc
@@ -509,36 +548,19 @@ install_host() {
     *) note "Add $(home_path "$bin") to your PATH to run sikemux from any shell." ;;
   esac
 
-  if "$bin/sikemux" status --json 2>/dev/null | grep -q '"account": "'; then
+  if $TUNE; then
     say ""
-    say "  This host is signed in: your Mac and phone reach it from Sikemux now."
-    say ""
-    return 0
+    if $YES; then
+      "$bin/sikemux" host doctor --tune --yes || true
+    elif (: </dev/tty) 2>/dev/null; then
+      "$bin/sikemux" host doctor --tune </dev/tty >/dev/tty 2>&1 || true
+    else
+      "$bin/sikemux" host doctor --tune --dry-run || true
+    fi
   fi
-  if [ "$SIGN_IN" = later ]; then
-    say ""
-    return 0
-  fi
-  say ""
-  say "  Next, sign this host in to your Sikemux account. Your Mac and phone"
-  say "  reach it from Sikemux as soon as it is."
-  if ! (: </dev/tty) 2>/dev/null; then
-    say ""
-    note "Sign in with: sikemux login"
-    say ""
-    return 0
-  fi
-  if ! $YES; then
-    case "$(ask "Sign in now? [Y/n]" y)" in
-      [Nn]*)
-        say ""
-        note "Sign in later with: sikemux login"
-        say ""
-        return 0
-        ;;
-    esac
-  fi
-  "$bin/sikemux" login </dev/tty >/dev/tty 2>&1 || true
+
+  maybe_sign_in_host "$bin/sikemux"
+  run_host_smoke "$bin/sikemux"
 }
 
 TMP=$(mktemp -d)

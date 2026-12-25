@@ -21,6 +21,7 @@ mod chat;
 mod doctor;
 mod endpoint;
 pub mod git_credential;
+mod host;
 mod open;
 mod org_catalog;
 mod project;
@@ -83,6 +84,7 @@ fn run_inner() -> Result<i32, String> {
         "org-catalog" => return org_catalog::org_catalog(rest),
         "git-credential" => return git_credential::git_credential(rest),
         "doctor" => return doctor(),
+        "host" => return host::host(rest),
         "bug" => return bug::bug(rest),
         "safety" => return safety::safety(rest),
         "shed" => return shed::shed(rest),
@@ -119,6 +121,7 @@ This host
   enable       Start the core at boot
   disable      Stop starting the core at boot
   update       Update the core to the newest release       [--on|--off]
+  host         Audit this host's readiness and tune limits [doctor]
 
 Files and projects
   open         Open files, or folders as projects, in the app
@@ -174,6 +177,7 @@ fn command_help(command: &str) -> Option<&'static str> {
         "update" => "Usage: sikemux update [--on | --off]\n\nOn a Linux host, installs the newest signed release on its channel, stable or\nnightly, and restarts the core into it, keeping its terminals and chats. The\nhost also does this by itself once no chat is in a turn. Only you can turn that\noff or back on, so agents cannot: from the host's ⋯ in Sikemux, or with\n`sudo sikemux update --off` or `--on`. While updates are off, nothing installs,\nnot even with `sikemux update`.\n",
         "open" => "Usage: sikemux open [--wait] [--project DIR] <path[:line[:column]]>...\n       sikemux <path[:line[:column]]>...\n\nOpens files, or folders as projects, in the app, starting it when needed.\nLINE and COLUMN are one-based.\n\n  -w, --wait         Wait until every opened file tab is closed\n  -p, --project DIR  Open files that belong to no project in this one\n",
         "doctor" => "Usage: sikemux doctor\n\nShows the latest reports Sikemux wrote when its window stopped answering or a\nprocess panicked, and where the rest of them are. It reads them from disk, so it\nworks while the app is stuck or gone.\n",
+        "host" => "Usage: sikemux host doctor [--smoke] [--json]\n       sikemux host doctor --tune [--dry-run] [--yes] [--json]\n\nRuns read-only readiness checks on this host: Linux kernel inotify and memory\nmap limits, sandbox capability, sleep/linger policy, Tailscale status and key\nexpiry, NTP clock sync, /tmp and CoW/reflink storage, installed CLIs, and live\nhost daemon and Browser Mesh health.\n\n  --smoke    Run the compact 5-check post-install verification table\n  --json     Print the report (or --tune --dry-run plan) as JSON\n  --tune     Opt in to applying benign always-on Linux limits (sysctl drop-in,\n             systemd linger, headless sleep masking) with rollback commands;\n             never modifies sudoers or disables AppArmor\n  --dry-run  Print the --tune plan without applying changes\n  -y, --yes  Apply --tune changes without prompting\n",
         "bug" => "Usage: sikemux bug diagnose [--previous]\n       sikemux bug pending\n       sikemux bug submit (--approval ID | --title TEXT --body TEXT) [--area AREA] [--no-diagnostics] [--credit HANDLE]\n       sikemux bug cancel ID [--reason TEXT]\n\nCollects pre-scrubbed Sikemux diagnostics or manages pending bug reports.\n",
         "worktree" => "Usage: sikemux worktree sync-all [PROJECT] [--skip-dirty] [--include-busy] [--fetch]\n\nSyncs all active worker worktrees in a project onto the latest base branch or snapshot source.\n",
         "project" => "Usage: sikemux project repos [--project DIR]\n       sikemux project attach-repo PATH [--project DIR] [--name NAME] [--primary]\n       sikemux project detach-repo REPO [--project DIR]\n       sikemux project primary-repo REPO [--project DIR]\n\nLists, attaches, detaches, or promotes the primary git repository on a project.\n",

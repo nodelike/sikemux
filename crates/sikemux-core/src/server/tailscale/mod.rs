@@ -552,6 +552,23 @@ async fn probe_endpoint(endpoint: &Endpoint) -> Option<StatusSnapshot> {
     status::parse_status(&bytes).ok()
 }
 
+/// Probes the local Tailscale LocalAPI once without starting a watch loop.
+pub(crate) async fn probe_local() -> StatusSnapshot {
+    let paths = DiscoveryPaths::system();
+    let mut fallback = None;
+    for endpoint in localapi::discover_endpoints(&paths) {
+        if let Some(snapshot) = probe_endpoint(&endpoint).await {
+            if snapshot.state == TailscaleState::Connected {
+                return snapshot;
+            }
+            if fallback.is_none() {
+                fallback = Some(snapshot);
+            }
+        }
+    }
+    fallback.unwrap_or_else(StatusSnapshot::not_found)
+}
+
 pub(crate) async fn watch_loop(core: Arc<Core>) {
     watch_loop_with(core, DiscoveryPaths::system(), WatchTimings::default()).await;
 }

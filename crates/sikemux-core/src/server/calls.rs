@@ -274,6 +274,7 @@ calls! { core, client, method, params;
         answer(super::agent::explain_of(core, parse::<AgentParams>(params)?.agent_id).await?)
     },
     "trustReport": NoDevice, any_program => answer(super::trust::report()?),
+    "browserMeshStatus": NoDevice, any_program => answer(super::hosts::browser_mesh::status_json(&core)),
     "updateStatus" = UpdateStatus: Watch, any_program => core.updates().status(),
     "updateCheck" = UpdateCheck: Owner => super::updates::check(&core).await?,
     "updateInstall" = UpdateInstall: Owner, counted => super::updates::install(&core, params)?,

@@ -26,6 +26,10 @@ pub(crate) struct StatusSnapshot {
     pub(crate) https_enabled: bool,
     /// True when `Self.Capabilities` or `Self.CapMap` includes Tailscale's Funnel capability.
     pub(crate) funnel_capable: bool,
+    /// RFC3339 timestamp when this node's Tailscale key expires, or `None` when key expiry is disabled.
+    pub(crate) self_key_expiry: Option<String>,
+    /// True when Tailscale explicitly reports this node's key as expired.
+    pub(crate) self_key_expired: bool,
     pub(crate) peers: Vec<TailnetPeer>,
     /// Tailscale node ID -> parsed tailnet IPs for all peers (including mobile devices).
     pub(crate) peer_ips: HashMap<String, Vec<IpAddr>>,
@@ -94,6 +98,12 @@ struct RawPeer {
     capabilities: Option<Vec<String>>,
     #[serde(default)]
     cap_map: Option<HashMap<String, serde_json::Value>>,
+    #[serde(default)]
+    key_expiry: Option<String>,
+    #[serde(default)]
+    key_expiry_disabled: Option<bool>,
+    #[serde(default)]
+    expired: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -191,6 +201,17 @@ pub(crate) fn parse_status(bytes: &[u8]) -> Result<StatusSnapshot, serde_json::E
         .iter()
         .any(|domain| clean_dns_domain(domain).is_some());
     let funnel_capable = raw.self_node.as_ref().is_some_and(has_funnel_capability);
+    let self_key_expired = raw
+        .self_node
+        .as_ref()
+        .and_then(|node| node.expired)
+        .unwrap_or(false);
+    let self_key_expiry = raw.self_node.as_ref().and_then(|node| {
+        if node.key_expiry_disabled == Some(true) {
+            return None;
+        }
+        non_empty(node.key_expiry.as_deref()).filter(|ts| !ts.starts_with("0001-01-01"))
+    });
     let tailnet = extract_tailnet_name(
         raw.current_tailnet
             .as_ref()
@@ -271,6 +292,8 @@ pub(crate) fn parse_status(bytes: &[u8]) -> Result<StatusSnapshot, serde_json::E
         self_os,
         https_enabled,
         funnel_capable,
+        self_key_expiry,
+        self_key_expired,
         peers,
         peer_ips,
     })
