@@ -1,0 +1,39 @@
+# Plan limits from the ring in the rail's footer: the ring at rest, the popover, the rest of the
+# accounts, an account's own page, and one with resets, a reset held back for five seconds.
+stage 1440 900
+window 1440 900
+project storefront line-shop
+core setFaceStyle {"on":false,"pack":"glow","shape":"mixed","motion":false}
+settle 6
+key cmd-w
+wait 1
+chat Vega claude claude-opus-5-5
+title "Move checkout onto payment intents"
+say "hold 600000"
+limits plan-limits.json
+settle 15
+snap plan-limits-rail
+click "Plan limits"
+move 500,300
+settle 2
+snap plan-limits
+click "More accounts"
+move 500,300
+settle 1
+snap plan-limits-more
+click "More accounts"
+click "Antigravity Studio"
+move 500,300
+settle 1
+snap plan-limits-opened
+click "All accounts"
+move 500,300
+settle 1
+click "Claude"
+move 500,300
+settle 1
+snap plan-resets
+click "Use"
+move 500,300
+wait 1
+snap plan-resets-pending

@@ -103,6 +103,7 @@ pub(super) fn pages(bench: &Workbench, cx: &mut Context<Workbench>) -> impl Into
             }))
     };
     div()
+        .relative()
         .flex_none()
         .h(px(35.))
         .px(SPACE_2)
@@ -154,6 +155,10 @@ pub(super) fn pages(bench: &Workbench, cx: &mut Context<Workbench>) -> impl Into
             TabRailPage::Mods,
             cx,
         ))
+        .children(
+            super::limits::ring(bench, cx)
+                .map(|ring| div().absolute().top(SPACE_1).right(SPACE_2).child(ring)),
+        )
 }
 
 pub(super) fn files_header(bench: &Workbench, cx: &mut Context<Workbench>) -> impl IntoElement {

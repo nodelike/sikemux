@@ -1,4 +1,4 @@
-# The Limits float with every harness on the rail: three Claude accounts, Codex and Antigravity.
+# The plan limits popover with every harness: three Claude accounts, Codex and Antigravity.
 stage 1440 900
 window 1440 900
 project storefront line-shop
@@ -13,7 +13,6 @@ chat Vega antigravity gemini-4-neon-high
 title "Move checkout onto payment intents"
 say "hold 600000"
 settle 15
-# The Studio row under LIMITS at the rail's foot.
-move 1187,780
+click "Plan limits"
 settle 4
 snap limits-harnesses

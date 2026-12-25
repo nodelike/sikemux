@@ -1,4 +1,4 @@
-# The Limits float over the agent rail, open on Antigravity's Gemini and Claude-and-GPT limits.
+# The plan limits popover from the ring, with Antigravity's account in it.
 stage 1440 900
 window 1440 900
 project storefront line-shop
@@ -10,7 +10,6 @@ chat Vega antigravity gemini-4-neon-high
 title "Move checkout onto payment intents"
 say "hold 600000"
 settle 15
-# Antigravity's row under LIMITS at the rail's foot.
-move 1187,827
+click "Plan limits"
 settle 4
 snap limits
