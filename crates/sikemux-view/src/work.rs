@@ -381,6 +381,28 @@ pub struct BatonHop {
     pub to_group: Option<String>,
 }
 
+/// Why a work item is internally paused or waiting inside the workspace (never an external party).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum InternalWaitKind {
+    /// Previous worker closed and no agent currently owns this work.
+    Unassigned,
+    /// Waiting on one or more unfinished prerequisite tasks on the same board.
+    Dependency,
+}
+
+/// Metadata for an internal wait or stall (unassigned task or internal task dependency).
+/// Kept distinct from `ExternalBlocker` so UIs never show an `[External]` tag or globe icon.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InternalWait {
+    pub kind: InternalWaitKind,
+    pub label: String,
+    pub since: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<u64>,
+}
+
 /// Metadata for a work item currently waiting on an external party, service, or check.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -454,6 +476,9 @@ pub struct WorkStreamItem {
     pub external_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
+    /// Whether `owner` is an agent (folded into "Agents" in UI) rather than a human teammate.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub owner_agent: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requester: Option<String>,
     /// Whether the requester is an agent.
@@ -479,6 +504,9 @@ pub struct WorkStreamItem {
     pub artifact_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_blocker: Option<ExternalBlocker>,
+    /// Structured reason when waiting/stalled on an internal condition (unassigned or board dep).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub internal_wait: Option<InternalWait>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub baton_history: Vec<BatonHop>,
     #[serde(default, skip_serializing_if = "WorkLifecycle::is_finite")]
@@ -509,11 +537,13 @@ impl WorkStreamItem {
     }
 
     pub fn can_check_external(&self) -> bool {
-        self.state == WorkState::BlockedExternal
-            && self
-                .external_blocker
-                .as_ref()
-                .is_some_and(|blocker| blocker.can_check_now)
+        matches!(
+            self.state,
+            WorkState::BlockedExternal | WorkState::WithOthers
+        ) && self
+            .external_blocker
+            .as_ref()
+            .is_some_and(|blocker| blocker.can_check_now)
     }
 }
 

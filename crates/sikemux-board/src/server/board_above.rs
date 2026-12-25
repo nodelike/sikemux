@@ -74,8 +74,10 @@ pub struct BoardAbove {
     pub ask_waits_on_person: fn(&Core, &str) -> bool,
     /// The boards changed, so open questions are looked at again.
     pub questions_boards_changed: fn(&Core),
-    /// The short name a goal was given, once it has one.
-    pub goal_title: fn(&Core, &str, u64) -> Option<String>,
+    /// The short name a goal was given for `source_title`, once it has one.
+    pub goal_title: fn(&Core, &str, u64, &str) -> Option<String>,
+    /// Drops any cached short name for `(project, card)` when its title changes.
+    pub goal_title_forget: fn(&Core, &str, u64),
     /// Asks for a short name for a new goal.
     pub goal_name_new: fn(&Arc<Core>, &str, u64, &str),
     /// When a repeating trigger is next due after `now`.

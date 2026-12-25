@@ -967,6 +967,9 @@ fn change_in_with_side_effects(
     }
     remember_team(core, board, id);
     let after = board.card(id)?.clone();
+    if before.title != after.title {
+        (core.board_above().goal_title_forget)(core, project, id);
+    }
     if after.status == CardStatus::Done {
         board.ci_failing.forget(&after.ci);
     }

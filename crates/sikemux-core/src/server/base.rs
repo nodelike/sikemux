@@ -677,7 +677,10 @@ pub(super) fn board_above() -> BoardAbove {
             }
         },
         questions_boards_changed: |core| core.harness().questions.boards_changed(),
-        goal_title: |core, project, card| core.goal_summaries().title(project, card),
+        goal_title: |core, project, card, source_title| {
+            core.goal_summaries().title(project, card, source_title)
+        },
+        goal_title_forget: |core, project, card| core.goal_summaries().forget(project, card),
         goal_name_new: goal_summary::name_new,
         triggers_next_after: triggers::next_after,
         triggers_on_board: |core, project| core.triggers().on_board(project),
