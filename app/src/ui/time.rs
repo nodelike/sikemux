@@ -5,13 +5,6 @@ pub fn now_ms() -> u64 {
     chrono::Utc::now().timestamp_millis().max(0) as u64
 }
 
-/// Whole seconds since `at` (Unix milliseconds); none counts as just started.
-pub fn seconds_since(at: Option<i64>) -> i64 {
-    at.map_or(0, |at| {
-        (chrono::Utc::now().timestamp_millis() - at).max(0) / 1000
-    })
-}
-
 /// A running length, clock style: `45s`, `3m 07s`, `2h 05m`.
 pub fn elapsed(seconds: u64) -> String {
     match seconds {

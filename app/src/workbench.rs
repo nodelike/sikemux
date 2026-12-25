@@ -199,6 +199,7 @@ pub struct Workbench {
     pub(crate) team: Entity<crate::team_presence::Team>,
     pub(crate) vault_cards: crate::chat::vault_cards::VaultCards,
     pub(crate) bug_cards: crate::chat::bug_cards::BugCards,
+    pub(crate) bug_report_draft: Option<crate::screens::bug_report::Start>,
     pub(crate) _older: Option<Task<()>>,
 }
 
@@ -558,6 +559,7 @@ impl Workbench {
             calls,
             team,
             bug_cards: crate::chat::bug_cards::BugCards::new(vault_cards.signal().clone()),
+            bug_report_draft: None,
             vault_cards,
             _older: None,
         };

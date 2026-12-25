@@ -852,6 +852,7 @@ pub(crate) fn board_of(bench: &Workbench, agent: &str, cx: &App) -> WorkBoard {
     model::project(Sources {
         tasks: crate::task_list::of_desk(bench, agent),
         calls,
+        pages: &bench.pages,
         today: start_of_today(),
     })
 }

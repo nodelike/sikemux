@@ -147,7 +147,7 @@ const STANDALONE: [Standalone; 9] = [
     Standalone {
         id: "window.duplicate",
         title: n!("Duplicate active terminal"),
-        detail: n!("Clone the active window into a new terminal tab"),
+        detail: n!("Duplicate the active terminal"),
         category: n!("Window"),
         offered: |bench| bench.terminal_in_front().is_some(),
         run: |bench, _, _| {

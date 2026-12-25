@@ -274,6 +274,12 @@ impl Workbench {
                 crate::pairing::remote_moved(self, cx);
                 self.parts.redraw_stage(cx);
             }
+            Update::RemoteError(error) => {
+                self.notify(
+                    toast::error(t!("Could not update remote access: {error}", error = error)),
+                    cx,
+                );
+            }
             Update::WindowCall(call_id, call) => self.answer_window_call(call_id, call, cx),
             Update::ForWindow(_, inner) => self.apply(*inner, cx),
             Update::Changed {

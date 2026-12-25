@@ -334,14 +334,14 @@ impl Workbench {
             t!("It is signed out of your account and taken off every host at once. To use it again, sign it in again."),
             t!("Remove from account"),
             true,
-            move |bench, yes, _, _| {
+            move |bench, yes, _, cx| {
                 if yes {
-                    Target::here(&bench.asks).call_typed::<call::RemoveAccountDevice>(
-                        DeviceParams {
+                    let asked = Target::here(&bench.asks)
+                        .request_typed::<call::RemoveAccountDevice>(DeviceParams {
                             key: key.clone(),
                             name: None,
-                        },
-                    );
+                        });
+                    bench.report(asked, t!("Could not remove device"), |_, _, _| {}, cx);
                 }
             },
             cx,

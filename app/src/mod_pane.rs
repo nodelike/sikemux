@@ -721,13 +721,17 @@ type Pending = ((u64, u64), BridgeParams);
 /// The title and words the person is asked to allow `asking` with.
 fn asked_of(asking: &ModAsk) -> (String, String) {
     let name = &asking.name;
-    let writes: Vec<String> = asking.writes.iter().map(|write| said(write)).collect();
+    let writes: Vec<String> = asking
+        .writes
+        .iter()
+        .map(|write| permission_label(write))
+        .collect();
     let (writes, origins) = (writes.join(", "), asking.connect.join(", "));
     match (writes.is_empty(), origins.is_empty()) {
         (false, true) => (
             t!("Allow {name} to make changes?", name = name),
             t!(
-                "{name} asks to {writes}. It may do so whenever it is open, until its mod.json asks for more. Settings, Mods takes this back.",
+                "{name} asks to {writes}. It may do so whenever it is open. You'll be asked again if it wants more. To undo this, right-click {name} in Mods and choose Take back approval.",
                 name = name,
                 writes = writes
             ),
@@ -735,7 +739,7 @@ fn asked_of(asking: &ModAsk) -> (String, String) {
         (true, _) => (
             t!("Allow {name} to reach the internet?", name = name),
             t!(
-                "{name} asks to reach {origins}, and nowhere else. It may do so whenever it is open, until its mod.json asks for more. Settings, Mods takes this back.",
+                "{name} asks to reach {origins}, and nowhere else. It may do so whenever it is open. You'll be asked again if it wants more. To undo this, right-click {name} in Mods and choose Take back approval.",
                 name = name,
                 origins = origins
             ),
@@ -743,7 +747,7 @@ fn asked_of(asking: &ModAsk) -> (String, String) {
         (false, false) => (
             t!("Allow {name} to make changes and reach the internet?", name = name),
             t!(
-                "{name} asks to {writes}, and to reach {origins} and nowhere else. It may do so whenever it is open, until its mod.json asks for more. Settings, Mods takes this back.",
+                "{name} asks to {writes}, and to reach {origins} and nowhere else. It may do so whenever it is open. You'll be asked again if it wants more. To undo this, right-click {name} in Mods and choose Take back approval.",
                 name = name,
                 writes = writes,
                 origins = origins
@@ -752,9 +756,19 @@ fn asked_of(asking: &ModAsk) -> (String, String) {
     }
 }
 
-/// A write as the person is asked about it.
-fn said(write: &str) -> String {
-    match write {
+/// Plain-English wording for a mod read or write permission id.
+pub(crate) fn permission_label(name: &str) -> String {
+    match name {
+        "agents" => t!("Agents and their status").into(),
+        "tasks" => t!("Work items").into(),
+        "processes" => t!("Running processes").into(),
+        "runs" => t!("Process runs").into(),
+        "questions" => t!("Open questions").into(),
+        "inbox" => t!("Inbox items").into(),
+        "usage" => t!("Usage and limits").into(),
+        "load" => t!("Host load").into(),
+        "repo" => t!("Repository info").into(),
+        "git" => t!("Git status and changes").into(),
         "agents.send" => t!("message agents").into(),
         "tasks.add" => t!("add work for agents to pick up").into(),
         "tasks.update" => t!("change the work agents pick up").into(),

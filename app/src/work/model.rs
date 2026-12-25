@@ -356,6 +356,7 @@ pub(crate) struct Sources<'a> {
     pub tasks: Option<&'a ProjectTasks>,
     /// The project's calls, those the person just answered left out.
     pub calls: Vec<&'a PersonCall>,
+    pub pages: &'a crate::pages::Pages,
     /// Where today starts on the person's clock, Unix ms.
     pub today: u64,
 }
@@ -372,7 +373,7 @@ pub(crate) fn project(from: Sources) -> WorkBoard {
         if item.state == WorkState::NeedsYou && item.ask_id.as_deref().is_some_and(answered) {
             continue;
         }
-        let shown = of_item(item, call.copied(), &holders);
+        let shown = of_item(item, call.copied(), &holders, from.pages);
         match shown.state {
             WorkState::NeedsYou => board.needs_you.push(shown),
             WorkState::Done if !item.is_done_today() => {}
@@ -411,6 +412,7 @@ fn of_item(
     item: &WorkStreamItem,
     call: Option<&PersonCall>,
     holders: &HashMap<u64, Option<&str>>,
+    listed_pages: &crate::pages::Pages,
 ) -> WorkItem {
     let trail = (item.baton_history.iter())
         .map(|hop| BatonHop {
@@ -481,7 +483,9 @@ fn of_item(
         outputs: (item.artifact_ids.iter())
             .map(|id| Output {
                 page: id.clone(),
-                title: (pages.iter().find(|page| &page.id == id)).map(|page| page.title.clone()),
+                title: (pages.iter().find(|page| &page.id == id))
+                    .map(|page| page.title.clone())
+                    .or_else(|| listed_pages.page(id).map(|page| page.title.clone())),
             })
             .collect(),
         trail,

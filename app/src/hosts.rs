@@ -882,14 +882,15 @@ impl Workbench {
         self.prompt(
             t!("Rename {name}", name = name),
             name.to_owned(),
-            move |bench, typed, _, _| {
-                if !typed.trim().is_empty() {
-                    Target::here(&bench.asks).call_typed::<call::RenameAccountDevice>(
-                        DeviceParams {
+            move |bench, typed, _, cx| {
+                let next = typed.trim();
+                if !next.is_empty() {
+                    let asked = Target::here(&bench.asks)
+                        .request_typed::<call::RenameAccountDevice>(DeviceParams {
                             key: key.clone(),
-                            name: Some(typed.trim().to_owned()),
-                        },
-                    );
+                            name: Some(next.to_owned()),
+                        });
+                    bench.report(asked, t!("Could not rename device"), |_, _, _| {}, cx);
                 }
             },
             cx,
@@ -904,12 +905,14 @@ impl Workbench {
             t!("Every device and host on your account stops reaching it at once. Your account is signed out everywhere else too, phones included. To add it again, sign it in again."),
             t!("Remove"),
             true,
-            move |bench, yes, _, _| {
+            move |bench, yes, _, cx| {
                 if yes {
-                    Target::here(&bench.asks).call_typed::<call::RemoveAccountDevice>(DeviceParams {
-                        key: key.clone(),
-                        name: None,
-                    });
+                    let asked = Target::here(&bench.asks)
+                        .request_typed::<call::RemoveAccountDevice>(DeviceParams {
+                            key: key.clone(),
+                            name: None,
+                        });
+                    bench.report(asked, t!("Could not remove host"), |_, _, _| {}, cx);
                 }
             },
             cx,
@@ -1291,7 +1294,7 @@ pub fn updates_items(
     match failed_update(updates) {
         Some((UpdateOutcomeState::RolledBack, reason)) => popup.item(PopupMenuItem::label(t!(
             "The last update was undone: {reason}",
-            reason = reason.unwrap_or(t!("the new core did not start well"))
+            reason = reason.unwrap_or(t!("the update didn't start properly"))
         ))),
         Some((_, Some(reason))) => popup.item(PopupMenuItem::label(t!(
             "The last update failed: {reason}",

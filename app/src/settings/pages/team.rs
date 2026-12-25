@@ -1360,7 +1360,7 @@ fn project_asks_line(
         .child(
             ui::Button::new(
                 SharedString::from(format!("team-view-tasks-{}", project.project)),
-                t!("View in Tasks"),
+                t!("View in Work"),
                 ui::Variant::Ghost,
             )
             .on_click(move |_, _, cx| {

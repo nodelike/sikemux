@@ -49,6 +49,7 @@ pub enum Update {
     RestartFailed(u32, String),
     ShutDown,
     Remote(Box<RemoteStatus>),
+    RemoteError(String),
     TerminalExited(SessionId, Option<u32>),
     Notice {
         title: String,

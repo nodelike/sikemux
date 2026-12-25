@@ -653,7 +653,9 @@ async fn run(
                                         Ok(status) => {
                                             let _ = updates.send(Update::Remote(Box::new(status)));
                                         }
-                                        Err(error) => eprintln!("sikemux: the core refused a remote access change: {error}"),
+                                        Err(error) => {
+                                            let _ = updates.send(Update::RemoteError(error.to_string()));
+                                        }
                                     }
                                 });
                             }
