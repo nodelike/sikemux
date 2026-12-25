@@ -541,7 +541,7 @@ pub(crate) async fn gate_harness_call(
                 if has_builtin_human_approval(core, request) {
                     return Ok(Gate::Open);
                 }
-                if request.method == "git.commit" {
+                if matches!(request.method.as_str(), "git.commit" | "agent.spawn") {
                     return Ok(Gate::AskPerson(result.receipt.reason));
                 }
             }

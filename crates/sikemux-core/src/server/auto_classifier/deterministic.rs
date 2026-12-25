@@ -405,6 +405,12 @@ fn match_always_human_gate(candidate: &ActionCandidate) -> Option<(&'static str,
         ));
     }
 
+    // Starting a worker does none of what follows, whatever its brief is about; what the worker
+    // does then is checked itself. `checkout: "own"` is a worktree, not a purchase.
+    if candidate.surface == ActionSurface::AgentSpawn {
+        return None;
+    }
+
     let summary_text = serde_json::to_string(&candidate.summary)
         .unwrap_or_default()
         .to_ascii_lowercase();
@@ -413,7 +419,8 @@ fn match_always_human_gate(candidate: &ActionCandidate) -> Option<(&'static str,
         candidate.action.to_ascii_lowercase(),
         candidate.target.to_ascii_lowercase(),
         summary_text
-    );
+    )
+    .replace("git checkout", "git switch");
 
     // Payments / checkout / financial transfers / billing mutations (non-software native).
     let payment_markers = [
