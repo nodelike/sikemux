@@ -51,6 +51,7 @@ fun ChatScreen(
     val scope = rememberCoroutineScope()
     val live = remember(hub, session.core) { hub.live(session.core) }
     val hostSnap by live.state.collectAsState()
+    val phoneOffline by hub.phoneOffline.collectAsState()
     val state by session.state.collectAsState()
     val view = hostSnap.view
     val info = remember(view, session.agentId) { view?.chats?.firstOrNull { it.agentId == session.agentId } }
@@ -93,7 +94,7 @@ fun ChatScreen(
     val browserState by browserTabs.state.collectAsState()
     var browserOpen by remember { mutableStateOf(false) }
     val liveWork = remember(state.rows) { LiveWork.from(state.rows) }
-    val showOffline = !hostSnap.isOpen && !hostSnap.quietReconnect
+    val showOffline = !hostSnap.isOpen && (phoneOffline || !hostSnap.quietReconnect)
     val isClosed = hostSnap.phase is HostPhase.Offline
     val closedProblem = (hostSnap.phase as? HostPhase.Offline)?.problem.orEmpty()
     val canEdit = canEditMessages(state, header.watchOnly)
@@ -153,6 +154,7 @@ fun ChatScreen(
                 rowContext = rowContext,
                 rowCallbacks = rowCallbacks,
                 scrollToLatestTick = scrollToLatestTick,
+                phoneOffline = phoneOffline,
             )
         }
 
@@ -177,6 +179,7 @@ fun ChatScreen(
                 onOpenLiveSheet = { liveSheetOpen = true },
                 permissionDockSlot = permissionDockSlot,
                 composerSlot = composerSlot,
+                phoneOffline = phoneOffline,
             )
         }
     }

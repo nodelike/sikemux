@@ -199,6 +199,7 @@ internal fun ChatEmptyStatus(
     onRetryHost: () -> Unit,
     onRetryChat: () -> Unit,
     modifier: Modifier = Modifier,
+    phoneOffline: Boolean = false,
 ) {
     val palette = SikemuxTheme.palette
     val typography = SikemuxTheme.typography
@@ -210,7 +211,12 @@ internal fun ChatEmptyStatus(
         when {
             attached != ChatAttached.Live && isClosed -> {
                 Text(
-                    text = "Can't reach $hostName. ${ChatWords.capitalised(closedProblem)}",
+                    text =
+                        if (phoneOffline) {
+                            "This phone is offline. Chats will load when you're back online."
+                        } else {
+                            "Can't reach $hostName. ${ChatWords.capitalised(closedProblem)}"
+                        },
                     style = typography.meta,
                     color = palette.tertiary,
                     textAlign = TextAlign.Center,
@@ -237,7 +243,12 @@ internal fun ChatEmptyStatus(
                         modifier = Modifier.size(16.dp),
                     )
                     Text(
-                        text = if (isConnecting) "Reaching $hostName…" else "Opening the chat…",
+                        text =
+                            when {
+                                phoneOffline -> "This phone is offline…"
+                                isConnecting -> "Reaching $hostName…"
+                                else -> "Opening the chat…"
+                            },
                         style = typography.meta,
                         color = palette.tertiary,
                     )
@@ -264,6 +275,7 @@ internal fun ChatBottomDock(
     onOpenLiveSheet: () -> Unit,
     permissionDockSlot: @Composable (ChatSessionState) -> Unit,
     composerSlot: @Composable (ChatSessionState, Boolean, (@Composable () -> Unit)?) -> Unit,
+    phoneOffline: Boolean = false,
 ) {
     if (showOffline) {
         OfflineBanner(
@@ -271,6 +283,7 @@ internal fun ChatBottomDock(
             problem = closedProblem,
             hostName = hostName,
             onTryNow = onRetryHost,
+            phoneOffline = phoneOffline,
         )
     }
     state.notice?.let { err -> NoticeBanner(text = err, onDismiss = onDismissNotice) }
@@ -302,12 +315,17 @@ internal fun OfflineBanner(
     problem: String,
     hostName: String,
     onTryNow: () -> Unit,
+    phoneOffline: Boolean = false,
 ) {
     val palette = SikemuxTheme.palette
     val typography = SikemuxTheme.typography
     val shape = RoundedCornerShape(12.dp)
     val offlineLabel =
-        if (closed) "Can't reach $hostName. ${ChatWords.capitalised(problem)}" else "Reconnecting to $hostName…"
+        when {
+            phoneOffline -> "This phone is offline. Messages will send when you're back online."
+            closed -> "Can't reach $hostName. ${ChatWords.capitalised(problem)}"
+            else -> "Reconnecting to $hostName…"
+        }
     Row(
         horizontalArrangement = Arrangement.spacedBy(10.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -320,7 +338,7 @@ internal fun OfflineBanner(
                 .border(1.dp, palette.border, shape)
                 .padding(horizontal = 12.dp, vertical = 9.dp),
     ) {
-        if (!closed) {
+        if (!closed && !phoneOffline) {
             CircularProgressIndicator(color = palette.accent, strokeWidth = 1.5.dp, modifier = Modifier.size(14.dp))
         }
         Text(

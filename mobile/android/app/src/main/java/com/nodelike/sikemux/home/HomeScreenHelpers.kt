@@ -353,11 +353,12 @@ internal fun buildHostEntries(
     devices: List<PairedDevice>,
     snapshots: Map<String, HostSnapshot>,
     accountHosts: List<AccountHostInfo>,
+    phoneOffline: Boolean = false,
 ): List<UnifiedHostEntry> {
     val accountByKey = accountHosts.associateBy { it.key }
     return devices.map { device ->
         val snapshot = snapshots[device.core] ?: HostSnapshot(core = device.core)
-        val status = summarizeHostStatus(snapshot, device)
+        val status = summarizeHostStatus(snapshot, device, phoneOffline = phoneOffline)
         val showOnline = status.online || (status.stale && snapshot.quietReconnect)
         val connecting = !showOnline && status.connecting && status.problem == null
         val accountHost = accountByKey[device.core]

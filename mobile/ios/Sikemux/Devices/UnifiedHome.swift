@@ -303,10 +303,15 @@ struct UnifiedHome: View {
 
         if !hasTeams && away.isEmpty && data.recent.isEmpty {
             if noHostViews && allOffline {
+                let phoneOffline = Hub.shared.phoneOffline
                 Prompt(
                     icon: Icons.laptop,
-                    title: String(localized: "Can't reach your hosts"),
-                    detail: String(localized: "They may be asleep, offline, or have remote access turned off."),
+                    title: phoneOffline
+                        ? String(localized: "This phone is offline")
+                        : String(localized: "Can't reach your hosts"),
+                    detail: phoneOffline
+                        ? String(localized: "Connect to Wi-Fi or cellular to reach your hosts.")
+                        : String(localized: "They may be asleep, offline, or have remote access turned off."),
                     fill: false
                 ) {
                     ActionButton("Try again") {

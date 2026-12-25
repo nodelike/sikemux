@@ -177,6 +177,7 @@ fun summarizeHostStatus(
     snapshot: HostSnapshot,
     device: PairedDevice? = null,
     nowMs: Long = System.currentTimeMillis(),
+    phoneOffline: Boolean = false,
 ): HostStatusSummary =
     when (val phase = snapshot.phase) {
         HostPhase.Online -> {
@@ -194,8 +195,8 @@ fun summarizeHostStatus(
                 problem = null,
             )
         }
-        is HostPhase.Connecting -> connectingSummary(snapshot, phase.problem, device, nowMs)
-        is HostPhase.Reconnecting -> connectingSummary(snapshot, phase.problem, device, nowMs)
+        is HostPhase.Connecting -> connectingSummary(snapshot, phase.problem, device, nowMs, phoneOffline)
+        is HostPhase.Reconnecting -> connectingSummary(snapshot, phase.problem, device, nowMs, phoneOffline)
         is HostPhase.AuthRequired ->
             HostStatusSummary(
                 online = false,
@@ -207,7 +208,7 @@ fun summarizeHostStatus(
                 facts = "Sign in required",
                 problem = phase.problem,
             )
-        is HostPhase.Offline -> offlineSummary(snapshot, phase, device, nowMs)
+        is HostPhase.Offline -> offlineSummary(snapshot, phase, device, nowMs, phoneOffline)
     }
 
 private fun connectingSummary(
@@ -215,9 +216,11 @@ private fun connectingSummary(
     problem: String?,
     device: PairedDevice?,
     nowMs: Long,
+    phoneOffline: Boolean,
 ): HostStatusSummary {
     val line =
         when {
+            phoneOffline -> "Phone offline"
             problem != null -> offlineLine(device?.lastSeen, nowMs)
             snapshot.isStale || snapshot.phase is HostPhase.Reconnecting -> "Reconnecting…"
             else -> "Connecting…"
@@ -239,6 +242,7 @@ private fun offlineSummary(
     phase: HostPhase.Offline,
     device: PairedDevice?,
     nowMs: Long,
+    phoneOffline: Boolean,
 ): HostStatusSummary {
     val outdated = (phase.blocked as? HostBlocked.Outdated)?.side
     val unpaired = phase.blocked is HostBlocked.Unpaired
@@ -247,6 +251,7 @@ private fun offlineSummary(
             outdated == OutdatedSide.Host -> "Needs a newer Sikemux"
             outdated == OutdatedSide.Phone -> "Update this app to connect"
             unpaired -> "No longer knows this phone"
+            phoneOffline -> "Phone offline"
             else -> offlineLine(device?.lastSeen, nowMs)
         }
     return HostStatusSummary(

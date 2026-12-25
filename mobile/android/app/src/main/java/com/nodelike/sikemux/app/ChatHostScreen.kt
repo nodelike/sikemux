@@ -56,6 +56,7 @@ internal fun ChatHostScreen(
     val showcase by container.showcaseMode.collectAsState()
     val live = remember(container.hub, core) { container.hub.live(core) }
     val hostSnap by live.state.collectAsState()
+    val phoneOffline by container.hub.phoneOffline.collectAsState()
     val stash by container.stashStore.stash.collectAsState()
     val chatDetail by container.chatDetailStore.detail.collectAsState()
     val focus = remember(core, agentId) { ComposerFocus() }
@@ -157,12 +158,22 @@ internal fun ChatHostScreen(
     val device = container.hub.device(core)
     val provider = info?.provider ?: shownAgent?.cli ?: "agent"
     val composerChat =
-        remember(provider, view, hostSnap.catalog, hostSnap.isOpen, device, chatState.rows.head.capabilities) {
+        remember(
+            provider,
+            view,
+            hostSnap.catalog,
+            hostSnap.isOpen,
+            phoneOffline,
+            device,
+            chatState.rows.head.capabilities,
+        ) {
             val launcher = view?.workspace?.launchers?.firstOrNull { it.provider == provider }
+            val placeholder = offlineComposerPlaceholder(hostSnap.isOpen, phoneOffline)
             ComposerChat(
                 provider = provider,
                 catalog = hostSnap.catalog,
                 hostName = device?.displayName ?: "the host",
+                placeholder = placeholder,
                 steers = chatState.rows.head.capabilities.steering == true,
                 watchOnly = device?.access == DeviceAccess.WATCH,
                 offline = !hostSnap.isOpen,
@@ -298,4 +309,14 @@ private fun rememberOutboxOverlay(outbox: Outbox): ChatOutboxOverlay =
             onRetryUnsent = outbox::retry,
             sending = outbox.sending,
         )
+    }
+
+private fun offlineComposerPlaceholder(
+    isOpen: Boolean,
+    phoneOffline: Boolean,
+): String =
+    when {
+        isOpen -> "Message"
+        phoneOffline -> "Phone offline — message sends when back online"
+        else -> "Host offline — message sends when back online"
     }

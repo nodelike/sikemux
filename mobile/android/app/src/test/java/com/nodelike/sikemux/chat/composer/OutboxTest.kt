@@ -1,6 +1,7 @@
 package com.nodelike.sikemux.chat.composer
 
 import com.nodelike.sikemux.core.ChatContext
+import com.nodelike.sikemux.core.HostCallError
 import com.nodelike.sikemux.core.QueuedMessageParams
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -17,6 +18,7 @@ class OutboxTest {
         override var isOpen = true
         val prompts = mutableListOf<String>()
         var refuse: String? = null
+        var failWith: Exception? = null
         val gates = mutableMapOf<String, CompletableDeferred<Unit>>()
 
         override suspend fun put(file: Attachment): String {
@@ -30,6 +32,7 @@ class OutboxTest {
             paths: List<String>,
             context: List<ChatContext>,
         ) {
+            failWith?.let { throw it }
             refuse?.let { throw IllegalStateException(it) }
             prompts += text
         }
@@ -123,6 +126,26 @@ class OutboxTest {
             outbox.pushWaiting()
             outbox.sent()
             assertEquals(listOf("later"), link.prompts)
+        }
+
+    @Test
+    fun `a message that hits a transport error before disconnect waits and flushes on reconnect`() =
+        runBlocking {
+            link.isOpen = true
+            link.failWith =
+                HostCallError.Transport("error sending request for url (https://relay.sikemux.com): dns error")
+            val outbox = outbox()
+            outbox.deliver("hold me", emptyList())
+            outbox.sent()
+            assertTrue(outbox.waiting)
+            assertTrue(link.prompts.isEmpty())
+            val id = outbox.rows.single().id
+            assertEquals(Upload.Sending, outbox.unsent.getValue(id).state)
+
+            link.failWith = null
+            outbox.pushWaiting()
+            outbox.sent()
+            assertEquals(listOf("hold me"), link.prompts)
         }
 
     @Test

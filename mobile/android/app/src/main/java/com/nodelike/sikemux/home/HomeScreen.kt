@@ -51,6 +51,7 @@ fun HomeScreen(
     val pairedState by hub.paired.collectAsState()
     val selection by hub.selection.collectAsState()
     val snapshots by hub.snapshots.collectAsState()
+    val phoneOffline by hub.phoneOffline.collectAsState()
 
     val foldedStore = remember(context) { FoldedGroupsStore.create(context) }
     val lastHostStore = remember(context) { LastNewChatHostStore(context) }
@@ -64,8 +65,8 @@ fun HomeScreen(
     }
 
     val hostEntries =
-        remember(devices, snapshots, accountState.hosts) {
-            buildHostEntries(devices, snapshots, accountState.hosts)
+        remember(devices, snapshots, accountState.hosts, phoneOffline) {
+            buildHostEntries(devices, snapshots, accountState.hosts, phoneOffline)
         }
     val unpaired =
         remember(accountState.hosts, devices) {

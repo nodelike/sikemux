@@ -108,6 +108,7 @@ fn terminal_commands_are_left_out_and_mcp_ones_renamed() {
 
 struct CaptureSink {
     updates: Mutex<Vec<(String, Value)>>,
+    ends: Mutex<Vec<(u64, TurnEnd)>>,
     compaction_overs: std::sync::atomic::AtomicUsize,
 }
 
@@ -115,6 +116,7 @@ impl CaptureSink {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             updates: Mutex::new(Vec::new()),
+            ends: Mutex::new(Vec::new()),
             compaction_overs: std::sync::atomic::AtomicUsize::new(0),
         })
     }
@@ -126,6 +128,10 @@ impl CaptureSink {
 
     fn take(&self) -> Vec<(String, Value)> {
         std::mem::take(&mut *self.updates.locked())
+    }
+
+    fn take_ends(&self) -> Vec<(u64, TurnEnd)> {
+        std::mem::take(&mut *self.ends.locked())
     }
 }
 
@@ -179,7 +185,9 @@ impl super::super::super::session::SinkPort for CaptureSink {
     fn plan_limits(&self, _live: Vec<crate::agent_accounts::usage::UsageWindow>) {}
     fn work_started(&self) {}
     fn work_ended(&self, _stop_reason: StopReason) {}
-    fn end_turn(&self, _turn: u64, _end: TurnEnd) {}
+    fn end_turn(&self, turn: u64, end: TurnEnd) {
+        self.ends.locked().push((turn, end));
+    }
     fn letter_unread(&self, _text: String) {}
     fn question(&self, _input: &Value) -> String {
         String::new()
@@ -400,4 +408,97 @@ fn quiet_compaction_result_without_user_message_uuid_signals_compaction_over() {
         1,
         "compaction_over must be signalled so waiting prompts never stall"
     );
+}
+
+#[test]
+fn claude_api_retry_emits_quiet_reconnecting_and_classifies_connection_vs_service() {
+    let (mut reader, capture) = test_reader();
+
+    reader.handle(parse_message(json!({
+        "type": "system",
+        "subtype": "api_retry",
+        "attempt": 1,
+        "error_status": null,
+        "error": "connection_error"
+    })));
+    reader.handle(parse_message(json!({
+        "type": "system",
+        "subtype": "api_retry",
+        "attempt": 2,
+        "error_status": 529,
+        "error": "overloaded_error"
+    })));
+
+    let updates = capture.take();
+    assert_eq!(updates.len(), 2);
+
+    let first = &updates[0].1["_meta"]["jetbrains"]["air"]["sessionFailure"];
+    assert_eq!(first["severity"], "warning");
+    assert_eq!(first["category"], "connection");
+    assert_eq!(first["attempt"], 1);
+    assert_eq!(first["title"], "");
+
+    let second = &updates[1].1["_meta"]["jetbrains"]["air"]["sessionFailure"];
+    assert_eq!(second["severity"], "warning");
+    assert_eq!(second["category"], "service");
+    assert_eq!(second["attempt"], 2);
+    assert_eq!(second["title"], "Anthropic answered 529");
+}
+
+#[test]
+fn claude_classifies_raw_network_failure_without_misclassifying_non_network_errors_after_retry() {
+    let raw = "error sending request for url (https://api.anthropic.com/v1/messages): dns error";
+    let synthetic = json!({
+        "isApiErrorMessage": true,
+        "message": { "model": "<synthetic>", "content": [{ "type": "text", "text": raw }] }
+    });
+    let parsed = failure_of(&synthetic).expect("network failure parsed");
+    assert_eq!(parsed.kind, FailureKind::Network);
+    assert_eq!(parsed.title, crate::acp::failure::LOST_CONNECTION);
+    assert_eq!(parsed.details.as_deref(), Some(raw));
+
+    let capture = CaptureSink::new();
+    let (writer, _input) = super::super::process::Writer::test_pipe();
+    let shared = Arc::new(Mutex::new(Shared::default()));
+    shared.locked().turn = Some(Turn {
+        number: 7,
+        messages: HashSet::new(),
+        waiting: HashSet::new(),
+        letters: HashMap::new(),
+        cancelled: false,
+        failure: None,
+    });
+    let mut reader = Reader::new(
+        Sink::new(capture.clone()),
+        Control::new(writer),
+        PathBuf::from("/repo"),
+        "root-session".to_owned(),
+        shared,
+        Apps::default(),
+    );
+    reader.handle(parse_message(json!({
+        "type": "system",
+        "subtype": "api_retry",
+        "attempt": 1,
+        "error_status": null
+    })));
+    reader.handle(parse_message(json!({
+        "type": "result",
+        "subtype": "error_during_execution",
+        "is_error": true,
+        "result": "Invalid request: prompt is too long"
+    })));
+
+    let ends = capture.take_ends();
+    assert_eq!(ends.len(), 1);
+    match &ends[0] {
+        (7, TurnEnd::Failed { failure, .. }) => {
+            assert_eq!(
+                failure.kind,
+                FailureKind::Other,
+                "400/invalid-request must not be misclassified as network after an earlier api_retry"
+            );
+        }
+        _ => panic!("expected TurnEnd::Failed for turn 7"),
+    }
 }

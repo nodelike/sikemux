@@ -96,6 +96,7 @@ impl Driver {
             turns.missing_sikemux_tools = false;
             turns.unknown_model_key = None;
             turns.saw_network_notice = false;
+            turns.network_retry_attempt = 0;
             turns.clear_post_compact_drain();
             turns.steered_during_compact.clear();
             turns.cancel_retrying = 0;
@@ -816,6 +817,7 @@ impl Driver {
             turns.missing_sikemux_tools = false;
             turns.unknown_model_key = None;
             turns.saw_network_notice = false;
+            turns.network_retry_attempt = 0;
             turns.started_tool_ids.clear();
             turns.missing_mcp_tool_ids.clear();
             request

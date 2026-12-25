@@ -2,7 +2,7 @@ use serde_json::{json, Map, Value};
 use sikemux_fold::UpdateKind;
 use sikemux_view::chat::StopReason;
 
-use crate::acp::failure::{Failure, FailureKind};
+use crate::acp::failure::{sounds_offline, Failure, FailureKind};
 
 use super::super::super::super::cap;
 use super::super::super::super::reset::{month_day, twelve_hour, WallClock, Zone};
@@ -104,6 +104,9 @@ pub(super) fn failure_of(message: &Value) -> Option<Failure> {
             verify_at: None,
         });
     }
+    if synthetic && sounds_offline(&said) {
+        return Some(Failure::lost_connection(said.trim().to_owned()));
+    }
     let error = text(message, "error")?;
     let kind = match error {
         _ if failure::says_unpaid(&said) => FailureKind::Payment,
@@ -112,9 +115,13 @@ pub(super) fn failure_of(message: &Value) -> Option<Failure> {
         "billing_error" | "account_on_hold" | "rate_limit" => FailureKind::Limit,
         _ => FailureKind::Other,
     };
+    let title = title("The model provider reported an error.");
+    if kind == FailureKind::Other && sounds_offline(&title) {
+        return Some(Failure::lost_connection(title));
+    }
     Some(Failure {
         kind,
-        title: title("The model provider reported an error."),
+        title,
         details: None,
         resets_at: (kind == FailureKind::Limit)
             .then(|| limit_resets_at(message, &said))

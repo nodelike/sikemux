@@ -10,7 +10,7 @@ use std::convert::Infallible;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::acp::failure::{Failure, FailureKind};
+use crate::acp::failure::{clean_retry_detail, sounds_offline, Failure, FailureKind};
 
 use super::super::super::reset::{month_day, twelve_hour, WallClock, Zone};
 use super::super::super::states::{self, Outcome, Subagent};
@@ -71,6 +71,13 @@ pub struct Session {
     questions: u64,
 }
 
+const NETWORK_ERROR_INFOS: &[&str] = &[
+    "httpConnectionFailed",
+    "responseStreamConnectionFailed",
+    "responseStreamDisconnected",
+    "responseTooManyFailedAttempts",
+];
+
 /// What Codex's error info says a failed turn needs.
 fn failure_kind(info: &Value) -> FailureKind {
     let status = info
@@ -85,6 +92,7 @@ fn failure_kind(info: &Value) -> FailureKind {
     }
     match info.as_str() {
         Some("usageLimitExceeded" | "rateLimitExceeded") => FailureKind::Limit,
+        Some(_) if cut_off(info) => FailureKind::Network,
         Some(_) => FailureKind::Other,
         None if cut_off(info) => FailureKind::Network,
         None => FailureKind::Other,
@@ -93,16 +101,13 @@ fn failure_kind(info: &Value) -> FailureKind {
 
 /// Whether Codex lost its connection to the model provider.
 fn cut_off(info: &Value) -> bool {
-    info.as_object().is_some_and(|info| {
-        [
-            "httpConnectionFailed",
-            "responseStreamConnectionFailed",
-            "responseStreamDisconnected",
-            "responseTooManyFailedAttempts",
-        ]
-        .iter()
-        .any(|key| info.contains_key(*key))
-    })
+    info.as_str()
+        .is_some_and(|key| NETWORK_ERROR_INFOS.contains(&key))
+        || info.as_object().is_some_and(|info| {
+            NETWORK_ERROR_INFOS
+                .iter()
+                .any(|key| info.contains_key(*key))
+        })
 }
 
 /// The failure a turn ended with, from Codex's error for it.
@@ -112,7 +117,7 @@ pub fn failure(error: &Value) -> Failure {
         .as_str()
         .filter(|message| !message.is_empty())
         .unwrap_or("Turn failed");
-    if kind == FailureKind::Network {
+    if kind == FailureKind::Network || (kind == FailureKind::Other && sounds_offline(title)) {
         return Failure::lost_connection(title);
     }
     if title.contains("adapter_eof") {
@@ -285,22 +290,21 @@ impl Session {
                 }
                 let attempt = self.retries.entry(turn.clone()).or_default();
                 *attempt += 1;
-                let category = match failure_kind(
-                    notice.error.get("codexErrorInfo").unwrap_or(&Value::Null),
-                ) {
-                    FailureKind::Network => "connection",
-                    _ => "service",
-                };
-                let detail = notice
+                let raw = notice
                     .error
                     .get("message")
                     .and_then(Value::as_str)
-                    .unwrap_or("Codex is retrying");
+                    .unwrap_or_default();
+                let kind = failure_kind(notice.error.get("codexErrorInfo").unwrap_or(&Value::Null));
+                let connection = kind == FailureKind::Network
+                    || (kind == FailureKind::Other && sounds_offline(raw));
+                let category = if connection { "connection" } else { "service" };
+                let detail = clean_retry_detail(category, raw);
                 let update = crate::acp::failure::retrying(
                     &format!("{turn}:retry"),
                     category,
                     *attempt,
-                    detail,
+                    &detail,
                 );
                 vec![Effect::Update(self.thread_id.clone(), update)]
             }

@@ -135,6 +135,7 @@ internal fun ChatScreenBody(
     rowContext: TranscriptRowContext,
     rowCallbacks: MessageRowCallbacks,
     scrollToLatestTick: Int = 0,
+    phoneOffline: Boolean = false,
 ) {
     val placed = state.rows.head.placed
     Box(modifier = Modifier.fillMaxSize()) {
@@ -151,6 +152,7 @@ internal fun ChatScreenBody(
                     onRetryHost = onRetryHost,
                     onRetryChat = session::retry,
                     modifier = Modifier.align(Alignment.Center),
+                    phoneOffline = phoneOffline,
                 )
             state.rows.messages.isEmpty() && placed != null ->
                 SmartPickBanner(

@@ -359,9 +359,11 @@ private struct ChatPane: View {
     @ViewBuilder private var status: some View {
         let unreachable = session.attached != .live && isClosed
         if unreachable {
-            ChatProblemView(
-                text: String(localized: "Can't reach \(hostName). \(capitalised(closedProblem))"), action: "Try again"
-            ) {
+            let text =
+                phoneOffline
+                ? String(localized: "This phone is offline. Chats will load when you're back online.")
+                : String(localized: "Can't reach \(hostName). \(capitalised(closedProblem))")
+            ChatProblemView(text: text, action: "Try again") {
                 Hub.shared.retry(core)
             }
         } else if session.attached == .missing {
@@ -374,9 +376,11 @@ private struct ChatPane: View {
             HStack(spacing: 10) {
                 Working()
                 Text(
-                    isConnecting
-                        ? String(localized: "Reaching \(hostName)…")
-                        : String(localized: "Opening the chat…")
+                    phoneOffline
+                        ? String(localized: "This phone is offline…")
+                        : isConnecting
+                            ? String(localized: "Reaching \(hostName)…")
+                            : String(localized: "Opening the chat…")
                 )
                 .metaStyle(palette)
             }
@@ -384,6 +388,8 @@ private struct ChatPane: View {
             .accessibilityElement(children: .combine)
         }
     }
+
+    private var phoneOffline: Bool { Hub.shared.phoneOffline }
 
     private var isClosed: Bool {
         if case .closed = live.status { return true }
@@ -396,7 +402,7 @@ private struct ChatPane: View {
     }
 
     private var showOffline: Bool {
-        !live.isOpen && !live.quietReconnect
+        !live.isOpen && (phoneOffline || !live.quietReconnect)
     }
 
     private var closedProblem: String {
@@ -408,7 +414,9 @@ private struct ChatPane: View {
         if session.attached == .live {
             VStack(spacing: 0) {
                 if showOffline {
-                    Reconnecting(closed: isClosed, problem: closedProblem, hostName: hostName) {
+                    Reconnecting(
+                        closed: isClosed, phoneOffline: phoneOffline, problem: closedProblem, hostName: hostName
+                    ) {
                         Hub.shared.retry(core)
                     }
                 }
@@ -483,17 +491,20 @@ private struct ChatProblemView: View {
 private struct Reconnecting: View {
     @Environment(\.palette) private var palette
     let closed: Bool
+    let phoneOffline: Bool
     let problem: String
     let hostName: String
     let onTry: () -> Void
 
     var body: some View {
         HStack(spacing: 10) {
-            if !closed { Working() }
+            if !closed && !phoneOffline { Working() }
             Text(
-                closed
-                    ? String(localized: "Can't reach \(hostName). \(capitalised(problem))")
-                    : String(localized: "Reconnecting to \(hostName)…")
+                phoneOffline
+                    ? String(localized: "This phone is offline. Messages will send when you're back online.")
+                    : closed
+                        ? String(localized: "Can't reach \(hostName). \(capitalised(problem))")
+                        : String(localized: "Reconnecting to \(hostName)…")
             )
             .font(Theme.ui(13)).foregroundStyle(palette.secondary).lineLimit(2)
             .frame(maxWidth: .infinity, alignment: .leading)

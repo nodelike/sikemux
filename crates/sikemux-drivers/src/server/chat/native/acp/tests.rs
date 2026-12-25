@@ -2196,3 +2196,83 @@ fn cache_cliff_predicate_ignores_first_turn_small_context_and_cache_hits() {
         ">=50% cache read is a hit, not a cliff"
     );
 }
+
+#[tokio::test]
+async fn antigravity_network_issue_notice_emits_quiet_reconnecting_and_scrubs_raw_warnings() {
+    let (mut driver, sink, _rx) = test_driver();
+    {
+        let mut turns = driver.turns.locked();
+        turns.prompted = 1;
+        turns.unanswered = 1;
+    }
+
+    let notice_msg = json!({
+        "jsonrpc": "2.0",
+        "method": CLIENT_METHOD_NAMES.session_update,
+        "params": {
+            "sessionId": "ses-1",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {
+                    "type": "text",
+                    "text": "⚠ There was a network issue connecting to the server, please try again."
+                }
+            }
+        }
+    });
+    driver.message(notice_msg.clone());
+    driver.message(notice_msg);
+
+    {
+        let updates = sink.updates.locked();
+        assert_eq!(updates.len(), 2);
+        let first = &updates[0]["_meta"]["jetbrains"]["air"]["sessionFailure"];
+        assert_eq!(first["severity"], "warning");
+        assert_eq!(first["category"], "connection");
+        assert_eq!(first["attempt"], 1);
+        assert_eq!(first["title"], "");
+
+        let second = &updates[1]["_meta"]["jetbrains"]["air"]["sessionFailure"];
+        assert_eq!(second["attempt"], 2);
+        assert_eq!(second["title"], "");
+    }
+
+    // Normal agent output resets the transient retry counter.
+    driver.message(json!({
+        "jsonrpc": "2.0",
+        "method": CLIENT_METHOD_NAMES.session_update,
+        "params": {
+            "sessionId": "ses-1",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Back online." }
+            }
+        }
+    }));
+    assert_eq!(driver.turns.locked().network_retry_attempt, 0);
+
+    // Raw ACP sessionFailure warnings with transport dumps are sanitized cleanly.
+    driver.message(json!({
+        "jsonrpc": "2.0",
+        "method": CLIENT_METHOD_NAMES.session_update,
+        "params": {
+            "sessionId": "ses-1",
+            "update": {
+                "sessionUpdate": "session_info_update",
+                "_meta": { "jetbrains": { "air": { "version": 1, "sessionFailure": {
+                    "id": "upstream:retry",
+                    "revision": 1,
+                    "category": "other",
+                    "severity": "warning",
+                    "title": "error sending request for url (https://daily-cloudcode-pa.googleapis.com): dns error",
+                    "attempt": 1,
+                    "actions": []
+                } } } }
+            }
+        }
+    }));
+    let updates = sink.updates.locked();
+    let sanitized = &updates.last().unwrap()["_meta"]["jetbrains"]["air"]["sessionFailure"];
+    assert_eq!(sanitized["category"], "connection");
+    assert_eq!(sanitized["title"], "");
+}

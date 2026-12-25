@@ -77,13 +77,14 @@ internal fun buildNewChatHostOptions(
     devices: List<PairedDevice>,
     snapshots: Map<String, HostSnapshot>,
     servers: List<ServerSummary>,
+    phoneOffline: Boolean = false,
 ): List<NewChatHostOption> {
     val accountByKey = servers.flatMap { it.hosts.hosts }.associateBy { it.key }
     return devices
         .filter { it.access == DeviceAccess.FULL }
         .map { device ->
             val snapshot = snapshots[device.core] ?: HostSnapshot(core = device.core)
-            val status = summarizeHostStatus(snapshot, device)
+            val status = summarizeHostStatus(snapshot, device, phoneOffline = phoneOffline)
             val showOnline = status.online || (status.stale && snapshot.quietReconnect)
             val connecting = !showOnline && status.connecting && status.problem == null
             val name = accountByKey[device.core]?.name?.takeIf { it.isNotBlank() } ?: device.displayName
