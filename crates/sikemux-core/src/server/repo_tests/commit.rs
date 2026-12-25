@@ -6,6 +6,7 @@ use crate::server::edits::committer;
 use crate::server::edits::footer::{agent, attributed, known};
 use crate::server::edits::named;
 use crate::server::edits::owners::{git, run, traced, Diff, FileOwners, Hunk, Owners};
+use crate::server::parts::Parts;
 use crate::server::remote_state::RemoteParts;
 use crate::server::repo_events::{commit_made, CommitMade};
 use crate::server::repo_state::RepoParts;
@@ -1419,5 +1420,77 @@ async fn remote_host_project_worktree_adds_agent_trailer_and_pushes() {
     assert_eq!(
         git_in(&remote, &["rev-parse", "refs/heads/fix/space-blobs"]).trim(),
         sha
+    );
+}
+
+/// Without a model to classify it, a push in Auto Mode was refused again after the person had
+/// said yes to it, so no agent in Auto Mode could push at all.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_auto_mode_leaves_to_the_person_goes_once_they_approve_it() {
+    let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let repos = TwoRepos::new().await;
+    let mut agent = serde_json::to_value(repos.core.workspaces().agent("agent").unwrap()).unwrap();
+    agent["permissionMode"] = "auto".into();
+    let agent = serde_json::from_value(agent).unwrap();
+    repos.core.workspaces().put_agent_draft(agent).unwrap();
+    let asks = |params: Value| {
+        let request = HarnessRequest {
+            id: "1".into(),
+            project: repos.folder.to_string_lossy().into_owned(),
+            agent_id: Some("agent".into()),
+            method: "git.commit".into(),
+            params,
+        };
+        crate::server::harness::dispatch_for_test(&repos.core, request)
+    };
+    let picks = |choice: usize| {
+        let open = repos.core.harness().questions.open_ids();
+        assert_eq!(open.len(), 1, "one card waits on the person");
+        let given = sikemux_calls::questions::AnswerParams {
+            id: open.into_iter().next().unwrap(),
+            choice: Some(choice),
+            ..Default::default()
+        };
+        crate::server::questions::answer(&repos.core, given)
+    };
+    let head = || repos.git("api.worktrees/feat-api", &["rev-parse", "HEAD"]);
+    let on_remote = || {
+        repos.git(
+            "api.git",
+            &[
+                "for-each-ref",
+                "--format=%(objectname)",
+                "refs/heads/feat/api",
+            ],
+        )
+    };
+
+    let file = repos.adds("agent", "new.txt", "one");
+    let push = serde_json::json!({ "push": true, "paths": [file] });
+    let told = asks(push.clone()).await.unwrap();
+    assert!(told.to_string().contains("Sent to the person"), "{told}");
+    asks(push.clone()).await.unwrap();
+    assert_eq!(on_remote(), "", "nothing goes before the person decides");
+    picks(1).await.unwrap();
+    assert_eq!(on_remote(), "", "a refused push stays here");
+
+    asks(push.clone()).await.unwrap();
+    repos.adds("agent", "new.txt", "two");
+    picks(0).await.unwrap();
+    assert_eq!(on_remote(), "", "a commit the card did not show stays here");
+
+    asks(push).await.unwrap();
+    picks(0).await.unwrap();
+    assert_eq!(on_remote(), head());
+
+    let web = repos.folder.join("web.worktrees/feat-web");
+    std::fs::write(web.join("b.txt"), "b\n").unwrap();
+    let both = serde_json::json!({ "message": "Add b", "push": true });
+    let told = asks(both).await.unwrap();
+    assert!(told["done"]["commit"].is_string(), "{told}");
+    picks(0).await.unwrap();
+    assert_eq!(
+        repos.git("web.git", &["rev-parse", "feat/web"]),
+        git_in(&web, &["rev-parse", "HEAD"]).trim()
     );
 }

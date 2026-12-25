@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 
 use crate::cli::protocol::HarnessRequest;
 
+use super::edits::commit;
 use super::plugins::{self, Gated};
 use super::questions;
 use super::Core;
@@ -26,6 +27,8 @@ use sikemux_view::attention::{OutboundHold, OutboundScope};
 use sikemux_view::questions::QuestionChoice;
 
 const MAX_SETTLE_RESULT_BYTES: usize = 4_096;
+/// Commits a push's card lists; the rest are counted.
+const MAX_PUSH_COMMITS: usize = 10;
 /// Human approval asks can wait for the person to review before expiring.
 const APPROVAL_GRANT_TTL_MS: u64 = 24 * 60 * 60 * 1_000;
 
@@ -892,6 +895,171 @@ pub(crate) fn propose_mail_send(
     ))
 }
 
+/// A push or land waiting on the person: the call, and the commit its card showed.
+#[derive(Serialize, Deserialize)]
+struct HeldPush {
+    project: String,
+    params: Value,
+    head: String,
+}
+
+impl HeldPush {
+    fn request(&self, agent_id: &str) -> HarnessRequest {
+        HarnessRequest {
+            id: uuid::Uuid::new_v4().to_string(),
+            project: self.project.clone(),
+            agent_id: Some(agent_id.to_owned()),
+            method: "git.commit".to_owned(),
+            params: self.params.clone(),
+        }
+    }
+}
+
+/// Puts a `git_commit` push or land Auto Mode left to the person on an approval card. What the
+/// call commits or syncs needs no approval, so that is done first and the card shows the result.
+pub(crate) async fn propose_push(
+    core: &Arc<Core>,
+    request: HarnessRequest,
+    why: &str,
+) -> Result<Value, String> {
+    let agent_id = request
+        .agent_id
+        .clone()
+        .ok_or("this tool needs the calling agent's id")?;
+    let mut first = request.clone();
+    let mut params = request.params.clone();
+    if let Some(map) = first.params.as_object_mut() {
+        map.retain(|name, _| !matches!(name.as_str(), "push" | "land" | "force"));
+    }
+    if let Some(map) = params.as_object_mut() {
+        map.retain(|name, _| !matches!(name.as_str(), "message" | "sync"));
+    }
+    let flag = |name: &str| request.params.get(name).and_then(Value::as_bool) == Some(true);
+    let commits = request.params.get("message").is_some_and(Value::is_string);
+    let done = match commits || flag("sync") {
+        true => Some(super::harness::dispatch_within(core, first).await?),
+        false => None,
+    };
+
+    let mut held = HeldPush {
+        project: request.project.clone(),
+        params,
+        head: String::new(),
+    };
+    let going = match (
+        commit::outgoing(core, &held.request(&agent_id)).await,
+        &done,
+    ) {
+        (Ok(going), _) => going,
+        (Err(why), Some(done)) => return Ok(json!({ "done": done, "notSent": why })),
+        (Err(why), None) => return Err(why),
+    };
+    held.head.clone_from(&going.head);
+    let arguments = serde_json::to_value(&held).map_err(|error| error.to_string())?;
+    let answer = |note: &str| match &done {
+        Some(done) => json!({ "done": done, "waiting": note }),
+        None => json!(note),
+    };
+    let args_hash = hash_arguments(&arguments);
+    let dedup_key = ApprovalDedupKey {
+        agent_id: agent_id.clone(),
+        plugin: "git".to_owned(),
+        method: "git.commit".to_owned(),
+        args_hash: args_hash.clone(),
+    };
+    if has_duplicate_open_approval(core, &dedup_key) {
+        return Ok(answer(
+            "This push is already sent to the person to approve. Stop here and end your turn without retrying: what they decide comes to you as a message.",
+        ));
+    }
+
+    let (header, label) = match (flag("force"), flag("land"), flag("push")) {
+        (true, _, _) => (
+            format!("Force-push {} to origin?", going.branch),
+            "Force-push",
+        ),
+        (_, true, true) => (
+            format!("Land {} and push it?", going.branch),
+            "Land and push",
+        ),
+        (_, true, false) => (format!("Land {}?", going.branch), "Land"),
+        _ => (format!("Push {} to origin?", going.branch), "Push"),
+    };
+    let mut lines = vec![format!("From {}", going.checkout.display())];
+    if !going.commits.is_empty() {
+        lines.push("\nNot on origin yet:".to_owned());
+    }
+    lines.extend(
+        (going.commits.iter().take(MAX_PUSH_COMMITS))
+            .map(|commit| format!("- {}", crate::text::clipped(commit, 160))),
+    );
+    if let Some(more @ 1..) = going.commits.len().checked_sub(MAX_PUSH_COMMITS) {
+        lines.push(format!("- and {more} more"));
+    }
+    lines.push(format!("\nAuto Mode left this to you: {why}"));
+    let choices = vec![
+        QuestionChoice {
+            label: label.into(),
+            detail: Some("Just this once".into()),
+            picture: None,
+            recommended: false,
+        },
+        QuestionChoice {
+            label: "Refuse".into(),
+            detail: Some("Leave them on this computer".into()),
+            picture: None,
+            recommended: false,
+        },
+    ];
+    let exact_call_token =
+        issue_exact_call_token(core, &agent_id, "git", "git.commit", None, &arguments)?;
+    let approval = Approval {
+        plugin: "git".to_owned(),
+        method: "git.commit".to_owned(),
+        direct: true,
+        agent_tool: None,
+        agent_id: Some(agent_id.clone()),
+        args_hash: Some(args_hash),
+        budget: None,
+        exact_call_token: Some(exact_call_token),
+        does: vec![Does::Approve, Does::Decline],
+        held: Some(Arc::new(Held {
+            arguments,
+            caller: plugins::caller_of(core, &request),
+        })),
+    };
+    questions::put_to_person(
+        core,
+        &agent_id,
+        &request.project,
+        header,
+        lines.join("\n"),
+        choices,
+        approval,
+    )?;
+    Ok(answer(
+        "Sent to the person to approve. Stop here and end your turn without retrying or asking them again: what they decide comes to you as a message.",
+    ))
+}
+
+/// Makes the push or land the person approved, unless the checkout moved on since. A failure is
+/// told to the agent, as the approval is spent and the card cannot be answered again.
+async fn push_approved(core: &Arc<Core>, agent_id: &str, held: &Value) -> Result<Value, String> {
+    let held: HeldPush = serde_json::from_value(held.clone()).map_err(|error| error.to_string())?;
+    let request = held.request(agent_id);
+    let unchanged = commit::outgoing(core, &request)
+        .await
+        .is_ok_and(|now| now.head == held.head);
+    if !unchanged {
+        return Ok(json!(
+            "But nothing was sent, as the checkout's commits changed since they were asked. Call git_commit again to ask about what it holds now."
+        ));
+    }
+    Ok(commit::call(core, &request)
+        .await
+        .unwrap_or_else(|why| json!(format!("But it did not go through: {why}"))))
+}
+
 fn format_approved_result(done: &Value) -> String {
     match done {
         Value::Null => "The person approved it, and it is done.".to_owned(),
@@ -965,6 +1133,13 @@ pub(crate) async fn settle(
                 as_caller(
                     held.caller.clone(),
                     super::mail::execute_approved_send(core, &held.arguments),
+                )
+                .await?
+            } else if plugin == "git" && method == "git.commit" {
+                let agent_id = approval.agent_id.as_deref().unwrap_or_default();
+                as_caller(
+                    held.caller.clone(),
+                    push_approved(core, agent_id, &held.arguments),
                 )
                 .await?
             } else if *direct || agent_tool.is_none() {

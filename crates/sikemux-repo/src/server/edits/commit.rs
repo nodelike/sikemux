@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use serde::Serialize;
 use serde_json::Value;
+use sikemux_view::workspace::AgentWorktree;
 use uuid::Uuid;
 
 use super::committer;
@@ -316,21 +317,7 @@ pub async fn call(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, S
         let should_push = (push && !land) || push_already_landed;
         let pushed = match should_push {
             true => {
-                let from = match own {
-                    Some(tree)
-                        if force
-                            || super::push::on_release_line(&tree.path)
-                            || super::land::unlanded(&tree)? =>
-                    {
-                        tree.path
-                    }
-                    Some(tree) => tree
-                        .base
-                        .as_deref()
-                        .and_then(|base| super::land::checked_out_at(&tree.repo, base))
-                        .unwrap_or(tree.repo),
-                    None => dir,
-                };
+                let from = pushes_from(own, dir, force)?;
                 match push_or_tell(&core, from, &agent_id, force) {
                     Ok(pushed) => pushed,
                     Err(why) if committed.is_some() || synced.is_some() => {
@@ -359,6 +346,71 @@ pub async fn call(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, S
     .await
     .map_err(|error| error.to_string())
     .and_then(|done| serde_json::to_value(done).map_err(|error| error.to_string()))
+}
+
+/// The checkout a push goes from: the agent's own while it holds work not landed yet, else the
+/// one its branch landed in.
+fn pushes_from(own: Option<AgentWorktree>, dir: PathBuf, force: bool) -> Result<PathBuf, String> {
+    Ok(match own {
+        Some(tree)
+            if force
+                || super::push::on_release_line(&tree.path)
+                || super::land::unlanded(&tree)? =>
+        {
+            tree.path
+        }
+        Some(tree) => tree
+            .base
+            .as_deref()
+            .and_then(|base| super::land::checked_out_at(&tree.repo, base))
+            .unwrap_or(tree.repo),
+        None => dir,
+    })
+}
+
+/// What a push or land would send as things stand, for the person to see before they allow it.
+pub struct Outgoing {
+    pub checkout: PathBuf,
+    pub branch: String,
+    pub head: String,
+    /// Its commits not on the remote yet, newest first.
+    pub commits: Vec<String>,
+}
+
+/// What `git_commit` called with `request` would push or land now.
+pub async fn outgoing(core: &Arc<Core>, request: &HarnessRequest) -> Result<Outgoing, String> {
+    let agent_id = crate::server::caller::agent_of(request, "git_commit")?;
+    let flag = |name: &str| request.params.get(name).and_then(Value::as_bool) == Some(true);
+    let (land, force) = (flag("land"), flag("force"));
+    let named: Vec<String> = match request.params.get("paths") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(paths) => {
+            serde_json::from_value(paths.clone()).map_err(|_| "paths must be a list of paths")?
+        }
+    };
+    let project = PathBuf::from(&request.project);
+    let core = core.clone();
+    blocking(move || {
+        let (dir, _) = checkout_for(&core, &agent_id, &project, &named)?;
+        let checkout = match super::land::own_checkout_of(&core, &agent_id, &dir) {
+            Some(tree) if land => tree.path,
+            own => pushes_from(own, dir, force)?,
+        };
+        let listed = git(
+            &checkout,
+            &["log", "--format=%h %s", "HEAD", "--not", "--remotes=origin"],
+        )?;
+        Ok(Outgoing {
+            branch: git(&checkout, &["rev-parse", "--abbrev-ref", "HEAD"])?
+                .trim()
+                .to_owned(),
+            head: git(&checkout, &["rev-parse", "HEAD"])?.trim().to_owned(),
+            commits: listed.lines().map(str::to_owned).collect(),
+            checkout,
+        })
+    })
+    .await
+    .map_err(|error| error.to_string())
 }
 
 /// Pushes from `from` as `agent`, answering within [`PUSH_ANSWER_WAIT`]: none
