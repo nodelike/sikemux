@@ -8,6 +8,7 @@ use sikemux_calls::git::call as git_call;
 use sikemux_calls::ports::PortsParams;
 use sikemux_calls::tasks::ProjectParams;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use gpui_kit::Context;
 use sikemux_view::changed::Topic;
@@ -69,6 +70,38 @@ impl Workbench {
         front.or(agents.first().copied()).cloned()
     }
 
+    pub(crate) fn apply_connected(&mut self, version: String, first: bool, cx: &mut Context<Self>) {
+        self.connection.connected(version);
+        if first {
+            self.local_front.chosen_host = None;
+        }
+        if first || self.reads.usage.is_empty() {
+            self.store.update(cx, |store, _| store.mark_usage_wanted());
+        }
+        crate::updates::check_stale_window(self, cx);
+        self.desk_news.sent = None;
+        self.desks_moved(cx);
+        for (agent, chat) in self.chats.open.iter().filter(|(_, chat)| !chat.resting) {
+            self.ask_chat(ChatAsk::Attach {
+                agent: agent.clone(),
+                since: chat.resume_mark(),
+            });
+        }
+        self.terminals.reattach(&self.asks);
+        self.files.relist_shown(&self.target());
+        self.pages_moved(&Place::This, None, cx);
+        crate::editor::reconnected(self, cx);
+        crate::accounts::reconnected(self, cx);
+        self.read_usage_at_start(cx);
+        if self.agent_setup.found.is_none()
+            && (self.agent_setup.load_error.is_some() || self.agent_setup.checking)
+        {
+            crate::agents::setup::read(self, cx);
+        }
+        self.read_voice_config(cx);
+        self.redraw_all(cx);
+    }
+
     pub(crate) fn apply(&mut self, update: Update, cx: &mut Context<Self>) {
         #[cfg(feature = "drive")]
         if let Update::Read(_, key, _) = &update {
@@ -76,41 +109,16 @@ impl Workbench {
         }
         match update {
             Update::Connected(version) => {
-                // The app opens on this host, as the Mac's does, whichever host was last in front.
-                let first = self.connection.connected(version);
+                // Direct path (tests/single-window callers that bypass AppStore dispatch).
+                let first = self.connection.connected(version.clone());
                 if first {
                     Target::here(&self.asks).call_quietly::<call::ChooseHost>(HostParams {
                         host: "this".to_owned(),
                     });
                 }
-                if first || self.reads.usage.is_empty() {
-                    self.usage_wanted = true;
-                }
-                crate::updates::check_stale_window(self, cx);
-                self.on_screen = None;
-                self.desk_news.sent = None;
-                self.desks_moved(cx);
-                for (agent, chat) in self.chats.open.iter().filter(|(_, chat)| !chat.resting) {
-                    self.ask_chat(ChatAsk::Attach {
-                        agent: agent.clone(),
-                        since: chat.resume_mark(),
-                    });
-                }
-                self.terminals.reattach(&self.asks);
-                self.files.relist_shown(&self.target());
-                self.pages_moved(&Place::This, None, cx);
-                crate::editor::reconnected(self, cx);
-                crate::accounts::reconnected(self, cx);
-                self.read_usage_at_start();
-                if self.agent_setup.found.is_none()
-                    && (self.agent_setup.load_error.is_some() || self.agent_setup.checking)
-                {
-                    crate::agents::setup::read(self, cx);
-                }
-                self.read_voice_config(cx);
-                self.redraw_all(cx);
+                self.apply_connected(version, first, cx);
             }
-            Update::View(place, view) => self.view_arrived(place, *view, cx),
+            Update::View(place, view) => self.view_arrived(place, Arc::new(*view), cx),
             Update::HostReach(host, reached) => {
                 if reached {
                     let feed = self.feeds.host_mut(&host);
@@ -414,9 +422,14 @@ impl Workbench {
     }
 
     /// Takes in the view of the core at `place`.
-    pub(crate) fn view_arrived(&mut self, place: Place, view: DeviceView, cx: &mut Context<Self>) {
+    pub(crate) fn view_arrived(
+        &mut self,
+        place: Place,
+        view: Arc<DeviceView>,
+        cx: &mut Context<Self>,
+    ) {
         let here = place == Place::This;
-        if self.view_at(&place) == Some(&view) {
+        if self.view_at(&place) == Some(view.as_ref()) {
             return;
         }
         self.mods_follow(&place, crate::mod_pane::Moved::View, cx);
@@ -449,7 +462,7 @@ impl Workbench {
             Place::This => {
                 let voice_call = view.voice_call.clone();
                 crate::ui::moving_face::set_on(view.face_style.motion, cx);
-                self.feeds.this.view = Some(view);
+                self.feeds.this.view = Some(Arc::clone(&view));
                 self.sync_voice_call_from_view(voice_call.as_ref(), cx);
                 if team_moved {
                     crate::settings::team_changed(self, cx);
@@ -461,7 +474,7 @@ impl Workbench {
                 self.show_pins(cx);
             }
             Place::Account(host) => {
-                self.feeds.host_mut(host).view = Some(view);
+                self.feeds.host_mut(host).view = Some(Arc::clone(&view));
             }
         }
         if repos_moved {
@@ -493,11 +506,8 @@ impl Workbench {
         self.close_chats(cx);
         crate::editor::keep(self, cx);
         if here {
-            self.read_usage_at_start();
+            self.read_usage_at_start(cx);
             crate::agents::setup::settle(self, cx);
-            self.settle_open_waits();
-            crate::notifications::badge(self);
-            crate::notifications::kept_running(self, cx);
             self.note_place();
             self.watch_picture(cx);
             self.settle_add_account(cx);
@@ -525,7 +535,7 @@ impl Workbench {
         self.note_front_copy();
         self.watch_hosts_page();
         self.watch_swarm();
-        self.publish_on_screen();
+        self.publish_on_screen(cx);
         if !dirty.is_empty() {
             self.redraw(dirty, cx);
         }
@@ -534,14 +544,15 @@ impl Workbench {
     /// Ends the terminals their core no longer lists.
     pub(crate) fn keep_terminals(&mut self) {
         let feeds = &self.feeds;
-        let sessions = (feeds.this.view.as_ref()).map_or(&[][..], |view| view.sessions.as_slice());
+        let sessions =
+            (feeds.this.view.as_deref()).map_or(&[][..], |view| view.sessions.as_slice());
         let setup = &self.agent_setup;
         self.terminals.keep(
             |place, id| match place {
                 Place::This => sessions.iter().any(|session| session.id == id) || setup.shows(id),
                 Place::Account(host) => feeds
                     .host(host)
-                    .and_then(|feed| feed.view.as_ref())
+                    .and_then(|feed| feed.view.as_deref())
                     .is_none_or(|view| view.sessions.iter().any(|session| session.id == id)),
             },
             &self.asks,

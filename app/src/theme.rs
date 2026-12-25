@@ -499,7 +499,7 @@ pub fn install(cx: &mut App) {
     apply(&sikemux_corekit::themes::default_palette(), cx);
     let toasts = &mut KitTheme::global_mut(cx).notification;
     toasts.placement = Anchor::BottomCenter;
-    toasts.width = px(520.);
+    toasts.width = px(540.);
     toasts.margins.bottom = px(16.);
 }
 

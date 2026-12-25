@@ -88,6 +88,7 @@ mod spaces;
 mod stage_screen;
 pub mod star;
 mod stash;
+pub mod store;
 mod swarm;
 mod swipe;
 mod syntax;

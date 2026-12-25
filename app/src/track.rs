@@ -3,13 +3,14 @@
 //! onto one, and a switch made some other way travels one place over.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::{
-    canvas, div, px, relative, AnimationExt, AnyElement, App, Context, DispatchPhase, Div,
-    ElementId, Hsla, IntoElement, Modifiers, MouseDownEvent, ParentElement, Point, ScrollDelta,
-    ScrollEvent, ScrollSource, Styled, Task, TouchPhase, Window,
+    canvas, div, px, relative, AnimationExt, AnyElement, App, Bounds, Context, DispatchPhase, Div,
+    ElementId, Hsla, IntoElement, Modifiers, MouseDownEvent, ParentElement, Pixels, Point,
+    ScrollDelta, ScrollEvent, ScrollSource, Styled, Task, TouchPhase, Window, WindowId,
 };
 
 use crate::panes::{self, DrawnTab};
@@ -22,6 +23,7 @@ type SwipedFn = Rc<dyn Fn(&ScrollEvent, &mut App) -> bool>;
 
 struct ActiveSwipe {
     owner: usize,
+    window_id: WindowId,
     #[cfg(target_os = "macos")]
     window_view: Option<usize>,
     swiped: SwipedFn,
@@ -31,8 +33,10 @@ thread_local! {
     /// The innermost row under the pointer as the gesture began, which alone follows it, so
     /// the Git pane's lists swipe without the stage's tabs swiping around them.
     static OWNER: Cell<usize> = const { Cell::new(0) };
-    /// Where things that scroll sideways were last drawn; a swipe starting over one is theirs.
-    static SCROLLERS: RefCell<Vec<gpui_kit::Bounds<gpui_kit::Pixels>>> = const { RefCell::new(Vec::new()) };
+    /// Where things that scroll sideways were last drawn per window; a swipe starting over one is
+    /// theirs.
+    static SCROLLERS: RefCell<HashMap<WindowId, Vec<Bounds<Pixels>>>> =
+        RefCell::new(HashMap::new());
     /// The row currently holding an in-flight horizontal swipe, so a missed end event
     /// settles it cleanly instead of leaving the lane stranded partway.
     static ACTIVE: RefCell<Option<ActiveSwipe>> = const { RefCell::new(None) };
@@ -698,12 +702,39 @@ fn lane(
     .into_any_element()
 }
 
-/// Settles any swipe still held when focus leaves the window.
-pub(crate) fn cancel_active(cx: &mut App) {
-    let Some(active) = ACTIVE.with(|slot| slot.borrow_mut().take()) else {
+/// Settles any swipe still held in `window` when focus leaves it.
+pub(crate) fn cancel_active(window: &Window, cx: &mut App) {
+    let window_id = window.window_handle().window_id();
+    let Some(active) = ACTIVE.with(|slot| {
+        let mut active = slot.borrow_mut();
+        if active
+            .as_ref()
+            .is_some_and(|held| held.window_id == window_id)
+        {
+            active.take()
+        } else {
+            None
+        }
+    }) else {
         return;
     };
     cx.defer(move |cx| finish(active, TouchPhase::Cancelled, cx));
+}
+
+/// Drops per-window scroller hit rects and any active swipe belonging to `window_id`.
+pub(crate) fn forget_window(window_id: WindowId) {
+    SCROLLERS.with(|scrollers| {
+        scrollers.borrow_mut().remove(&window_id);
+    });
+    ACTIVE.with(|slot| {
+        let mut active = slot.borrow_mut();
+        if active
+            .as_ref()
+            .is_some_and(|held| held.window_id == window_id)
+        {
+            *active = None;
+        }
+    });
 }
 
 fn active_owner() -> Option<usize> {
@@ -721,6 +752,7 @@ fn clear_active(owner: usize) {
 
 fn sync_active(
     owner: usize,
+    window_id: WindowId,
     held: bool,
     #[cfg(target_os = "macos")] window_view: Option<usize>,
     swiped: &SwipedFn,
@@ -729,6 +761,7 @@ fn sync_active(
         ACTIVE.with(|slot| {
             *slot.borrow_mut() = Some(ActiveSwipe {
                 owner,
+                window_id,
                 #[cfg(target_os = "macos")]
                 window_view,
                 swiped: swiped.clone(),
@@ -769,11 +802,12 @@ fn listener(
     canvas(
         |_, _, _| {},
         move |bounds, _, window, cx| {
+            let window_id = window.window_handle().window_id();
             handle.width.set(f32::from(bounds.size.width) + gap);
             SCROLLERS.with(|scrollers| {
-                scrollers
-                    .borrow_mut()
-                    .retain(|scroller| !bounds.contains(&scroller.center()))
+                if let Some(list) = scrollers.borrow_mut().get_mut(&window_id) {
+                    list.retain(|scroller| !bounds.contains(&scroller.center()));
+                }
             });
             #[cfg(target_os = "macos")]
             let window_view = macos::watch(window, cx);
@@ -795,10 +829,10 @@ fn listener(
                     }
                     gpui_transcript::scroll_latch::gesture_starts();
                     let over = SCROLLERS.with(|scrollers| {
-                        scrollers
-                            .borrow()
-                            .iter()
-                            .any(|scroller| scroller.contains(&event.position))
+                        scrollers.borrow().get(&window_id).is_some_and(|list| {
+                            list.iter()
+                                .any(|scroller| scroller.contains(&event.position))
+                        })
                     });
                     OWNER.set(if over { SIDEWAYS } else { me });
                     if over {
@@ -814,6 +848,7 @@ fn listener(
                     let taken = swiped(event, cx);
                     sync_active(
                         me,
+                        window_id,
                         held.get(),
                         #[cfg(target_os = "macos")]
                         window_view,
@@ -840,7 +875,16 @@ fn listener(
 pub(crate) fn sideways_scroller() -> impl IntoElement {
     canvas(
         |_, _, _| {},
-        move |bounds, _, _, _| SCROLLERS.with(|scrollers| scrollers.borrow_mut().push(bounds)),
+        move |bounds, _, window, _| {
+            let window_id = window.window_handle().window_id();
+            SCROLLERS.with(|scrollers| {
+                scrollers
+                    .borrow_mut()
+                    .entry(window_id)
+                    .or_default()
+                    .push(bounds);
+            });
+        },
     )
     .absolute()
     .inset_0()

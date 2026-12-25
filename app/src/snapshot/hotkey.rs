@@ -5,10 +5,10 @@ use std::cell::Cell;
 use std::ffi::c_void;
 use std::sync::{Once, OnceLock};
 
-use gpui_kit::{Context, Window};
+use gpui_kit::{App, Entity};
 use tokio::sync::mpsc;
 
-use crate::workbench::Workbench;
+use crate::store::AppStore;
 
 #[repr(C)]
 struct EventTypeSpec {
@@ -115,22 +115,25 @@ pub fn register(keys: Option<&str>) {
     }
 }
 
-/// Takes a SnapShot each time the hot key is pressed.
-pub fn listen(window: &mut Window, cx: &mut Context<Workbench>) {
+/// Takes a SnapShot each time the hot key is pressed, targeting the focused (or primary) window.
+pub fn listen(store: Entity<AppStore>, cx: &mut App) {
     let (pressed, mut presses) = mpsc::unbounded_channel();
     if PRESSED.set(pressed).is_err() {
         return;
     }
     super::macos::follow_apps();
-    cx.spawn_in(window, async move |bench, cx| {
+    cx.spawn(async move |cx| {
         while presses.recv().await.is_some() {
-            let taken = bench.update_in(cx, |bench, window, cx| {
-                crate::keymap::counted(super::COMMAND, cx);
-                bench.snapshot(None, true, window, cx)
+            let target = cx.update(|cx| store.read(cx).focused_or_primary());
+            let Some((_, handle, bench)) = target else {
+                continue;
+            };
+            let _ = handle.update(cx, |_, window, cx| {
+                let _ = bench.update(cx, |bench, cx| {
+                    crate::keymap::counted(super::COMMAND, cx);
+                    bench.snapshot(None, true, window, cx)
+                });
             });
-            if taken.is_err() {
-                break;
-            }
         }
     })
     .detach();

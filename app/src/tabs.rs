@@ -70,15 +70,28 @@ pub fn window_buttons_at() -> Point<Pixels> {
 
 #[cfg(target_os = "macos")]
 thread_local! {
-    static WINDOW_BUTTONS: std::cell::Cell<Option<Point<Pixels>>> = const { std::cell::Cell::new(None) };
+    static WINDOW_BUTTONS: std::cell::RefCell<
+        std::collections::HashMap<gpui_kit::WindowId, Point<Pixels>>,
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
 #[cfg(target_os = "macos")]
 fn keep_window_buttons_level(window: &Window) {
+    let id = window.window_handle().window_id();
     let at = window_buttons_at();
-    if WINDOW_BUTTONS.with(|placed| placed.replace(Some(at))) != Some(at) {
+    let moved = WINDOW_BUTTONS.with(|placed| placed.borrow_mut().insert(id, at) != Some(at));
+    if moved {
         window.set_traffic_light_position(at);
     }
+}
+
+pub(crate) fn forget_window_buttons(window_id: gpui_kit::WindowId) {
+    #[cfg(target_os = "macos")]
+    WINDOW_BUTTONS.with(|placed| {
+        placed.borrow_mut().remove(&window_id);
+    });
+    #[cfg(not(target_os = "macos"))]
+    let _ = window_id;
 }
 
 /// How wide the window is, in points, before the overload chip keeps its words.
@@ -720,7 +733,11 @@ impl Workbench {
 
     pub(crate) fn strip_ref(&self) -> Option<StripRef<'_>> {
         let layout = &self.shown()?.layout;
-        if layout.terminals_in_front {
+        if self
+            .local_front
+            .terminals_in_front
+            .unwrap_or(layout.terminals_in_front)
+        {
             return Some(StripRef::Terminals);
         }
         self.project().map(|project| StripRef::Project(&project.id))
@@ -747,9 +764,13 @@ impl Workbench {
         let layout = self.layout_of(strip)?;
         let tabs = layout.tabs.as_slice();
         let open = |tab: &&LayoutTab| !self.closing(&tab.id);
-        let active = layout
-            .active
-            .as_deref()
+        let active = self
+            .local_front
+            .active_tabs
+            .get(strip)
+            .map(String::as_str)
+            .filter(|id| tabs.iter().any(|tab| tab.id == *id && !self.closing(id)))
+            .or(layout.active.as_deref())
             .and_then(|id| tabs.iter().position(|tab| tab.id == id));
         let recent = self
             .shown()

@@ -15,7 +15,10 @@ impl Workbench {
     /// looked, with a way to move each into Sikemux.
     pub fn offer_skills(&mut self, added: Vec<GlobalSkillAdded>, cx: &mut Context<Self>) {
         for GlobalSkillAdded { agent, name, path } in added {
-            if !self.skills_offered.insert(path.clone()) {
+            if !self
+                .store
+                .update(cx, |store, _| store.offer_skill_once(path.clone()))
+            {
                 continue;
             }
             let asks = self.asks.clone();

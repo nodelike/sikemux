@@ -7,6 +7,7 @@ mod menus;
 pub mod page;
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::WindowExt;
@@ -80,7 +81,7 @@ pub enum Place {
 /// holds, on either kind of core.
 #[derive(Default)]
 pub struct Feed {
-    pub view: Option<DeviceView>,
+    pub view: Option<Arc<DeviceView>>,
     pub trust: Vec<TrustQuestion>,
     pub drafts: Option<Drafts>,
     pub questions: Vec<Question>,
@@ -126,7 +127,7 @@ pub const STATS_FRESH: std::time::Duration = std::time::Duration::from_secs(30);
 
 impl Feed {
     fn is_call(&self, id: &str) -> bool {
-        (self.view.as_ref()).is_some_and(|view| view.calls.iter().any(|call| call.id == id))
+        (self.view.as_deref()).is_some_and(|view| view.calls.iter().any(|call| call.id == id))
     }
 
     /// The host's numbers while they are recent, from a host this window reaches.
@@ -319,7 +320,7 @@ impl Workbench {
 
     pub fn host_kind_by_key(&self, key: &str) -> HostKind {
         if let Some(feed) = self.feeds.host(key) {
-            if let Some(view) = &feed.view {
+            if let Some(view) = feed.view.as_deref() {
                 return view.host_kind;
             }
             if let Some(stats) = &feed.stats {
@@ -376,11 +377,17 @@ impl Workbench {
             .map_or_else(|| t!("another host").into(), |option| option.label)
     }
 
-    /// The host in front, as the core's layout says.
+    /// The host in front, from this window's local state else the core's layout.
     pub fn chosen_host(&self) -> HostChoice {
-        (self.this_view())
-            .and_then(|view| view.layout.chosen_host.clone())
-            .map_or(HostChoice::This, HostChoice::Account)
+        self.local_front
+            .chosen_host
+            .clone()
+            .or_else(|| {
+                (self.this_view())
+                    .and_then(|view| view.layout.chosen_host.clone())
+                    .map(HostChoice::Account)
+            })
+            .unwrap_or(HostChoice::This)
     }
 
     /// The home folder of the host at `place`, once its core has said it.
@@ -815,7 +822,7 @@ impl Workbench {
     /// A new chat on the account host `host`, in the project in front there, with the agent the
     /// rail is set to, and the person moved there to see it.
     pub fn new_chat_on(&mut self, host: &str, cx: &mut Context<Self>) {
-        let Some(view) = self.feeds.host(host).and_then(|feed| feed.view.as_ref()) else {
+        let Some(view) = self.feeds.host(host).and_then(|feed| feed.view.as_deref()) else {
             return;
         };
         let projects = &view.workspace.projects;
@@ -1029,9 +1036,12 @@ impl Workbench {
 
     /// Puts the person on `choice`, which the rail and the tab list then follow.
     pub fn choose_host(&mut self, choice: HostChoice, cx: &mut Context<Self>) {
-        Target::here(&self.asks).call_typed::<call::ChooseHost>(HostParams {
-            host: choice.key().to_string(),
-        });
+        self.local_front.chosen_host = Some(choice.clone());
+        if self.scope == crate::store::WindowScope::All {
+            Target::here(&self.asks).call_typed::<call::ChooseHost>(HostParams {
+                host: choice.key().to_string(),
+            });
+        }
         self.parts.redraw(&self.parts.side, cx);
     }
 }
@@ -1131,7 +1141,7 @@ impl Workbench {
             .flat_map(|view| &view.alerts)
             .filter(|alerted| alerted.host.as_deref() == key);
         let own = (key.filter(|_| connected))
-            .and_then(|key| self.feeds.host(key)?.view.as_ref())
+            .and_then(|key| self.feeds.host(key)?.view.as_deref())
             .into_iter()
             .flat_map(|view| &view.alerts)
             .filter(|alerted| alerted.host.is_none());

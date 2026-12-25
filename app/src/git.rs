@@ -1109,7 +1109,7 @@ impl Workbench {
         }
         let feeds = &self.feeds;
         self.git.panes.retain(|(place, folder), _| {
-            let Some(view) = feeds.at(place).and_then(|feed| feed.view.as_ref()) else {
+            let Some(view) = feeds.at(place).and_then(|feed| feed.view.as_deref()) else {
                 return true;
             };
             view.layout

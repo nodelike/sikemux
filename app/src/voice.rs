@@ -114,6 +114,9 @@ pub struct Dictation {
     /// Going offline paused the model's download, which starts again once it is back.
     waiting_for_network: bool,
     target: Option<Target>,
+    /// Window that initiated the current hold-to-talk gesture, so another window losing focus
+    /// cannot cancel it.
+    target_window: Option<gpui_kit::WindowId>,
     /// The composer dictation last wrote into, which still has to redraw without it.
     last: Option<String>,
     partial: SharedString,
@@ -375,6 +378,7 @@ impl Dictation {
         if let Some(Target::Chat(owner)) = self.target.take() {
             self.last = Some(owner);
         }
+        self.target_window = None;
         (self.send_after, self.next, self.started_at) = (None, None, None);
         if let Some(session_id) = self.core_session_id.take() {
             cx.emit(Heard::Unused(session_id));
@@ -688,11 +692,17 @@ impl Dictation {
     }
 
     /// Hold-to-talk (Fn or right ⌥) went down on its own.
-    fn begin_hold(&mut self, key: HoldKey, target: Option<Target>, cx: &mut Context<Self>) {
+    fn begin_hold(
+        &mut self,
+        key: HoldKey,
+        target: Option<Target>,
+        window_id: gpui_kit::WindowId,
+        cx: &mut Context<Self>,
+    ) {
         if self.voice.is_none() || self.starting.is_some() || self.is_going() {
             return;
         }
-        (self.hold_key, self.target) = (Some(key), target);
+        (self.hold_key, self.target, self.target_window) = (Some(key), target, Some(window_id));
         self.starting = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(START_DELAY).await;
             this.update(cx, |this, cx| {
@@ -725,10 +735,19 @@ impl Dictation {
         self.hold_key = None;
         if self.starting.take().is_some() {
             self.target = None;
+            self.target_window = None;
         }
         if self.recording {
             self.cancel(cx);
         }
+    }
+
+    /// Cancels hold-to-talk only when initiated by `window_id`.
+    pub fn abandon_hold_for(&mut self, window_id: gpui_kit::WindowId, cx: &mut Context<Self>) {
+        if self.target_window.is_some_and(|owner| owner != window_id) {
+            return;
+        }
+        self.abandon_hold(cx);
     }
 
     fn hold_key(&self) -> Option<HoldKey> {
@@ -944,8 +963,9 @@ impl crate::workbench::Workbench {
                     HoldKey::RightAlt
                 };
                 let target = self.typing_into(window, cx);
+                let window_id = window.window_handle().window_id();
                 self.voice
-                    .update(cx, |voice, cx| voice.begin_hold(key, target, cx));
+                    .update(cx, |voice, cx| voice.begin_hold(key, target, window_id, cx));
             }
             Some(HoldKey::RightAlt) if !modifiers.alt => {
                 self.voice.update(cx, |voice, cx| voice.end_hold(cx));

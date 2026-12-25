@@ -84,10 +84,11 @@ impl Workbench {
             let (outcome, tabs) = opening.await;
             answer(serde_json::to_value(outcome).map_err(|error| error.to_string()));
             if wait {
-                let _ = bench.update(cx, |bench, _| {
+                let _ = bench.update(cx, |bench, cx| {
                     let tabs = tabs.into_iter().map(|tab| (tab, false)).collect();
-                    bench.open_waits.push((call_id, tabs));
-                    bench.settle_open_waits();
+                    bench.store.update(cx, |store, _| {
+                        store.add_open_wait(call_id, tabs);
+                    });
                 });
             }
         })
@@ -133,34 +134,6 @@ impl Workbench {
             });
         })
         .detach();
-    }
-
-    /// Tells the core of each waiting `open` whose tabs have all closed. A tab counts as closed
-    /// once the layout has shown it and then lost it, since the layout that shows a new tab
-    /// arrives after the core says it opened.
-    pub(crate) fn settle_open_waits(&mut self) {
-        let Some(view) = &self.feeds.this.view else {
-            return;
-        };
-        let shown: HashSet<&str> = view
-            .layout
-            .projects
-            .values()
-            .flat_map(|strip| strip.tabs.iter().map(|tab| tab.id.as_str()))
-            .collect();
-        let asks = &self.asks;
-        self.open_waits.retain_mut(|(call, tabs)| {
-            tabs.retain(|tab, seen| {
-                let open = shown.contains(tab.as_str());
-                *seen |= open;
-                open || !*seen
-            });
-            let closed = tabs.is_empty();
-            if closed {
-                let _ = asks.send(Ask::WindowOpenClosed(*call));
-            }
-            !closed
-        });
     }
 
     /// What an agent's `theme_set` changed, said with Undo, which wears the theme, scroll
@@ -1465,7 +1438,7 @@ impl Workbench {
         let hosts: Vec<(&str, bool, Option<&DeviceView>)> = self
             .feeds
             .hosts()
-            .map(|(host, feed)| (host.as_str(), feed.reached, feed.view.as_ref()))
+            .map(|(host, feed)| (host.as_str(), feed.reached, feed.view.as_deref()))
             .collect();
         let own_key = self.remote.as_ref().map(|remote| remote.core_id.as_str());
         resolve_open_agent(

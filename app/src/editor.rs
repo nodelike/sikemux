@@ -1494,12 +1494,11 @@ fn keep_preview(bench: &Workbench, path: &Path) {
 /// Every file a tab or desk shows, once for each view of it.
 fn shown(bench: &Workbench, cx: &App) -> Vec<FileKey> {
     let mut shown = Vec::new();
-    let views =
-        (bench.this_view().into_iter())
-            .map(|view| (Place::This, view))
-            .chain(bench.feeds.hosts().filter_map(|(host, feed)| {
-                Some((Place::Account(host.clone()), feed.view.as_ref()?))
-            }));
+    let views = (bench.this_view().into_iter())
+        .map(|view| (Place::This, view))
+        .chain(bench.feeds.hosts().filter_map(|(host, feed)| {
+            Some((Place::Account(host.clone()), feed.view.as_deref()?))
+        }));
     for (place, view) in views {
         let strips = view.layout.projects.values();
         for tab in strips.flat_map(|strip| &strip.tabs) {
