@@ -144,6 +144,8 @@ pub(crate) struct HostStatus {
     pub browser_home: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tailnet_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub addresses: Vec<String>,
 }
 
 impl HostStatus {
@@ -933,6 +935,7 @@ pub(crate) fn status_here(core: &Core) -> HostStatus {
         clis: signed_in_clis_here(core, epoch_ms()),
         browser_home: core.window().is_open(),
         tailnet_id: core.tailscale().own_node_id(),
+        addresses: super::own_addresses(core),
     }
 }
 
@@ -941,15 +944,20 @@ pub(crate) fn status_here(core: &Core) -> HostStatus {
 pub(crate) struct TailnetIdParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) tailnet_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) addresses: Vec<String>,
 }
 
-/// Pushes this host's current Tailscale node ID to currently connected linked hosts so they
-/// recognize it on the tailnet without waiting for the next status poll.
+/// Pushes this host's current Tailscale node ID and prioritized direct addresses to currently
+/// connected linked hosts so they recognize and direct-dial it over Tailscale without waiting.
 pub(crate) fn broadcast_tailnet_id(core: &Core, tailnet_id: Option<String>) {
     if tokio::runtime::Handle::try_current().is_err() {
         return;
     }
-    let params = params_of::<asks::TailnetId>(&TailnetIdParams { tailnet_id });
+    let params = params_of::<asks::TailnetId>(&TailnetIdParams {
+        tailnet_id,
+        addresses: super::own_addresses(core),
+    });
     let connections: Vec<iroh::endpoint::Connection> = core
         .hosts()
         .state
@@ -981,6 +989,7 @@ pub(crate) fn tailnet_id_here(
 ) -> super::link::Answer {
     core.tailscale()
         .note_host_tailnet_id(core, host, params.tailnet_id, true);
+    super::remember_host_addresses(core, host, &params.addresses, None);
     Ok(serde_json::Value::Null)
 }
 
@@ -1091,6 +1100,7 @@ async fn fetch_status(core: &Arc<Core>, host: &str) {
                 }
                 core.tailscale()
                     .note_host_tailnet_id(core, host, status.tailnet_id.clone(), true);
+                super::remember_host_addresses(core, host, &status.addresses, None);
                 core.hosts()
                     .machines
                     .record_status_at(host.to_owned(), status, requested_at);

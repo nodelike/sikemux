@@ -8,6 +8,7 @@ pub(crate) mod status;
 mod tests;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -52,6 +53,7 @@ impl Default for WatchTimings {
 
 pub(crate) struct Tailscale {
     snapshot: Mutex<StatusSnapshot>,
+    endpoint: Mutex<Option<Endpoint>>,
     /// Linked Sikemux host key -> stable Tailscale node ID exchanged over the host link.
     host_tailnet_ids: Mutex<BTreeMap<String, String>>,
     host_tailnet_ids_kept: Kept,
@@ -63,6 +65,7 @@ impl Tailscale {
         let host_tailnet_ids_kept = Kept::new(data_dir, HOST_TAILNET_IDS_FILE);
         Self {
             snapshot: Mutex::new(StatusSnapshot::not_found()),
+            endpoint: Mutex::new(None),
             host_tailnet_ids: Mutex::new(host_tailnet_ids_kept.load()),
             host_tailnet_ids_kept,
             wake: Notify::new(),
@@ -72,6 +75,111 @@ impl Tailscale {
     /// Stable Tailscale node ID of this host when connected, exchanged only over host links.
     pub(crate) fn own_node_id(&self) -> Option<String> {
         self.snapshot.locked().own_node_id.clone()
+    }
+
+    pub(crate) fn is_connected(&self) -> bool {
+        self.snapshot.locked().state == TailscaleState::Connected
+    }
+
+    pub(crate) fn own_ips(&self) -> Vec<IpAddr> {
+        let snapshot = self.snapshot.locked();
+        if snapshot.state != TailscaleState::Connected {
+            return Vec::new();
+        }
+        snapshot.own_ips.clone()
+    }
+
+    /// Tailnet IPs this host may bind when `Tailnet only` is enabled.
+    /// Empty unless Tailscale is connected and its own numeric user ID is known for `whois` checks.
+    pub(crate) fn bind_ips(&self) -> Vec<IpAddr> {
+        let snapshot = self.snapshot.locked();
+        if snapshot.state != TailscaleState::Connected || snapshot.own_user_id.is_none() {
+            return Vec::new();
+        }
+        snapshot.own_ips.clone()
+    }
+
+    /// Known tailnet IPs across this tailnet (peers + self) when connected.
+    pub(crate) fn known_peer_ips(&self) -> Vec<IpAddr> {
+        let snapshot = self.snapshot.locked();
+        if snapshot.state != TailscaleState::Connected {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for &ip in &snapshot.own_ips {
+            if !out.contains(&ip) {
+                out.push(ip);
+            }
+        }
+        for ips in snapshot.peer_ips.values() {
+            for &ip in ips {
+                if !out.contains(&ip) {
+                    out.push(ip);
+                }
+            }
+        }
+        out
+    }
+
+    /// Known tailnet IPs for a linked Sikemux host, resolved via its exchanged Tailscale node ID.
+    pub(crate) fn peer_ips_for_host(&self, host_id: &str) -> Vec<IpAddr> {
+        let node_id = {
+            let map = self.host_tailnet_ids.locked();
+            map.get(host_id).cloned()
+        };
+        let Some(node_id) = node_id else {
+            return Vec::new();
+        };
+        let snapshot = self.snapshot.locked();
+        if snapshot.state != TailscaleState::Connected {
+            return Vec::new();
+        }
+        snapshot.peer_ips.get(&node_id).cloned().unwrap_or_default()
+    }
+
+    pub(crate) fn set_endpoint(&self, endpoint: Option<Endpoint>) {
+        *self.endpoint.locked() = endpoint;
+    }
+
+    /// Verifies via LocalAPI `whois` that `remote_addr` belongs to the same Tailscale user as this host.
+    /// Fails closed whenever Tailscale is unavailable, `remote_addr` is not a tailnet IP, or `whois` disagrees.
+    pub(crate) async fn verify_same_user(&self, remote_addr: SocketAddr) -> Result<(), String> {
+        let endpoint = self
+            .endpoint
+            .locked()
+            .clone()
+            .ok_or_else(|| "Tailscale is not connected on this host".to_owned())?;
+        self.verify_same_user_with(&endpoint, remote_addr).await
+    }
+
+    pub(crate) async fn verify_same_user_with(
+        &self,
+        endpoint: &Endpoint,
+        remote_addr: SocketAddr,
+    ) -> Result<(), String> {
+        if !status::is_tailnet_ip(remote_addr.ip()) {
+            return Err("This host only accepts connections over Tailscale".to_owned());
+        }
+        let own_user_id = {
+            let snapshot = self.snapshot.locked();
+            if snapshot.state != TailscaleState::Connected {
+                return Err("Tailscale is not connected on this host".to_owned());
+            }
+            snapshot.own_user_id
+        }
+        .ok_or_else(|| "Tailscale user identity is unavailable on this host".to_owned())?;
+
+        let bytes = localapi::fetch_whois(endpoint, remote_addr)
+            .await
+            .map_err(|_| "Tailscale could not verify this device".to_owned())?;
+        let peer_user_id = status::parse_whois_user_id(&bytes)
+            .map_err(|_| "Tailscale returned an unreadable whois reply".to_owned())?
+            .ok_or_else(|| "Tailscale did not report a user for this device".to_owned())?;
+
+        if peer_user_id != own_user_id {
+            return Err("Only your own Tailscale devices can reach this host".to_owned());
+        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -137,18 +245,31 @@ impl Tailscale {
     }
 
     pub(crate) fn apply_snapshot(&self, core: &Core, snapshot: StatusSnapshot) -> bool {
-        let (changed, broadcast_own) = {
+        let (changed, broadcast_own, sync_listener) = {
             let mut current = self.snapshot.locked();
             if *current == snapshot {
                 return false;
             }
-            let own_changed = current.own_node_id != snapshot.own_node_id;
+            let own_changed =
+                current.own_node_id != snapshot.own_node_id || current.own_ips != snapshot.own_ips;
+            let bind_changed = current.state != snapshot.state
+                || current.own_ips != snapshot.own_ips
+                || current.own_user_id != snapshot.own_user_id;
             let new_own = own_changed.then(|| snapshot.own_node_id.clone());
             *current = snapshot;
-            (true, new_own)
+            (true, new_own, bind_changed)
         };
         if let Some(own_id) = broadcast_own {
             crate::server::hosts::machine::broadcast_tailnet_id(core, own_id);
+        }
+        if sync_listener && core.remote().tailnet_only() {
+            if let Some(core_arc) = core.arc() {
+                if tokio::runtime::Handle::try_current().is_ok() {
+                    tokio::spawn(async move {
+                        crate::server::remote::sync_tailnet_listener(&core_arc).await;
+                    });
+                }
+            }
         }
         if changed {
             core.changed(What::Read(Topic::Tailscale));
@@ -247,6 +368,7 @@ pub(crate) async fn watch_loop_with(core: Arc<Core>, paths: DiscoveryPaths, timi
         }
 
         let Some((endpoint, snapshot)) = found else {
+            core.tailscale().set_endpoint(None);
             core.tailscale()
                 .apply_snapshot(&core, StatusSnapshot::not_found());
             let delay = timings
@@ -264,6 +386,7 @@ pub(crate) async fn watch_loop_with(core: Arc<Core>, paths: DiscoveryPaths, timi
         };
 
         retry_index = 0;
+        core.tailscale().set_endpoint(Some(endpoint.clone()));
         core.tailscale().apply_snapshot(&core, snapshot);
 
         let Ok(mut bus) = localapi::open_watch_bus(&endpoint).await else {

@@ -47,6 +47,7 @@ fn host_status(
         heaviest_agent: None,
         browser_home: false,
         tailnet_id: None,
+        addresses: Vec::new(),
     }
 }
 

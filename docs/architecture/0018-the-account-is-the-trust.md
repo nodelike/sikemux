@@ -4,6 +4,8 @@
 - Decision date: 2026-10-21
 - Amended: 2026-11-25, so the lock also covers the links this host makes and the vault keys it
   seals, not only what asks it; and so each host keeps its own record of who it lets in
+- Amended: 2026-12-25, adding an optional per-host Tailnet-only lock enforced via tailnet-only
+  listening and Tailscale LocalAPI `whois` same-user checks ([ADR 0030](./0030-tailnet-only-host-lock.md))
 
 ## Context
 

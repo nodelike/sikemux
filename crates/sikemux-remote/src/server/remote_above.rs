@@ -2,6 +2,7 @@
 //! them. They cannot name those features, so a core is built with these, one function for each.
 
 use std::future::Future;
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -101,4 +102,9 @@ pub struct RemoteAbove {
     pub attention_quiet_now: fn(&Core, u64) -> bool,
     pub attention_mute_completion_pushes: fn(&Core) -> bool,
     pub attention_note_quiet_held: fn(&Core),
+    /// Tailnet IPs this host may bind when `Tailnet only` is on.
+    pub tailscale_bind_ips: fn(&Core) -> Vec<IpAddr>,
+    /// Verifies an incoming connection belongs to the same Tailscale user via LocalAPI `whois`.
+    pub tailscale_check_peer:
+        fn(Arc<Core>, Connection) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>>,
 }

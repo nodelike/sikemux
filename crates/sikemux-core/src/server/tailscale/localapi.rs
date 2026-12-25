@@ -18,6 +18,7 @@ use tokio::net::TcpStream;
 use tokio::net::UnixStream;
 
 const STATUS_PATH: &str = "/localapi/v0/status";
+const WHOIS_PATH_PREFIX: &str = "/localapi/v0/whois?addr=";
 // NotifyInitialState (1 << 1): receives initial state and subsequent state/netmap changes
 // without engine traffic spam or deprecated flags.
 const WATCH_BUS_PATH: &str = "/localapi/v0/watch-ipn-bus?mask=2";
@@ -403,9 +404,30 @@ async fn read_bounded_body(
 
 /// Fetches `/localapi/v0/status` from `endpoint`.
 pub(crate) async fn fetch_status(endpoint: &Endpoint) -> Result<Vec<u8>, LocalApiError> {
+    fetch_get(endpoint, STATUS_PATH).await
+}
+
+/// Fetches `/localapi/v0/whois?addr=<remote>` from `endpoint`.
+pub(crate) async fn fetch_whois(
+    endpoint: &Endpoint,
+    addr: SocketAddr,
+) -> Result<Vec<u8>, LocalApiError> {
+    let mut path = String::from(WHOIS_PATH_PREFIX);
+    for ch in addr.to_string().chars() {
+        match ch {
+            ':' => path.push_str("%3A"),
+            '[' => path.push_str("%5B"),
+            ']' => path.push_str("%5D"),
+            other => path.push(other),
+        }
+    }
+    fetch_get(endpoint, &path).await
+}
+
+async fn fetch_get(endpoint: &Endpoint, path: &str) -> Result<Vec<u8>, LocalApiError> {
     tokio::time::timeout(REQUEST_TIMEOUT, async {
         let mut stream = connect(endpoint).await?;
-        let req = build_request(endpoint, STATUS_PATH, true);
+        let req = build_request(endpoint, path, true);
         stream.write_all(&req).await?;
         stream.flush().await?;
 

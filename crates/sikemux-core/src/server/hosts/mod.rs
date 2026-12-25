@@ -49,18 +49,19 @@ use crate::server::remote_state::RemoteParts;
 use crate::server::serving::ServeParts;
 pub use sikemux_calls::hosts::LinkedHost;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use iroh::endpoint::Connection;
-use iroh::{EndpointAddr, RelayUrl};
+use iroh::{EndpointAddr, RelayUrl, TransportAddr};
 use serde::Serialize;
 use serde_json::{json, Value};
 use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;
+use sikemux_view::host_stats::ConnectionPath;
 use tokio::sync::Semaphore;
 
 use super::changed::Topic;
@@ -395,14 +396,27 @@ impl Hosts {
     }
 
     /// How this host last fared reaching `host`, for a diagnosis of why it is out of reach.
-    pub(crate) fn dial_state(&self, host: &str) -> DialState {
+    pub(crate) fn dial_state(&self, host: &str, known_tailnet_ips: &[IpAddr]) -> DialState {
         let state = self.state.locked();
         if let Some(connection) = state.connections.get(host) {
             let paths = connection.paths();
-            let relay = (paths.iter())
-                .find(|path| path.is_selected())
-                .is_some_and(|path| path.is_relay());
-            return DialState::Connected { relay };
+            let selected = paths.iter().find(|path| path.is_selected());
+            let selected_relay = selected.as_ref().is_some_and(|path| path.is_relay());
+            let remote_ip = selected
+                .and_then(|path| match path.remote_addr() {
+                    TransportAddr::Ip(addr) => Some(addr.ip()),
+                    _ => None,
+                })
+                .or_else(|| {
+                    (!selected_relay).then(|| {
+                        paths.iter().find_map(|path| match path.remote_addr() {
+                            TransportAddr::Ip(addr) => Some(addr.ip()),
+                            _ => None,
+                        })
+                    })?
+                });
+            let path = classify_path(selected_relay, remote_ip, known_tailnet_ips);
+            return DialState::Connected { path };
         }
         match state.down.get(host) {
             Some(down) => DialState::Down {
@@ -478,33 +492,162 @@ pub(crate) fn name_of(core: &Core, id: &str) -> String {
         .unwrap_or_else(|| id.get(..8).unwrap_or(id).to_owned())
 }
 
-fn own_addresses(core: &Core) -> Vec<String> {
-    core.remote()
-        .endpoint()
-        .map(|endpoint| {
-            endpoint
-                .addr()
-                .ip_addrs()
-                .map(ToString::to_string)
-                .collect()
-        })
-        .unwrap_or_default()
+pub(crate) fn classify_path(
+    selected_relay: bool,
+    remote_ip: Option<IpAddr>,
+    known_tailnet_ips: &[IpAddr],
+) -> ConnectionPath {
+    if selected_relay {
+        return ConnectionPath::Relayed;
+    }
+    let Some(ip) = remote_ip else {
+        return ConnectionPath::Relayed;
+    };
+    if crate::server::tailscale::status::is_tailnet_ip(ip) || known_tailnet_ips.contains(&ip) {
+        ConnectionPath::Tailscale
+    } else {
+        ConnectionPath::Direct
+    }
+}
+
+fn address_tier(ip: IpAddr, peer_tailnet_ips: &[IpAddr]) -> u8 {
+    let is_tailnet =
+        crate::server::tailscale::status::is_tailnet_ip(ip) || peer_tailnet_ips.contains(&ip);
+    match ip {
+        IpAddr::V4(_) if is_tailnet => 0,
+        IpAddr::V6(_) if is_tailnet => 1,
+        ip if !ip.is_loopback() => 2,
+        _ => 3,
+    }
+}
+
+/// Orders direct socket addresses so Tailscale IPv4/IPv6 routes are always kept ahead of
+/// transient LAN/bridge/loopback addresses before truncating to `MAX_ADDRESSES`.
+pub(crate) fn prioritize_addresses(
+    addrs: impl IntoIterator<Item = SocketAddr>,
+    peer_tailnet_ips: &[IpAddr],
+) -> Vec<String> {
+    let mut unique: Vec<SocketAddr> = Vec::new();
+    for addr in addrs {
+        if !unique.contains(&addr) {
+            unique.push(addr);
+        }
+    }
+    unique.sort_by_key(|addr| address_tier(addr.ip(), peer_tailnet_ips));
+    unique.truncate(MAX_ADDRESSES);
+    unique.into_iter().map(|addr| addr.to_string()).collect()
+}
+
+fn synthesize_tailnet_addrs(addrs: &[SocketAddr], tailnet_ips: &[IpAddr]) -> Vec<SocketAddr> {
+    let v4_port = addrs
+        .iter()
+        .find(|addr| addr.is_ipv4())
+        .map(SocketAddr::port);
+    let v6_port = addrs
+        .iter()
+        .find(|addr| addr.is_ipv6())
+        .map(SocketAddr::port);
+    let mut out = Vec::new();
+    for &ip in tailnet_ips {
+        if addrs.iter().any(|existing| existing.ip() == ip) {
+            continue;
+        }
+        let port = match ip {
+            IpAddr::V4(_) => v4_port,
+            IpAddr::V6(_) => v6_port,
+        };
+        if let Some(port) = port {
+            out.push(SocketAddr::new(ip, port));
+        }
+    }
+    out
+}
+
+pub(crate) fn own_addresses(core: &Core) -> Vec<String> {
+    let Some(endpoint) = core.remote().endpoint() else {
+        return Vec::new();
+    };
+    let mut addrs: Vec<SocketAddr> = endpoint.addr().ip_addrs().copied().collect();
+    let bound = endpoint.bound_sockets();
+    let tailnet_ips = core.tailscale().own_ips();
+    let synthesized = synthesize_tailnet_addrs(&bound, &tailnet_ips);
+    addrs.extend(synthesized);
+    prioritize_addresses(addrs, &tailnet_ips)
 }
 
 fn addresses_of(value: &Value) -> Vec<String> {
-    value
+    let parsed = value
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
-        .filter(|address| address.parse::<SocketAddr>().is_ok())
-        .take(MAX_ADDRESSES)
-        .map(str::to_owned)
-        .collect()
+        .filter_map(|address| address.parse::<SocketAddr>().ok());
+    prioritize_addresses(parsed, &[])
+}
+
+/// Refreshes a linked host's remembered direct addresses from its live connection paths,
+/// self-reported addresses, previously remembered addresses, and LocalAPI tailnet peer IPs.
+pub(crate) fn remember_host_addresses(
+    core: &Core,
+    host: &str,
+    reported: &[String],
+    connection: Option<&Connection>,
+) {
+    let existing: Vec<String> = core
+        .remote()
+        .link(host)
+        .map(|link| link.addresses)
+        .unwrap_or_default();
+    let mut candidates: Vec<SocketAddr> = Vec::new();
+    if let Some(connection) = connection {
+        let paths = connection.paths();
+        if let Some(selected) = paths.iter().find(|path| path.is_selected()) {
+            if let TransportAddr::Ip(addr) = selected.remote_addr() {
+                candidates.push(*addr);
+            }
+        }
+        for path in paths.iter() {
+            if let TransportAddr::Ip(addr) = path.remote_addr() {
+                candidates.push(*addr);
+            }
+        }
+    }
+    for raw in reported {
+        if let Ok(addr) = raw.parse::<SocketAddr>() {
+            candidates.push(addr);
+        }
+    }
+    for raw in &existing {
+        if let Ok(addr) = raw.parse::<SocketAddr>() {
+            candidates.push(addr);
+        }
+    }
+    let peer_tailnet_ips = core.tailscale().peer_ips_for_host(host);
+    let synthesized = synthesize_tailnet_addrs(&candidates, &peer_tailnet_ips);
+    candidates.extend(synthesized);
+
+    let merged = prioritize_addresses(candidates, &peer_tailnet_ips);
+    if connection.is_some() {
+        core.remote()
+            .link_seen(host, (!merged.is_empty()).then_some(merged));
+    } else if !merged.is_empty() && merged != existing {
+        core.remote().link_seen(host, Some(merged));
+    }
 }
 
 pub(crate) fn addr_of(core: &Core, id: &str, addresses: &[String]) -> Result<EndpointAddr, String> {
-    addr_of_on(core.remote(), id, addresses)
+    let peer_tailnet_ips = core.tailscale().peer_ips_for_host(id);
+    if peer_tailnet_ips.is_empty() {
+        return addr_of_on(core.remote(), id, addresses);
+    }
+    let mut parsed: Vec<SocketAddr> = addresses
+        .iter()
+        .filter_map(|address| address.parse::<SocketAddr>().ok())
+        .collect();
+    let synthesized = synthesize_tailnet_addrs(&parsed, &peer_tailnet_ips);
+    parsed.extend(synthesized);
+    let ordered = prioritize_addresses(parsed, &peer_tailnet_ips);
+    addr_of_on(core.remote(), id, &ordered)
 }
 
 pub(crate) fn addr_of_on(
@@ -515,14 +658,24 @@ pub(crate) fn addr_of_on(
     let key: iroh::PublicKey = id
         .parse()
         .map_err(|_| "that is not a host's key".to_owned())?;
+    let tailnet_only = remote.tailnet_only();
     let with_relays = remote
         .relays()
         .iter()
         .filter_map(|relay| relay.url.parse::<RelayUrl>().ok())
         .fold(EndpointAddr::new(key), EndpointAddr::with_relay_url);
-    Ok(addresses
+    let ordered = prioritize_addresses(
+        addresses
+            .iter()
+            .filter_map(|address| address.parse::<SocketAddr>().ok()),
+        &[],
+    );
+    Ok(ordered
         .iter()
         .filter_map(|address| address.parse::<SocketAddr>().ok())
+        .filter(|address| {
+            !tailnet_only || crate::server::tailscale::status::is_tailnet_ip(address.ip())
+        })
         .chain(kit_addresses(id))
         .fold(with_relays, EndpointAddr::with_ip_addr))
 }
@@ -582,7 +735,7 @@ pub(crate) enum DialFailure {
 /// How this host last fared reaching a linked one.
 pub(crate) enum DialState {
     Connected {
-        relay: bool,
+        path: ConnectionPath,
     },
     Down {
         since: u64,
@@ -1004,7 +1157,22 @@ fn adopt(core: &Arc<Core>, host: &str, connection: Connection) -> Connection {
             .collect();
         core.tool_wal().mark_uncertain_for_host(host, &agent_ids);
     }
-    core.remote().link_seen(host, None);
+    remember_host_addresses(core, host, &[], Some(&connection));
+    {
+        let core = core.clone();
+        let host = host.to_owned();
+        let connection = connection.clone();
+        tokio::spawn(async move {
+            for wait in [Duration::from_secs(1), Duration::from_secs(4)] {
+                tokio::select! {
+                    _ = connection.closed() => return,
+                    _ = tokio::time::sleep(wait) => {
+                        remember_host_addresses(&core, &host, &[], Some(&connection));
+                    }
+                }
+            }
+        });
+    }
     tokio::spawn(answer_asks(
         core.clone(),
         host.to_owned(),
@@ -1120,6 +1288,18 @@ async fn until_closed(core: Arc<Core>, host: String, connection: Connection) {
 pub(crate) async fn serve(core: Arc<Core>, connection: Connection) {
     let host = connection.remote_id().to_string();
     if core.remote().link(&host).is_some() {
+        if core.remote().tailnet_only() {
+            if let Err(reason) =
+                (core.remote_above().tailscale_check_peer)(core.clone(), connection.clone()).await
+            {
+                eprintln!(
+                    "sikemux core: refused tailnet-only host link from {}: {reason}",
+                    host.get(..8).unwrap_or(&host)
+                );
+                connection.close(link::NOT_LINKED.into(), reason.as_bytes());
+                return;
+            }
+        }
         adopt(&core, &host, connection);
         return;
     }
@@ -1403,6 +1583,7 @@ impl crate::server::part::Part for Hosts {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::ServerCore;
 
     fn link(id: &str, name: &str) -> StoredLink {
         StoredLink {
@@ -1473,5 +1654,143 @@ mod tests {
         let unlinked = state.down.get("unlinked").expect("unlinked down entry");
         assert_eq!(unlinked.retry_at, u64::MAX);
         assert_eq!(unlinked.failures, 3);
+    }
+
+    #[test]
+    fn prioritize_addresses_keeps_tailnet_first_across_truncation() {
+        let mut addrs: Vec<SocketAddr> = (1..=10)
+            .map(|i| format!("192.168.1.{i}:4100").parse().unwrap())
+            .collect();
+        addrs.push("127.0.0.1:4100".parse().unwrap());
+        addrs.push("[fd7a:115c:a1e0::42]:4101".parse().unwrap());
+        addrs.push("100.64.5.10:4100".parse().unwrap());
+
+        let ordered = prioritize_addresses(addrs, &[]);
+        assert_eq!(ordered.len(), MAX_ADDRESSES);
+        assert_eq!(ordered[0], "100.64.5.10:4100");
+        assert_eq!(ordered[1], "[fd7a:115c:a1e0::42]:4101");
+        assert!(!ordered.contains(&"127.0.0.1:4100".to_owned()));
+    }
+
+    #[test]
+    fn synthesize_and_remember_host_addresses_persists_tailnet_routes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let core = Core::new(
+            sikemux_wire::protocol::BuildIdentity::default(),
+            Some(dir.path()),
+        )
+        .expect("core");
+        let peer_id = iroh::SecretKey::generate().public().to_string();
+        core.remote().inner.locked().stored.enabled = true;
+        core.remote()
+            .add_link(
+                StoredLink {
+                    id: peer_id.clone(),
+                    name: "build-box".into(),
+                    platform: "linux".into(),
+                    kind: None,
+                    linked_at: 1,
+                    last_seen: Some(1),
+                    addresses: vec!["192.168.1.50:41234".into()],
+                },
+                crate::server::remote::AdmittedBy::ThisHost,
+            )
+            .expect("add link");
+        let status = serde_json::json!({
+            "BackendState": "Running",
+            "Self": {
+                "ID": "nSelf",
+                "UserID": 100,
+                "TailscaleIPs": ["100.64.0.1"]
+            },
+            "Peer": {
+                "k1": {
+                    "ID": "nPeerLinux",
+                    "HostName": "build-box",
+                    "DNSName": "build-box.tail1234.ts.net.",
+                    "OS": "linux",
+                    "Online": true,
+                    "TailscaleIPs": ["100.64.9.2", "fd7a:115c:a1e0::9"]
+                }
+            }
+        });
+        core.tailscale().apply_snapshot(
+            &core,
+            crate::server::tailscale::status::parse_status(status.to_string().as_bytes())
+                .expect("parse"),
+        );
+        core.tailscale()
+            .note_host_tailnet_id(&core, &peer_id, Some("nPeerLinux".into()), false);
+
+        remember_host_addresses(
+            &core,
+            &peer_id,
+            &["192.168.1.50:41234".into(), "[fe80::1]:41235".into()],
+            None,
+        );
+        let saved = core.remote().link(&peer_id).expect("link").addresses;
+        assert_eq!(saved[0], "100.64.9.2:41234");
+        assert_eq!(saved[1], "[fd7a:115c:a1e0::9]:41235");
+        assert!(saved.contains(&"192.168.1.50:41234".to_owned()));
+    }
+
+    #[test]
+    fn addr_of_on_filters_relays_and_non_tailnet_ips_when_tailnet_only() {
+        let remote = crate::server::remote::Remote::default();
+        remote.inner.locked().relays = vec![sikemux_wire::accounts::protocol::Relay {
+            url: "https://relay.sikemux.com/".into(),
+            region: "test".into(),
+            quic_port: None,
+        }];
+        let peer_id = iroh::SecretKey::generate().public().to_string();
+        let addrs = vec![
+            "192.168.1.50:41234".into(),
+            "100.64.9.2:41234".into(),
+            "[fd7a:115c:a1e0::9]:41235".into(),
+            "198.51.100.7:41234".into(),
+        ];
+
+        let open = addr_of_on(&remote, &peer_id, &addrs).expect("open addr");
+        assert!(open.relay_urls().next().is_some());
+        assert_eq!(open.ip_addrs().count(), 4);
+
+        remote.inner.locked().stored.tailnet_only = true;
+        let locked = addr_of_on(&remote, &peer_id, &addrs).expect("locked addr");
+        assert_eq!(locked.relay_urls().count(), 0);
+        let ips: Vec<SocketAddr> = locked.ip_addrs().copied().collect();
+        assert_eq!(
+            ips,
+            vec![
+                "100.64.9.2:41234".parse::<SocketAddr>().unwrap(),
+                "[fd7a:115c:a1e0::9]:41235".parse::<SocketAddr>().unwrap(),
+            ]
+        );
+    }
+
+    #[test]
+    fn classify_path_distinguishes_tailscale_direct_and_relayed() {
+        let v4_ts: IpAddr = "100.64.1.2".parse().unwrap();
+        let v6_ts: IpAddr = "fd7a:115c:a1e0::7".parse().unwrap();
+        let lan: IpAddr = "192.168.1.20".parse().unwrap();
+        let custom_peer: IpAddr = "10.0.0.5".parse().unwrap();
+
+        assert_eq!(
+            classify_path(true, Some(v4_ts), &[]),
+            ConnectionPath::Relayed
+        );
+        assert_eq!(
+            classify_path(false, Some(v4_ts), &[]),
+            ConnectionPath::Tailscale
+        );
+        assert_eq!(
+            classify_path(false, Some(v6_ts), &[]),
+            ConnectionPath::Tailscale
+        );
+        assert_eq!(
+            classify_path(false, Some(custom_peer), &[custom_peer]),
+            ConnectionPath::Tailscale
+        );
+        assert_eq!(classify_path(false, Some(lan), &[]), ConnectionPath::Direct);
+        assert_eq!(classify_path(false, None, &[]), ConnectionPath::Relayed);
     }
 }

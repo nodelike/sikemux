@@ -50,6 +50,7 @@ mod links;
 pub mod listening;
 pub mod pairing;
 pub use pairing::{ApprovalSetting, RemotePairing};
+pub use sikemux_calls::remote::TailnetOnlySetting;
 pub mod push;
 mod window;
 
@@ -125,6 +126,10 @@ pub struct Stored {
     /// in whatever their account signed in.
     #[serde(default)]
     pub require_approval: bool,
+    /// When true, this host binds only its Tailscale addresses, disables relays,
+    /// and admits devices/hosts only after Tailscale LocalAPI `whois` confirms the same user.
+    #[serde(default)]
+    pub tailnet_only: bool,
     /// Hosts on the account whose person turned down linking with this one,
     /// which it does not ask again until the person here links them.
     #[serde(default)]
@@ -278,6 +283,7 @@ fn trusted_in_file(file: &serde_json::Value) -> CoreResult<String> {
     trusted.insert("shares".into(), field("shares"));
     trusted.insert("revoked".into(), field("revoked"));
     trusted.insert("require_approval".into(), field("requireApproval"));
+    trusted.insert("tailnet_only".into(), field("tailnetOnly"));
     trusted.insert("removed_here".into(), field("removedHere"));
     trusted.insert("hands_only".into(), field("handsOnly"));
     trusted.insert("approved_hosts".into(), field("approvedHosts"));
@@ -364,6 +370,7 @@ impl Stored {
             shares: &'a [StoredShare],
             revoked: &'a BTreeMap<String, u64>,
             require_approval: bool,
+            tailnet_only: bool,
             removed_here: &'a BTreeMap<String, DeviceAccess>,
             hands_only: &'a BTreeSet<String>,
             approved_hosts: &'a BTreeSet<String>,
@@ -392,6 +399,7 @@ impl Stored {
             shares: &self.shares,
             revoked: &self.revoked,
             require_approval: self.require_approval,
+            tailnet_only: self.tailnet_only,
             removed_here: &self.removed_here,
             hands_only: &self.hands_only,
             approved_hosts: &self.approved_hosts,
@@ -696,6 +704,10 @@ impl Remote {
         self.inner.locked().stored.enabled
     }
 
+    pub fn tailnet_only(&self) -> bool {
+        self.inner.locked().stored.tailnet_only
+    }
+
     pub fn owner(&self) -> Option<String> {
         self.inner.locked().stored.owner.clone()
     }
@@ -830,6 +842,7 @@ impl Remote {
             update_required: inner.update_required.clone(),
             notifications: notifications(&inner),
             require_approval: inner.stored.require_approval,
+            tailnet_only: inner.stored.tailnet_only,
             held: inner.held.as_ref().map(|(held, at)| HeldTrust {
                 devices: held.devices.clone(),
                 hosts: held.links.iter().map(|link| link.name.clone()).collect(),

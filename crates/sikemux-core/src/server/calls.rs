@@ -616,6 +616,13 @@ calls! { core, client, method, params;
         signs_if(&core, client, !params.require_approval, "Let devices pair with this computer without asking you.").await?;
         remote::set_require_approval(&core, params)?
     },
+    "tailnetOnly" = TailnetOnly: Owner => remote::TailnetOnlySetting {
+        tailnet_only: core.remote().tailnet_only(),
+    },
+    "setTailnetOnly" = SetTailnetOnly: Owner => {
+        signs_if(&core, client, !params.tailnet_only, "Let devices reach this host outside your tailnet.").await?;
+        remote::set_tailnet_only(&core, params).await?
+    },
     "trustHeldRemote" = TrustHeldRemote: NoDevice, signs("Bring back the devices and computers this computer set aside.") => remote::trust_held(&core).await?,
     "forgetHeldRemote" = ForgetHeldRemote: NoDevice => remote::discard_held(&core)?,
     "questions" = Questions: Watch, any_program => questions::views(&core),
