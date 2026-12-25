@@ -17,8 +17,8 @@ const CONTACT: f32 = 6.0e6;
 /// How hard a line pulls towards its length, and the middle pulls each agent.
 const SPRING: f32 = 26.;
 const CENTRE: f32 = 1.6;
-/// How near an agent may sit to a line between two others, and how hard it is moved off one.
-const OFF_LINE: f32 = 75.;
+/// The room kept between an agent and a line between two others, and how hard it is moved off one.
+const OFF_LINE: f32 = 25.;
 const ASIDE: f32 = 16_000.;
 /// How hard a host's agents keep together, and two hosts' frames keep apart.
 const GATHER: f32 = 3.;
@@ -493,11 +493,14 @@ impl Physics {
                 let (x, y) = (body.at.0 - one.at.0, body.at.1 - one.at.1);
                 let along = (x * dx + y * dy) / (long * long);
                 let off = (x * dy - y * dx) / long;
-                if !(0. ..=1.).contains(&along) || off.abs() >= OFF_LINE {
+                // An agent is wider than tall, so a line beside it keeps further off than one above.
+                let half = body.node.half;
+                let clear = (dy / long * half.0).hypot(dx / long * half.1) + OFF_LINE;
+                if !(0. ..=1.).contains(&along) || off.abs() >= clear {
                     continue;
                 }
                 // Weakest by the ends, so an agent passing one is not caught all at once.
-                let hard = ASIDE * (1. - off.abs() / OFF_LINE) * (4. * along * (1. - along));
+                let hard = ASIDE * (1. - off.abs() / clear) * (4. * along * (1. - along));
                 let hard = if off < 0. { -hard } else { hard };
                 let by = (dy / long * hard, -dx / long * hard);
                 nudge(push, at, by);
