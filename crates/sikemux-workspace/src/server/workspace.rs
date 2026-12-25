@@ -70,9 +70,10 @@ pub use agents::{
 };
 use projects::*;
 pub use projects::{
-    add_project, attach_project_repo, detach_project_repo, is_managed_host_mirror, move_project,
-    project_of, project_repos, remove_project, set_defaults, set_primary_project_repo, set_spaces,
-    sort_projects, update_project, AddProjectParamsExt,
+    add_project, attach_project_repo, detach_project_repo, is_managed_host_mirror,
+    is_managed_project, is_managed_project_in, move_project, project_of, project_repos,
+    remove_project, set_defaults, set_primary_project_repo, set_spaces, sort_projects,
+    update_project, AddProjectParamsExt,
 };
 
 pub use launchers::*;
@@ -424,7 +425,7 @@ impl Workspaces {
             providers: data_dir.map(Providers::new),
             model_checks: Checks::new(data_dir),
             local_models: super::local_models::LocalModelWatcher::new(),
-            reaches: Reaches::default(),
+            reaches: Reaches::with_data_dir(data_dir),
             data_dir: data_dir.map(Path::to_path_buf),
             asked: AtomicU64::new(0),
             applied: AtomicU64::new(0),

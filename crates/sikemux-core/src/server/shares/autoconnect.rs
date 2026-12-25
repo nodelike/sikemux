@@ -167,6 +167,7 @@ async fn auto_connect_org(
                         project: project_key.clone(),
                         host: host.to_owned(),
                         repo: identity_repo_slug(&identity),
+                        project_id: None,
                     };
                     if let Err(error) = shares::register(core, &registration).await {
                         eprintln!(
@@ -250,6 +251,7 @@ async fn auto_connect_org(
                             project: project_key.clone(),
                             host: host.to_owned(),
                             repo: identity_repo_slug(&child_identity),
+                            project_id: None,
                         };
                         if let Err(error) = shares::register(core, &registration).await {
                             eprintln!(

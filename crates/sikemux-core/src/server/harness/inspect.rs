@@ -34,16 +34,29 @@ pub(super) async fn inspect(core: &Arc<Core>, request: HarnessRequest) -> Result
                 .repos
                 .iter()
                 .map(|repo| {
-                    let path_str = repo.path.to_string_lossy();
-                    let (_, git) = core.git().shown(&path_str);
+                    let (path_val, git) = match repo.path.as_deref() {
+                        Some(path) => {
+                            let path_str = path.to_string_lossy().into_owned();
+                            let (_, git) = core.git().shown(&path_str);
+                            (Value::String(path_str), git)
+                        }
+                        None => (Value::Null, None),
+                    };
                     let mut entry = json!({
                         "id": repo.id,
                         "name": repo.name,
-                        "path": path_str,
+                        "path": path_val,
+                        "cloned": repo.path.is_some(),
                         "primary": repo.primary,
                     });
-                    if let Some(branch) = git.map(|g| g.branch).filter(|b| !b.is_empty()) {
-                        if let Some(map) = entry.as_object_mut() {
+                    if let Some(map) = entry.as_object_mut() {
+                        if let Some(org_repo_id) = &repo.org_repo_id {
+                            map.insert("orgRepoId".into(), org_repo_id.clone().into());
+                        }
+                        if let Some(remote_url) = &repo.remote_url {
+                            map.insert("remoteUrl".into(), remote_url.clone().into());
+                        }
+                        if let Some(branch) = git.map(|g| g.branch).filter(|b| !b.is_empty()) {
                             map.insert("branch".into(), branch.into());
                         }
                     }

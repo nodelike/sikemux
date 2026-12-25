@@ -28,10 +28,78 @@ async fn run_async(sub: &str, args: &[String]) -> Result<i32, String> {
         .await
         .map_err(|error| format!("could not reach the Sikemux core: {error}"))?;
 
-    let org_id = require_flag(args, "--org", "org-catalog requires --org <ORG_ID>")?;
-
     match sub {
+        "sync" => {
+            let mut params = serde_json::Map::new();
+            if let Some(org_id) = flag_value(args, "--org") {
+                params.insert("orgId".into(), json!(org_id));
+            }
+            let answer = core
+                .call("org_catalog.sync", Value::Object(params))
+                .await
+                .map_err(|error| error.to_string())?;
+            print_json(&answer)?;
+            Ok(0)
+        }
+        "link-repo" => {
+            let project_id = require_flag(
+                args,
+                "--project",
+                "org-catalog link-repo requires --project <LOCAL_PROJECT_ID>",
+            )?;
+            let org_repo_id = require_flag(
+                args,
+                "--repo-id",
+                "org-catalog link-repo requires --repo-id <ORG_REPO_ID>",
+            )?;
+            let mut params = serde_json::Map::new();
+            params.insert("projectId".into(), json!(project_id));
+            params.insert("orgRepoId".into(), json!(org_repo_id));
+            if let Some(path) = flag_value(args, "--path") {
+                params.insert("path".into(), json!(path));
+            }
+            if args.iter().any(|arg| arg == "--scan") {
+                params.insert("scan".into(), json!(true));
+            }
+            let answer = core
+                .call("org_catalog.link_repo", Value::Object(params))
+                .await
+                .map_err(|error| error.to_string())?;
+            print_json(&answer)?;
+            Ok(0)
+        }
+        "connect-project" => {
+            let local_project_id = require_flag(
+                args,
+                "--local-project",
+                "org-catalog connect-project requires --local-project <LOCAL_PROJECT_ID>",
+            )?;
+            let org_id = require_flag(
+                args,
+                "--org",
+                "org-catalog connect-project requires --org <ORG_ID>",
+            )?;
+            let org_project_id = require_flag(
+                args,
+                "--project",
+                "org-catalog connect-project requires --project <ORG_PROJECT_ID>",
+            )?;
+            let answer = core
+                .call(
+                    "org_catalog.connect_project",
+                    json!({
+                        "localProjectId": local_project_id,
+                        "orgId": org_id,
+                        "orgProjectId": org_project_id,
+                    }),
+                )
+                .await
+                .map_err(|error| error.to_string())?;
+            print_json(&answer)?;
+            Ok(0)
+        }
         "list" => {
+            let org_id = require_flag(args, "--org", "org-catalog list requires --org <ORG_ID>")?;
             let answer = core
                 .call("org_catalog.list", json!({ "orgId": org_id }))
                 .await
@@ -40,6 +108,7 @@ async fn run_async(sub: &str, args: &[String]) -> Result<i32, String> {
             Ok(0)
         }
         "clone" => {
+            let org_id = require_flag(args, "--org", "org-catalog clone requires --org <ORG_ID>")?;
             let project_id = require_flag(
                 args,
                 "--project",
@@ -48,6 +117,9 @@ async fn run_async(sub: &str, args: &[String]) -> Result<i32, String> {
             let mut params = serde_json::Map::new();
             params.insert("orgId".into(), json!(org_id));
             params.insert("projectId".into(), json!(project_id));
+            if let Some(local_project_id) = flag_value(args, "--local-project") {
+                params.insert("localProjectId".into(), json!(local_project_id));
+            }
             if let Some(alias) = flag_value(args, "--repo") {
                 params.insert("repoAlias".into(), json!(alias));
             }
@@ -68,6 +140,11 @@ async fn run_async(sub: &str, args: &[String]) -> Result<i32, String> {
             Ok(0)
         }
         "break-glass" => {
+            let org_id = require_flag(
+                args,
+                "--org",
+                "org-catalog break-glass requires --org <ORG_ID>",
+            )?;
             let project_id = require_flag(
                 args,
                 "--project",
@@ -93,6 +170,11 @@ async fn run_async(sub: &str, args: &[String]) -> Result<i32, String> {
             Ok(0)
         }
         "rbac-settings" => {
+            let org_id = require_flag(
+                args,
+                "--org",
+                "org-catalog rbac-settings requires --org <ORG_ID>",
+            )?;
             let project_creation = flag_value(args, "--project-creation");
             let bitbucket_local_mode = flag_value(args, "--bitbucket-local-mode");
             let answer = if project_creation.is_some() || bitbucket_local_mode.is_some() {
@@ -116,7 +198,7 @@ async fn run_async(sub: &str, args: &[String]) -> Result<i32, String> {
             Ok(0)
         }
         other => Err(format!(
-            "unknown org-catalog subcommand {other:?}; expected list, clone, break-glass, or rbac-settings"
+            "unknown org-catalog subcommand {other:?}; expected list, sync, clone, link-repo, connect-project, break-glass, or rbac-settings"
         )),
     }
 }

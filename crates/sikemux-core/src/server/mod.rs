@@ -661,6 +661,7 @@ impl ServerCore for Core {
                     intake: intake::Intake::new(data_dir),
                     exact_call_auth: sikemux_trust::ExactCallAuthGate::new(),
                     mcp_discovery: mcp_discovery::McpDiscoveryIndex::default(),
+                    org_catalog_sync: org_catalog::sync::CatalogSync::default(),
                 }) as sikemux_kernel::Parts,
             ]
         });

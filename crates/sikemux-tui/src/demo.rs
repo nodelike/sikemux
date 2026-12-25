@@ -226,6 +226,8 @@ fn sample_device_view() -> DeviceView {
             space_home: false,
             execution_lease: None,
             work_badge: None,
+            org_project: None,
+            org_match_hint: None,
         },
         ProjectInfo {
             id: "proj-front".into(),
@@ -266,6 +268,8 @@ fn sample_device_view() -> DeviceView {
             space_home: false,
             execution_lease: None,
             work_badge: None,
+            org_project: None,
+            org_match_hint: None,
         },
         ProjectInfo {
             id: "proj-bench".into(),
@@ -306,6 +310,8 @@ fn sample_device_view() -> DeviceView {
             space_home: false,
             execution_lease: None,
             work_badge: None,
+            org_project: None,
+            org_match_hint: None,
         },
     ];
 

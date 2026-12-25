@@ -114,15 +114,16 @@ pub(crate) async fn project_repo(
         .get(&project)
         .cloned();
     if let Some(info) = core.workspaces().project_by_path_or_id(&project) {
-        if info.repos.is_empty() {
+        let local: Vec<_> = info.local_repos().collect();
+        if local.is_empty() {
             return Ok(status::ProjectRepo {
                 repo: None,
                 repos: Some(Vec::new()),
             });
         }
-        if let [only] = info.repos.as_slice() {
-            let only_path = only.path.to_string_lossy().into_owned();
-            if only.path == info.path {
+        if let [(only, only_buf)] = local.as_slice() {
+            let only_path = only_buf.to_string_lossy().into_owned();
+            if *only_buf == info.path.as_path() {
                 return Ok(status::ProjectRepo {
                     repo: Some(only_path),
                     repos: None,
@@ -142,9 +143,9 @@ pub(crate) async fn project_repo(
                 repos: Some(vec![entry]),
             });
         }
-        let mut repos = Vec::with_capacity(info.repos.len());
-        for attached in &info.repos {
-            let path = attached.path.to_string_lossy().into_owned();
+        let mut repos = Vec::with_capacity(local.len());
+        for (attached, attached_path) in &local {
+            let path = attached_path.to_string_lossy().into_owned();
             let (_, chip) = core.git().shown(&path);
             let (branch, ahead, behind, changes) = match chip {
                 Some(chip) => (
@@ -170,8 +171,8 @@ pub(crate) async fn project_repo(
         let resolved = chosen
             .filter(|picked| repos.iter().any(|repo| &repo.path == picked))
             .or_else(|| {
-                info.primary_repo()
-                    .map(|primary| primary.path.to_string_lossy().into_owned())
+                info.primary_local_repo()
+                    .map(|(_, path)| path.to_string_lossy().into_owned())
             });
         return Ok(status::ProjectRepo {
             repo: resolved,
@@ -571,7 +572,7 @@ fn canonical_same_path(a: &Path, b: &Path) -> bool {
 /// Keeps what each project and attached repository is known by, and moves what the person keeps
 /// by a project's identity (the copy in front, the space of a project held elsewhere, the order)
 /// to its new identity.
-fn set_identities(
+pub(crate) fn set_identities(
     core: &Core,
     discovered: Vec<(PathBuf, Option<crate::git::remote::ProjectIdentities>)>,
 ) -> bool {
@@ -605,12 +606,23 @@ fn set_identities(
             project_identities.push((project.path.clone(), id));
             continue;
         }
+        // Org-linked projects own a stable `orgproj:<org>:<id>` identity; never clobber it back
+        // to a git remote even when promoted from a classic 1-repo local project.
+        if project.org_project.is_some()
+            || project
+                .identity
+                .as_deref()
+                .is_some_and(sikemux_view::workspace::is_org_project_identity)
+        {
+            project_identities.push((project.path.clone(), project.identity.clone()));
+            continue;
+        }
         // Classic 1-repo projects whose sole attached repo IS the project folder keep their git
         // identity for cross-host continuity. 0-repo, multi-repo, and external-repo projects
         // preserve their existing identity so attaching/detaching repos never orphans project state.
         let classic_single_repo = matches!(
             project.repos.as_slice(),
-            [only] if canonical_same_path(&only.path, &project.path)
+            [only] if only.path.as_deref().is_some_and(|path| canonical_same_path(path, &project.path))
         );
         let next = if classic_single_repo {
             match found.and_then(|f| f.as_ref()) {
@@ -651,6 +663,8 @@ fn set_identities(
         .filter(|(old, new)| {
             !sikemux_view::workspace::is_workspace_identity(old)
                 && !sikemux_view::workspace::is_workspace_identity(new)
+                && !sikemux_view::workspace::is_org_project_identity(old)
+                && !sikemux_view::workspace::is_org_project_identity(new)
         })
         .cloned()
         .collect();

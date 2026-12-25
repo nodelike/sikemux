@@ -1165,9 +1165,23 @@ impl Collisions {
 }
 
 fn in_project(core: &Core, project: &str, agent: &str) -> bool {
-    core.names()
+    if core
+        .names()
         .get(agent)
         .is_some_and(|named| named.project == project)
+    {
+        return true;
+    }
+    // Cross-project collision support: when two projects share the same canonical repository
+    // checkout, match agents working in that same canonical checkout root.
+    if let Some(top) = core.edits().checkout_of(core, agent) {
+        if top.to_string_lossy() == project {
+            return true;
+        }
+    }
+    core.workspaces()
+        .agent(agent)
+        .is_some_and(|ws_agent| edits::log_key_for_path(core, &ws_agent.cwd) == project)
 }
 
 /// Whether `agent` works in the checkout that holds `place`.
@@ -1293,7 +1307,7 @@ fn mended_note(
     base: &Copy,
     kept: &[std::ops::Range<usize>],
 ) -> String {
-    let project = core.workspaces().project_of(path);
+    let project = edits::log_key_for_path(core, path);
     let file = shown(path, &project);
     let mut by = changed_by(core, state, agent_id, path, base.at);
     if by.is_empty() {
@@ -1548,7 +1562,7 @@ impl Collisions {
             written,
         } = change;
         let at = written.at;
-        let project = core.workspaces().project_of(&path);
+        let project = edits::log_key_for_path(core, &path);
         let listed = (core.repo_above().roster_listed)(core);
         let (shells, terminals) = self.writers(core, &listed, &project, &path, written);
         let writer = match (shells.len(), terminals.len()) {
@@ -1696,7 +1710,7 @@ impl Collisions {
         if unclaimed.is_empty() {
             return false;
         }
-        let project = core.workspaces().project_of(path);
+        let project = edits::log_key_for_path(core, path);
         let listed = (core.repo_above().roster_listed)(core);
         unclaimed.into_iter().any(|written| {
             let (shells, terminals) = self.writers(core, &listed, &project, path, written);
@@ -1903,7 +1917,8 @@ fn in_background(core: &Core, project: &str, place: &Path) -> BTreeSet<String> {
         .collect()
 }
 
-/// The terminal agents in `project` working now, in the checkout holding `place`.
+/// The terminal agents in `project` (or sharing its canonical checkout) working now, in the
+/// checkout holding `place`.
 fn terminals_at_work(
     core: &Core,
     listed: &[super::listed::Listed],
@@ -1914,8 +1929,8 @@ fn terminals_at_work(
         .iter()
         .filter(|agent| {
             agent.reach == super::listed::Reach::Terminal
-                && agent.project == project
                 && agent.status == sikemux_wire::protocol::AgentStatus::Working
+                && (agent.project == project || in_project(core, project, &agent.agent_id))
         })
         .map(|agent| agent.agent_id.clone())
         .filter(|agent| holds(core, place, agent))

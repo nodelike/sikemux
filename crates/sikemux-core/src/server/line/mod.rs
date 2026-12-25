@@ -1140,6 +1140,21 @@ pub(crate) struct Turn {
     sent_away: AtomicBool,
 }
 
+fn build_size_key(core: &Core, cwd: &Path) -> String {
+    if !cwd.as_os_str().is_empty() {
+        if let Some(main) = crate::git::main_checkout(cwd) {
+            let canonical = sikemux_process::files::real_path(&main).unwrap_or(main);
+            return canonical.to_string_lossy().into_owned();
+        }
+        if let Some(root) = sikemux_process::files::repo_root(cwd) {
+            let canonical =
+                sikemux_process::files::real_path(root).unwrap_or_else(|_| root.to_owned());
+            return canonical.to_string_lossy().into_owned();
+        }
+    }
+    core.workspaces().project_of(cwd)
+}
+
 impl Turn {
     pub(crate) fn ask(core: &Arc<Core>, request: BuildRequest) -> Self {
         let line = core.line();
@@ -1148,7 +1163,7 @@ impl Turn {
         let measured = request
             .key
             .clone()
-            .map(|key| (core.workspaces().project_of(Path::new(&cwd)), key));
+            .map(|key| (build_size_key(core, Path::new(&cwd)), key));
         let expected = (measured.as_ref()).and_then(|(project, key)| line.sizes.of(project, key));
         let agent = request.agent_id.clone();
         let needs = match &measured {

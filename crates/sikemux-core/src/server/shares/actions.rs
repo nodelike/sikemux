@@ -18,9 +18,9 @@ use super::autoconnect::{identity_repo_slug, rule_matches_identity};
 use super::reconcile::{keys, keys_held_by_others, local_conflict, told};
 use super::view::{sharing, team_sharing, DetectionContext};
 use super::{
-    active, key, non_git_share_target, opted_in_identities, org_name, orgs, project_folder,
-    project_identities, share_keys, shared_via_polyrepo_parent, shared_with, shown_orgs,
-    ShareTarget,
+    active, key, non_git_share_target, opted_in_identities, org_name, org_project_of_folder, orgs,
+    project_folder, project_identities, share_keys, shared_via_polyrepo_parent, shared_with,
+    shown_orgs, ShareTarget,
 };
 
 pub(crate) async fn share(
@@ -32,13 +32,23 @@ pub(crate) async fn share(
     }
     let folder =
         project_folder(core, &params.project).ok_or("the project folder is not open in Sikemux")?;
+    let org_link = org_project_of_folder(core, Path::new(&folder));
+    if let Some(link) = &org_link {
+        if !link.is_active() {
+            return Err("this org project is revoked or archived and cannot be shared".into());
+        }
+        if link.is_viewer() {
+            return Err("viewers cannot publish or modify org shares".into());
+        }
+    }
+    let org_project_id = org_link.as_ref().map(|link| link.org_project_id.clone());
     let identities = project_identities(core, Path::new(&folder));
-    let non_git = if identities.is_none() {
+    let non_git = if org_link.is_none() && identities.is_none() {
         non_git_share_target(core, Path::new(&folder), Some(&params.org))
     } else {
         None
     };
-    if identities.is_none() && non_git.is_none() {
+    if org_link.is_none() && identities.is_none() && non_git.is_none() {
         return Err(
             "this folder is not a git repository and contains no child git repositories to share"
                 .into(),
@@ -62,64 +72,69 @@ pub(crate) async fn share(
         .and_then(|r| r.orgs.iter().find(|list| list.org == params.org))
         .and_then(|list| list.allowed_repos.as_deref())
         .filter(|rules| !rules.is_empty());
-    let (targets, saved_children) = match &identities {
-        None => (non_git.into_iter().collect(), None),
-        Some(ProjectIdentities::Single(identity)) => (
-            vec![ShareTarget {
-                key: key(identity),
-                identity: identity.clone(),
-                child: None,
-            }],
-            None,
-        ),
-        Some(ProjectIdentities::Children(all_children)) => {
-            let requested = params
-                .children
-                .clone()
-                .or_else(|| board::shared_children(core, &folder));
-            let selected: Vec<&ChildRepo> = match &requested {
-                Some(list) => all_children
-                    .iter()
-                    .filter(|child| list.iter().any(|rel| rel == &child.rel_path))
-                    .collect(),
-                None => match org_rules {
-                    Some(rules) => {
-                        let allowed: Vec<&ChildRepo> = all_children
-                            .iter()
-                            .filter(|child| {
-                                rules.iter().any(|rule| {
-                                    rule_matches_identity(rule, &child.identity).is_some()
+    let (targets, saved_children) = if org_link.is_some() {
+        (opted_in_identities(core, Path::new(&folder)), None)
+    } else {
+        match &identities {
+            None => (non_git.into_iter().collect(), None),
+            Some(ProjectIdentities::Single(identity)) => (
+                vec![ShareTarget {
+                    key: key(identity),
+                    identity: identity.clone(),
+                    child: None,
+                }],
+                None,
+            ),
+            Some(ProjectIdentities::Children(all_children)) => {
+                let requested = params
+                    .children
+                    .clone()
+                    .or_else(|| board::shared_children(core, &folder));
+                let selected: Vec<&ChildRepo> = match &requested {
+                    Some(list) => all_children
+                        .iter()
+                        .filter(|child| list.iter().any(|rel| rel == &child.rel_path))
+                        .collect(),
+                    None => match org_rules {
+                        Some(rules) => {
+                            let allowed: Vec<&ChildRepo> = all_children
+                                .iter()
+                                .filter(|child| {
+                                    rules.iter().any(|rule| {
+                                        rule_matches_identity(rule, &child.identity).is_some()
+                                    })
                                 })
-                            })
-                            .collect();
-                        if allowed.is_empty() {
-                            all_children.iter().collect()
-                        } else {
-                            allowed
+                                .collect();
+                            if allowed.is_empty() {
+                                all_children.iter().collect()
+                            } else {
+                                allowed
+                            }
                         }
-                    }
-                    None => all_children.iter().collect(),
-                },
-            };
-            if selected.is_empty() {
-                return Err(
-                    "select at least one child repository to share, or choose Stop sharing".into(),
-                );
+                        None => all_children.iter().collect(),
+                    },
+                };
+                if selected.is_empty() {
+                    return Err(
+                        "select at least one child repository to share, or choose Stop sharing"
+                            .into(),
+                    );
+                }
+                let saved = if org_rules.is_none() && selected.len() == all_children.len() {
+                    None
+                } else {
+                    Some(selected.iter().map(|c| c.rel_path.clone()).collect())
+                };
+                let targets = selected
+                    .into_iter()
+                    .map(|child| ShareTarget {
+                        key: key(&child.identity),
+                        identity: child.identity.clone(),
+                        child: Some(child.clone()),
+                    })
+                    .collect();
+                (targets, saved)
             }
-            let saved = if org_rules.is_none() && selected.len() == all_children.len() {
-                None
-            } else {
-                Some(selected.iter().map(|c| c.rel_path.clone()).collect())
-            };
-            let targets = selected
-                .into_iter()
-                .map(|child| ShareTarget {
-                    key: key(&child.identity),
-                    identity: child.identity.clone(),
-                    child: Some(child.clone()),
-                })
-                .collect();
-            (targets, saved)
         }
     };
     let mut target_keys: Vec<String> = targets.iter().map(|t| t.key.clone()).collect();
@@ -131,7 +146,7 @@ pub(crate) async fn share(
             "a repository in this folder is already shared with {other_org} via {other_name}; stop sharing it there first"
         ));
     }
-    if let Some(rules) = org_rules {
+    if let Some(rules) = org_rules.filter(|_| org_link.is_none()) {
         let blocked = targets.iter().any(|target| {
             !rules
                 .iter()
@@ -154,6 +169,7 @@ pub(crate) async fn share(
             project: target.key.clone(),
             host: host.clone(),
             repo: identity_repo_slug(&target.identity),
+            project_id: org_project_id.clone(),
         };
         shares::register(core, &registration)
             .await

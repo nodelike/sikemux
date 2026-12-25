@@ -88,6 +88,7 @@ pub(super) fn above() -> Above {
 pub(super) fn workspace_above() -> WorkspaceAbove {
     WorkspaceAbove {
         projects_changed: git::follow_projects,
+        repo_paths_released: release_repo_paths,
         project_removed: |core, path| {
             pins::project_removed(core, path);
             shares::project_removed(core, path);
@@ -154,6 +155,31 @@ pub(super) fn workspace_above() -> WorkspaceAbove {
         shown_preferences: |core| core.shown_preferences(),
         project_org: shares::project_org,
         org_keys_changed: org_routes::sweep,
+    }
+}
+
+pub(crate) fn release_repo_paths(core: &Core, paths: Vec<PathBuf>) {
+    if paths.is_empty() {
+        return;
+    }
+    let kept = core.workspaces().tracked_canonical_set();
+    for path in paths {
+        let canonical = sikemux_process::files::real_path(&path).unwrap_or_else(|_| path.clone());
+        if kept.contains(&canonical) {
+            continue;
+        }
+        let worktrees = worktree::worktrees_folder(&path);
+        git::pause_project(core, &path, &worktrees);
+        super::project_files::forget_prefix(&path, &worktrees);
+        if let Some(core_arc) = core.arc() {
+            super::open_files::unwatch_prefix(&core_arc, &path, &worktrees);
+        }
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let (root, wt) = (path.clone(), worktrees);
+            runtime.spawn(async move {
+                super::lsp::stop_prefix(&root, &wt).await;
+            });
+        }
     }
 }
 
@@ -434,7 +460,11 @@ pub(super) fn remote_above() -> RemoteAbove {
         forget_hosts_off_account: hosts::account::forget_hosts_off_account,
         host_rows: hosts::rows,
         linked_hosts: hosts::views,
-        account_changed: super::org_spaces::link,
+        account_changed: |core| {
+            super::org_spaces::link(core);
+            super::org_catalog::sync::wake(core);
+        },
+        catalog_changed: |core| super::org_catalog::sync::wake(core),
         check_updates_soon: |core| core.updates().check_soon(),
         vault_books: |core| {
             (core.config().plugins)

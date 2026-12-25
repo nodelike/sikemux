@@ -20,7 +20,7 @@ use sikemux_view::layout::At;
 use sikemux_view::layout::OpenTab;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
@@ -1538,18 +1538,22 @@ async fn open_path(
 
 async fn owning_project(core: &Arc<Core>, path: &Path, root: &str) -> CoreResult<String> {
     let projects = core.workspace_view().projects;
-    let paths: Vec<_> = projects
-        .iter()
-        .map(|project| project.path.clone())
-        .collect();
-    let owner = super::workspace::project_of(path, &paths);
     let canonical =
-        |path: &Path| sikemux_process::files::real_path(path).unwrap_or_else(|_| path.to_owned());
-    if let Some(project) = projects
+        |p: &Path| sikemux_process::files::real_path(p).unwrap_or_else(|_| p.to_owned());
+    let mut candidate_roots: Vec<(PathBuf, String)> = Vec::new();
+    for project in &projects {
+        candidate_roots.push((canonical(&project.path), project.id.clone()));
+        for (_, repo_path) in project.local_repos() {
+            candidate_roots.push((canonical(repo_path), project.id.clone()));
+        }
+    }
+    let paths: Vec<PathBuf> = candidate_roots.iter().map(|(p, _)| p.clone()).collect();
+    let owner = super::workspace::project_of(path, &paths);
+    if let Some((_, id)) = candidate_roots
         .iter()
-        .find(|project| canonical(&project.path).to_string_lossy() == owner)
+        .find(|(candidate, _)| candidate.to_string_lossy() == owner)
     {
-        return Ok(project.id.clone());
+        return Ok(id.clone());
     }
     let params = super::workspace::AddProjectParams::at(root.into());
     Ok(super::workspace::add_project(core, params).await?.id)

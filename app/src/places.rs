@@ -85,9 +85,14 @@ impl Workbench {
             .unsaved_under(&place, &project.path, cx)
             .count();
         let path = project.path.clone();
+        let project_id = project.id.clone();
         let close = move |bench: &mut Workbench| {
-            Target::new(&bench.asks, place.clone())
-                .call_typed::<call::RemoveProject>(RemoveProjectParams { path: path.clone() })
+            Target::new(&bench.asks, place.clone()).call_typed::<call::RemoveProject>(
+                RemoveProjectParams {
+                    path: path.clone(),
+                    project_id: Some(project_id.clone()),
+                },
+            )
         };
         if working == 0 && unsaved == 0 {
             return close(self);

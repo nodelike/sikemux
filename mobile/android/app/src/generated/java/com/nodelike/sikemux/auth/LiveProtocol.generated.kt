@@ -66,6 +66,7 @@ enum class AccountEventType(
     PlanChanged("plan.changed"),
     OrgsChanged("orgs.changed"),
     SharesChanged("shares.changed"),
+    CatalogChanged("catalog.changed"),
 
     /** A value added after this build, which it cannot act on. */
     Unknown("unknown"),

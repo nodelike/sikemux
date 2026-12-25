@@ -39,7 +39,10 @@ pub(super) fn repos_group(
     let mut rows = Vec::new();
 
     for (index, repo) in project.repos.iter().enumerate() {
-        let path = repo.path.to_string_lossy();
+        let Some(repo_path) = repo.path.as_deref() else {
+            continue;
+        };
+        let path = repo_path.to_string_lossy();
         if !match_row(query, &format!("repositories git {} {path}", repo.name)) {
             continue;
         }
@@ -108,7 +111,9 @@ pub(super) fn repos_group(
 
     let found: Vec<_> = (settings.repos.iter().flatten())
         .filter(|found| {
-            !(project.repos.iter()).any(|held| held.path == Path::new(&found.path))
+            !project
+                .local_repos()
+                .any(|(_, path)| path == Path::new(&found.path))
                 && match_row(query, &format!("repositories attach {}", found.name))
         })
         .collect();

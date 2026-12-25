@@ -12,8 +12,12 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 #[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RemoveProjectParams {
+    #[serde(default)]
     pub path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]

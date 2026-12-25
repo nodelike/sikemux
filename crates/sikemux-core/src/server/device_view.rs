@@ -11,6 +11,7 @@ use crate::server::serving::ServeCore;
 use crate::server::serving::ServeParts;
 use crate::server::workspace_state::WorkspaceParts;
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -350,10 +351,31 @@ impl DeviceViewCore for Core {
                 .map(|launcher| (launcher.id.as_str(), launcher.provider.as_str()));
             workspace::launcher_for(ids, accounts.as_ref(), kind)
         });
+        let standalone_by_path: HashMap<PathBuf, sikemux_view::workspace::DuplicateProjectHint> =
+            workspace
+                .projects
+                .iter()
+                .filter(|project| {
+                    !project.space_home && !self.workspaces().is_managed_project(&project.path)
+                })
+                .map(|project| {
+                    let canonical = sikemux_process::files::real_path(&project.path)
+                        .unwrap_or_else(|_| project.path.clone());
+                    (
+                        canonical,
+                        sikemux_view::workspace::DuplicateProjectHint {
+                            project_id: project.id.clone(),
+                            project_name: project.name.clone(),
+                            path: project.path.clone(),
+                        },
+                    )
+                })
+                .collect();
         for project in &mut workspace.projects {
             let folder = project.path.to_string_lossy();
-            project.worktree_default =
-                preferences.agent_worktree_defaults.get(&*folder) == Some(&true);
+            project.worktree_default = preferences.agent_worktree_defaults.get(&*folder)
+                == Some(&true)
+                || self.workspaces().project_has_shared_repo(&project.id);
             let fresh = !workspace
                 .agents
                 .iter()
@@ -362,12 +384,26 @@ impl DeviceViewCore for Core {
                 project.launcher.clone_from(&preferred);
             }
             for repo in &mut project.repos {
-                let repo_folder = repo.path.to_string_lossy();
-                (repo.code_host, repo.git) = self.git().shown(&repo_folder);
+                if let Some(repo_path) = repo.path.as_deref() {
+                    let repo_folder = repo_path.to_string_lossy();
+                    (repo.code_host, repo.git) = self.git().shown(&repo_folder);
+                    let canonical = sikemux_process::files::real_path(repo_path)
+                        .unwrap_or_else(|_| repo_path.to_path_buf());
+                    repo.existing_project = standalone_by_path
+                        .get(&canonical)
+                        .filter(|hint| hint.project_id != project.id)
+                        .cloned();
+                } else {
+                    repo.code_host = None;
+                    repo.git = None;
+                    repo.existing_project = None;
+                }
             }
-            let (code_host, git) = project.primary_repo().map_or((None, None), |primary| {
-                (primary.code_host.clone(), primary.git.clone())
-            });
+            let (code_host, git) = project
+                .primary_local_repo()
+                .map_or((None, None), |(primary, _)| {
+                    (primary.code_host.clone(), primary.git.clone())
+                });
             project.code_host = code_host;
             project.git = git;
             project.cloning = self.clones().of(&project.id);

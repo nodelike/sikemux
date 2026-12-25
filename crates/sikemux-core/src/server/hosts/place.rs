@@ -122,6 +122,11 @@ pub(crate) struct PlaceRequest<'a> {
     pub cwd: &'a Path,
     pub prompt: &'a str,
     pub title: Option<&'a str>,
+    /// Normalized git identity of an uncloned attached repo on a 0-repo/managed project so
+    /// placement can route to a peer host that holds a local checkout of that repo.
+    pub repo_identity: Option<&'a str>,
+    /// Display alias of that attached repo for placement diagnostics.
+    pub repo_alias: Option<&'a str>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -706,6 +711,7 @@ struct ScoreContext {
     heavy_build: bool,
     inferred_os: Option<&'static str>,
     prefers_browser_home: bool,
+    local_missing_repo: bool,
 }
 
 fn score_candidate(candidate: &Candidate, ctx: &ScoreContext) -> (f64, Vec<String>) {
@@ -725,8 +731,13 @@ fn score_candidate(candidate: &Candidate, ctx: &ScoreContext) -> (f64, Vec<Strin
     }
 
     if candidate.warm_repo {
-        score += 8.0;
-        reasons.push("warm repo".to_owned());
+        if ctx.local_missing_repo && candidate.is_remote() {
+            score += 40.0;
+            reasons.push("peer has repo checkout".to_owned());
+        } else {
+            score += 8.0;
+            reasons.push("warm repo".to_owned());
+        }
     }
     if let Some(cache) = ["kache", "sccache"]
         .into_iter()
@@ -941,6 +952,11 @@ fn select_host(
         }
     }
 
+    let local_missing_repo = candidates
+        .iter()
+        .find(|cand| !cand.is_remote())
+        .is_some_and(|local| !local.warm_repo);
+
     if params.mode == AutoMode::Omitted {
         let peer_wants_os = soft_os.is_some_and(|os| {
             !params.local_os.eq_ignore_ascii_case(os)
@@ -948,6 +964,10 @@ fn select_host(
                     .iter()
                     .any(|cand| cand.is_remote() && cand.status.os.eq_ignore_ascii_case(os))
         });
+        let peer_has_uncloned_repo = local_missing_repo
+            && candidates
+                .iter()
+                .any(|cand| cand.is_remote() && cand.warm_repo);
         let local_idx = candidates.iter().position(|cand| !cand.is_remote());
         if let Some(idx) = local_idx {
             if let Some(local) = candidates.get(idx) {
@@ -961,7 +981,7 @@ fn select_host(
                     .min();
                 let local_has_best_cli = best_remote_chain
                     .is_none_or(|remote_idx| local.picked.chain_index <= remote_idx);
-                if local_idle && local_has_best_cli && !peer_wants_os {
+                if local_idle && local_has_best_cli && !peer_wants_os && !peer_has_uncloned_repo {
                     let winner = candidates.remove(idx);
                     return Ok(build_selected(
                         winner,
@@ -983,6 +1003,7 @@ fn select_host(
             .inferred_caps
             .iter()
             .any(|cap| matches!(*cap, "browser" | "vault")),
+        local_missing_repo,
     };
 
     let mut scored: Vec<(Candidate, f64, Vec<String>)> = candidates
@@ -1150,14 +1171,26 @@ pub(crate) fn resolve(core: &Arc<Core>, request: PlaceRequest<'_>) -> Result<Tar
     );
 
     let cwd_str = request.cwd.to_string_lossy();
-    let identity = crate::git::remote::project_identity(&cwd_str).or_else(|| {
-        core.workspaces()
-            .projects()
-            .into_iter()
-            .find(|project| request.cwd == project.path || request.cwd.starts_with(&project.path))
-            .and_then(|project| project.identity)
-    });
-    let root_commit = crate::git::remote::root_commit(&cwd_str);
+    let local_has_repo = request.repo_identity.is_none() || crate::git::is_git_repo(request.cwd);
+    let _repo_alias = request.repo_alias;
+    let identity = request
+        .repo_identity
+        .map(str::to_owned)
+        .or_else(|| crate::git::remote::project_identity(&cwd_str))
+        .or_else(|| {
+            core.workspaces()
+                .projects()
+                .into_iter()
+                .find(|project| {
+                    request.cwd == project.path || request.cwd.starts_with(&project.path)
+                })
+                .and_then(|project| project.identity)
+        });
+    let root_commit = if request.repo_identity.is_some() {
+        None
+    } else {
+        crate::git::remote::root_commit(&cwd_str)
+    };
 
     // Lock around candidate reading + reservation so parallel bursts in one turn never dogpile.
     let _burst = core.hosts().placement_lock.locked();
@@ -1176,7 +1209,7 @@ pub(crate) fn resolve(core: &Arc<Core>, request: PlaceRequest<'_>) -> Result<Tar
         name: "this".to_owned(),
         link: None,
         status: local_status,
-        warm_repo: true,
+        warm_repo: local_has_repo,
         active_load: local_workers,
         pending: local_pending,
     });

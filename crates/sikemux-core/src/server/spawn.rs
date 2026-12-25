@@ -208,14 +208,19 @@ pub(crate) async fn spawn(core: &Arc<Core>, request: &HarnessRequest) -> Result<
     }
     let mut placed_local: Option<(Option<String>, super::hosts::place::PendingGuard)> = None;
     let explicit_host = text_param(&request.params, "host", 200)?;
-    let auto_omitted = explicit_host.is_none()
+    let requested_repo = text_param(&request.params, "repo", MAX_REPO_BYTES)?.map(str::to_owned);
+    let has_connected_peer = super::hosts::place::has_connected_peer(core);
+    let auto_omitted_base = explicit_host.is_none()
         && text_param(&request.params, "resume", MAX_SESSION_ID_CHARS)?.is_none()
         && text_param(&request.params, "mode", 32)? != Some("terminal")
         && text_param(&request.params, "provider", 64)?.is_none()
-        && text_param(&request.params, "repo", MAX_REPO_BYTES)?.is_none()
         && text_param(&request.params, "project", MAX_REPO_BYTES)?.is_none()
-        && super::hosts::place::has_connected_peer(core);
-    if let Some(host) = explicit_host.or(auto_omitted.then_some("auto")) {
+        && has_connected_peer;
+    let can_check_uncloned_repo = auto_omitted_base && requested_repo.is_some();
+    let auto_omitted = auto_omitted_base && requested_repo.is_none();
+    if let Some(host) =
+        explicit_host.or((auto_omitted || can_check_uncloned_repo).then_some("auto"))
+    {
         if explicit_host.is_some()
             && text_param(&request.params, "resume", MAX_SESSION_ID_CHARS)?.is_some()
         {
@@ -225,12 +230,13 @@ pub(crate) async fn spawn(core: &Arc<Core>, request: &HarnessRequest) -> Result<
             .agent_id
             .clone()
             .ok_or("agent_spawn needs the calling agent's id")?;
-        let (plan, cwd, has_git_head) = {
+        let (plan, cwd, has_git_head, remote_repo_hint) = {
             let (core, request, lead_id) = (core.clone(), request.clone(), lead_id.clone());
             let cli_param = text_param(&request.params, "cli", 64)?.map(|cli| cli.to_lowercase());
             let model_param = text_param(&request.params, "model", 128)?.map(str::to_owned);
             let effort_param = text_param(&request.params, "effort", 64)?.map(str::to_owned);
             let role_param = text_param(&request.params, "role", 64)?.map(str::to_owned);
+            let requested_repo_clone = requested_repo.clone();
             blocking(move || {
                 let (lead, cwd) = lead_of(&core, &lead_id, &request.project)?;
                 let project = super::caller::project_of(&core, &request);
@@ -257,12 +263,37 @@ pub(crate) async fn spawn(core: &Arc<Core>, request: &HarnessRequest) -> Result<
                         effort_param.as_deref(),
                     )?,
                 };
-                let has_git_head = !auto_omitted
-                    || (crate::git::is_git_repo(&cwd)
-                        && crate::git::Git::quick(&cwd)
-                            .trimmed(&["rev-parse", "--verify", "HEAD"])
-                            .is_ok());
-                Ok((plan, cwd, has_git_head))
+                // On a 0-repo/managed project (no local git checkout at `cwd`), resolve any
+                // uncloned attached repo so placement can route to a peer that has it locally.
+                let remote_repo_hint: Option<(String, String)> = if !crate::git::is_git_repo(&cwd) {
+                    core.workspaces()
+                        .projects()
+                        .into_iter()
+                        .find(|p| cwd == p.path || cwd.starts_with(&p.path))
+                        .and_then(|proj| {
+                            let attached = super::hosts::code::find_uncloned_attached_repo(
+                                &proj,
+                                requested_repo_clone.as_deref(),
+                            )?;
+                            let identity = super::hosts::code::attached_repo_identity(attached)?;
+                            Some((identity, attached.name.clone()))
+                        })
+                } else {
+                    None
+                };
+                // If `repo:` was specified without `host:`, only auto-place when it resolved to an
+                // uncloned attached repo; otherwise let local `repo:` handling run normally.
+                let can_auto_place = if can_check_uncloned_repo {
+                    remote_repo_hint.is_some()
+                } else {
+                    !auto_omitted
+                        || remote_repo_hint.is_some()
+                        || (crate::git::is_git_repo(&cwd)
+                            && crate::git::Git::quick(&cwd)
+                                .trimmed(&["rev-parse", "--verify", "HEAD"])
+                                .is_ok())
+                };
+                Ok((plan, cwd, can_auto_place, remote_repo_hint))
             })
             .await
             .map_err(|error| error.to_string())?
@@ -277,7 +308,7 @@ pub(crate) async fn spawn(core: &Arc<Core>, request: &HarnessRequest) -> Result<
                     lead_id.clone(),
                 );
                 let title = title.map(str::to_owned);
-                let mode = if auto_omitted {
+                let mode = if explicit_host.is_none() {
                     super::hosts::place::AutoMode::Omitted
                 } else {
                     super::hosts::place::AutoMode::Explicit
@@ -293,6 +324,8 @@ pub(crate) async fn spawn(core: &Arc<Core>, request: &HarnessRequest) -> Result<
                             cwd: &cwd,
                             prompt: &prompt,
                             title: title.as_deref(),
+                            repo_identity: remote_repo_hint.as_ref().map(|(id, _)| id.as_str()),
+                            repo_alias: remote_repo_hint.as_ref().map(|(_, alias)| alias.as_str()),
                         },
                     ))
                 })
@@ -879,11 +912,18 @@ mod tests {
         sikemux_view::workspace::AttachedRepo {
             id: id.into(),
             name: name.into(),
-            path,
+            path: Some(path),
             primary,
             identity: None,
             git: None,
             code_host: None,
+            org_repo_id: None,
+            remote_url: None,
+            repo_slug: None,
+            provider: None,
+            default_branch: None,
+            suggested_local_path: None,
+            existing_project: None,
         }
     }
 

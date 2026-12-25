@@ -287,9 +287,24 @@ calls! { core, client, method, params;
     "removeProject" = RemoveProject: Owner => workspace::remove_project(&core, params)?,
     "updateProject" = UpdateProject: Owner => {
         let space_changed = params.patch.contains_key("space");
+        let name_changed = params.patch.contains_key("name");
         let updated = workspace::update_project(&core, params)?;
         if space_changed {
             super::memory::rekey(&core, &[]);
+        }
+        if name_changed {
+            if let Some(link) = updated
+                .org_project
+                .as_ref()
+                .filter(|link| link.is_active() && link.can_manage)
+            {
+                super::org_catalog::sync_project_name(
+                    core.clone(),
+                    link.org_id.clone(),
+                    link.org_project_id.clone(),
+                    updated.name.clone(),
+                );
+            }
         }
         updated
     },
@@ -541,6 +556,9 @@ calls! { core, client, method, params;
     "org_catalog.break_glass" = OrgCatalogBreakGlass: Owner, any_program, counted => super::org_catalog::break_glass(&core, params).await?,
     "org_catalog.rbac_settings" = OrgCatalogRbacSettings: Owner, any_program => super::org_catalog::rbac_settings(&core, params).await?,
     "org_catalog.update_rbac_settings" = OrgCatalogUpdateRbacSettings: Owner, any_program, counted => super::org_catalog::update_rbac_settings(&core, params).await?,
+    "org_catalog.sync" = OrgCatalogSync: Owner, any_program => super::org_catalog::sync_catalog(&core, params).await?,
+    "org_catalog.link_repo" = OrgCatalogLinkRepo: Owner, any_program, counted => super::org_catalog::link_repo(&core, params).await?,
+    "org_catalog.connect_project" = OrgCatalogConnectProject: Owner, any_program, counted => super::org_catalog::connect_project(&core, params).await?,
     "vaultRecoverySaved" = VaultRecoverySaved: Owner => super::vault::shown::recovery_saved(&core).await?,
     "vaultShowRecovery" = VaultShowRecovery: Owner => super::vault::shown::show_recovery(&core).await?,
     "vaultRecover" = VaultRecover: Owner => super::vault::shown::recover(&core, params).await?,

@@ -71,12 +71,13 @@ impl Workbench {
     fn worktree_repo(&self, agent: &str) -> Option<PathBuf> {
         let saved = (self.shown()?.workspace.agents.iter()).find(|saved| saved.id == agent)?;
         let project = (self.projects().iter()).find(|project| project.id == saved.project)?;
-        let inside =
-            (project.repos.iter()).any(|repo| Path::new(&saved.cwd).starts_with(&repo.path));
-        if project.repo_count() < 2 || inside {
+        let inside = project
+            .local_repos()
+            .any(|(_, path)| Path::new(&saved.cwd).starts_with(path));
+        if project.local_repo_count() < 2 || inside {
             return None;
         }
-        Some(project.primary_repo()?.path.clone())
+        Some(project.primary_local_repo()?.1.to_path_buf())
     }
 
     /// Has the core make `agent` a worktree named after `message` and start its chat there;

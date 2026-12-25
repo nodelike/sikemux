@@ -105,6 +105,8 @@ pub enum AccountEventType {
     OrgsChanged,
     #[serde(rename = "shares.changed")]
     SharesChanged,
+    #[serde(rename = "catalog.changed")]
+    CatalogChanged,
     /// A value added after this build, which it cannot act on.
     #[serde(other)]
     Unknown,
@@ -2430,6 +2432,9 @@ pub struct ShareRegistration {
     /// The normalized repository address (for example github.com/acme/web). Required when the org has allowed repository rules configured.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repo: Option<String>,
+    /// Optional org catalog project ID when sharing an org-linked project (including zero-repo projects).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
 }
 
 /// The share registry as one host sees it: each of its account's orgs whose Team plan is paid. shares.changed and orgs.changed say when to read it again.

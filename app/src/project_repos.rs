@@ -101,15 +101,20 @@ impl Workbench {
                     project_id: project.id.clone(),
                     repo_id: repo.id.clone(),
                 });
-        let back = AttachProjectRepoParams {
+        let back = repo.path.as_ref().map(|path| AttachProjectRepoParams {
             name: Some(repo.name.clone()),
-            ..attaching(&project.id, repo.path.clone(), repo.primary)
-        };
+            ..attaching(&project.id, path.clone(), repo.primary)
+        });
         let name = repo.name.clone();
         self.report(
             asked,
             t!("The repository was not detached"),
             move |bench, _, cx| {
+                let Some(back) = back.clone() else {
+                    let said = t!("Detached {name}.", name = name);
+                    bench.notify(toast::success(said), cx);
+                    return;
+                };
                 let this = cx.weak_entity();
                 let said = t!("Detached {name}. Its folder stays on disk.", name = name);
                 let undo = toast::undoable(said, move |_, cx| {
