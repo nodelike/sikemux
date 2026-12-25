@@ -380,6 +380,7 @@ impl Edits {
         if !lines.is_empty() {
             let project = log_key_for_path(core, &top);
             let named = core.names().get(agent_id);
+            let named_project = named.as_ref().map(|named| named.project.clone());
             let (cli, model, feed, turn) = match core.chats().get(agent_id) {
                 Some(chat) => (
                     chat.provider().to_owned(),
@@ -403,7 +404,12 @@ impl Edits {
                 lines,
                 total: Some(line_count(after)),
             };
-            self.store.append(&project, &[edit]);
+            self.store.append(&project, std::slice::from_ref(&edit));
+            if let Some(mirror) =
+                named_project.filter(|mirror| !mirror.is_empty() && *mirror != project)
+            {
+                self.store.append(&mirror, &[edit]);
+            }
         }
         if let Ok(meta) = std::fs::metadata(&path) {
             self.store.priors(&top, |priors| {
@@ -461,23 +467,39 @@ impl Edits {
     /// Never reads `.jsonl` files from disk so callers stay O(in-memory edits) with zero I/O.
     pub fn in_memory_touched(&self) -> Vec<(String, String, String, u64)> {
         let logs = self.store.logs.locked();
-        let mut latest: HashMap<(String, String, String), u64> = HashMap::new();
+        // Deduplicate mirrored logs by (agent_id, path), keeping the most specific matching
+        // bucket prefix (canonical repo root over parent polyrepo or managed project dir).
+        let mut latest: HashMap<(String, String), (String, u64)> = HashMap::new();
         for (project, log) in logs.iter() {
             for edit in &log.edits {
                 if edit.agent_id.is_empty() || edit.path.is_empty() {
                     continue;
                 }
-                let entry = latest
-                    .entry((project.clone(), edit.agent_id.clone(), edit.path.clone()))
-                    .or_insert(0);
-                if edit.at > *entry {
-                    *entry = edit.at;
+                let path = Path::new(&edit.path);
+                let bucket_matches = !project.is_empty() && path.starts_with(project);
+                let key = (edit.agent_id.clone(), edit.path.clone());
+                match latest.get_mut(&key) {
+                    Some((cur_project, cur_at)) => {
+                        if edit.at > *cur_at {
+                            *cur_at = edit.at;
+                        }
+                        let cur_matches =
+                            !cur_project.is_empty() && path.starts_with(&*cur_project);
+                        if (bucket_matches && !cur_matches)
+                            || (bucket_matches == cur_matches && project.len() > cur_project.len())
+                        {
+                            *cur_project = project.clone();
+                        }
+                    }
+                    None => {
+                        latest.insert(key, (project.clone(), edit.at));
+                    }
                 }
             }
         }
         latest
             .into_iter()
-            .map(|((project, agent_id, path), at)| (project, agent_id, path, at))
+            .map(|((agent_id, path), (project, at))| (project, agent_id, path, at))
             .collect()
     }
 
@@ -638,6 +660,7 @@ impl Store {
     fn finished(&self, core: &Arc<Core>, finished: Vec<Done>) {
         let projects = core.workspaces().project_paths();
         let mut batch: HashMap<String, Vec<Edit>> = HashMap::new();
+        let mut mirrors: HashMap<String, Vec<Edit>> = HashMap::new();
         for mut done in finished {
             let named = core.names().get(&done.agent_id);
             let fallback_project = match &named {
@@ -655,6 +678,12 @@ impl Store {
                 } else {
                     fallback_project.clone()
                 };
+                if !fallback_project.is_empty() && fallback_project != bucket {
+                    mirrors
+                        .entry(fallback_project.clone())
+                        .or_default()
+                        .push(edit.clone());
+                }
                 batch.entry(bucket).or_default().push(edit);
             }
         }
@@ -684,6 +713,9 @@ impl Store {
                 }
             }
             core.collisions().landed(core, &project, &edits);
+        }
+        for (mirror_project, mirror_edits) in mirrors {
+            self.append(&mirror_project, &mirror_edits);
         }
     }
 
@@ -832,9 +864,20 @@ pub async fn read_edits(core: &Arc<Core>, filter: Filter) -> CoreResult<Vec<Edit
         if let [only] = keys.as_slice() {
             return Ok(core.edits().read(only, &filter));
         }
+        let mut seen = HashSet::new();
         let mut all = Vec::new();
         for key in keys {
-            all.extend(core.edits().read(&key, &filter));
+            for edit in core.edits().read(&key, &filter) {
+                let dedup_key = (
+                    edit.at,
+                    edit.agent_id.clone(),
+                    edit.tool_call_id.clone(),
+                    edit.path.clone(),
+                );
+                if seen.insert(dedup_key) {
+                    all.push(edit);
+                }
+            }
         }
         all.sort_by_key(|edit| edit.at);
         Ok(all)
