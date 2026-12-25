@@ -9,7 +9,7 @@ use crate::server::remote_state::RemoteParts;
 use crate::server::serving::ServeParts;
 use crate::server::workspace_state::WorkspaceParts;
 pub use sikemux_calls::usage::Step;
-use sikemux_corekit::usage::{account_hash, Sharing};
+use sikemux_corekit::usage::{account_hash, account_hash_in, Sharing};
 pub use sikemux_corekit::usage::{signed_in_user, Install};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -115,7 +115,7 @@ pub async fn report_active(data_dir: &Path, active: Active<'_>) -> Result<(), St
         return Ok(());
     }
 
-    let event = active_event(&record.install_id, &active, &platform());
+    let event = active_event(&record.install_id, &active, &platform(), Some(data_dir));
     client()
         .map_err(|error| error.to_string())?
         .post(CAPTURE_ENDPOINT)
@@ -154,7 +154,7 @@ async fn report_activity(
     let platform = platform();
     let batch: Vec<Value> = days
         .iter()
-        .flat_map(|day| activity_events(&record.install_id, active, &platform, day))
+        .flat_map(|day| activity_events(&record.install_id, active, &platform, day, Some(data_dir)))
         .collect();
     if !batch.is_empty() {
         client()
@@ -253,7 +253,15 @@ async fn report_funnel(data_dir: &Path, active: &Active<'_>) -> Result<(), Strin
     let platform = platform();
     let batch: Vec<Value> = (record.funnel.iter())
         .filter(|reached| !reached.sent)
-        .map(|reached| funnel_event(&record.install_id, active, &platform, reached))
+        .map(|reached| {
+            funnel_event(
+                &record.install_id,
+                active,
+                &platform,
+                reached,
+                Some(data_dir),
+            )
+        })
         .collect();
     client()
         .map_err(|error| error.to_string())?
@@ -274,8 +282,9 @@ fn funnel_event(
     active: &Active<'_>,
     platform: &Platform,
     reached: &Reached,
+    data_dir: Option<&Path>,
 ) -> Value {
-    let mut properties = common_properties(active, platform);
+    let mut properties = common_properties(active, platform, data_dir);
     if let (Some(properties), Value::Object(own)) =
         (properties.as_object_mut(), reached.properties.clone())
     {
@@ -349,7 +358,7 @@ pub(crate) async fn serve(core: Arc<Core>, data_dir: PathBuf) {
         let staff = core.account().shown().is_some_and(|shown| shown.staff);
         sentry_core::Hub::main().configure_scope(|scope| {
             scope.set_user(account.as_deref().map(|account| sentry_core::User {
-                id: Some(account_hash(account)),
+                id: Some(account_hash_in(&data_dir, account)),
                 ..Default::default()
             }))
         });
@@ -376,11 +385,20 @@ pub(crate) async fn serve(core: Arc<Core>, data_dir: PathBuf) {
 
 fn sharing(core: &Core, install: Install) -> Sharing {
     let preferences = core.preferences().get();
-    Sharing::of(
+    let explicit_shares = match install {
+        Install::App => Some(preferences.share_usage_data),
+        Install::Host => core.preferences().explicit_share_usage_data(),
+    };
+    let org_shed = core.host_mode().is_org_shed();
+    let org_allows_outbound = super::yolo_policy::host_org_insight_sharing(core)
+        .map(|level| level.allows_outbound_telemetry());
+    Sharing::of_with_policy(
         install,
-        preferences.share_usage_data,
+        explicit_shares,
         preferences.onboarding_complete,
         core.remote().owner().is_some(),
+        org_shed,
+        org_allows_outbound,
     )
 }
 
@@ -431,23 +449,32 @@ fn utc_day(now: SystemTime) -> u64 {
     sikemux_process::clock::epoch_ms_of(now) / 1000 / SECONDS_PER_DAY
 }
 
-fn active_event(install_id: &str, active: &Active<'_>, platform: &Platform) -> Value {
+fn active_event(
+    install_id: &str,
+    active: &Active<'_>,
+    platform: &Platform,
+    data_dir: Option<&Path>,
+) -> Value {
     json!({
         "api_key": PROJECT_TOKEN,
         "event": "app_active",
         "distinct_id": install_id,
-        "properties": common_properties(active, platform),
+        "properties": common_properties(active, platform, data_dir),
     })
 }
 
 /// The properties every event carries, beside its own.
-fn common_properties(active: &Active<'_>, platform: &Platform) -> Value {
+fn common_properties(active: &Active<'_>, platform: &Platform, data_dir: Option<&Path>) -> Value {
+    let user = active.account.map(|account| match data_dir {
+        Some(dir) => account_hash_in(dir, account),
+        None => account_hash(account),
+    });
     json!({
         "$process_person_profile": false,
         "$lib": "sikemux",
         "source": "app",
         "install": active.install.name(),
-        "user": active.account.map(account_hash),
+        "user": user,
         "staff": active.staff,
         "version": active.version,
         "update_channel": active.channel.name(),
@@ -465,6 +492,7 @@ fn activity_events(
     active: &Active<'_>,
     platform: &Platform,
     day: &ReportedDay,
+    data_dir: Option<&Path>,
 ) -> Vec<Value> {
     let midday_ms = day.day * 86_400_000 + 43_200_000;
     let timestamp = time::OffsetDateTime::from_unix_timestamp(midday_ms / 1000)
@@ -478,7 +506,7 @@ fn activity_events(
         .and_then(|at| at.get(..10))
         .map(str::to_owned);
     let event = |name: &str, own: Value| {
-        let mut properties = common_properties(active, platform);
+        let mut properties = common_properties(active, platform, data_dir);
         if let Some(properties) = properties.as_object_mut() {
             properties.insert("day".to_owned(), json!(date));
             if let Value::Object(own) = own {
@@ -772,7 +800,7 @@ mod tests {
             account: Some("user-1"),
             staff: false,
         };
-        let event = active_event("install-1", &active, &platform);
+        let event = active_event("install-1", &active, &platform, None);
 
         assert_eq!(event["distinct_id"], "install-1");
         assert_eq!(event["event"], "app_active");
@@ -827,7 +855,7 @@ mod tests {
         day.model_use.rotated_full = 4;
         day.model_use.rotated_other = 1;
 
-        let events = activity_events("install-1", &active, &platform, &day);
+        let events = activity_events("install-1", &active, &platform, &day, None);
         let props = &events[0]["properties"];
         assert_eq!(
             props["compactions"],
@@ -871,7 +899,7 @@ mod tests {
         day.calibration
             .insert("codex".to_owned(), ReportedCalibration::default());
 
-        let events = activity_events("install-1", &active, &platform, &day);
+        let events = activity_events("install-1", &active, &platform, &day, None);
         let ag = &events[0]["properties"]["calibration"]["antigravity"];
         assert_eq!(ag["chief_wakes"], 3);
         assert_eq!(ag["workers_done"], 2);

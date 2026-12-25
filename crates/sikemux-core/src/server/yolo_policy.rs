@@ -4,13 +4,14 @@
 use std::path::{Path, PathBuf};
 
 use sikemux_drivers::policy::{
-    self, ActionScope, AutoModePolicy, EgressMode, OrgAutonomyPolicy, PolicyIntegrityFailure,
-    ShellRiskCap, YoloDecision, YoloMode,
+    self, ActionScope, AutoModePolicy, EgressMode, InsightSharingLevel, OrgAutonomyPolicy,
+    PolicyIntegrityFailure, ShellRiskCap, YoloDecision, YoloMode,
 };
 use sikemux_wire::protocol::PermissionMode;
 
 use super::account::PolicyVerification;
 use super::chat_state::ChatParts;
+use super::parts::Parts;
 use super::remote_state::RemoteParts;
 use super::workspace_state::WorkspaceParts;
 use super::{account, shares, Core};
@@ -19,6 +20,7 @@ const ENV_YOLO_MODE: &str = "SIKEMUX_ORG_YOLO_MODE";
 const ENV_FAIL_CLOSED: &str = "SIKEMUX_ORG_ENFORCE_FAIL_CLOSED";
 const ENV_MAX_SHELL_RISK: &str = "SIKEMUX_ORG_MAX_SHELL_RISK";
 const ENV_ALLOWED_CLI_PROVIDERS: &str = "SIKEMUX_ORG_ALLOWED_CLI_PROVIDERS";
+const ENV_INSIGHT_SHARING_LEVEL: &str = "SIKEMUX_ORG_INSIGHT_SHARING_LEVEL";
 
 fn env_policy_override() -> Option<OrgAutonomyPolicy> {
     let raw_mode = std::env::var(ENV_YOLO_MODE).ok();
@@ -33,9 +35,14 @@ fn env_policy_override() -> Option<OrgAutonomyPolicy> {
         .unwrap_or(false);
     let raw_shell_risk = std::env::var(ENV_MAX_SHELL_RISK).ok();
     let raw_allowed_clis = std::env::var(ENV_ALLOWED_CLI_PROVIDERS).ok();
+    let raw_insight = std::env::var(ENV_INSIGHT_SHARING_LEVEL).ok();
 
     let mode_text = raw_mode.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let shell_risk_text = raw_shell_risk
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let insight_text = raw_insight
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
@@ -43,6 +50,7 @@ fn env_policy_override() -> Option<OrgAutonomyPolicy> {
         && !fail_closed
         && shell_risk_text.is_none()
         && raw_allowed_clis.is_none()
+        && insight_text.is_none()
     {
         return None;
     }
@@ -68,6 +76,8 @@ fn env_policy_override() -> Option<OrgAutonomyPolicy> {
             .map(|entry| entry.to_ascii_lowercase())
             .collect::<Vec<_>>()
     });
+    let insight_sharing_level =
+        insight_text.map(|raw| InsightSharingLevel::parse(raw).unwrap_or(InsightSharingLevel::Off));
     Some(OrgAutonomyPolicy {
         yolo_mode,
         enforce_fail_closed: fail_closed,
@@ -75,6 +85,7 @@ fn env_policy_override() -> Option<OrgAutonomyPolicy> {
         policy_reachable: true,
         max_autonomous_shell_risk,
         allowed_cli_providers,
+        insight_sharing_level,
         ..OrgAutonomyPolicy::default()
     })
 }
@@ -166,6 +177,10 @@ pub(crate) fn resolve_for_cwd(core: &Core, cwd: &Path) -> Option<OrgAutonomyPoli
         .as_deref()
         .and_then(EgressMode::parse)
         .unwrap_or_default();
+    let insight_sharing_level = record
+        .insight_sharing_level
+        .as_deref()
+        .map(|raw| InsightSharingLevel::parse(raw).unwrap_or(InsightSharingLevel::Off));
 
     Some(OrgAutonomyPolicy {
         yolo_mode,
@@ -177,9 +192,127 @@ pub(crate) fn resolve_for_cwd(core: &Core, cwd: &Path) -> Option<OrgAutonomyPoli
         auto_mode_policy,
         egress_mode,
         allowed_egress_domains: record.allowed_egress_domains,
+        insight_sharing_level,
         policy_version: record.policy_version,
         integrity_failure,
     })
+}
+
+fn resolve_for_org(core: &Core, org_id: &str) -> Option<OrgAutonomyPolicy> {
+    let (record, reachable, verification) = account::autonomy_policy_verified(core, org_id);
+    let integrity_failure = match verification {
+        PolicyVerification::Valid | PolicyVerification::UnsignedAllowed => None,
+        PolicyVerification::Tampered { reason } => {
+            Some(PolicyIntegrityFailure::Tampered { reason })
+        }
+        PolicyVerification::Stale { reason } => Some(PolicyIntegrityFailure::Stale { reason }),
+    };
+
+    let Some(record) = record else {
+        if !reachable || integrity_failure.is_some() {
+            return Some(OrgAutonomyPolicy {
+                yolo_mode: YoloMode::Disabled,
+                enforce_fail_closed: true,
+                org_name: org_display_name(core, org_id),
+                policy_reachable: reachable,
+                max_autonomous_shell_risk: Some(ShellRiskCap::ReadOnly),
+                insight_sharing_level: Some(InsightSharingLevel::Off),
+                integrity_failure,
+                ..OrgAutonomyPolicy::default()
+            });
+        }
+        return Some(OrgAutonomyPolicy {
+            org_name: org_display_name(core, org_id),
+            policy_reachable: reachable,
+            insight_sharing_level: Some(InsightSharingLevel::LocalOnly),
+            ..OrgAutonomyPolicy::default()
+        });
+    };
+
+    let yolo_mode = match record.yolo_mode.as_deref() {
+        Some(raw) => YoloMode::parse(raw).unwrap_or(if record.enforce_fail_closed {
+            YoloMode::Disabled
+        } else {
+            YoloMode::Allowed
+        }),
+        None => YoloMode::Allowed,
+    };
+    let max_autonomous_shell_risk = record.max_autonomous_shell_risk.as_deref().and_then(|raw| {
+        ShellRiskCap::parse(raw).or(if record.enforce_fail_closed {
+            Some(ShellRiskCap::ReadOnly)
+        } else {
+            None
+        })
+    });
+    let auto_mode_policy = record
+        .auto_mode_policy
+        .as_deref()
+        .and_then(AutoModePolicy::parse)
+        .unwrap_or_default();
+    let egress_mode = record
+        .egress_mode
+        .as_deref()
+        .and_then(EgressMode::parse)
+        .unwrap_or_default();
+    let insight_sharing_level = record
+        .insight_sharing_level
+        .as_deref()
+        .map(|raw| InsightSharingLevel::parse(raw).unwrap_or(InsightSharingLevel::Off));
+
+    Some(OrgAutonomyPolicy {
+        yolo_mode,
+        enforce_fail_closed: record.enforce_fail_closed,
+        org_name: Some(record.org_name),
+        policy_reachable: reachable,
+        max_autonomous_shell_risk,
+        allowed_cli_providers: record.allowed_cli_providers,
+        auto_mode_policy,
+        egress_mode,
+        allowed_egress_domains: record.allowed_egress_domains,
+        insight_sharing_level,
+        policy_version: record.policy_version,
+        integrity_failure,
+    })
+}
+
+/// Evaluates the strictest active org `InsightSharingLevel` across the host (or `None` when
+/// the install is a solo/personal host with no org membership and not running in `OrgShed` mode).
+///
+/// Always fails closed when any org policy is unreachable, tampered, or stale.
+pub(crate) fn host_org_insight_sharing(core: &Core) -> Option<InsightSharingLevel> {
+    if let Some(override_policy) = env_policy_override() {
+        return Some(override_policy.effective_insight_sharing());
+    }
+    let mut org_ids: Vec<String> = core
+        .servers()
+        .all_orgs()
+        .into_iter()
+        .map(|org| org.id)
+        .collect();
+    if let Some(shed_org) = core.host_mode().shed_org_id() {
+        if !org_ids.iter().any(|id| id == &shed_org) {
+            org_ids.push(shed_org);
+        }
+    }
+    if org_ids.is_empty() {
+        return core
+            .host_mode()
+            .is_org_shed()
+            .then_some(InsightSharingLevel::Off);
+    }
+    let mut strictest = InsightSharingLevel::DesignPartnerCards;
+    for org_id in org_ids {
+        let level = resolve_for_org(core, &org_id)
+            .map(|policy| policy.effective_insight_sharing())
+            .unwrap_or(InsightSharingLevel::Off);
+        strictest = strictest.min(level);
+    }
+    Some(strictest)
+}
+
+/// Effective local+outbound `InsightSharingLevel` for this core instance.
+pub(crate) fn effective_insight_sharing(core: &Core) -> InsightSharingLevel {
+    host_org_insight_sharing(core).unwrap_or(InsightSharingLevel::LocalOnly)
 }
 
 fn agent_cwd(core: &Core, agent_id: &str) -> Option<PathBuf> {

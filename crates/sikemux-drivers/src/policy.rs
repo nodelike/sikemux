@@ -115,6 +115,62 @@ impl EgressMode {
     }
 }
 
+/// Org-level insight & telemetry sharing posture carried in `OrgAutonomyPolicy`.
+///
+/// Ordered from most restrictive to most permissive (`Off < LocalOnly < StructuralOcel < DesignPartnerCards`).
+/// Fails closed to `Off` / `LocalOnly` (zero outbound bytes) when org policy is present without
+/// explicit opt-in, unreachable, tampered, or stale.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InsightSharingLevel {
+    /// No local work graph collection and no outbound telemetry.
+    #[default]
+    Off,
+    /// Local-only structural Work Graph & friction digest; zero outbound telemetry.
+    LocalOnly,
+    /// Verified structural OCEL metadata (no prompts, code, or transcript text) may leave the host.
+    StructuralOcel,
+    /// Verified structural OCEL + explicitly approved design-partner insight cards may leave the host.
+    DesignPartnerCards,
+}
+
+impl InsightSharingLevel {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" | "disabled" | "none" | "false" | "0" => Some(Self::Off),
+            "local_only" | "local-only" | "local" => Some(Self::LocalOnly),
+            "structural_ocel" | "structural-ocel" | "structural" | "ocel" => {
+                Some(Self::StructuralOcel)
+            }
+            "design_partner_cards"
+            | "design-partner-cards"
+            | "approved_cards"
+            | "approved-cards"
+            | "cards" => Some(Self::DesignPartnerCards),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::LocalOnly => "local_only",
+            Self::StructuralOcel => "structural_ocel",
+            Self::DesignPartnerCards => "design_partner_cards",
+        }
+    }
+
+    /// Whether local-only structural Work Graph recording is permitted on this device.
+    pub fn allows_local_graph(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    /// Whether outbound structural usage/insight telemetry is permitted to leave the host.
+    pub fn allows_outbound_telemetry(self) -> bool {
+        matches!(self, Self::StructuralOcel | Self::DesignPartnerCards)
+    }
+}
+
 /// Integrity or freshness failure detected while verifying a cached or synced org policy.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PolicyIntegrityFailure {
@@ -154,6 +210,7 @@ pub struct OrgAutonomyPolicy {
     pub auto_mode_policy: AutoModePolicy,
     pub egress_mode: EgressMode,
     pub allowed_egress_domains: Vec<String>,
+    pub insight_sharing_level: Option<InsightSharingLevel>,
     pub policy_version: Option<u64>,
     pub integrity_failure: Option<PolicyIntegrityFailure>,
 }
@@ -170,6 +227,7 @@ impl Default for OrgAutonomyPolicy {
             auto_mode_policy: AutoModePolicy::OrgDefault,
             egress_mode: EgressMode::Standard,
             allowed_egress_domains: Vec::new(),
+            insight_sharing_level: None,
             policy_version: None,
             integrity_failure: None,
         }
@@ -230,6 +288,42 @@ impl OrgAutonomyPolicy {
         } else {
             configured
         }
+    }
+
+    /// Evaluates the effective insight & telemetry sharing level under this org policy.
+    ///
+    /// Fails closed whenever the policy is unreachable, tampered, stale, or offline egress is set:
+    /// outbound telemetry is always blocked (`<= LocalOnly`), and unset policies default to
+    /// `Off` when unreachable/clamped or `LocalOnly` when reachable.
+    pub fn effective_insight_sharing(&self) -> InsightSharingLevel {
+        if self.egress_mode == EgressMode::Offline {
+            return self
+                .insight_sharing_level
+                .unwrap_or(InsightSharingLevel::LocalOnly)
+                .min(InsightSharingLevel::LocalOnly);
+        }
+        if self.is_clamped_fail_closed()
+            || !self.policy_reachable
+            || self.integrity_failure.is_some()
+        {
+            return self
+                .insight_sharing_level
+                .unwrap_or(InsightSharingLevel::Off)
+                .min(InsightSharingLevel::LocalOnly);
+        }
+        self.insight_sharing_level
+            .unwrap_or(InsightSharingLevel::LocalOnly)
+    }
+}
+
+/// Evaluates the effective `InsightSharingLevel` for an optional org policy.
+///
+/// Solo users (`policy == None`) default to `LocalOnly` for local Work Graph storage
+/// (with personal desktop outbound telemetry governed separately by `usage::Sharing`).
+pub fn evaluate_insight_sharing(policy: Option<&OrgAutonomyPolicy>) -> InsightSharingLevel {
+    match policy {
+        Some(policy) => policy.effective_insight_sharing(),
+        None => InsightSharingLevel::LocalOnly,
     }
 }
 
@@ -1395,5 +1489,93 @@ mod tests {
         assert!(stripped.contains(&"--ask-for-approval never".to_owned()));
         assert!(stripped.contains(&"--sandbox danger-full-access".to_owned()));
         assert!(stripped.contains(&"--yolo".to_owned()));
+    }
+
+    #[test]
+    fn insight_sharing_fails_closed_when_org_policy_present_unreachable_or_tampered() {
+        assert_eq!(
+            InsightSharingLevel::parse("off"),
+            Some(InsightSharingLevel::Off)
+        );
+        assert_eq!(
+            InsightSharingLevel::parse("local_only"),
+            Some(InsightSharingLevel::LocalOnly)
+        );
+        assert_eq!(
+            InsightSharingLevel::parse("structural_ocel"),
+            Some(InsightSharingLevel::StructuralOcel)
+        );
+        assert_eq!(
+            InsightSharingLevel::parse("design_partner_cards"),
+            Some(InsightSharingLevel::DesignPartnerCards)
+        );
+
+        // Org policy present without explicit level defaults fail-closed to LocalOnly (no outbound).
+        let unset = OrgAutonomyPolicy::default();
+        assert_eq!(
+            unset.effective_insight_sharing(),
+            InsightSharingLevel::LocalOnly
+        );
+        assert!(!unset
+            .effective_insight_sharing()
+            .allows_outbound_telemetry());
+
+        // Unreachable org policy clamps outbound to <= LocalOnly (and Off if unset).
+        let unreachable_unset = OrgAutonomyPolicy {
+            policy_reachable: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            unreachable_unset.effective_insight_sharing(),
+            InsightSharingLevel::Off
+        );
+
+        let unreachable_structural = OrgAutonomyPolicy {
+            policy_reachable: false,
+            insight_sharing_level: Some(InsightSharingLevel::StructuralOcel),
+            ..Default::default()
+        };
+        assert_eq!(
+            unreachable_structural.effective_insight_sharing(),
+            InsightSharingLevel::LocalOnly
+        );
+        assert!(!unreachable_structural
+            .effective_insight_sharing()
+            .allows_outbound_telemetry());
+
+        // Tampered or offline-egress policy never allows outbound telemetry.
+        let tampered = OrgAutonomyPolicy {
+            insight_sharing_level: Some(InsightSharingLevel::DesignPartnerCards),
+            integrity_failure: Some(PolicyIntegrityFailure::Tampered {
+                reason: "bad sig".into(),
+            }),
+            ..Default::default()
+        };
+        assert!(!tampered
+            .effective_insight_sharing()
+            .allows_outbound_telemetry());
+
+        let offline = OrgAutonomyPolicy {
+            egress_mode: EgressMode::Offline,
+            insight_sharing_level: Some(InsightSharingLevel::StructuralOcel),
+            ..Default::default()
+        };
+        assert_eq!(
+            offline.effective_insight_sharing(),
+            InsightSharingLevel::LocalOnly
+        );
+
+        // Reachable verified policy with explicit StructuralOcel allows outbound.
+        let explicit = OrgAutonomyPolicy {
+            insight_sharing_level: Some(InsightSharingLevel::StructuralOcel),
+            ..Default::default()
+        };
+        assert_eq!(
+            explicit.effective_insight_sharing(),
+            InsightSharingLevel::StructuralOcel
+        );
+        assert!(explicit
+            .effective_insight_sharing()
+            .allows_outbound_telemetry());
     }
 }
