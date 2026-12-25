@@ -125,6 +125,8 @@ fn head(
     let with = item.with();
     let besides = match &with {
         Some((With::Holder(holder), _)) => Some(holder),
+        // An agent's face here would read as somebody having it; Activity names who began it.
+        Some((With::Nobody, _)) => Some(&Holder::Agents),
         Some(_) => None,
         None => item.finisher().map(|(who, _)| who),
     };
