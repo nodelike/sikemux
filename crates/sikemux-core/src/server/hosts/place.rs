@@ -210,11 +210,7 @@ fn contains_token(haystack: &str, needle: &str) -> bool {
     })
 }
 
-fn infer_interactive_caps(
-    prompt: &str,
-    title: Option<&str>,
-    has_mesh_browser_home: bool,
-) -> Vec<&'static str> {
+fn infer_interactive_caps(prompt: &str, title: Option<&str>) -> Vec<&'static str> {
     let text = combined_text(prompt, title);
     let mut caps = Vec::new();
     let needs_sim = [
@@ -233,9 +229,16 @@ fn infer_interactive_caps(
     if needs_sim {
         caps.push("sim");
     }
-    let needs_desk = ["ui_open", "page_show", "page_preview", "desk tab"]
-        .iter()
-        .any(|needle| text.contains(needle));
+    let needs_desk = [
+        "ui_open",
+        "page_show",
+        "page_preview",
+        "desk tab",
+        "desktop_drive",
+        "desk window",
+    ]
+    .iter()
+    .any(|needle| text.contains(needle));
     if needs_desk {
         caps.push("desk");
     }
@@ -245,16 +248,85 @@ fn infer_interactive_caps(
         "browser_screenshot",
         "browser_click",
         "browser_state",
+        "browser_type",
+        "browser_find",
+        "browser_upload",
+        "browser_dialog",
+        "browser_handoff",
+        "browser_wait",
+        "browser_evaluate",
+        "browser_scroll",
+        "browser_press",
+        "browser_drag",
+        "browser_annotate",
+        "browser_record",
+        "browser_close_tab",
+        "browser_network",
+        "browser_console",
+        "browser_viewport",
+        "browser(",
+        "browser (",
+        "`browser`",
+        "desk browser",
+        "signed-in browser",
+        "signed in browser",
+        "sikemux browser",
+        "webkit desk",
+        "browser tab",
+        "browser profile",
+        "browser session",
+        "gmail",
+        "mail.google.com",
+        "webmail",
     ]
     .iter()
     .any(|needle| text.contains(needle));
-    if needs_browser && !has_mesh_browser_home {
+    if needs_browser {
         caps.push("browser");
+    }
+    let needs_vault = [
+        "vault_list",
+        "vault_fill",
+        "vault_request",
+        "vault:",
+        "vault(",
+        "vault (",
+        "`vault`",
+        "blind-fill",
+        "blind fill",
+        "sikemux vault",
+        "vault secret",
+        "vault secrets",
+        "vault entry",
+        "vault entries",
+        "vault document",
+        "vault card",
+        "vault inspection",
+        "in vault",
+        "from vault",
+        "to vault",
+    ]
+    .iter()
+    .any(|needle| text.contains(needle));
+    if needs_vault {
+        caps.push("vault");
     }
     if text.contains("xcodebuild") {
         caps.push("xcode");
     }
     caps
+}
+
+fn local_can_serve_interactive(status: &HostStatus, inferred_caps: &[&str]) -> bool {
+    let needs_browser_or_vault = inferred_caps
+        .iter()
+        .any(|cap| matches!(*cap, "browser" | "vault"));
+    if needs_browser_or_vault {
+        return status.browser_home || status.has_capability("browser");
+    }
+    inferred_caps
+        .iter()
+        .any(|cap| matches!(*cap, "desk" | "sim"))
 }
 
 fn has_heavy_cargo_test(text: &str, light_packages: &[String]) -> bool {
@@ -633,6 +705,7 @@ struct ScoreContext {
     local_builds: u32,
     heavy_build: bool,
     inferred_os: Option<&'static str>,
+    prefers_browser_home: bool,
 }
 
 fn score_candidate(candidate: &Candidate, ctx: &ScoreContext) -> (f64, Vec<String>) {
@@ -697,6 +770,12 @@ fn score_candidate(candidate: &Candidate, ctx: &ScoreContext) -> (f64, Vec<Strin
             score += 25.0;
             reasons.push(format!("{os} affinity"));
         }
+    }
+    if ctx.prefers_browser_home
+        && (candidate.status.browser_home || candidate.status.has_capability("browser"))
+    {
+        score += 25.0;
+        reasons.push("browser home".to_owned());
     }
 
     reasons.push(format!("{active}/{slots} slots"));
@@ -839,6 +918,29 @@ fn select_host(
         .then_some(params.inferred_os)
         .flatten();
 
+    // Keep browser/vault/desk/simulator work on the spawning local desk host when it is eligible
+    // (even under elevated pressure) so auto-burst never lands signed-in browser or Vault tasks
+    // onto cap-lacking headless hosts or unrelated idle peers.
+    let explicit_selector =
+        params.req.os.is_some() || params.req.arch.is_some() || !params.req.tools.is_empty();
+    let wants_local_desk = !explicit_selector
+        && params
+            .inferred_caps
+            .iter()
+            .any(|cap| matches!(*cap, "browser" | "vault" | "desk" | "sim"));
+    if wants_local_desk {
+        if let Some(idx) = candidates.iter().position(|cand| {
+            !cand.is_remote() && local_can_serve_interactive(&cand.status, params.inferred_caps)
+        }) {
+            let winner = candidates.remove(idx);
+            let reasons = vec![
+                format!("{} required", params.inferred_caps.join("/")),
+                "kept on local desk host".to_owned(),
+            ];
+            return Ok(build_selected(winner, params, soft_os, reasons));
+        }
+    }
+
     if params.mode == AutoMode::Omitted {
         let peer_wants_os = soft_os.is_some_and(|os| {
             !params.local_os.eq_ignore_ascii_case(os)
@@ -877,6 +979,10 @@ fn select_host(
         local_builds: params.local_builds,
         heavy_build: params.heavy_build,
         inferred_os: soft_os,
+        prefers_browser_home: params
+            .inferred_caps
+            .iter()
+            .any(|cap| matches!(*cap, "browser" | "vault")),
     };
 
     let mut scored: Vec<(Candidate, f64, Vec<String>)> = candidates
@@ -1019,11 +1125,19 @@ pub(crate) fn resolve(core: &Arc<Core>, request: PlaceRequest<'_>) -> Result<Tar
         Selector::Match(req) => req,
     };
     let has_mesh_browser_home = super::browser_mesh::active(core).is_some();
-    let inferred_caps =
-        infer_interactive_caps(request.prompt, request.title, has_mesh_browser_home);
+    let inferred_caps = infer_interactive_caps(request.prompt, request.title);
     for cap in &inferred_caps {
-        if !req.capabilities.iter().any(|seen| seen == cap) {
-            req.capabilities.push((*cap).to_owned());
+        let required_cap = match *cap {
+            "browser" | "vault" => {
+                if has_mesh_browser_home {
+                    continue;
+                }
+                "browser"
+            }
+            other => other,
+        };
+        if !req.capabilities.iter().any(|seen| seen == required_cap) {
+            req.capabilities.push(required_cap.to_owned());
         }
     }
     let inferred_os = infer_os_affinity(request.prompt, request.title);
