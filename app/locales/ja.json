@@ -1596,7 +1596,6 @@
   "No checkout to sync": "同期するチェックアウトがありません",
   "No commits": "コミットなし",
   "No connector matches “{query}”.": "「{query}」に一致するコネクタはありません。",
-  "No connectors in this build.": "このビルドにはコネクタがありません。",
   "No connectors in this category.": "このカテゴリにコネクタはありません。",
   "No contact details yet": "連絡先はまだありません",
   "No cost": "コストなし",

@@ -26,6 +26,8 @@
 //!                               code: 4821 signs it in, 0000 ends well but leaves it signed out
 //!   slow S                      has Antigravity take S seconds to start from here on
 //!   claude-version V            has the stand-in Claude say it is release V, as an old one
+//!   tailnet [signed-out]        has Tailscale run beside the film's core, on the tailnet the
+//!                               world names, or signed out of it
 //!   pick CONFIG VALUE           picks VALUE for the last chat's CONFIG, such as its model
 //!   host NAME                   signs in another host on the same account, a throwaway core
 //!                               of its own holding a copy of the last project
@@ -110,6 +112,7 @@ mod linked;
 #[cfg(target_os = "macos")]
 mod native;
 mod scene;
+mod tailnet;
 mod teammates;
 mod world;
 
@@ -246,6 +249,12 @@ fn main() -> anyhow::Result<()> {
         let claude = args.work.join("home/.claude");
         std::fs::create_dir_all(&claude)?;
         std::fs::write(claude.join("fake-version"), step.text(0)?)?;
+    }
+    if let Some(step) = header("tailnet") {
+        let machines =
+            (args.world.get("tailnet")).ok_or_else(|| anyhow!("the world names no tailnet"))?;
+        let signed_in = step.text(0).ok() != Some("signed-out");
+        tailnet::serve(&args.work.join("home"), machines, signed_in)?;
     }
     let clock = args.work.join("clock");
     std::fs::write(&clock, "0")?;

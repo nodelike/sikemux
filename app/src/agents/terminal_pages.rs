@@ -46,7 +46,7 @@ pub(crate) fn terminals_page(bench: &Workbench, cx: &mut Context<Workbench>) -> 
     let shells = shell_rows(bench, &strips, cx);
     let only_shells = processes.is_empty();
     let empty = (processes.is_empty() && shells.is_empty()).then(|| nothing(bench, &strips, cx));
-    let connects = !bench.reads.ssh_hosts.is_empty();
+    let connects = !bench.reads.ssh_hosts.is_empty() || !bench.reads.tailscale.peers.is_empty();
     page_body()
         .child(page_header(t!("Terminals"), bench, cx))
         .child(

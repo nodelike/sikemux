@@ -25,6 +25,7 @@ use sikemux_view::changed::Topic;
 use sikemux_view::plugins::{Listed, TokenForm};
 use sikemux_view::prefs::Preferences;
 use sikemux_view::questions::AgentQuestion;
+use sikemux_view::tailscale::TailscaleView;
 use sikemux_view::theme::ThemeSummary;
 use sikemux_view::updates::UpdateState;
 use sikemux_view::updates::UpdateStatus;
@@ -86,6 +87,8 @@ pub enum Read {
     FilesList,
     PickerFolders,
     SshHosts,
+    /// Tailscale on this host, and the machines on its tailnet.
+    Tailscale,
     /// How busy a host is, for the Hosts page while it is in front.
     HostStats,
     /// The programs outside Sikemux this host lets in, and those waiting to be.
@@ -107,11 +110,12 @@ pub enum Read {
 
 impl Read {
     /// What the window watches from the moment it opens.
-    pub const FROM_THE_START: [Read; 20] = [
+    pub const FROM_THE_START: [Read; 21] = [
         Read::Theme,
         Read::Servers,
         Read::Plugins,
         Read::Hosts,
+        Read::Tailscale,
         Read::Update,
         Read::Trust,
         Read::Questions,
@@ -206,6 +210,7 @@ impl Read {
             Read::FilesList => (call::FilesList::METHOD, &[]),
             Read::PickerFolders => (call::ProjectRoots::METHOD, &[]),
             Read::SshHosts => (call::SshHosts::METHOD, &[]),
+            Read::Tailscale => (call::Tailscale::METHOD, &[Topic::Tailscale]),
             Read::HostStats => (call::HostStats::METHOD, &[Topic::HostStats]),
             Read::Outside => (call::OutsideAccess::METHOD, &[Topic::Outside]),
             Read::VaultRequests => (call::VaultRequests::METHOD, &[Topic::Vault]),
@@ -338,6 +343,7 @@ pub struct Reads {
     /// What the project and host pickers offer: folders under the project roots, and SSH hosts.
     pub picker_folders: Vec<RootEntry>,
     pub ssh_hosts: Vec<SshHost>,
+    pub tailscale: TailscaleView,
     /// The programs outside Sikemux this host lets in, and those waiting to be.
     pub outside: Option<OutsideView>,
     /// Everyone this host and its linked hosts let in, newest first.
@@ -931,6 +937,13 @@ impl Workbench {
                 if keep_decoded(&mut self.reads.ssh_hosts, value, "SSH hosts") {
                     self.picker_answered(cx);
                     self.parts.redraw(&self.parts.agents, cx);
+                }
+            }
+            Read::Tailscale => {
+                if keep_decoded(&mut self.reads.tailscale, value, "Tailscale") {
+                    self.picker_answered(cx);
+                    self.parts.redraw(&self.parts.agents, cx);
+                    self.parts.redraw_stage(cx);
                 }
             }
             Read::WorktreePulls => {

@@ -1596,7 +1596,6 @@
   "No checkout to sync": "没有可同步的检出",
   "No commits": "没有提交",
   "No connector matches “{query}”.": "没有与“{query}”匹配的连接器。",
-  "No connectors in this build.": "此版本中没有连接器。",
   "No connectors in this category.": "此类别中没有连接器。",
   "No contact details yet": "还没有联系信息",
   "No cost": "无费用",
