@@ -234,11 +234,9 @@ pub fn generate_sbpl_profile(policy: &SandboxPolicy) -> Result<String, SandboxEr
             ports.sort_unstable();
             ports.dedup();
             for port in ports {
+                // Seatbelt only accepts `*` or `localhost` as host; `localhost` matches both 127.0.0.1 and ::1.
                 lines.push(format!(
                     "(allow network-outbound (remote tcp \"localhost:{port}\"))"
-                ));
-                lines.push(format!(
-                    "(allow network-outbound (remote tcp \"127.0.0.1:{port}\"))"
                 ));
             }
             // Block direct DNS exfiltration even on loopback.
