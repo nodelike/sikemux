@@ -9,6 +9,7 @@ pub(crate) mod sync;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::server::parts::Parts;
 use reqwest::Method;
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
@@ -128,6 +129,39 @@ async fn as_host_for_org<T: DeserializeOwned>(
     let (server, raw_org, _) = resolve_org_server(core, org_id)?;
     let path = format!("/ee/v1/orgs/{raw_org}{suffix}");
     as_host_on(core, &server, method, &path, body).await
+}
+
+async fn as_host_json_for_org(
+    core: &Core,
+    org_id: &str,
+    method: Method,
+    suffix: &str,
+    body: Option<Value>,
+) -> CoreResult<Value> {
+    let (server, raw_org, _) = resolve_org_server(core, org_id)?;
+    let path = format!("/ee/v1/orgs/{raw_org}{suffix}");
+    let response = host_request_on(core, &server, method, &path, body).await?;
+    let status = response.status();
+    let text = response.text().await.map_err(|error| {
+        CoreError::from(format!("could not read response from {path}: {error}"))
+    })?;
+    if !status.is_success() {
+        let trimmed = text.trim();
+        return Err(CoreError::from(if trimmed.is_empty() {
+            format!("the accounts server answered {status} for {path}")
+        } else {
+            format!("the accounts server answered {status} for {path}: {trimmed}")
+        }));
+    }
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(json!({ "ok": true }));
+    }
+    serde_json::from_str::<Value>(trimmed).map_err(|error| {
+        CoreError::from(format!(
+            "the accounts server sent unreadable JSON for {path}: {error}"
+        ))
+    })
 }
 
 /// Parses Git credential helper stdin (`key=value` lines ending at EOF or a blank line).
@@ -448,6 +482,117 @@ pub async fn break_glass(
         Some(json!({ "reason": reason })),
     )
     .await?;
+    sync::wake(core);
+    Ok(result)
+}
+
+/// Refreshes one org's catalog using conditional `ETag` (or unconditionally if not cached yet)
+/// and returns the cached snapshot with org-level RBAC capabilities and sync timestamp.
+pub(crate) async fn refresh_org_catalog_cached(
+    core: &Arc<Core>,
+    org_id: &str,
+    use_etag: bool,
+) -> CoreResult<sync::CachedOrgCatalog> {
+    let (_, _, canonical_org) = resolve_org_server(core, org_id)?;
+    let has_cache = core.org_catalog_sync().cached(&canonical_org).is_some();
+    sync::sync_all(core, Some(org_id), use_etag && has_cache).await?;
+    if let Some(cached) = core.org_catalog_sync().cached(&canonical_org) {
+        return Ok(cached);
+    }
+    let catalog = list(
+        core,
+        OrgCatalogListParams {
+            org_id: org_id.to_owned(),
+        },
+    )
+    .await?;
+    let now_ms = sikemux_process::clock::epoch_ms();
+    core.org_catalog_sync()
+        .store_cached(canonical_org.clone(), catalog.clone(), None, now_ms);
+    Ok(sync::CachedOrgCatalog {
+        catalog,
+        synced_at: now_ms,
+        etag: None,
+    })
+}
+
+/// Creates a new org catalog project (`POST /ee/v1/orgs/:orgId/projects`).
+/// Supports 0-repo, 1-repo, and N-repo org projects.
+pub(crate) async fn create_org_project(
+    core: &Core,
+    org_id: &str,
+    body: Value,
+) -> CoreResult<Value> {
+    let result = as_host_json_for_org(core, org_id, Method::POST, "/projects", Some(body)).await?;
+    sync::wake(core);
+    Ok(result)
+}
+
+/// Updates an existing org catalog project (`PATCH /ee/v1/orgs/:orgId/projects/:projectId`).
+pub(crate) async fn update_org_project(
+    core: &Core,
+    org_id: &str,
+    org_project_id: &str,
+    body: Value,
+) -> CoreResult<Value> {
+    let project_id = validate_path_segment("projectId", org_project_id)?;
+    let suffix = format!("/projects/{project_id}");
+    let result = as_host_json_for_org(core, org_id, Method::PATCH, &suffix, Some(body)).await?;
+    sync::wake(core);
+    Ok(result)
+}
+
+/// Archives an org catalog project (`DELETE /ee/v1/orgs/:orgId/projects/:projectId`).
+pub(crate) async fn archive_org_project(
+    core: &Core,
+    org_id: &str,
+    org_project_id: &str,
+) -> CoreResult<Value> {
+    let project_id = validate_path_segment("projectId", org_project_id)?;
+    let suffix = format!("/projects/{project_id}");
+    let result = as_host_json_for_org(core, org_id, Method::DELETE, &suffix, None).await?;
+    sync::wake(core);
+    Ok(result)
+}
+
+/// Restores an archived org catalog project (`POST /ee/v1/orgs/:orgId/projects/:projectId/restore`).
+pub(crate) async fn restore_org_project(
+    core: &Core,
+    org_id: &str,
+    org_project_id: &str,
+) -> CoreResult<Value> {
+    let project_id = validate_path_segment("projectId", org_project_id)?;
+    let suffix = format!("/projects/{project_id}/restore");
+    let result = as_host_json_for_org(core, org_id, Method::POST, &suffix, Some(json!({}))).await?;
+    sync::wake(core);
+    Ok(result)
+}
+
+/// Attaches a repository to an org catalog project (`POST /ee/v1/orgs/:orgId/projects/:projectId/repos`).
+pub(crate) async fn attach_org_repo(
+    core: &Core,
+    org_id: &str,
+    org_project_id: &str,
+    body: Value,
+) -> CoreResult<Value> {
+    let project_id = validate_path_segment("projectId", org_project_id)?;
+    let suffix = format!("/projects/{project_id}/repos");
+    let result = as_host_json_for_org(core, org_id, Method::POST, &suffix, Some(body)).await?;
+    sync::wake(core);
+    Ok(result)
+}
+
+/// Detaches a repository from an org catalog project (`DELETE /ee/v1/orgs/:orgId/projects/:projectId/repos/:repoId`).
+pub(crate) async fn detach_org_repo(
+    core: &Core,
+    org_id: &str,
+    org_project_id: &str,
+    repo_id: &str,
+) -> CoreResult<Value> {
+    let project_id = validate_path_segment("projectId", org_project_id)?;
+    let repo_id = validate_path_segment("repoId", repo_id)?;
+    let suffix = format!("/projects/{project_id}/repos/{repo_id}");
+    let result = as_host_json_for_org(core, org_id, Method::DELETE, &suffix, None).await?;
     sync::wake(core);
     Ok(result)
 }

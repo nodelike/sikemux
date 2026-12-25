@@ -331,9 +331,13 @@ pub const RESOURCES_OFFER: &str = "resources";
 pub const GIT_OFFER: &str = "git";
 /// A tool offered only when the executor is eligible for the mid-turn frontier advisor (`consult`).
 pub const ADVISOR_OFFER: &str = "advisor";
+/// A tool offered only to Space `@Chief` sessions (e.g. folded `project` workspace management).
+pub const SPACE_CHIEF_OFFER: &str = "space_chief";
 
 /// The tools server asks this as it starts: whether its agent gets the mid-turn frontier advisor.
 pub const ADVISOR_OFFERED_METHOD: &str = "advisor.offered";
+/// The tools server asks this as it starts: whether its agent is a Space `@Chief` eligible for `project`.
+pub const PROJECT_OFFERED_METHOD: &str = "project.offered";
 
 /// The tools server asks this as it starts: whether its agent gets the simulator tools.
 pub const SIM_OFFERED_METHOD: &str = "sim.offered";
@@ -399,6 +403,7 @@ pub fn validate_harness(request: &HarnessRequest) -> Result<(), String> {
         && request.method != OUTSIDE_SIGN_IN_WAIT_METHOD
         && request.method != OUTSIDE_CALL_METHOD
         && request.method != ADVISOR_OFFERED_METHOD
+        && request.method != PROJECT_OFFERED_METHOD
     {
         return Err("unknown harness method".into());
     }

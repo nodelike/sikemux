@@ -1175,6 +1175,50 @@ pub(super) const SPECS: &[(&str, Spec)] = &[
         },
     ),
     (
+        "project_list",
+        Spec {
+            verb: "list",
+            kind: "read",
+            icon: "folder",
+            target: &["{orgId}", "projects"],
+            detail: &[],
+            plugin: None,
+        },
+    ),
+    (
+        "project_plan",
+        Spec {
+            verb: "plan",
+            kind: "read",
+            icon: "folder",
+            target: &["{summary}", "project changes"],
+            detail: &[],
+            plugin: None,
+        },
+    ),
+    (
+        "project_apply",
+        Spec {
+            verb: "apply",
+            kind: "edit",
+            icon: "folder",
+            target: &["{planId}", "project plan"],
+            detail: &[],
+            plugin: None,
+        },
+    ),
+    (
+        "project_undo",
+        Spec {
+            verb: "undo",
+            kind: "edit",
+            icon: "folder",
+            target: &["{batchUndoToken}", "project changes"],
+            detail: &[],
+            plugin: None,
+        },
+    ),
+    (
         "aws_profiles",
         Spec {
             verb: "list",
@@ -2047,6 +2091,7 @@ pub(super) const FAMILIES: &[&str] = &[
     "bug",
     "mod",
     "theme",
+    "project",
     "aws",
     "bitbucket",
     "db",

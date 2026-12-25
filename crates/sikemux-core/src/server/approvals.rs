@@ -895,6 +895,123 @@ pub(crate) fn propose_mail_send(
     ))
 }
 
+/// Blocking human approval card for Tier 2 (bulk local / merge / connect_org) and Tier 3
+/// (shared org catalog write) `project.apply` plans.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn propose_project_apply(
+    core: &Arc<Core>,
+    request: &HarnessRequest,
+    space_badge: &str,
+    tier: u8,
+    summary: &str,
+    diff_lines: &[String],
+    arguments: Value,
+    caller: Caller,
+) -> Result<Value, String> {
+    let agent_id = request
+        .agent_id
+        .clone()
+        .ok_or("this tool needs the calling agent's id")?;
+    let args_hash = hash_arguments(&arguments);
+    let dedup_key = ApprovalDedupKey {
+        agent_id: agent_id.clone(),
+        plugin: "project".to_owned(),
+        method: "project.apply".to_owned(),
+        args_hash: args_hash.clone(),
+    };
+    if has_duplicate_open_approval(core, &dedup_key) {
+        return Ok(json!(
+            "An identical project plan approval request is already open for the person. Stop here and end your turn without retrying: their decision comes to you as a message."
+        ));
+    }
+
+    let tier_label = if tier >= 3 {
+        "Shared Org Change (broadcasts to org members)"
+    } else {
+        "Local Structural / Bulk Change"
+    };
+    let mut lines = vec![
+        format!("Scope: {space_badge}"),
+        format!("Risk: Tier {tier} — {tier_label}"),
+        format!(
+            "Summary: {}",
+            crate::text::clipped(&crate::text::one_line(summary), 180)
+        ),
+    ];
+    for (idx, line) in diff_lines.iter().take(12).enumerate() {
+        lines.push(format!(
+            "{}. {}",
+            idx + 1,
+            crate::text::clipped(&crate::text::one_line(line), 180)
+        ));
+    }
+    if diff_lines.len() > 12 {
+        lines.push(format!(
+            "... and {} more operation(s).",
+            diff_lines.len() - 12
+        ));
+    }
+
+    let header = if tier >= 3 {
+        format!("Approve org project plan ({})", diff_lines.len())
+    } else {
+        format!("Approve project plan ({})", diff_lines.len())
+    };
+    let text = lines.join("\n");
+    let choices = vec![
+        QuestionChoice {
+            label: "Apply plan".into(),
+            detail: Some(if tier >= 3 {
+                "Apply these changes to the shared org catalog now".into()
+            } else {
+                "Apply these workspace project changes now".into()
+            }),
+            picture: None,
+            recommended: false,
+        },
+        QuestionChoice {
+            label: "Refuse".into(),
+            detail: Some("Do not apply any changes".into()),
+            picture: None,
+            recommended: true,
+        },
+    ];
+
+    let exact_call_token = issue_exact_call_token(
+        core,
+        &agent_id,
+        "project",
+        "project.apply",
+        Some("project_apply"),
+        &arguments,
+    )?;
+    let approval = Approval {
+        plugin: "project".to_owned(),
+        method: "project.apply".to_owned(),
+        direct: false,
+        agent_tool: Some("project_apply".to_owned()),
+        agent_id: Some(agent_id.clone()),
+        args_hash: Some(args_hash),
+        budget: None,
+        exact_call_token: Some(exact_call_token),
+        does: vec![Does::Approve, Does::Decline],
+        held: Some(Arc::new(Held { arguments, caller })),
+    };
+    questions::put_to_person(
+        core,
+        &agent_id,
+        &request.project,
+        header,
+        text,
+        choices,
+        approval,
+    )?;
+    core.changed(What::View);
+    Ok(json!(
+        "This project plan requires the person's confirmation and has been sent for approval. Stop here and end your turn without retrying: their decision comes to you as a message."
+    ))
+}
+
 /// A push or land waiting on the person: the call, and the commit its card showed.
 #[derive(Serialize, Deserialize)]
 struct HeldPush {
@@ -1140,6 +1257,13 @@ pub(crate) async fn settle(
                 as_caller(
                     held.caller.clone(),
                     push_approved(core, agent_id, &held.arguments),
+                )
+                .await?
+            } else if plugin == "project" && method == "project.apply" {
+                let agent_id = approval.agent_id.as_deref().unwrap_or_default();
+                as_caller(
+                    held.caller.clone(),
+                    super::project_mgmt::execute_approved_apply(core, agent_id, &held.arguments),
                 )
                 .await?
             } else if *direct || agent_tool.is_none() {

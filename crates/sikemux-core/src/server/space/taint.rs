@@ -12,7 +12,7 @@ use sikemux_process::sync::Locked;
 
 const MAX_SOURCES: usize = 16;
 
-fn canonical_org_key(raw: &str) -> String {
+pub(crate) fn canonical_org_key(raw: &str) -> String {
     let trimmed = raw.trim();
     sikemux_accounts::OrgRef::parse(trimmed)
         .map(|parsed| parsed.to_canonical())
@@ -421,6 +421,7 @@ impl TaintRegistry {
             || method.starts_with("sim.")
             || method.starts_with("space.")
             || method.starts_with("mod.")
+            || method.starts_with("project.")
             || matches!(
                 method,
                 "plugins.call"

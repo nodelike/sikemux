@@ -26,7 +26,8 @@ use crate::cli::protocol::{
     validate_harness, HarnessRequest, ADVISOR_OFFERED_METHOD, COMMIT_FOOTER_METHOD,
     COMMIT_MADE_METHOD, CORE_REPLY_TIMEOUT, GH_MERGE_METHOD, GH_RUN_METHOD, GIT_CREDENTIAL_METHOD,
     GIT_GUARD_METHOD, GIT_OUTBOX_METHOD, OUTSIDE_CALL_METHOD, OUTSIDE_SIGN_IN_METHOD,
-    OUTSIDE_SIGN_IN_WAIT_METHOD, PLUGINS_CHANGED_METHOD, TOOLS_MANIFEST_METHOD,
+    OUTSIDE_SIGN_IN_WAIT_METHOD, PLUGINS_CHANGED_METHOD, PROJECT_OFFERED_METHOD,
+    TOOLS_MANIFEST_METHOD,
 };
 use crate::harness::command::{command_cwd, command_label, command_task_id, COMMAND_TASK_PREFIX};
 #[cfg(unix)]
@@ -1137,6 +1138,21 @@ async fn dispatch(
         "advisor.consult" => DispatchOutcome::Pending(Box::pin(async move {
             super::advisor::tool_consult(core, &request).await
         })),
+        PROJECT_OFFERED_METHOD => {
+            DispatchOutcome::Ready(super::project_mgmt::tool_offered(core, &request))
+        }
+        "project.list" => DispatchOutcome::Pending(Box::pin(async move {
+            super::project_mgmt::tool_list(core, &request).await
+        })),
+        "project.plan" => DispatchOutcome::Pending(Box::pin(async move {
+            super::project_mgmt::tool_plan(core, &request).await
+        })),
+        "project.apply" => DispatchOutcome::Pending(Box::pin(async move {
+            super::project_mgmt::tool_apply(core, &request).await
+        })),
+        "project.undo" => DispatchOutcome::Pending(Box::pin(async move {
+            super::project_mgmt::tool_undo(core, &request).await
+        })),
         "sikemux.drive" => {
             DispatchOutcome::Pending(Box::pin(
                 async move { code_mode::run(core, &request).await },
@@ -1416,6 +1432,11 @@ fn check_egress_taint(
         }
         "mail.send" => {
             core.space().taint().check_egress(agent_id, "mail_send")?;
+        }
+        "project.apply" | "project.undo" if core.space().taint().state(agent_id).read_untrusted => {
+            return Err(format!(
+                "Blocked by untrusted-taint guard: this session read untrusted content and cannot run `{method}`."
+            ));
         }
         _ => {}
     }

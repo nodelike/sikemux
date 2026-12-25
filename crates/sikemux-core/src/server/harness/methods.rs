@@ -4,7 +4,8 @@
 use crate::cli::protocol::{
     ADVISOR_OFFERED_METHOD, COMMIT_FOOTER_METHOD, COMMIT_MADE_METHOD, DESKTOP_CANCEL_METHOD,
     GIT_GUARD_METHOD, OUTSIDE_CALL_METHOD, OUTSIDE_SIGN_IN_METHOD, OUTSIDE_SIGN_IN_WAIT_METHOD,
-    PLUGINS_CHANGED_METHOD, SIM_CANCEL_METHOD, SIM_OFFERED_METHOD, TOOLS_MANIFEST_METHOD,
+    PLUGINS_CHANGED_METHOD, PROJECT_OFFERED_METHOD, SIM_CANCEL_METHOD, SIM_OFFERED_METHOD,
+    TOOLS_MANIFEST_METHOD,
 };
 
 pub(super) struct Method {
@@ -61,6 +62,8 @@ const SIMULATOR: &str = "drive the iOS Simulator";
 const METHODS: &[Method] = &[
     plumbing(acting(ADVISOR_OFFERED_METHOD)),
     acting("advisor."),
+    plumbing(acting(PROJECT_OFFERED_METHOD)),
+    acting("project."),
     acting("agent."),
     acting("blob."),
     acting("board."),

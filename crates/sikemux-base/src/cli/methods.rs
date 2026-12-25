@@ -109,4 +109,8 @@ pub const HARNESS_METHODS: &[&str] = &[
     "sikemux.drive",
     "blob.read",
     "advisor.consult",
+    "project.list",
+    "project.plan",
+    "project.apply",
+    "project.undo",
 ];
