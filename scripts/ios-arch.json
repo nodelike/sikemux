@@ -15,7 +15,7 @@
     "mobile/ios/Sikemux/Chat/Composer/Outbox.swift": 520,
     "mobile/ios/Sikemux/Chat/Composer/ReplyComposer.swift": 420,
     "mobile/ios/Sikemux/Chat/Live.swift": 529,
-    "mobile/ios/Sikemux/Chat/Transcript/Markdown.swift": 1129,
+    "mobile/ios/Sikemux/Chat/Transcript/Markdown.swift": 1118,
     "mobile/ios/Sikemux/Chat/Transcript/MarkdownPicture.swift": 464,
     "mobile/ios/Sikemux/Chat/Transcript/Message.swift": 772,
     "mobile/ios/Sikemux/Chat/Transcript/Notices.swift": 895,
