@@ -1,0 +1,40 @@
+# Plan limits, Claude's accounts in Settings, and the dialog that adds one, each dark then light.
+stage 1440 900
+window 1440 900
+prefer themeId aura-noir
+project storefront line-shop
+core setFaceStyle {"on":false,"pack":"glow","shape":"mixed","motion":false}
+settle 6
+key cmd-w
+wait 1
+chat Vega claude claude-opus-5-5
+title "Move checkout onto payment intents"
+say "hold 600000"
+limits plan-limits.json
+settle 15
+click "Plan limits"
+move 500,300
+settle 2
+click "More accounts"
+move 500,300
+settle 1
+snap add-account-limits-dark
+prefer themeId aura-day
+settle 2
+snap add-account-limits-light
+key escape
+settle 1
+settings Agents
+settle 3
+click "Claude"
+settle 2
+snap add-account-list-light
+prefer themeId aura-noir
+settle 2
+snap add-account-list-dark
+click "Add account"
+settle 2
+snap add-account-dark
+prefer themeId aura-day
+settle 2
+snap add-account-light
