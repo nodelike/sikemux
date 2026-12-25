@@ -442,7 +442,7 @@ impl Workbench {
         let agents: std::collections::BTreeSet<&String> = (desks.strips.keys())
             .chain(desks.items.keys())
             .chain(desks.kinds.keys())
-            .chain(desks.pages.keys())
+            .chain(desks.pages.keys().map(|(_, agent)| agent))
             .collect();
         let item = |item: &DeskItem| match item {
             DeskItem::File(path) => json!({ "file": path }),
@@ -452,7 +452,7 @@ impl Workbench {
             DeskItem::Mod(id) => json!({ "mod": id }),
         };
         let desk = |agent: &String| {
-            let page = desks.pages.get(agent);
+            let page = desks.page(self.window_id, agent);
             let address = page.map(|page| page.address.read(cx));
             let floating = desks
                 .floating
