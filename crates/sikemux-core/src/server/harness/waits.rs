@@ -123,7 +123,7 @@ async fn run_until(core: &Core, request: &HarnessRequest) -> Result<Value, Strin
         };
         set_param(&mut fields, "note", note);
     }
-    Ok(with_fields(&run, fields))
+    Ok(with_fields(core, &run, fields))
 }
 
 /// The last lines a run printed, as plain text.

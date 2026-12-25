@@ -232,6 +232,13 @@ impl Harness {
         read(&mut self.state.locked())
     }
 
+    #[cfg(test)]
+    pub(crate) fn insert_test_run(&self, run: Run) {
+        self.change(|state| {
+            let _ = state.runs.insert(run);
+        });
+    }
+
     /// A task session just spawned. True when its run was stopped before it
     /// got here, so the session must go.
     pub(crate) fn session_started(&self, id: SessionId, task: &TaskSessionInfo) -> bool {
@@ -484,17 +491,23 @@ fn integer(params: &Value, key: &str, fallback: u64, max: u64, min: u64) -> Resu
 }
 
 /// A run as agents see it: clients call its process a task, agents a process.
-fn for_agent(run: &Run) -> Value {
+/// Active Tailscale Serve/Funnel URLs are attached read-only when present.
+pub(crate) fn for_agent(core: &Core, run: &Run) -> Value {
     let mut value = serde_json::to_value(run).unwrap_or_else(|_| json!({}));
     if let Some(object) = value.as_object_mut() {
         object.remove("taskId");
         object.insert("processId".into(), run.task_id.clone().into());
+        if let Some(share) = core.tailscale().share_summary_for(&run.execution_id) {
+            if let Ok(share_val) = serde_json::to_value(share) {
+                object.insert("share".into(), share_val);
+            }
+        }
     }
     value
 }
 
-fn with_fields(run: &Run, fields: Value) -> Value {
-    let mut value = for_agent(run);
+fn with_fields(core: &Core, run: &Run, fields: Value) -> Value {
+    let mut value = for_agent(core, run);
     if let (Some(object), Value::Object(fields)) = (value.as_object_mut(), fields) {
         object.extend(fields);
     }
@@ -775,7 +788,7 @@ async fn dispatch(
             DispatchOutcome::Pending(Box::pin(async move {
                 stop_run(core, &execution_id)
                     .await
-                    .map(|run| with_fields(&run, json!({})))
+                    .map(|run| with_fields(core, &run, json!({})))
             }))
         }
         "events.wait" if super::wait_for::asked(&request.params) => {
@@ -1587,11 +1600,13 @@ async fn process_read(core: &Core, request: &HarnessRequest) -> Result<Value, St
     let query = output_query(params)?;
     let Some(pty_id) = run.pty_id else {
         return Ok(with_fields(
+            core,
             &run,
             json!({ "output": "", "cursor": 0, "end": 0, "hasMore": false, "truncated": false }),
         ));
     };
     Ok(with_fields(
+        core,
         &run,
         page_fields(read_output(core, pty_id, query).await?),
     ))

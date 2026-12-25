@@ -781,6 +781,9 @@ pub(crate) async fn launch(
         }
     }
     if let Some(previous) = previous {
+        core.tailscale()
+            .prepare_restart(core, &previous, execution_id)
+            .await;
         let _ = super::harness::stop_run(core, &previous).await;
     }
     if !task.needs.is_empty() {
@@ -971,11 +974,15 @@ pub(crate) fn runs(core: &Core) -> Vec<RunView> {
         .retain(|id| runs.iter().any(|run| run.execution_id == id));
     let state = core.tasks().state.locked();
     runs.into_iter()
-        .map(|run| RunView {
-            agent_id: run.agent_id.clone(),
-            terminal_key: terminal_key(&run.project, &run.task_id),
-            tests: state.tests.get(&run.execution_id).cloned(),
-            run,
+        .map(|run| {
+            let share = core.tailscale().share_summary_for(&run.execution_id);
+            RunView {
+                agent_id: run.agent_id.clone(),
+                terminal_key: terminal_key(&run.project, &run.task_id),
+                tests: state.tests.get(&run.execution_id).cloned(),
+                share,
+                run,
+            }
         })
         .collect()
 }

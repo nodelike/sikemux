@@ -413,6 +413,12 @@ calls! { core, client, method, params;
         blocking(move || Ok(super::ssh::hosts(&reading))).await?
     },
     "tailscale" = Tailscale: Watch, any_program => super::tailscale::view(&core),
+    "tailscaleShares" = TailscaleShares: Watch, any_program => super::tailscale::shares_view(&core, params.unwrap_or_default()),
+    "tailscaleShareStart" = TailscaleShareStart: Owner => super::tailscale::start_private(&core, params).await?,
+    "tailscaleShareStop" = TailscaleShareStop: Owner => super::tailscale::stop_share(&core, params).await?,
+    "tailscaleFunnelStart" = TailscaleFunnelStart: Owner, counted => super::tailscale::start_funnel(&core, params).await?,
+    "tailscaleFunnelStop" = TailscaleFunnelStop: Owner => super::tailscale::stop_funnel(&core, params).await?,
+    "tailscaleAcknowledgeCertLog" = TailscaleAcknowledgeCertLog: Owner => super::tailscale::acknowledge_cert_log(&core),
     "removeTrigger" = RemoveTrigger: Full => super::triggers::remove(&core, params.trigger),
     "holdTrigger" = HoldTrigger: Full => super::triggers::hold(&core, params),
     "addTrigger" = AddTrigger: Full, counted => super::triggers::add_own(&core, params).await?,
@@ -1410,6 +1416,79 @@ mod tests {
             assert!(
                 rule.only_the_app(setup),
                 "{method} must remain app-only for Peer::Local"
+            );
+        }
+    }
+
+    #[test]
+    fn tailscale_share_and_funnel_mutations_are_human_only_owner_app_only() {
+        let setup = crate::server::access::Setup {
+            signed_in: true,
+            paired: true,
+            app_signed: true,
+        };
+        let peer = Peer::Device {
+            id: "device-a".into(),
+        };
+        let non_owner_full = Some(Standing {
+            access: DeviceAccess::Full,
+            owners: false,
+            signs: true,
+        });
+        let owner_watch = Some(Standing {
+            access: DeviceAccess::Watch,
+            owners: true,
+            signs: true,
+        });
+        let owner_full = Some(Standing {
+            access: DeviceAccess::Full,
+            owners: true,
+            signs: true,
+        });
+
+        // Read-only listing allows Watch + local TUI/CLI read.
+        let read_entry = row("tailscaleShares");
+        let read_rule = crate::server::access::Rule::new(
+            read_entry.needs,
+            read_entry.program,
+            read_entry.signs,
+        );
+        assert!(matches!(read_rule.needs, Needs::Watch));
+        assert!(!read_rule.only_the_app(setup));
+
+        // All share/Funnel mutations require Needs::Owner + App-only (never any_program / agents).
+        for method in [
+            "tailscaleShareStart",
+            "tailscaleShareStop",
+            "tailscaleFunnelStart",
+            "tailscaleFunnelStop",
+            "tailscaleAcknowledgeCertLog",
+        ] {
+            let entry = row(method);
+            let rule = crate::server::access::Rule::new(entry.needs, entry.program, entry.signs);
+            assert!(
+                matches!(rule.needs, Needs::Owner),
+                "{method} must require Needs::Owner"
+            );
+            assert!(
+                rule.only_the_app(setup),
+                "{method} must remain app-only for Peer::Local (human-only gate)"
+            );
+            assert!(
+                permit(&peer, None, rule.needs).is_err(),
+                "{method} must reject unpaired peers"
+            );
+            assert!(
+                permit(&peer, non_owner_full, rule.needs).is_err(),
+                "{method} must reject non-owner peers"
+            );
+            assert!(
+                permit(&peer, owner_watch, rule.needs).is_err(),
+                "{method} must reject watch-only devices"
+            );
+            assert!(
+                permit(&peer, owner_full, rule.needs).is_ok(),
+                "{method} must permit owner full devices"
             );
         }
     }

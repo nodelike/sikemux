@@ -19,12 +19,14 @@ use tokio::net::UnixStream;
 
 const STATUS_PATH: &str = "/localapi/v0/status";
 const WHOIS_PATH_PREFIX: &str = "/localapi/v0/whois?addr=";
+const SERVE_CONFIG_PATH: &str = "/localapi/v0/serve-config";
 // NotifyInitialState (1 << 1): receives initial state and subsequent state/netmap changes
 // without engine traffic spam or deprecated flags.
 const WATCH_BUS_PATH: &str = "/localapi/v0/watch-ipn-bus?mask=2";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_STATUS_BYTES: usize = 16 * 1024 * 1024;
+const MAX_ERROR_BODY_BYTES: usize = 8 * 1024;
 const MAX_CHUNK_LINE_BYTES: usize = 4 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -174,7 +176,7 @@ fn read_file_or_link(path: &Path) -> Option<String> {
 pub(crate) enum LocalApiError {
     Io(std::io::Error),
     Timeout,
-    HttpStatus(u16),
+    HttpStatus { status: u16, body: String },
     Protocol(&'static str),
 }
 
@@ -183,7 +185,10 @@ impl std::fmt::Display for LocalApiError {
         match self {
             Self::Io(err) => write!(f, "io error: {err}"),
             Self::Timeout => f.write_str("request timed out"),
-            Self::HttpStatus(code) => write!(f, "unexpected HTTP status {code}"),
+            Self::HttpStatus { status, body } if !body.trim().is_empty() => {
+                write!(f, "unexpected HTTP status {status}: {}", body.trim())
+            }
+            Self::HttpStatus { status, .. } => write!(f, "unexpected HTTP status {status}"),
             Self::Protocol(msg) => write!(f, "protocol error: {msg}"),
         }
     }
@@ -253,9 +258,15 @@ async fn connect(endpoint: &Endpoint) -> Result<LocalStream, LocalApiError> {
     }
 }
 
-fn build_request(endpoint: &Endpoint, path: &str, close: bool) -> Vec<u8> {
+fn build_request(
+    endpoint: &Endpoint,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+    close: bool,
+) -> Vec<u8> {
     let mut req = format!(
-        "GET {path} HTTP/1.1\r\nHost: local-tailscaled.sock\r\nSec-Tailscale: localapi\r\n"
+        "{method} {path} HTTP/1.1\r\nHost: local-tailscaled.sock\r\nSec-Tailscale: localapi\r\n"
     );
     if let Endpoint::Tcp { password, .. } = endpoint {
         let encoded = base64::engine::general_purpose::STANDARD.encode(format!(":{password}"));
@@ -263,11 +274,19 @@ fn build_request(endpoint: &Endpoint, path: &str, close: bool) -> Vec<u8> {
         req.push_str(&encoded);
         req.push_str("\r\n");
     }
+    if let Some(body) = body {
+        req.push_str("Content-Type: application/json\r\n");
+        req.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
     if close {
         req.push_str("Connection: close\r\n");
     }
     req.push_str("\r\n");
-    req.into_bytes()
+    let mut bytes = req.into_bytes();
+    if let Some(body) = body {
+        bytes.extend_from_slice(body);
+    }
+    bytes
 }
 
 struct ResponseHead {
@@ -402,6 +421,12 @@ async fn read_bounded_body(
     Ok(out)
 }
 
+async fn read_error_body(reader: &mut BufReader<LocalStream>, head: &ResponseHead) -> String {
+    let raw = read_bounded_body(reader, head).await.unwrap_or_default();
+    let slice = raw.get(..MAX_ERROR_BODY_BYTES).unwrap_or(&raw);
+    String::from_utf8_lossy(slice).into_owned()
+}
+
 /// Fetches `/localapi/v0/status` from `endpoint`.
 pub(crate) async fn fetch_status(endpoint: &Endpoint) -> Result<Vec<u8>, LocalApiError> {
     fetch_get(endpoint, STATUS_PATH).await
@@ -427,16 +452,69 @@ pub(crate) async fn fetch_whois(
 async fn fetch_get(endpoint: &Endpoint, path: &str) -> Result<Vec<u8>, LocalApiError> {
     tokio::time::timeout(REQUEST_TIMEOUT, async {
         let mut stream = connect(endpoint).await?;
-        let req = build_request(endpoint, path, true);
+        let req = build_request(endpoint, "GET", path, None, true);
         stream.write_all(&req).await?;
         stream.flush().await?;
 
         let mut reader = BufReader::new(stream);
         let head = read_response_head(&mut reader).await?;
         if head.status != 200 {
-            return Err(LocalApiError::HttpStatus(head.status));
+            let body = read_error_body(&mut reader, &head).await;
+            return Err(LocalApiError::HttpStatus {
+                status: head.status,
+                body,
+            });
         }
         read_bounded_body(&mut reader, &head).await
+    })
+    .await
+    .map_err(|_| LocalApiError::Timeout)?
+}
+
+/// Fetches `/localapi/v0/serve-config` from `endpoint`.
+pub(crate) async fn fetch_serve_config(endpoint: &Endpoint) -> Result<Vec<u8>, LocalApiError> {
+    tokio::time::timeout(REQUEST_TIMEOUT, async {
+        let mut stream = connect(endpoint).await?;
+        let req = build_request(endpoint, "GET", SERVE_CONFIG_PATH, None, true);
+        stream.write_all(&req).await?;
+        stream.flush().await?;
+
+        let mut reader = BufReader::new(stream);
+        let head = read_response_head(&mut reader).await?;
+        if head.status != 200 {
+            let body = read_error_body(&mut reader, &head).await;
+            return Err(LocalApiError::HttpStatus {
+                status: head.status,
+                body,
+            });
+        }
+        read_bounded_body(&mut reader, &head).await
+    })
+    .await
+    .map_err(|_| LocalApiError::Timeout)?
+}
+
+/// Posts a JSON `ipn.ServeConfig` payload to `/localapi/v0/serve-config` on `endpoint`.
+pub(crate) async fn post_serve_config(
+    endpoint: &Endpoint,
+    body: &[u8],
+) -> Result<(), LocalApiError> {
+    tokio::time::timeout(REQUEST_TIMEOUT, async {
+        let mut stream = connect(endpoint).await?;
+        let req = build_request(endpoint, "POST", SERVE_CONFIG_PATH, Some(body), true);
+        stream.write_all(&req).await?;
+        stream.flush().await?;
+
+        let mut reader = BufReader::new(stream);
+        let head = read_response_head(&mut reader).await?;
+        if !(200..300).contains(&head.status) {
+            let err_body = read_error_body(&mut reader, &head).await;
+            return Err(LocalApiError::HttpStatus {
+                status: head.status,
+                body: err_body,
+            });
+        }
+        Ok(())
     })
     .await
     .map_err(|_| LocalApiError::Timeout)?
@@ -458,14 +536,18 @@ pub(crate) struct IpnBusStream {
 pub(crate) async fn open_watch_bus(endpoint: &Endpoint) -> Result<IpnBusStream, LocalApiError> {
     tokio::time::timeout(REQUEST_TIMEOUT, async {
         let mut stream = connect(endpoint).await?;
-        let req = build_request(endpoint, WATCH_BUS_PATH, false);
+        let req = build_request(endpoint, "GET", WATCH_BUS_PATH, None, false);
         stream.write_all(&req).await?;
         stream.flush().await?;
 
         let mut reader = BufReader::new(stream);
         let head = read_response_head(&mut reader).await?;
         if head.status != 200 {
-            return Err(LocalApiError::HttpStatus(head.status));
+            let body = read_error_body(&mut reader, &head).await;
+            return Err(LocalApiError::HttpStatus {
+                status: head.status,
+                body,
+            });
         }
         Ok(IpnBusStream {
             reader,

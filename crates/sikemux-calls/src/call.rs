@@ -203,6 +203,12 @@ crate::calls! {
     "servers.remove" ServersRemove (crate::servers::ServerIdParams) -> ();
     "sshHosts" SshHosts (crate::params::NoParams) -> Vec<crate::ssh::SshHost>;
     "tailscale" Tailscale (crate::params::NoParams) -> sikemux_view::tailscale::TailscaleView;
+    "tailscaleShares" TailscaleShares (Option<crate::tailscale::TailscaleSharesParams>) -> crate::tailscale::TailscaleSharesView;
+    "tailscaleShareStart" TailscaleShareStart (crate::tailscale::TailscaleShareStartParams) -> crate::tailscale::TailscaleShareOutcome;
+    "tailscaleShareStop" TailscaleShareStop (crate::tailscale::TailscaleShareStopParams) -> crate::tailscale::TailscaleShareStopResult;
+    "tailscaleFunnelStart" TailscaleFunnelStart (crate::tailscale::TailscaleFunnelStartParams) -> crate::tailscale::TailscaleShareOutcome;
+    "tailscaleFunnelStop" TailscaleFunnelStop (crate::tailscale::TailscaleFunnelStopParams) -> crate::tailscale::TailscaleShareOutcome;
+    "tailscaleAcknowledgeCertLog" TailscaleAcknowledgeCertLog (crate::params::NoParams) -> sikemux_view::tailscale::TailscaleCapabilities;
     "cancelResume" CancelResume (crate::agent_accounts::ChatAccountsParams) -> ();
     "forgetAgentStatus" ForgetAgentStatus (crate::agent_accounts::Forget) -> ();
     "removeAgentAccount" RemoveAgentAccount (crate::agent_accounts::Removing) -> sikemux_view::agent_accounts::Book;

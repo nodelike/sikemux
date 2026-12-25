@@ -72,7 +72,7 @@ pub(super) async fn inspect(core: &Arc<Core>, request: HarnessRequest) -> Result
             object.insert("note".into(), NO_WINDOW_NOTE.into());
         }
         core.harness().read(|state| {
-            let (runs, older) = listed_runs(&state.runs.list(&project));
+            let (runs, older) = listed_runs(core, &state.runs.list(&project));
             object.insert("runs".into(), runs.into());
             if older > 0 {
                 object.insert(
@@ -91,7 +91,7 @@ pub(super) async fn inspect(core: &Arc<Core>, request: HarnessRequest) -> Result
 
 /// Every live run, and only the latest finished ones, whose commands are clipped:
 /// a project's history of runs grows with every build and test.
-fn listed_runs(runs: &[Run]) -> (Vec<Value>, usize) {
+fn listed_runs(core: &Core, runs: &[Run]) -> (Vec<Value>, usize) {
     let finished = runs.iter().filter(|run| !run.status.is_active()).count();
     let older = finished.saturating_sub(LISTED_FINISHED_RUNS);
     let mut skipped = 0;
@@ -103,7 +103,7 @@ fn listed_runs(runs: &[Run]) -> (Vec<Value>, usize) {
             !skip
         })
         .map(|run| {
-            let mut value = for_agent(run);
+            let mut value = for_agent(core, run);
             if let Some(object) = value.as_object_mut() {
                 object.remove("project");
                 if !run.status.is_active() {

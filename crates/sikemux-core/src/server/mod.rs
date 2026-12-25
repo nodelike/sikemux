@@ -1181,6 +1181,12 @@ pub(crate) async fn run_core(
     for task in background {
         task.abort();
     }
+    within_limit(
+        "tailscale shares",
+        Duration::from_secs(2),
+        core.tailscale().shutdown_cleanup(),
+    )
+    .await;
     flush_parts_within(&core, FLUSH_STOP_LIMIT).await;
     remote::stop_network(&core);
     within_limit("remote access", REMOTE_STOP_LIMIT, remote::stop(&core)).await;
