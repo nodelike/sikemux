@@ -413,8 +413,10 @@ fn candidates(book: &Book, provider: &str) -> Vec<(Profile, Option<usage::Readin
     }
     let signed_in = signed_in(book, provider);
     let chosen = book.chosen(provider);
-    if signed_in.is_empty() || (signed_in.len() == 1 && signed_in[0].id == chosen) {
-        return Vec::new();
+    match signed_in.as_slice() {
+        [] => return Vec::new(),
+        [only] if only.id == chosen => return Vec::new(),
+        _ => {}
     }
     (signed_in.into_iter())
         .map(|profile| {
