@@ -130,6 +130,7 @@ pub fn bar(bench: &Workbench, window: &Window, cx: &mut Context<Workbench>) -> i
                     bar.child(div().w(px(80.)).flex_none())
                 })
                 .child(div().occlude().child(crate::visits::arrows(bench, cx)))
+                .children(crate::fronts::scope_pill(bench, cx))
                 .child(div().flex_1())
                 .child(
                     div()
@@ -946,7 +947,7 @@ mod tests {
         let (asks, asked) = mpsc::unbounded_channel();
         let link = Link {
             updates: from_core,
-            asks,
+            asks: asks.into(),
         };
         (link, updates, asked)
     }

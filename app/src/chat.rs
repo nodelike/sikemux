@@ -38,7 +38,6 @@ use sikemux_view::layout::PaneKind;
 use sikemux_view::questions::{AgentQuestion, QuestionState};
 use sikemux_view::workspace::{ConfigPicker, WorkspaceAgent};
 use sikemux_wire::protocol::{AgentStatus, ChatContext, ChatMark, PermissionMode};
-use tokio::sync::mpsc::UnboundedSender;
 
 use crate::agents::rows::AgentRow;
 use crate::agents::setup::Installing;
@@ -236,6 +235,14 @@ pub struct Chats {
     pub(crate) replies: HashMap<String, Composing>,
     pub(crate) pictures_for_new_chat: Option<Vec<attach::Made>>,
     pub(crate) resting: Option<(Vec<String>, gpui_kit::Task<()>)>,
+}
+
+impl Chats {
+    /// Whether what `agent`'s chat streams belongs in this window.
+    pub(crate) fn hears(&self, agent: &str) -> bool {
+        (self.open.get(agent)).is_some_and(|chat| !chat.resting)
+            || (self.arriving.as_ref()).is_some_and(|(arriving, _)| arriving == agent)
+    }
 }
 
 pub struct Chat {

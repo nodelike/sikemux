@@ -15,9 +15,7 @@ use sikemux_calls::params::NoParams;
 use sikemux_view::prefs::UpdateChannel;
 use sikemux_view::updates::{UpdateOutcomeState, UpdateState, UpdateStatus};
 
-use tokio::sync::mpsc::UnboundedSender;
-
-use crate::core::{Ask, Target};
+use crate::core::{Asks, Target};
 use crate::icons::Icon;
 use crate::screens::experience;
 use crate::screens::whats_new::RELEASES;
@@ -204,7 +202,7 @@ pub(crate) fn restart_launcher() -> Option<PathBuf> {
 /// Starts the app again on the update in place. On Windows the core only fetched the release's
 /// installer, which the Sikemux service runs: it replaces the app and the core and opens the app
 /// again, so this hands over to it through the core.
-pub(crate) fn restart_into_update(asks: &UnboundedSender<Ask>, cx: &mut App) {
+pub(crate) fn restart_into_update(asks: &Asks, cx: &mut App) {
     if RESTARTING.swap(true, Ordering::SeqCst) {
         return;
     }
@@ -237,7 +235,7 @@ pub(crate) fn restart_into_update(asks: &UnboundedSender<Ask>, cx: &mut App) {
 
 /// Restarts into the installed update once the person's keys have rested, so the windows never
 /// close under a word being typed.
-pub(crate) fn restart_when_keys_rest(asks: UnboundedSender<Ask>, cx: &mut App) {
+pub(crate) fn restart_when_keys_rest(asks: Asks, cx: &mut App) {
     if WAITING_FOR_KEYS_REST.swap(true, Ordering::SeqCst) {
         return;
     }
@@ -565,7 +563,9 @@ pub fn rail_chip(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyEl
                     version = version,
                     own = own
                 ),
-                t!("It restarts once you leave the keys for 10 minutes; terminals and chats carry over.")
+                t!(
+                    "It restarts once you leave the keys for 10 minutes; terminals and chats carry over."
+                )
             );
             let chip =
                 ui::Button::new("rail-update", t!("Restart to update"), ui::Variant::Primary)

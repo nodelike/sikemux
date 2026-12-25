@@ -15,6 +15,7 @@ use crate::agents::rows::AgentRow;
 use crate::core::Target;
 use crate::hosts::Place;
 use crate::icons::Icon;
+use crate::store::SharedStore;
 use crate::toast;
 use crate::ui;
 use crate::workbench::Workbench;
@@ -358,6 +359,21 @@ impl AgentMenu {
                     .icon(Icon::User)
                     .on_click(move |_, _, cx| {
                         let _ = bench.update(cx, |bench, cx| bench.open_buddy_picker(&picked, cx));
+                    }),
+            );
+        }
+        if record.is_some() && self.elsewhere.is_none() && asked == Place::This {
+            let open = (cx.global::<SharedStore>().0.read(cx).windows)
+                .showing(&id, window.window_handle().window_id())
+                .is_some();
+            let (bench, shown, place) = (self.bench.clone(), id.clone(), asked.clone());
+            popup = popup.item(
+                PopupMenuItem::new(crate::fronts::window_choice(open))
+                    .icon(Icon::Window)
+                    .on_click(move |_, window, cx| {
+                        let _ = bench.update(cx, |bench, cx| {
+                            bench.open_agent_window(&shown, place.clone(), window, cx)
+                        });
                     }),
             );
         }

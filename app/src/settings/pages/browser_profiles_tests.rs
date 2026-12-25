@@ -58,7 +58,7 @@ fn clicking_new_profile_opens_modal_and_creates_without_panicking(cx: &mut TestA
     let (asks, mut asked) = mpsc::unbounded_channel();
     let link = Link {
         updates: from_core,
-        asks,
+        asks: asks.into(),
     };
     let mut profiles = vec![
         default_profile(),
@@ -187,7 +187,7 @@ fn modal_space_prefill_submits_and_assigns_without_duplicating(cx: &mut TestAppC
     let (asks, mut asked) = mpsc::unbounded_channel();
     let link = Link {
         updates: from_core,
-        asks,
+        asks: asks.into(),
     };
     let mut profiles = vec![default_profile()];
     let mut bench_handle = None;

@@ -14,9 +14,10 @@ use sikemux_wire::protocol::CallId;
 use tokio::sync::mpsc;
 
 use crate::battery::Battery;
-use crate::core::{Ask, Link, Target, Update};
+use crate::core::{Ask, Asks, Link, Target, Update};
 use crate::hosts::{HostChoice, Place};
 use crate::reads::Read;
+use crate::visits::Visit;
 use crate::workbench::{Strip, Workbench};
 
 /// The decoded pictures, with their textures, kept loaded once off screen: about twenty
@@ -35,15 +36,6 @@ pub enum WindowScope {
     Project(String),
 }
 
-/// Remembers a structural tab creation started in one window so only that window focuses the
-/// new tab when Core broadcasts the updated layout.
-#[allow(dead_code)]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct PendingFocus {
-    pub strip: Strip,
-    pub known_tabs: HashSet<String>,
-}
-
 /// Per-window navigation state decoupled from Core's shared `Layout` so windows can view
 /// different hosts, projects, and tabs without yanking one another.
 #[derive(Clone, Debug, Default)]
@@ -52,8 +44,6 @@ pub struct LocalFront {
     pub active_project: Option<String>,
     pub terminals_in_front: Option<bool>,
     pub active_tabs: HashMap<Strip, String>,
-    #[allow(dead_code)]
-    pub(crate) pending_focus: Option<PendingFocus>,
 }
 
 /// Metadata tracked for each open GPUI window.
@@ -66,6 +56,10 @@ pub struct WindowEntry {
     pub visible: bool,
     pub last_focused: Instant,
     pub on_screen: Vec<String>,
+    /// The tab live in this window; every other window showing it draws a card in its place.
+    pub(crate) stage: Option<Visit>,
+    /// Where this window comes in the order the windows opened.
+    opened: u64,
 }
 
 /// Registry of every open `Workbench` window, its scope, focus recency, and visible agents.
@@ -73,6 +67,7 @@ pub struct WindowEntry {
 pub struct WindowRegistry {
     entries: HashMap<WindowId, WindowEntry>,
     primary: Option<WindowId>,
+    next_opened: u64,
 }
 
 impl WindowRegistry {
@@ -90,6 +85,7 @@ impl WindowRegistry {
         if is_primary || self.primary.is_none() {
             self.primary = Some(window_id);
         }
+        self.next_opened += 1;
         self.entries.insert(
             window_id,
             WindowEntry {
@@ -101,6 +97,8 @@ impl WindowRegistry {
                 visible,
                 last_focused: Instant::now(),
                 on_screen: Vec::new(),
+                stage: None,
+                opened: self.next_opened,
             },
         );
     }
@@ -128,6 +126,16 @@ impl WindowRegistry {
             if active {
                 entry.last_focused = Instant::now();
             }
+        }
+    }
+
+    /// Counts `window_id` as the one the person is in, ahead of the system saying so.
+    pub(crate) fn came_forward(&mut self, window_id: WindowId) {
+        for (id, entry) in &mut self.entries {
+            entry.active &= *id == window_id;
+        }
+        if let Some(entry) = self.entries.get_mut(&window_id) {
+            entry.last_focused = Instant::now();
         }
     }
 
@@ -188,10 +196,59 @@ impl WindowRegistry {
             .is_some_and(|(id, _, _)| id == window_id)
     }
 
+    /// Every open window, in the order they opened.
+    pub(crate) fn listed(&self) -> Vec<(WindowId, &WindowEntry)> {
+        let mut listed: Vec<_> = (self.entries.iter())
+            .map(|(id, entry)| (*id, entry))
+            .collect();
+        listed.sort_by_key(|(_, entry)| (!entry.is_primary, entry.opened));
+        listed
+    }
+
+    /// Every open window, the one the person is in or was in last first.
+    pub(crate) fn latest_first(&self) -> Vec<(WindowId, &WindowEntry)> {
+        let mut latest: Vec<_> = (self.entries.iter())
+            .map(|(id, entry)| (*id, entry))
+            .collect();
+        latest.sort_by_key(|(_, entry)| std::cmp::Reverse((entry.active, entry.last_focused)));
+        latest
+    }
+
+    pub(crate) fn entry(&self, window_id: WindowId) -> Option<&WindowEntry> {
+        self.entries.get(&window_id)
+    }
+
+    pub(crate) fn entry_mut(&mut self, window_id: WindowId) -> Option<&mut WindowEntry> {
+        self.entries.get_mut(&window_id)
+    }
+
+    /// The window other than `except` where `visit` is live.
+    pub(crate) fn holder(&self, visit: &Visit, except: WindowId) -> Option<WindowId> {
+        (self.entries.iter())
+            .find(|(id, entry)| **id != except && entry.stage.as_ref() == Some(visit))
+            .map(|(id, _)| *id)
+    }
+
+    /// The window other than `except` showing `agent`'s chat or desk.
+    pub(crate) fn showing(&self, agent: &str, except: WindowId) -> Option<WindowId> {
+        (self.entries.iter())
+            .find(|(id, entry)| {
+                **id != except && entry.on_screen.iter().any(|shown| shown == agent)
+            })
+            .map(|(id, _)| *id)
+    }
+
+    /// The window other than `except` pinned to exactly `scope`.
+    pub(crate) fn scoped_to(&self, scope: &WindowScope, except: WindowId) -> Option<WindowId> {
+        (self.entries.iter())
+            .find(|(id, entry)| **id != except && entry.scope == *scope)
+            .map(|(id, _)| *id)
+    }
+
     pub fn all_benches(&self) -> Vec<(WindowId, WeakEntity<Workbench>)> {
-        self.entries
-            .iter()
-            .map(|(id, entry)| (*id, entry.bench.clone()))
+        self.listed()
+            .into_iter()
+            .map(|(id, entry)| (id, entry.bench.clone()))
             .collect()
     }
 
@@ -202,7 +259,7 @@ impl WindowRegistry {
             .collect()
     }
 
-    /// Returns secondary windows pinned to a space or project that no longer exists.
+    /// Returns windows pinned to a space or project that no longer exists.
     pub fn stale_scoped_windows(
         &self,
         workspace: &sikemux_view::workspace::Workspace,
@@ -213,9 +270,6 @@ impl WindowRegistry {
         self.entries
             .iter()
             .filter_map(|(id, entry)| {
-                if entry.is_primary {
-                    return None;
-                }
                 let stale = match &entry.scope {
                     WindowScope::All => false,
                     WindowScope::Space(space_id) => {
@@ -339,7 +393,7 @@ impl sikemux_desktop::Host for DesktopHost {
 /// Single shared process-global store holding the core link, shared engines, window registry,
 /// and process-wide notification/badge/on-screen state.
 pub struct AppStore {
-    pub asks: mpsc::UnboundedSender<Ask>,
+    pub asks: Asks,
     pub windows: WindowRegistry,
     pub connection: crate::boot::Connection,
     pub voice: Entity<crate::voice::Dictation>,
@@ -360,6 +414,8 @@ pub struct AppStore {
     pub usage_wanted: bool,
     pub battery: Option<Battery>,
     pub preferences: Option<Preferences>,
+    /// What windows lately asked the core to bring forward to match them, until it does.
+    pub(crate) pushes: Vec<(WindowId, crate::fronts::Pushed, Instant)>,
     on_screen_published: Option<(Vec<String>, bool)>,
     registered_window: bool,
 }
@@ -409,6 +465,7 @@ impl AppStore {
             unavailable: None,
             app_key: String::new(),
             badge: 0,
+            pushes: Vec::new(),
             kept_running_told: false,
             open_waits: Vec::new(),
             skills_offered: HashSet::new(),
@@ -666,7 +723,14 @@ fn dispatch_update(store: &Entity<AppStore>, update: Update, cx: &mut App) {
         }
         Update::FocusAgent(agent) => {
             cx.activate(true);
-            let target = store.read(cx).route_target(None, None, Some(&agent));
+            let target = store.update(cx, |store, _| {
+                let shown = (store.windows.latest_first().into_iter())
+                    .find(|(_, entry)| entry.on_screen.contains(&agent))
+                    .map(|(id, entry)| (id, entry.handle, entry.bench.clone()));
+                let target = shown.or_else(|| store.route_target(None, None, Some(&agent)))?;
+                store.windows.came_forward(target.0);
+                Some(target)
+            });
             if let Some((_, handle, bench)) = target {
                 let _ = handle.update(cx, |_, window, _| window.activate_window());
                 let _ = bench.update(cx, |bench, cx| bench.open_agent(&agent, cx));
@@ -723,8 +787,9 @@ fn dispatch_update(store: &Entity<AppStore>, update: Update, cx: &mut App) {
         Update::View(place, view) => {
             let view = Arc::new(*view);
             let here = place == Place::This;
-            let (benches, kept_target, stale_windows) = store.update(cx, |store, _| {
-                store.views.insert(place.clone(), Arc::clone(&view));
+            crate::fronts::hold(store, cx);
+            let (was, benches, kept_target, stale_windows) = store.update(cx, |store, _| {
+                let was = store.views.insert(place.clone(), Arc::clone(&view));
                 let (kept_target, stale_windows) = if here {
                     store.settle_open_waits();
                     crate::notifications::badge_in_store(store, &view);
@@ -737,11 +802,21 @@ fn dispatch_update(store: &Entity<AppStore>, update: Update, cx: &mut App) {
                 } else {
                     (None, Vec::new())
                 };
-                (store.windows.all_benches(), kept_target, stale_windows)
+                (was, store.windows.all_benches(), kept_target, stale_windows)
             });
-            for (wid, handle) in stale_windows {
-                crate::windows::close_cleanup(store, wid, cx);
-                let _ = handle.update(cx, |_, window, _| window.remove_window());
+            for (window_id, handle) in stale_windows {
+                if !store.read(cx).is_primary(window_id) {
+                    crate::windows::close(store, window_id, handle, cx);
+                    continue;
+                }
+                let bench =
+                    (store.read(cx).windows.entry(window_id)).map(|open| open.bench.clone());
+                if let Some(bench) = bench {
+                    let _ = bench.update(cx, |bench, cx| bench.set_scope(WindowScope::All, cx));
+                }
+            }
+            if let Some(was) = was {
+                crate::fronts::follow(store, &place, &was, &view, cx);
             }
             for (_, bench) in benches {
                 let _ = bench.update(cx, |bench, cx| {
@@ -752,6 +827,30 @@ fn dispatch_update(store: &Entity<AppStore>, update: Update, cx: &mut App) {
                 let _ = bench.update(cx, |bench, cx| {
                     crate::notifications::kept_running_in_store(store, bench, cx);
                 });
+            }
+        }
+        Update::ForWindow(window, update) => {
+            let bench = (store.read(cx).windows.all_benches().into_iter())
+                .find(|(id, _)| id.as_u64() == window)
+                .map(|(_, bench)| bench);
+            if let Some(bench) = bench {
+                let _ = bench.update(cx, |bench, cx| bench.apply(*update, cx));
+            }
+        }
+        update @ (Update::Chat(..) | Update::Terminal(..)) => {
+            let latest: Vec<_> = (store.read(cx).windows.latest_first().into_iter())
+                .filter_map(|(_, entry)| entry.bench.upgrade())
+                .collect();
+            let hears = |bench: &Entity<Workbench>| match &update {
+                Update::Chat(agent, _) => bench.read(cx).chats.hears(agent),
+                Update::Terminal(place, session, _) => {
+                    bench.read(cx).terminals.has(place, *session)
+                }
+                _ => false,
+            };
+            let to = latest.iter().find(|bench| hears(bench)).or(latest.first());
+            if let Some(bench) = to.cloned() {
+                bench.update(cx, |bench, cx| bench.apply(update, cx));
             }
         }
         other => {
@@ -849,6 +948,7 @@ fn clone_update(update: &Update) -> Option<Update> {
         | Update::FocusAgent(_)
         | Update::AccountDevice { .. }
         | Update::Network(_)
-        | Update::WindowCall(_, _) => None,
+        | Update::WindowCall(_, _)
+        | Update::ForWindow(_, _) => None,
     }
 }

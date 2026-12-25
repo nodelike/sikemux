@@ -25,10 +25,9 @@ use sikemux_view::device::DeviceView;
 use sikemux_view::prefs::Preferences;
 use sikemux_view::workspace::{LauncherInfo, ProjectInfo};
 use sikemux_wire::protocol::RemoteStatus;
-use tokio::sync::mpsc;
 
 use crate::battery::Battery;
-use crate::core::{Ask, Link, Target};
+use crate::core::{Asks, Link, Target};
 use crate::files::FileTree;
 use crate::hosts::Place;
 use crate::motion;
@@ -64,6 +63,12 @@ pub struct Workbench {
     pub is_primary: bool,
     pub scope: crate::store::WindowScope,
     pub local_front: crate::store::LocalFront,
+    /// The window the tab in front is live in, when that is not this one.
+    pub(crate) stage_elsewhere: Option<WindowId>,
+    /// Until this window has first shown a tab.
+    pub(crate) fresh: bool,
+    /// What the system last heard this window is called.
+    pub(crate) titled: String,
     pub(crate) project_actions: Vec<(String, String, String)>,
     pub connection: crate::boot::Connection,
     pub reads: Reads,
@@ -163,7 +168,7 @@ pub struct Workbench {
     pub filter: Option<crate::pickers::recent::Filter>,
     /// The front project's saved chats paged or searched to beyond the recent ones.
     pub older: Option<crate::pickers::recent::OlderChats>,
-    pub asks: mpsc::UnboundedSender<Ask>,
+    pub asks: Asks,
     pub terminals: terminal::Terminals,
     pub editors: Entity<crate::editor::Editors>,
     /// The pages of the mods on the desks of the host in front, by mod.
@@ -256,11 +261,7 @@ impl Workbench {
         cx.defer_in(window, |bench, _, cx| crate::accounts::read(bench, cx));
         let store_for_close = store.clone();
         window.on_window_should_close(cx, move |window, cx| {
-            let close_secondary = {
-                let store = store_for_close.read(cx);
-                !store.is_primary(window_id) && store.windows.len() > 1
-            };
-            if close_secondary {
+            if store_for_close.read(cx).windows.len() > 1 {
                 crate::windows::close_cleanup(&store_for_close, window_id, cx);
                 return true;
             }
@@ -320,7 +321,7 @@ impl Workbench {
             battery,
             connection,
             preferences,
-            mut feeds,
+            feeds,
         ) = {
             let s = store.read(cx);
             let mut feeds = crate::hosts::Feeds::default();
@@ -333,7 +334,7 @@ impl Workbench {
                 }
             }
             (
-                s.asks.clone(),
+                s.asks.of_window(window_id.as_u64()),
                 s.voice.clone(),
                 s.live_call.clone(),
                 s.sims.clone(),
@@ -347,7 +348,6 @@ impl Workbench {
                 feeds,
             )
         };
-        let _ = &mut feeds;
         let bench_weak = cx.weak_entity();
         let live_call_overlay = cx.new(|cx| {
             crate::voice::call::LiveCallOverlay::new(
@@ -375,6 +375,7 @@ impl Workbench {
                 });
                 match active {
                     true => {
+                        bench.push_front(cx);
                         crate::accounts::check_on_return(bench, cx);
                         crate::store::AppStore::sync_project_action_keys(bench, cx);
                     }
@@ -422,7 +423,8 @@ impl Workbench {
             })
             .detach();
         }
-        let rails = crate::rail::Rails::new(cx);
+        let mut rails = crate::rail::Rails::new(cx);
+        rails.side_open = !matches!(scope, crate::store::WindowScope::Project(_));
         for edge in [crate::rail::Rail::Side, crate::rail::Rail::Agents] {
             cx.on_blur(&rails.keyed(edge).focus, window, move |bench, _, cx| {
                 bench.redraw_rail(edge, cx)
@@ -436,11 +438,16 @@ impl Workbench {
         };
         let local_front = match &scope {
             crate::store::WindowScope::Project(id) => crate::store::LocalFront {
+                chosen_host: Some(crate::hosts::HostChoice::This),
                 active_project: Some(id.clone()),
                 terminals_in_front: Some(false),
                 ..Default::default()
             },
-            _ => crate::store::LocalFront::default(),
+            crate::store::WindowScope::Space(_) => crate::store::LocalFront {
+                chosen_host: Some(crate::hosts::HostChoice::This),
+                ..Default::default()
+            },
+            crate::store::WindowScope::All => crate::store::LocalFront::default(),
         };
         let weak = cx.weak_entity();
         store.update(cx, |store, _| {
@@ -460,6 +467,9 @@ impl Workbench {
             is_primary,
             scope,
             local_front,
+            stage_elsewhere: None,
+            fresh: true,
+            titled: String::new(),
             project_actions: Vec::new(),
             connection,
             reads: Reads::default(),
@@ -625,11 +635,16 @@ impl Workbench {
     /// Makes what the tab in front needs before it is drawn, which takes a window: its composer
     /// and the hint in it, its pane, its mods' panes and its desk, then who waits for the keys.
     fn settle_front(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.compose(window, cx);
+        let here = self.stage_elsewhere.is_none();
+        if here {
+            self.compose(window, cx);
+        }
         self.follow_question_drafts(window, cx);
-        self.hint(window, cx);
-        self.make_front_pane(window, cx);
-        self.mod_panes(cx);
+        if here {
+            self.hint(window, cx);
+            self.make_front_pane(window, cx);
+            self.mod_panes(cx);
+        }
         crate::desk::prepare(self, window, cx);
         self.settle_takes_keys();
     }
@@ -875,7 +890,7 @@ impl Workbench {
 
     /// Tells this host's core which of its agents the person is looking at, deduplicated across
     /// all open windows in [`crate::store::AppStore`].
-    fn publish_on_screen(&mut self, cx: &mut App) {
+    pub(crate) fn publish_on_screen(&mut self, cx: &mut App) {
         let agent_ids = match self.place() {
             Place::This => self.ids_on_stage(),
             Place::Account(_) => Vec::new(),

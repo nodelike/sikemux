@@ -61,6 +61,7 @@
 //!   prefer KEY [VALUE]          sets a preference, VALUE as JSON or else as text, or puts
 //!                               back the world's; $projects stands for the projects' folder
 //!   settle S                    lets the core and the window catch up, unfilmed
+//!   use-window N                goes on in the Nth window open, 1 being the first
 //!   hold S                      gives the core S real seconds with the film's time stopped, so
 //!                               an answer that takes a round trip lands between two frames
 //!   record                      starts filming; the steps before it play unseen

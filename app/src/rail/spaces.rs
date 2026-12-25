@@ -7,6 +7,7 @@ use gpui_kit::{
 use sikemux_wire::protocol::{AgentGroup, AgentStatus};
 
 use crate::icons::Icon;
+use crate::store::WindowScope;
 use crate::theme::{Tokens, SPACE_1};
 use crate::ui::{self, IconButton, Row};
 use crate::workbench::{Strip, Workbench};
@@ -19,9 +20,12 @@ pub(crate) fn workspace_menu(
     cx: &mut Context<Workbench>,
 ) -> Option<impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static> {
     let known = (bench.this_view()?.workspace.spaces.iter()).find(|known| known.id == space)?;
+    let scope = WindowScope::Space(known.id.clone());
+    let offered = bench.scope != scope;
+    let open = bench.window_on(&scope, cx).is_some();
     let (bench, space) = (cx.entity(), known.id.clone());
     Some(
-        move |popup: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
+        move |mut popup: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
             let item = |label: &'static str,
                     icon: Icon,
                     act: fn(&mut Workbench, String, &mut Window, &mut Context<Workbench>)| {
@@ -32,7 +36,7 @@ pub(crate) fn workspace_menu(
                     bench.update(cx, |bench, cx| act(bench, space.clone(), window, cx));
                 })
         };
-            popup
+            popup = popup
                 .item(item(
                     t!("Open @Chief"),
                     Icon::Agent,
@@ -42,15 +46,23 @@ pub(crate) fn workspace_menu(
                     t!("Workspace Playbook"),
                     Icon::Home,
                     |bench, space, _, cx| bench.open_space_playbook(&space, cx),
-                ))
-                .separator()
-                .item(item(
-                    t!("Workspace Settings…"),
-                    Icon::Settings,
+                ));
+            if offered {
+                popup = popup.item(item(
+                    crate::fronts::window_choice(open),
+                    Icon::Window,
                     |bench, space, window, cx| {
-                        crate::settings::show_workspace(bench, Some(space), window, cx)
+                        bench.open_scoped(WindowScope::Space(space), window, cx)
                     },
-                ))
+                ));
+            }
+            popup.separator().item(item(
+                t!("Workspace Settings…"),
+                Icon::Settings,
+                |bench, space, window, cx| {
+                    crate::settings::show_workspace(bench, Some(space), window, cx)
+                },
+            ))
         },
     )
 }

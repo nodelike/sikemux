@@ -34,6 +34,7 @@ mod editor;
 mod faces;
 mod file_icons;
 mod files;
+mod fronts;
 mod git;
 mod handover;
 mod hang_watch;

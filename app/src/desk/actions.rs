@@ -1659,7 +1659,8 @@ fn shut_desks_restored_empty(
 
 /// Makes the page areas and address bars of the desks the tab in front shows.
 pub fn prepare(bench: &mut Workbench, window: &mut Window, cx: &mut Context<Workbench>) {
-    let agents: Vec<String> = bench.tab().map_or_else(Vec::new, |tab| {
+    let live = bench.tab().filter(|_| bench.stage_elsewhere.is_none());
+    let agents: Vec<String> = live.map_or_else(Vec::new, |tab| {
         crate::panes::views(&tab.pane)
             .filter(|view| view.kind == PaneKind::Desk)
             .map(|view| view.target.clone())

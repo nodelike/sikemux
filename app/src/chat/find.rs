@@ -826,7 +826,7 @@ mod tests {
         let (asks, mut asked) = mpsc::unbounded_channel();
         let link = Link {
             updates: from_core,
-            asks,
+            asks: asks.into(),
         };
         let mut made = None;
         let (_, window) = cx.add_window_view(|window, cx| {

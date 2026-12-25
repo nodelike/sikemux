@@ -24,6 +24,7 @@ pub(crate) use spaces::workspace_menu;
 
 use crate::hosts::HostChoice;
 use crate::icons::Icon;
+use crate::store::WindowScope;
 use crate::theme::{SPACE_0, SPACE_2H, SPACE_4};
 use crate::ui::keyed::{self, KeyedRows};
 use crate::ui::{self, Clicks, Group, IconButton};
@@ -355,6 +356,9 @@ fn pager_dots(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<impl Int
 impl Workbench {
     /// The workspaces the side rail pages through: every project first, then each workspace.
     pub(crate) fn workspace_order(&self) -> Vec<Option<String>> {
+        if let WindowScope::Space(only) = &self.scope {
+            return vec![Some(only.clone())];
+        }
         let spaces = self
             .this_view()
             .map_or(&[][..], |view| view.workspace.spaces.as_slice());
@@ -368,6 +372,12 @@ impl Workbench {
         let spaces = self
             .this_view()
             .map_or(&[][..], |view| view.workspace.spaces.as_slice());
+        if let WindowScope::Space(only) = &self.scope {
+            return (spaces.iter())
+                .filter(|space| space.id == *only)
+                .map(|space| space.name.clone().into())
+                .collect();
+        }
         std::iter::once(t!("All workspaces").into())
             .chain(spaces.iter().map(|space| space.name.clone().into()))
             .collect()
@@ -592,12 +602,21 @@ impl Workbench {
 
     /// Takes the rails as the person last left them, from the core's preferences.
     pub(crate) fn follow_rails(&mut self, preferences: &Preferences) {
+        let side_open = self.rails.side_open;
         self.rails.follow(preferences);
+        if self.keeps_own_rail() {
+            self.rails.side_open = side_open;
+        }
         self.recent_commands = preferences
             .recent_command_keys
             .iter()
             .map(|key| SharedString::from(key.clone()))
             .collect();
+    }
+
+    /// A project's own window opens and closes its project rail by itself, starting closed.
+    fn keeps_own_rail(&self) -> bool {
+        matches!(self.scope, WindowScope::Project(_))
     }
 
     /// Keeps the rails and the commands run lately in the core's preferences once changes
@@ -643,6 +662,9 @@ impl Workbench {
         ];
         let kept = self.preferences.as_ref();
         for change in now {
+            if self.keeps_own_rail() && matches!(change, PreferenceChange::SideRailOpen(_)) {
+                continue;
+            }
             if !kept.is_some_and(|kept| change.is_in(kept)) {
                 crate::settings::set(self, change);
             }

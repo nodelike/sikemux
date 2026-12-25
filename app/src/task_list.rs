@@ -18,9 +18,8 @@ use sikemux_view::task_list::{
     AskingOff, ProjectTasks, SharedBy, TaskOf, TaskRow, TaskSection, TeammateAsk, TeammateAsks,
 };
 use sikemux_view::teammates::{Teammate, TeammateTrust, TeammateTrustState};
-use tokio::sync::mpsc::UnboundedSender;
 
-use crate::core::{Ask, Target};
+use crate::core::{Asks, Target};
 use crate::icons::Icon;
 use crate::picture::{Picture, Remote};
 use crate::reads::Read;
@@ -714,12 +713,7 @@ pub(crate) fn teammate_pill(
 }
 
 /// A person's picture, or their initials when they have none.
-pub(crate) fn face(
-    person: &Teammate,
-    size: f32,
-    asks: &UnboundedSender<Ask>,
-    cx: &App,
-) -> AnyElement {
+pub(crate) fn face(person: &Teammate, size: f32, asks: &Asks, cx: &App) -> AnyElement {
     match &person.picture {
         Some(url) => ui::photo(
             Picture::Remote(Remote::new(url.clone(), asks.clone())).source_at(px(size)),

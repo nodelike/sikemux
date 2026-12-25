@@ -1574,7 +1574,7 @@ mod tests {
         let (asks, _asked) = mpsc::unbounded_channel();
         let link = Link {
             updates: from_core,
-            asks,
+            asks: asks.into(),
         };
 
         let mut bench_handle = None;

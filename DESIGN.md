@@ -22,6 +22,11 @@ made for other apps.
 - Picker rows stay one line.
 - There are no tabs over the workbench. The top bar is 36 tall: the window buttons, back and
   forward, open space that drags the window, and the status chips. The rail says what is open.
+- A tab is live in one window at a time. The others show a quiet card in its place: a window icon,
+  "Open in another window", the tab's name, then Bring here and Focus window. A chat or project
+  live in another window wears a small grey window icon on its rail row.
+- A window opened on one project or workspace names it in a small chip after back and forward,
+  whose ✕ shows everything again. With one plain window none of this is drawn.
 - A chat's header is 44 tall: its title and `@handle`, then Share, `⋯` and Desk, the same
   in a split. The title opens the recent chats and leads with the project only when both
   rails are shut; it gives way first, then the handle, never the buttons. Everything about the

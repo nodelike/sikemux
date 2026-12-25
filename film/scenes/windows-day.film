@@ -1,0 +1,45 @@
+# Several windows on the light theme: the same steps as windows.film.
+stage 1440 900
+window 1440 900
+prefer themeId aura-day
+project storefront line-shop
+chat Flint
+title "Fix the rounding in cart totals"
+chat Otter
+title "Check the refund totals"
+project marketing shop-site
+chat Cleo
+title "Search results page"
+settle 6
+snap windows-day-one
+rclick 80,176
+settle 2
+snap windows-day-project-menu
+click "Open in New Window"
+settle 4
+use-window 2
+settle 3
+snap windows-day-project
+use-window 1
+settle 2
+snap windows-day-card
+rclick 1220,214
+settle 2
+snap windows-day-chat-menu
+key escape
+settle 1
+click "Bring here"
+settle 3
+snap windows-day-brought
+use-window 2
+settle 2
+snap windows-day-project-card
+click "Show all projects in this window"
+settle 2
+snap windows-day-shown-all
+use-window 1
+key cmd-alt-n
+settle 4
+use-window 3
+settle 3
+snap windows-day-new

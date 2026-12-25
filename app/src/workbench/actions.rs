@@ -6,12 +6,13 @@
 use gpui_kit::{App, Context, Div, InteractiveElement, Stateful, Window};
 use sikemux_calls::call;
 use sikemux_view::layout::SplitDir;
-use tokio::sync::mpsc;
 
 use super::Workbench;
-use crate::core::Ask;
+use crate::core::{Ask, Asks};
 use crate::keymap::{Minimize, RunProjectAction, ToggleFullScreen, Zoom};
 use crate::panes::Towards;
+use crate::store::WindowScope;
+use crate::windows::Start;
 use sikemux_calls::params::NoParams;
 
 /// A command's id, made only by its row below, so naming a command that is not there does not
@@ -133,6 +134,17 @@ commands! {
     PreviousPlace = "session.previous" acts |bench, window, cx| bench.step_place(-1, window, cx);
     OpenCommands = "palette.commands" (OverModals) acts |bench, window, cx| {
         bench.toggle_commands(window, cx)
+    };
+    /// Another window over the same projects and agents.
+    NewWindow = "window.new" acts |_, window, cx| {
+        crate::windows::open_beside(window, WindowScope::All, Start::Free, cx)
+    };
+    CloseWindow = "window.close" acts |bench, window, cx| bench.close_window(window, cx);
+    OpenSpaceWindow = "window.openSpace" acts |bench, window, cx| {
+        bench.toggle_space_windows(window, cx)
+    };
+    OpenProjectWindow = "window.openProject" acts |bench, window, cx| {
+        bench.toggle_project_windows(window, cx)
     };
     ChooseAgent = "agent.choose" acts |bench, window, cx| bench.toggle_agent_palette(window, cx);
     OpenProject = "project.open" acts |bench, window, cx| {
@@ -276,7 +288,7 @@ pub(super) fn listen_others(shell: Stateful<Div>, cx: &Context<Workbench>) -> St
 }
 
 /// Sets up what each part of the app binds or keeps for the whole app, once.
-pub(crate) fn install(asks: mpsc::UnboundedSender<Ask>, cx: &mut App) {
+pub(crate) fn install(asks: Asks, cx: &mut App) {
     crate::faces::install(cx);
     crate::file_icons::install(cx);
     crate::syntax::install(cx);

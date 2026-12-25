@@ -555,7 +555,6 @@ impl Desks {
         }
     }
 
-    #[allow(dead_code)]
     pub(crate) fn claim_desk(&self, agent: &str, window: &Window) -> Result<(), String> {
         let Some(engine) = &self.engine else {
             return Ok(());

@@ -35,9 +35,8 @@ use sikemux_wire::pty::shell_protocol::{ShellBoundary, ShellMetadataSnapshot};
 use sikemux_wire::terminal::{
     FindOptions, FindResult, GridPoint, Mods, MouseAction, MouseButton, TerminalInput,
 };
-use tokio::sync::mpsc;
 
-use crate::core::{Ask, Screenful, Target, TerminalAsk};
+use crate::core::{Ask, Asks, Screenful, Target, TerminalAsk};
 use crate::hosts::Place;
 use crate::icons::Icon;
 use crate::keyboard::TakesKeys;
@@ -541,7 +540,7 @@ impl Terminal {
 
 impl Terminals {
     /// Where calls about the terminal `key` go: the core of the host it runs on.
-    fn target(&self, key: TermKey, asks: &mpsc::UnboundedSender<Ask>) -> Target {
+    fn target(&self, key: TermKey, asks: &Asks) -> Target {
         let place = self.places.borrow().get(usize::from(key.place)).cloned();
         Target::new(asks, place.unwrap_or_default())
     }
@@ -708,7 +707,7 @@ impl Terminals {
     }
 
     /// Attaches again after the connection came back, from a blank screen.
-    pub fn reattach(&mut self, asks: &mpsc::UnboundedSender<Ask>) {
+    pub fn reattach(&mut self, asks: &Asks) {
         self.missing.clear();
         for (session, terminal) in &mut self.open {
             terminal.reset();
@@ -726,11 +725,7 @@ impl Terminals {
     }
 
     /// Lets go of terminals whose sessions are gone from their host.
-    pub fn keep(
-        &mut self,
-        live: impl Fn(&Place, SessionId) -> bool,
-        asks: &mpsc::UnboundedSender<Ask>,
-    ) {
+    pub fn keep(&mut self, live: impl Fn(&Place, SessionId) -> bool, asks: &Asks) {
         let places = self.places.get_mut().clone();
         let place = |key: &TermKey| {
             places
@@ -748,6 +743,24 @@ impl Terminals {
                 let _ = asks.send(routed(&self.places, *session, TerminalAsk::Detach));
             }
             keep
+        });
+    }
+
+    pub(crate) fn has(&self, place: &Place, session: SessionId) -> bool {
+        self.open.contains_key(&self.key(place, session))
+    }
+
+    /// Lets go of the terminals `gone` picks, which another window shows now.
+    pub(crate) fn let_go(&mut self, gone: impl Fn(&TermKey) -> bool, asks: &Asks) {
+        self.views.get_mut().retain(|key, _| !gone(key));
+        self.held.retain(|key, _| !gone(key));
+        self.focused.take_if(|key| gone(key));
+        self.open.retain(|key, _| {
+            let leaves = gone(key);
+            if leaves {
+                let _ = asks.send(routed(&self.places, *key, TerminalAsk::Detach));
+            }
+            !leaves
         });
     }
 

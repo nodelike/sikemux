@@ -105,6 +105,11 @@ struct Divider {
 }
 
 impl Panes {
+    /// Forgets where the tab in front was drawn, while it is not drawn here.
+    pub(crate) fn hide_drawn(&self) {
+        self.drawn.borrow_mut().clear();
+    }
+
     /// Where the view `id` of the tab in front was last drawn.
     pub(crate) fn drawn_at(&self, id: &str) -> Option<Bounds<Pixels>> {
         self.drawn.borrow().get(id).copied()

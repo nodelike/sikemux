@@ -26,9 +26,8 @@ use gpui_kit::{
     RenderImage, Resource, SharedString, Size, StatefulInteractiveElement, Style as LayoutStyle,
     Styled, StyledImage, SvgSize, WeakEntity, Window,
 };
-use tokio::sync::mpsc;
 
-use crate::core::{Ask, Target};
+use crate::core::{Asks, Target};
 use crate::icons::Icon;
 use crate::reads::Read;
 use crate::theme;
@@ -56,11 +55,11 @@ pub enum Picture {
 pub struct Remote {
     url: SharedString,
     stashed: bool,
-    asks: mpsc::UnboundedSender<Ask>,
+    asks: Asks,
 }
 
 impl Remote {
-    pub fn new(url: impl Into<SharedString>, asks: mpsc::UnboundedSender<Ask>) -> Self {
+    pub fn new(url: impl Into<SharedString>, asks: Asks) -> Self {
         Remote {
             url: url.into(),
             stashed: false,
@@ -69,7 +68,7 @@ impl Remote {
     }
 
     /// The picture stash item `id` holds.
-    pub fn stashed(id: impl Into<SharedString>, asks: mpsc::UnboundedSender<Ask>) -> Self {
+    pub fn stashed(id: impl Into<SharedString>, asks: Asks) -> Self {
         Remote {
             url: id.into(),
             stashed: true,
@@ -490,7 +489,7 @@ impl AccountPicture {
     }
 
     /// Asks the core for the picture named `hash` when it is not the one held.
-    pub fn follow(&mut self, hash: Option<String>, asks: &mpsc::UnboundedSender<Ask>) {
+    pub fn follow(&mut self, hash: Option<String>, asks: &Asks) {
         if hash == self.hash {
             return;
         }
@@ -1339,7 +1338,7 @@ impl Workbench {
 }
 
 fn write(
-    asks: &mpsc::UnboundedSender<Ask>,
+    asks: &Asks,
     dir: &Path,
     name: &str,
     base64: String,

@@ -15,10 +15,11 @@ use gpui_kit::{
     SystemMenuType, Window,
 };
 use serde::Deserialize;
-use tokio::sync::mpsc;
 
-use crate::core::Ask;
-use crate::workbench::actions::{applies, Applies, CommandId, QuitAndStopEverything, ReportBug};
+use crate::core::Asks;
+use crate::workbench::actions::{
+    applies, Applies, CloseWindow, CommandId, NewWindow, QuitAndStopEverything, ReportBug,
+};
 
 static TABLE: &str = include_str!("../../crates/sikemux-core/src/assets/keybindings.json");
 
@@ -153,7 +154,7 @@ pub struct Keymap {
     actions: BTreeMap<String, String>,
     overrides: Option<BTreeMap<String, Option<String>>>,
     /// Where each command the person runs is told, for the usage report.
-    used: mpsc::UnboundedSender<Ask>,
+    used: Asks,
 }
 
 /// One of the project in front's sikemux.json actions, run by the shortcut it gives itself.
@@ -224,7 +225,7 @@ impl Global for Keymap {}
 
 /// Tells the core through `asks` each command the person runs, by its keys, the deck or a
 /// click, for the usage report. The core keeps count of only some of them.
-pub fn install(asks: mpsc::UnboundedSender<Ask>, cx: &mut App) {
+pub fn install(asks: Asks, cx: &mut App) {
     cx.set_global(Keymap {
         bound: BTreeMap::new(),
         actions: BTreeMap::new(),
@@ -622,6 +623,14 @@ fn menus() -> Vec<Menu> {
                 MenuItem::separator(),
                 MenuItem::action("Quit Sikemux", Quit),
                 MenuItem::action("Quit and Stop Everything", QuitAndStopEverything),
+            ],
+            disabled: false,
+        },
+        Menu {
+            name: "File".into(),
+            items: vec![
+                MenuItem::action("New Window", NewWindow),
+                MenuItem::action("Close Window", CloseWindow),
             ],
             disabled: false,
         },

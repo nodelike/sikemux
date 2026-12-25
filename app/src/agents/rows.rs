@@ -118,6 +118,9 @@ impl Workbench {
 
     /// Every agent whose chat the tab in front shows.
     pub fn agents_on_stage(&self) -> Vec<AgentRow> {
+        if self.stage_elsewhere.is_some() {
+            return Vec::new();
+        }
         let (Some(project), Some(tab)) = (self.project(), self.tab()) else {
             return Vec::new();
         };
