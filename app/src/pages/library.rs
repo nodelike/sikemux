@@ -16,7 +16,6 @@ use gpui_kit::{
 };
 use sikemux_calls::call;
 use sikemux_calls::harness::{ListedPage, PageParams};
-use sikemux_view::workspace::ProjectInfo;
 
 use super::folder_of;
 use crate::icons::Icon;
@@ -161,12 +160,6 @@ impl Library {
         let value = self.search.read(cx).value().to_lowercase();
         value.split_whitespace().map(str::to_owned).collect()
     }
-}
-
-fn chief_of(project: &ProjectInfo) -> Option<String> {
-    (project.chief_home.as_ref())
-        .map(|home| home.agent_id.clone())
-        .or_else(|| project.chief.clone())
 }
 
 impl Workbench {
@@ -967,10 +960,10 @@ impl Render for ReaderFoot {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let made = self.bench.update(cx, |bench, cx| {
             let id = bench.library.reading.clone()?;
-            let chief = chief_of(bench.project()?)?;
-            let name = bench.agent_by_id(&chief)?.name.unwrap_or_default();
+            let chief = crate::agents::chief_id(bench.project()?)?;
+            let name = bench.agent_by_id(chief)?.name.unwrap_or_default();
             let hint = t!("Message @{name} about this artifact", name = name);
-            let owner = crate::calls::reply::page_owner(&id, &chief);
+            let owner = crate::calls::reply::page_owner(&id, chief);
             let view = bench.reply_view(&owner, hint.into(), window, cx)?;
             Some((owner, view))
         });

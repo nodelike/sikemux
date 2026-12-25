@@ -108,6 +108,10 @@ made for other apps.
   A search works inside the picked chip and starts the list from its top, every chip stays put
   and counts matches, and snoozed or dropped Work that matches shows as a row, so a search
   never denies Work that is there.
+- A Work's page keeps the chat's own composer at its foot in every state, a chat open beside
+  it or not, and names who gets the words beside `+` and in the empty draft: `Answer @Nami` on
+  an open ask, else `Note to` its holder, whoever finished it, or @Chief when nobody has it.
+  Work a teammate has, and dropped Work, show none.
 - Work's STATE column is one plain label. Standing work that is watching or paused stays
   quiet (secondary and tertiary ink, no accent); its Triggers, Playbook and Runs show only
   when they hold something, so finite work wears none of that chrome.

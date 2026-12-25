@@ -1,0 +1,204 @@
+[
+  {
+    "when": "refund wording",
+    "steps": [
+      {
+        "tool": "mcp__sikemux-tools__task",
+        "call": "task.add",
+        "input": {
+          "title": "Refund wording for EU orders",
+          "group": "Support",
+          "claim": true
+        },
+        "ms": 300
+      },
+      {
+        "tool": "mcp__sikemux-tools__ask",
+        "call": "agent.ask",
+        "input": {
+          "title": "Refund wording for EU orders",
+          "question": "Legal wants the 14-day withdrawal line on every EU receipt. Short or full wording?",
+          "kind": "taste",
+          "choices": [
+            {
+              "label": "Short line"
+            },
+            {
+              "label": "Full paragraph"
+            }
+          ]
+        },
+        "ms": 400
+      }
+    ]
+  },
+  {
+    "when": "receipt rounding",
+    "steps": [
+      {
+        "tool": "mcp__sikemux-tools__task",
+        "call": "task.add",
+        "input": {
+          "title": "Receipt rounding on multi-currency orders",
+          "group": "Billing",
+          "claim": true
+        },
+        "ms": 300
+      },
+      {
+        "say": "Reproducing it with three currencies first.",
+        "perSecond": 40
+      },
+      {
+        "tool": "Bash",
+        "input": {
+          "command": "pnpm test receipts",
+          "description": "Run the receipt tests"
+        },
+        "result": "ok",
+        "ms": 600000
+      }
+    ]
+  },
+  {
+    "when": "payment provider",
+    "steps": [
+      {
+        "tool": "mcp__sikemux-tools__task",
+        "call": "task.add",
+        "input": {
+          "title": "Payment provider review for Apple Pay",
+          "group": "Billing",
+          "claim": true
+        },
+        "ms": 300
+      },
+      {
+        "tool": "mcp__sikemux-tools__trigger_add",
+        "call": "trigger.add",
+        "input": {
+          "title": "Provider review status",
+          "prompt": "Provider review status changed",
+          "every": 900,
+          "check": "echo pending"
+        },
+        "ms": 400
+      },
+      {
+        "say": "Submitted. I'll pick it up when the provider answers.",
+        "perSecond": 40
+      }
+    ]
+  },
+  {
+    "when": "shipping times",
+    "steps": [
+      {
+        "tool": "mcp__sikemux-tools__task",
+        "call": "task.add",
+        "input": {
+          "title": "Shipping times in the FAQ",
+          "group": "Support",
+          "claim": true
+        },
+        "ms": 300
+      },
+      {
+        "tool": "mcp__sikemux-tools__task",
+        "call": "task.update",
+        "input": {
+          "task": 13,
+          "status": "done",
+          "result": "FAQ lists the new 2 to 4 day times"
+        },
+        "ms": 300
+      },
+      {
+        "say": "Done, the FAQ shows 2 to 4 days now.",
+        "perSecond": 40
+      }
+    ]
+  },
+  {
+    "when": "annual plan",
+    "steps": [
+      {
+        "tool": "mcp__sikemux-tools__task",
+        "call": "task.add",
+        "input": {
+          "title": "Annual plan price to $96",
+          "group": "Billing",
+          "claim": true
+        },
+        "ms": 300
+      },
+      {
+        "tool": "mcp__sikemux-tools__ask",
+        "call": "agent.ask",
+        "input": {
+          "title": "Annual plan price to $96",
+          "question": "Finance signed off on $96 a year. Should current plans move to it at renewal, or keep their price?",
+          "kind": "taste",
+          "choices": [
+            {
+              "label": "Move at renewal"
+            },
+            {
+              "label": "Keep their price"
+            }
+          ],
+          "pick": "Keep their price"
+        },
+        "ms": 400
+      }
+    ]
+  },
+  {
+    "when": "size guide",
+    "steps": [
+      {
+        "tool": "mcp__sikemux-tools__task",
+        "call": "task.add",
+        "input": {
+          "title": "Size guide for winter boots",
+          "group": "Support",
+          "claim": true
+        },
+        "ms": 300
+      },
+      {
+        "tool": "mcp__sikemux-tools__task",
+        "call": "task.update",
+        "input": {
+          "task": 17,
+          "status": "done",
+          "result": "Size guide is on every boot page"
+        },
+        "ms": 300
+      },
+      {
+        "say": "Done, the size guide is live.",
+        "perSecond": 40
+      }
+    ]
+  },
+  {
+    "when": "loyalty points",
+    "steps": [
+      {
+        "tool": "mcp__sikemux-tools__task",
+        "call": "task.add",
+        "input": {
+          "title": "Loyalty points on gift cards",
+          "group": "Billing",
+          "claim": true
+        },
+        "ms": 300
+      },
+      {
+        "say": "I'll start with how gift cards are stored.",
+        "perSecond": 40
+      }
+    ]
+  }
+]
