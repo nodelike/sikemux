@@ -14,9 +14,13 @@ use time::OffsetDateTime;
 const GIB: u64 = 1 << 30;
 const MIB: u64 = 1 << 20;
 
+#[cfg(target_os = "linux")]
 const MIN_INOTIFY_WATCHES: u64 = 524_288;
+#[cfg(target_os = "linux")]
 const MIN_INOTIFY_INSTANCES: u64 = 512;
+#[cfg(target_os = "linux")]
 const TUNED_INOTIFY_INSTANCES: u64 = 1_024;
+#[cfg(target_os = "linux")]
 const MIN_MAX_MAP_COUNT: u64 = 1_048_576;
 
 const TMPFS_FAIL_FREE_BYTES: u64 = GIB;

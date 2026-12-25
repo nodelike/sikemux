@@ -30,6 +30,7 @@ fn main() {
         return;
     }
 
+    use std::collections::HashSet;
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
@@ -48,8 +49,8 @@ fn main() {
     };
     use sikemux_browser::{DocumentEvent, Opener, PageDialog, PageLoad, Tab, TabEvents, TabStall};
 
-    struct NoopEvents;
-    impl TabEvents for NoopEvents {
+    struct TestEvents(Arc<Mutex<HashSet<usize>>>);
+    impl TabEvents for TestEvents {
         fn may_load(&self, _url: &str) -> bool {
             true
         }
@@ -68,7 +69,11 @@ fn main() {
         fn upload(&self, _cross_origin_frame: bool) -> Option<Vec<PathBuf>> {
             None
         }
-        fn document(&self, _event: DocumentEvent) {}
+        fn document(&self, event: DocumentEvent) {
+            if let DocumentEvent::Finished { navigation } = event {
+                self.0.lock().expect("lock").insert(navigation);
+            }
+        }
         fn health(&self, _stall: Option<TabStall>) {}
     }
 
@@ -113,17 +118,24 @@ fn main() {
         out
     };
 
-    let wait_loaded = |webview: &WKWebView| {
+    let load_html = |webview: &WKWebView, finished: &Arc<Mutex<HashSet<usize>>>, html: &str| {
+        finished.lock().expect("lock").clear();
+        // SAFETY: main thread, and `webview` is alive.
+        let nav = unsafe { webview.loadHTMLString_baseURL(&NSString::from_str(html), None) }
+            .expect("loadHTMLString navigation");
+        let nav_id = Retained::as_ptr(&nav) as usize;
         assert!(
             spin(
                 &|| {
-                    // SAFETY: main thread, and `webview` is alive for this call.
-                    unsafe { !webview.isLoading() }
+                    finished.lock().expect("lock").contains(&nav_id)
+                        // SAFETY: main thread, and `webview` is alive for this call.
+                        && unsafe { !webview.isLoading() }
                 },
-                Duration::from_secs(5),
+                Duration::from_secs(10),
             ),
             "webview did not finish loading"
         );
+        drop(nav);
         let deadline = Instant::now() + Duration::from_millis(120);
         while Instant::now() < deadline {
             NSRunLoop::currentRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(0.01));
@@ -158,6 +170,7 @@ fn main() {
     win.orderBack(None);
     let content = win.contentView().expect("content view");
 
+    let finished: Arc<Mutex<HashSet<usize>>> = Arc::default();
     let tab_id = "test-fullpage-mask".to_owned();
     let wv = open(
         Parent {
@@ -169,7 +182,7 @@ fn main() {
         Start::Load("about:blank"),
         sikemux_browser::user_agent(),
         (800.0, 600.0),
-        Arc::new(NoopEvents),
+        Arc::new(TestEvents(Arc::clone(&finished))),
     );
     keep_running_when_covered(&wv, true);
     wv.setHidden(false);
@@ -208,9 +221,7 @@ fn main() {
 </body>
 </html>"#;
 
-    // SAFETY: main thread, and `wv` is alive.
-    unsafe { wv.loadHTMLString_baseURL(&NSString::from_str(tall_html), None) };
-    wait_loaded(&wv);
+    load_html(&wv, &finished, tall_html);
 
     // Pre-scroll to verify scroll position is restored after full-page capture.
     eval_helper(
@@ -366,9 +377,7 @@ fn main() {
 </style></head>
 <body><div class="masked"></div></body>
 </html>"#;
-    // SAFETY: main thread, and `wv` is alive.
-    unsafe { wv.loadHTMLString_baseURL(&NSString::from_str(short_html), None) };
-    wait_loaded(&wv);
+    load_html(&wv, &finished, short_html);
     let short_slot: BytesSlot = Arc::default();
     let short_sink = Arc::clone(&short_slot);
     full_page_jpeg(

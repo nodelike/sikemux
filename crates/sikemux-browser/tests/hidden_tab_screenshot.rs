@@ -27,6 +27,7 @@ fn main() {
         return;
     }
 
+    use std::collections::HashSet;
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
@@ -47,8 +48,8 @@ fn main() {
         DocumentEvent, Opener, PageDialog, PageLoad, Tab, TabEvents, TabStall, PAGE_SCRIPT,
     };
 
-    struct NoopEvents;
-    impl TabEvents for NoopEvents {
+    struct TestEvents(Arc<Mutex<HashSet<usize>>>);
+    impl TabEvents for TestEvents {
         fn may_load(&self, _url: &str) -> bool {
             true
         }
@@ -67,7 +68,11 @@ fn main() {
         fn upload(&self, _cross_origin_frame: bool) -> Option<Vec<PathBuf>> {
             None
         }
-        fn document(&self, _event: DocumentEvent) {}
+        fn document(&self, event: DocumentEvent) {
+            if let DocumentEvent::Finished { navigation } = event {
+                self.0.lock().expect("lock").insert(navigation);
+            }
+        }
         fn health(&self, _stall: Option<TabStall>) {}
     }
 
@@ -113,17 +118,24 @@ fn main() {
     };
     let eval_helper = |webview: &WKWebView, body: &str| eval_in(webview, World::Helper, body);
 
-    let wait_loaded = |webview: &WKWebView| {
+    let load_html = |webview: &WKWebView, finished: &Arc<Mutex<HashSet<usize>>>, html: &str| {
+        finished.lock().expect("lock").clear();
+        // SAFETY: main thread, and `webview` is alive.
+        let nav = unsafe { webview.loadHTMLString_baseURL(&NSString::from_str(html), None) }
+            .expect("loadHTMLString navigation");
+        let nav_id = Retained::as_ptr(&nav) as usize;
         assert!(
             spin(
                 &|| {
-                    // SAFETY: main thread, and `webview` is alive for this call.
-                    unsafe { !webview.isLoading() }
+                    finished.lock().expect("lock").contains(&nav_id)
+                        // SAFETY: main thread, and `webview` is alive for this call.
+                        && unsafe { !webview.isLoading() }
                 },
-                Duration::from_secs(5),
+                Duration::from_secs(10),
             ),
             "webview did not finish loading"
         );
+        drop(nav);
         let deadline = Instant::now() + Duration::from_millis(100);
         while Instant::now() < deadline {
             NSRunLoop::currentRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(0.01));
@@ -184,6 +196,7 @@ requestAnimationFrame(draw);
     let content = host_win.contentView().expect("content view");
 
     // 1. Already-unhidden view in an occluded window: keep_running_when_covered(true) wakes it.
+    let finished1: Arc<Mutex<HashSet<usize>>> = Arc::default();
     let tab1 = "test-occluded-wake".to_owned();
     let wv1 = open(
         Parent {
@@ -195,13 +208,11 @@ requestAnimationFrame(draw);
         Start::Load("about:blank"),
         sikemux_browser::user_agent(),
         (600.0, 400.0),
-        Arc::new(NoopEvents),
+        Arc::new(TestEvents(Arc::clone(&finished1))),
     );
     wv1.setHidden(false);
     keep_running_when_covered(&wv1, false);
-    // SAFETY: main thread, and `wv1` is alive.
-    unsafe { wv1.loadHTMLString_baseURL(&NSString::from_str(html), None) };
-    wait_loaded(&wv1);
+    load_html(&wv1, &finished1, html);
 
     let before_vis = eval_helper(&wv1, "return document.visibilityState;");
     assert_eq!(
@@ -229,6 +240,7 @@ requestAnimationFrame(draw);
     wv1.removeFromSuperview();
 
     // 2. Parked hidden tab: wakes cleanly, draws canvas in rAF, and snapshot captures red pixels.
+    let finished2: Arc<Mutex<HashSet<usize>>> = Arc::default();
     let tab2 = "test-parked-canvas".to_owned();
     let wv2 = open(
         Parent {
@@ -240,11 +252,9 @@ requestAnimationFrame(draw);
         Start::Load("about:blank"),
         sikemux_browser::user_agent(),
         (600.0, 400.0),
-        Arc::new(NoopEvents),
+        Arc::new(TestEvents(Arc::clone(&finished2))),
     );
-    // SAFETY: main thread, and `wv2` is alive.
-    unsafe { wv2.loadHTMLString_baseURL(&NSString::from_str(html), None) };
-    wait_loaded(&wv2);
+    load_html(&wv2, &finished2, html);
     assert_eq!(
         eval_helper(&wv2, "return document.visibilityState;"),
         "hidden"
@@ -303,6 +313,7 @@ requestAnimationFrame(draw);
     ));
     hidden_win.orderOut(None);
     let hidden_content = hidden_win.contentView().expect("content view");
+    let finished3: Arc<Mutex<HashSet<usize>>> = Arc::default();
     let tab3 = "test-ordered-out".to_owned();
     let wv3 = open(
         Parent {
@@ -314,13 +325,11 @@ requestAnimationFrame(draw);
         Start::Load("about:blank"),
         sikemux_browser::user_agent(),
         (600.0, 400.0),
-        Arc::new(NoopEvents),
+        Arc::new(TestEvents(Arc::clone(&finished3))),
     );
     keep_running_when_covered(&wv3, true);
     wv3.setHidden(false);
-    // SAFETY: main thread, and `wv3` is alive.
-    unsafe { wv3.loadHTMLString_baseURL(&NSString::from_str(html), None) };
-    wait_loaded(&wv3);
+    load_html(&wv3, &finished3, html);
     let vis3 = eval_helper(
         &wv3,
         &format!("{PAGE_SCRIPT}\nreturn String(await window.__sikemux.prepareScreenshot(80));"),
