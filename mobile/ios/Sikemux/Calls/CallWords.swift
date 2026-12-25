@@ -33,14 +33,12 @@ enum CallWords {
                 parts: ["\(call.question)\(more)", Format.age(Format.date(millis: call.waitingSince), now: now)])
         case .done:
             guard let done = turn.done else { return Said(word: String(localized: "Done"), phase: .done, parts: []) }
-            var parts = [changed(done.changes)]
-            if done.changes != .none {
-                switch (done.checks, done.tests) {
-                case (.pass, let tests?): parts.append(String(localized: "\(tests) tests pass"))
-                case (.pass, nil): parts.append(String(localized: "checks pass"))
-                case (.failed, _): parts.append(String(localized: "checks fail"))
-                default: break
-                }
+            var parts = changed(done.changes).map { [$0] } ?? []
+            switch (done.changes == .none, done.checks, done.tests) {
+            case (false, .pass, let tests?): parts.append(String(localized: "\(tests) tests pass"))
+            case (false, .pass, nil): parts.append(String(localized: "checks pass"))
+            case (false, .failed, _): parts.append(String(localized: "checks fail"))
+            default: break
             }
             return Said(word: String(localized: "Done"), phase: .done, parts: parts)
         case .stopped:
@@ -138,14 +136,15 @@ enum CallWords {
         String(localized: "about \(max(1, (ms + 59_999) / 60_000)) min")
     }
 
-    static func changed(_ changes: WorkAt) -> String {
+    static func changed(_ changes: WorkAt) -> String? {
         switch changes {
-        case .none, .unknown: String(localized: "no changes")
+        case .none: String(localized: "no changes")
         case .uncommitted: String(localized: "uncommitted")
         case .committed: String(localized: "committed")
         case .landed: String(localized: "landed")
         case .staged: String(localized: "on staging")
         case .shipped: String(localized: "shipped")
+        case .unknown: nil
         }
     }
 

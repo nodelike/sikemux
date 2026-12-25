@@ -332,3 +332,109 @@ async fn a_working_turn_with_an_open_ask_stays_working_until_idle() {
         Some(call_id.as_str())
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_non_git_folder_with_edits_reports_unknown_changes() {
+    let core = Core::new(Default::default(), None).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let project = crate::server::workspace::add_project(
+        &core,
+        crate::server::workspace::AddProjectParams::at(dir.path().to_owned()),
+    )
+    .await
+    .expect("the project");
+    let draft: serde_json::Map<String, Value> = serde_json::from_value(json!({
+        "id": "writer",
+        "provider": "claude",
+        "project": project.id,
+        "cwd": dir.path(),
+        "title": "Draft notes",
+        "permissionMode": "auto",
+    }))
+    .expect("agent draft");
+    core.workspaces()
+        .put_agent_draft(draft)
+        .expect("saved draft");
+
+    let file = dir.path().join("notes.txt");
+    std::fs::write(&file, "hello\n").expect("wrote file");
+    core.edits()
+        .record_formatted(&core, dir.path(), "writer", &file, "", "hello\n");
+
+    assert_eq!(work_now(&core, "writer"), Some(WorkAt::Unknown));
+
+    core.note_activity("writer", Activity::Started);
+    core.note_activity("writer", Activity::Finished { cancelled: false });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while (core.inbox().ending("writer")).is_none_or(|ended| ended.work.is_none()) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the writer's work was never read"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    let turn = now(&core, "writer").expect("the turn ended");
+    assert_eq!(turn.state, TurnPhase::Done);
+    let done = turn.done.expect("where the work is");
+    assert_eq!(done.changes, WorkAt::Unknown);
+    assert!(done.next.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_clean_git_repo_with_no_edits_still_reports_no_changes() {
+    let core = Core::new(Default::default(), None).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let run_git = |args: &[&str]| {
+        let out = Git::quick(dir.path()).output(args).expect("git ran");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["init", "--quiet", "-b", "main"]);
+    run_git(&["config", "user.name", "Test"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    std::fs::write(dir.path().join("base.txt"), "base\n").expect("wrote base");
+    run_git(&["add", "base.txt"]);
+    run_git(&["commit", "--quiet", "-m", "init"]);
+
+    let project = crate::server::workspace::add_project(
+        &core,
+        crate::server::workspace::AddProjectParams::at(dir.path().to_owned()),
+    )
+    .await
+    .expect("the project");
+    let draft: serde_json::Map<String, Value> = serde_json::from_value(json!({
+        "id": "reader",
+        "provider": "claude",
+        "project": project.id,
+        "cwd": dir.path(),
+        "title": "Read code",
+        "permissionMode": "auto",
+    }))
+    .expect("agent draft");
+    core.workspaces()
+        .put_agent_draft(draft)
+        .expect("saved draft");
+
+    assert_eq!(work_now(&core, "reader"), Some(WorkAt::None));
+
+    core.note_activity("reader", Activity::Started);
+    core.note_activity("reader", Activity::Finished { cancelled: false });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while (core.inbox().ending("reader")).is_none_or(|ended| ended.work.is_none()) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the reader's work was never read"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    let turn = now(&core, "reader").expect("the turn ended");
+    assert_eq!(turn.state, TurnPhase::Done);
+    let done = turn.done.expect("where the work is");
+    assert_eq!(done.changes, WorkAt::None);
+    assert!(done.next.is_empty());
+}
