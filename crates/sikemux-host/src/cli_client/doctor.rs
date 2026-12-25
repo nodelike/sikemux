@@ -8,7 +8,7 @@ use super::*;
 /// still answers while the app is the thing that is stuck.
 pub(super) fn doctor() -> Result<i32, String> {
     let directory = crate::hang_reports::autopsy_dir().ok_or("home directory is unavailable")?;
-    print!(
+    sikemux_hostkit::out!(
         "{}",
         doctor_report(
             &directory,

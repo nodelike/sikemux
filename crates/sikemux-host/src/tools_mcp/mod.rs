@@ -53,7 +53,7 @@ pub fn run(gateway: bool, omit_instructions: bool) -> i32 {
     let agent_id = match agent_id() {
         Ok(agent_id) => agent_id,
         Err(message) => {
-            eprintln!("{message}");
+            sikemux_hostkit::errln!("{message}");
             return 1;
         }
     };
@@ -486,7 +486,7 @@ fn serve(offer: Arc<Offer>, agent_id: String) {
             continue;
         }
         let Ok(message) = serde_json::from_str::<Value>(&line) else {
-            eprintln!("sikemux-tools-mcp: ignoring a line that is not JSON-RPC");
+            sikemux_hostkit::errln!("sikemux-tools-mcp: ignoring a line that is not JSON-RPC");
             continue;
         };
         let Some(method) = message.get("method").and_then(Value::as_str) else {

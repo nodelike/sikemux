@@ -123,9 +123,11 @@ pub async fn start(
             Ok(Started::Ready)
         }
         Ok(hello) if older_version(&build.version, &hello.build.version) => {
-            eprintln!(
+            crate::errln!(
                 "Sikemux {} uses the newer core already running ({} {}) as it is",
-                build.version, hello.build.version, hello.build.commit
+                build.version,
+                hello.build.version,
+                hello.build.commit
             );
             Ok(Started::Ready)
         }
@@ -134,13 +136,13 @@ pub async fn start(
             match upgrade(&launch.socket, binary, hello.pid, old, force, false).await {
                 Ok(Upgrade::Done) => Ok(Started::Ready),
                 Ok(Upgrade::Deferred) => {
-                    eprintln!(
+                    crate::errln!(
                         "Sikemux's core updates once its chats can be carried over; using it as it is until then"
                     );
                     Ok(Started::Upgrading)
                 }
                 Err(message) => {
-                    eprintln!("Sikemux keeps its core as it is: {message}");
+                    crate::errln!("Sikemux keeps its core as it is: {message}");
                     Ok(Started::Ready)
                 }
             }
@@ -216,9 +218,10 @@ pub async fn upgrade(
     let Some(upgraded) = upgraded else {
         return Ok(Upgrade::Deferred);
     };
-    eprintln!(
+    crate::errln!(
         "Sikemux updated its core (pid {pid}) to {} {}",
-        upgraded.build.version, upgraded.build.commit
+        upgraded.build.version,
+        upgraded.build.commit
     );
     Ok(Upgrade::Done)
 }

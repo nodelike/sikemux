@@ -56,7 +56,7 @@ pub fn run(command: &str, args: &[String]) -> i32 {
     match result {
         Ok(()) => 0,
         Err(message) => {
-            eprintln!("  {} {message}", style::red("✗"));
+            sikemux_hostkit::errln!("  {} {message}", style::red("✗"));
             1
         }
     }
@@ -378,7 +378,7 @@ async fn login(core: &CoreClient) -> Result<(), String> {
         return Ok(());
     }
     let account = crate::account::sign_in_by_code(core, |signing| {
-        println!(
+        sikemux_hostkit::outln!(
             "\n  Open this link to add the host to your account:\n\n    {}\n\n  and enter the code {}, or enter it in Sikemux on your phone.\n",
             style::accent(&signing.url),
             style::bold(&signing.code)
@@ -405,7 +405,7 @@ async fn login_json(core: &CoreClient) -> Result<(), String> {
         .owner;
     if owner.is_none() {
         crate::account::sign_in_by_code(core, |signing| {
-            println!("{}", json!({ "code": signing.code, "url": signing.url }));
+            sikemux_hostkit::outln!("{}", json!({ "code": signing.code, "url": signing.url }));
         })
         .await
         .map_err(|error| app_only_hint("login", error))?;
@@ -415,7 +415,7 @@ async fn login_json(core: &CoreClient) -> Result<(), String> {
         .await
         .map_err(|error| error.to_string())?
         .owner;
-    println!(
+    sikemux_hostkit::outln!(
         "{}",
         json!({ "signedIn": account.is_some(), "account": account })
     );
@@ -457,19 +457,12 @@ struct Status {
 }
 
 fn status(json: bool) -> i32 {
-    // Rust ignores SIGPIPE, so `sikemux status | head` panicked on the closed pipe instead of
-    // stopping as other commands do.
-    #[cfg(unix)]
-    // SAFETY: restoring the default action of a signal has no other effect.
-    unsafe {
-        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
-    }
     let Some(status) = gather_status() else {
-        eprintln!("sikemux status: HOME is not set");
+        sikemux_hostkit::errln!("sikemux status: HOME is not set");
         return 1;
     };
     if json {
-        println!(
+        sikemux_hostkit::outln!(
             "{}",
             serde_json::to_string_pretty(&status).unwrap_or_default()
         );
@@ -565,8 +558,9 @@ fn gather_status() -> Option<Status> {
 }
 
 fn print_status(status: &Status) {
-    let row =
-        |label: &str, value: String| println!("  {} {value}", style::dim(&format!("{label:<9}")));
+    let row = |label: &str, value: String| {
+        sikemux_hostkit::outln!("  {} {value}", style::dim(&format!("{label:<9}")));
+    };
     match (status.pid, &status.version) {
         (Some(pid), Some(version)) => row("Core", format!("running, pid {pid}, version {version}")),
         (Some(pid), None) => row(
@@ -738,7 +732,7 @@ async fn plugin_login(socket: &Path, plugin: &str) -> Result<(), String> {
                     continue;
                 };
                 for url in items.iter().filter_map(|item| item["url"].as_str()) {
-                    println!(
+                    sikemux_hostkit::outln!(
                         "\n  Open this link in a browser on any machine to sign in:\n\n    {}\n\n  If the browser then lands on a page that does not load, paste its address here.\n",
                         style::accent(url)
                     );
@@ -765,7 +759,7 @@ async fn plugin_login(socket: &Path, plugin: &str) -> Result<(), String> {
                     continue;
                 }
                 if let Err(error) = core.call("signInCallback", json!({ "target": landed })).await {
-                    eprintln!("  {} {error}", style::red("✗"));
+                    sikemux_hostkit::errln!("  {} {error}", style::red("✗"));
                 }
             }
         }

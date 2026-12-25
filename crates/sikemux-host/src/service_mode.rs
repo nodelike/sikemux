@@ -20,14 +20,14 @@ pub fn run(action: Option<&str>) -> i32 {
         Some("stop") => service::stop(),
         Some("remove") => service::remove(),
         _ => {
-            eprintln!("usage: sikemux-host {SERVICE_ARG} run|install|stop|remove");
+            sikemux_hostkit::errln!("usage: sikemux-host {SERVICE_ARG} run|install|stop|remove");
             return 2;
         }
     };
     match done {
         Ok(()) => 0,
         Err(error) => {
-            eprintln!("The Sikemux service failed: {error}");
+            sikemux_hostkit::errln!("The Sikemux service failed: {error}");
             1
         }
     }

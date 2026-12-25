@@ -144,7 +144,7 @@ fn enroll(args: &[String]) -> Result<i32, String> {
     let _dedupe = DedupeStore::new(Some(&data_dir));
 
     if as_json {
-        println!(
+        sikemux_hostkit::outln!(
             "{}",
             serde_json::to_string_pretty(&json!({
                 "enrolled": true,
@@ -155,12 +155,12 @@ fn enroll(args: &[String]) -> Result<i32, String> {
             .map_err(|error| error.to_string())?
         );
     } else {
-        println!("Enrolled self-hosted Org Shed {}", config.shed_id);
-        println!("  org:         {} ({})", config.org_name, config.org_id);
-        println!("  data dir:    {}", data_dir.display());
-        println!("  config:      {}", saved_path.display());
+        sikemux_hostkit::outln!("Enrolled self-hosted Org Shed {}", config.shed_id);
+        sikemux_hostkit::outln!("  org:         {} ({})", config.org_name, config.org_id);
+        sikemux_hostkit::outln!("  data dir:    {}", data_dir.display());
+        sikemux_hostkit::outln!("  config:      {}", saved_path.display());
         if let Some(bind) = &config.health_bind {
-            println!("  health bind: http://{bind} (/healthz, /readyz)");
+            sikemux_hostkit::outln!("  health bind: http://{bind} (/healthz, /readyz)");
         }
     }
     Ok(0)
@@ -310,7 +310,7 @@ fn drain(args: &[String]) -> Result<i32, String> {
         .unwrap_or(0);
 
     if as_json {
-        println!(
+        sikemux_hostkit::outln!(
             "{}",
             serde_json::to_string_pretty(&json!({
                 "drained": true,
@@ -321,9 +321,9 @@ fn drain(args: &[String]) -> Result<i32, String> {
             .map_err(|error| error.to_string())?
         );
     } else if signaled_core {
-        println!("Drained running Org Shed cleanly.");
+        sikemux_hostkit::outln!("Drained running Org Shed cleanly.");
     } else {
-        println!(
+        sikemux_hostkit::outln!(
             "Org Shed is not running; released {released_offline} persisted lease(s) in {}.",
             data_dir.display()
         );
@@ -367,7 +367,7 @@ fn status(args: &[String]) -> Result<i32, String> {
     let leases = LeaseStore::new(Some(&data_dir)).list();
 
     if as_json {
-        println!(
+        sikemux_hostkit::outln!(
             "{}",
             serde_json::to_string_pretty(&json!({
                 "mode": "org-shed",
@@ -385,21 +385,21 @@ fn status(args: &[String]) -> Result<i32, String> {
 
     match &enrolled {
         Some(cfg) => {
-            println!("Org Shed: {} ({})", cfg.shed_name, cfg.shed_id);
-            println!("  org:         {} ({})", cfg.org_name, cfg.org_id);
+            sikemux_hostkit::outln!("Org Shed: {} ({})", cfg.shed_name, cfg.shed_id);
+            sikemux_hostkit::outln!("  org:         {} ({})", cfg.org_name, cfg.org_id);
             if let Some(bind) = &cfg.health_bind {
-                println!("  health bind: http://{bind}");
+                sikemux_hostkit::outln!("  health bind: http://{bind}");
             }
         }
         None => {
-            println!("Org Shed: not enrolled in {}", data_dir.display());
+            sikemux_hostkit::outln!("Org Shed: not enrolled in {}", data_dir.display());
         }
     }
     match running_pid {
-        Some(pid) => println!("  process:     running (pid {pid})"),
-        None => println!("  process:     stopped"),
+        Some(pid) => sikemux_hostkit::outln!("  process:     running (pid {pid})"),
+        None => sikemux_hostkit::outln!("  process:     stopped"),
     }
-    println!("  leases:      {}", leases.len());
+    sikemux_hostkit::outln!("  leases:      {}", leases.len());
     let now = epoch_ms();
     for lease in &leases {
         let state = if lease.is_active(now) {
@@ -407,9 +407,12 @@ fn status(args: &[String]) -> Result<i32, String> {
         } else {
             "expired"
         };
-        println!(
+        sikemux_hostkit::outln!(
             "    - {} (policy={:?}, holder={}, epoch={}, state={state})",
-            lease.project_identity, lease.policy, lease.holder_host, lease.lease_epoch
+            lease.project_identity,
+            lease.policy,
+            lease.holder_host,
+            lease.lease_epoch
         );
     }
     Ok(0)
@@ -467,7 +470,7 @@ fn doctor(args: &[String]) -> Result<i32, String> {
 
     let healthy = enrolled_ok && writable_ok && leases_db_ok && dedupe_db_ok;
     if as_json {
-        println!(
+        sikemux_hostkit::outln!(
             "{}",
             serde_json::to_string_pretty(&json!({
                 "healthy": healthy,
@@ -483,18 +486,18 @@ fn doctor(args: &[String]) -> Result<i32, String> {
             .map_err(|error| error.to_string())?
         );
     } else {
-        println!(
+        sikemux_hostkit::outln!(
             "Self-hosted Org Shed doctor ({}): {}",
             data_dir.display(),
             if healthy { "OK" } else { "FAILED" }
         );
-        println!("  [{}] shed.json enrollment", mark(enrolled_ok));
-        println!("  [{}] state/ directory writable", mark(writable_ok));
-        println!(
+        sikemux_hostkit::outln!("  [{}] shed.json enrollment", mark(enrolled_ok));
+        sikemux_hostkit::outln!("  [{}] state/ directory writable", mark(writable_ok));
+        sikemux_hostkit::outln!(
             "  [{}] state/leases.sqlite WAL ready ({lease_count} leases)",
             mark(leases_db_ok)
         );
-        println!(
+        sikemux_hostkit::outln!(
             "  [{}] state/triggers/dedupe.sqlite WAL ready",
             mark(dedupe_db_ok)
         );
