@@ -46,7 +46,12 @@ const SLIP: f32 = 4.;
 /// Half the room an agent takes with its name under it, and how far above the middle of that
 /// room its disc sits.
 const HALF_WIDE: f32 = 80.;
-const RISE: f32 = 16.;
+const RISE: f32 = 21.;
+/// The room over and under a disc, which its name and title sit in.
+const AROUND: f32 = 36.;
+/// Zoomed further out than the first, a map says nothing under its small discs; by the second,
+/// titles are fully there.
+const SAYS: (f32, f32) = (0.42, 0.5);
 /// The room a host's frame keeps around its agents, and over them for its name.
 const PAD: f32 = 12.;
 const HEAD: f32 = 34.;
@@ -386,7 +391,7 @@ impl Map {
                 id: dot.id.clone(),
                 lead: lead_of(&dot.id).filter(|lead| *lead != at),
                 host: host_of(at),
-                half: (HALF_WIDE, dot.radius + 31.),
+                half: (HALF_WIDE, dot.radius + AROUND),
                 mass: 1. + leads(at) as f32 * 0.15,
             })
             .collect();
@@ -422,7 +427,7 @@ impl Map {
     fn extent(&self) -> Rect {
         let nodes = (self.dots.iter().enumerate()).map(|(at, dot)| {
             let (x, y) = self.physics.at(at);
-            let half = dot.radius + 31.;
+            let half = dot.radius + AROUND;
             Rect {
                 x: x - HALF_WIDE,
                 y: y - half,
@@ -709,6 +714,10 @@ impl Rect {
             && self.bottom() >= other.bottom()
     }
 
+    fn has(self, (x, y): Pair) -> bool {
+        (self.x..self.right()).contains(&x) && (self.y..self.bottom()).contains(&y)
+    }
+
     fn meets(self, other: Rect) -> bool {
         self.x < other.right()
             && other.x < self.right()
@@ -729,7 +738,8 @@ impl Rect {
 #[derive(Clone, Copy)]
 struct Words {
     name: bool,
-    title: bool,
+    /// How strongly the title shows, from not at all to fully.
+    title: f32,
     line: bool,
     /// The size of the name; what is under it is a little smaller.
     size: f32,
@@ -741,11 +751,14 @@ impl Words {
         // Half sizes only, so a zoom does not draw every letter afresh on every frame.
         let size = ((TEXT_XS * zoom * 2.).round() / 2.).clamp(TEXT_3XS_H, 14.);
         Words {
-            name: lens || zoom >= 0.5 || dot.radius > 17.,
-            title: lens || zoom >= 0.85,
+            name: lens || zoom >= SAYS.0 || dot.radius > 17.,
+            title: match lens {
+                true => 1.,
+                false => ((zoom - SAYS.0) / (SAYS.1 - SAYS.0)).clamp(0., 1.),
+            },
             line: lens || zoom >= 1.3,
             size,
-            wide: (2. * HALF_WIDE * zoom - 8.).clamp(76., 260.),
+            wide: (2. * HALF_WIDE * zoom - 8.).clamp(64., 260.),
         }
     }
 
@@ -754,8 +767,20 @@ impl Words {
     }
 
     fn tall(self) -> f32 {
-        let lines = [self.name, self.title, self.line];
+        let lines = [self.name, self.title > 0., self.line];
         6. + lines.iter().filter(|line| **line).count() as f32 * (self.size + 3.)
+    }
+
+    /// About half the width of what is said of `agent`.
+    fn half(self, agent: &SwarmAgentView) -> f32 {
+        let half = |said: &str, size: f32| said.chars().count() as f32 * size * 0.29;
+        let title = model::title(agent);
+        let half = match model::handle(agent) {
+            Some(name) if self.title > 0. => half(&name, self.size).max(half(&title, self.small())),
+            Some(name) => half(&name, self.size),
+            None => half(&title, self.size),
+        };
+        (half + 5.).min(self.wide / 2.)
     }
 }
 
@@ -817,24 +842,18 @@ impl Curve {
         (mix(a.0, b.0, c.0, d.0), mix(a.1, b.1, c.1, d.1))
     }
 
-    fn stroke(
-        self,
-        origin: Point<Pixels>,
-        width: f32,
-        dashes: Option<[f32; 2]>,
-        ink: Hsla,
-        window: &mut Window,
-    ) {
-        let on = |at: (f32, f32)| origin + point(px(at.0), px(at.1));
-        let mut path = PathBuilder::stroke(px(width));
-        if let Some([dash, gap]) = dashes {
-            path = path.dash_array(&[px(dash), px(gap)]);
+    /// The box round it.
+    fn round(self) -> Rect {
+        let (mut low, mut high) = (self.0[0], self.0[0]);
+        for (x, y) in self.0 {
+            low = (low.0.min(x), low.1.min(y));
+            high = (high.0.max(x), high.1.max(y));
         }
-        let [a, b, c, d] = self.0;
-        path.move_to(on(a));
-        path.cubic_bezier_to(on(d), on(b), on(c));
-        if let Ok(path) = path.build() {
-            window.paint_path(path, ink);
+        Rect {
+            x: low.0,
+            y: low.1,
+            w: high.0 - low.0,
+            h: high.1 - low.1,
         }
     }
 
@@ -860,12 +879,46 @@ impl Curve {
 /// One line as it is painted.
 struct Drawn {
     curve: Curve,
+    /// The words of others that lie in its way, which it breaks off for.
+    passes: Vec<Rect>,
     width: f32,
     dashes: Option<[f32; 2]>,
     arrow: bool,
     ink: Hsla,
     pulse: Option<Instant>,
 }
+
+impl Drawn {
+    fn stroke(&self, origin: Point<Pixels>, window: &mut Window) {
+        let on = |at: Pair| origin + point(px(at.0), px(at.1));
+        let mut path = PathBuilder::stroke(px(self.width));
+        if let Some([dash, gap]) = self.dashes {
+            path = path.dash_array(&[px(dash), px(gap)]);
+        }
+        if self.passes.is_empty() {
+            let [a, b, c, d] = self.curve.0;
+            path.move_to(on(a));
+            path.cubic_bezier_to(on(d), on(b), on(c));
+        } else {
+            let mut drawing = false;
+            for at in (0..=PIECES).map(|piece| self.curve.at(piece as f32 / PIECES as f32)) {
+                let clear = !self.passes.iter().any(|words| words.has(at));
+                match (clear, drawing) {
+                    (true, true) => path.line_to(on(at)),
+                    (true, false) => path.move_to(on(at)),
+                    _ => {}
+                }
+                drawing = clear;
+            }
+        }
+        if let Ok(path) = path.build() {
+            window.paint_path(path, self.ink);
+        }
+    }
+}
+
+/// How many pieces a line that breaks off for words is drawn in.
+const PIECES: usize = 96;
 
 /// What the map paints under its agents.
 struct Ground {
@@ -887,7 +940,7 @@ impl Ground {
             window,
         );
         for line in &self.lines {
-            (line.curve).stroke(origin, line.width, line.dashes, line.ink, window);
+            line.stroke(origin, window);
             if line.arrow {
                 line.curve.head(origin, line.ink, window);
             }
@@ -912,8 +965,30 @@ impl Ground {
     }
 }
 
+/// Where each agent's words are in the room, or none while it says nothing.
+fn said_at(map: &Map, agents: &[Option<&SwarmAgentView>]) -> Vec<Option<Rect>> {
+    (map.dots.iter().zip(agents).enumerate())
+        .map(|(at, (dot, agent))| {
+            let words = Words::at(map.camera.zoom, dot, false);
+            let half = words.half((*agent).filter(|_| words.name)?);
+            let (x, y) = map.camera.on(map.disc(at));
+            Some(Rect {
+                x: x - half,
+                y: y + dot.radius * map.camera.zoom + 3.,
+                w: 2. * half,
+                h: words.tall(),
+            })
+        })
+        .collect()
+}
+
 /// How `map` draws each of its lines, with the ones under everything first.
-fn lines(map: &Map, agents: &[Option<&SwarmAgentView>], t: &Tokens) -> Vec<Drawn> {
+fn lines(
+    map: &Map,
+    agents: &[Option<&SwarmAgentView>],
+    said: &[Option<Rect>],
+    t: &Tokens,
+) -> Vec<Drawn> {
     let zoom = map.camera.zoom;
     let lens = map.lens();
     let end = |at: usize, gap: f32| {
@@ -922,16 +997,7 @@ fn lines(map: &Map, agents: &[Option<&SwarmAgentView>], t: &Tokens) -> Vec<Drawn
             .map(|(dot, agent)| (Words::at(zoom, dot, false), agent))
             .filter(|(words, _)| words.name)
             .map_or((0., 0.), |(words, agent)| {
-                let half = |said: &str, size: f32| said.chars().count() as f32 * size * 0.29;
-                let title = model::title(agent);
-                let half = match model::handle(agent) {
-                    Some(name) if words.title => {
-                        half(&name, words.size).max(half(&title, words.small()))
-                    }
-                    Some(name) => half(&name, words.size),
-                    None => half(&title, words.size),
-                } + 5.;
-                (half.min(words.wide / 2.), radius + words.tall() + 6.)
+                (words.half(agent), radius + words.tall() + 6.)
             });
         End {
             centre: map.camera.on(map.disc(at)),
@@ -971,8 +1037,15 @@ fn lines(map: &Map, agents: &[Option<&SwarmAgentView>], t: &Tokens) -> Vec<Drawn
                 Tie::Clash => (-26. * zoom, 1.5, Some([5., 5.]), t.danger),
             };
             let arrow = link.tie == Tie::Message;
+            let curve = Curve::between(end(a, 3.), end(b, if arrow { 6. } else { 3. }), bow);
+            let round = curve.round();
+            let passes = (said.iter().enumerate())
+                .filter(|(at, _)| *at != a && *at != b)
+                .filter_map(|(_, said)| said.filter(|said| said.meets(round)))
+                .collect();
             Drawn {
-                curve: Curve::between(end(a, 3.), end(b, if arrow { 6. } else { 3. }), bow),
+                curve,
+                passes,
                 width,
                 dashes,
                 arrow,
@@ -1001,11 +1074,12 @@ pub fn map(bench: &Workbench, view: &SwarmSafetyView, cx: &mut Context<Workbench
         .map(|dot| by_id.get(dot.id.as_str()).copied())
         .collect();
 
+    let said = said_at(map, &agents);
     let ground = Ground {
         pan: camera.pan,
         grid: 26. * camera.zoom,
         dots: t.line,
-        lines: lines(map, &agents, &t),
+        lines: lines(map, &agents, &said, &t),
     };
     let moving = map.moving();
     let cursor = match (&map.press, map.pointed) {
@@ -1117,11 +1191,21 @@ pub fn map(bench: &Workbench, view: &SwarmSafetyView, cx: &mut Context<Workbench
             };
             let curve = Curve::between(end(a), end(b), -26. * camera.zoom);
             let covered = |(x, y): Pair| {
-                (map.dots.iter().enumerate()).any(|(at, dot)| {
+                let tag = Rect {
+                    x: x - 30.,
+                    y: y - 9.,
+                    w: 60.,
+                    h: 18.,
+                };
+                (map.dots.iter().zip(&said).enumerate()).any(|(at, (dot, said))| {
                     let (to, radius) = (camera.on(map.disc(at)), dot.radius * camera.zoom);
-                    let words = Words::at(camera.zoom, dot, false);
-                    (x - to.0).abs() < radius + 30.
-                        && (to.1 - radius - 9.0..to.1 + radius + words.tall() + 9.).contains(&y)
+                    let disc = Rect {
+                        x: to.0 - radius,
+                        y: to.1 - radius,
+                        w: 2. * radius,
+                        h: 2. * radius,
+                    };
+                    disc.meets(tag) || said.is_some_and(|said| said.meets(tag))
                 })
             };
             // In the middle of its line, or a little along it when an agent is there.
@@ -1566,8 +1650,9 @@ fn said(
                                 name.text_color(t.danger)
                             }),
                     )
-                    .children((second.filter(|_| words.title)).map(|title| {
+                    .children((second.filter(|_| words.title > 0.)).map(|title| {
                         said(title, words.small(), FontWeight::NORMAL, t.text_tertiary)
+                            .opacity(words.title)
                     }))
                     .children(line),
             )
