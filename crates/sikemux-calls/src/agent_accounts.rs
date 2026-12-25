@@ -118,6 +118,7 @@ pub struct Saving {
 #[derive(Serialize, Deserialize)]
 pub struct Adding {
     pub provider: String,
+    #[serde(default)]
     pub name: String,
 }
 
@@ -140,6 +141,8 @@ pub struct AccountUsage {
     pub launcher: String,
     pub provider: String,
     pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
     pub signed_in: bool,
     pub usage: Option<sikemux_view::agent_accounts::Usage>,
     pub read_at: Option<u64>,

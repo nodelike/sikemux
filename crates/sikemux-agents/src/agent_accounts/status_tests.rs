@@ -384,3 +384,64 @@ async fn status_checks_do_not_starve_binary_discovery_probes() {
         "status permits must not block binary discovery probes"
     );
 }
+
+#[test]
+fn antigravity_email_reads_token_metadata_and_falls_back_to_recent_cli_logs() {
+    // 1. Added profile with file-backed OAuth metadata reads id_token_email directly.
+    let added = tempfile::tempdir().unwrap();
+    let added_cli = added.path().join("antigravity-cli");
+    std::fs::create_dir_all(&added_cli).unwrap();
+    std::fs::write(
+        added_cli.join("antigravity-oauth-token"),
+        r#"{"id_token_email":"second@example.com","token":"redacted"}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        antigravity_email_in(added.path()).as_deref(),
+        Some("second@example.com")
+    );
+
+    // 2. Default profile where latest cli.log is an unauthenticated error falls back to newest valid log.
+    let default = tempfile::tempdir().unwrap();
+    let cli_dir = default.path().join("antigravity-cli");
+    let log_dir = cli_dir.join("log");
+    std::fs::create_dir_all(&log_dir).unwrap();
+    std::fs::write(
+        cli_dir.join("cli.log"),
+        "E1226 02:02:00.000 main.go:1] You are not logged into Antigravity\n",
+    )
+    .unwrap();
+    std::fs::write(
+        log_dir.join("cli-20261225_010000.log"),
+        "I1225 01:00:00.000 server_oauth.go:390] applyAuthResult: email=older@example.com, authMethod=consumer, quotaProject=\n",
+    )
+    .unwrap();
+    std::fs::write(
+        log_dir.join("cli-20261226_020141.log"),
+        "I1226 02:01:41.000 server_oauth.go:390] applyAuthResult: email=primary@example.com, authMethod=consumer, quotaProject=\n",
+    )
+    .unwrap();
+    std::fs::write(
+        log_dir.join("cli-20261226_020200.log"),
+        "E1226 02:02:00.000 main.go:1] You are not logged into Antigravity\n",
+    )
+    .unwrap();
+    assert_eq!(
+        antigravity_email_in(default.path()).as_deref(),
+        Some("primary@example.com")
+    );
+
+    // 3. Last OAuth success line in cli.log wins if a single log re-authenticated.
+    std::fs::write(
+        cli_dir.join("cli.log"),
+        concat!(
+            "I1226 02:00:00.000 server_oauth.go:390] applyAuthResult: email=first@example.com, authMethod=consumer\n",
+            "I1226 02:05:00.000 server_oauth.go:408] OAuth: authenticated successfully as latest@example.com\n",
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        antigravity_email_in(default.path()).as_deref(),
+        Some("latest@example.com")
+    );
+}

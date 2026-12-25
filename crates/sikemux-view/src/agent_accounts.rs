@@ -35,6 +35,7 @@ pub fn by_hand(provider: &str) -> bool {
 #[serde(rename_all = "camelCase")]
 pub struct Profile {
     pub id: String,
+    #[serde(default)]
     pub name: String,
     pub provider: String,
     pub accent: String,
@@ -48,18 +49,34 @@ pub struct Profile {
 }
 
 impl Profile {
-    /// What the account is called: who it is signed in as while a built-in one still has its
-    /// agent's own name, else the name the person gave it.
+    /// The agent's own display label; custom profile names are not supported.
+    pub fn canonical_name(&self) -> String {
+        crate::agent_catalog::BUILT_IN_AGENTS
+            .iter()
+            .find(|agent| agent.kind == self.provider)
+            .map(|agent| agent.label.to_owned())
+            .unwrap_or_else(|| self.provider.clone())
+    }
+
+    /// Replaces any legacy custom profile name with the agent's canonical label.
+    pub fn strip_custom_name(&mut self) -> bool {
+        let canonical = self.canonical_name();
+        if self.name == canonical {
+            false
+        } else {
+            self.name = canonical;
+            true
+        }
+    }
+
+    /// What the account is called: who it is signed in as, else its agent's canonical label.
     pub fn shown_name(&self, status: Option<&AccountStatus>) -> String {
-        let unnamed = self.id.starts_with(BUILT_IN)
-            && crate::agent_catalog::BUILT_IN_AGENTS
-                .iter()
-                .find(|agent| agent.kind == self.provider)
-                .is_some_and(|agent| agent.label == self.name);
         status
-            .and_then(|status| status.name.clone())
-            .filter(|_| unnamed)
-            .unwrap_or_else(|| self.name.clone())
+            .and_then(|status| status.name.as_deref())
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.canonical_name())
     }
 }
 
@@ -142,9 +159,21 @@ impl Book {
         self.profiles.iter().find(|profile| profile.id == id)
     }
 
+    /// Strips any legacy custom profile names from every kept profile.
+    pub fn strip_custom_names(&mut self) -> bool {
+        let mut changed = false;
+        for profile in &mut self.profiles {
+            if profile.strip_custom_name() {
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// Keeps `profile`, in place of the one with its id. A selection of it
     /// for another provider goes.
-    pub fn save(&mut self, profile: Profile) {
+    pub fn save(&mut self, mut profile: Profile) {
+        profile.strip_custom_name();
         self.selected
             .retain(|provider, id| id != &profile.id || provider == &profile.provider);
         self.profiles.retain(|kept| kept.id != profile.id);
@@ -154,6 +183,7 @@ impl Book {
     /// The book as clients read it: first the account each agent starts with, where the book has
     /// none for it yet, as it keeps only what the person changed.
     pub fn with_built_ins(mut self) -> Self {
+        self.strip_custom_names();
         let built_ins: Vec<Profile> = crate::agent_catalog::BUILT_IN_AGENTS
             .iter()
             .filter(|agent| agent.accounts)

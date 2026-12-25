@@ -621,7 +621,7 @@ async fn place(core: &Arc<Core>, chosen: &mut Launch) -> Option<Value> {
     let label = book
         .with_built_ins()
         .profile(&placed.id)
-        .map_or(launcher.label, |profile| profile.name.clone());
+        .map_or(launcher.label, crate::agent_accounts::known_name);
     Some(json!({
         "sessionUpdate": UpdateKind::AccountSwitched,
         "account": placed.id,

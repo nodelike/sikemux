@@ -664,7 +664,7 @@ pub(crate) async fn freshen(core: Arc<Core>, book: Book, provider: String) {
 }
 
 pub(super) async fn add(adding: Adding) -> CoreResult<String> {
-    blocking(move || Ok(folders::add(&adding.provider, &adding.name)?)).await
+    blocking(move || Ok(folders::add(&adding.provider, "account")?)).await
 }
 
 /// Asks an account again, once however many ask together, and tells every
@@ -1317,17 +1317,17 @@ async fn usages_read(core: &Arc<Core>, ask: bool) -> Vec<AccountUsage> {
         let unpaid_reason = unpaid::reason(&account.provider, config_path);
         let (read_at, usage, problem) =
             resolved_account_usage(&account.provider, reading, problem, unpaid_reason);
-        let only_when_read =
-            !crate::agent_catalog::agent(&account.provider).is_some_and(|agent| agent.accounts);
-        let unread = usage.is_none()
-            || problem.as_deref() == Some(crate::agent_accounts::plan_limits::NO_LIMITS);
-        if only_when_read && unread {
+        let has_accounts =
+            crate::agent_catalog::agent(&account.provider).is_some_and(|agent| agent.accounts);
+        if !include_account_usage(has_accounts, usage.is_some()) {
             continue;
         }
+        let email = account_usage_email(&account.provider, config_path);
         found.push(AccountUsage {
             launcher: account.launcher,
             provider: account.provider,
             label: account.label,
+            email,
             signed_in: account.signed_in,
             read_at,
             usage,
@@ -1338,6 +1338,24 @@ async fn usages_read(core: &Arc<Core>, ask: bool) -> Vec<AccountUsage> {
     }
     mark_next(core, &mut found);
     found
+}
+
+/// Single-account agents without an accounts roster stay hidden until they have a reading,
+/// but never disappear once a reading exists — ephemeral refresh errors must not flap them out.
+fn include_account_usage(has_accounts: bool, has_usage: bool) -> bool {
+    has_accounts || has_usage
+}
+
+fn account_usage_email(provider: &str, config_path: Option<&str>) -> Option<String> {
+    status::known(provider, config_path)
+        .and_then(|(checked, _)| checked.account)
+        .and_then(Result::ok)
+        .and_then(|account| account.email)
+        .or_else(|| {
+            (provider == "grok")
+                .then(|| crate::agent_accounts::plan_limits::grok_email(config_path))
+                .flatten()
+        })
 }
 
 /// Prevents a cached paid-plan reading (such as a stale Ultra snapshot) from leaking through
@@ -2134,5 +2152,49 @@ mod tests {
         unpaid::clear("antigravity", Some(&blocked_path));
         status::forget(Some("antigravity"), Some(&healthy_path));
         status::forget(Some("antigravity"), Some(&blocked_path));
+    }
+
+    #[test]
+    fn grok_stays_visible_across_expired_token_and_transient_failures_without_flapping() {
+        // Before any reading exists, single-account agents without an accounts roster stay hidden.
+        assert!(!include_account_usage(false, false));
+
+        // Once a persisted reading exists, Grok stays stably included whether a refresh just
+        // returned GROK_EXPIRED, NO_LIMITS, a network error, or cleared after FAILED_TTL.
+        let cached = usage::Reading {
+            usage: usage::Usage {
+                provider: "grok".into(),
+                plan: None,
+                tier: None,
+                windows: vec![usage::UsageWindow::new(
+                    None,
+                    "7d",
+                    32.0,
+                    Some(usage::UsageResetAt::Iso("2026-12-30T00:00:00Z".into())),
+                    Some(7 * 24 * 60),
+                )],
+                unavailable_reason: None,
+                resets: None,
+                light: true,
+            },
+            read_at: 1_700_000_000_000,
+        };
+
+        for problem in [
+            None,
+            Some(crate::agent_accounts::plan_limits::GROK_EXPIRED.to_owned()),
+            Some(crate::agent_accounts::plan_limits::NO_LIMITS.to_owned()),
+            Some("Could not reach the usage service".to_owned()),
+        ] {
+            let (read_at, usage, resolved_problem) =
+                resolved_account_usage("grok", Some(cached.clone()), problem.clone(), None);
+            assert_eq!(read_at, Some(cached.read_at));
+            assert!(usage.is_some());
+            assert_eq!(resolved_problem, problem);
+            assert!(
+                include_account_usage(false, usage.is_some()),
+                "Grok must stay visible when cached reading exists (problem={problem:?})"
+            );
+        }
     }
 }

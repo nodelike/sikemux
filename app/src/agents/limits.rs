@@ -284,11 +284,12 @@ impl<'a> Agent<'a> {
         let name = bench.agent_name(provider);
         let profiles = bench.accounts.of(provider);
         let accounts: Vec<Shown<'a>> = if profiles.is_empty() {
+            let usage = bench.usage_of(&launcher.id);
             vec![Shown {
                 profile: None,
                 name: name.to_owned(),
-                email: None,
-                usage: bench.usage_of(&launcher.id),
+                email: usage.and_then(|usage| usage.email.as_deref()),
+                usage,
                 signed_out: launcher.status.as_deref() == Some("signedOut"),
                 checking: launcher.status.is_none(),
             }]
