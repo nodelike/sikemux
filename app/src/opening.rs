@@ -4,7 +4,6 @@
 
 use crate::core::Target;
 use crate::hosts::Place;
-use crate::tabs::shows;
 use crate::toast;
 use crate::workbench::Strip;
 use gpui_kit::Window;
@@ -1267,13 +1266,17 @@ impl Workbench {
         match self.plan_open_agent(id, from.place()) {
             OpenAgentPlan::InFront { project } => {
                 let strip = Strip::Project(project.clone());
-                let shown = (self.tabs(&strip).iter())
-                    .find(|tab| shows(tab, PaneKind::Agent).is_some_and(|shown| shown == id))
-                    .map(|tab| tab.id.clone());
+                let shown = (self.tabs(&strip).iter()).find_map(|tab| {
+                    let mut views = crate::panes::views(&tab.pane);
+                    let chat =
+                        views.find(|view| view.kind == PaneKind::Agent && view.target == id)?;
+                    Some((tab.id.clone(), chat.id.clone()))
+                });
                 match shown {
-                    Some(shown) => {
+                    Some((tab, view)) => {
                         self.activate_project(&project);
-                        self.activate_tab(&strip, &shown);
+                        self.activate_tab(&strip, &tab);
+                        self.focus_pane(view, cx);
                     }
                     None => {
                         self.open_in_front(OpenTab::new(At::project(&project), PaneKind::Agent, id))

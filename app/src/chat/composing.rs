@@ -1370,16 +1370,19 @@ impl Chat {
 }
 
 impl Workbench {
-    /// Makes the composer of the chat in front, which needs the window.
+    /// Makes the composers of the chats the tab in front shows, which needs the window.
     pub(crate) fn compose(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(agent) = self.agent().map(|agent| agent.id) else {
-            return;
-        };
-        if !(self.chats.open.get(&agent)).is_some_and(|chat| chat.composer.is_none()) {
+        for agent in self.ids_on_stage() {
+            self.compose_chat(&agent, window, cx);
+        }
+    }
+
+    fn compose_chat(&mut self, agent: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if !(self.chats.open.get(agent)).is_some_and(|chat| chat.composer.is_none()) {
             return;
         }
-        let mut composing = self.new_composing(&agent, window, cx);
-        let Some(chat) = self.chats.open.get_mut(&agent) else {
+        let mut composing = self.new_composing(agent, window, cx);
+        let Some(chat) = self.chats.open.get_mut(agent) else {
             return;
         };
         let drafts = match crate::chat::draft::is_elsewhere(chat) {
@@ -1387,15 +1390,15 @@ impl Workbench {
             false => self.feeds.this.drafts.as_ref(),
         };
         if let Some(drafts) = drafts {
-            composing.start_from(drafts, &agent, window, cx);
+            composing.start_from(drafts, agent, window, cx);
         }
         chat.composer = Some(composing);
         self.watch_drafts();
-        if let Some(text) = self.chats.deliveries.remove(&agent) {
-            self.deliver(&agent, text, window, cx);
+        if let Some(text) = self.chats.deliveries.remove(agent) {
+            self.deliver(agent, text, window, cx);
         }
-        if let Some((paths, notes)) = self.chats.held_files.remove(&agent) {
-            self.attach_there(&agent, paths, notes, window, cx);
+        if let Some((paths, notes)) = self.chats.held_files.remove(agent) {
+            self.attach_there(agent, paths, notes, window, cx);
         }
     }
 
@@ -1586,31 +1589,48 @@ impl Workbench {
         }
     }
 
-    /// Keeps what the empty draft of the chat in front says in step with how the chat stands.
+    /// Keeps what the empty drafts of the chats shown say in step with how each chat stands, and
+    /// the keys in the one in front.
     pub(crate) fn hint(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(agent) = self.agent().map(|agent| agent.id) else {
+        let front = self.agent().map(|agent| agent.id);
+        if front.is_none() {
             self.chats.front = None;
-            return;
-        };
+        }
+        for row in self.agents_on_stage() {
+            let in_front = front.as_deref() == Some(row.id.as_str());
+            self.hint_chat(row, in_front, window, cx);
+        }
+    }
+
+    fn hint_chat(
+        &mut self,
+        row: AgentRow,
+        in_front: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let agent = row.id.clone();
         self.send_after_worktree(&agent, window, cx);
         self.settle_composer(&agent, window, cx);
         if !self.chats.open.contains_key(&agent) {
             return;
         }
-        self.focus_draft(&agent, window, cx);
+        if in_front {
+            self.focus_draft(&agent, window, cx);
+        }
         let steer_first = self.steers_mid_turn();
         let chief_hears = (self.chats.open.get(&agent))
             .and_then(|chat| chat.state.as_ref())
             .is_some_and(|head| head.chief_hears.is_some());
         let narrowed = (self.chats.open.get(&agent)).and_then(Chat::narrowed_to);
-        let to = self.agent().and_then(|row| match (narrowed, row.chief) {
+        let to = match (narrowed, row.chief) {
             (Some(ask), _) => Some((t!("Reply on #{ask}", ask = ask).to_owned(), true)),
             (None, true) => Some((t!("Tell @Chief what you want").to_owned(), true)),
             (None, false) => chief_hears
                 .then_some(row.name)
                 .flatten()
                 .map(|name| (t!("Send to @{name} · @Chief is told", name = name), false)),
-        });
+        };
         let waiting = (self.chats.open.get(&agent))
             .and_then(|chat| self.waiting_call(chat.target.place(), &agent, cx));
         let call_waits = waiting.is_some();

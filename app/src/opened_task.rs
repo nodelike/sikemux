@@ -4,13 +4,12 @@
 
 use gpui_kit::Context;
 use sikemux_view::inbox::AgentShown;
-use sikemux_view::layout::PaneKind;
 use sikemux_view::now::NowAsk;
 
 use crate::agents::rows::rows_of;
 use crate::chat::narrowed::Narrowed;
 use crate::core::Ask;
-use crate::tabs::shows;
+use crate::tabs::chats;
 use crate::toast;
 use crate::workbench::Workbench;
 
@@ -195,8 +194,7 @@ impl Workbench {
             return;
         };
         let latest = self.ask_of(opened.id).cloned();
-        let front = (self.tab()).and_then(|tab| shows(tab, PaneKind::Agent));
-        let here = front == Some(&opened.agent);
+        let here = (self.tab()).is_some_and(|tab| chats(tab).any(|agent| *agent == opened.agent));
         let Some(opened) = self.opened_task.as_mut() else {
             return;
         };
@@ -224,7 +222,7 @@ impl Workbench {
         let Some(id) = self.visits.ask_forward.take() else {
             return false;
         };
-        let front = (self.tab()).and_then(|tab| shows(tab, PaneKind::Agent));
+        let front = (self.tab()).and_then(|tab| self.chat_in(tab));
         if self.ask_of(id).is_none_or(|ask| front != Some(&ask.to)) {
             return false;
         }

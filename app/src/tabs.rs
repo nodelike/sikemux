@@ -851,6 +851,13 @@ impl Workbench {
     }
 }
 
+/// The agents whose chats the tab shows, one for each of its splits that holds one.
+pub fn chats(tab: &LayoutTab) -> impl Iterator<Item = &String> {
+    crate::panes::views(&tab.pane)
+        .filter(|view| view.kind == PaneKind::Agent)
+        .map(|view| view.target)
+}
+
 /// What the tab's first view of `kind` shows, among its splits.
 pub fn shows(tab: &LayoutTab, kind: PaneKind) -> Option<&String> {
     crate::panes::views(&tab.pane)

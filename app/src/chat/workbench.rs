@@ -1,13 +1,12 @@
 use gpui_kit::{App, Context, Entity, Focusable};
 use sikemux_view::chat::ChatPart;
-use sikemux_view::layout::PaneKind;
 use sikemux_wire::protocol::ChatAttachment;
 
 use super::{files, Chat, CHAT_RESTS_AFTER, MOST_ARRIVING};
 use crate::agents::rows::AgentRow;
 use crate::calls::reply::About;
 use crate::core::{Ask, ChatAsk, ChatNews, Target};
-use crate::tabs::shows;
+use crate::tabs::chats;
 use crate::workbench::Workbench;
 
 impl Workbench {
@@ -133,16 +132,20 @@ impl Workbench {
         }
     }
 
-    pub(crate) fn open_chat(&mut self, cx: &mut Context<Self>) {
-        let Some(AgentRow {
+    /// Opens every chat the tab in front shows.
+    pub(crate) fn open_chats(&mut self, cx: &mut Context<Self>) {
+        for agent in self.agents_on_stage() {
+            self.open_chat(agent, cx);
+        }
+    }
+
+    fn open_chat(&mut self, agent: AgentRow, cx: &mut Context<Self>) {
+        let AgentRow {
             id: agent,
             provider,
             place,
             ..
-        }) = self.agent()
-        else {
-            return;
-        };
+        } = agent;
         let tab_place = self.place();
         if let Some(chat) = self.chats.open.get_mut(&agent) {
             chat.tab_place = tab_place;
@@ -245,13 +248,20 @@ impl Workbench {
         }
     }
 
+    pub(crate) fn ids_on_stage(&self) -> Vec<String> {
+        self.agents_on_stage()
+            .into_iter()
+            .map(|agent| agent.id)
+            .collect()
+    }
+
     pub(crate) fn rest_chats_later(&mut self, cx: &mut Context<Self>) {
-        let front = self.agent().map(|agent| agent.id);
+        let shown = self.ids_on_stage();
         let anyone = self
             .chats
             .open
             .iter()
-            .any(|(agent, chat)| !chat.resting && Some(agent) != front.as_ref());
+            .any(|(agent, chat)| !chat.resting && !shown.contains(agent));
         if !anyone {
             self.chats.resting = None;
             return;
@@ -260,7 +270,7 @@ impl Workbench {
             .chats
             .resting
             .as_ref()
-            .is_some_and(|(counted_from, _)| *counted_from == front)
+            .is_some_and(|(counted_from, _)| *counted_from == shown)
         {
             return;
         }
@@ -271,12 +281,12 @@ impl Workbench {
                 bench.rest_chats_later(cx);
             });
         });
-        self.chats.resting = Some((front, task));
+        self.chats.resting = Some((shown, task));
     }
 
     pub(crate) fn rest_chats(&mut self, cx: &App) {
         self.chats.resting = None;
-        let front = self.agent().map(|agent| agent.id);
+        let shown = self.ids_on_stage();
         let call_agent = self
             .live_call
             .read(cx)
@@ -287,7 +297,7 @@ impl Workbench {
             .open
             .iter_mut()
             .filter(|(agent, chat)| {
-                Some(*agent) != front.as_ref()
+                !shown.contains(agent)
                     && Some(*agent) != call_agent.as_ref()
                     && !chat.resting
                     && chat.can_rest()
@@ -316,7 +326,7 @@ impl Workbench {
                     .projects
                     .values()
                     .flat_map(|layout| &layout.tabs)
-                    .any(|tab| shows(tab, PaneKind::Agent).is_some_and(|shown| shown == *agent))
+                    .any(|tab| chats(tab).any(|shown| shown == *agent))
             })
             .map(|(agent, _)| agent.clone())
             .collect();

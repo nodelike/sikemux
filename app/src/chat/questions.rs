@@ -812,18 +812,21 @@ impl Chat {
 }
 
 impl Workbench {
-    /// Gives each question in the front chat its own draft: what was typed for the question
+    /// Gives each question in the chats shown its own draft: what was typed for the question
     /// left is kept, and the one now on show gets back its unsent words or its typed answer.
     pub fn follow_question_drafts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(agent) = self.agent().map(|agent| agent.id) else {
-            return;
-        };
+        for agent in self.ids_on_stage() {
+            self.follow_question_draft(&agent, window, cx);
+        }
+    }
+
+    fn follow_question_draft(&mut self, agent: &str, window: &mut Window, cx: &mut Context<Self>) {
         let open: Vec<&Question> = self
             .feeds
             .questions_outside_calls()
-            .filter(|question| question.asks(&agent))
+            .filter(|question| question.asks(agent))
             .collect();
-        let Some(chat) = self.chats.open.get_mut(&agent) else {
+        let Some(chat) = self.chats.open.get_mut(agent) else {
             return;
         };
         let now = chat
@@ -859,7 +862,7 @@ impl Workbench {
             .unwrap_or_default();
         if shown != typed {
             draft.update(cx, |draft, cx| draft.set_value(shown, window, cx));
-            self.typed_draft(&agent, cx);
+            self.typed_draft(agent, cx);
         }
     }
 }

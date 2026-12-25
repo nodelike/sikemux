@@ -7,13 +7,13 @@ use sikemux_calls::call;
 use sikemux_calls::workspace::PinnedParams;
 use sikemux_view::device::{DeviceView, RecentInfo};
 use sikemux_view::inbox::{AgentShown, RemoteAgent};
-use sikemux_view::layout::PaneKind;
+use sikemux_view::layout::{PaneKind, Tab as LayoutTab};
 use sikemux_view::workspace::{AgentFace, PinnedChat, ProjectInfo};
 use sikemux_wire::protocol::{AgentGroup, AgentStatus};
 
 use crate::copies::Folded;
 use crate::hosts::Place;
-use crate::tabs::shows;
+use crate::tabs::chats;
 use crate::workbench::Workbench;
 
 #[derive(Clone, PartialEq)]
@@ -110,11 +110,29 @@ impl Workbench {
         worker(workers.iter().find(|worker| worker.shown.agent_id == id)?)
     }
 
-    /// The agent the tab in front shows.
+    /// The agent in front: of the chats in the tab in front, the one last used.
     pub fn agent(&self) -> Option<AgentRow> {
         let project = self.project()?;
-        let target = shows(self.tab()?, PaneKind::Agent)?;
-        self.agent_in(&project.id, target)
+        self.agent_in(&project.id, self.chat_in(self.tab()?)?)
+    }
+
+    /// Every agent whose chat the tab in front shows.
+    pub fn agents_on_stage(&self) -> Vec<AgentRow> {
+        let (Some(project), Some(tab)) = (self.project(), self.tab()) else {
+            return Vec::new();
+        };
+        chats(tab)
+            .filter_map(|id| self.agent_in(&project.id, id))
+            .collect()
+    }
+
+    /// The agent of the chat or desk `tab` has in focus, else of its first chat.
+    pub(crate) fn chat_in<'a>(&self, tab: &'a LayoutTab) -> Option<&'a String> {
+        (self.panes.focused.as_deref())
+            .and_then(|focused| crate::panes::find_view(&tab.pane, focused))
+            .filter(|view| matches!(view.kind, PaneKind::Agent | PaneKind::Desk))
+            .and_then(|view| chats(tab).find(|agent| *agent == view.target))
+            .or_else(|| chats(tab).next())
     }
 
     /// The agent `id` of the project `project` on the host in front.

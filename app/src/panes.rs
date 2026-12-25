@@ -857,12 +857,18 @@ impl Workbench {
         self.parts.redraw_stage(cx);
     }
 
-    /// Puts the focus on the view `id`, drawing the file tree again when that moves the desk
-    /// whose file it lights.
+    /// Puts the focus on the view `id`, drawing the rail again when that moves the chat in
+    /// front or the desk whose file it lights.
     pub(crate) fn focus_pane(&mut self, id: String, cx: &mut Context<Self>) {
-        let was = self.desk_file(cx);
+        let front = |bench: &Self| bench.tab().and_then(|tab| bench.chat_in(tab)).cloned();
+        let (was, was_front) = (self.desk_file(cx), front(self));
         self.panes.focused = Some(id);
-        if self.desk_file(cx) != was {
+        let front_moved = front(self) != was_front;
+        if front_moved {
+            self.watch_worktree();
+            self.parts.redraw_stage(cx);
+        }
+        if front_moved || self.desk_file(cx) != was {
             self.parts.redraw(&self.parts.agents, cx);
         }
     }

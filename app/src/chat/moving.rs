@@ -185,7 +185,7 @@ impl Workbench {
         let Some(tab) = self.tab() else {
             return;
         };
-        let agent = crate::tabs::shows(tab, sikemux_view::layout::PaneKind::Agent)
+        let agent = (self.chat_in(tab))
             .or_else(|| crate::tabs::shows(tab, sikemux_view::layout::PaneKind::Desk));
         if let Some(agent) = agent {
             self.toggle_yolo(agent);

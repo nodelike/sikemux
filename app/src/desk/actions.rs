@@ -28,7 +28,6 @@ use super::{
 };
 use crate::agents::rows::AgentRow;
 use crate::core::{Ask, Target, TerminalAsk};
-use crate::tabs::shows;
 use crate::toast;
 use crate::workbench::{PartSet, Strip, Workbench};
 
@@ -1162,17 +1161,7 @@ impl Workbench {
     /// The agent in the pane the person last used, else the tab's first agent, with its view.
     pub(crate) fn front_agent(&self) -> Option<(String, String, String)> {
         let tab = self.tab()?;
-        let focused = self
-            .panes
-            .focused
-            .as_deref()
-            .and_then(|focused| crate::panes::find_view(&tab.pane, focused));
-        let agent = match focused {
-            Some(view) if matches!(view.kind, PaneKind::Agent | PaneKind::Desk) => {
-                view.target.clone()
-            }
-            _ => shows(tab, PaneKind::Agent)?.clone(),
-        };
+        let agent = self.chat_in(tab)?.clone();
         let view = view_of(&tab.pane, PaneKind::Agent, &agent)?;
         Some((tab.id.clone(), view, agent))
     }
