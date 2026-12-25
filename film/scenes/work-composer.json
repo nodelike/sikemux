@@ -198,6 +198,15 @@
       {
         "say": "I'll start with how gift cards are stored.",
         "perSecond": 40
+      },
+      {
+        "tool": "Bash",
+        "input": {
+          "command": "pnpm test gift-cards",
+          "description": "Run the gift card tests"
+        },
+        "result": "ok",
+        "ms": 600000
       }
     ]
   }

@@ -87,7 +87,7 @@ snap work-composer-beside-chat-dark
 click 560,800
 settle 1
 snap work-composer-chat-focused-dark
-key escape
+click 764,98
 settle 1
 key cmd-k
 settle 3
@@ -133,5 +133,5 @@ snap work-composer-beside-chat-light
 click 560,800
 settle 1
 snap work-composer-chat-focused-light
-key escape
+click 764,98
 settle 1
