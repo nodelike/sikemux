@@ -511,7 +511,38 @@ impl AccountPicture {
 
 enum LogoState {
     Loading,
-    Ready(Option<Arc<Image>>),
+    Ready(Option<OrgLogo>),
+}
+
+/// An org's logo as it is drawn.
+#[derive(Clone)]
+pub struct OrgLogo {
+    pub image: Arc<Image>,
+    /// Mostly near-white over nothing, so a light theme's surface would swallow it.
+    pub pale: bool,
+}
+
+impl OrgLogo {
+    /// Reads every pixel, so a window makes one off its main thread.
+    pub fn new(image: Arc<Image>) -> Self {
+        let pale = image::load_from_memory(&image.bytes)
+            .is_ok_and(|decoded| is_pale(&decoded.into_rgba8()));
+        Self { image, pale }
+    }
+}
+
+fn is_pale(pixels: &image::RgbaImage) -> bool {
+    let (mut seen, mut white, mut clear) = (0u64, 0u64, 0u64);
+    for image::Rgba([r, g, b, alpha]) in pixels.pixels() {
+        match alpha {
+            0..=127 => clear += 1,
+            _ => {
+                seen += 1;
+                white += u64::from(*r.min(g).min(b) >= 200);
+            }
+        }
+    }
+    clear * 20 > seen && white * 2 > seen
 }
 
 #[derive(Default)]
@@ -523,10 +554,10 @@ pub struct OrgLogos {
 impl Global for OrgLogos {}
 
 impl OrgLogos {
-    pub fn image(&self, org_id: &str) -> Option<Arc<Image>> {
+    pub fn logo(&self, org_id: &str) -> Option<OrgLogo> {
         let logo = self.wanted.get(org_id)?;
         match self.logos.get(logo) {
-            Some(LogoState::Ready(image)) => image.clone(),
+            Some(LogoState::Ready(logo)) => logo.clone(),
             _ => None,
         }
     }
@@ -552,12 +583,12 @@ impl OrgLogos {
         fetch
     }
 
-    pub fn finish(&mut self, logo: &str, image: Option<Arc<Image>>) -> bool {
+    pub fn finish(&mut self, logo: &str, read: Option<OrgLogo>) -> bool {
         if !self.wanted.values().any(|wanted| wanted == logo) {
             return false;
         }
-        let loaded = image.is_some();
-        self.logos.insert(logo.to_owned(), LogoState::Ready(image));
+        let loaded = read.is_some();
+        self.logos.insert(logo.to_owned(), LogoState::Ready(read));
         loaded
     }
 
@@ -567,7 +598,10 @@ impl OrgLogos {
         !matches!(self.logos.get(logo), Some(LogoState::Ready(Some(_))))
             && self.finish(
                 logo,
-                Some(Arc::new(Image::from_bytes(ImageFormat::Png, png.to_vec()))),
+                Some(OrgLogo::new(Arc::new(Image::from_bytes(
+                    ImageFormat::Png,
+                    png.to_vec(),
+                )))),
             )
     }
 }

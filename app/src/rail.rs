@@ -1,4 +1,5 @@
 mod account;
+mod mark;
 mod projects;
 mod spaces;
 
@@ -17,7 +18,7 @@ use sikemux_view::prefs::{PreferenceChange, Preferences, ProjectSort, TabRailPag
 
 pub(crate) use account::avatar;
 use account::{account, add_account_bar};
-pub(crate) use projects::project_glyph;
+pub(crate) use mark::{chief_of, project_glyph, PlaceMark};
 use projects::{actions, masthead, project_sort, project_tree};
 use spaces::space_chief_row;
 pub(crate) use spaces::workspace_menu;

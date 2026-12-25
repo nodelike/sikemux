@@ -893,12 +893,13 @@ impl Workbench {
                 .request_typed::<call::OrgLogo>(OrgLogoParams { logo: logo.clone() });
             cx.spawn(async move |this, cx| {
                 let fetched = asked.await.ok().flatten();
-                let image = match fetched {
+                let read = match fetched {
                     Some(picture) => {
                         cx.background_executor()
-                            .spawn(
-                                async move { crate::picture::decode(&picture.mime, &picture.data) },
-                            )
+                            .spawn(async move {
+                                crate::picture::decode(&picture.mime, &picture.data)
+                                    .map(crate::picture::OrgLogo::new)
+                            })
                             .await
                     }
                     None => None,
@@ -906,7 +907,7 @@ impl Workbench {
                 let _ = this.update(cx, |bench, cx| {
                     if cx
                         .default_global::<crate::picture::OrgLogos>()
-                        .finish(&logo, image)
+                        .finish(&logo, read)
                     {
                         bench
                             .parts
