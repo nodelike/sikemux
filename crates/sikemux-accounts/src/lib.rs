@@ -379,7 +379,44 @@ pub struct HostRequest {
 }
 
 const HOST_REQUEST_METHODS: [&str; 5] = ["GET", "POST", "PUT", "PATCH", "DELETE"];
+const HOST_REQUEST_PATH_PREFIXES: [&str; 2] = ["/v1/", "/ee/v1/"];
 const MAX_HOST_REQUEST_PATH: usize = 2048;
+
+fn is_dot_segment(segment: &str) -> bool {
+    let lower = segment.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "." | ".." | "%2e" | "%2e%2e" | ".%2e" | "%2e."
+    )
+}
+
+fn has_encoded_separator(path_only: &str) -> bool {
+    path_only
+        .as_bytes()
+        .windows(3)
+        .any(|w| matches!(w, [b'%', b'2', b'f' | b'F'] | [b'%', b'5', b'c' | b'C']))
+}
+
+fn is_accounts_api_path(path: &str) -> bool {
+    if path.len() > MAX_HOST_REQUEST_PATH
+        || !path
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && b != b'|' && b != b'\\' && b != b'#')
+    {
+        return false;
+    }
+    let path_only = path.split_once('?').map_or(path, |(p, _)| p);
+    let Some(rest) = HOST_REQUEST_PATH_PREFIXES
+        .iter()
+        .find_map(|prefix| path_only.strip_prefix(prefix))
+    else {
+        return false;
+    };
+    if rest.is_empty() || path_only.contains("//") || has_encoded_separator(path_only) {
+        return false;
+    }
+    !rest.split('/').any(is_dot_segment)
+}
 
 impl HostRequest {
     pub fn message(&self) -> String {
@@ -395,10 +432,7 @@ impl HostRequest {
         if !HOST_REQUEST_METHODS.contains(&self.method.as_str()) {
             return Err("the method is not one the accounts API takes");
         }
-        let path_fits = self.path.starts_with("/v1/")
-            && self.path.len() <= MAX_HOST_REQUEST_PATH
-            && self.path.bytes().all(|b| b.is_ascii_graphic() && b != b'|');
-        if !path_fits {
+        if !is_accounts_api_path(&self.path) {
             return Err("the path is not an accounts API path");
         }
         let is_sha256 = self.body_sha256.len() == 64
@@ -552,5 +586,63 @@ mod tests {
         assert_eq!(super::api_base(), "https://sikemux.internal.example");
         super::set_runtime_api_base(None).expect("reset url");
         assert_eq!(super::api_base(), default);
+    }
+
+    #[test]
+    fn host_request_allows_v1_and_ee_v1_and_rejects_unsafe_paths() {
+        let request = |path: &str| super::HostRequest {
+            method: "GET".to_owned(),
+            path: path.to_owned(),
+            time: 1_760_000_000,
+            body_sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+                .to_owned(),
+        };
+
+        for valid in [
+            "/v1/devices?role=client",
+            "/v1/vault/personal",
+            "/ee/v1/orgs/org_123/catalog",
+            "/ee/v1/orgs/org_123/projects/proj.1/git-token?scope=read",
+            "/ee/v1/orgs/org_123/rbac/settings",
+        ] {
+            assert!(
+                request(valid).check().is_ok(),
+                "expected valid accounts path: {valid}"
+            );
+        }
+
+        for invalid in [
+            "",
+            "/",
+            "/v1",
+            "/v1/",
+            "/ee/v1",
+            "/ee/v1/",
+            "/ee/v2/orgs/org_123/catalog",
+            "/admin/v1/devices",
+            "https://api.sikemux.com/v1/devices",
+            "https://api.sikemux.com/ee/v1/orgs/org_123/catalog",
+            "//evil.example/v1/devices",
+            "/v1//devices",
+            "/ee/v1//orgs/org_123",
+            "/v1/../admin",
+            "/ee/v1/../../admin",
+            "/ee/v1/orgs/org_123/..",
+            "/ee/v1/orgs/./catalog",
+            "/ee/v1/orgs/%2e%2e/admin",
+            "/ee/v1/orgs/%2E%2E/admin",
+            "/ee/v1/orgs/..%2fadmin",
+            "/ee/v1/orgs/..%5Cadmin",
+            "/ee/v1/orgs\\..\\admin",
+            "/ee/v1/orgs/org_123#frag",
+            "/ee/v1/orgs/org_123|smuggle",
+            "/ee/v1/orgs/org 123",
+        ] {
+            assert_eq!(
+                request(invalid).check(),
+                Err("the path is not an accounts API path"),
+                "expected rejected path: {invalid}"
+            );
+        }
     }
 }
