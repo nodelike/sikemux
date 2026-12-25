@@ -436,4 +436,51 @@ impl Target {
     ) -> impl Future<Output = Result<(), String>> + use<> {
         self.request_typed::<call::ServersRemove>(params)
     }
+
+    pub fn tailscale_shares(
+        &self,
+        params: Option<sikemux_calls::tailscale::TailscaleSharesParams>,
+    ) -> impl Future<Output = Result<sikemux_calls::tailscale::TailscaleSharesView, String>> + use<>
+    {
+        self.request_typed::<call::TailscaleShares>(params)
+    }
+
+    pub fn tailscale_share_start(
+        &self,
+        params: sikemux_calls::tailscale::TailscaleShareStartParams,
+    ) -> impl Future<Output = Result<sikemux_calls::tailscale::TailscaleShareOutcome, String>> + use<>
+    {
+        self.request_typed::<call::TailscaleShareStart>(params)
+    }
+
+    pub fn tailscale_share_stop(
+        &self,
+        params: sikemux_calls::tailscale::TailscaleShareStopParams,
+    ) -> impl Future<Output = Result<sikemux_calls::tailscale::TailscaleShareStopResult, String>> + use<>
+    {
+        self.request_typed::<call::TailscaleShareStop>(params)
+    }
+
+    pub fn tailscale_funnel_start(
+        &self,
+        params: sikemux_calls::tailscale::TailscaleFunnelStartParams,
+    ) -> impl Future<Output = Result<sikemux_calls::tailscale::TailscaleShareOutcome, String>> + use<>
+    {
+        self.request_typed::<call::TailscaleFunnelStart>(params)
+    }
+
+    pub fn tailscale_funnel_stop(
+        &self,
+        params: sikemux_calls::tailscale::TailscaleFunnelStopParams,
+    ) -> impl Future<Output = Result<sikemux_calls::tailscale::TailscaleShareOutcome, String>> + use<>
+    {
+        self.request_typed::<call::TailscaleFunnelStop>(params)
+    }
+
+    pub fn tailscale_acknowledge_cert_log(
+        &self,
+    ) -> impl Future<Output = Result<sikemux_view::tailscale::TailscaleCapabilities, String>> + use<>
+    {
+        self.request_typed::<call::TailscaleAcknowledgeCertLog>(sikemux_calls::params::NoParams {})
+    }
 }
