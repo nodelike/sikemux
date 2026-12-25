@@ -52,7 +52,6 @@ const WIDTH: f32 = 368.;
 const HEAD: f32 = 38.;
 const FOOT: f32 = 34.;
 const COLUMN: f32 = 48.;
-const TRAIL: f32 = 10.;
 /// The sheet's columns for the time left and the hour.
 const LEFT: f32 = 50.;
 const AT: f32 = 86.;
@@ -573,13 +572,12 @@ fn popover(
         .into_any_element()
 }
 
-/// The columns every row shares: a mark, a name, the session, the week, and a little room.
+/// The columns every row shares: a mark, a name, the session and the week.
 fn columns(
     mark: AnyElement,
     name: impl IntoElement,
     session: AnyElement,
     week: AnyElement,
-    trail: AnyElement,
     cx: &App,
 ) -> Div {
     let column = |cell| {
@@ -599,16 +597,6 @@ fn columns(
         .child(div().flex_1().min_w_0().child(name))
         .child(column(session))
         .child(column(week))
-        .child(
-            div()
-                .flex_none()
-                .w(px(TRAIL))
-                .h(px(16.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(trail),
-        )
 }
 
 /// A column's name, in spaced capitals.
@@ -643,7 +631,6 @@ fn header(cx: &App) -> Div {
         )
         .child(column(t!("SESSION")))
         .child(column(t!("WEEK")))
-        .child(div().flex_none().w(px(TRAIL)))
 }
 
 /// Every account, and the way into each.
@@ -792,12 +779,23 @@ fn mark(
         .into_any_element()
 }
 
+/// A percent, after the red dot when the account has one.
+fn marked(dot: Option<AnyElement>, percent: Div) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(4.))
+        .children(dot)
+        .child(percent)
+}
+
 /// A limit's two lines: how much is used, over how long until it refills.
 fn cell(
     id: String,
     shown: &Shown,
     window: &UsageWindow,
     label: &str,
+    dot: Option<AnyElement>,
     now: u64,
     cx: &App,
 ) -> AnyElement {
@@ -859,21 +857,22 @@ fn cell(
         .flex_col()
         .items_end()
         .tooltip(ui::tooltip(says))
-        .child(used)
+        .child(marked(dot, used))
         .child(when)
         .into_any_element()
 }
 
 /// A column the plan has no limit for.
-fn no_cell(id: String, says: &'static str, cx: &App) -> AnyElement {
+fn no_cell(id: String, says: &'static str, dot: Option<AnyElement>, cx: &App) -> AnyElement {
     div()
         .id(SharedString::from(id))
         .tooltip(ui::tooltip(says))
-        .child(
+        .child(marked(
+            dot,
             ui::text("–", TEXT_SM, FontWeight::NORMAL)
                 .line_height(px(scaled(16., cx)))
                 .text_color(Tokens::get(cx).icon_quiet),
-        )
+        ))
         .into_any_element()
 }
 
@@ -897,56 +896,45 @@ fn account(view: &View, agent: &Agent, shown: &Shown, cx: &App) -> AnyElement {
         ),
         None => (session, week, t!("Session"), t!("Week")),
     };
-    let draw =
-        |part: &str, window: Option<&UsageWindow>, label: &str, none: &'static str| match window {
-            Some(window) => cell(id(part), shown, window, label, view.now, cx),
-            None => no_cell(id(part), none, cx),
-        };
-    let session = draw(
-        "session",
-        session,
-        session_name,
-        t!("This plan has no session limit"),
-    );
-    let week = draw("week", week, week_name, t!("This plan has no week limit"));
     let spent = (scopes.iter())
         .flat_map(|scope| [scope.session, scope.week])
         .flatten()
         .map(|window| window.used_at(view.now))
         .fold(0., f64::max);
-    let trail = div()
-        .relative()
-        .size(px(TRAIL))
-        .child(
-            div()
-                .opacity(0.)
-                .group_hover(group.clone(), |chevron| chevron.opacity(1.))
-                .child(ui::icon(Icon::Chevron, TRAIL).text_color(t.text_tertiary)),
-        )
-        .when(spent >= 90., |trail| {
-            trail.child(
-                div()
-                    .id(SharedString::from(id("spent")))
-                    .absolute()
-                    .inset_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .group_hover(group.clone(), |dot| dot.opacity(0.))
-                    .tooltip(ui::tooltip(t!(
-                        "A model limit on this account is at {used}%",
-                        used = spent.round()
-                    )))
-                    .child(div().size(px(5.)).rounded_full().bg(t.danger)),
-            )
-        });
+    let dot = (spent >= 90.).then(|| {
+        div()
+            .id(SharedString::from(id("spent")))
+            .tooltip(ui::tooltip(t!(
+                "A model limit on this account is at {used}%",
+                used = spent.round()
+            )))
+            .child(div().size(px(5.)).rounded_full().bg(t.danger))
+            .into_any_element()
+    });
+    let draw = |part: &str, window: Option<&UsageWindow>, label: &str, none, dot| match window {
+        Some(window) => cell(id(part), shown, window, label, dot, view.now, cx),
+        None => no_cell(id(part), none, dot, cx),
+    };
+    let session = draw(
+        "session",
+        session,
+        session_name,
+        t!("This plan has no session limit"),
+        None,
+    );
+    let week = draw(
+        "week",
+        week,
+        week_name,
+        t!("This plan has no week limit"),
+        dot,
+    );
     let name = div()
         .id(SharedString::from(id("who")))
         .min_w_0()
         .flex()
         .flex_col()
-        // Right-aligned percents leave this room, and long addresses need it.
-        .child(who(agent, shown, cx).mr(px(-12.)))
+        .child(who(agent, shown, cx))
         .when_some(stand_in.as_ref(), |name, scope| {
             name.child(
                 ui::text(scope.name.clone(), TEXT_3XS_H, FontWeight::NORMAL)
@@ -967,7 +955,6 @@ fn account(view: &View, agent: &Agent, shown: &Shown, cx: &App) -> AnyElement {
         name,
         session,
         week,
-        trail.into_any_element(),
         cx,
     )
     .id(group.clone())
@@ -1263,7 +1250,7 @@ fn footer(view: &View, agents: &[Agent], others: usize, bare: bool, cx: &App) ->
             {
                 let ink = t.text_tertiary;
                 move |turned| {
-                    ui::icon(Icon::Chevron, TRAIL)
+                    ui::icon(Icon::Chevron, 10.)
                         .text_color(ink)
                         .with_transformation(Transformation::rotate(gpui_kit::Radians(turned)))
                         .into_any_element()

@@ -51,8 +51,9 @@ made for other apps.
   section. The ring fills with the fullest window of the accounts new chats start on, amber
   from 70% and red from 90%. Its popover lists one row per account: the agent, a masked email,
   then Session and Week as a percent over the time to its refill, with no meters or bars. A
-  model's own limit shows there only as a red dot from 90%. Accounts without limits wait behind
-  a plain "N more accounts".
+  model's own limit shows there only as a red dot before the week from 90%. Header, rows and
+  footer share one margin on both sides. Accounts without limits wait behind a plain "N more
+  accounts".
 - Pressing a row turns the popover to that account, with "All accounts" as the way back: its
   plan and whether new chats start there, every limit with the hour it refills, then on a sunken
   ground at the foot the resets it holds. Timed windows refill; a reset refills one now. A used
