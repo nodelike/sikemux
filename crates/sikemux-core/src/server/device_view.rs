@@ -840,12 +840,12 @@ pub(crate) fn title_chief_recents(core: &Core, chats: &mut [sikemux_view::device
         .map(|ran| format!("{}:{}", ran.provider, ran.session_id))
         .collect();
     for chat in chats {
-        let is_chief = chat
+        chat.chief = chat
             .agent_id
             .as_deref()
             .is_some_and(|id| chiefs.contains(id))
             || sessions.contains(&chat.id);
-        if is_chief {
+        if chat.chief {
             chat.title = sikemux_view::chat::CHIEF_ROLE.to_owned();
         }
     }

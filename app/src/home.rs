@@ -541,8 +541,9 @@ fn agent_header(
         .when_some(chain, PaneHeader::back)
         .when_some(chief, PaneHeader::fact)
         .title_view(title)
-        .mark(match agent.face.is_some() {
-            true => {
+        .mark(match (agent.chief, agent.face.is_some()) {
+            (true, _) => agent.mark(16., cx),
+            (false, true) => {
                 let picked = agent.id.clone();
                 div()
                     .id("agent-buddy")
@@ -553,7 +554,7 @@ fn agent_header(
                     )
                     .into_any_element()
             }
-            false => ui::mark(&agent.provider, 16., cx).into_any_element(),
+            (false, false) => ui::mark(&agent.provider, 16., cx).into_any_element(),
         })
         .when_some(agent.handle().filter(|_| !agent.chief), |header, name| {
             header.name(format!("@{name}"))

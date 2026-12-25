@@ -742,6 +742,10 @@ pub(super) fn tidy_tags(tags: Vec<String>) -> Vec<String> {
 
 /// Changes some of an agent's fields; a null one is cleared.
 pub fn update_agent(core: &Core, params: UpdateAgentParams) -> CoreResult<WorkspaceAgent> {
+    let own_look = params.patch.title.is_some() || params.patch.buddy.is_some();
+    if own_look && core.workspaces().is_chief(&params.agent_id) {
+        return Err("@Chief keeps its title and mark".into());
+    }
     core.workspaces()
         .edit_agent(&params.agent_id, |agent| params.patch.apply(agent))
 }
