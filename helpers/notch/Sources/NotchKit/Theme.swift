@@ -1,6 +1,7 @@
 import AppKit
 import CoreText
 import Observation
+import os
 import SwiftUI
 
 /// The app's colours and type. The island wears the person's theme through `worn`.
@@ -38,23 +39,27 @@ enum Theme {
         let size: CGFloat
     }
 
-    private static let fontLock = NSLock()
-    private static var registered = false
-    private static var registeredFonts: Set<String> = []
-    private static var italicFonts: [ItalicKey: Font] = [:]
+    private struct FontState {
+        var registered = false
+        var regular = false
+        var medium = false
+        var semibold = false
+        var italicFonts: [ItalicKey: Font] = [:]
+    }
+
+    private static let fontState = OSAllocatedUnfairLock(initialState: FontState())
 
     /// Loads Figtree from `directory`, or else from the helper app's own resources;
     /// without either the island falls back to the system face.
     static func registerFonts(in directory: String?) {
-        fontLock.lock()
-        guard !registered,
-              let directory = directory ?? Bundle.main.resourceURL?.appendingPathComponent("Fonts").path
-        else {
-            fontLock.unlock()
-            return
+        let dir: String? = fontState.withLock { state in
+            guard !state.registered,
+                  let directory = directory ?? Bundle.main.resourceURL?.appendingPathComponent("Fonts").path
+            else { return nil }
+            state.registered = true
+            return directory
         }
-        registered = true
-        fontLock.unlock()
+        guard let directory = dir else { return }
 
         var loaded: Set<String> = []
         let names = (try? FileManager.default.contentsOfDirectory(atPath: directory)) ?? []
@@ -73,41 +78,47 @@ enum Theme {
                 }
             }
         }
-        fontLock.lock()
-        registeredFonts.formUnion(loaded)
-        fontLock.unlock()
+        let loadedRegular = loaded.contains("Figtree-Regular")
+        let loadedMedium = loaded.contains("Figtree-Medium")
+        let loadedSemibold = loaded.contains("Figtree-SemiBold")
+        fontState.withLock { state in
+            if loadedRegular { state.regular = true }
+            if loadedMedium { state.medium = true }
+            if loadedSemibold { state.semibold = true }
+        }
     }
 
-    private static func hasRegisteredFont(_ name: String) -> Bool {
-        fontLock.lock()
-        let ok = registeredFonts.contains(name)
-        fontLock.unlock()
-        return ok
+    private static func uiFontSlot(_ weight: Font.Weight) -> (name: String, loaded: Bool) {
+        switch weight {
+        case .semibold, .bold, .heavy, .black:
+            return ("Figtree-SemiBold", fontState.withLock(\.semibold))
+        case .medium:
+            return ("Figtree-Medium", fontState.withLock(\.medium))
+        default:
+            return ("Figtree-Regular", fontState.withLock(\.regular))
+        }
     }
 
     static func ui(_ size: CGFloat, _ weight: Font.Weight = .regular) -> Font {
-        let name = uiFontName(weight)
-        if hasRegisteredFont(name) {
-            return .custom(name, fixedSize: size)
+        let slot = uiFontSlot(weight)
+        if slot.loaded {
+            return .custom(slot.name, fixedSize: size)
         }
         return .system(size: size, weight: weight)
     }
 
     static func uiItalic(_ size: CGFloat, _ weight: Font.Weight = .regular) -> Font {
-        let name = uiFontName(weight)
-        guard hasRegisteredFont(name) else {
+        let slot = uiFontSlot(weight)
+        guard slot.loaded else {
             return .system(size: size, weight: weight).italic()
         }
-        let key = ItalicKey(name: name, size: size)
-        fontLock.lock()
-        if let cached = italicFonts[key] {
-            fontLock.unlock()
+        let key = ItalicKey(name: slot.name, size: size)
+        if let cached = fontState.withLock({ $0.italicFonts[key] }) {
             return cached
         }
-        fontLock.unlock()
 
         let font: Font
-        if let base = NSFont(name: name, size: size) {
+        if let base = NSFont(name: slot.name, size: size) {
             // Bundled Figtree has no italic faces; NSFont's matrix encodes size in m11/m22.
             let oblique = AffineTransform(m11: size, m12: 0, m21: size * 0.2, m22: size, tX: 0, tY: 0)
             if let slanted = NSFont(descriptor: base.fontDescriptor.withMatrix(oblique), size: 0) {
@@ -118,18 +129,8 @@ enum Theme {
         } else {
             font = .system(size: size, weight: weight).italic()
         }
-        fontLock.lock()
-        italicFonts[key] = font
-        fontLock.unlock()
+        fontState.withLock { $0.italicFonts[key] = font }
         return font
-    }
-
-    private static func uiFontName(_ weight: Font.Weight) -> String {
-        switch weight {
-        case .semibold, .bold, .heavy, .black: return "Figtree-SemiBold"
-        case .medium: return "Figtree-Medium"
-        default: return "Figtree-Regular"
-        }
     }
 
     static func mono(_ size: CGFloat, _ weight: Font.Weight = .regular) -> Font {

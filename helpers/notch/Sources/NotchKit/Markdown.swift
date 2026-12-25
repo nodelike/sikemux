@@ -122,29 +122,59 @@ struct MarkdownStyle {
 }
 
 enum Markdown {
+    private final class Box<Value> {
+        let value: Value
+        init(_ value: Value) { self.value = value }
+    }
+
     private static let allowedSchemes: Set<String> = ["http", "https", "mailto", "sikemux"]
+    private static let blocksCache: NSCache<NSString, Box<[MarkdownBlock]>> = {
+        let cache = NSCache<NSString, Box<[MarkdownBlock]>>()
+        cache.countLimit = 128
+        return cache
+    }()
+    private static let plainLineCache: NSCache<NSString, NSString> = {
+        let cache = NSCache<NSString, NSString>()
+        cache.countLimit = 128
+        return cache
+    }()
+    private static let questionPartsCache: NSCache<NSString, Box<(headline: String?, body: String?)>> = {
+        let cache = NSCache<NSString, Box<(headline: String?, body: String?)>>()
+        cache.countLimit = 128
+        return cache
+    }()
 
     /// Splits an ask question into its lead headline line and optional markdown body below it.
     static func questionParts(_ source: String) -> (headline: String?, body: String?) {
+        let key = source as NSString
+        if let cached = questionPartsCache.object(forKey: key) { return cached.value }
         let normalized = normalizeNewlines(source)
         let lines = normalized.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
-        guard let firstIndex = lines.firstIndex(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty }) else {
-            return (nil, nil)
+        let result: (headline: String?, body: String?)
+        if let firstIndex = lines.firstIndex(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty }) {
+            let firstLine = lines[firstIndex]
+            if startsStructuredBlock(firstLine) {
+                let whole = lines[firstIndex...].joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+                result = (nil, whole.isEmpty ? nil : whole)
+            } else {
+                let headline = stripHeadingPrefix(firstLine.trimmingCharacters(in: .whitespaces))
+                let restLines = lines.dropFirst(firstIndex + 1).drop(while: { $0.trimmingCharacters(in: .whitespaces).isEmpty })
+                let rest = restLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+                result = (headline.isEmpty ? nil : headline, rest.isEmpty ? nil : rest)
+            }
+        } else {
+            result = (nil, nil)
         }
-        let firstLine = lines[firstIndex]
-        if startsStructuredBlock(firstLine) {
-            let whole = lines[firstIndex...].joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-            return (nil, whole.isEmpty ? nil : whole)
-        }
-        let headline = stripHeadingPrefix(firstLine.trimmingCharacters(in: .whitespaces))
-        let restLines = lines.dropFirst(firstIndex + 1).drop(while: { $0.trimmingCharacters(in: .whitespaces).isEmpty })
-        let rest = restLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-        return (headline.isEmpty ? nil : headline, rest.isEmpty ? nil : rest)
+        questionPartsCache.setObject(Box(result), forKey: key)
+        return result
     }
 
     /// Strips markdown syntax down to a single clean line for compact collapsed rows.
     static func plainLine(_ source: String) -> String {
+        let key = source as NSString
+        if let cached = plainLineCache.object(forKey: key) { return cached as String }
         let blocks = parseBlocks(source)
+        var result: String?
         for block in blocks {
             let text: String
             switch block {
@@ -158,9 +188,14 @@ enum Markdown {
                 text = code.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.first(where: { !$0.isEmpty }) ?? ""
             }
             let collapsed = collapseWhitespace(text)
-            if !collapsed.isEmpty { return collapsed }
+            if !collapsed.isEmpty {
+                result = collapsed
+                break
+            }
         }
-        return collapseWhitespace(source)
+        let final = result ?? collapseWhitespace(source)
+        plainLineCache.setObject(final as NSString, forKey: key)
+        return final
     }
 
     static func plainText(_ inlines: [MarkdownInline]) -> String {
@@ -180,6 +215,8 @@ enum Markdown {
     }
 
     static func parseBlocks(_ source: String) -> [MarkdownBlock] {
+        let key = source as NSString
+        if let cached = blocksCache.object(forKey: key) { return cached.value }
         let normalized = normalizeNewlines(source)
         let lines = normalized.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
         var blocks: [MarkdownBlock] = []
@@ -282,6 +319,7 @@ enum Markdown {
             }
         }
 
+        blocksCache.setObject(Box(blocks), forKey: key)
         return blocks
     }
 

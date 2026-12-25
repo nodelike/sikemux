@@ -1,11 +1,7 @@
 {
   "fields": {
-    "DeviceView": "workspace attentions inbox calls now faceStyle load voiceCall",
+    "DeviceView": "workspace attentions inbox calls faceStyle load voiceCall",
     "VoiceCallSnapshot": "sessionId agentId agentName phase muted startedAt statusText captionPrev captionNow speakerNow",
-    "ProjectNow": "project rows release closed",
-    "NowRow": "agent group lead since",
-    "NowRelease": "branch tag taggedAt sinceTag ci releasing running",
-    "NowClosed": "agent name at why work lead",
     "HostLoad": "overloaded loadAverage cores builds",
     "AgentBuild": "agentId command",
     "Workspace": "projects launchers palette",
