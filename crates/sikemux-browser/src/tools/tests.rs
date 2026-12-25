@@ -1184,3 +1184,149 @@ fn preview_text_audit_allows_long_unfolded_reports_without_folding_nag() {
     assert!(warnings.iter().any(|w| w["kind"] == "piiEmail"));
     assert!(!warnings.iter().any(|w| w["kind"] == "unfoldedTooLong"));
 }
+
+#[test]
+fn preview_pii_email_ignores_masked_emails_and_flags_real_ones() {
+    let masked_samples = [
+        "vik•••s@gmail.com",
+        "kis•••i@gmail.com",
+        "k***@sikemux.com",
+        "vik***s@gmail.com",
+        "vik…s@gmail.com",
+        "vik···s@gmail.com",
+        "vik...s@gmail.com",
+        "...s@gmail.com",
+        "k...@sikemux.com",
+        "vikxxxs@gmail.com",
+        "xxx@gmail.com",
+        "k_xxx@sikemux.com",
+        "kXXXs@gmail.com",
+        "Claude·vik•••s@gmail.com",
+        "Claude·vik···s@gmail.com",
+    ];
+    let masked_text = masked_samples.join(" ");
+    let warnings = audit_preview_text(&masked_text, &masked_text, &[]);
+    assert!(
+        !warnings.iter().any(|w| w["kind"] == "piiEmail"),
+        "masked emails must not trigger piiEmail: {warnings:?}"
+    );
+
+    let real_samples = [
+        "kishore@sikemux.com",
+        "alice@realcompany.io.",
+        "(alex@sikemux.com)",
+        "Claude·bob@realcompany.io",
+    ];
+    for sample in real_samples {
+        let warnings = audit_preview_text(sample, sample, &[]);
+        assert!(
+            warnings.iter().any(|w| w["kind"] == "piiEmail"),
+            "real email {sample:?} must still trigger piiEmail: {warnings:?}"
+        );
+    }
+}
+
+#[test]
+fn preview_lint_keeps_inline_masked_email_spans_joined_while_catching_real_emails() {
+    let run_nodes = |nodes_js: &str| -> Value {
+        let rt = rquickjs::Runtime::new().unwrap();
+        let ctx = rquickjs::Context::full(&rt).unwrap();
+        let raw: String = ctx.with(|ctx| {
+            let harness = format!(
+                r#"(() => {{
+                    const mkEl = (tagName, display, parent) => ({{
+                        nodeType: 1,
+                        tagName,
+                        hidden: false,
+                        parentElement: parent,
+                        _style: {{ display, visibility: "visible", opacity: "1", color: "rgb(0, 0, 0)", backgroundColor: "rgba(0, 0, 0, 0)" }},
+                        getBoundingClientRect: () => ({{ width: 100, height: 16 }}),
+                        closest: () => null,
+                    }});
+                    const mkText = (nodeValue, parent) => ({{ nodeType: 3, nodeValue, parentElement: parent }});
+                    const doc = {{ scrollWidth: 1120, clientWidth: 1120, _style: {{ fontFamily: "sans-serif" }}, hasAttribute: () => false }};
+                    const body = {{
+                        nodeType: 1,
+                        tagName: "BODY",
+                        hidden: false,
+                        parentElement: null,
+                        scrollWidth: 1120,
+                        _style: {{ display: "block", fontFamily: "sans-serif", color: "rgb(0, 0, 0)", backgroundColor: "rgb(255, 255, 255)" }},
+                        hasAttribute: () => false,
+                        querySelectorAll: () => [],
+                        getBoundingClientRect: () => ({{ width: 1120, height: 800 }}),
+                        closest: () => null,
+                    }};
+                    const nodes = ({nodes_js})(body, mkEl, mkText);
+                    let idx = 0;
+                    globalThis.window = globalThis;
+                    globalThis.NodeFilter = {{ SHOW_ELEMENT: 1, SHOW_TEXT: 4 }};
+                    globalThis.getComputedStyle = (el) => (el && el._style) || {{}};
+                    globalThis.document = {{
+                        documentElement: doc,
+                        body,
+                        fonts: [],
+                        querySelector: (sel) => sel.includes("viewport") ? {{ hasAttribute: () => false, getAttribute: () => "width=device-width, initial-scale=1" }} : null,
+                        createTreeWalker: () => ({{ nextNode: () => (idx < nodes.length ? nodes[idx++] : null) }}),
+                    }};
+                }})();
+                (() => {{
+                    {PREVIEW_LINT_SCRIPT}
+                }})()"#
+            );
+            ctx.eval::<String, _>(harness.as_str()).unwrap()
+        });
+        serde_json::from_str(&raw).unwrap()
+    };
+
+    // Masked email styled with an inline `<i class="red">•••</i>` inside `<span class="who">`
+    // must remain a single token (`Claude·vik•••s@gmail.com`) instead of leaking `s@gmail.com`.
+    let masked = run_nodes(
+        r#"(body, mkEl, mkText) => {
+            const idc = mkEl("DIV", "flex", body);
+            const who = mkEl("SPAN", "inline", idc);
+            const bold = mkEl("B", "inline", who);
+            const sep = mkEl("I", "inline", who);
+            const red = mkEl("I", "inline", who);
+            return [
+                idc, who, bold, mkText("Claude", bold),
+                sep, mkText("·", sep),
+                mkText("vik", who), red, mkText("•••", red), mkText("s@gmail.com", who),
+            ];
+        }"#,
+    );
+    let visible = masked["visibleText"].as_str().unwrap_or_default();
+    let prose = masked["proseText"].as_str().unwrap_or_default();
+    let warnings = audit_preview_text(visible, prose, &[]);
+    assert!(
+        !warnings.iter().any(|w| w["kind"] == "piiEmail"),
+        "inline masked email should not warn (visible={visible:?}): {warnings:?}"
+    );
+
+    // Real email in the same `<span class="who">` after `<i class="sep">·</i>`, and real email
+    // after `<br>`, must both still be caught.
+    let real = run_nodes(
+        r#"(body, mkEl, mkText) => {
+            const idc = mkEl("DIV", "flex", body);
+            const who = mkEl("SPAN", "inline", idc);
+            const bold = mkEl("B", "inline", who);
+            const sep = mkEl("I", "inline", who);
+            const br = mkEl("BR", "inline", body);
+            return [
+                idc, who, bold, mkText("Claude", bold),
+                sep, mkText("·", sep),
+                mkText("kishore@sikemux.com", who),
+                br, mkText("s@gmail.com", body),
+            ];
+        }"#,
+    );
+    let visible = real["visibleText"].as_str().unwrap_or_default();
+    let prose = real["proseText"].as_str().unwrap_or_default();
+    let warnings = audit_preview_text(visible, prose, &[]);
+    let email_warning = warnings.iter().find(|w| w["kind"] == "piiEmail");
+    assert_eq!(
+        email_warning.and_then(|w| w["count"].as_u64()),
+        Some(2),
+        "expected both real emails to be flagged (visible={visible:?}): {warnings:?}"
+    );
+}
