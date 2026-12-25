@@ -19,6 +19,7 @@ use sikemux_view::workspace::ProjectInfo;
 
 pub(crate) use super::board::goal::Overrule;
 use crate::server::parts::Parts;
+use crate::server::project_move::ProjectMove;
 use crate::server::workspace_state::WorkspaceParts;
 pub use sikemux_calls::chief::{
     OpenChiefParams, OpenSpaceChiefParams, OpenedChief, OpenedSpaceChief, SpaceHome,
@@ -356,7 +357,32 @@ fn be_with(seat: &mut Seat, now: u64) {
     }
 }
 
-fn note(core: &Core, chief: &str, text: String) {
+/// What a chief's lines and the person's rulings on them name, as the project they are of merges
+/// into another or comes back out. `took_seat` is the chief that keeps its seat across the move.
+pub(crate) fn move_project(core: &Core, moving: &ProjectMove, took_seat: Option<&str>) {
+    core.chiefs().change(|saved| {
+        if let Some(seat) = took_seat.and_then(|chief| saved.seats.get_mut(chief)) {
+            seat.project.clone_from(&moving.into.id);
+        }
+        if moving.shares_record() {
+            return;
+        }
+        let rows = (saved.seats.values_mut().flat_map(|seat| &mut seat.rows))
+            .chain(saved.lines.values_mut().flatten());
+        for row in rows {
+            if let Some(key) = notices::moved_key(moving, &row.key) {
+                row.key = key;
+                notices::follow_line(moving, &mut row.update);
+            }
+        }
+        let overrules = std::mem::take(&mut saved.overrules);
+        saved.overrules = (overrules.into_iter())
+            .map(|(key, overrule)| (notices::moved_key(moving, &key).unwrap_or(key), overrule))
+            .collect();
+    });
+}
+
+pub(crate) fn note(core: &Core, chief: &str, text: String) {
     core.chiefs().seat(chief, |seat| {
         seat.notes.push((epoch_ms(), text));
         if seat.notes.len() > MOST_NOTES {

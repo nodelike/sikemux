@@ -19,7 +19,6 @@ use sikemux_wire::protocol::{AgentStatus, ChatInfo, ChatState, SessionInfo};
 use crate::cli::protocol::HarnessRequest;
 
 use super::connection::blocking;
-use super::workspace::project_of;
 use super::Core;
 
 /// The terminals of agents that have no chat here, the agent's id with each.
@@ -111,13 +110,12 @@ fn stands(status: AgentStatus, unstarted: bool, has_mail: bool) -> AgentStatus {
 /// puts them. Reads the disk to place agents in projects.
 pub(crate) fn listed(core: &Core) -> Vec<Listed> {
     let (chats, sessions) = core.ranked_infos();
-    let projects = core.workspaces().project_paths();
     let place = |agent_id: &str, cwd: Option<&std::path::Path>| {
         core.names()
             .get(agent_id)
             .map(|named| (named.project, named.parent))
             .unwrap_or_else(|| {
-                let project = cwd.map_or_else(String::new, |cwd| project_of(cwd, &projects));
+                let project = cwd.map_or_else(String::new, |cwd| core.workspaces().project_of(cwd));
                 (project, None)
             })
     };

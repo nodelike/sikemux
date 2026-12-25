@@ -24,6 +24,7 @@ use sikemux_view::pins::{
 use sikemux_wire::protocol::ChatContext;
 
 use super::connection::blocking;
+use super::project_move::{Items, ProjectMove};
 use super::{Core, CoreError, CoreResult, What};
 use crate::git::Git;
 
@@ -830,6 +831,55 @@ pub(crate) fn project_removed(core: &Core, project: &str) {
     if let Some(file) = core.pins().file(project) {
         let _ = std::fs::remove_file(file);
     }
+}
+
+/// Moves a merging project's pins to the other's file.
+pub(crate) fn move_project(
+    core: &Core,
+    moving: &ProjectMove,
+    items: &mut Items,
+) -> std::io::Result<()> {
+    let pins = core.pins();
+    let _writing = pins.writing.locked();
+    let files = {
+        let mut by_id = pins.by_id.locked();
+        let mut changed = false;
+        for pin in by_id.values_mut() {
+            if moving.takes(items, &pin.project, &pin.id) {
+                pin.project.clone_from(&moving.into.folder);
+                changed = true;
+            }
+        }
+        // A move cut short can have left a pin's line in both files.
+        if items.looking() || !(changed || moving.back) {
+            return Ok(());
+        }
+        [&moving.into.folder, &moving.from.folder].map(|project| {
+            let kept: Vec<Pin> = (by_id.values())
+                .filter(|pin| pin.project == *project)
+                .cloned()
+                .collect();
+            (project, kept)
+        })
+    };
+    for (project, kept) in files {
+        let Some(path) = pins.file(project) else {
+            continue;
+        };
+        if kept.is_empty() && !path.exists() {
+            continue;
+        }
+        let mut lines = Vec::new();
+        for pin in &kept {
+            serde_json::to_writer(&mut lines, pin)?;
+            lines.push(b'\n');
+        }
+        if let Some(folder) = path.parent() {
+            sikemux_process::files::private_folder(folder)?;
+        }
+        sikemux_process::files::write_atomic(&path, &lines, true)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn project_renamed(

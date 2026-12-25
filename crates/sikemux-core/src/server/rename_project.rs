@@ -1,6 +1,7 @@
 use std::collections::HashSet;
+use std::future::Future;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use sikemux_calls::workspace::{RenameProjectParams, RenameProjectResult};
 use sikemux_process::files::{real_path, rebase_project_path};
@@ -19,6 +20,7 @@ use crate::server::harness;
 use crate::server::lsp;
 use crate::server::memory;
 use crate::server::open_files;
+use crate::server::org_catalog;
 use crate::server::parts::Parts;
 use crate::server::pins;
 use crate::server::project_files;
@@ -30,9 +32,19 @@ use crate::server::worktree;
 use crate::server::{Core, CoreError, CoreResult};
 use crate::sessions;
 
-fn rename_lock() -> &'static tokio::sync::Mutex<()> {
-    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+/// Does `work` while nothing else renames, merges or removes a project, then what passed over
+/// the projects meanwhile.
+pub(crate) async fn moving_alone<T>(
+    core: &Arc<Core>,
+    work: impl Future<Output = CoreResult<T>>,
+) -> CoreResult<T> {
+    let result = {
+        let _alone = core.workspaces().moves.write().await;
+        work.await
+    };
+    git::follow_projects(core);
+    org_catalog::sync::wake(core);
+    result
 }
 
 fn validate_folder_name(name: &str) -> CoreResult<&str> {
@@ -165,7 +177,7 @@ fn project_agents(
         .collect()
 }
 
-fn agent_is_busy(core: &Core, agent: &WorkspaceAgent) -> bool {
+pub(crate) fn agent_is_busy(core: &Core, agent: &WorkspaceAgent) -> bool {
     if core.chats().at_work(&agent.id) {
         return true;
     }
@@ -210,8 +222,13 @@ pub(crate) async fn rename(
     core: &Arc<Core>,
     params: RenameProjectParams,
 ) -> CoreResult<RenameProjectResult> {
-    let _guard = rename_lock().lock().await;
+    moving_alone(core, rename_now(core, params)).await
+}
 
+async fn rename_now(
+    core: &Arc<Core>,
+    params: RenameProjectParams,
+) -> CoreResult<RenameProjectResult> {
     let projects = core.workspaces().projects();
     let project = find_project(
         &projects,

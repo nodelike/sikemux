@@ -51,6 +51,7 @@ pub mod layout;
 pub mod lsp;
 pub mod mcp_apps;
 pub mod memory;
+pub mod merge_projects;
 pub mod messages;
 pub mod model_providers;
 pub mod mods;

@@ -9,7 +9,7 @@ use crate::server::remote_state::RemoteParts;
 use crate::server::serving::ServeCore;
 use crate::server::serving::ServeParts;
 use crate::server::workspace_state::{WorkspaceCore, WorkspaceParts};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -192,6 +192,8 @@ pub(crate) struct Harness {
     pub(crate) page_index: Arc<page_index::PageIndex>,
     pub(crate) page_shares: pages::PageShares,
     pub(crate) advisor: super::advisor::AdvisorTracker,
+    /// Agents whose tasks were renumbered mid-turn, and what the first call naming one is told.
+    renumbered: Mutex<HashMap<String, String>>,
 }
 
 impl Harness {
@@ -215,6 +217,26 @@ impl Harness {
             page_index: Arc::new(page_index::PageIndex::new(data_dir)),
             page_shares: pages::PageShares::default(),
             advisor: super::advisor::AdvisorTracker::default(),
+            renumbered: Mutex::default(),
+        }
+    }
+
+    pub(crate) fn tasks_renumbered(&self, agent: String, told: String) {
+        self.renumbered.locked().insert(agent, told);
+    }
+
+    /// Refuses, once, an agent's call that names a task by a number from before a merge or its
+    /// undo, since that number may be another task's now.
+    fn renumbered_once(&self, request: &HarnessRequest) -> Result<(), String> {
+        let names_task = ["task", "parent", "work"]
+            .iter()
+            .any(|key| (request.params.get(key)).is_some_and(|id| !id.is_null() && *id != 0));
+        let agent = request.agent_id.as_ref().filter(|_| names_task);
+        match agent.and_then(|agent| self.renumbered.locked().remove(agent)) {
+            Some(told) => Err(format!(
+                "Nothing was done. {told} Send it again with the number you mean."
+            )),
+            None => Ok(()),
         }
     }
 
@@ -656,6 +678,7 @@ pub(crate) async fn record_write(
     core: &Arc<Core>,
     request: &HarnessRequest,
 ) -> Result<Value, String> {
+    core.harness().renumbered_once(request)?;
     match request.method.as_str() {
         "task.add" => board::add(core, request).await,
         "task.claim" => board::claim(core, request).await,
@@ -718,6 +741,7 @@ async fn dispatch(
             crate::cut::MARK
         ));
     }
+    core.harness().renumbered_once(&request)?;
     if let Some(agent_id) = request.agent_id.as_deref() {
         core.space().taint().check_external_chat_tool(
             agent_id,

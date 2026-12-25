@@ -577,6 +577,10 @@ pub(crate) fn set_identities(
     discovered: Vec<(PathBuf, Option<crate::git::remote::ProjectIdentities>)>,
 ) -> bool {
     use crate::git::remote::ProjectIdentities;
+    // Whoever moves projects has them followed again once done.
+    let Ok(_still) = core.workspaces().standing_still() else {
+        return false;
+    };
     let existing_projects = core.workspaces().projects();
     let repo_identities: Vec<(PathBuf, Option<String>)> = discovered
         .iter()

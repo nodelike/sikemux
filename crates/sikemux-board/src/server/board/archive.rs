@@ -3,6 +3,7 @@
 //! the person clearing any.
 
 use crate::server::board_state::BoardParts;
+use crate::server::project_move::ProjectMove;
 use std::io::Write;
 
 use super::*;
@@ -116,25 +117,78 @@ fn file(data: &Path, project: &str) -> PathBuf {
         .with_extension("jsonl")
 }
 
+/// Adds the archived cards of a project that merges to the other's file, under their new
+/// numbers. An undo takes them out of it again; the first file is never changed by a merge.
+pub(super) fn move_project(boards: &Boards, moving: &ProjectMove) -> Result<(), String> {
+    let Some(data) = boards.folder.as_deref().and_then(Path::parent) else {
+        return Ok(());
+    };
+    let (from, into) = (
+        file(data, &moving.from.folder),
+        file(data, &moving.into.folder),
+    );
+    let read = |path: &Path| match std::fs::read_to_string(path) {
+        Ok(text) => Ok(text),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(error) => Err(format!("The finished cards could not be read: {error}")),
+    };
+    let leaving = read(&from)?;
+    if leaving.is_empty() {
+        return Ok(());
+    }
+    let mut own: HashSet<(u64, u64)> = (read(&into)?.lines())
+        .filter_map(|line| serde_json::from_str::<Card>(line).ok())
+        .map(|card| (card.id, card.at))
+        .collect();
+    let mut stays = String::new();
+    let mut cards = Vec::new();
+    for line in leaving.lines() {
+        let card = serde_json::from_str::<Card>(line).ok();
+        let Some(mut card) = card.filter(|card| !moving.back || moving.cards.took(card.id)) else {
+            stays.push_str(line);
+            stays.push('\n');
+            continue;
+        };
+        card.id = moving.card(card.id);
+        card.parent = card.parent.map(|id| moving.card(id));
+        for id in &mut card.depends_on {
+            *id = moving.card(*id);
+        }
+        if own.insert((card.id, card.at)) {
+            cards.push(card);
+        }
+    }
+    let unkept = |error: std::io::Error| format!("The finished cards could not be kept: {error}");
+    write(&into, &cards).map_err(unkept)?;
+    if moving.back && stays.len() != leaving.len() {
+        sikemux_process::files::write_atomic(&from, stays.as_bytes(), false).map_err(unkept)?;
+    }
+    Ok(())
+}
+
+fn write(path: &Path, cards: &[Card]) -> std::io::Result<()> {
+    if cards.is_empty() {
+        return Ok(());
+    }
+    if let Some(folder) = path.parent() {
+        std::fs::create_dir_all(folder)?;
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    for card in cards {
+        writeln!(file, "{}", serde_json::to_string(card)?)?;
+    }
+    Ok(())
+}
+
 /// Adds the cards to their board's file, off the thread that holds the boards.
 fn append(path: PathBuf, cards: Vec<Card>) {
-    let written = move || -> std::io::Result<()> {
-        if let Some(folder) = path.parent() {
-            std::fs::create_dir_all(folder)?;
-        }
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)?;
-        for card in &cards {
-            writeln!(file, "{}", serde_json::to_string(card)?)?;
-        }
-        Ok(())
-    };
     let spawned = std::thread::Builder::new()
         .name("sikemux-board-archive".into())
         .spawn(move || {
-            if let Err(error) = written() {
+            if let Err(error) = write(&path, &cards) {
                 eprintln!("sikemux core: finished cards were not archived: {error}");
             }
         });

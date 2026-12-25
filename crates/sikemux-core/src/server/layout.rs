@@ -33,6 +33,7 @@ use sikemux_view::workspace::Workspace;
 use sikemux_wire::protocol::{SessionId, SessionInfo};
 
 use super::kept::Kept;
+use super::project_move::{Items, ProjectMove};
 use super::{Core, CoreError, CoreResult};
 
 const FILE: &str = "layout.json";
@@ -206,6 +207,45 @@ impl Layouts {
             self.kept.flush();
         }
         changed
+    }
+
+    /// Moves a merging project's tabs to the end of the other's strip, and what clients have in
+    /// front with them.
+    pub(crate) fn move_project(&self, moving: &ProjectMove, items: &mut Items) {
+        let mut guard = self.layout.locked();
+        let layout = &mut *guard;
+        let (from, into) = (&moving.from.id, &moving.into.id);
+        let Some(strip) = layout.projects.get_mut(from) else {
+            return;
+        };
+        let took: Vec<Tab> = strip
+            .tabs
+            .extract_if(.., |tab| moving.takes(items, &moving.from.folder, &tab.id))
+            .collect();
+        if items.looking() {
+            return;
+        }
+        let front = strip.active.clone();
+        let front = front.filter(|front| took.iter().any(|tab| tab.id == *front));
+        if !moving.back {
+            layout.projects.remove(from);
+        } else if front.is_some() {
+            strip.active = strip.tabs.first().map(|tab| tab.id.clone());
+        }
+        let strip = layout.projects.entry(into.clone()).or_default();
+        strip.tabs.extend(took);
+        if front.is_some() || !moving.back {
+            if layout.active_project.as_ref() == Some(from) {
+                strip.active = front.or(strip.active.take());
+                layout.active_project = Some(into.clone());
+            }
+            for front in self.fronts.locked().values_mut() {
+                if front.active_project.as_ref() == Some(from) {
+                    front.active_project = Some(into.clone());
+                }
+            }
+        }
+        self.kept.save_soon(layout);
     }
 }
 
@@ -1554,6 +1594,10 @@ async fn owning_project(core: &Arc<Core>, path: &Path, root: &str) -> CoreResult
         .find(|(candidate, _)| candidate.to_string_lossy() == owner)
     {
         return Ok(id.clone());
+    }
+    let home = PathBuf::from(core.workspaces().project_of(path));
+    if let Some(project) = projects.iter().find(|known| canonical(&known.path) == home) {
+        return Ok(project.id.clone());
     }
     let params = super::workspace::AddProjectParams::at(root.into());
     Ok(super::workspace::add_project(core, params).await?.id)

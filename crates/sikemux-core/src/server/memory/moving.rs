@@ -3,7 +3,7 @@
 //! a rule of the person's that names something of this repository, and on a project's rule the
 //! person keeps for another project too.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -262,6 +262,21 @@ pub(super) fn rekeyed(held: &mut Held, old: &str, new: &str) -> bool {
         changed = true;
     }
     changed
+}
+
+/// The rules `held` took in from the store under `key`, by number.
+pub(super) fn absorbed_from(held: &Held, key: &str) -> BTreeSet<u64> {
+    (held.absorbed.iter())
+        .filter(|taken| taken.key == key)
+        .map(|taken| taken.rule.id)
+        .collect()
+}
+
+/// Sends the rules `ids` that `held` took in to the store under `key`, should they go back.
+pub(super) fn absorbed_to(held: &mut Held, ids: &BTreeSet<u64>, key: &str) {
+    for taken in (held.absorbed.iter_mut()).filter(|taken| ids.contains(&taken.rule.id)) {
+        taken.key = key.to_owned();
+    }
 }
 
 /// Points what `held` keeps about entry `old` at its new number, and remembers the change for

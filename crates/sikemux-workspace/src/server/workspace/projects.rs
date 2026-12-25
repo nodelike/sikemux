@@ -11,6 +11,7 @@ impl Workspaces {
         let path = canonical_path(&path);
         let (path, name) = normalize_project_input(path, name);
         let path = canonical_path(&path);
+        let still = self.standing_still();
         let project = self.change(|saved| {
             if let Some(project) = saved
                 .projects
@@ -19,6 +20,11 @@ impl Workspaces {
             {
                 return Ok(project.clone());
             }
+            let merged = |merged: &MergedFolder| canonical_path(&merged.from) == path;
+            let _still = match saved.merged.iter().any(merged) {
+                true => Some(still?),
+                false => None,
+            };
             if saved.projects.len() >= MAX_PROJECTS {
                 return Err("this host already keeps as many projects as it can".into());
             }
@@ -80,8 +86,12 @@ impl Workspaces {
                 work_badge: None,
                 org_project: None,
                 org_match_hint: None,
+                kept_separate: Vec::new(),
             };
             check_project(&project, saved)?;
+            saved
+                .merged
+                .retain(|merged| canonical_path(&merged.from) != project.path);
             saved.projects.push(project.clone());
             Ok(project)
         })?;
@@ -239,6 +249,7 @@ impl Workspaces {
                 work_badge: None,
                 org_project: None,
                 org_match_hint: None,
+                kept_separate: Vec::new(),
             };
             saved.projects.push(project.clone());
             Ok(project)
@@ -367,6 +378,7 @@ impl Workspaces {
             }
             saved.projects.retain(|project| project.id != id);
             saved.agents.retain(|kept| kept.agent.project != id);
+            saved.merged.retain(|merged| merged.into != id);
             self.reaches.prune_redundant_unassigned(&mut saved.projects);
             Ok((id, removed_path, released))
         })?;
@@ -1159,13 +1171,14 @@ impl Workspaces {
             .collect();
         let canonical_cwd = canonical_path(cwd);
         let resolved = in_main_checkout(&canonical_cwd).unwrap_or(canonical_cwd);
-        if let Some(matched) = paths
-            .iter()
-            .map(|project| canonical_path(project))
-            .filter(|project| resolved.starts_with(project))
-            .max_by_key(|project| project.as_os_str().len())
+        let merged = self.merged_homes();
+        if let Some((_, home)) = (merged.iter().map(|(from, home)| (from, home)))
+            .chain(paths.iter().map(|path| (path, path)))
+            .map(|(folder, home)| (canonical_path(folder), home))
+            .filter(|(folder, _)| resolved.starts_with(folder))
+            .max_by_key(|(folder, _)| folder.as_os_str().len())
         {
-            return matched.to_string_lossy().into_owned();
+            return canonical_path(home).to_string_lossy().into_owned();
         }
         // Check attached repositories when `cwd` sits inside an external repo attached to a
         // single project.
@@ -1526,6 +1539,11 @@ pub(super) fn check_project(project: &ProjectInfo, saved: &Saved) -> CoreResult<
     if project.repos.len() > MAX_PROJECT_REPOS {
         return Err("the project has more attached repositories than the core keeps".into());
     }
+    if project.kept_separate.len() > MAX_PROJECTS
+        || (project.kept_separate.iter()).any(|id| id.is_empty() || too_long(id, MAX_FIELD_CHARS))
+    {
+        return Err("the projects it is kept apart from are outside the core's limits".into());
+    }
     for repo in &project.repos {
         if repo.id.is_empty()
             || repo.name.is_empty()
@@ -1543,7 +1561,7 @@ pub(super) fn check_project(project: &ProjectInfo, saved: &Saved) -> CoreResult<
     Ok(())
 }
 
-fn make_project_repo(
+pub(super) fn make_project_repo(
     path: PathBuf,
     name: Option<String>,
     primary: bool,
@@ -1582,7 +1600,7 @@ fn make_project_repo(
     }
 }
 
-fn ensure_single_primary(repos: &mut [AttachedRepo]) {
+pub(super) fn ensure_single_primary(repos: &mut [AttachedRepo]) {
     if repos.is_empty() {
         return;
     }
@@ -1759,6 +1777,12 @@ pub fn set_primary_project_repo(
 
 /// Stops offering a project, and closes its agents.
 pub fn remove_project(core: &Core, params: RemoveProjectParams) -> CoreResult<()> {
+    let _still = core.workspaces().standing_still()?;
+    drop_project(core, params)
+}
+
+/// As [`remove_project`], for a project too new to be part of a merge.
+pub(crate) fn drop_project(core: &Core, params: RemoveProjectParams) -> CoreResult<()> {
     let before = core.workspaces().agent_ids();
     let (id, removed_path, released_repos) = core
         .workspaces()

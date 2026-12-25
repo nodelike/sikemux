@@ -26,6 +26,7 @@ use sikemux_view::turn::{AccountHold, ChecksStand, TurnPhase, TurnState, TurnWai
 
 use super::changed::{ChangedCore, What};
 use super::kept::Kept;
+use super::project_move::{Items, ProjectMove};
 use super::Core;
 
 pub(super) const FILE: &str = "now.json";
@@ -111,6 +112,26 @@ impl super::part::Part for Now {
         }
         Vec::new()
     }
+}
+
+/// Moves what a merging project's strip says closed.
+pub(crate) fn move_project(core: &Core, moving: &ProjectMove, items: &mut Items) {
+    core.now().change(|saved| {
+        let Some(log) = saved.closed.get_mut(&moving.from.id) else {
+            return;
+        };
+        let took: Vec<NowClosed> = log
+            .extract_if(.., |entry| {
+                moving.takes(items, &moving.from.folder, &entry.agent)
+            })
+            .collect();
+        if took.is_empty() {
+            return;
+        }
+        let log = saved.closed.entry(moving.into.id.clone()).or_default();
+        log.extend(took);
+        log.sort_by_key(|entry| std::cmp::Reverse(entry.at));
+    });
 }
 
 /// An agent of `project` closed: its strip logs it, newest first, until it is reopened.

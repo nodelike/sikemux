@@ -16,6 +16,7 @@ use sikemux_view::work::{RunOutcome, StandingSummary, WorkRun, WorkRunFilter};
 
 use super::{kept, waits_on_person, CardStatus, Core};
 use crate::server::board_state::BoardParts;
+use crate::server::project_move::ProjectMove;
 
 const RUNS_FOLDER: &str = "runs";
 const THIRTY_DAYS_MS: u64 = 30 * 24 * 60 * 60 * 1000;
@@ -677,6 +678,17 @@ impl RunStore {
         let mut cache = self.cache.locked();
         let runs = self.ensure_loaded(&mut cache, key, work_id);
         rollup(runs, now, existing)
+    }
+
+    /// Points the runs under way at the board their card moved to.
+    pub(super) fn follow(&self, moving: &ProjectMove) {
+        for run in self.active_agents.locked().values_mut() {
+            if run.key == moving.from.key && (!moving.back || moving.cards.took(run.work_id)) {
+                run.work_id = moving.card(run.work_id);
+                run.key.clone_from(&moving.into.key);
+                run.project.clone_from(&moving.into.folder);
+            }
+        }
     }
 
     pub fn rekey(&self, old_key: &str, new_key: &str) {

@@ -525,7 +525,10 @@ pub(crate) fn reconcile_org_catalog(
         let mut repo_matches: Vec<(usize, String)> = Vec::new();
         if !catalog_repo_ids.is_empty() {
             for (idx, project) in projects.iter().enumerate() {
-                if project.org_project.is_some() || project.space_home {
+                if project.org_project.is_some()
+                    || project.space_home
+                    || project.kept_separate.contains(&stable_identity)
+                {
                     continue;
                 }
                 let local_ids =
@@ -570,6 +573,7 @@ pub(crate) fn reconcile_org_catalog(
                 .filter(|(_, project)| {
                     project.org_project.is_none()
                         && !project.space_home
+                        && !project.kept_separate.contains(&stable_identity)
                         && project.space.as_deref() == Some(space_id)
                 })
                 .filter(|(_, project)| {
@@ -792,7 +796,9 @@ pub(crate) fn connect_local_project(
         &identity_to_path,
         Some((&fallback_path, fallback_id.as_deref())),
     );
-    target.identity = Some(org_project_identity(canonical_org, &cproj.id));
+    let identity = org_project_identity(canonical_org, &cproj.id);
+    target.kept_separate.retain(|kept| *kept != identity);
+    target.identity = Some(identity);
     target.org_project = Some(build_org_link(canonical_org, cproj, epoch_ms()));
     target.org_match_hint = None;
     if target.space.is_none() {
@@ -800,6 +806,43 @@ pub(crate) fn connect_local_project(
     }
 
     Ok(target.clone())
+}
+
+/// Turns a project whose org project is archived, or no longer open to the person, into one of
+/// this computer alone. It is marked as kept apart from the org project, so a later sync leaves
+/// it be even when the org project comes back.
+pub(crate) fn keep_project_local(
+    projects: &mut [ProjectInfo],
+    project_id: &str,
+) -> CoreResult<ProjectInfo> {
+    let project = (projects.iter_mut())
+        .find(|project| project.id == project_id)
+        .ok_or_else(|| CoreError::from("that project is not on this host"))?;
+    let Some(link) = &project.org_project else {
+        return Err(format!("{} is not an org project", project.name).into());
+    };
+    if link.is_active() {
+        return Err(format!("{} is still open in its org", project.name).into());
+    }
+    let org_identity = org_project_identity(&link.org_id, &link.org_project_id);
+    if !project.kept_separate.contains(&org_identity) {
+        project.kept_separate.push(org_identity);
+    }
+    project.org_project = None;
+    project.org_match_hint = None;
+    project.identity = Some(sikemux_view::workspace::new_workspace_identity(
+        &uuid::Uuid::new_v4().to_string(),
+    ));
+    project.repos.retain(|repo| repo.path.is_some());
+    for repo in &mut project.repos {
+        repo.org_repo_id = None;
+    }
+    if !project.repos.iter().any(|repo| repo.primary) {
+        if let Some(first) = project.repos.first_mut() {
+            first.primary = true;
+        }
+    }
+    Ok(project.clone())
 }
 
 /// Fetches the org catalog for every signed-in org (or just `only_org`) and reconciles it into
@@ -842,21 +885,13 @@ pub(crate) async fn sync_all(
         } else {
             None
         };
-        let catalog =
+        let (catalog, etag) =
             match super::fetch_catalog_if_modified(core, org_id, cached_etag.as_deref()).await {
                 Ok(super::CatalogFetch::NotModified) => {
                     summary.synced_orgs += 1;
                     continue;
                 }
-                Ok(super::CatalogFetch::Modified { catalog, etag }) => {
-                    if let Some(tag) = etag {
-                        core.org_catalog_sync()
-                            .etags
-                            .locked()
-                            .insert(canonical_org.clone(), tag);
-                    }
-                    catalog
-                }
+                Ok(super::CatalogFetch::Modified { catalog, etag }) => (catalog, etag),
                 Err(error) => {
                     if only_org.is_some() {
                         return Err(error);
@@ -873,6 +908,15 @@ pub(crate) async fn sync_all(
             .map(|space| space.id);
 
         let workspaces = core.workspaces();
+        // A merge or rename wakes this again once it is done.
+        let _still = match workspaces.standing_still() {
+            Ok(still) => still,
+            Err(error) if only_org.is_some() => return Err(error),
+            Err(_) => continue,
+        };
+        if let Some(tag) = etag {
+            (core.org_catalog_sync().etags.locked()).insert(canonical_org.clone(), tag);
+        }
         let outcome = workspaces.mutate_projects(|projects, _, _| {
             Ok(reconcile_org_catalog(
                 projects,
@@ -896,7 +940,8 @@ pub(crate) async fn sync_all(
         any_changed |= outcome.changed;
     }
 
-    if only_org.is_none() {
+    let still = core.workspaces().standing_still();
+    if only_org.is_none() && still.is_ok() {
         let active_set: HashSet<String> = shown_orgs.into_iter().map(|org| org.id).collect();
         let org_revoked = core.workspaces().mutate_projects(|projects, _, _| {
             Ok(revoke_removed_orgs(
@@ -921,6 +966,7 @@ pub(crate) async fn sync_all(
         }
     }
 
+    drop(still);
     for dir in created_dirs {
         let _ = std::fs::create_dir_all(dir);
     }

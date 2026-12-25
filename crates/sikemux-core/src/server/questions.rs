@@ -45,6 +45,7 @@ use super::kept::Kept;
 use super::messages;
 use super::notify::Signal;
 use super::person_calls;
+use super::project_move::{Items, ProjectMove};
 use super::wake::{sooner, Wake};
 use super::Core;
 

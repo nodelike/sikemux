@@ -37,6 +37,7 @@ use self::log::{CallLog, Entry};
 use super::access::Peer;
 use super::activity_log::{ActivityLog, AskOutcome, AttentionMetric};
 use super::changed::What;
+use super::project_move::{Items, ProjectMove};
 use super::{Core, CoreError, CoreResult};
 
 /// How long an answered or closed call stays in the device view.
@@ -85,6 +86,16 @@ impl Kept {
     /// What raised it, first and since.
     fn sources(&self) -> impl Iterator<Item = &Source> {
         std::iter::once(&self.source).chain(self.also.iter().map(|also| &also.source))
+    }
+
+    fn whole(&self) -> Entry {
+        Entry::Raised {
+            call: Box::new(self.call.clone()),
+            source: self.source.clone(),
+            also: self.also.clone(),
+            key: self.key.clone(),
+            yes: self.yes.clone(),
+        }
     }
 }
 
@@ -318,6 +329,10 @@ fn apply(book: &mut Book, entry: Entry) {
 /// does.
 fn apply_with(book: &mut Book, entry: Entry, prune: bool) {
     let id = entry.id().to_owned();
+    if let Entry::Moved { .. } = entry {
+        book.entries.remove(&id);
+        return;
+    }
     if let Entry::Raised {
         call,
         source,
@@ -351,7 +366,7 @@ fn apply_with(book: &mut Book, entry: Entry, prune: bool) {
     };
     let call = &mut kept.call;
     match entry {
-        Entry::Raised { .. } => {}
+        Entry::Raised { .. } | Entry::Moved { .. } => {}
         Entry::Joined { asker, source, .. } => {
             let agent = asker.agent_id.clone();
             if !waits_on(call, &agent) {
@@ -529,13 +544,7 @@ fn ask_outcome_of(book: &Book, entry: &Entry) -> Option<AskOutcome> {
 fn still_open(book: &Book, project: &str) -> Vec<Entry> {
     book.iter()
         .filter(|kept| kept.call.project == project && kept.call.state == CallState::Open)
-        .map(|kept| Entry::Raised {
-            call: Box::new(kept.call.clone()),
-            source: kept.source.clone(),
-            also: kept.also.clone(),
-            key: kept.key.clone(),
-            yes: kept.yes.clone(),
-        })
+        .map(Kept::whole)
         .collect()
 }
 
@@ -549,8 +558,24 @@ impl PersonCalls {
     ) -> Self {
         let log = CallLog::new(data_dir);
         let mut book = Book::new();
-        for entry in log.read_all() {
-            apply(&mut book, entry);
+        for entries in log.read_all() {
+            let mut own = Book::new();
+            for entry in entries {
+                apply(&mut own, entry);
+            }
+            for kept in own.into_values() {
+                let id = kept.call.id.clone();
+                // A core that stopped while a call moved left it in both projects' files.
+                if book.get(&id).is_some() {
+                    let moved = Entry::Moved { id, at: epoch_ms() };
+                    let project = &kept.call.project;
+                    if let Err(error) = log.append(project, &moved, false, Vec::new) {
+                        eprintln!("sikemux core: a call was not written down: {error}");
+                    }
+                    continue;
+                }
+                book.entries.insert(id, kept);
+            }
         }
         let now = epoch_ms();
         let mut after_start = AfterStart::default();
@@ -618,6 +643,50 @@ impl PersonCalls {
             history_cache: Mutex::default(),
             activity,
         }
+    }
+
+    /// Moves the calls of a merged project, those open and those settled lately, into the other's
+    /// file. A call is written there before it leaves its own, so none is lost on the way.
+    pub fn move_project(&self, moving: &ProjectMove, items: &mut Items) {
+        let mut book = self.book.locked();
+        let ids: Vec<String> = (book.iter())
+            .filter(|kept| moving.takes(items, &kept.call.project, &kept.call.id))
+            .map(|kept| kept.call.id.clone())
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        for id in ids {
+            let into_open = still_open(&book, &moving.into.folder);
+            let Some(kept) = book.get_mut(&id) else {
+                continue;
+            };
+            let call = &mut kept.call;
+            call.project.clone_from(&moving.into.folder);
+            call.task_id = call.task_id.map(|card| moving.card(card));
+            if let Some(card) =
+                (call.work_id.as_deref()).and_then(|work| work.strip_prefix('#')?.parse().ok())
+            {
+                call.work_id = Some(format!("#{}", moving.card(card)));
+            }
+            let (whole, started) = (kept.whole(), kept.started);
+            let into = &moving.into.folder;
+            self.writer.enqueue(into.clone(), whole, into_open);
+            if let Some(at) = started {
+                let started = Entry::Started { id: id.clone(), at };
+                let into_open = still_open(&book, into);
+                self.writer.enqueue(into.clone(), started, into_open);
+            }
+            let left = Entry::Moved { id, at: epoch_ms() };
+            let from_open = still_open(&book, &moving.from.folder);
+            (self.writer).enqueue(moving.from.folder.clone(), left, from_open);
+        }
+        let mut histories = self.history_cache.locked();
+        histories.remove(&moving.from.folder);
+        histories.remove(&moving.into.folder);
+        drop(histories);
+        drop(book);
+        self.writer.flush();
     }
 
     fn entry_project(book: &Book, entry: &Entry) -> Option<String> {

@@ -200,6 +200,42 @@ impl Decided {
         decoupled
     }
 
+    pub(super) fn all(&self) -> &[Decision] {
+        &self.decisions
+    }
+
+    pub(super) fn last(&self) -> u64 {
+        self.last
+    }
+
+    pub(super) fn kept(&self) -> usize {
+        self.decisions.len()
+    }
+
+    pub(super) fn skip_to(&mut self, last: u64) {
+        self.last = self.last.max(last);
+    }
+
+    pub(super) fn split_off(&mut self, goes: impl Fn(&Decision) -> bool) -> Vec<Decision> {
+        let (gone, kept) = std::mem::take(&mut self.decisions)
+            .into_iter()
+            .partition(goes);
+        self.decisions = kept;
+        gone
+    }
+
+    /// Takes in a decision that already has its number here, among the others by age.
+    pub(super) fn take(&mut self, decision: Decision) {
+        self.skip_to(decision.id);
+        if (self.decisions.iter())
+            .any(|own| own.id == decision.id && own.learned.at == decision.learned.at)
+        {
+            return;
+        }
+        let at = (self.decisions).partition_point(|own| own.learned.at <= decision.learned.at);
+        self.decisions.insert(at, decision);
+    }
+
     fn add(&mut self, mut decision: Decision) -> (Decision, Option<u64>) {
         let dropped = make_room_decisions(&mut self.decisions, MAX_DECISIONS);
         self.last += 1;

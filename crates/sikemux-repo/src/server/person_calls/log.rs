@@ -2,6 +2,7 @@
 //! answered, what came of it. Lines are only ever added. A file that fills starts over, keeping the
 //! one before, and opens with every call still open so none is lost.
 
+use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -78,6 +79,9 @@ pub enum Entry {
     /// What came of it; with no answer, it closes.
     #[serde(rename_all = "camelCase")]
     Came { id: String, outcome: CallOutcome },
+    /// It went on in the file of the project its own merged into, or came back from.
+    #[serde(rename_all = "camelCase")]
+    Moved { id: String, at: u64 },
 }
 
 impl Entry {
@@ -93,6 +97,7 @@ impl Entry {
             | Entry::Forwarded { id, .. }
             | Entry::Reclaimed { id, .. }
             | Entry::Returned { id, .. }
+            | Entry::Moved { id, .. }
             | Entry::Came { id, .. } => id,
         }
     }
@@ -171,9 +176,13 @@ impl CallLog {
     /// file of it could not be read.
     pub fn read_project(&self, project: &str) -> Option<Vec<Entry>> {
         let (current, old) = self.files(project)?;
+        Self::read(&old, &current)
+    }
+
+    fn read(old: &Path, current: &Path) -> Option<Vec<Entry>> {
         let mut entries = Vec::new();
         for path in [old, current] {
-            let bytes = match std::fs::read(&path) {
+            let bytes = match std::fs::read(path) {
                 Ok(bytes) => bytes,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(_) => return None,
@@ -186,28 +195,27 @@ impl CallLog {
         Some(entries)
     }
 
-    /// Every entry kept, oldest first.
-    pub fn read_all(&self) -> Vec<Entry> {
+    /// Every entry kept, oldest first, each project's on their own.
+    pub fn read_all(&self) -> Vec<Vec<Entry>> {
         let Some(folder) = &self.folder else {
             return Vec::new();
         };
         let Ok(listed) = std::fs::read_dir(folder) else {
             return Vec::new();
         };
-        let mut files: Vec<PathBuf> = listed.flatten().map(|entry| entry.path()).collect();
-        let older = |path: &PathBuf| !path.to_string_lossy().ends_with(".old.jsonl");
-        files.sort_by_key(|path| (older(path), path.clone()));
-        let mut entries = Vec::new();
-        for path in files {
-            let Ok(bytes) = std::fs::read(&path) else {
-                continue;
-            };
-            entries.extend(
-                (bytes.split(|byte| *byte == b'\n'))
-                    .filter_map(|line| serde_json::from_slice::<Entry>(line).ok()),
-            );
-        }
-        entries
+        let stems: BTreeSet<String> = (listed.flatten())
+            .filter_map(|entry| {
+                let name = entry.file_name().into_string().ok()?;
+                let stem = name.strip_suffix(".jsonl")?;
+                Some(stem.strip_suffix(".old").unwrap_or(stem).to_owned())
+            })
+            .collect();
+        (stems.iter())
+            .filter_map(|stem| {
+                let old = folder.join(format!("{stem}.old.jsonl"));
+                Self::read(&old, &folder.join(format!("{stem}.jsonl")))
+            })
+            .collect()
     }
 }
 

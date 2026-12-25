@@ -393,3 +393,11 @@ pub struct OrgCatalogConnectProjectParams {
 pub struct OrgCatalogConnectProjectResult {
     pub project: ProjectInfo,
 }
+
+/// Parameters for `org_catalog.keep_local`: keeps a project whose org project is archived, or
+/// no longer open to the person, as a project of this computer alone.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgCatalogKeepLocalParams {
+    pub project_id: String,
+}
