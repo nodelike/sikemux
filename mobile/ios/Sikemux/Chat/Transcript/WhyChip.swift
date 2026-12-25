@@ -3,6 +3,8 @@ import SwiftUI
 extension EnvironmentValues {
     /// The `why` links the core checked in the answer being drawn.
     @Entry var whyChips: [WhyChip] = []
+    /// Set where a tap on an artifact's link can open it, so nowhere else draws one as a link.
+    @Entry var opensArtifacts = false
 }
 
 /// What a claim in an answer rests on, as the core checked it, drawn in the line as the Mac's chip: what it is, then
