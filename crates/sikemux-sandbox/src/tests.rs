@@ -89,9 +89,11 @@ fn sbpl_workspace_write_profile_contains_all_required_guards() {
     // Loopback-only network + DNS block, port 0 stripped & deduplicated.
     assert!(sbpl.contains("(deny network-outbound)"));
     assert!(sbpl.contains("(allow network-outbound (remote tcp \"localhost:41234\"))"));
-    assert!(sbpl.contains("(allow network-outbound (remote tcp \"127.0.0.1:41234\"))"));
+    assert!(!sbpl.contains("127.0.0.1:"));
+    assert!(!sbpl.contains("::1:"));
     assert!(!sbpl.contains("localhost:0"));
     assert!(sbpl.contains("(deny network-outbound (remote udp \"*:53\"))"));
+    assert!(sbpl.contains("(deny network-outbound (remote tcp \"*:53\"))"));
 
     // Container sockets and Mach services emitted AFTER generic unix-socket allow.
     let unix_allow_idx = sbpl.find("(allow network-outbound (remote unix-socket))");
@@ -215,4 +217,117 @@ fn windows_plan_and_fail_closed_behavior() {
 fn host_capability_probe_succeeds_without_panicking() {
     let cap = probe_capability();
     assert!(!cap.detail.is_empty());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn macos_sandbox_exec_accepts_all_generated_profiles() {
+    use std::process::Command;
+
+    use crate::macos::SANDBOX_EXEC_PATH;
+
+    let cases = [
+        (
+            "off_unrestricted",
+            sample_policy(SandboxMode::Off, NetworkPolicy::Unrestricted),
+        ),
+        (
+            "off_deny_all",
+            sample_policy(SandboxMode::Off, NetworkPolicy::DenyAll),
+        ),
+        (
+            "off_loopback_proxy",
+            sample_policy(
+                SandboxMode::Off,
+                NetworkPolicy::LoopbackProxyOnly {
+                    allowed_ports: vec![41234],
+                },
+            ),
+        ),
+        (
+            "read_only_unrestricted",
+            sample_policy(SandboxMode::ReadOnly, NetworkPolicy::Unrestricted),
+        ),
+        (
+            "read_only_deny_all",
+            sample_policy(SandboxMode::ReadOnly, NetworkPolicy::DenyAll),
+        ),
+        (
+            "read_only_loopback_proxy",
+            sample_policy(
+                SandboxMode::ReadOnly,
+                NetworkPolicy::LoopbackProxyOnly {
+                    allowed_ports: vec![41234, 41235],
+                },
+            ),
+        ),
+        (
+            "workspace_write_unrestricted",
+            sample_policy(SandboxMode::WorkspaceWrite, NetworkPolicy::Unrestricted),
+        ),
+        (
+            "workspace_write_deny_all",
+            sample_policy(SandboxMode::WorkspaceWrite, NetworkPolicy::DenyAll),
+        ),
+        (
+            "workspace_write_loopback_empty_ports",
+            sample_policy(
+                SandboxMode::WorkspaceWrite,
+                NetworkPolicy::LoopbackProxyOnly {
+                    allowed_ports: vec![],
+                },
+            ),
+        ),
+        (
+            "workspace_write_loopback_proxy_with_extra_root",
+            sample_policy(
+                SandboxMode::WorkspaceWrite,
+                NetworkPolicy::LoopbackProxyOnly {
+                    allowed_ports: vec![41234, 41234, 0, 51234],
+                },
+            )
+            .with_extra_writable_root("/var/cache/acme-reports"),
+        ),
+    ];
+
+    for (name, policy) in cases {
+        let profile = match generate_sbpl_profile(&policy) {
+            Ok(profile) => profile,
+            Err(err) => panic!("SBPL generation failed for {name}: {err}"),
+        };
+
+        let output = match Command::new(SANDBOX_EXEC_PATH)
+            .arg("-p")
+            .arg(&profile)
+            .arg("--")
+            .arg("/usr/bin/true")
+            .output()
+        {
+            Ok(output) => output,
+            Err(err) => panic!("failed to invoke {SANDBOX_EXEC_PATH} for {name}: {err}"),
+        };
+
+        assert!(
+            output.status.success(),
+            "sandbox-exec rejected generated profile for {name} (status {:?}): {}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let wrapped = match wrap_command(&policy, CommandSpec::new("/usr/bin/true")) {
+            Ok(wrapped) => wrapped,
+            Err(err) => panic!("wrap_command failed for {name}: {err}"),
+        };
+        let wrapped_output = match Command::new(&wrapped.program).args(&wrapped.args).output() {
+            Ok(output) => output,
+            Err(err) => panic!("failed to execute wrapped command for {name}: {err}"),
+        };
+        assert!(
+            wrapped_output.status.success(),
+            "wrapped command failed for {name} (status {:?}): {}",
+            wrapped_output.status.code(),
+            String::from_utf8_lossy(&wrapped_output.stderr)
+        );
+    }
 }
