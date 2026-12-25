@@ -1,0 +1,55 @@
+# What stops a link, each said in the card with the one thing that fixes it: HTTPS off, public
+# links not allowed, and a Linux host that may not change what it serves.
+stage 1440 900
+window 1440 900
+prefer starAsked true
+prefer keptRunningNoticeShown true
+prefer themeId aura-noir
+replies terminals.json
+tailnet no-https no-funnel
+project storefront share-shop
+chat Wren
+title "API boot check"
+say "Check the dev servers boot cleanly."
+settle 4
+core taskStart "{\"project\":\"$project\",\"taskId\":\"worker\"}"
+settle 1
+core taskStart "{\"project\":\"$project\",\"taskId\":\"admin\"}"
+settle 1
+core taskStart "{\"project\":\"$project\",\"taskId\":\"web\"}"
+settle 4
+front Wren
+settle 2
+click "Terminals"
+settle 2
+move 700,860 0.2
+settle 1
+move "pnpm dev" 0.2
+settle 1
+click "Open pnpm dev on my devices"
+settle 3
+snap process-share-https
+click "Not now"
+tailnet no-funnel
+settle 3
+move "pnpm dev" 0.2
+settle 1
+click "Open pnpm dev on my devices"
+settle 3
+click "Share"
+settle 4
+click "Make public…"
+settle 1
+click "Make public"
+settle 3
+snap process-share-funnel
+click "Not now"
+settle 1
+key escape
+tailnet no-operator
+settle 3
+move "pnpm admin" 0.2
+settle 1
+click "Open pnpm admin on my devices"
+settle 3
+snap process-share-operator

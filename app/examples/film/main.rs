@@ -27,8 +27,11 @@
 //!   antigravity-account "NAME"  signs in one more Antigravity account called NAME
 //!   slow S                      has Antigravity take S seconds to start from here on
 //!   claude-version V            has the stand-in Claude say it is release V, as an old one
-//!   tailnet [signed-out]        has Tailscale run beside the film's core, on the tailnet the
-//!                               world names, or signed out of it
+//!   tailnet [signed-out|no-https|no-funnel|no-operator]
+//!                               has Tailscale run beside the film's core, on the tailnet the
+//!                               world names: signed out of it, with its HTTPS or public links
+//!                               off, or on a Linux host that may not change what it serves; a
+//!                               later step changes which
 //!   pick CONFIG VALUE           picks VALUE for the last chat's CONFIG, such as its model
 //!   host NAME                   signs in another host on the same account, a throwaway core
 //!                               of its own holding a copy of the last project
@@ -259,8 +262,7 @@ fn main() -> anyhow::Result<()> {
     if let Some(step) = header("tailnet") {
         let machines =
             (args.world.get("tailnet")).ok_or_else(|| anyhow!("the world names no tailnet"))?;
-        let signed_in = step.text(0).ok() != Some("signed-out");
-        tailnet::serve(&args.work.join("home"), machines, signed_in)?;
+        tailnet::serve(&args.work.join("home"), machines, step)?;
     }
     let clock = args.work.join("clock");
     std::fs::write(&clock, "0")?;

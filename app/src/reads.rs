@@ -195,7 +195,7 @@ impl Read {
                 &[Topic::Boards, Topic::Account],
             ),
             Read::Batons => (call::ListBatons::METHOD, &[Topic::Batons, Topic::Boards]),
-            Read::Runs => (call::TaskRuns::METHOD, &[Topic::Runs]),
+            Read::Runs => (call::TaskRuns::METHOD, &[Topic::Runs, Topic::Tailscale]),
             Read::ProjectConfig => (call::ProjectConfig::METHOD, &[Topic::Tasks]),
             Read::Ports => (call::Ports::METHOD, &[Topic::Ports]),
             Read::GitProjectRepo => (
@@ -894,6 +894,7 @@ impl Workbench {
                 }
                 self.place_agent_runs(&place, cx);
                 if changed {
+                    self.shares_follow_runs(&place);
                     self.show_started_runs();
                 }
                 self.parts
@@ -948,9 +949,11 @@ impl Workbench {
                 }
             }
             Read::Tailscale => {
-                if keep_decoded(&mut self.reads.tailscale, value, "Tailscale") {
+                let changed = keep_decoded(&mut self.reads.tailscale, value, "Tailscale");
+                self.tell_of_closed_links(cx);
+                if changed {
                     self.picker_answered(cx);
-                    self.parts.redraw(&self.parts.agents, cx);
+                    self.parts.redraw_set(PartSet::BAR | PartSet::AGENTS, cx);
                     self.parts.redraw_stage(cx);
                 }
             }

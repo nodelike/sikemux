@@ -66,6 +66,7 @@ mod pickers;
 mod picture;
 mod places;
 mod playbook;
+mod process_share;
 mod project_repos;
 mod rail;
 mod reading;

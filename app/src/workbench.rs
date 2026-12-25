@@ -140,6 +140,7 @@ pub struct Workbench {
     pub(crate) closing_tabs: std::cell::RefCell<HashMap<String, std::time::Instant>>,
     /// The card beside the agent row the pointer rests on.
     pub agent_card: crate::agents::card::Card,
+    pub(crate) process_shares: crate::process_share::ProcessShares,
     /// Where the stage was last drawn, for what rises over the stage alone.
     pub stage_frame: Rc<Cell<Bounds<Pixels>>>,
     /// Where the window's parts sit.
@@ -516,6 +517,7 @@ impl Workbench {
             rails,
             closing_tabs: Default::default(),
             agent_card: crate::agents::card::Card::default(),
+            process_shares: Default::default(),
             stage_frame: Rc::default(),
             skeleton: crate::skeleton::Skeleton::default(),
             space,

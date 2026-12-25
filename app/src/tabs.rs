@@ -151,6 +151,7 @@ pub fn bar(bench: &Workbench, window: &Window, cx: &mut Context<Workbench>) -> i
                         .children(crate::calls::chip(bench, cx))
                         .child(crate::swarm::chip(bench, cx))
                         .child(crate::hosts::bar::devices(bench, cx))
+                        .children(crate::process_share::chip(bench, roomy, cx))
                         .children(crate::overload::chip(bench, roomy, cx))
                         .children(battery_chip(bench, cx))
                         .child(clock(cx))

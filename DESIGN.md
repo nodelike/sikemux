@@ -62,6 +62,12 @@ made for other apps.
   A machine reached over SSH is a terminal with its address, never a host. Connect… lists the
   SSH config's hosts, then "On your tailnet" while Tailscale runs: a dot, Online or Offline, and
   Install Sikemux here behind the row's ⋯.
+- A shared process keeps its one line. The Tailscale mark and port stand in for its port when
+  only the tailnet can open it; an amber `Public` pill does when the internet can. Its links live
+  in a card beside the rail: private first with a QR code, then the public one, which asks in
+  amber before it opens. What stops a link is said in that card with the one thing that fixes it.
+- Amber on a link means the internet can open it, and nothing else. While any is open the top bar
+  wears an amber `Public` chip, whose popover ends it in one click.
 - A terminal pane is the terminal alone. Two quiet things may float on it: Ask on a failed
   line, and `reading ×` while an agent may read it.
 - A command an agent suggests for a terminal is a card with one button: Run here, Paste over

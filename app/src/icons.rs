@@ -99,6 +99,7 @@ icons!(
     Database => "database",
     Discord => "discord",
     Download => "download",
+    Earth => "earth",
     Editor => "editor",
     ExpandAll => "expand-all",
     ExternalLink => "external-link",

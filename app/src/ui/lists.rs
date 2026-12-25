@@ -59,6 +59,7 @@ pub struct Row {
     quiet: bool,
     bold: bool,
     chosen: bool,
+    held: bool,
     /// The chosen surface is a copy gliding onto the row, which draws none of its own yet.
     glided: bool,
     compact: bool,
@@ -89,6 +90,7 @@ impl Row {
             quiet: false,
             bold: false,
             chosen: false,
+            held: false,
             glided: false,
             compact: false,
             centered: false,
@@ -144,6 +146,12 @@ impl Row {
 
     pub fn chosen(mut self, chosen: bool) -> Self {
         self.chosen = chosen;
+        self
+    }
+
+    /// Lit as if the pointer were on it, while what it opened is showing.
+    pub fn held(mut self, held: bool) -> Self {
+        self.held = held;
         self
     }
 
@@ -224,7 +232,11 @@ impl RenderOnce for Row {
         let hovered = ElementId::NamedChild(Arc::new(self.id.clone()), "hover".into());
         let lit = motion::follow(
             hovered,
-            if over && !self.chosen { 1. } else { 0. },
+            if (over || self.held) && !self.chosen {
+                1.
+            } else {
+                0.
+            },
             motion::ROW_TINT,
             window,
             cx,
