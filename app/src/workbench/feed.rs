@@ -19,6 +19,7 @@ use sikemux_view::layout::PaneKind;
 use crate::chat::Chat;
 use crate::core::{utc_offset_minutes, ChatAsk, ChatNews, Target, Update};
 use crate::hosts::Place;
+use crate::notifications::Opens;
 use crate::reads::Read;
 use crate::toast;
 use crate::workbench::PartSet;
@@ -242,8 +243,9 @@ impl Workbench {
                 body,
                 agent,
                 goal,
+                ask,
             } => {
-                crate::notifications::notice(self, title, body, agent, goal, cx);
+                crate::notifications::notice(self, title, body, Opens::of(agent, ask), goal, cx);
             }
             Update::FocusAgent(agent) => {
                 cx.activate(true);
@@ -499,6 +501,7 @@ impl Workbench {
         crate::ui::grain::celebrate(moment.as_ref(), in_pane.as_deref(), cx);
         self.keep_desk_mods(&place, cx);
         self.fulfill_new_page(cx);
+        self.fulfill_ask(cx);
         self.keep_cards(cx);
         self.settle_closing();
         self.keep_terminals();

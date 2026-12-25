@@ -8,6 +8,8 @@
 //! `?ask=<ask>` the one that ask links, as its card does.
 //! `sikemux://take-over/<ask>` takes over the live browser tab that ask hands over, as its
 //! card's Take over does, for the notch.
+//! `sikemux://open-ask/<ask>` opens that ask beside its chat, as its card's Open ask does, for the
+//! notch.
 //! `sikemux://ask/<number>` opens one of the person's asks, as its card on the board does.
 //! `sikemux://install-mod?repo=<owner>/<name>` asks the person to install a mod from GitHub.
 //! `sikemux://theme?data=<base64url>` asks the person to save and wear a theme from the web editor.
@@ -92,10 +94,10 @@ pub(crate) fn artifact_link(link: &str) -> Option<(String, Option<String>)> {
     Some((page.to_owned(), ask.map(|(_, ask)| ask.into_owned())))
 }
 
-/// The ask a `sikemux://take-over/<ask>` link names.
-fn take_over_link(link: &str) -> Option<String> {
+/// The ask a `sikemux://<kind>/<ask>` link names.
+fn ask_link(kind: &str, link: &str) -> Option<String> {
     let url = Url::parse(link).ok()?;
-    if url.scheme() != "sikemux" || url.host_str() != Some("take-over") {
+    if url.scheme() != "sikemux" || url.host_str() != Some(kind) {
         return None;
     }
     let ask = url.path_segments()?.find(|part| !part.is_empty())?;
@@ -180,7 +182,10 @@ pub fn follow(bench: &mut Workbench, link: &str, cx: &mut Context<Workbench>) {
             None => bench.open_page(&page, None, bench.target(), cx),
         };
     }
-    if let Some(ask) = take_over_link(link) {
+    if let Some(ask) = ask_link("open-ask", link) {
+        return bench.open_ask(&ask, cx);
+    }
+    if let Some(ask) = ask_link("take-over", link) {
         return bench.take_over_call_tab(&ask, cx);
     }
     if let Some(token) = join_link(link) {

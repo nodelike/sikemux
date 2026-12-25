@@ -1230,7 +1230,7 @@ impl Workbench {
         self.bring_agent_from(id, Target::here(&self.asks), cx)
     }
 
-    fn bring_agent_from(
+    pub(crate) fn bring_agent_from(
         &mut self,
         id: &str,
         from: Target,

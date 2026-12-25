@@ -63,6 +63,7 @@ const LINE_ICONS = {
   pencil: "IconPencil",
   clock: "IconClock",
   message: "IconMessage",
+  bell: "IconBell",
   window: "IconWindow",
   laptop: "IconLaptop",
 };

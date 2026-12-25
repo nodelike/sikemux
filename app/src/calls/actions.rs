@@ -1,7 +1,7 @@
 //! Workbench call queries, answering, snoozing, and dismissal actions.
 
 use std::collections::HashSet;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::{App, Context, Window};
 use sikemux_calls::call;
@@ -16,8 +16,21 @@ use super::{
 use crate::chat::Press;
 use crate::core::Target;
 use crate::hosts::Place;
+use crate::toast;
 use crate::ui;
 use crate::workbench::Workbench;
+
+/// How long an ask waits for its host's view and its chat's tab before it is let go.
+const ASK_WANTED_FOR: Duration = Duration::from_secs(10);
+
+/// An ask being opened beside its chat.
+#[derive(Clone)]
+pub(crate) struct AskWanted {
+    id: String,
+    since: Instant,
+    /// Nothing until its chat is asked for, then the agent whose chat came forward once it has.
+    chat: Option<Option<String>>,
+}
 
 impl Workbench {
     /// Each core's view this window holds, with where it is.
@@ -110,15 +123,92 @@ impl Workbench {
         self.open_page(page, Some(agent), at, cx);
     }
 
-    /// Opens what a notification about agent `agent` of this core told of: the artifact of the
-    /// latest ask its chat holds, else its chat.
-    pub(crate) fn open_notified(&mut self, agent: &str, cx: &mut Context<Self>) {
-        let asked = (self.open_calls(&Place::This, agent).into_iter().next())
-            .and_then(|call| Some((call.id.clone(), call.page.as_ref()?.id.clone())));
-        match asked {
-            Some((call, page)) => self.open_call_page_on_its_desk(&call, &page, cx),
-            None => self.open_agent(agent, cx),
+    /// Opens the chat that shows ask `id`, on whichever host it waits, with the ask on the desk
+    /// beside it.
+    pub(crate) fn open_ask(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.ask_wanted = Some(AskWanted {
+            id: id.to_owned(),
+            since: Instant::now(),
+            chat: None,
+        });
+        self.fulfill_ask(cx);
+    }
+
+    /// Takes the ask [`Self::open_ask`] wants as far as the views held allow: its chat first,
+    /// then its page once that chat's tab is in front.
+    pub(crate) fn fulfill_ask(&mut self, cx: &mut Context<Self>) {
+        let Some(wanted) = self.ask_wanted.clone() else {
+            return;
+        };
+        if wanted.since.elapsed() > ASK_WANTED_FOR {
+            self.ask_wanted = None;
+            return;
         }
+        let Some((place, call)) = self.call_at(&wanted.id) else {
+            if self.every_view_arrived() {
+                self.ask_wanted = None;
+                self.notify(toast::info(t!("This ask is no longer open.")), cx);
+            }
+            return;
+        };
+        let open = call.state == CallState::Open;
+        let Some(chat) = wanted.chat else {
+            let desk = call.desk().to_owned();
+            let desk = self.root_desk_of(&desk).unwrap_or(desk);
+            return self.bring_ask_chat(wanted.id, desk, place, open, cx);
+        };
+        let Some(chat) = chat else {
+            return;
+        };
+        if self.place() != place || !self.agent_in_front(&chat) {
+            return;
+        }
+        self.ask_wanted = None;
+        self.calls
+            .update(cx, |cards, cx| cards.open(&wanted.id, cx));
+        self.show_calls(&chat, cx);
+        self.put_chat_beside_desk(&chat, cx);
+        let page = crate::desk::call_page(self, &chat, cx);
+        page.update(cx, |page, cx| page.open_detail(&wanted.id, cx));
+    }
+
+    fn bring_ask_chat(
+        &mut self,
+        id: String,
+        desk: String,
+        place: Place,
+        open: bool,
+        cx: &mut Context<Self>,
+    ) {
+        // An answered ask is on no desk any more, only in its chat.
+        match &mut self.ask_wanted {
+            Some(wanted) if open => wanted.chat = Some(None),
+            wanted => *wanted = None,
+        }
+        let brought = self.bring_agent_from(&desk, Target::new(&self.asks, place), cx);
+        cx.spawn(async move |bench, cx| {
+            let chat = brought.await;
+            let _ = bench.update(cx, |bench, cx| {
+                let Some(wanted) = (bench.ask_wanted.as_mut()).filter(|wanted| wanted.id == id)
+                else {
+                    return;
+                };
+                match chat {
+                    Some(chat) => {
+                        wanted.chat = Some(Some(chat));
+                        bench.fulfill_ask(cx);
+                    }
+                    None => bench.ask_wanted = None,
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Whether this host and each host it links have sent their view, so an ask in none of them
+    /// is gone.
+    fn every_view_arrived(&self) -> bool {
+        self.feeds.this.view.is_some() && self.feeds.hosts().all(|(_, feed)| feed.view.is_some())
     }
 
     /// The calls actively waiting on the person on every core this window reaches, each with where

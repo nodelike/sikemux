@@ -112,6 +112,9 @@ made for other apps.
   line, then the person's answer beside a green check, with pictures sent along at their own
   shape. It opens in place onto the whole question as plain text. Nothing hangs outside the
   surface, nothing is boxed inside it, and the answer is said once.
+- `Open ask`, with the bell, opens an ask beside its chat from anywhere: the island, the bell,
+  a chat, Work or a Mac notification. An artifact's own `Open` opens the artifact. On the Asks
+  page, `Open chat` shows only when the asker's chat is not already beside it.
 - The fold line is one line live and settled, so nothing moves when a turn settles: a 17
   slot (the bare 3x3 living matrix while the turn works, the agent's mark once settled),
   then 12.5 medium words in quiet ink and a chevron right after them, over a 1px hairline
