@@ -7,8 +7,8 @@
 //! cleanly under a 24-hour TTL and a 256 MiB total LRU cap.
 
 use std::collections::HashSet;
-use std::fs;
-use std::io;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{LazyLock, Mutex, Once};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -85,9 +85,9 @@ pub fn close_session(session_id: &str) {
     default_store().close_session(session_id);
 }
 
-/// Runs a confined `blob_read` query against the default spill store.
-pub fn query_default(params: &Value) -> Result<Value, String> {
-    default_store().query_blob(params)
+/// Runs a session-confined `blob_read` query against the default spill store.
+pub fn query_default(caller_session: &str, params: &Value) -> Result<Value, String> {
+    default_store().query_blob(caller_session, params)
 }
 
 /// Shared root directory accessible to both `sikemux-core` and per-agent `tools_mcp`
@@ -235,9 +235,10 @@ impl SpillStore {
         };
         let dir = self.session_dir(&safe_session);
         private_folder(&dir)?;
+        let owner_pid = active_owner_pid(&dir);
         let _ = fs::remove_file(dir.join(CLOSED_MARKER));
         let marker = ActiveMarker {
-            pid: std::process::id(),
+            pid: owner_pid,
             touched_ms: now_ms,
         };
         if let Ok(marker_bytes) = serde_json::to_vec(&marker) {
@@ -419,9 +420,19 @@ impl SpillStore {
     }
 
     /// Strictly resolves a blob handle (`<session>/<file>` or `blob:<session>/<file>`)
-    /// or absolute path inside `<root>/sessions/`, rejecting traversal, dotfiles,
-    /// symlinks, and any path outside the spill store.
-    pub fn resolve_blob(&self, reference: &str) -> Result<(String, PathBuf), String> {
+    /// or absolute path inside `<root>/sessions/<caller_session>/`, rejecting traversal,
+    /// cross-session access, dotfiles, symlinks, and any path outside the caller's session.
+    pub fn resolve_blob(
+        &self,
+        caller_session: &str,
+        reference: &str,
+    ) -> Result<(String, PathBuf), String> {
+        let caller_trimmed = caller_session.trim();
+        if caller_trimmed.is_empty() {
+            return Err("blob_read requires a valid caller session".into());
+        }
+        let expected_session = sanitize_session_id(caller_trimmed);
+
         let trimmed = reference.trim();
         if trimmed.is_empty() || trimmed.len() > 1024 || trimmed.contains('\0') {
             return Err("blob reference must be a non-empty spilled handle or spill path".into());
@@ -451,6 +462,29 @@ impl SpillStore {
                         .into(),
                 );
             }
+            let rel = raw_path
+                .strip_prefix(&sessions_dir)
+                .or_else(|_| raw_path.strip_prefix(&canon_sessions))
+                .map_err(|_| {
+                    "blob path rejected: path is outside the Sikemux spill store".to_owned()
+                })?;
+            let mut comps = rel.components();
+            let (Some(Component::Normal(session_os)), Some(Component::Normal(file_os)), None) =
+                (comps.next(), comps.next(), comps.next())
+            else {
+                return Err(
+                    "blob path rejected: path must be a direct spilled file inside a session directory"
+                        .into(),
+                );
+            };
+            let session_str = session_os.to_string_lossy();
+            let file_str = file_os.to_string_lossy();
+            if session_str.starts_with('.') || file_str.starts_with('.') {
+                return Err("blob path rejected: internal marker files cannot be read".into());
+            }
+            if session_str.as_ref() != expected_session {
+                return Err("blob path rejected: cross-session spill read is not allowed".into());
+            }
             raw_path.to_path_buf()
         } else {
             if raw.contains('\\') {
@@ -471,6 +505,9 @@ impl SpillStore {
                 return Err(
                     "blob handle rejected: invalid segment or hidden file reference".into(),
                 );
+            }
+            if session != expected_session {
+                return Err("blob path rejected: cross-session spill read is not allowed".into());
             }
             sessions_dir.join(session).join(file)
         };
@@ -516,29 +553,22 @@ impl SpillStore {
         if session_str.starts_with('.') || file_str.starts_with('.') {
             return Err("blob path rejected: internal marker files cannot be read".into());
         }
+        if session_str.as_ref() != expected_session {
+            return Err("blob path rejected: cross-session spill read is not allowed".into());
+        }
         Ok((format!("{session_str}/{file_str}"), canon_file))
     }
 
-    /// Executes a compact `slice`, `grep`, `jq`, or `info` query over a spilled file.
-    pub fn query_blob(&self, params: &Value) -> Result<Value, String> {
+    /// Executes a compact `slice`, `grep`, `jq`, or `info` query over a spilled file
+    /// belonging to `caller_session`.
+    pub fn query_blob(&self, caller_session: &str, params: &Value) -> Result<Value, String> {
         let reference = params
             .get("blob")
             .or_else(|| params.get("path"))
             .and_then(Value::as_str)
             .ok_or_else(|| "blob_read requires 'blob' (handle or spilled file path)".to_owned())?;
-        let (handle, path) = self.resolve_blob(reference)?;
-
-        let meta = fs::metadata(&path)
-            .map_err(|error| format!("could not inspect spilled blob: {error}"))?;
-        if meta.len() > MAX_BLOB_READ_BYTES {
-            return Err(format!(
-                "spilled blob ({} bytes) exceeds the {MAX_BLOB_READ_BYTES}-byte read limit",
-                meta.len()
-            ));
-        }
-
-        let raw_bytes =
-            fs::read(&path).map_err(|error| format!("could not read spilled blob: {error}"))?;
+        let (handle, path) = self.resolve_blob(caller_session, reference)?;
+        let raw_bytes = read_confined_blob(&path, MAX_BLOB_READ_BYTES)?;
         let mode = params
             .get("mode")
             .and_then(Value::as_str)
@@ -576,6 +606,53 @@ impl SpillStore {
     }
 }
 
+fn active_owner_pid(dir: &Path) -> u32 {
+    if let Ok(bytes) = fs::read(dir.join(ACTIVE_MARKER)) {
+        if let Ok(existing) = serde_json::from_slice::<ActiveMarker>(&bytes) {
+            if existing.pid != 0 && is_pid_alive(existing.pid) {
+                return existing.pid;
+            }
+        }
+    }
+    std::process::id()
+}
+
+fn read_confined_blob(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts
+        .open(path)
+        .map_err(|error| format!("could not open spilled blob: {error}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|error| format!("could not inspect spilled blob: {error}"))?;
+    if !meta.is_file() {
+        return Err("blob path rejected: target must be a regular spilled file".into());
+    }
+    if meta.len() > max_bytes {
+        return Err(format!(
+            "spilled blob ({} bytes) exceeds the {max_bytes}-byte read limit",
+            meta.len()
+        ));
+    }
+    let cap = usize::try_from(meta.len()).unwrap_or(0).min(1024 * 1024);
+    let mut raw_bytes = Vec::with_capacity(cap);
+    file.take(max_bytes + 1)
+        .read_to_end(&mut raw_bytes)
+        .map_err(|error| format!("could not read spilled blob: {error}"))?;
+    if raw_bytes.len() as u64 > max_bytes {
+        return Err(format!(
+            "spilled blob exceeds the {max_bytes}-byte read limit"
+        ));
+    }
+    Ok(raw_bytes)
+}
+
 enum SessionState {
     Active,
     Closed(u64),
@@ -608,12 +685,17 @@ fn classify_session_dir(dir: &Path, now_ms: u64) -> SessionState {
             return SessionState::Closed(marker.touched_ms);
         }
     }
-    let newest = newest_mtime_ms(dir).unwrap_or(0);
+    let newest = newest_mtime_ms(dir).unwrap_or(now_ms);
     SessionState::Closed(newest)
 }
 
 fn newest_mtime_ms(dir: &Path) -> Option<u64> {
-    let mut newest: Option<u64> = None;
+    let mut newest = dir
+        .metadata()
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
     for entry in fs::read_dir(dir).ok()?.flatten() {
         let mtime = entry
             .metadata()
@@ -1549,7 +1631,10 @@ mod tests {
 
         // info
         let info = store
-            .query_blob(&json!({ "blob": receipt.handle, "mode": "info" }))
+            .query_blob(
+                "agent-q",
+                &json!({ "blob": receipt.handle, "mode": "info" }),
+            )
             .unwrap();
         assert_eq!(info["isJson"], json!(true));
         assert_eq!(info["keyCount"], json!(2));
@@ -1557,6 +1642,7 @@ mod tests {
         // slice
         let slice = store
             .query_blob(
+                "agent-q",
                 &json!({ "blob": receipt.handle, "mode": "slice", "startLine": 1, "maxLines": 4 }),
             )
             .unwrap();
@@ -1567,7 +1653,7 @@ mod tests {
 
         // grep (substring + context)
         let grep = store
-            .query_blob(&json!({ "blob": format!("blob:{}", receipt.handle), "pattern": "disk full", "contextLines": 1 }))
+            .query_blob("agent-q", &json!({ "blob": format!("blob:{}", receipt.handle), "pattern": "disk full", "contextLines": 1 }))
             .unwrap();
         assert_eq!(grep["matchCount"], json!(1));
         assert!(grep["matches"][0]["text"]
@@ -1578,28 +1664,40 @@ mod tests {
 
         // grep (regex)
         let grep_re = store
-            .query_blob(&json!({ "blob": receipt.path.to_string_lossy(), "pattern": "alpha|gamma", "regex": true }))
+            .query_blob("agent-q", &json!({ "blob": receipt.path.to_string_lossy(), "pattern": "alpha|gamma", "regex": true }))
             .unwrap();
         assert_eq!(grep_re["matchCount"], json!(2));
 
         // jq projection, slice, keys, length, unique
         let names = store
-            .query_blob(&json!({ "blob": receipt.handle, "query": ".items[].name" }))
+            .query_blob(
+                "agent-q",
+                &json!({ "blob": receipt.handle, "query": ".items[].name" }),
+            )
             .unwrap();
         assert_eq!(names["result"], json!(["alpha", "beta", "gamma"]));
 
         let count = store
-            .query_blob(&json!({ "blob": receipt.handle, "jq": ".items | length" }))
+            .query_blob(
+                "agent-q",
+                &json!({ "blob": receipt.handle, "jq": ".items | length" }),
+            )
             .unwrap();
         assert_eq!(count["result"], json!(3));
 
         let sliced = store
-            .query_blob(&json!({ "blob": receipt.handle, "jq": ".items[0:2][].id" }))
+            .query_blob(
+                "agent-q",
+                &json!({ "blob": receipt.handle, "jq": ".items[0:2][].id" }),
+            )
             .unwrap();
         assert_eq!(sliced["result"], json!([1, 2]));
 
         let uniq = store
-            .query_blob(&json!({ "blob": receipt.handle, "jq": ".items[].status | unique" }))
+            .query_blob(
+                "agent-q",
+                &json!({ "blob": receipt.handle, "jq": ".items[].status | unique" }),
+            )
             .unwrap();
         assert_eq!(uniq["result"], json!(["ok", "ERROR: disk full"]));
 
@@ -1607,15 +1705,20 @@ mod tests {
         let outside = tmp.path().join("secret.txt");
         fs::write(&outside, b"top-secret").unwrap();
 
-        assert!(store.resolve_blob("../secret.txt").is_err());
-        assert!(store.resolve_blob("agent-q/../../secret.txt").is_err());
+        assert!(store.resolve_blob("agent-q", "../secret.txt").is_err());
         assert!(store
-            .resolve_blob(outside.to_string_lossy().as_ref())
+            .resolve_blob("agent-q", "agent-q/../../secret.txt")
             .is_err());
-        assert!(store.resolve_blob("agent-q/.active").is_err());
-        assert!(store.resolve_blob("/etc/passwd").is_err());
         assert!(store
-            .resolve_blob(&format!("{}/../secret.txt", receipt.path.display()))
+            .resolve_blob("agent-q", outside.to_string_lossy().as_ref())
+            .is_err());
+        assert!(store.resolve_blob("agent-q", "agent-q/.active").is_err());
+        assert!(store.resolve_blob("agent-q", "/etc/passwd").is_err());
+        assert!(store
+            .resolve_blob(
+                "agent-q",
+                &format!("{}/../secret.txt", receipt.path.display())
+            )
             .is_err());
 
         #[cfg(unix)]
@@ -1623,15 +1726,125 @@ mod tests {
             let link_path = tmp.path().join("sessions/agent-q/escape.json");
             std::os::unix::fs::symlink(&outside, &link_path).unwrap();
             assert!(
-                store.resolve_blob("agent-q/escape.json").is_err(),
+                store
+                    .resolve_blob("agent-q", "agent-q/escape.json")
+                    .is_err(),
                 "symlinks inside a session dir must be rejected"
             );
             assert!(
                 store
-                    .resolve_blob(link_path.to_string_lossy().as_ref())
+                    .resolve_blob("agent-q", link_path.to_string_lossy().as_ref())
                     .is_err(),
                 "absolute symlink path must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn cross_session_blob_reads_are_rejected_for_handles_and_absolute_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = SpillStore::new(tmp.path().to_path_buf(), MAX_TOTAL_BYTES, CLOSED_TTL);
+
+        let receipt_a = store
+            .spill_json("agent-alpha", &json!({ "secret": "alpha-only" }))
+            .unwrap();
+        let receipt_b = store
+            .spill_json("agent-beta", &json!({ "secret": "beta-only" }))
+            .unwrap();
+
+        // Each session can inspect its own spilled blobs via handle or absolute path.
+        assert_eq!(
+            store
+                .query_blob(
+                    "agent-alpha",
+                    &json!({ "blob": receipt_a.handle, "jq": ".secret" })
+                )
+                .unwrap()["result"],
+            json!("alpha-only")
+        );
+        assert_eq!(
+            store
+                .query_blob(
+                    "agent-beta",
+                    &json!({ "blob": receipt_b.path.to_string_lossy(), "jq": ".secret" })
+                )
+                .unwrap()["result"],
+            json!("beta-only")
+        );
+
+        // Cross-session reads MUST be rejected for handle, blob:-prefixed handle, and absolute path
+        // (including non-existent targets so callers cannot probe another session's filenames).
+        for bad_ref in [
+            receipt_a.handle.clone(),
+            format!("blob:{}", receipt_a.handle),
+            receipt_a.path.to_string_lossy().into_owned(),
+            "agent-alpha/does-not-exist.json".to_owned(),
+            tmp.path()
+                .join("sessions/agent-alpha/does-not-exist.json")
+                .to_string_lossy()
+                .into_owned(),
+        ] {
+            let err = store
+                .resolve_blob("agent-beta", &bad_ref)
+                .expect_err("cross-session resolve must fail");
+            assert!(
+                err.contains("cross-session"),
+                "expected cross-session error for {bad_ref}, got: {err}"
+            );
+            assert!(
+                store
+                    .query_blob("agent-beta", &json!({ "blob": bad_ref, "mode": "info" }))
+                    .is_err(),
+                "cross-session query_blob must fail"
+            );
+        }
+
+        // Empty caller session must fail closed.
+        assert!(store.resolve_blob("", &receipt_a.handle).is_err());
+        assert!(store.resolve_blob("   ", &receipt_a.handle).is_err());
+    }
+
+    #[test]
+    fn spill_preserves_live_owner_pid_and_fresh_empty_session_dir_survives_sweep() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = SpillStore::new(
+            tmp.path().to_path_buf(),
+            MAX_TOTAL_BYTES,
+            Duration::from_secs(60),
+        );
+        let now_ms = epoch_ms();
+
+        // Pin session with parent PID (guaranteed alive on Unix) or current PID.
+        #[cfg(unix)]
+        let owner_pid = {
+            // SAFETY: `getppid` takes no arguments and cannot fail.
+            let ppid = unsafe { libc::getppid() };
+            u32::try_from(ppid)
+                .ok()
+                .filter(|&p| p > 0 && is_pid_alive(p))
+                .unwrap_or_else(std::process::id)
+        };
+        #[cfg(not(unix))]
+        let owner_pid = std::process::id();
+
+        store.pin_session_at("agent-owner", now_ms, owner_pid);
+        store
+            .spill_bytes_at("agent-owner", b"hello", "txt", now_ms + 5)
+            .unwrap();
+        let marker: ActiveMarker = serde_json::from_slice(
+            &fs::read(tmp.path().join("sessions/agent-owner/.active")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(marker.pid, owner_pid);
+
+        // A freshly created empty session directory (before `.active` is written) must not be
+        // treated as epoch-0 expired and deleted by a concurrent sweep.
+        let fresh_dir = tmp.path().join("sessions/agent-fresh");
+        fs::create_dir_all(&fresh_dir).unwrap();
+        store.sweep_at(epoch_ms(), None, None);
+        assert!(
+            fresh_dir.is_dir(),
+            "fresh empty session dir must not be prematurely reaped"
+        );
     }
 }

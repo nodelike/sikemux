@@ -1966,7 +1966,7 @@
       "name": "blob_read",
       "row": {"verb": "read blob", "kind": "read", "icon": "file", "target": ["{mode}", "{blob}"]},
       "method": "blob.read",
-      "description": "Inspect a spilled tool/script output with slice, grep, jq, or info (confined to Sikemux spill store).",
+      "description": "Inspect a spilled tool/script output from your session with slice, grep, jq, or info.",
       "properties": {
         "blob": {"type": "string", "minLength": 1, "maxLength": 1024},
         "mode": {"type": "string", "enum": ["slice", "grep", "jq", "info"]},

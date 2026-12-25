@@ -1086,9 +1086,10 @@ async fn dispatch(
             ))
         }
         "blob.read" => {
+            let caller = super::caller::agent_of(&request, "blob_read")?;
             let params = request.params;
             DispatchOutcome::Pending(Box::pin(async move {
-                tokio::task::spawn_blocking(move || crate::spill::query_default(&params))
+                tokio::task::spawn_blocking(move || crate::spill::query_default(&caller, &params))
                     .await
                     .map_err(|error| format!("blob_read worker panicked: {error}"))?
             }))

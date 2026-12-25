@@ -1133,19 +1133,36 @@ mod tests {
 
         // Verify the entire spilled JSON is preserved losslessly and queryable via jq & grep.
         let count = store
-            .query_blob(&json!({ "blob": handle, "query": ".items | length" }))
+            .query_blob(
+                "agent-cm",
+                &json!({ "blob": handle, "query": ".items | length" }),
+            )
             .unwrap();
         assert_eq!(count["result"], json!(400));
 
         let last = store
-            .query_blob(&json!({ "blob": handle, "query": ".items[-1].label" }))
+            .query_blob(
+                "agent-cm",
+                &json!({ "blob": handle, "query": ".items[-1].label" }),
+            )
             .unwrap();
         assert_eq!(last["result"], json!("record-0399"));
 
         let grep = store
-            .query_blob(&json!({ "blob": handle, "pattern": "record-0250" }))
+            .query_blob(
+                "agent-cm",
+                &json!({ "blob": handle, "pattern": "record-0250" }),
+            )
             .unwrap();
         assert_eq!(grep["matchCount"], json!(1));
+
+        // Another session cannot inspect agent-cm's spilled code_mode output.
+        assert!(store
+            .query_blob(
+                "agent-other",
+                &json!({ "blob": handle, "query": ".items | length" })
+            )
+            .is_err());
     }
 
     #[test]
@@ -1181,7 +1198,11 @@ mod tests {
                 }),
             )
             .unwrap();
+        let other_receipt = store
+            .spill_json("agent-other", &json!({ "secret": "cross-session" }))
+            .unwrap();
         let handle = receipt.handle.clone();
+        let other_handle = other_receipt.handle.clone();
 
         let out_json: String = tokio::task::spawn_blocking(move || {
             let rt = tokio::runtime::Builder::new_current_thread()
@@ -1203,7 +1224,7 @@ mod tests {
                                 async move {
                                     let params: Value = serde_json::from_str(&params_json).unwrap();
                                     let res = match tool.as_str() {
-                                        "blob_read" => store.query_blob(&params),
+                                        "blob_read" => store.query_blob("agent-js", &params),
                                         other => Err(format!("unexpected tool {other}")),
                                     };
                                     let env = match res {
@@ -1264,15 +1285,19 @@ mod tests {
                         let script = format!(
                             "(async () => {{\n\
                              const ref = {handle_json};\n\
+                             const otherRef = {other_handle_json};\n\
                              const [info, jq, grep, slice] = await Promise.all([\n\
                                blob.info(ref),\n\
                                blob.jq(ref, '.items[].tag'),\n\
                                blob.grep(ref, 'needle'),\n\
                                blob.slice(ref, 1, 3),\n\
                              ]);\n\
-                             return JSON.stringify({{ info, jq, grep, slice }});\n\
+                             let crossErr = null;\n\
+                             try {{ await blob.jq(otherRef, '.secret'); }} catch (e) {{ crossErr = String(e); }}\n\
+                             return JSON.stringify({{ info, jq, grep, slice, crossErr }});\n\
                              }})()",
-                            handle_json = serde_json::to_string(&handle).unwrap()
+                            handle_json = serde_json::to_string(&handle).unwrap(),
+                            other_handle_json = serde_json::to_string(&other_handle).unwrap(),
                         );
                         let promise: Promise<'_> = ctx.eval(script).unwrap();
                         promise.into_future::<String>().await.unwrap()
@@ -1288,6 +1313,9 @@ mod tests {
         assert_eq!(parsed["jq"]["result"], json!(["ok", "needle"]));
         assert_eq!(parsed["grep"]["matchCount"], json!(1));
         assert_eq!(parsed["slice"]["endLine"], json!(3));
+        assert!(parsed["crossErr"]
+            .as_str()
+            .is_some_and(|e| e.contains("cross-session")));
     }
 
     #[test]
