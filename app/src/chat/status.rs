@@ -711,8 +711,10 @@ pub(super) fn trouble(
         });
         if signed_out {
             let name = bench.agent_name(&agent.provider);
+            let offered = ended.map_or(&[][..], |ended| &ended.sign_in_methods);
             let (said, sign_in) = match &agent.place {
                 crate::hosts::Place::This => {
+                    let offered = terminal_sign_ins(bench, &agent.provider, offered, &this);
                     let (this, chat) = (this.clone(), agent.id.clone());
                     let provider = agent.provider.clone();
                     let kept_apart = chat_account(bench, agent, None)
@@ -732,10 +734,11 @@ pub(super) fn trouble(
                         })
                         .ok();
                     });
-                    (
-                        t!("{agent} isn't signed in", agent = name),
-                        Some(sign_in.into_any_element()),
-                    )
+                    let sign_in = match offered.is_empty() {
+                        true => vec![sign_in],
+                        false => offered,
+                    };
+                    (t!("{agent} isn't signed in", agent = name), sign_in)
                 }
                 crate::hosts::Place::Account(key) => (
                     t!(
@@ -743,14 +746,17 @@ pub(super) fn trouble(
                         agent = name,
                         host = bench.host_name(key)
                     ),
-                    None,
+                    Vec::new(),
                 ),
             };
             let parts = vec![
                 said,
                 t!("sign in, or pick another agent from the model menu").to_owned(),
             ];
-            let buttons = sign_in.into_iter().chain([reconnect, start_over]).collect();
+            let buttons = (sign_in.into_iter())
+                .map(IntoElement::into_any_element)
+                .chain([reconnect, start_over])
+                .collect();
             let row = failed(parts, buttons, cx);
             let card = signed_out_card(bench, agent, chat, Then::Reconnect, cx);
             let stack = div().flex().flex_col().child(row).children(card);
@@ -1201,6 +1207,12 @@ fn account_ways(
         if !methods.is_empty() {
             return methods;
         }
+        let offered = &capabilities.sign_in_methods;
+        let mut offered = terminal_sign_ins(bench, &agent.provider, offered, this);
+        if !offered.is_empty() {
+            offered.push(retry);
+            return offered;
+        }
     }
     let moves_on_sign_in = on.is_some();
     let (this, provider, account, chat) = (
@@ -1225,6 +1237,46 @@ fn account_ways(
         true => vec![sign_in],
         false => vec![sign_in, retry],
     }
+}
+
+/// The terminal sign-ins an agent offers itself, for one the catalog has no sign-in for.
+fn terminal_sign_ins(
+    bench: &Workbench,
+    provider: &str,
+    offered: &[SignInMethod],
+    this: &WeakEntity<Workbench>,
+) -> Vec<Button> {
+    let known = bench.reads.catalog.kind(provider);
+    if known.is_some_and(|known| known.login.is_some()) {
+        return Vec::new();
+    }
+    let button = |method: &SignInMethod| {
+        let SignInMethod::Terminal {
+            id,
+            name,
+            args,
+            env,
+            ..
+        } = method
+        else {
+            return None;
+        };
+        let (this, provider) = (this.clone(), provider.to_owned());
+        let (args, env) = (args.clone(), env.clone());
+        let button = Button::new(
+            SharedString::from(format!("chat-sign-in-{id}")),
+            name.clone(),
+            Variant::Outline,
+        );
+        Some(button.on_click(move |_, _, cx| {
+            this.update(cx, |bench, cx| {
+                let (args, env) = (args.clone(), env.clone());
+                crate::agents::setup::sign_in_offered(bench, &provider, args, env, cx);
+            })
+            .ok();
+        }))
+    };
+    offered.iter().filter_map(button).collect()
 }
 
 /// A line at the end of the rows, in the column the rows are read in.

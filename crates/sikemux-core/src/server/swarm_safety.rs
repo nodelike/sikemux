@@ -334,7 +334,7 @@ fn memory_snapshot(core: &Core) -> (u64, u64, u64) {
 /// Whether `chat` is actively executing a turn or starting up to run one, rather than sitting
 /// warm/idle, unstarted, waiting on sign-in, or parked waiting on a human permission or ask.
 pub(crate) fn is_chat_actively_working(core: &Core, chat: &chat::Chat) -> bool {
-    if chat.unstarted() || chat.needs_sign_in.load(Ordering::Acquire) {
+    if chat.unstarted() || chat.needs_sign_in.locked().is_some() {
         return false;
     }
     if core.needs_person(chat.agent_id()) {

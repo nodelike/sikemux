@@ -271,6 +271,9 @@ impl Fold {
                 .to_owned(),
             message: text_of(payload.get("message")).map(str::to_owned),
             failure: text_of(payload.get("failure")).and_then(failure_kind),
+            sign_in_methods: (payload.get("signInMethods"))
+                .and_then(|methods| Vec::deserialize(methods).ok())
+                .unwrap_or_default(),
         });
         self.set_head("ended");
         self.head.connection = state;

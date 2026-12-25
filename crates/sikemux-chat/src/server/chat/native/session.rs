@@ -25,6 +25,7 @@ use crate::server::chat::Fault;
 use super::SessionEnd;
 use sikemux_fold::update::turn_answer;
 use sikemux_fold::{ChatEventKind, UpdateKind};
+use sikemux_process::sync::Locked;
 use sikemux_view::chat::{
     ContextHandoff, HandoffSide, RotationReason, SessionRotation, SignInMethod, StopReason,
 };
@@ -529,8 +530,8 @@ impl SinkPort for ChatSink {
         let _ = self.broken.send(reason);
     }
 
-    fn needs_sign_in(&self) {
-        self.chat.needs_sign_in.store(true, Ordering::Release);
+    fn needs_sign_in(&self, offered: Vec<SignInMethod>) {
+        *self.chat.needs_sign_in.locked() = Some(offered);
     }
 
     fn approves(&self) -> bool {
@@ -752,7 +753,7 @@ pub async fn run<B: Backend>(
             let first = rebind.is_none();
             chat.emit(ChatEventKind::Status, json!({ "state": "starting" }));
             let signed_in_at_start = sign_in::signed_in(&provider, &launch.env);
-            chat.needs_sign_in.store(false, Ordering::Release);
+            *chat.needs_sign_in.locked() = None;
             let Carried {
                 replay,
                 exhausted,

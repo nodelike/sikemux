@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
 use crate::agent_catalog::ChatDriver;
-use sikemux_view::chat::FailureKind;
+use sikemux_view::chat::{FailureKind, SignInMethod};
 use sikemux_wire::protocol::ChatLaunch;
 
 use super::rebind::Outcome;
@@ -42,11 +42,11 @@ pub enum SessionEnd {
     Failed,
 }
 
-/// `needs_sign_in` when the agent would not start until it is signed in.
+/// `needs_sign_in` when the agent would not start until it is signed in, with the ways it offered.
 pub fn ended_status(
     result: &Result<SessionEnd, String>,
     started: bool,
-    needs_sign_in: bool,
+    needs_sign_in: Option<Vec<SignInMethod>>,
 ) -> Value {
     match result {
         Ok(end) => json!({ "state": "stopped", "reason": end }),
@@ -54,7 +54,8 @@ pub fn ended_status(
             "state": "error",
             "reason": if started { SessionEnd::Exited } else { SessionEnd::Failed },
             "message": message,
-            "failure": needs_sign_in.then_some(FailureKind::SignIn),
+            "failure": needs_sign_in.as_ref().map(|_| FailureKind::SignIn),
+            "signInMethods": needs_sign_in.unwrap_or_default(),
         }),
     }
 }

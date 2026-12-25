@@ -7,7 +7,7 @@ use std::sync::Arc;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::{json, Value};
-use sikemux_view::chat::StopReason;
+use sikemux_view::chat::{SignInMethod, StopReason};
 use sikemux_view::questions::QuestionChoice;
 use sikemux_wire::protocol::{ChatContext, ChatLaunch};
 
@@ -495,8 +495,8 @@ pub trait SinkPort: Send + Sync {
     /// Says `message` in the chat as an error.
     fn error_text(&self, message: String);
 
-    /// The agent would not open a session until it is signed in.
-    fn needs_sign_in(&self);
+    /// The agent would not open a session until it is signed in, in one of the ways it `offered`.
+    fn needs_sign_in(&self, offered: Vec<SignInMethod>);
 
     /// The agent can no longer run as the chat shows it, so it is started again on its session.
     fn broke(&self, reason: String);
@@ -704,7 +704,7 @@ mod tests {
             fn withdraw_permission(&self, _: &str) {}
             fn prompted(&self, _: &str, _: &[String], _: bool) {}
             fn error_text(&self, _: String) {}
-            fn needs_sign_in(&self) {}
+            fn needs_sign_in(&self, _: Vec<SignInMethod>) {}
             fn broke(&self, _: String) {}
             fn approves(&self) -> bool {
                 false

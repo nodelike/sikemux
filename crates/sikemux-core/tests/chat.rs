@@ -194,7 +194,7 @@ async fn a_chat_knows_how_its_agent_can_be_signed_in() {
     assert_eq!(
         start.capabilities["signInMethods"],
         json!([
-            { "kind": "terminal", "id": "fake-login", "name": "Log in", "description": null, "args": ["login"], "env": [] },
+            { "kind": "terminal", "id": "fake-login", "name": "Log in", "description": null, "args": ["acp", "login"], "env": [] },
             { "kind": "agent", "id": "fake-key", "name": "API key", "description": "Use a key from the environment" },
         ])
     );

@@ -37,7 +37,7 @@ use crate::server::changed::ChangedCore;
 use crate::server::changed::What;
 use sikemux_fold::update::{notice, turn_answer};
 use sikemux_fold::UpdateKind;
-use sikemux_view::chat::StopReason;
+use sikemux_view::chat::{SignInMethod, StopReason};
 use sikemux_view::questions::QuestionChoice;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -381,8 +381,8 @@ pub struct Chat {
     /// The turn at work is being stopped only to go on under another account, so its lead
     /// is not told it stopped.
     pub moving_on: AtomicBool,
-    /// The agent last would not start until it is signed in.
-    pub needs_sign_in: AtomicBool,
+    /// The agent last would not start until it is signed in, in one of these ways.
+    pub needs_sign_in: Mutex<Option<Vec<SignInMethod>>>,
     pub edits: Box<dyn std::any::Any + Send + Sync>,
     /// The version of the agent's CLI, once the agent has said it.
     cli_version: Mutex<Option<String>>,
@@ -464,7 +464,7 @@ impl Chat {
             retry_waits: AtomicBool::new(false),
             reloadable: AtomicBool::new(true),
             moving_on: AtomicBool::new(false),
-            needs_sign_in: AtomicBool::new(false),
+            needs_sign_in: Mutex::new(None),
             edits: Box::new(()),
             cli_version: Mutex::new(None),
             keeper: Keeper::new(None, "test"),

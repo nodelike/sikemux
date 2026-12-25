@@ -1533,7 +1533,7 @@ done
             fn withdraw_permission(&self, _: &str) {}
             fn prompted(&self, _: &str, _: &[String], _: bool) {}
             fn error_text(&self, _: String) {}
-            fn needs_sign_in(&self) {}
+            fn needs_sign_in(&self, _: Vec<sikemux_view::chat::SignInMethod>) {}
             fn broke(&self, _: String) {}
             fn approves(&self) -> bool {
                 false
