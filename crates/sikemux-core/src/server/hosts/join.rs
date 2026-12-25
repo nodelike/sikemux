@@ -79,6 +79,8 @@ struct Hello {
     kind: Option<sikemux_view::device::HostKind>,
     #[serde(default)]
     addresses: Value,
+    #[serde(default)]
+    tailnet_id: Option<String>,
 }
 
 pub(super) async fn link_with(core: &Arc<Core>, params: LinkParams) -> CoreResult<Linking> {
@@ -147,6 +149,10 @@ pub(super) async fn link_with(core: &Arc<Core>, params: LinkParams) -> CoreResul
         .get("kind")
         .cloned()
         .and_then(|value| serde_json::from_value(value).ok());
+    let tailnet_id = reply
+        .get("tailnetId")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
     let link = StoredLink {
         id: ticket.host.clone(),
         name: if name.is_empty() {
@@ -164,6 +170,8 @@ pub(super) async fn link_with(core: &Arc<Core>, params: LinkParams) -> CoreResul
         addresses: known,
     };
     core.remote().add_link(link, remote::AdmittedBy::ThisHost)?;
+    core.tailscale()
+        .note_host_tailnet_id(core, &ticket.host, tailnet_id, false);
     adopt(core, &ticket.host, connection);
     remote::announce(core);
     Ok(Linking::Linked)
@@ -259,6 +267,8 @@ pub(super) async fn answer(core: Arc<Core>, connection: Connection) {
         }
         remote::announce(&core);
     }
+    core.tailscale()
+        .note_host_tailnet_id(&core, &host, hello.tailnet_id, false);
     let mut reply = introduction(&core);
     if let Some(fields) = reply.as_object_mut() {
         fields.insert("result".into(), "allowed".into());

@@ -190,6 +190,7 @@ mod stalls;
 pub mod stash;
 pub mod streams;
 pub mod swarm_safety;
+pub(crate) mod tailscale;
 mod task_list;
 pub mod tasks;
 mod team_told;
@@ -637,6 +638,7 @@ impl ServerCore for Core {
                     layouts: layout::Layouts::new(data_dir),
                     inbox: inbox::Turns::new(data_dir),
                     hosts,
+                    tailscale: tailscale::Tailscale::new(data_dir),
                     mods: mods::Mods::new(data_dir),
                     chiefs: chief::Chiefs::new(data_dir),
                     now: now::Now::new(data_dir),

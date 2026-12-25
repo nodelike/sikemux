@@ -411,6 +411,7 @@ calls! { core, client, method, params;
         let reading = core.clone();
         blocking(move || Ok(super::ssh::hosts(&reading))).await?
     },
+    "tailscale": Watch, any_program => answer(super::tailscale::view(&core)),
     "removeTrigger" = RemoveTrigger: Full => super::triggers::remove(&core, params.trigger),
     "holdTrigger" = HoldTrigger: Full => super::triggers::hold(&core, params),
     "addTrigger" = AddTrigger: Full, counted => super::triggers::add_own(&core, params).await?,

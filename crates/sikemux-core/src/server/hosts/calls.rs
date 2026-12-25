@@ -68,6 +68,7 @@ host_asks! {
     Receipt "receipt" ReceiptParams;
     Workers "workers" route::WorkersParams;
     Status "status" machine::StatusParams;
+    TailnetId "tailnetId" machine::TailnetIdParams;
     HarnessState "harnessState" machine::HarnessStateParams;
     LeadMoved "leadMoved" rehome::LeadMovedParams;
     HandOffChief "handOffChief" rehome::HandOffParams;
@@ -265,6 +266,9 @@ async fn dispatch(
         Status::METHOD => {
             read::<Status>(params)?;
             Box::pin(machine::status_answer(core))
+        }
+        TailnetId::METHOD => {
+            return machine::tailnet_id_here(core, host, read::<TailnetId>(params)?);
         }
         HarnessState::METHOD => {
             return machine::harness_state_here(core, host, read::<HarnessState>(params)?);

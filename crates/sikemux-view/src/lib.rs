@@ -41,6 +41,7 @@ pub mod slice;
 pub mod space_context;
 pub mod start;
 pub mod swarm_safety;
+pub mod tailscale;
 pub mod task_list;
 pub mod teammates;
 pub mod theme;
