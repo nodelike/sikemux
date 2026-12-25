@@ -443,6 +443,7 @@ fn main() -> anyhow::Result<()> {
         limits: None,
         scenes: (scene_dir, args.scenes_dir.clone()),
         update: None,
+        least: None,
         signed_in: (world.account.is_none())
             .then(|| args.world.pointer("/signedIn/name"))
             .flatten()
