@@ -30,6 +30,8 @@ use super::pane::{decoration, DiffMode, GitPane};
 const READ_AHEAD: usize = 12;
 /// Diffs longer than this stay collapsed behind one click so huge files do not flood the stream.
 const LARGE_DIFF_ROWS: usize = 1_500;
+/// How tall a file's name is where its files start shut, with the gap over it.
+pub(super) const SHUT_HEADER_HEIGHT: f32 = 33.;
 const FLASH_DURATION: Duration = Duration::from_millis(1100);
 
 /// Summary of one file in the current stream, for the file-jump popover and totals.
@@ -69,8 +71,8 @@ impl Card {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Item {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Item {
     Commit(usize),
     Header(usize),
     AskBox(usize, Option<u32>),
@@ -82,7 +84,7 @@ enum Item {
 }
 
 impl Item {
-    fn card(self) -> Option<usize> {
+    pub(super) fn card(self) -> Option<usize> {
         match self {
             Item::Commit(_) => None,
             Item::Header(card)
@@ -126,9 +128,41 @@ pub struct Review {
     asked: Vec<AskAnchor>,
     items: Vec<Item>,
     list: Option<ListState>,
+    /// One of several repositories in a stream: its files start folded, their diffs are read
+    /// while folded so the counts show, and the stream scrolls instead of this list.
+    shut: bool,
+    /// Moves on whenever `items` does, so the stream knows to lay its rows out again.
+    revision: u64,
+    /// The card the stream should bring to its top.
+    reveal: Option<usize>,
 }
 
 impl Review {
+    pub(super) fn shut(mode: DiffMode) -> Self {
+        Self {
+            shut: true,
+            mode,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn items(&self) -> &[Item] {
+        &self.items
+    }
+
+    pub(super) fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub(super) fn take_reveal(&mut self) -> Option<usize> {
+        let card = self.reveal.take()?;
+        self.card_header.get(card).copied()
+    }
+
+    pub(super) fn is_folded(&self, card: usize) -> bool {
+        (self.cards.get(card)).is_none_or(|card| self.folded.contains(&card.path))
+    }
+
     fn list(&mut self) -> ListState {
         self.list
             .get_or_insert_with(|| ListState::new(0, ListAlignment::Top, px(800.)))
@@ -287,6 +321,7 @@ impl Review {
         if self.repo != repo || self.scope_key != scope_key {
             let mode = self.mode;
             let list = self.list.take();
+            let (shut, revision) = (self.shut, self.revision);
             *self = Review {
                 repo: repo.to_owned(),
                 scope_key: scope_key.to_owned(),
@@ -294,6 +329,8 @@ impl Review {
                 commits,
                 mode,
                 list,
+                shut,
+                revision,
                 ..Review::default()
             };
         } else {
@@ -303,6 +340,10 @@ impl Review {
             .into_iter()
             .map(|card| (card.path.clone(), card))
             .collect();
+        if self.shut {
+            let new = (wanted.iter()).filter(|wanted| !old.contains_key(&wanted.path));
+            self.folded.extend(new.map(|wanted| wanted.path.clone()));
+        }
         self.cards = wanted
             .into_iter()
             .map(|wanted| {
@@ -395,10 +436,13 @@ impl Review {
         self.lay_out();
     }
 
-    fn toggle(&mut self, card: usize) {
+    fn toggle(&mut self, card: usize, pinned: bool) {
         let Some(Card { path, .. }) = self.cards.get(card) else {
             return;
         };
+        if self.shut && pinned {
+            self.reveal = Some(card);
+        }
         if !self.folded.remove(path) {
             self.folded.insert(path.clone());
         }
@@ -465,9 +509,16 @@ impl Review {
             }
             items.push(Item::End(index));
         }
-        crate::ui::relist(&self.list(), &self.items, &items);
-        self.items = items;
         self.card_header = card_header;
+        if self.shut {
+            if self.items == items {
+                return;
+            }
+            self.revision += 1;
+        } else {
+            crate::ui::relist(&self.list(), &self.items, &items);
+        }
+        self.items = items;
     }
 
     fn read(&mut self, core: &Target, cx: &mut Context<GitPane>) {
@@ -477,8 +528,22 @@ impl Review {
             .get(top)
             .and_then(|item| item.card())
             .unwrap_or(0);
-        for card in self.cards.iter_mut().skip(first).take(READ_AHEAD) {
-            if self.folded.contains(&card.path) || card.asked {
+        self.read_cards(first..first + READ_AHEAD, core, cx);
+    }
+
+    /// Reads the diffs of `cards` that were not read yet, leaving folded ones alone unless the
+    /// review shows their counts.
+    pub(super) fn read_cards(
+        &mut self,
+        cards: impl IntoIterator<Item = usize>,
+        core: &Target,
+        cx: &mut Context<GitPane>,
+    ) {
+        for index in cards {
+            let Some(card) = self.cards.get_mut(index) else {
+                continue;
+            };
+            if card.asked || (!self.shut && self.folded.contains(&card.path)) {
                 continue;
             }
             card.asked = true;
@@ -612,6 +677,32 @@ pub fn review(pane: &mut GitPane, window: &mut Window, cx: &mut Context<GitPane>
     }
     let core = pane.core.clone();
     pane.review.read(&core, cx);
+    colour(pane, cx);
+    let advance = super::advance(window);
+    let agent_name = pane.ask_agent_label(cx);
+    let view = cx.entity();
+    let row_agent = agent_name.clone();
+    let rows = list(pane.review.list(), move |index, _, cx| {
+        let cx = &*cx;
+        let pane = view.read(cx);
+        match pane.review.items.get(index).copied() {
+            Some(item) => draw(&view, pane, item, advance, &row_agent, cx),
+            None => div().into_any_element(),
+        }
+    })
+    .size_full();
+    let pinned = pinned_header(pane, &cx.entity(), &agent_name, cx);
+    div()
+        .size_full()
+        .relative()
+        .font_family(crate::theme::mono_font())
+        .child(rows)
+        .children(pinned)
+        .into_any_element()
+}
+
+/// Asks for the colours of every diff read and unfolded.
+pub(super) fn colour(pane: &mut GitPane, cx: &mut Context<GitPane>) {
     let language = |path: &str, cx: &App| {
         crate::file_icons::language(path, cx).filter(|language| crate::syntax::knows(language))
     };
@@ -636,27 +727,6 @@ pub fn review(pane: &mut GitPane, window: &mut Window, cx: &mut Context<GitPane>
                     .map(|card| &mut card.colours)
             });
     }
-    let advance = super::advance(window);
-    let agent_name = pane.ask_agent_label(cx);
-    let view = cx.entity();
-    let row_agent = agent_name.clone();
-    let rows = list(pane.review.list(), move |index, _, cx| {
-        let cx = &*cx;
-        let pane = view.read(cx);
-        match pane.review.items.get(index).copied() {
-            Some(item) => draw(&view, pane, item, advance, &row_agent, cx),
-            None => div().into_any_element(),
-        }
-    })
-    .size_full();
-    let pinned = pinned_header(pane, &cx.entity(), &agent_name, cx);
-    div()
-        .size_full()
-        .relative()
-        .font_family(crate::theme::mono_font())
-        .child(rows)
-        .children(pinned)
-        .into_any_element()
 }
 
 fn empty_state(pane: &GitPane, t: &Tokens) -> AnyElement {
@@ -721,7 +791,7 @@ fn pinned_header(
     )
 }
 
-fn draw(
+pub(super) fn draw(
     view: &Entity<GitPane>,
     pane: &GitPane,
     item: Item,
@@ -998,7 +1068,7 @@ fn draw(
 
 /// Soft-pill file header with rotating chevron, icon, quiet dir + bold filename, `+A −D`,
 /// optional author, icon-only Ask / Open actions with tooltips, and status letter.
-fn header(
+pub(super) fn header(
     view: &Entity<GitPane>,
     pane: &GitPane,
     card: usize,
@@ -1038,6 +1108,7 @@ fn header(
         .is_some_and(|(flashed, at)| flashed == path && at.elapsed() < FLASH_DURATION);
     let prefix = if sticky { "sticky-card" } else { "card" };
     let status = decoration(shown.status, &t);
+    let indented = review.shut;
     let head = ui::file_head(format!("{prefix}-{path}"), path, open, Some(opens), cx)
         .relative()
         .children(
@@ -1045,12 +1116,16 @@ fn header(
                 .then(|| ui::spot(|| format!("git-file-{path}")))
                 .flatten(),
         )
+        .when(indented, |head| {
+            head.h(px(SHUT_HEADER_HEIGHT - 1.))
+                .when(!open, |head| head.bg(gpui_kit::transparent_black()))
+        })
         .when(flashing, |head| {
             head.border(crate::theme::border()).border_color(t.accent)
         })
         .clicks(move |_, _, cx| {
             toggling.update(cx, |pane, cx| {
-                pane.review.toggle(card);
+                pane.review.toggle(card, sticky);
                 cx.notify();
             })
         })
@@ -1142,8 +1217,8 @@ fn header(
         });
     div()
         .px(SPACE_2)
-        .pt(SPACE_2)
-        .when(!open && !sticky, |wrap| wrap.pb(px(0.)))
+        .pt(if indented { px(1.) } else { SPACE_2 })
+        .when(indented, |wrap| wrap.pl(px(22.)))
         .child(head)
         .into_any_element()
 }

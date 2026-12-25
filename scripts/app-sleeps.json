@@ -25,7 +25,7 @@
   "app/src/editor/blame.rs": 1,
   "app/src/editor/gutter.rs": 1,
   "app/src/editor/lsp.rs": 1,
-  "app/src/git/pane.rs": 1,
+  "app/src/git/pane.rs": 2,
   "app/src/handover.rs": 1,
   "app/src/hang_watch.rs": 1,
   "app/src/hosts.rs": 1,

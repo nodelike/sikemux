@@ -515,7 +515,10 @@ impl Workbench {
             },
             "railBounds": self.rails.frame.get(),
             "tree": self.files.drive_state(),
-            "git": self.git.pane.as_ref().map(|git| git.read(cx).drive_state()),
+            "git": match &self.git.stream {
+                Some(stream) => Some(stream.read(cx).drive_state(cx)),
+                None => self.git.pane.as_ref().map(|git| git.read(cx).drive_state()),
+            },
             "sky": crate::ui::grain::drive_state(window, cx),
             "voiceFrames": crate::voice::orb::frames_moved(),
         })

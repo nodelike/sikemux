@@ -12,7 +12,7 @@ use gpui_kit::{
 };
 use sikemux_calls::call;
 use sikemux_calls::workspace::RenameProjectParams;
-use sikemux_process::files::{rebase_path, rebase_path_str};
+use sikemux_process::files::rebase_path;
 use sikemux_view::workspace::Workspace;
 
 use crate::core::Target;
@@ -209,14 +209,6 @@ impl Workbench {
             }
             let (old, new) = (from.to_string_lossy(), to.to_string_lossy());
             self.playbook_moved(&old, &new, cx);
-            if let Some((folder, repo)) = self.git.picked.as_mut() {
-                if let Some(at) = rebase_path_str(repo, from, to) {
-                    *repo = at;
-                }
-                if *folder == old {
-                    *folder = new.into_owned();
-                }
-            }
         }
     }
 }

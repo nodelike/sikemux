@@ -156,7 +156,7 @@ impl GitStatus {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct DiscoveredRepo {
     pub path: String,
     pub name: String,

@@ -88,8 +88,11 @@ made for other apps.
 - A project is a name and a place to work; repositories are something it may have. With none,
   nothing about git shows: no Changes row in the tree, no worktree switch, and Changes itself is
   one calm line with a way to attach one, never a warning. With one, git reads as it always has.
-  With several, the main one opens first, and Changes names the repository beside its branch, in
-  the menu that switches both.
+  With several, Changes is one scroll of them: a 40px row names each repository with its branch,
+  commits to move and its own Pull, Push and pull request, over its files. Those with changes come
+  first, files start shut so a large diff never buries the next repository, and the names stay
+  pinned while their files pass. The bar pulls, pushes and fetches them all at once; one that is
+  refused says why under its own name, with **Pull and retry**, and the others still finish.
 - New project asks for a name and offers no repository, a new one or existing ones, on one
   small sheet. Settings keeps a project's repositories as rows under General. Main is a star,
   as in Changes; detaching leaves the folder alone, so it asks nothing and offers Undo.

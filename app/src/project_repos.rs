@@ -158,24 +158,8 @@ impl Workbench {
         );
     }
 
-    /// Reads the project in front's repositories again once the core lists different ones, and
-    /// lets go of a picked one that was detached.
+    /// Reads the project in front's repositories again once the core lists different ones.
     pub(crate) fn follow_attached(&mut self, cx: &mut Context<Self>) {
-        let was = self.git_repo();
-        let gone = match (&self.git.picked, self.project()) {
-            (Some((folder, repo)), Some(project)) => {
-                project.path == Path::new(folder)
-                    && !project
-                        .repos
-                        .iter()
-                        .any(|held| held.path == Path::new(repo))
-            }
-            _ => false,
-        };
-        if gone {
-            self.git.picked = None;
-            self.follow_git_repo(was, cx);
-        }
         self.refresh_git_repos(cx);
     }
 }
